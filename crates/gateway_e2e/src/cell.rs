@@ -547,7 +547,8 @@ impl Cell {
         let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut marks: BTreeMap<&str, usize> = BTreeMap::new();
+        type MarkState<'m> = (usize, Option<u32>, BTreeMap<&'m str, Option<u32>>);
+        let mut marks: BTreeMap<&str, MarkState<'_>> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step after it.
         let mut held_at = None;
         for (index, step) in self.script.iter().enumerate() {
@@ -634,8 +635,9 @@ impl Cell {
                         return Err(not_supported_yet("`report_read: every`")).with_context(at);
                     }
                     Condition::Metric(metric) => {
-                        if let Some(word) = metric.unsupported() {
-                            return Err(not_supported_yet(word)).with_context(at);
+                        if let Some(word) = metric.unsupported_in_until() {
+                            return Err(not_supported_yet(&format!("{word} in `until`")))
+                                .with_context(at);
                         }
                         metric.check(&filled, &known_page).with_context(at)?;
                     }
@@ -670,7 +672,16 @@ impl Cell {
                         at()
                     );
                     ensure!(
-                        marks.insert(name.as_str(), index).is_none(),
+                        marks
+                            .insert(
+                                name.as_str(),
+                                (
+                                    index,
+                                    membership.controller_generation(),
+                                    membership.gateway_generations(),
+                                ),
+                            )
+                            .is_none(),
                         "{}: two marks are named `{name}`",
                         at()
                     );
@@ -718,6 +729,16 @@ impl Cell {
             membership.check_step(step).with_context(at)?;
         }
         membership.finish()?;
+        for (index, step) in self.script.iter().enumerate() {
+            if let Step::Send(send) = step {
+                if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
+                    let at = || format!("step {} of the script", index + 1);
+                    self.check_receipt_ids(&send.name, "send.ends", &at)?;
+                }
+            }
+        }
+        let end_gen = membership.controller_generation();
+        let end_gw_gen = membership.gateway_generations();
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
@@ -886,7 +907,7 @@ impl Cell {
                                 "{}: the header `{name}` names `less_seconds_since` without `min`",
                                 at()
                             );
-                            let Some(&mark_at) = marks.get(mark.as_str()) else {
+                            let Some(&(mark_at, _, _)) = marks.get(mark.as_str()) else {
                                 bail!("{}: no mark is named `{mark}`", at());
                             };
                             ensure!(
@@ -918,11 +939,76 @@ impl Cell {
                 }
                 Expectation::Metric(metric) => {
                     metric.check(&filled, &known_page).with_context(at)?;
+                    let of = metric.of.as_ref().and_then(Option::as_deref);
+                    let ctl = leader.is_some() && of == leader;
+                    let gw_targets: Vec<&str> = if ctl {
+                        Vec::new()
+                    } else if of == Some(EACH_GATEWAY) {
+                        gateways.iter().map(String::as_str).collect()
+                    } else {
+                        of.or_else(|| gateways.first().map(String::as_str))
+                            .into_iter()
+                            .collect()
+                    };
+                    let u_at = (|| -> Result<Option<(usize, &str)>> {
+                        let mut pos = [None, None];
+                        for (i, m) in metric.marks().into_iter().enumerate() {
+                            let Some(m) = m else { continue };
+                            let (p, g, gw_g) = marks
+                                .get(m)
+                                .with_context(|| format!("no mark is named `{m}`"))?;
+                            ensure!(
+                                g.is_some() || !ctl,
+                                "the controller replica is not running at mark `{m}`"
+                            );
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    gw_g.get(gw).copied().flatten().is_some(),
+                                    "the gateway `{gw}` is not running at mark `{m}`"
+                                );
+                            }
+                            pos[i] = Some((*p, m, *g, gw_g));
+                        }
+                        if let [Some((sa, s, _, _)), Some((ua, u, _, _))] = pos {
+                            ensure!(ua != sa, "`since` and `until` both name the mark `{s}`");
+                            ensure!(ua > sa, "the mark `{u}` stands before `{s}`");
+                        }
+                        if let Some((_, s, sg, s_gw)) = pos[0] {
+                            if ctl {
+                                let ug = pos[1].map_or(end_gen, |(_, _, g, _)| g);
+                                ensure!(
+                                    sg == ug,
+                                    "the controller replica restarted after mark `{s}`: `rose` cannot \
+                                     span a restart"
+                                );
+                            }
+                            let u_gw = pos[1].map_or(&end_gw_gen, |(_, _, _, g)| g);
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    s_gw.get(gw) == u_gw.get(gw),
+                                    "the gateway `{gw}` restarted or was replaced after mark `{s}`: \
+                                     `rose` cannot span a restart"
+                                );
+                            }
+                        }
+                        Ok(pos[1].map(|(p, u, _, _)| (p, u)))
+                    })()
+                    .with_context(at)?;
                     let name = metric.name.as_str();
-                    if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
+                    let after = u_at.is_none_or(|(p, _)| held_at.is_some_and(|h| p + 1 >= h));
+                    if let Some(held) =
+                        held_at.filter(|_| after && !COUNTED_AT_DECISION.contains(&name))
+                    {
+                        let why = match u_at {
+                            Some((_, u)) => format!(
+                                "and the entry reads it at the mark `{u}`, after step {held}: \
+                                 name an earlier mark in `until`, or read it in an `until` step"
+                            ),
+                            None => "after the script's end: read it in an `until`".to_string(),
+                        };
                         bail!(
                             "{}: `{name}` can move when a held request of step {held} is placed, \
-                             after the script's end: read it in an `until`",
+                             {why}",
                             at()
                         );
                     }
@@ -1151,6 +1237,18 @@ pub(crate) fn selected_request_id_header<'a>(
         }
     }
     None
+}
+
+pub(crate) fn selects_request_id_header(send: &SendStep, id_headers: &[String]) -> bool {
+    match selected_request_id_header(send, id_headers) {
+        Some(SelectedRequestId::Known { name, .. }) => {
+            name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)
+        }
+        Some(SelectedRequestId::Transport(_)) => false,
+        None => id_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)),
+    }
 }
 
 struct IdTemplate<'a> {

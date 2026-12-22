@@ -809,6 +809,14 @@ async fn finish_flush_cache(
     result.into_response()
 }
 
+#[cfg(feature = "test-util")]
+pub async fn finish_flush_cache_for_test(
+    result: smg_worker::worker::FlushCacheResult,
+    cleanup: Option<tokio::task::JoinHandle<()>>,
+) -> Response {
+    finish_flush_cache(result, cleanup).await
+}
+
 async fn start_profile(
     State(state): State<Arc<AppState>>,
     body: Option<AdminJson<StartProfileRequest>>,
@@ -2544,6 +2552,9 @@ async fn startup_with_inner(
             Some(prepared) => (Some(prepared.listener), prepared.reloader),
             None => (None, None),
         };
+    if config.router_config.grand_central_address.is_some() {
+        crate::app_context::controller_tls(&config.router_config)?;
+    }
 
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -2613,6 +2624,12 @@ async fn startup_with_inner(
     }
     if let Some(path) = config.router_config.client_key_path() {
         tls::warn_if_private_key_is_shared(std::path::Path::new(path), "--client-key-path");
+    }
+    if let Some(path) = &config.router_config.grand_central_client_key_path {
+        tls::warn_if_private_key_is_shared(
+            std::path::Path::new(path),
+            "--grand-central-client-key-path",
+        );
     }
     if let Some(mtls) = config
         .mesh_server_config
@@ -4299,7 +4316,11 @@ mod tests {
         let issues = {
             let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
             document.view.headers = vec!["x-talk".to_owned()];
-            let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": true});
+            document.view.routing_key = Some(
+                serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#)
+                    .expect("a routing key"),
+            );
+            let rule = serde_json::json!({"issue_session_id": true});
             let rule = serde_json::from_value(rule).expect("a rule");
             document.sessions.insert("sticky".to_owned(), rule);
             document.bindings[0].sessions = Some("sticky".to_owned());
@@ -4383,7 +4404,11 @@ mod tests {
             document.explain.sample = sample;
             if issues {
                 document.view.headers = vec!["x-talk".to_owned()];
-                let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": true});
+                document.view.routing_key = Some(
+                    serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#)
+                        .expect("a routing key"),
+                );
+                let rule = serde_json::json!({"issue_session_id": true});
                 let rule = serde_json::from_value(rule).expect("a rule");
                 document.sessions.insert("sticky".to_owned(), rule);
                 document.bindings[0].sessions = Some("sticky".to_owned());

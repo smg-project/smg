@@ -154,9 +154,8 @@ fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
-/// Allow two words for engine values, one for the pre-built routing summary, and, in follower
-/// builds, two more for worker places.
-const CELL_WORDS: usize = if cfg!(feature = "follower") { 5 } else { 3 };
+/// Two words for engine values, two for the tagged summary or membership, and two for follower places.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 6 } else { 4 };
 
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
     let records = members.records(engine.standing_spec(), engine.clock());
@@ -707,6 +706,15 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
             .expect("first generation holds summary"),
         &summary,
     ));
+    let tracks = |members: &PoolMembers, gen: u64| {
+        let records = members.records(engine.standing_spec(), engine.clock());
+        assert!(records.stands(), "generation {gen}: every worker available");
+        assert!(workers[0].set_overloaded(true));
+        assert!(!records.stands(), "generation {gen}: a worker overloaded");
+        assert!(workers[0].set_overloaded(false));
+        assert!(records.stands(), "generation {gen}: the worker recovered");
+    };
+    tracks(first, 1);
 
     // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
     for gen in 2..=9u64 {
@@ -722,6 +730,7 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
                 .expect("reloaded generation reuses one summary"),
             &summary,
         ));
+        tracks(members, gen);
     }
 
     for rt in &runtimes {
@@ -747,72 +756,84 @@ fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
     let summary = PoolRoutingSummary::from_workers(&workers);
     let list = PublishedList::with_summary(Arc::clone(&workers), summary);
     let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
     let members = engine.members_of(list.lent());
-    let records = members.records(engine.standing_spec(), engine.clock());
+    let records = members.records(spec, clock);
     let (asked, counted) = counted(&workers);
-    let stands = || {
-        let word = published_word();
-        records.stands(&counted, word) && records.stood(word)
+    let ask = |seed: u64| {
+        let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+        let mut facts = RequestFacts {
+            model: MODEL,
+            phase: Phase::Single,
+            seed,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+        assert!(decision.pick().is_some(), "seed {seed}: a pick");
     };
 
-    assert!(stands(), "every worker available");
-    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first question");
+    assert!(records.stands(), "every worker available");
+    ask(1);
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first decision");
 
     let (another, before) = (of_another_pool(), published_word());
     assert!(another.set_overloaded(true));
-    let moved = published_word();
-    assert!(moved > before, "the word moved");
-    assert!(records.stood(moved), "not yet asked under the moved word");
-    assert!(stands(), "a worker of another pool overloaded");
-    assert!(workers[63].set_overloaded(true));
-    assert!(
-        !records.stood(published_word()),
-        "`stood` reads the summary too"
-    );
-    assert!(!stands(), "a worker of the list overloaded");
-    assert!(workers[63].set_overloaded(false));
-    assert!(stands(), "the worker recovered");
+    assert!(published_word() > before, "the word moved");
+    assert!(records.stands(), "a worker of another pool overloaded");
+    ask(2);
     assert_eq!(
         asked.load(Ordering::Relaxed),
         0,
-        "a question under a moved word"
+        "a decision under a moved word"
+    );
+
+    assert!(workers[63].set_overloaded(true));
+    assert!(!records.stands(), "a worker of the list overloaded");
+    ask(3);
+    let when_overloaded = asked.load(Ordering::Relaxed);
+    assert!(
+        when_overloaded > 0,
+        "a non-standing decision reads counted workers"
+    );
+
+    assert!(workers[63].set_overloaded(false));
+    assert!(records.stands(), "the worker recovered");
+    ask(4);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        when_overloaded,
+        "recovery asks no worker"
     );
 }
 
 #[test]
-fn a_list_published_with_no_summary_asks_every_worker_once_a_word() {
+fn a_list_published_with_no_summary_never_stands_and_reads_workers() {
     let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
     let list = PublishedList::new(Arc::clone(&workers));
     let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
     let members = engine.members_of(list.lent());
-    let records = members.records(engine.standing_spec(), engine.clock());
+    let records = members.records(spec, clock);
     let (asked, counted) = counted(&workers);
 
-    let word = published_word();
     assert!(
-        !records.stood(word),
-        "no answer is kept before the first question"
+        !records.stands(),
+        "a nonempty list with no summary never stands"
     );
-    assert!(records.stands(&counted, word), "every worker available");
-    assert_eq!(asked.load(Ordering::Relaxed), 64, "the first question");
-    assert!(records.stands(&counted, word) && records.stood(word));
-    assert_eq!(
-        asked.load(Ordering::Relaxed),
-        64,
-        "the answer kept under the word"
-    );
-
-    assert!(of_another_pool().set_overloaded(true));
-    let moved = published_word();
+    let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+    let mut facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+    assert!(decision.pick().is_some(), "the unsummarized list picks");
     assert!(
-        !records.stood(moved),
-        "the kept answer is of the word before"
-    );
-    assert!(records.stands(&counted, moved), "every worker available");
-    assert_eq!(
-        asked.load(Ordering::Relaxed),
-        128,
-        "a question under a moved word"
+        asked.load(Ordering::Relaxed) > 0,
+        "without a summary, a decision falls back to reading workers"
     );
 }
 
@@ -838,16 +859,14 @@ fn a_summary_in_flight_answers_no_and_keeps_no_answer() {
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
 
-    let word = published_word();
-    assert!(!records.stands(&workers, word), "an attachment is pending");
-    assert!(!records.stood(word), "no answer is kept");
+    assert!(!records.stands(), "an attachment is pending");
     lands.send(()).expect("the holder waits");
     holder.join().expect("the holder ended");
-    assert!(records.stands(&workers, word), "the attachment landed");
+    assert!(records.stands(), "the attachment landed");
 }
 
 #[test]
-fn a_list_of_a_hosts_own_workers_asks_them_though_published_with_a_summary() {
+fn a_list_of_a_hosts_own_workers_never_stands_though_published_with_a_summary() {
     let inner: Vec<Arc<dyn Worker>> = (0..4).map(regular).collect();
     let states: Vec<_> = inner
         .iter()
@@ -860,14 +879,9 @@ fn a_list_of_a_hosts_own_workers_asks_them_though_published_with_a_summary() {
     let engine = engine();
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
-    let word = published_word();
     assert!(
-        !records.stands(&workers, word),
+        !records.stands(),
         "an object of the host's type publishes no state"
-    );
-    assert!(
-        !records.stood(word),
-        "nor does the answer kept under the word say so"
     );
 }
 

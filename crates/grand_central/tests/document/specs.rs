@@ -24,7 +24,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "pair-and-single-admissions.yaml",
-        "sha256:e1299cf57afbf403f372654cd0a3b52480982754ccbaf59792ac85a7b62b8d10",
+        "sha256:a6b99a3f7a4f5ef61bc0a60b6d35495f021c9b7ed11ac4428da4913754ffa623",
     ),
 ];
 

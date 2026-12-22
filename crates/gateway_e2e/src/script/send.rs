@@ -1,27 +1,41 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
 use serde_json::{json, Value};
 use tokio::{
+    select,
+    sync::watch,
     task::JoinSet,
     time::{sleep, timeout},
 };
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, OpenEnded, Seen, CHAT,
-    POLL,
+    beside_open, fill, held_so_far, is_cut,
+    open::{held_open, ListedEnding, Outcome},
+    page_beside, rebind_open_echoed, Answer, OpenEchoed, OpenEnded, OpenListed, Seen, CHAT, POLL,
 };
 use crate::{
     bed::Bed,
     cell::{Role, SendStep},
     http,
-    receipts::{Receipts, REQUEST_ID_HEADER},
+    receipts::{is_acceptable_inbound_id, Receipts, REQUEST_ID_HEADER},
 };
+
+struct OpenCorrelation<'a> {
+    send_name: &'a str,
+    receipts: &'a mut Receipts,
+    open_echoed: &'a OpenEchoed,
+    listed: &'a Mutex<Vec<(u32, ListedEnding)>>,
+}
 
 pub(crate) const MODEL: &str = "mock-model";
 pub(crate) const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
@@ -34,10 +48,29 @@ pub(super) struct State<'a, 'b> {
     pub(super) started: Instant,
     pub(super) open: &'b mut JoinSet<Result<()>>,
     pub(super) open_ended: &'b OpenEnded,
+    pub(super) open_echoed: &'b OpenEchoed,
+    pub(super) open_listed: &'b OpenListed,
     pub(super) own: &'b mut BTreeMap<&'a str, u64>,
     pub(super) held: &'b mut Option<(f64, u64)>,
     pub(super) seen: &'b mut Seen,
     pub(super) id_headers: &'b [String],
+    pub(super) kill: Option<(Arc<AtomicBool>, watch::Receiver<bool>)>,
+}
+
+pub(super) async fn until_killed<T>(
+    work: impl Future<Output = Result<T>>,
+    killing: Arc<AtomicBool>,
+    mut reaped: watch::Receiver<bool>,
+) -> Result<Option<T>> {
+    select! {
+        biased;
+        res = work => match res {
+            Ok(val) => Ok(Some(val)),
+            Err(err) if is_cut(&err) && killing.load(Ordering::Acquire) => Ok(None),
+            Err(err) => Err(err),
+        },
+        Ok(_) = reaped.wait_for(|&done| done) => Ok(None),
+    }
 }
 
 pub(super) async fn run<'a>(
@@ -72,19 +105,55 @@ pub(super) async fn run<'a>(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(send.name.clone(), vec![None; send.count as usize]);
         let started = state.started;
+        let cancel = send.cancel.flatten();
+        let ends = send.ends.as_ref().and_then(Option::as_deref).unwrap_or(&[]);
+        let listed = Arc::new(Mutex::new(Vec::<(u32, ListedEnding)>::new()));
+        let to_gateway = send.to.is_none();
         for (number, (_, request)) in requests.into_iter().enumerate() {
-            let name = send.name.clone();
-            let ended = Arc::clone(state.open_ended);
+            let (name, ended, listed, ends) = (
+                send.name.clone(),
+                Arc::clone(state.open_ended),
+                Arc::clone(&listed),
+                ends.to_vec(),
+            );
+            let echoed = to_gateway.then(|| Arc::clone(state.open_echoed));
+            let track_listed = (to_gateway && !send.held).then(|| Arc::clone(state.open_listed));
+            let kill = state.kill.clone();
             state.open.spawn(async move {
-                held_open(name.clone(), number, request).await?;
-                let at = started.elapsed();
-                if let Some(slot) = ended
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_mut(&name)
-                    .and_then(|slots| slots.get_mut(number))
-                {
-                    *slot = Some(at);
+                let outcome = match kill {
+                    Some((killing, reaped)) => {
+                        until_killed(
+                            held_open(name.clone(), number, request, cancel, ends, echoed),
+                            killing,
+                            reaped,
+                        )
+                        .await
+                    }
+                    None => held_open(name.clone(), number, request, cancel, ends, echoed)
+                        .await
+                        .map(Some),
+                }?;
+                if let Some(outcome) = outcome {
+                    if let (true, Outcome::Listed(ending)) = (to_gateway, outcome) {
+                        listed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((number as u32, ending));
+                        if let Some(all) = track_listed {
+                            all.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((name.clone(), number as u32));
+                        }
+                    }
+                    let at = started.elapsed();
+                    if let Some(slot) = ended
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&name)
+                        .and_then(|slots| slots.get_mut(number))
+                    {
+                        *slot = Some(slot.map_or(at, |prev| prev.min(at)));
+                    }
                 }
                 Ok(())
             });
@@ -92,7 +161,28 @@ pub(super) async fn run<'a>(
         // Each request is counted when it arrives, and the step ends when all are; held requests
         // reach a worker when the gateway lets them, so no worker count is read behind them.
         if !send.held {
-            until_counted(bed, client, state.open, target, before, sent).await?;
+            let mut corr = OpenCorrelation {
+                send_name: &send.name,
+                receipts: &mut state.seen.receipts,
+                open_echoed: state.open_echoed,
+                listed: &listed,
+            };
+            let snap =
+                until_counted(bed, client, state.open, target, before, sent, &mut corr).await?;
+            if to_gateway {
+                let r = &state.seen.receipts;
+                let pre = snap
+                    .iter()
+                    .filter(|(n, e)| {
+                        e.pre_admission
+                            && r.correlation_of(&send.name, *n).is_ok_and(<[_]>::is_empty)
+                    })
+                    .count() as u64;
+                state
+                    .seen
+                    .open_admitted
+                    .insert(send.name.clone(), sent.saturating_sub(pre));
+            }
         }
     } else {
         let mut answers = if send.at_once.together() {
@@ -142,10 +232,15 @@ impl<'a> CountTarget<'a> {
         }
     }
 
+    #[cfg(test)]
     fn reached(self, before: (u64, u64), now: (u64, u64), sent: u64) -> bool {
+        self.reached_sides(before, now, (sent, sent))
+    }
+
+    fn reached_sides(self, before: (u64, u64), now: (u64, u64), needed: (u64, u64)) -> bool {
         match self {
-            Self::Worker(_) | Self::SingleFleet => now.0 >= before.0 + sent,
-            Self::PairFleet => now.0 >= before.0 + sent && now.1 >= before.1 + sent,
+            Self::Worker(_) | Self::SingleFleet => now.0 >= before.0 + needed.0,
+            Self::PairFleet => now.0 >= before.0 + needed.0 && now.1 >= before.1 + needed.1,
         }
     }
 
@@ -180,6 +275,52 @@ async fn counted(bed: &Bed, client: &Client, target: CountTarget<'_>) -> Result<
     Ok((primary, secondary))
 }
 
+fn timeout_target(target: CountTarget<'_>, needed: (u64, u64)) -> String {
+    match target {
+        CountTarget::PairFleet => {
+            format!("{} prefill and {} decode open requests", needed.0, needed.1)
+        }
+        CountTarget::Worker(_) | CountTarget::SingleFleet => {
+            format!("the {} open requests", needed.0)
+        }
+    }
+}
+
+fn needed_after_ended(
+    bed: &Bed,
+    send_name: &str,
+    target: CountTarget<'_>,
+    sent: u64,
+    ended: &[(u32, ListedEnding)],
+    receipts: &Receipts,
+) -> Result<(u64, u64)> {
+    let (mut p_skip, mut s_skip) = (0_u64, 0_u64);
+    for (n, _) in ended {
+        let got = receipts.correlation_of(send_name, *n).map_err(|why| {
+            anyhow!(
+                "`{send_name}`: cannot match ended open request {} to worker receipts: {why}",
+                n + 1
+            )
+        })?;
+        let on = |role| {
+            got.iter().any(|r| {
+                bed.workers
+                    .iter()
+                    .any(|w| w.name == r.worker && w.role() == role)
+            })
+        };
+        match target {
+            CountTarget::SingleFleet if got.is_empty() => p_skip += 1,
+            CountTarget::PairFleet => {
+                p_skip += u64::from(!on(Role::Prefill));
+                s_skip += u64::from(!on(Role::Decode));
+            }
+            CountTarget::Worker(_) | CountTarget::SingleFleet => {}
+        }
+    }
+    Ok((sent.saturating_sub(p_skip), sent.saturating_sub(s_skip)))
+}
+
 /// For a send to the gateway the count assumes each request reaches one worker per side, once, so
 /// the bed holds the gateway of such a cell to one attempt a request.
 async fn until_counted(
@@ -189,8 +330,10 @@ async fn until_counted(
     target: CountTarget<'_>,
     before: (u64, u64),
     sent: u64,
-) -> Result<()> {
+    corr: &mut OpenCorrelation<'_>,
+) -> Result<Vec<(u32, ListedEnding)>> {
     let deadline = Instant::now() + COUNT_TIMEOUT;
+    let mut last_needed = (sent, sent);
     let arrived = async {
         loop {
             // A failure read with the count fails the step, though the count was reached.
@@ -198,9 +341,24 @@ async fn until_counted(
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
+            let snap = corr
+                .listed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let needed = if snap.is_empty() {
+                (sent, sent)
+            } else {
+                rebind_open_echoed(corr.open_echoed, corr.receipts);
+                let (records, collected) = beside_open(open, bed.collect_receipts(client)).await?;
+                collected?;
+                corr.receipts.ingest(records);
+                needed_after_ended(bed, corr.send_name, target, sent, &snap, corr.receipts)?
+            };
+            last_needed = needed;
             // A count read after the step's time does not end the wait.
-            if target.reached(before, count, sent) && Instant::now() < deadline {
-                return Ok::<(), anyhow::Error>(());
+            if target.reached_sides(before, count, needed) && Instant::now() < deadline {
+                return Ok::<Vec<(u32, ListedEnding)>, anyhow::Error>(snap);
             }
             bed.all_alive()?;
             beside_open(open, sleep(POLL)).await?;
@@ -209,10 +367,11 @@ async fn until_counted(
     match timeout(COUNT_TIMEOUT, arrived).await {
         Ok(arrived) => arrived,
         Err(_) => bail!(
-            "within {} s {} did not count the {sent} open requests of the step: a worker counts \
+            "within {} s {} did not count {} of the step: a worker counts \
              generation requests alone, and one that the gateway holds back reaches none",
             COUNT_TIMEOUT.as_secs(),
-            target.describe()
+            target.describe(),
+            timeout_target(target, last_needed)
         ),
     }
 }
@@ -262,6 +421,8 @@ fn requests(
         .is_none()
         .then(|| crate::cell::selected_request_id_header(send, id_headers))
         .flatten();
+    let selects_x_request_id =
+        send.to.is_none() && crate::cell::selects_request_id_header(send, id_headers);
     let requests = (0..send.count)
         .map(|number| {
             let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
@@ -275,13 +436,14 @@ fn requests(
                 filled_id.as_deref(),
                 rid,
             );
+            if !selects_x_request_id {
+                receipts.set_x_request_id_selected(&send.name, number, false);
+            }
             if let Some(via) = via.as_deref() {
                 receipts.set_via(&send.name, number, Some(via));
             }
             let selected = match selected_id {
-                Some(crate::cell::SelectedRequestId::Known { name, value })
-                    if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
-                {
+                Some(crate::cell::SelectedRequestId::Known { value, .. }) => {
                     Some(fill(value, Some(number), bed))
                 }
                 Some(crate::cell::SelectedRequestId::Transport(name)) => {
@@ -290,8 +452,9 @@ fn requests(
                 _ => None,
             };
             if let Some(selected) = selected {
-                if crate::receipts::is_acceptable_inbound_id(&selected) {
-                    receipts.rebind(&send.name, number, &selected);
+                let selected = selected.trim_matches([' ', '\t']);
+                if is_acceptable_inbound_id(selected) {
+                    receipts.rebind(&send.name, number, selected);
                 }
             }
             let request = if typed {

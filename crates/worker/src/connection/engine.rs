@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -28,6 +28,7 @@ impl GrpcSendPolicy for PoolTlsPolicyGuard {
 }
 
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
+pub(crate) type ConnectionSlot = Weak<ArcSwap<ConnectionCell>>;
 
 /// A stream of batches carrying an engine's load records, from a remote RPC or a native engine's
 /// cached reports.
@@ -56,6 +57,14 @@ impl EngineConnectionCache {
 
     pub(crate) fn adopt(&self, previous: &Self) {
         self.slot.store(previous.slot.load_full());
+    }
+
+    pub(crate) fn slot_weak(&self) -> ConnectionSlot {
+        Arc::downgrade(&self.slot.load_full())
+    }
+
+    pub(crate) fn slot_ptr_eq(&self, other: &ConnectionSlot) -> bool {
+        std::ptr::eq(Arc::as_ptr(&*self.slot.load()), other.as_ptr())
     }
 
     /// Retire only the cell the probe found dead. A later generation may
@@ -253,6 +262,11 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
     /// Dial the gRPC address `base_url` once and ask the server there nothing, with `timeout` as
     /// the bound of the connect.
     async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String>;
+
+    /// Whether this connector is configured to dial `grpcs://` endpoints over TLS.
+    fn supports_tls(&self) -> bool {
+        false
+    }
 
     /// Asked at an HTTP worker's first load poll and kept for its life, `None` included; a late ask
     /// is dropped at the poll's deadline, so it must be safe to cancel.

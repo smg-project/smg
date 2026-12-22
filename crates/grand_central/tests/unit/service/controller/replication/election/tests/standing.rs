@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::logs::CapturedLogs;
 
 struct Away {
     lease: MemoryLease,
@@ -315,41 +316,44 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
         ..LeaseRecord::default()
     };
     let store = Losable::default();
-    let holder = Elector::new(Box::new(store.clone()), "a@127.0.0.1:1", brisk())
+    store.put(&LeaseRecord {
+        term: 8,
+        ..LeaseRecord::default()
+    });
+    let mut elector = Elector::new(Box::new(store.clone()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
-    let fence = holder.fence();
-    let (standing, stood) = watch::channel(ElectionObservation::default());
-    let looping = looping(holder, standing);
-    until("the first lead", || {
-        fence.leader_term(Instant::now()) == Some(1)
-    });
-    store.fail_writes(true);
-    looping
-        .stop
-        .send(Word::StepDown(None))
-        .expect("the loop runs");
-    until("the failed release", || {
-        looping.said("the release failed and is tried again")
-    });
-    // Queue both changes together so the retry that reads term 9 gets the scripted write.
-    // It bypasses failure mode and forces a reread of the restored holder at term 7.
-    store.ahead([
-        Ahead::Read(Some(held("z@127.0.0.1:9", 9))),
-        Ahead::Write(held("y@127.0.0.1:7", 7)),
-    ]);
-    until("the step that read both", || stood.borrow().term == 9);
+    let now = Instant::now();
     assert_eq!(
-        *stood.borrow(),
-        ElectionObservation {
-            holder: String::new(),
-            term: 9,
-            looked: true,
-            takeovers: [0; 2],
-        }
+        elector.tick(now).expect("the first take"),
+        TickOutcome::Acquired { term: 9 }
     );
-    until("the line of the fallen term", || looping.said(FALLEN));
-    let (fallen, text) = looping.stopped_with(FALLEN);
-    assert_eq!(fallen, 1, "{text}");
+    store.fail_writes(true);
+    elector
+        .step_down(None, now)
+        .expect_err("the initial release fails");
+    // Bypass failure mode on the retry write to force a reread of the restored holder at term 7.
+    store.ahead([Ahead::Write(held("y@127.0.0.1:7", 7))]);
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let (words, heard) = mpsc::channel();
+    words.send(Word::Stop).expect("the stop is queued");
+    let logs = CapturedLogs::start();
+    let seen = run_loop(
+        &mut elector,
+        &Arc::new(MemoryStore::new()),
+        &standing,
+        &heard,
+        &StepFailures::default(),
+    );
+    let text = logs.text();
+    let expected = ElectionObservation {
+        holder: String::new(),
+        term: 9,
+        looked: true,
+        takeovers: [0; 2],
+    };
+    assert_eq!(seen, expected, "{text}");
+    assert_eq!(*stood.borrow(), expected, "{text}");
+    assert_eq!(lines_with(&text, FALLEN), 1, "{text}");
 }
 
 #[test]

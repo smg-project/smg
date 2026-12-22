@@ -1,8 +1,6 @@
 # Two models, two bindings. The code model's admission lets its one worker
 # carry one request and hold one more; the chat model's binding has none.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   rr:
     pick: round-robin

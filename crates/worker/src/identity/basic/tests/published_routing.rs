@@ -167,6 +167,29 @@ fn tripping_breaker_while_overloaded_moves_published_word() {
 }
 
 #[test]
+fn circuit_breaker_state_clears_open_bit_when_overloaded_and_updates_summary() {
+    let worker = test_worker("http://worker:8000");
+    let rt = worker.runtime_state().expect("basic worker runtime");
+    worker.set_status(WorkerStatus::Ready);
+    let summary = summary_of(&[Arc::clone(&worker)]);
+    assert!(worker.set_overloaded(true));
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(rt.published_routing(), PublishedRouting::Unavailable);
+    assert!(!summary.try_snapshot().expect("quiescent").all_overloaded());
+
+    let before = published_word();
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert_eq!(rt.published_routing(), PublishedRouting::Overloaded);
+    assert!(published_word() > before);
+    assert_matches_scan(&summary, &[Arc::clone(&worker)]);
+    assert!(summary.try_snapshot().expect("quiescent").all_overloaded());
+    assert_eq!(
+        assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
+        CircuitState::HalfOpen
+    );
+}
+
+#[test]
 fn published_routing_tracks_overload_unavailability_and_breaker_moves() {
     let worker = test_worker("http://worker:8000");
     let rt = worker.runtime_state().expect("basic worker runtime");
@@ -1039,6 +1062,152 @@ fn by_worker_type_builds_one_summary_a_part() {
     let lens = [regulars, prefills].map(|part| part.map(|summary| summary.len()));
     assert_eq!(lens, [Some(2), Some(1)]);
     assert_eq!(attached(&decode), 0);
+}
+
+#[test]
+fn all_available_in_rejects_post_load_writer_race() {
+    for pause_point in [
+        HOOK_AFTER_MARK_IN_FLIGHT,
+        HOOK_MID_COUNT_MOVE,
+        HOOK_AFTER_COUNT_MOVE,
+    ] {
+        let worker = test_worker("http://aa-race-solo:8000");
+        worker.set_status(WorkerStatus::Ready);
+        let summary = summary_of(&[Arc::clone(&worker)]);
+
+        let start = Arc::new(Signal::default());
+        let entered = Arc::new(Signal::default());
+        let release = Arc::new(Signal::default());
+
+        let available = thread::scope(|scope| {
+            let _start_drop = FireOnDrop(Arc::clone(&start));
+            let _release_drop = FireOnDrop(Arc::clone(&release));
+            let worker_w = Arc::clone(&worker);
+            let start_w = Arc::clone(&start);
+            let entered_w = Arc::clone(&entered);
+            let release_w = Arc::clone(&release);
+            let writer = scope.spawn(move || {
+                let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+                let _hook = set_hook(move |point| {
+                    if point == pause_point {
+                        entered_w.fire();
+                        release_w.wait();
+                    }
+                });
+                start_w.wait();
+                let _ = worker_w.set_overloaded(true);
+            });
+
+            let start_r = Arc::clone(&start);
+            let entered_r = Arc::clone(&entered);
+            let _reader_hook = set_hook(move |point| {
+                if point == HOOK_AFTER_POOL_0 {
+                    start_r.fire();
+                    entered_r.wait();
+                }
+            });
+            let res = summary.all_available();
+            release.fire();
+            writer.join().expect("writer finished");
+            res
+        });
+        assert!(
+            !available,
+            "all_available accepted raced read at pause point {pause_point}"
+        );
+    }
+
+    let prefill = test_worker("http://aa-race-p:8000");
+    let decode = test_worker("http://aa-race-d:8000");
+    let encode = test_worker("http://aa-race-e:8000");
+    for w in [&prefill, &decode, &encode] {
+        w.set_status(WorkerStatus::Ready);
+    }
+    let _ = decode.set_overloaded(true);
+    let p_sum = summary_of(&[Arc::clone(&prefill)]);
+    let d_sum = summary_of(&[Arc::clone(&decode)]);
+    let e_sum = summary_of(&[Arc::clone(&encode)]);
+
+    let start = Arc::new(Signal::default());
+    let entered = Arc::new(Signal::default());
+    let release = Arc::new(Signal::default());
+    let pair_ok = thread::scope(|scope| {
+        let _start_drop = FireOnDrop(Arc::clone(&start));
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let prefill_w = Arc::clone(&prefill);
+        let start_w = Arc::clone(&start);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let writer = scope.spawn(move || {
+            let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+            let _hook = set_hook(move |point| {
+                if point == HOOK_AFTER_COUNT_MOVE {
+                    entered_w.fire();
+                    release_w.wait();
+                }
+            });
+            start_w.wait();
+            prefill_w.set_status(WorkerStatus::NotReady);
+        });
+        let decode_r = Arc::clone(&decode);
+        let start_r = Arc::clone(&start);
+        let entered_r = Arc::clone(&entered);
+        let _reader_hook = set_hook(move |point| {
+            if point == HOOK_AFTER_POOL_0 {
+                start_r.fire();
+                entered_r.wait();
+                let _ = decode_r.set_overloaded(false);
+            }
+        });
+        let res = PoolRoutingSummary::all_available_in([&*p_sum, &*d_sum]);
+        release.fire();
+        writer.join().expect("writer finished");
+        res
+    });
+    assert!(!pair_ok, "all_available_in pair accepted impossible state");
+
+    prefill.set_status(WorkerStatus::Ready);
+    let _ = encode.set_overloaded(true);
+    let start = Arc::new(Signal::default());
+    let entered = Arc::new(Signal::default());
+    let release = Arc::new(Signal::default());
+    let triple_ok = thread::scope(|scope| {
+        let _start_drop = FireOnDrop(Arc::clone(&start));
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let decode_w = Arc::clone(&decode);
+        let start_w = Arc::clone(&start);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let writer = scope.spawn(move || {
+            let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+            let _hook = set_hook(move |point| {
+                if point == HOOK_AFTER_COUNT_MOVE {
+                    entered_w.fire();
+                    release_w.wait();
+                }
+            });
+            start_w.wait();
+            decode_w.set_status(WorkerStatus::NotReady);
+        });
+        let encode_r = Arc::clone(&encode);
+        let start_r = Arc::clone(&start);
+        let entered_r = Arc::clone(&entered);
+        let _reader_hook = set_hook(move |point| {
+            if point == HOOK_AFTER_POOL_1 {
+                start_r.fire();
+                entered_r.wait();
+                let _ = encode_r.set_overloaded(false);
+            }
+        });
+        let res = PoolRoutingSummary::all_available_in([&*p_sum, &*d_sum, &*e_sum]);
+        release.fire();
+        writer.join().expect("writer finished");
+        res
+    });
+    assert!(
+        !triple_ok,
+        "all_available_in triple accepted impossible state"
+    );
 }
 
 #[test]

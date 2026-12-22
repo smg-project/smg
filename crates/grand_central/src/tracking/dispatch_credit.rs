@@ -15,11 +15,13 @@ use parking_lot::Mutex;
 #[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
-use crate::tracking::rank_credit::{RankCredit, RankSend};
+use crate::tracking::rank_credit::RankSend;
+#[cfg(all(test, feature = "in-process"))]
+use crate::tracking::rank_credit::SentCredit;
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit},
+        rank_credit::{Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize},
         Lease, Membership, Side,
     },
 };
@@ -52,12 +54,15 @@ pub struct DispatchCredit {
     follows: OnceLock<Arc<DispatchCredit>>,
     /// `u64::MAX` where the profile sets no time limit: no clock reaches a cutoff that far back.
     ttl_micros: u64,
-    report_delay_micros: u64,
+    pub(crate) report_delay_micros: u64,
     limited: bool,
     floor: u32,
     /// The settings as the document writes them: a later profile of the document under equal ones
     /// reads this count, and a later document's count under them takes its entries over.
     pub(crate) settings: SentSettings,
+    /// Set once at profile build before `keep_from`; read per generation by `Engine`.
+    #[cfg(feature = "in-process")]
+    counts_ended: OnceLock<()>,
     /// The first generation whose leases' ends the count takes ([`Self::send_ended`]): zero for a
     /// count that took the end of every send it holds ([`Self::ends_from`] moves it).
     #[cfg(feature = "in-process")]
@@ -80,6 +85,8 @@ impl DispatchCredit {
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
             floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
             settings,
+            #[cfg(feature = "in-process")]
+            counts_ended: OnceLock::new(),
             #[cfg(feature = "in-process")]
             ends_since: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -116,6 +123,51 @@ impl DispatchCredit {
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
         let set = self.follows.set(Arc::clone(leader));
         debug_assert!(set.is_ok(), "a count follows one count");
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn count_ended(&self) {
+        debug_assert!(
+            self.follows.get().is_none(),
+            "marked before the count follows"
+        );
+        self.counts_ended.get_or_init(|| ());
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn counts_ended(&self) -> bool {
+        self.counts_ended.get().is_some()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn reported(
+        &self,
+        rank: (WorkerId, u16),
+        publication: u64,
+        sampled: impl FnOnce() -> u64,
+        delay: (u64, u64),
+        told_micros: u64,
+    ) {
+        if let Some(row) = self.credits().tally.load().get(&rank) {
+            row.count_behind(publication, sampled, delay, told_micros);
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn completed(
+        &self,
+        rank: (WorkerId, u16),
+        (sent, ended): (u64, u64),
+        delay: (u64, u64),
+        latest: Option<(u64, u64)>,
+        sampled: impl FnOnce() -> u64,
+    ) {
+        if let Some(row) = self.credits().tally.load().get(&rank) {
+            if let Some((publication, told)) = latest {
+                row.count_behind(publication, sampled, delay, told);
+            }
+            row.completed(sent, ended);
+        }
     }
 
     /// The count whose entries this one reads and writes: the count it
@@ -444,6 +496,23 @@ impl DispatchCredit {
         }
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying_live(
+        &self,
+        (id, first, ranks): (WorkerId, u16, u16),
+        at: Option<u64>,
+    ) -> Option<(f64, f64, bool)> {
+        let max = at.map_or(u64::MAX, |at| at.saturating_sub(self.report_delay_micros));
+        let tally = self.credits().tally.load();
+        let (mut reqs, mut toks, mut saw) = (0.0, 0.0, false);
+        for rank in first..first.saturating_add(ranks) {
+            if let Some(row) = tally.get(&(id, rank)) {
+                let (r, t) = row.flying_live(max)?;
+                (reqs, toks, saw) = (reqs + f64::from(r), toks + t as f64, true);
+            }
+        }
+        Some((reqs, toks, saw))
+    }
     #[inline(always)]
     pub(crate) fn limited(&self) -> bool {
         self.limited
@@ -591,7 +660,10 @@ pub(crate) struct UnlimitedPass<'a> {
 /// [`UnlimitedPass::rows`]). The count of sends of no stated size may differ by a send that lands
 /// between the reads.
 pub(crate) trait ReportedSends {
+    #[cfg(all(test, feature = "in-process"))]
     fn reported(&self, row: &Candidate) -> SentCredit;
+
+    fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)>;
 }
 
 impl DispatchCreditPass<'_> {
@@ -621,6 +693,7 @@ struct RowReads<'a, T> {
 }
 
 impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
+    #[cfg(all(test, feature = "in-process"))]
     #[inline(always)]
     fn reported(&self, row: &Candidate) -> SentCredit {
         debug_assert!(row.load.is_some(), "the row holds a report");
@@ -629,6 +702,12 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
             .map_or_else(SentCredit::default, |since| {
                 since.sent_through((self.through)(row.load_sampled_at_micros))
             })
+    }
+
+    #[inline(always)]
+    fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
+        let since = self.ranks.get(&(row.id, row.dp_rank))?;
+        Some((since, (self.through)(row.load_sampled_at_micros)))
     }
 }
 

@@ -144,9 +144,9 @@ commands_of() {
             # The Gateway API crate without its Kubernetes controller: the pure compiler and matcher.
             echo "-p smg-gateway-api --no-default-features" ;;
         engine)
-            # `engine-port` is on for the cases of the client crate's engine port: no package of the shard
-            # asks for it, so nothing else would turn it on.
-            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port" ;;
+            # `engine-port` is on for the cases of the client crate's engine port and `test-util` for
+            # `in_memory_transport`: no package of the shard asks for them, so nothing else would turn them on.
+            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util" ;;
         kv)
             # The example controller rides the Grand Central crate's invocation: it asks for the crate's
             # `controller` feature, which this line turns on already, so nothing is built twice.
@@ -250,6 +250,9 @@ lint() {
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
             (set -x; cargo clippy -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
+            # The Grand Central crate's `follower` feature is what the gateway builds the crate with:
+            # no controller, and every target lints clean under it.
+            (set -x; cargo clippy -p smg-grand-central --no-default-features --features follower --all-targets -- -D warnings)
             (set -x; cargo check --manifest-path bindings/python/Cargo.toml) ;;
         *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, self-hosted, anthropic-only, default-build)" >&2; exit 2 ;;
     esac

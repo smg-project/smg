@@ -19,6 +19,8 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
+#[cfg(feature = "in-process")]
+use crate::policies::cache_aware::DEFAULT_THRESHOLD;
 use crate::{
     document::spec::{Assignment, Needs},
     engine::{
@@ -32,8 +34,8 @@ use crate::{
         masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
-            PoolFacts, RequestFacts, Session, WorkerId,
+            mean_in_flight, AffinityRows, Candidate, Constraints, Phase, PoolFacts, RequestFacts,
+            Session, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -96,8 +98,12 @@ use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
+#[cfg(all(test, feature = "in-process"))]
+pub(crate) use pair::DecodeTurn;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::{prefill_row, FollowsBy};
+pub(crate) use pair::{
+    prefill_row, DecodeOrigin, FollowsBy, KeptTurn, LeftTurn, Lent, PairTurns, PrefillOrigin,
+};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
@@ -391,6 +397,10 @@ pub trait Scorer: Lifecycle + Debug {
     /// The warm-up ruling this stage applies, where it applies one: what a host that names a pool's
     /// warming rows enters ([`WarmUpRule::list_warming_rows`]).
     fn warm_up_rule(&self) -> Option<WarmUpRule> {
+        None
+    }
+
+    fn match_threshold(&self) -> Option<f32> {
         None
     }
 
@@ -964,16 +974,58 @@ pub(crate) fn contained(f: impl FnOnce()) {
 const RELEASE_DEPTH: usize = 4;
 
 /// A payload's own destructor can panic, so the drop runs under a catch; only a payload past
-/// [`RELEASE_DEPTH`] is forgotten.
+/// [`RELEASE_DEPTH`] is forgotten. Nested releases inside a payload's destructor share this
+/// thread's depth and aggregate budget (`RELEASE_DEPTH - 1` nested drops per outermost release or
+/// drain), so re-entrant destructors across many workers cannot fan out exponentially.
 #[cold]
 #[inline(never)]
 pub(crate) fn release(payload: Box<dyn Any + Send>) {
-    let mut next = Some(payload);
-    for _ in 0..RELEASE_DEPTH {
-        let Some(payload) = next.take() else { return };
-        next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
+    release_all(std::iter::once(payload));
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn release_all(payloads: impl IntoIterator<Item = Box<dyn Any + Send>>) {
+    thread_local! {
+        static ACTIVE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     }
-    std::mem::forget(next);
+    struct Restore(usize, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = ACTIVE.try_with(|s| {
+                s.set(if self.1 { (0, 0) } else { (self.0, s.get().1) });
+            });
+        }
+    }
+    let Ok(entry) = ACTIVE.try_with(|s| s.get().0) else {
+        payloads.into_iter().for_each(std::mem::forget);
+        return;
+    };
+    let outer = entry == 0;
+    let _outer = Restore(entry, outer);
+    for payload in payloads {
+        let mut next = Some(payload);
+        let mut nested = !outer;
+        while let Some(payload) = next.take() {
+            let Ok((depth, used)) = ACTIVE.try_with(std::cell::Cell::get) else {
+                std::mem::forget(payload);
+                break;
+            };
+            let next_used = if nested {
+                if used >= RELEASE_DEPTH - 1 {
+                    std::mem::forget(payload);
+                    break;
+                }
+                used + 1
+            } else {
+                used
+            };
+            let _step = Restore(depth, false);
+            let _ = ACTIVE.try_with(|s| s.set((depth + 1, next_used)));
+            next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
+            nested = true;
+        }
+    }
 }
 
 /// Per-decision scratch the framework owns; kept by the host per thread so a decision allocates
@@ -996,6 +1048,10 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
+    /// The last pair's prefill set key, `0` when none. [`Self::prefill_turn`] reads no other
+    /// source, so a decision that sets `single.turned` sets this key too.
+    #[cfg(feature = "in-process")]
+    prefill_key: u32,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -1079,6 +1135,12 @@ struct Buffers {
     #[cfg(feature = "in-process")]
     fallback_reported: bool,
     exclusions: Exclusions,
+    #[cfg(feature = "in-process")]
+    turned: Option<u16>,
+    #[cfg(feature = "in-process")]
+    partners: u32,
+    #[cfg(feature = "in-process")]
+    kept_turn: Option<u32>,
 }
 
 #[cfg(feature = "in-process")]
@@ -1372,6 +1434,45 @@ impl Buffers {
         self.kept.truncate(rows);
     }
 
+    #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the profile, index, request/pool facts, rows, kept position, and lifted veto"
+    )]
+    fn keep_place<const TRACED: bool>(
+        &mut self,
+        profile: Planned<'_>,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: &[Candidate],
+        place: u32,
+        lifted: LiftedVeto,
+    ) -> Option<Decision> {
+        let turn = if self.kept.get(place as usize) == Some(&place) {
+            place as usize
+        } else {
+            self.kept.binary_search(&place).ok()?
+        };
+        if !profile.scorers.is_empty() {
+            self.combine(profile, facts, rows);
+        } else if TRACED {
+            self.score_alike();
+        }
+        let mut targets = Targets::new();
+        push_turn(rows, &self.kept, turn, &mut targets);
+        let mut trace = if TRACED {
+            trace_of(index, facts, pool, rows, &self.kept, self.traced())
+        } else {
+            Trace::default()
+        };
+        trace.lifted = lifted;
+        Some(Decision::Pick(Pick {
+            targets,
+            trace,
+            session_verdict: SessionVerdict::None,
+        }))
+    }
     #[inline(always)]
     fn own_by<S: Scorer + ?Sized>(
         &mut self,
@@ -1583,9 +1684,8 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: LoadReportCutoff,
     ) -> (f32, bool) {
-        join_named(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_named(facts, named, candidates, keep, &mut self.kept)
     }
 
     #[inline(always)]
@@ -1595,9 +1695,8 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: LoadReportCutoff,
     ) -> Option<(f32, bool)> {
-        join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_or_none(facts, named, candidates, keep, &mut self.kept)
     }
 
     #[inline(always)]
@@ -1884,6 +1983,50 @@ impl Scratch {
     pub(crate) fn turnless(&mut self, sides: [bool; 2]) {
         self.single.turnless = sides[0];
         self.decode.turnless = sides[1];
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn prefill_turn(&self) -> Option<PrefillOrigin> {
+        let (profile, set_key) = (self.single.turned?, self.prefill_key);
+        (set_key != 0).then_some(PrefillOrigin { profile, set_key })
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn decode_turn(&self) -> Option<DecodeOrigin> {
+        self.decode.turned.map(|profile| DecodeOrigin {
+            profile,
+            among_first: self.among_first,
+        })
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn set_decode_turn(&mut self, turn: Option<DecodeOrigin>) {
+        self.decode.turned = turn.map(|origin| {
+            self.among_first = origin.among_first;
+            origin.profile
+        });
+        if turn.is_none() {
+            (self.single.partners, self.decode.partners) = (0, 0);
+            (self.single.turned, self.prefill_key) = (None, 0);
+            (self.single.kept_turn, self.decode.kept_turn) = (None, None);
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn pair_turns(&self) -> PairTurns {
+        (self.prefill_turn(), self.decode_turn())
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn set_pair_turns(&mut self, (prefill, decode): PairTurns) {
+        self.set_decode_turn(decode);
+        self.single.turned = prefill.map(|o| o.profile);
+        self.prefill_key = prefill.map_or(0, |o| o.set_key);
     }
 
     /// Whether the last decision of a pair made with this scratch kept a
@@ -3042,6 +3185,11 @@ fn run_pair_side(
     turns: bool,
     room: &mut Decision,
 ) {
+    #[cfg(feature = "in-process")]
+    if !cx.excluded.is_empty() {
+        let (side, asked) = ((profile, index), (facts, pool, cx));
+        return pair::side_asked_again::<true>(side, asked, set, buf, turns, None, room);
+    }
     run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, turns, room);
 }
 
@@ -3058,9 +3206,30 @@ fn run_profile_joined(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     turns: bool,
+    #[cfg(feature = "in-process")] partners: (&PairPools<'_>, u32, bool),
     room: &mut Decision,
 ) {
+    #[cfg(feature = "in-process")]
+    if cx.excluded.is_empty() {
+        run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
+    } else {
+        pair::side_asked_again::<false>(
+            (profile, index),
+            (facts, pool, cx),
+            set,
+            buf,
+            turns,
+            Some(partners),
+            room,
+        );
+    }
+    #[cfg(not(feature = "in-process"))]
     run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
+    #[cfg(feature = "in-process")]
+    if !buf.turnless && matches!(room, Decision::Pick(p) if p.trace.lifted != LiftedVeto::Liveness)
+    {
+        buf.turned = Some(index);
+    }
 }
 
 #[inline(always)]
@@ -3455,7 +3624,7 @@ fn with_lent<'f>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "a side's run, beside what its shadow is lent"
+    reason = "a side's inputs, its optional kept decode, and its shadow ring lender"
 )]
 fn run_side_lent<'l>(
     profile: Planned<'_>,
@@ -3466,6 +3635,7 @@ fn run_side_lent<'l>(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
+    kept: Option<u32>,
     ahead: bool,
     lent: &dyn Fn() -> Option<(&'l dyn LentRing, &'l [u64])>,
 ) -> Decision {
@@ -3481,6 +3651,19 @@ fn run_side_lent<'l>(
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
+    #[cfg(feature = "in-process")]
+    if let Some(at) = kept {
+        let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
+        if lifted != LiftedVeto::Liveness {
+            if let Some(pick) =
+                buf.keep_place::<true>(profile, index, facts, pool, candidates, at, lifted)
+            {
+                return pick;
+            }
+        }
+    }
+    #[cfg(not(feature = "in-process"))]
+    let _ = kept;
     if let Some(emptied_by) = emptied {
         return single_emptied(
             profile, index, facts, pool, candidates, emptied_by, buf, first,
@@ -3585,9 +3768,7 @@ fn run_whole_first(
     buf: &mut Buffers,
 ) -> Decision {
     let at = usize::from(index);
-    let by_rank = engine.marks[at].ranked()
-        && engine.orders[at].fronts != 0
-        && reports_stand(engine, facts, pool, set.candidates, cx);
+    let by_rank = engine.marks[at].ranked() && engine.orders[at].fronts != 0 && pool.reported;
     whole_pass(engine, index, facts, pool, set, cx, buf, by_rank)
 }
 
@@ -3808,7 +3989,6 @@ fn drawn_spill_load(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
-    cutoff: LoadReportCutoff,
     has_holders: bool,
 ) -> (f32, bool) {
     if !has_holders {
@@ -3820,7 +4000,7 @@ fn drawn_spill_load(
         let row = &candidates[i as usize];
         let local = facts.in_flight(row);
         sum += u64::from(local);
-        idle |= !idle && local == 0 && cutoff.load(row).is_some_and(|load| load.queue_idle());
+        idle |= !idle && local == 0 && row.load.as_ref().is_some_and(|load| load.queue_idle());
     }
     (sum as f32 / kept.len().max(1) as f32, idle)
 }
@@ -3831,9 +4011,8 @@ fn join_named(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: LoadReportCutoff,
 ) -> (f32, bool) {
-    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
@@ -3849,9 +4028,8 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: LoadReportCutoff,
 ) -> Option<(f32, bool)> {
-    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
@@ -3915,10 +4093,6 @@ fn taken_up(
     (again && left.of == DrawOf::of(profile, facts, fixed)).then_some(left)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the draw's inputs and buffers plus the cutoff shared with the scorers"
-)]
 #[inline(never)]
 fn order_joined<const AGAIN: bool>(
     profile: Planned<'_>,
@@ -3928,15 +4102,14 @@ fn order_joined<const AGAIN: bool>(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     buf: &mut Buffers,
     out: &mut Targets,
-    cutoff: LoadReportCutoff,
 ) {
     let (mean, drawn_idle_peer) = if AGAIN {
-        let Some(loads) = buf.join_or_none(after, &named, candidates, keep, cutoff) else {
+        let Some(loads) = buf.join_or_none(after, &named, candidates, keep) else {
             return;
         };
         loads
     } else {
-        buf.join_named(after, &named, candidates, keep, cutoff)
+        buf.join_named(after, &named, candidates, keep)
     };
     let joined = RequestFacts {
         named: Some(AffinityRows {
@@ -4106,11 +4279,6 @@ fn run_drawn(
                     &mut keep,
                     buf,
                     &mut targets,
-                    engine
-                        .max_report_age_ms
-                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
-                            LoadReportCutoff::new(after.now_micros, ms)
-                        }),
                 );
             }
             _ => {
@@ -4398,6 +4566,79 @@ fn mark_kept_rows(written: &mut Vec<u32>, kept: &[u32]) {
 #[cfg(feature = "in-process")]
 #[cold]
 #[inline(never)]
+fn write_named_marked(
+    named: AffinityRows<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    buf: &mut Buffers,
+) {
+    mark_kept_rows(&mut buf.before_soft, &buf.kept);
+    let holders = named.holders.iter().map(|holder| holder.row);
+    for place in holders.chain(named.warming.iter().copied()) {
+        let at = place as usize;
+        let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+            continue;
+        };
+        if mark_row_fresh(&mut buf.before_soft, place) {
+            write(fixed, row);
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[inline(always)]
+fn write_named_plain(
+    named: AffinityRows<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    buf: &Buffers,
+) {
+    use std::cmp::Ordering;
+
+    for holder in named.holders {
+        let place = holder.row;
+        let at = place as usize;
+        let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+            continue;
+        };
+        if !buf.keeps(place) {
+            write(fixed, row);
+        }
+    }
+    if !named.warming.is_empty() {
+        let mut holders = named.holders;
+        for &place in named.warming {
+            let mut held = false;
+            while let Some((first, rest)) = holders.split_first() {
+                match first.row.cmp(&place) {
+                    Ordering::Less => holders = rest,
+                    Ordering::Equal => {
+                        holders = rest;
+                        held = true;
+                        break;
+                    }
+                    Ordering::Greater => break,
+                }
+            }
+            if held {
+                continue;
+            }
+            let at = place as usize;
+            let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+                continue;
+            };
+            if !buf.keeps(place) {
+                write(fixed, row);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
 fn write_unmarked(
     written: &mut [u32],
     fixed: &[Candidate],
@@ -4469,6 +4710,7 @@ fn run_drawn_written<const AGAIN: bool>(
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    debug_assert_named(facts, fixed);
     if draws_four_alike(engine, at, profile, facts, fixed.len()) {
         debug_assert!(
             !places::stated(cx),
@@ -4610,22 +4852,9 @@ fn run_drawn_written<const AGAIN: bool>(
         match after.named {
             Some(named) if profile.picker.joined_by_named() => {
                 if !buf.before_soft.is_empty() || (AGAIN && named.asks_again()) {
-                    mark_kept_rows(&mut buf.before_soft, &buf.kept);
-                }
-                let holders = named.holders.iter().map(|holder| holder.row);
-                for place in holders.chain(named.warming.iter().copied()) {
-                    let at = place as usize;
-                    let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
-                        continue;
-                    };
-                    if buf.before_soft.is_empty() {
-                        if buf.keeps(place) {
-                            continue;
-                        }
-                    } else if !mark_row_fresh(&mut buf.before_soft, place) {
-                        continue;
-                    }
-                    write(fixed, row);
+                    write_named_marked(named, fixed, rows, write, buf);
+                } else {
+                    write_named_plain(named, fixed, rows, write, buf);
                 }
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
                 order_joined::<AGAIN>(
@@ -4636,11 +4865,6 @@ fn run_drawn_written<const AGAIN: bool>(
                     &mut keep,
                     buf,
                     &mut targets,
-                    engine
-                        .max_report_age_ms
-                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
-                            LoadReportCutoff::new(after.now_micros, ms)
-                        }),
                 );
             }
             Some(named) if AGAIN && named.asks_again() => {
@@ -4725,59 +4949,91 @@ fn run_drawn_written<const AGAIN: bool>(
 }
 
 #[cfg(feature = "in-process")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
-)]
 #[inline(never)]
 fn pick_drawn_written(
     engine: &Engine,
     index: u16,
     facts: &mut RequestFacts<'_>,
-    pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    mut write: impl FnMut(&Candidate, &mut Candidate),
     buf: &mut Buffers,
-    targets: &mut Targets,
 ) -> Option<Target> {
+    use std::cmp::Ordering;
+
+    use crate::{
+        policies::power_of_two::{score_order, SMALL_POOL_BOUND},
+        stages::pickers::draw_kept,
+    };
+
+    const _: () = assert!(SMALL_POOL_BOUND == 1);
+
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    debug_assert_eq!(
+        profile.picker.name(),
+        "power-of-two",
+        "place_drawn serves power-of-two alone"
+    );
     #[cfg(debug_assertions)]
     for (row, fixed) in rows.iter_mut().zip(fixed) {
         *row = unwritten(fixed);
     }
-    buf.reserve_empty(fixed.len());
     let saved_seed = facts.seed;
-    let mut draw = Draw::new(saved_seed);
-    let cx = &Constraints::default();
-    let drew = {
-        let mut ask = |fixed: &Candidate| {
-            let Some(row) = rows.get_mut(fixed.position as usize) else {
-                return false;
-            };
-            write(fixed, row);
-            let row = &*row;
-            match tests {
-                Some(tests) => tests.keeps(facts, row, cx),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-            }
-        };
-        buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw)
+    let (mut draw, cx) = (Draw::new(saved_seed), &Constraints::default());
+    let mut ask = |f: &Candidate| {
+        rows.get_mut(f.position as usize).is_some_and(|r| {
+            write(f, r);
+            tests.map_or_else(
+                || profile.filters.iter().all(|s| s.keep(facts, r, cx)),
+                |t| t.keeps(facts, r, cx),
+            )
+        })
     };
-    if !drew {
-        return None;
+    let small = fixed.len() < DRAW_FROM;
+    let mut refused = if small {
+        DRAW_BOUND - SMALL_POOL_BOUND
+    } else {
+        0
+    };
+    let a = draw_kept(&mut draw, fixed, None, &mut ask, &mut refused)?;
+    let b = draw_kept(&mut draw, fixed, Some(a), &mut ask, &mut refused)?;
+    if !small {
+        facts.seed = draw.state();
     }
-    facts.seed = draw.state();
-    let band = buf.combine(engine.planned_at(index), facts, rows);
-    targets.clear();
-    profile
-        .picker
-        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, targets);
-    // Restore the entry seed so a `None` fallback starts from it.
+    let (kept, plan) = ([a as u32, b as u32], engine.planned_at(index));
+    let (scores, band) = match plan.scorers.as_slice() {
+        [only] if plan.sole_unit() => {
+            let mut out = [0.0f32; 2];
+            let sb = only.scorer.score(facts, rows, &kept, &mut out);
+            debug_assert!(bandless(only, sb));
+            let c = |v: f32| 0.0 + v.clamp(0.0, 1.0);
+            ([c(out[0]), c(out[1])], TieBand(c(sb.0)))
+        }
+        _ => {
+            buf.reserve_empty(2);
+            buf.kept.extend(kept);
+            let band = buf.combine(plan, facts, rows);
+            ([buf.scores()[0], buf.scores()[1]], band)
+        }
+    };
+    // Only the scorers read the advanced seed; the caller gets `facts` back unchanged.
     facts.seed = saved_seed;
-    targets.as_slice().first().copied()
+    let picked = match score_order(&scores, band, 0, 1) {
+        Ordering::Less => a,
+        Ordering::Greater => b,
+        Ordering::Equal => {
+            // A one-refusal small draw used two values, matching `Draw::new(saved_seed).skip(2)`.
+            let tie = if small {
+                draw.below(2)
+            } else {
+                draw.skip(2).below(2)
+            };
+            [a.min(b), a.max(b)][tie]
+        }
+    };
+    Some(target_of(&rows[picked]))
 }
 
 #[cfg(feature = "in-process")]
@@ -5419,6 +5675,9 @@ pub struct Engine {
     shadow_rings: bool,
     profile_needs: Vec<Needs>,
     named_by: Vec<NamedBy>,
+    /// Per profile, its match threshold if it reads affinity, else `-1.0`. Empty if none reads it.
+    #[cfg(feature = "in-process")]
+    selection_thresholds: Arc<[f32]>,
     rows_word: Vec<u16>,
     most_rows: u16,
     row_tests: Vec<Option<RowTests>>,
@@ -5471,7 +5730,6 @@ pub struct Engine {
     host_holds: bool,
     #[cfg(feature = "in-process")]
     asks_ring_by_request: bool,
-    max_report_age_ms: Option<u64>,
     keepers: Vec<StagePlace>,
     takers: Takers,
     pub(crate) sent_credits: Vec<Arc<DispatchCredit>>,
@@ -5487,6 +5745,8 @@ pub struct Engine {
     sent_born: Vec<u64>,
     #[cfg(feature = "in-process")]
     sent_under: Vec<SentSettings>,
+    #[cfg(feature = "in-process")]
+    sent_counts_ended: Vec<bool>,
     #[cfg(feature = "in-process")]
     heard_since: Vec<(StagePlace, u64)>,
     #[cfg(feature = "in-process")]
@@ -5632,9 +5892,13 @@ enum Tells {
     Whole = 0,
     Holding = 1,
     #[cfg(feature = "in-process")]
-    LoadLimits = 2,
+    Ended = 2,
     #[cfg(feature = "in-process")]
-    LoadLimitsHolding = 3,
+    EndedHolding = 3,
+    #[cfg(feature = "in-process")]
+    LoadLimits = 4,
+    #[cfg(feature = "in-process")]
+    LoadLimitsHolding = 5,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -6640,6 +6904,26 @@ impl Engine {
             .zip(&row_tests)
             .map(|(profile, &folded)| profile.named_by(folded))
             .collect();
+        #[cfg(feature = "in-process")]
+        let selection_thresholds: Arc<[f32]> = if profile_needs.iter().any(|own| own.affinity) {
+            profiles
+                .iter()
+                .zip(&profile_needs)
+                .map(|(profile, needs)| {
+                    if needs.affinity {
+                        profile
+                            .scorers
+                            .iter()
+                            .find_map(|stage| stage.scorer.match_threshold())
+                            .unwrap_or(DEFAULT_THRESHOLD)
+                    } else {
+                        -1.0
+                    }
+                })
+                .collect()
+        } else {
+            Arc::default()
+        };
         let keepers = StagePlace::keepers(&profiles);
         let own = if bindings.iter().any(|binding| binding.sessions.is_some()) {
             EventSet::NONE
@@ -6878,6 +7162,8 @@ impl Engine {
             most_rows: u16::from(profile_needs.iter().any(|own| own.affinity)),
             profile_needs,
             named_by,
+            #[cfg(feature = "in-process")]
+            selection_thresholds,
             row_tests,
             own_pickers,
             unasked,
@@ -6932,7 +7218,6 @@ impl Engine {
             host_holds: false,
             #[cfg(feature = "in-process")]
             asks_ring_by_request: false,
-            max_report_age_ms: None,
             keepers,
             takers,
             sent_credits: Vec::new(),
@@ -6948,6 +7233,8 @@ impl Engine {
             sent_born: Vec::new(),
             #[cfg(feature = "in-process")]
             sent_under: Vec::new(),
+            #[cfg(feature = "in-process")]
+            sent_counts_ended: Vec::new(),
             #[cfg(feature = "in-process")]
             heard_since: Vec::new(),
             #[cfg(feature = "in-process")]
@@ -7037,6 +7324,14 @@ impl Engine {
         self.sent_credits[at].settings
     }
 
+    #[cfg(feature = "controller")]
+    fn sent_counts_ended_at(&self, at: usize) -> bool {
+        self.sent_counts_ended
+            .get(at)
+            .copied()
+            .unwrap_or_else(|| self.sent_credits[at].counts_ended())
+    }
+
     #[cfg(feature = "in-process")]
     fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
         if !self.ends_sends() {
@@ -7085,6 +7380,11 @@ impl Engine {
         self.sent_born = vec![self.generation; self.sent_credits.len()];
         let own = self.sent_credits.iter().map(|count| count.settings);
         self.sent_under = own.collect();
+        self.sent_counts_ended = self
+            .sent_credits
+            .iter()
+            .map(|count| count.counts_ended())
+            .collect();
         let mut lone = Vec::new();
         let mut left: Vec<usize> = (0..standing.sent_credits.len()).collect();
         for count in 0..self.sent_credits.len() {
@@ -7228,6 +7528,8 @@ impl Engine {
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
+        let threshold =
+            |of: &Self, at: usize| of.selection_thresholds.get(at).copied().unwrap_or(-1.0);
         let listed = || {
             let mut lists = self.listed(at).zip(standing.listed(stood));
             lists.all(|(here, there)| here.eq(there))
@@ -7239,6 +7541,7 @@ impl Engine {
             && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
+            && threshold(self, at).to_bits() == threshold(standing, stood).to_bits()
             && self.row_tests[at] == standing.row_tests[stood]
             && self.plans[at].same_as(&standing.plans[stood])
             && self.head_places[at] == standing.head_places[stood]
@@ -7309,6 +7612,16 @@ impl Engine {
         );
         table.set_times(self.sessions.sweep_micros(), self.sessions.absence_micros());
         self.sessions = table;
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn share_sent_credits(&mut self, whole: &Self) {
+        self.sent_credits.clone_from(&whole.sent_credits);
+        self.sent_of.clone_from(&whole.sent_of);
+        self.sent_born.clone_from(&whole.sent_born);
+        self.sent_under.clone_from(&whole.sent_under);
+        self.sent_counts_ended.clone_from(&whole.sent_counts_ended);
+        self.count_sends();
     }
 
     /// A host says it only for a registration that is the same worker: its role, its models and its
@@ -7556,24 +7869,34 @@ impl Engine {
     pub(crate) fn count_sends(&mut self) {
         let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
         let holding = self.sent_credits.iter().any(credits);
-        let load_limits = self.admitted_reads_sends();
-        self.tells = match (load_limits, holding) {
-            (false, false) => Tells::Whole,
-            (false, true) => Tells::Holding,
-            #[cfg(feature = "in-process")]
-            (true, false) => Tells::LoadLimits,
-            #[cfg(feature = "in-process")]
-            (true, true) => Tells::LoadLimitsHolding,
-            #[cfg(not(feature = "in-process"))]
-            (true, holding) => {
-                if holding {
-                    Tells::Holding
-                } else {
-                    Tells::Whole
-                }
-            }
-        };
-        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !load_limits;
+        #[cfg(feature = "in-process")]
+        {
+            let ends = self.ends_sends();
+            let load_limits = self.admitted_reads_sends();
+            debug_assert!(
+                !load_limits || ends,
+                "a load limit that reads sends ends them"
+            );
+            self.tells = match (load_limits, ends, holding) {
+                (true, _, true) => Tells::LoadLimitsHolding,
+                (true, _, false) => Tells::LoadLimits,
+                (false, true, true) => Tells::EndedHolding,
+                (false, true, false) => Tells::Ended,
+                (false, false, true) => Tells::Holding,
+                (false, false, false) => Tells::Whole,
+            };
+            self.one_whole_count =
+                self.sent_credits.len() == 1 && !holding && !ends && !load_limits;
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            self.tells = if holding {
+                Tells::Holding
+            } else {
+                Tells::Whole
+            };
+            self.one_whole_count = self.sent_credits.len() == 1 && !holding;
+        }
     }
 
     fn with_sends(&self, hears: EventSet) -> EventSet {
@@ -7938,7 +8261,7 @@ impl Engine {
                     needs = own
                         .or(self.shadow_needs(binding, phase))
                         .or(session_needs(binding, phase))
-                        .or(self.asked_needs_at(at));
+                        .or(self.asked_needs_at(at, phase));
                     if entry.override_allowed {
                         needs = needs.or(every);
                     }
@@ -8287,6 +8610,23 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn profile_affinity_mask(&self) -> (u64, bool) {
+        let all = self.profile_needs.iter().all(|n| n.affinity);
+        let mask = self
+            .profile_needs
+            .iter()
+            .enumerate()
+            .take(64)
+            .fold(0u64, |m, (i, n)| m | (u64::from(n.affinity) << i));
+        (mask, all)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn selection_thresholds(&self) -> Arc<[f32]> {
+        Arc::clone(&self.selection_thresholds)
+    }
+
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn prefill_holders(&self, facts: &RequestFacts<'_>) -> PrefillHolders {
         if !self.needs_for_phase(Phase::Prefill).affinity {
@@ -8407,6 +8747,12 @@ impl Engine {
     #[inline]
     pub(crate) const fn some_hold_a_pair(&self) -> bool {
         self.some_hold_a_pair
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn some_take_turns(&self) -> bool {
+        self.some_take_turns
     }
 
     #[cfg(feature = "in-process")]
@@ -8798,31 +9144,23 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one pick's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
-    )]
     pub(crate) fn pick_drawn(
         &self,
         profile: AloneProfile,
         facts: &mut RequestFacts<'_>,
-        pool: &PoolFacts<'_>,
         fixed: &[Candidate],
         rows: &mut [Candidate],
-        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        write: impl FnMut(&Candidate, &mut Candidate),
         scratch: &mut Scratch,
-        targets: &mut Targets,
     ) -> Option<Target> {
         pick_drawn_written(
             self,
             profile.0,
             facts,
-            pool,
             fixed,
             rows,
             write,
             &mut scratch.single,
-            targets,
         )
     }
 
@@ -9283,7 +9621,7 @@ impl Engine {
                 {
                     return run_drawn(self, index, facts, pool, set, cx, buf);
                 }
-                if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
+                if marks.ranked() && pool.reported {
                     return run_ranked(self, index, facts, pool, set, cx, buf);
                 }
             }
@@ -9450,7 +9788,7 @@ impl Engine {
             {
                 return Some(run_drawn(self, index, facts, pool, set, cx, buf));
             }
-            if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
+            if marks.ranked() && pool.reported {
                 return Some(run_ranked(self, index, facts, pool, set, cx, buf));
             }
         }
@@ -9683,7 +10021,7 @@ impl Engine {
     ) -> Decision {
         if self.marks[usize::from(index)].ranked()
             && set.candidates.len() >= DRAW_FROM
-            && reports_stand(self, facts, pool, set.candidates, cx)
+            && pool.reported
         {
             return run_ranked(self, index, facts, pool, set, cx, buf);
         }
@@ -9792,7 +10130,7 @@ impl Engine {
                 let _pins = self.marks[usize::from(index)]
                     .session_affinity()
                     .then(|| SessionPinsGuard::enter(facts, pins));
-                if let Some(respilled) = self.respill(
+                if let Some(respilled) = self.respill::<true>(
                     profile, index, rule, placing, facts, pool, set, cx, buf, c.id,
                 ) {
                     return self.moved::<WRITE_SESSIONS, MOVES>(key, facts, respilled);
@@ -9831,7 +10169,7 @@ impl Engine {
         }
         let session_affinity = self.marks[usize::from(index)].session_affinity();
         let _pins = session_affinity.then(|| SessionPinsGuard::enter(facts, pins));
-        let mut decision = self.place(profile, index, placing, facts, pool, set, cx, buf);
+        let mut decision = self.place::<true>(profile, index, placing, facts, pool, set, cx, buf);
         if let Decision::Pick(pick) = &mut decision {
             if placing != Assignment::Delegate {
                 pick.targets.by_rule(rule.rule_placed);
@@ -9887,6 +10225,10 @@ impl Engine {
                         if let Some(i) = buf.kept_id(candidates, places, owner, sorted) {
                             let c = &candidates[i as usize];
                             if owner != first {
+                                #[cfg(feature = "in-process")]
+                                if WRITE_SESSIONS {
+                                    buf.turned = None;
+                                }
                                 pick.targets.lead(Target {
                                     position: c.position,
                                     id: c.id,
@@ -9971,7 +10313,7 @@ impl Engine {
                 return answer;
             }
         }
-        self.place(profile, index, assignment, facts, pool, set, cx, buf)
+        self.place::<true>(profile, index, assignment, facts, pool, set, cx, buf)
     }
 
     /// A cap of zero is none.
@@ -10000,7 +10342,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the placement's inputs, as place takes them"
     )]
-    fn respill(
+    fn respill<const KEEP: bool>(
         &self,
         profile: &Profile,
         index: u16,
@@ -10017,7 +10359,7 @@ impl Engine {
             return None;
         }
         let candidates = set.candidates;
-        let mut decision = self.place(profile, index, placing, facts, pool, set, cx, buf);
+        let mut decision = self.place::<KEEP>(profile, index, placing, facts, pool, set, cx, buf);
         if let Decision::Pick(pick) = &mut decision {
             if placing != Assignment::Delegate {
                 pick.targets.by_rule(rule.rule_placed);
@@ -10070,7 +10412,7 @@ impl Engine {
         pin: WorkerId,
     ) -> Option<Decision> {
         if !KEPT {
-            return self.respill(
+            return self.respill::<false>(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             );
         }
@@ -10080,14 +10422,14 @@ impl Engine {
             && (fold_survivors(facts, shedding, cx, buf)
                 || filter(planned, facts, cx, buf, shedding).is_none())
         {
-            if let Some(respilled) = self.respill(
+            if let Some(respilled) = self.respill::<false>(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
                 return Some(respilled);
             }
         }
         if vetoed::lifted(planned, index, facts, pool, set, cx, buf).is_none() {
-            if let Some(mut respilled) = self.respill(
+            if let Some(mut respilled) = self.respill::<false>(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
                 if let Decision::Pick(pick) = &mut respilled {
@@ -10109,6 +10451,10 @@ impl Engine {
         buf: &mut Buffers,
     ) -> Option<Decision> {
         let (at, candidates) = (usize::from(index), set.candidates);
+        #[cfg(feature = "in-process")]
+        if buf.turnless && self.set_turns[at] {
+            return None;
+        }
         let sized = candidates.len() >= DRAW_FROM || pool.word.is_some();
         if !(set.plain() && sized && self.marks[at].turns() && !places::stated(cx)) {
             return None;
@@ -10152,7 +10498,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
     )]
-    fn place(
+    fn place<const KEEP: bool>(
         &self,
         profile: &Profile,
         index: u16,
@@ -10167,10 +10513,74 @@ impl Engine {
         let mut targets = Targets::new();
         let picker: &dyn Picker = match assignment {
             Assignment::Delegate => {
+                #[cfg(feature = "in-process")]
+                let turnless = buf.turnless && self.set_turns[usize::from(index)];
+                #[cfg(feature = "in-process")]
+                if KEEP && !turnless && !cx.excluded.is_empty() {
+                    if let Some(at) = buf.kept_turn {
+                        let p = self.planned_at(index);
+                        if let Some(pick) = buf.keep_place::<true>(
+                            p,
+                            index,
+                            facts,
+                            pool,
+                            candidates,
+                            at,
+                            LiftedVeto::None,
+                        ) {
+                            return pick;
+                        }
+                    } else if buf.partners != 0 {
+                        let p = self.planned_at(index);
+                        let prefill = facts.phase == Phase::Prefill;
+                        if let Some(pick) = pair::kept_turn(prefill, index, p, cx, buf.partners)
+                            .and_then(|at| {
+                                if prefill {
+                                    buf.keep_place::<true>(
+                                        p,
+                                        index,
+                                        facts,
+                                        pool,
+                                        candidates,
+                                        at,
+                                        LiftedVeto::None,
+                                    )
+                                } else {
+                                    buf.keep_place::<false>(
+                                        p,
+                                        index,
+                                        facts,
+                                        pool,
+                                        candidates,
+                                        at,
+                                        LiftedVeto::None,
+                                    )
+                                }
+                            })
+                        {
+                            buf.turned = Some(index);
+                            return pick;
+                        }
+                    }
+                }
                 if let Some(turned) = self.pool_turn(index, facts, pool, set, cx, buf) {
+                    #[cfg(feature = "in-process")]
+                    if buf.partners != 0 {
+                        buf.turned = Some(index);
+                    }
                     return turned;
                 }
                 let p = self.planned_at(index);
+                #[cfg(feature = "in-process")]
+                if turnless {
+                    score_and_pick::<true>(p, facts, candidates, buf, &mut targets);
+                } else {
+                    score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
+                    if buf.partners != 0 && !targets.is_empty() {
+                        buf.turned = Some(index);
+                    }
+                }
+                #[cfg(not(feature = "in-process"))]
                 score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
                 profile.picker.as_ref()
             }
@@ -10263,6 +10673,24 @@ impl Engine {
             .as_ref()
             .map_or(Assignment::Delegate, |rule| rule.assignment);
         let placing = placed_by(declared, self.marks[usize::from(index)].by_assignment());
+        struct Restore<'a>(&'a mut Scratch, bool, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                #[cfg(feature = "in-process")]
+                {
+                    self.0.single.partners = 0;
+                    self.0.decode.partners = 0;
+                    self.0.single.kept_turn = None;
+                    self.0.decode.kept_turn = None;
+                }
+                if self.2 {
+                    std::mem::swap(&mut self.0.sessions_found, &mut self.0.decode_found);
+                }
+                if self.1 {
+                    std::mem::swap(&mut self.0.single, &mut self.0.decode);
+                }
+            }
+        }
         let reads = DECODE && (SHADOW || keeps);
         if DECODE {
             std::mem::swap(&mut scratch.single, &mut scratch.decode);
@@ -10270,7 +10698,9 @@ impl Engine {
         if reads {
             std::mem::swap(&mut scratch.sessions_found, &mut scratch.decode_found);
         }
-        let decision = match &binding.sessions {
+        let guard = Restore(scratch, DECODE, reads);
+        let scratch = &mut *guard.0;
+        match &binding.sessions {
             Some(rule) if !facts.session_key.is_none() => {
                 if SHADOW {
                     self.decide_with_session::<false, false, false, false>(
@@ -10312,14 +10742,7 @@ impl Engine {
                 }
             }
             _ => self.assign::<false>(profile, index, placing, facts, pool, set, cx, scratch),
-        };
-        if reads {
-            std::mem::swap(&mut scratch.sessions_found, &mut scratch.decode_found);
         }
-        if DECODE {
-            std::mem::swap(&mut scratch.single, &mut scratch.decode);
-        }
-        decision
     }
 
     #[inline(never)]
@@ -10345,6 +10768,10 @@ impl Engine {
             &mut scratch.classes
         };
         let classes = std::mem::take(shown);
+        #[cfg(feature = "in-process")]
+        if !SHADOW && self.takes_turns[usize::from(index)] {
+            scratch.single.partners = pair::prefill_set_key(&classes, cx.places, prefills.len());
+        }
         let set = Set::side(prefills, None, Some(&classes));
         let decision = self.placed_side::<false, SHADOW>(
             binding,
@@ -10366,31 +10793,6 @@ impl Engine {
         }
         decision
     }
-}
-
-#[inline(always)]
-fn reports_stand(
-    engine: &Engine,
-    facts: &RequestFacts<'_>,
-    pool: &PoolFacts<'_>,
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-) -> bool {
-    pool.reported
-        && engine
-            .max_report_age_ms
-            .is_none_or(|max_age| all_reports_current(candidates, cx, facts.now_micros, max_age))
-}
-
-#[inline(never)]
-fn all_reports_current(
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-    now_micros: u64,
-    max_age_ms: u64,
-) -> bool {
-    let cutoff = LoadReportCutoff::new(now_micros, max_age_ms);
-    places::rows(candidates, cx).all(|row| cutoff.load(row).is_some())
 }
 
 #[cfg(test)]

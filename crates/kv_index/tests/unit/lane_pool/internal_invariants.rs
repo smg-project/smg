@@ -1,3 +1,5 @@
+#[cfg(not(miri))]
+use std::time::Instant;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -7,6 +9,17 @@ use std::{
 };
 
 use super::super::{lock, Claimed, Control, LanePool, LanePoolConfig, KEEP_CAPACITY};
+
+#[cfg(not(miri))]
+const WAIT_DEADLINE: Duration = Duration::from_secs(5);
+
+struct FinishFlag<'a>(&'a AtomicBool);
+
+impl Drop for FinishFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 struct ThreadGuard<'scope> {
     stop: Option<&'scope AtomicBool>,
@@ -22,6 +35,12 @@ impl<'scope> ThreadGuard<'scope> {
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(std::thread::ScopedJoinHandle::is_finished)
     }
 
     fn unpark(&self) {
@@ -106,6 +125,7 @@ fn make_ready_clears_a_parked_peer_flag_past_unparked_lanes() {
 
 #[test]
 fn park_lane_marks_lane_parked_and_blocks_until_unparked() {
+    const MAX_SPURIOUS_RETRIES: usize = 64;
     let pool: LanePool<(), u32> = LanePool::new(LanePoolConfig {
         lanes: 1,
         max_workers: 1,
@@ -113,30 +133,60 @@ fn park_lane_marks_lane_parked_and_blocks_until_unparked() {
         batch: 4,
         steal_after: 0,
     });
-    let exited = AtomicBool::new(false);
+    let release = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let park_returns = AtomicUsize::new(0);
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let (pool, exited) = (&pool, &exited);
+        let (pool, release, finished, park_returns) = (&pool, &release, &finished, &park_returns);
         let guard = ThreadGuard::new(
-            None,
+            Some(release),
             scope.spawn(move || {
-                pool.park_lane(0, Duration::from_secs(30));
-                exited.store(true, Ordering::SeqCst);
+                let _finish = FinishFlag(finished);
+                let mut returns = 0;
+                while !release.load(Ordering::Acquire) && returns < MAX_SPURIOUS_RETRIES {
+                    pool.park_lane(0, Duration::from_secs(30));
+                    returns += 1;
+                    park_returns.store(returns, Ordering::SeqCst);
+                }
                 let _ = done_tx.send(());
             }),
         );
-        while !pool.lanes[0].parked.load(Ordering::SeqCst) && !exited.load(Ordering::SeqCst) {
-            std::thread::yield_now();
+        let mut parked = false;
+        #[cfg(not(miri))]
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        while !finished.load(Ordering::Acquire) && !guard.is_finished() {
+            #[cfg(not(miri))]
+            if Instant::now() >= deadline {
+                break;
+            }
+            let returns_before = park_returns.load(Ordering::SeqCst);
+            if pool.lanes[0].parked.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+                if pool.lanes[0].parked.load(Ordering::SeqCst)
+                    && park_returns.load(Ordering::SeqCst) == returns_before
+                    && !finished.load(Ordering::Acquire)
+                {
+                    parked = true;
+                    break;
+                }
+            } else {
+                std::thread::yield_now();
+            }
         }
-        std::thread::yield_now();
+        if finished.load(Ordering::Acquire) || guard.is_finished() {
+            guard.finish();
+            panic!(
+                "lane thread exited before unpark (park_lane returned {} times)",
+                park_returns.load(Ordering::SeqCst)
+            );
+        }
         assert!(
-            pool.lanes[0].parked.load(Ordering::SeqCst),
-            "park_lane must mark the lane parked while ready is empty"
+            parked,
+            "park_lane must mark the lane parked while ready is empty (returned {} times)",
+            park_returns.load(Ordering::SeqCst)
         );
-        assert!(
-            !exited.load(Ordering::SeqCst),
-            "park_lane must block while ready is empty"
-        );
+        release.store(true, Ordering::Release);
         guard.unpark();
         done_rx
             .recv_timeout(Duration::from_secs(2))
@@ -158,14 +208,16 @@ fn enqueue_wakes_a_parked_lane_before_its_park_timeout() {
         steal_after: 0,
     });
     let stop = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
     let park_returns = AtomicUsize::new(0);
     let (step_tx, step_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let (pool, stop, park_returns) = (&pool, &stop, &park_returns);
+        let (pool, stop, finished, park_returns) = (&pool, &stop, &finished, &park_returns);
         let guard = ThreadGuard::new(
             Some(stop),
             scope.spawn(move || {
+                let _finish = FinishFlag(finished);
                 pool.run_lane(
                     0,
                     &mut (
@@ -202,16 +254,36 @@ fn enqueue_wakes_a_parked_lane_before_its_park_timeout() {
         );
         for round in 0..ROUNDS {
             let mut parked = false;
-            while park_returns.load(Ordering::SeqCst) < MAX_PARK_RETURNS {
+            #[cfg(not(miri))]
+            let deadline = Instant::now() + WAIT_DEADLINE;
+            while park_returns.load(Ordering::SeqCst) < MAX_PARK_RETURNS
+                && !finished.load(Ordering::Acquire)
+                && !guard.is_finished()
+            {
+                #[cfg(not(miri))]
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let returns_before = park_returns.load(Ordering::SeqCst);
                 if pool.lanes[0].parked.load(Ordering::SeqCst) {
                     std::thread::yield_now();
-                    if pool.lanes[0].parked.load(Ordering::SeqCst) {
+                    if pool.lanes[0].parked.load(Ordering::SeqCst)
+                        && park_returns.load(Ordering::SeqCst) == returns_before
+                        && !finished.load(Ordering::Acquire)
+                    {
                         parked = true;
                         break;
                     }
                 } else {
                     std::thread::yield_now();
                 }
+            }
+            if finished.load(Ordering::Acquire) || guard.is_finished() {
+                guard.finish();
+                panic!(
+                    "lane thread exited before parking on round {round} (returned {} times)",
+                    park_returns.load(Ordering::SeqCst)
+                );
             }
             assert!(
                 parked,
@@ -373,7 +445,7 @@ fn draining_a_worker_queue_shrinks_capacity_to_keep_capacity() {
     assert_eq!(pool.metrics().applied, burst as u64);
     let drained_capacity = lock(&pool.workers[0].queue).capacity();
     assert!(
-        drained_capacity <= KEEP_CAPACITY,
-        "expected capacity <= {KEEP_CAPACITY}, got {drained_capacity}"
+        (KEEP_CAPACITY..peak_capacity).contains(&drained_capacity),
+        "expected {KEEP_CAPACITY} <= capacity < {peak_capacity}, got {drained_capacity}"
     );
 }

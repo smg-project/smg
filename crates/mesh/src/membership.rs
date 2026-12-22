@@ -1085,7 +1085,7 @@ impl<'a> Probe<'a> {
                 .is_none_or(|member| self.unchanged(member))
     }
 
-    fn accepts(
+    pub(crate) fn accepts(
         &self,
         table: &BTreeMap<String, NodeState>,
         self_name: &str,

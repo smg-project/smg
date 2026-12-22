@@ -599,6 +599,8 @@ struct Router {
     grand_central_address: Option<String>,
     grand_central_answer_wait_ms: i64,
     grand_central_ca_cert_path: Option<String>,
+    grand_central_client_cert_path: Option<String>,
+    grand_central_client_key_path: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -1585,6 +1587,8 @@ impl Router {
             .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
+            .maybe_grand_central_client_cert_path(self.grand_central_client_cert_path.as_ref())
+            .maybe_grand_central_client_key_path(self.grand_central_client_key_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_responses_websocket(self.enable_responses_websocket)
@@ -1730,6 +1734,8 @@ impl Router {
         grand_central_address = None,
         grand_central_answer_wait_ms = 5,
         grand_central_ca_cert_path = None,
+        grand_central_client_cert_path = None,
+        grand_central_client_key_path = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -1983,6 +1989,8 @@ impl Router {
         grand_central_address: Option<String>,
         #[pyo3(from_py_with = read_answer_wait_ms)] grand_central_answer_wait_ms: i64,
         grand_central_ca_cert_path: Option<String>,
+        grand_central_client_cert_path: Option<String>,
+        grand_central_client_key_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -2296,6 +2304,8 @@ impl Router {
             grand_central_address,
             grand_central_answer_wait_ms,
             grand_central_ca_cert_path,
+            grand_central_client_cert_path,
+            grand_central_client_key_path,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,

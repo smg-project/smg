@@ -525,3 +525,70 @@ fn validate_rejects_case_colliding_extra_columns() {
         "unexpected: {err}"
     );
 }
+
+#[test]
+fn uppercase_for_oracle_preserves_colliding_extra_columns_for_validate() {
+    let mut cfg = SchemaConfig::default();
+    let lower_def = ColumnDef {
+        sql_type: "VARCHAR2(64)".to_string(),
+        default_value: Some(Value::String("a".to_string())),
+    };
+    let mixed_def = ColumnDef {
+        sql_type: "VARCHAR2(128)".to_string(),
+        default_value: Some(Value::String("b".to_string())),
+    };
+    let distinct_def = ColumnDef {
+        sql_type: "VARCHAR2(32)".to_string(),
+        default_value: None,
+    };
+    cfg.conversations
+        .extra_columns
+        .insert("tenant_id".to_string(), lower_def.clone());
+    cfg.conversations
+        .extra_columns
+        .insert("Tenant_Id".to_string(), mixed_def.clone());
+    cfg.conversations
+        .extra_columns
+        .insert("region".to_string(), distinct_def.clone());
+
+    cfg.uppercase_for_oracle();
+
+    assert_eq!(cfg.conversations.extra_columns.len(), 3);
+    assert_eq!(
+        cfg.conversations.extra_columns.get("tenant_id"),
+        Some(&lower_def)
+    );
+    assert_eq!(
+        cfg.conversations.extra_columns.get("Tenant_Id"),
+        Some(&mixed_def)
+    );
+    assert_eq!(
+        cfg.conversations.extra_columns.get("REGION"),
+        Some(&distinct_def)
+    );
+    assert!(!cfg.conversations.extra_columns.contains_key("region"));
+    let err = cfg.validate().unwrap_err();
+    assert!(
+        err.contains("conversations.extra_columns") && err.contains("case-insensitive collision"),
+        "unexpected: {err}"
+    );
+
+    let mut cfg2 = SchemaConfig::default();
+    cfg2.responses
+        .extra_columns
+        .insert("tag".to_string(), lower_def.clone());
+    cfg2.responses
+        .extra_columns
+        .insert("TAG".to_string(), mixed_def.clone());
+
+    cfg2.uppercase_for_oracle();
+
+    assert_eq!(cfg2.responses.extra_columns.len(), 2);
+    assert_eq!(cfg2.responses.extra_columns.get("tag"), Some(&lower_def));
+    assert_eq!(cfg2.responses.extra_columns.get("TAG"), Some(&mixed_def));
+    let err2 = cfg2.validate().unwrap_err();
+    assert!(
+        err2.contains("responses.extra_columns") && err2.contains("case-insensitive collision"),
+        "unexpected: {err2}"
+    );
+}

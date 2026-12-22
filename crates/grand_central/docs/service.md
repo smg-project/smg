@@ -100,9 +100,9 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
 - A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
-- Only `Replicate` uses the certificate to identify the caller.
-- Other calls requiring a principal use a listener configured with `--identity-as-told`.
-- A stated subject is a visible ASCII token of at most 253 bytes without commas.
+- It admits every principal-gated call under the certificate subject (`METHOD_MTLS`: sole URI SAN, else sole non-wildcard DNS SAN, else sole CN).
+- `Replicate` matches the peer certificate against the replica id; a listener without a client CA requires `--identity-as-told` for principal-gated calls.
+- A stated or certificate-derived subject is a visible ASCII token of at most 253 bytes without commas.
 - The service checks the scope before the principal.
 
 ### Leader election
@@ -413,15 +413,19 @@ The stock image holds neither command, so the provider cannot start there: run i
   A gateway takes such a value under the same flag: the controller differs from it there.
   The timeout keeps its range.
 
-- A registration finds the HTTP version of a worker whose address states `http://`.
-  It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
-  No flag turns that probe off.
+- A registration still running 30 seconds past its timeout and delay is cancelled, where a gateway's discovery lets its run finish.
+  A short timeout can therefore end ahead of three attempts.
+  Where a returning instance still stands, the source's next pass asks again.
 
-- At a bare address the controller probes HTTP/1.1 and gRPC.
-  It skips HTTP/2 because a gRPC server can answer that probe with a success status.
+- A registration probes clear-text HTTP workers (`http://` or bare) over HTTP/2 by prior knowledge beside HTTP/1.1.
+  The row states HTTP/2 where both answered; no flag turns this probe off.
+  It refuses an HTTP/2-only worker: controller health checks and gateways without `--upstream-http2` dial HTTP/1.1.
+
+- At a bare address the controller probes HTTP/2, HTTP/1.1 and gRPC.
+  A gRPC server's answer is refused on the HTTP probes by its gRPC headers.
 
 - A registration's own reads of a worker follow the version its probe found.
-  The object that stands for the worker's row is dialed over HTTP/1.1.
+  The object that stands for a clear-text row is dialed over HTTP/1.1, and an HTTPS row negotiates its version at the TLS handshake.
 
 - A found worker's row states the worker crate's default health checks.
 
@@ -595,12 +599,14 @@ It builds the protocol and the clients, and no part of the controller.
 
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 
-- So it hashes a prompt by the spec's `view.block_size`, or by 16 tokens where the spec states none.
-  Set that field to the size of your workers' cache blocks.
-  With another size no block of a prompt matches the service's index of cache events, for any stage.
+- When `view.block_size` is unset, it hashes by the model's size as the service told it last, or by 16 tokens where the service told none.
+  An explicit `view.block_size` still wins.
 
-- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
-  It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+- The service tells the sizes in `Welcome.hashing`, and again within a tenth of the grace period of a size it learns, corrects or drops.
+  A gateway of an earlier release reads neither, and hashes by `view.block_size` or by 16 tokens.
+
+- When `view.block_size` is set explicitly, the service's leader warns once per model whose block size of record differs, naming both sizes.
+  It warns again when either size moves, and not when `view.block_size` is unset or the spec reads no block.
 
 - A model's size of record is the widest that its workers' stored blocks stated.
   It is dropped when the model's last cache-event stream at the service ends.
@@ -863,13 +869,15 @@ It builds the protocol and the clients, and no part of the controller.
   The flag names the PEM file of the root that proves the service's certificate.
   The gateway trusts that root alone and holds the certificate to the address's host.
 
-- For such a gateway start the service with `--tls-cert` and `--tls-key`, and name the gateway listener in `--identity-as-told` still: the gateway presents no certificate of its own.
+- For server-only TLS, start the service with `--tls-cert` and `--tls-key`, and list the gateway listener in `--identity-as-told`.
+  For mutual TLS, add `--gateway-client-ca` on the controller and `--grand-central-client-cert-path` and `--grand-central-client-key-path` on the gateway, omitting `gateway` from `--identity-as-told`.
 
 - The gateway's start reads the root file as its dial does.
   A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
   A certificate that does not parse is passed over beside one that does.
 
-- A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+- A gRPC worker of the list gets each advertised model's tokenizer from its `tokenizer_path` or `model_path` label, else `--tokenizer-path` or `--model-path`, else its `model_id` label or that model's ID.
+  If loading that source fails, the gateway fetches the worker's bundle via `GetTokenizer`.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.
@@ -885,11 +893,10 @@ It builds the protocol and the clients, and no part of the controller.
 
 - Under `--upstream-http2`, a worker of the list on a clear-text URL is dialed over HTTP/2 where its row states that it answered HTTP/2.
   The gateway probes none.
-  A row that states no HTTP/2 is dialed over HTTP/1.1: a control call's row, and one found by an address with no scheme.
+  A control call's row states no HTTP/2 and is dialed over HTTP/1.1.
 
-- It states its name as `<HOSTNAME>-<port>`, with its own listen port.
-  Its start logs that name in the line `Grand Central: gateway <name> follows the workers of the controller at <address>`, which ends `, under TLS` for a TLS dial.
-  With no `HOSTNAME`, or under port 0, the name is random.
+- Without mutual TLS, it states `<HOSTNAME>-<port>` (or a random name with no `HOSTNAME` or port 0); under mutual TLS, it states its certificate subject.
+  Its start logs `Grand Central: gateway <name> follows the workers of the controller at <address>`, ending `, under TLS` or `, under mutual TLS`.
 
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
   Each gateway's retry warning then says that another gateway states its name, with the name as `gateway_id`.
@@ -975,8 +982,6 @@ The call takes no principal.
 
 - A size of record that moves behind the `Welcome` is told again in a `HashingPush` (`ControllerFrame.hashing`), the list whole, within a tenth of the grace period.
   It goes to a session whose `Hello` sets `reads_counts`, and a reader that knows no such frame reads past it.
-
-- A gateway of this build reads neither list: it hashes a prompt by the spec's `view.block_size`, or by 16 tokens.
 
 - A new session replaces the earlier one for that gateway.
   Hello can restore vetoes.
@@ -1089,10 +1094,10 @@ The call takes no principal.
   Every catalog takes `match.priority`.
 
 - No frame states a request's estimated uncached tokens.
-  The controller takes the estimate itself, where it decides a single request's frame.
-  It is the frame's prompt less the blocks that the deepest holder of its own list holds, by its own index of cache events.
+  The controller estimates them when deciding a single, pair or encode frame.
+  It subtracts the deepest cached prefix in its cache-event index (for pairs and `epd`, over the prefill list).
 
-- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on a `single` binding, and refuses it on a `pd-pair` or an `epd` binding by the field's path.
+- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, and still refuses `override: allowed` beside it.
   The same section says what else it refuses there, and what a gateway that decides by itself estimates.
 
 - The controller pushes such a spec too.
@@ -1224,6 +1229,10 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - Resume from a term and sequence.
   A position outside the retained history can require a new snapshot.
+
+- On a held resume with no pending event to send, the response carries `x-smg-watch-caught-up`.
+  A watcher may then treat its held rows as current.
+  Older controllers never send it, so quiet reconnects keep copied vetoes lowered until an event or snapshot lands.
 
 - The service refuses `with_needs`.
 

@@ -19,7 +19,7 @@ use openai_protocol::{
     models::{ListModelsResponse, ModelObject},
     worker::ProviderType,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
@@ -97,7 +97,7 @@ impl ModelShape {
     ) -> Response {
         match self {
             Self::OpenAi => Json(&list.openai).into_response(),
-            Self::Anthropic => match messages::ListModelsResponse::page_of(&list.anthropic, page) {
+            Self::Anthropic => match list.page(page) {
                 Ok(list) => Json(list).into_response(),
                 Err(why) => {
                     self.error(
@@ -305,27 +305,77 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 struct ModelList {
     openai: ListModelsResponse,
     anthropic: Vec<messages::ModelInfo>,
+    positions: FxHashMap<String, usize>,
 }
 
 impl ModelList {
-    /// Deduplicates `cards` by id (first wins) so both shapes stay row-aligned.
+    /// Deduplicates `cards` by id (first wins) so both shapes and cursor positions stay aligned.
     fn of(cards: Vec<ModelCard>) -> Self {
-        let mut seen = FxHashSet::with_capacity_and_hasher(cards.len(), Default::default());
+        let mut positions = FxHashMap::with_capacity_and_hasher(cards.len(), Default::default());
         let mut openai = Vec::with_capacity(cards.len());
         let mut anthropic = Vec::with_capacity(cards.len());
         for card in cards {
-            if seen.insert(card.id.clone()) {
-                anthropic.push(messages::ModelInfo::from_model_card(&card));
-                openai.push(card.into_model_object());
+            if !positions.contains_key(card.id.as_str()) {
+                positions.insert(card.id.clone(), anthropic.len());
+                Self::push_card(&mut openai, &mut anthropic, card);
             }
         }
+        Self::from_parts(openai, anthropic, positions)
+    }
+
+    /// `external` must share no id with `listed`: unlike `of`, rows are not deduplicated.
+    fn merged(external: BTreeMap<String, ModelCard>, listed: &Self) -> Self {
+        let len = external.len() + listed.anthropic.len();
+        let mut openai = Vec::with_capacity(len);
+        let mut anthropic = Vec::with_capacity(len);
+        for card in external.into_values() {
+            Self::push_card(&mut openai, &mut anthropic, card);
+        }
+        if !listed.anthropic.is_empty() {
+            openai.extend_from_slice(&listed.openai.data);
+            anthropic.extend_from_slice(&listed.anthropic);
+            openai.sort_by(|a, b| a.id.cmp(&b.id));
+            anthropic.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        let positions = anthropic
+            .iter()
+            .enumerate()
+            .map(|(row, model)| (model.id.clone(), row))
+            .collect();
+        Self::from_parts(openai, anthropic, positions)
+    }
+
+    fn push_card(
+        openai: &mut Vec<ModelObject>,
+        anthropic: &mut Vec<messages::ModelInfo>,
+        card: ModelCard,
+    ) {
+        anthropic.push(messages::ModelInfo::from_model_card(&card));
+        openai.push(card.into_model_object());
+    }
+
+    fn from_parts(
+        openai: Vec<ModelObject>,
+        anthropic: Vec<messages::ModelInfo>,
+        positions: FxHashMap<String, usize>,
+    ) -> Self {
         Self {
             openai: ListModelsResponse {
                 object: "list".to_owned(),
                 data: openai,
             },
             anthropic,
+            positions,
         }
+    }
+
+    fn page(
+        &self,
+        query: &messages::ListModelsQuery,
+    ) -> Result<messages::ListModelsResponse, String> {
+        messages::ListModelsResponse::page_of_with(&self.anthropic, query, |id| {
+            self.positions.get(id).copied()
+        })
     }
 }
 
@@ -379,14 +429,7 @@ impl ServedModels {
         external.retain(|id, _| !models.contains_key(id) && !names.contains_key(id));
         let own_ids = models.len();
         let listed = ModelList::of(models.into_values().chain(names.into_values()).collect());
-        let with_external = (!members.is_empty()).then(|| {
-            let mut all = ModelList::of(external.into_values().collect());
-            all.openai.data.extend_from_slice(&listed.openai.data);
-            all.anthropic.extend_from_slice(&listed.anthropic);
-            all.openai.data.sort_by(|a, b| a.id.cmp(&b.id));
-            all.anthropic.sort_by(|a, b| a.id.cmp(&b.id));
-            all
-        });
+        let with_external = (!members.is_empty()).then(|| ModelList::merged(external, &listed));
         let own = listed.openai.data.iter().take(own_ids).enumerate();
         let mut by_name: FxHashMap<String, usize> =
             own.map(|(row, model)| (model.id.clone(), row)).collect();

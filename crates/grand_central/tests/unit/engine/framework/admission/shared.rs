@@ -272,6 +272,7 @@ const fn sized(tokens: u32) -> Part {
     Part {
         tokens,
         uncached: 0,
+        output: 0,
     }
 }
 
@@ -323,8 +324,8 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     for (others, starved, passes) in rows {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let entry = BandTerms {
-            bands: (-10, -1),
-            reserved_share: 0.2,
+            bands: (-100, -11),
+            limit_percent: 80,
             ..BandTerms::default()
         };
         let hold = Hold {
@@ -583,5 +584,119 @@ fn a_host_over_its_share_books_no_part_that_its_look_refuses() {
         assert!(room.pick(1, 0, sized(1)), "{a_token}: one part");
         let second = both(load_limits);
         assert_eq!(second, [false; 2], "{a_token}: and no second");
+    }
+}
+
+#[test]
+fn resized_dispatch_behind_an_ended_send_is_not_double_counted() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let room = room_holding(putting_out(), |_| vec![rule], 1);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    room.send(&tally, 0, 10, t1);
+    room.end(&tally, 0, 10, t1);
+    room.admitted.ended_on((room.ids[0], 0));
+    assert_eq!(both(&room.load_limits), [true, true]);
+
+    assert!(room.pick(1, 0, sized(100)));
+    assert_eq!(both(&room.load_limits), [false, false]);
+
+    let t2 = t1 + Duration::from_secs(1);
+    let lease = Lease {
+        issued_micros: room.clock.micros(t2),
+        tokens: 60,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    assert!(room.admitted.sent_booked(
+        (0, Key::Seed(1)),
+        FIRST,
+        (room.ids[0], 0),
+        (sized(60), None)
+    ));
+    assert_eq!(
+        both(&room.load_limits),
+        [true, true],
+        "resized 60-token dispatch must reopen a 100-token limit"
+    );
+}
+
+#[test]
+fn end_racing_a_restate_that_sets_first_overload_mark_clears_it() {
+    use std::rc::Rc;
+
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        2.0,
+        Some(&tally),
+    );
+    let room = Rc::new(room_holding(putting_out(), |_| vec![rule], 1));
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent_at = start + Duration::from_secs(1);
+    room.send(&tally, 0, 1, sent_at);
+    assert_eq!(both(&room.load_limits), [true, true]);
+
+    let inside = Rc::clone(&room);
+    let tally_in = Arc::clone(&tally);
+    let mut fired = false;
+    super::between(move || {
+        if !fired {
+            fired = true;
+            inside.end(&tally_in, 0, 1, sent_at);
+            inside.admitted.ended_on((inside.ids[0], 0));
+        }
+    });
+    let report_at = start + Duration::from_millis(500);
+    room.admitted
+        .reported(&room.loads(&[(0, 1)], report_at), &room.clock, sent_at);
+    super::between(|| {});
+    assert_eq!(
+        both(&room.load_limits),
+        [true, true],
+        "send ended before restate published the first overload mark must clear it"
+    );
+}
+
+#[test]
+fn ending_a_large_send_preserves_the_exact_reported_load_at_the_reopen_mark() {
+    for (weight, open) in [(99.000_000_01, false), (99.0, true)] {
+        let start = Instant::now();
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = LoadLimitRule {
+            reopen: 99,
+            ..load_limit(
+                &[(QUEUED, weight), (CostTerm::SentTokens, 1.0)],
+                100.0,
+                Some(&tally),
+            )
+        };
+        let room = room_holding(putting_out(), |_| vec![rule], 1);
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        let at = start + Duration::from_secs(1);
+        let sent = at + Duration::from_secs(1);
+        let tokens = 1 << 27;
+        room.send(&tally, 0, tokens, sent);
+        room.admitted
+            .reported(&room.loads(&[(0, 1)], at), &room.clock, sent);
+        assert_eq!(both(&room.load_limits), [false, false]);
+
+        room.end(&tally, 0, tokens, sent);
+        room.admitted.ended_on((room.ids[0], 0));
+        assert_eq!(
+            both(&room.load_limits),
+            [open; 2],
+            "reported weight {weight} after ending {tokens} tokens"
+        );
     }
 }

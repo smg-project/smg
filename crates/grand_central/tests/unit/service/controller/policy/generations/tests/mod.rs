@@ -5,8 +5,13 @@ mod follow;
 mod lead;
 mod overload_switch;
 mod read;
+mod ring_warm;
 mod rollback;
 mod start;
+
+pub(super) fn after_outside_warm() {
+    ring_warm::after_outside_warm();
+}
 
 use std::{
     path::Path,
