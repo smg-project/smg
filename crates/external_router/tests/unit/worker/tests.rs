@@ -1109,3 +1109,83 @@ fn quote_adjacent_bare_scheme_in_authority_blocks_later_query_close() {
         }
     }
 }
+
+#[test]
+fn path_quote_before_comma_field_still_masks_query() {
+    for (raw, expected) in [
+        (
+            "url='https://one/Items(name='',id=1)?api_key=test'",
+            "url='https://one/Items(name='',id=1)'",
+        ),
+        (
+            "url='https://one/Items(name='',id=1)?api_key=test',env='prod'",
+            "url='https://one/Items(name='',id=1)',env='prod'",
+        ),
+        (
+            "url='https://one/Items(name='',id=1)',tag='ok'",
+            "url='https://one/Items(name='',id=1)',tag='ok'",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["api_key", "test"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn named_field_continuation_lookahead_stops_at_adjacent_field() {
+    for (raw, expected) in [
+        (
+            "url=\"https://one/mcp?v=1\",backup='https://two/mcp',channel=\"#ops\"",
+            "url=\"https://one/mcp\",backup='https://two/mcp',channel=\"#ops\"",
+        ),
+        (
+            "url=\"https://one/mcp?v=1\",env=prod,channel=\"#ops\"",
+            "url=\"https://one/mcp\",env=prod,channel=\"#ops\"",
+        ),
+        (
+            "url=\"https://one/mcp?v=1\",owner=o'neil,channel=\"#ops\"",
+            "url=\"https://one/mcp\",owner=o'neil,channel=\"#ops\"",
+        ),
+        (
+            "url=\"https://one/mcp?v=1\";backup='https://two/mcp';channel=\"#ops\"",
+            "url=\"https://one/mcp\";backup='https://two/mcp';channel=\"#ops\"",
+        ),
+        (
+            "url='https://o'neil@one/mcp?q=foo',tag='&api_key=test'",
+            "url='https://***@one/mcp'",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["v=1", "api_key", "test"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn percent_encoded_separator_before_bare_http_masks_embedded_credentials() {
+    for (raw, expected) in [
+        (
+            "https://one/path%20https:/alice:secret@two/sse",
+            "https://one/path%20https://***@two/sse",
+        ),
+        (
+            "https://one/path%3Chttps:/alice:secret@two/sse",
+            "https://one/path%3Chttps://***@two/sse",
+        ),
+        (
+            "https://one/path/https:/alice:secret@two/sse",
+            "https://one/path/https://***@two/sse",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["alice", "secret"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}

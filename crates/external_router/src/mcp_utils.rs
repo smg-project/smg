@@ -206,8 +206,19 @@ fn redact_label(label: &str) -> Cow<'_, str> {
 }
 
 fn redact_server_url(url: &str) -> Cow<'_, str> {
+    let before_query = url.split(['?', '#']).next().unwrap_or(url);
+    if before_query.contains(['\t', '\r', '\n']) && before_query.contains('@') {
+        return Cow::Owned("<redacted-url>".to_string());
+    }
     match redacted_url(url) {
         Cow::Borrowed(masked) => redact_http_urls_in_text(masked),
+        Cow::Owned(masked) => Cow::Owned(redact_http_urls_in_text(&masked).into_owned()),
+    }
+}
+
+fn redact_error_text(text: &str) -> Cow<'_, str> {
+    match redact_urls_in_text(text) {
+        Cow::Borrowed(text) => redact_http_urls_in_text(text),
         Cow::Owned(masked) => Cow::Owned(redact_http_urls_in_text(&masked).into_owned()),
     }
 }
@@ -252,7 +263,7 @@ fn format_connect_error(err: &McpError, label: &str, shown_label: &str) -> Strin
                             && !s.as_bytes().get(3).is_some_and(u8::is_ascii_digit);
                         exact.then(|| d.parse().ok().and_then(|c| StatusCode::from_u16(c).ok()))?
                     });
-                    let prefix = redact_urls_in_text(&detail[..at]);
+                    let prefix = redact_error_text(&detail[..at]);
                     match status {
                         Some(s) => format!(
                             "Connection failed: {prefix}unexpected server response: HTTP {s}"
@@ -262,7 +273,7 @@ fn format_connect_error(err: &McpError, label: &str, shown_label: &str) -> Strin
                 }
                 JSON_RPC => {
                     let rest = &detail[at + marker.len()..];
-                    let prefix = redact_urls_in_text(&detail[..at]);
+                    let prefix = redact_error_text(&detail[..at]);
                     match rest
                         .split_once(':')
                         .and_then(|(c, _)| c.trim().parse::<i64>().ok())
@@ -272,7 +283,7 @@ fn format_connect_error(err: &McpError, label: &str, shown_label: &str) -> Strin
                     }
                 }
                 _ => {
-                    let kept = redact_urls_in_text(&detail[..at + marker.len()]);
+                    let kept = redact_error_text(&detail[..at + marker.len()]);
                     format!("Connection failed: {kept}")
                 }
             };
@@ -287,11 +298,11 @@ fn format_connect_error(err: &McpError, label: &str, shown_label: &str) -> Strin
             return format!(
                 "Transport error: server '{}':{}",
                 shown_label,
-                redact_urls_in_text(rest)
+                redact_error_text(rest)
             );
         }
     }
-    redact_urls_in_text(&err.to_string()).into_owned()
+    redact_error_text(&err.to_string()).into_owned()
 }
 
 /// A built-in tool's configured MCP target and output format.

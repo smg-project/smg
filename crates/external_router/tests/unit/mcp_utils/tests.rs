@@ -1585,6 +1585,12 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
     let url =
         format!("http://mcpuser:s3cr3tpass@127.0.0.1:{port}/mcp?api_key=topsecretkey#fragsecret");
     let backslash_url = format!("http://127.0.0.1:{port}\\alice:domaincredsecret@host/mcp");
+    let embedded_url =
+        format!("http://127.0.0.1:{port}/path,next=https:/alice:streamembedsecret@two/mcp");
+    let semicolon_embedded_url =
+        format!("http://127.0.0.1:{port}/mcp;https:/bob:semiembedsecret@two/x");
+    let space_embedded_url =
+        format!("http://127.0.0.1:{port}/path https:/alice:spaceembedsecret@two/mcp?x=1");
     let masked = format!("http://***@127.0.0.1:{port}/mcp");
     let inputs = [
         McpServerInput {
@@ -1597,6 +1603,27 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
         McpServerInput {
             label: "domain-creds-streamable".to_string(),
             url: Some(backslash_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "embedded-creds-streamable".to_string(),
+            url: Some(embedded_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "semicolon-embedded-streamable".to_string(),
+            url: Some(semicolon_embedded_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "space-embedded-streamable".to_string(),
+            url: Some(space_embedded_url),
             authorization: None,
             headers: HashMap::new(),
             allowed_tools: None,
@@ -1616,6 +1643,11 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
             "fragsecret",
             "alice",
             "domaincredsecret",
+            "streamembedsecret",
+            "bob",
+            "semiembedsecret",
+            "spaceembedsecret",
+            "x=1",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1635,6 +1667,36 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
             return Err(format!(
                 "expected redacted error URL '{expected_err_url}' in: {warn_line}"
             ));
+        }
+        for (expected_prefix, expected_url) in [
+            (
+                format!(
+                    "Failed to connect MCP server http://127.0.0.1:{port}/path,next=https://***@two/mcp:"
+                ),
+                format!("for url (http://127.0.0.1:{port}/path,next=https://***@two/mcp)"),
+            ),
+            (
+                format!(
+                    "Failed to connect MCP server http://127.0.0.1:{port}/mcp;https://***@two/x:"
+                ),
+                format!("for url (http://127.0.0.1:{port}/mcp;https://***@two/x)"),
+            ),
+            (
+                format!(
+                    "Failed to connect MCP server http://127.0.0.1:{port}/path%20https://***@two/mcp:"
+                ),
+                format!("for url (http://127.0.0.1:{port}/path%20https://***@two/mcp)"),
+            ),
+        ] {
+            if !lines.iter().any(|line| {
+                line.contains("WARN")
+                    && line.contains(&expected_prefix)
+                    && line.contains(&expected_url)
+            }) {
+                return Err(format!(
+                    "missing embedded-credential streamable warning '{expected_prefix}' / '{expected_url}' in {lines:?}"
+                ));
+            }
         }
         let skip_msg =
             "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>";
@@ -1873,6 +1935,20 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
+            label: "https://one/path https:/alice:spacessecred@two/sse?x=1".to_string(),
+            url: Some("https://one/path https:/alice:spacessecred@two/sse?x=1".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://one/path\thttps:/alice:tabssecred@two/sse?x=1".to_string(),
+            url: Some("https://one/path\thttps:/alice:tabssecred@two/sse?x=1".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
             label: "triple-slash-sse".to_string(),
             url: Some("https:///tripleslashuser:tripleslashs3cr3t@host/sse".to_string()),
             authorization: None,
@@ -1987,6 +2063,9 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "skipanns3cr3t",
             "ssespacetok",
             "sseembedsecret",
+            "spacessecred",
+            "tabssecred",
+            "x=1",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -2064,6 +2143,22 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         }) {
             return Err(format!(
                 "missing embedded-credential SSE warning in {lines:?}"
+            ));
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server https://one/path%20https://***@two/sse:")
+                && line.contains("server 'https://one/path%20https://***@two/sse':")
+        }) {
+            return Err(format!(
+                "missing spaced embedded-credential SSE warning in {lines:?}"
+            ));
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server <redacted-url>:")
+                && line.contains("server '<redacted-url>':")
+        }) {
+            return Err(format!(
+                "missing tab embedded-credential SSE warning in {lines:?}"
             ));
         }
         if !lines
@@ -2770,6 +2865,14 @@ fn redact_label_preserves_single_quoted_hosts_and_masks_merged_authority_queries
         (
             "\"https://one\"http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
             "\"https://***@two/mcp",
+        ),
+        (
+            "url='https://one/Items(name='',id=1)?api_key=test'",
+            "url='https://one/Items(name='',id=1)'",
+        ),
+        (
+            "url=\"https://one/mcp?v=1\",backup='https://two/mcp',channel=\"#ops\"",
+            "url=\"https://one/mcp\",backup='https://two/mcp',channel=\"#ops\"",
         ),
     ] {
         let shown = redact_label(raw);

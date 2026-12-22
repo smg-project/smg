@@ -170,6 +170,13 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-.".contains(&b)
 }
 
+fn percent_encoded_before(bytes: &[u8], at: usize) -> bool {
+    at >= 3
+        && bytes[at - 3] == b'%'
+        && bytes[at - 2].is_ascii_hexdigit()
+        && bytes[at - 1].is_ascii_hexdigit()
+}
+
 fn scheme_start_before(bytes: &[u8], limit: usize, sep: usize) -> Option<usize> {
     let mut start = sep;
     while start > limit && is_scheme_byte(bytes[start - 1]) {
@@ -328,7 +335,8 @@ impl ScanCache {
     }
 }
 
-fn next_quote_continues_query(rest: &str, close: u8) -> bool {
+fn next_quote_continues_query(rest: &str, close: u8, stop_at_field_sep: bool) -> bool {
+    let mut inner_quote: Option<char> = None;
     for (i, ch) in rest.char_indices() {
         if ch.is_whitespace() || ch.is_control() {
             return false;
@@ -338,6 +346,17 @@ fn next_quote_continues_query(rest: &str, close: u8) -> bool {
                 .as_bytes()
                 .get(i + 1)
                 .is_some_and(|b| matches!(b, b'&' | b'#' | b';'));
+        }
+        if stop_at_field_sep {
+            if let Some(q) = inner_quote {
+                if ch == q {
+                    inner_quote = None;
+                }
+            } else if i == 0 && matches!(ch, '"' | '\'' | '`') {
+                inner_quote = Some(ch);
+            } else if matches!(ch, ',' | ';') {
+                return false;
+            }
         }
     }
     false
@@ -352,13 +371,10 @@ struct DelimState {
     eq_close_allowed: bool,
 }
 
-fn starts_with_named_field(rest: &str) -> bool {
-    let Some(s) = rest
+fn named_field_value(rest: &str) -> Option<&str> {
+    let s = rest
         .trim_start_matches([')', ']', '}', '>'])
-        .strip_prefix([',', ';'])
-    else {
-        return false;
-    };
+        .strip_prefix([',', ';'])?;
     let (quote, b) = match s.as_bytes() {
         [q @ (b'"' | b'\''), tail @ ..] => (Some(*q), tail),
         b => (None, b),
@@ -367,13 +383,15 @@ fn starts_with_named_field(rest: &str) -> bool {
         .iter()
         .take_while(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c))
         .count();
-    let valid_name = n > 0 && (b[0].is_ascii_alphabetic() || b[0] == b'_');
+    if n == 0 || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return None;
+    }
     let tail = match quote {
         Some(q) if b.get(n) == Some(&q) => &b[n + 1..],
-        Some(_) => return false,
+        Some(_) => return None,
         None => &b[n..],
     };
-    valid_name && matches!(tail.first(), Some(b'=' | b':'))
+    matches!(tail.first(), Some(b'=' | b':')).then(|| &rest[rest.len() - tail.len() + 1..])
 }
 
 fn named_field_boundary_before(text: &str, min_at: usize, after_punct_at: usize) -> Option<usize> {
@@ -388,9 +406,7 @@ fn named_field_boundary_before(text: &str, min_at: usize, after_punct_at: usize)
     } else {
         return None;
     };
-    if !starts_with_named_field(&text[sep..]) {
-        return None;
-    }
+    named_field_value(&text[sep..])?;
     let mut lead = sep;
     while lead > min_at && matches!(bytes[lead - 1], b')' | b']' | b'}' | b'>') {
         lead -= 1;
@@ -481,16 +497,21 @@ fn is_closing_delim(
             } else {
                 quote_idx(close).is_some()
                     && quote_idx(next_open).is_some()
-                    && !next_quote_continues_query(rest, close)
+                    && !next_quote_continues_query(rest, close, false)
                     && cache.suffix_quotes_valid(text, at + 1, close)
                     && cache.suffix_quotes_valid(text, at + 1, next_open)
             });
-    let apparent_field = allow_bare_http && !next_is_url && starts_with_named_field(rest);
-    let is_field = apparent_field
-        && if state.in_query {
+    let field_value = if allow_bare_http && !next_is_url {
+        named_field_value(rest)
+    } else {
+        None
+    };
+    let apparent_field = field_value.is_some();
+    let is_field = field_value.is_some_and(|value| {
+        if state.in_query {
             quote_idx(close).is_some()
                 && (text.as_bytes()[at - 1] != b'=' || state.eq_close_allowed)
-                && !next_quote_continues_query(rest, close)
+                && !next_quote_continues_query(value, close, true)
                 && cache.suffix_quotes_valid(text, at + 1, close)
         } else {
             state.in_path
@@ -499,11 +520,17 @@ fn is_closing_delim(
                 } else {
                     cache.has_authority_at(text, at + 1)
                 }
-        };
+        }
+    });
     if is_scheme || is_field {
         return DelimClose::Closed;
     }
-    skip.1 = if allow_bare_http && !apparent_scheme && !apparent_field {
+    skip.1 = if allow_bare_http
+        && !state.in_path
+        && !state.in_query
+        && !apparent_scheme
+        && !apparent_field
+    {
         named_field_boundary_before(text, at + 1, skip.0).unwrap_or(skip.0)
     } else {
         skip.0
@@ -705,10 +732,11 @@ fn url_span_end(
             }
             if allow_bare_http
                 && at > after_prefix
-                && matches!(
+                && (matches!(
                     bytes[at - 1],
                     b',' | b';' | b'=' | b'`' | b'(' | b'[' | b'{' | b'\'' | b'"' | b'<' | b'>'
-                )
+                ) || (in_path
+                    && (!is_scheme_byte(bytes[at - 1]) || percent_encoded_before(bytes, at))))
                 && http_scheme_len(&bytes[at..]).is_some()
                 && (in_path || !cache.has_authority_at(text, at))
             {
@@ -758,7 +786,7 @@ fn next_url_prefix(text: &str, mut pos: usize, allow_bare_http: bool) -> Option<
     let bytes = text.as_bytes();
     if allow_bare_http {
         for at in pos..bytes.len() {
-            if at == 0 || !is_scheme_byte(bytes[at - 1]) {
+            if at == 0 || !is_scheme_byte(bytes[at - 1]) || percent_encoded_before(bytes, at) {
                 if let Some(len) = http_scheme_len(&bytes[at..]) {
                     return Some((at, at + len));
                 }
