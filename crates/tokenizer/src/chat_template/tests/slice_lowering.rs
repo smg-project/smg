@@ -89,10 +89,10 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("39_valid_conditional_alias", "{%- set v = messages -%}{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v[-1]['content'] }}|{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
         ("40_unindexed_slice_overwritten_before_loop", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("41_same_name_sibling_arms_both_slices_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages[0:2] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("42_indexed_slice_then_reassigned_to_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages -%}|{{ v | length }}", true),
-        ("43_read_in_true_arm_reassign_in_false_arm", "{%- set v = messages[1:] -%}{%- if true -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- else -%}{%- set v = messages -%}{%- endif -%}", true),
-        ("44_reassign_in_true_arm_read_in_false_arm", "{%- set v = messages[1:] -%}{%- if false -%}{%- set v = messages -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", true),
-        ("45_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if false -%}{%- set v = messages[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", false),
+        ("42_indexed_slice_then_reassigned_to_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages -%}|{{ v | length }}", false),
+        ("43_read_in_true_arm_reassign_in_false_arm", "{%- set v = messages[1:] -%}{%- if true -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- else -%}{%- set v = messages -%}{%- endif -%}", false),
+        ("44_reassign_in_true_arm_read_in_false_arm", "{%- set v = messages[1:] -%}{%- if false -%}{%- set v = messages -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", false),
+        ("45_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if false -%}{%- set v = messages[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", true),
         ("46_slice_created_and_killed_in_true_arm_before_loop", "{%- set v = messages -%}{%- if true -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("47_slice_created_and_killed_in_false_arm_before_loop", "{%- set v = messages -%}{%- if false -%}{%- else -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("48_reassign_in_both_arms_before_loop", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
@@ -101,6 +101,13 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("51_const_subscript_inside_loop_not_rewritten", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ v[0]['role'] }}{%- endfor -%}", false),
         ("52_for_body_set_inside_reading_loop_refused", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- set v = messages -%}{%- endfor -%}", false),
         ("53_macro_body_set_after_reading_loop_refused", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}", false),
+        ("54_valid_if_true_slice_else_messages", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
+        ("55_valid_if_elif_else_chain", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- elif messages[0]['role'] == 'tool' -%}{%- set w = messages[2:] -%}{%- else -%}{%- set v = messages -%}{%- set w = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- for i in range(w | length) -%}{{ w[i]['role'] }}{%- endfor -%}", true),
+        ("56_nested_if_after_intermediate_slice_refuses_middle", "{%- if false -%}{%- set a = messages[1:] -%}{%- else -%}{%- set b = messages[2:] -%}{%- if true -%}{%- set c = messages[1:] -%}{%- else -%}{%- set b = messages -%}{%- endif -%}{%- endif -%}{%- for i in range(b | length) -%}{{ b[i]['role'] }}{%- endfor -%}", false),
+        ("57_macro_defined_before_set_indexes_slice", "{%- macro t() -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endmacro -%}{%- set v = messages[1:] -%}{{ t() }}", true),
+        ("58_overwrite_under_if_true_refused", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("59_default_slice_reset_in_else_refused", "{%- set v = messages[1:] -%}{%- if messages[0]['role'] == 'system' -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("60_default_slice_reset_in_if_mirror_refused", "{%- set v = messages[1:] -%}{%- if messages[0]['role'] != 'system' -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
     ];
 
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
@@ -120,7 +127,25 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
             untouched_ok += 1;
         }
     }
-    assert_eq!((rewritten_ok, untouched_ok), (7, 46));
+    assert_eq!((rewritten_ok, untouched_ok), (8, 52));
+
+    // Normalized `{% generation %}` blocks become `{% if true %}` before lowering and must stay
+    // unrewritten when they overwrite an earlier slice so no dead list is built.
+    let gen_overwrite = "{%- set v = messages[1:] -%}{%- generation -%}{%- set v = messages -%}{%- endgeneration -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
+    let gen_state = ChatTemplateState::new(Some(gen_overwrite.to_owned())).unwrap();
+    assert!(
+        gen_state.original_source.is_none(),
+        "generation-block overwrite must leave template unrewritten"
+    );
+    assert_eq!(
+        render_with(gen_overwrite, &msgs, true),
+        render_with(gen_overwrite, &msgs, false)
+    );
+
+    // Confirm `macro` defined before `set` rewrites and compiles with `(messages[1:] | list)`.
+    let pre_macro = cases[56].1;
+    let pre_macro_lowered = materialize_indexed_slices(pre_macro).expect("pre-set macro rewrites");
+    assert!(pre_macro_lowered.contains("(messages[1:] | list)"));
 
     // Confirm engine scoping on cases 49 & 50: inner `set` inside `for`/`macro` does not rebind
     // outer `v`, so rendered output keeps only `messages[1:]` (omitting `system`).
