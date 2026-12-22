@@ -108,3 +108,110 @@ pub(crate) fn get_pair<'a>(
         (v1, v2)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Map, Value};
+
+    use super::{get_pair, HASHED_LOOKUPS, LINEAR_LOOKUPS};
+
+    fn take_counts() -> (usize, usize) {
+        (
+            LINEAR_LOOKUPS.with(|n| n.replace(0)),
+            HASHED_LOOKUPS.with(|n| n.replace(0)),
+        )
+    }
+
+    fn padded_map(entries: &[(&str, Value)], total_len: usize) -> Map<String, Value> {
+        let mut map = Map::with_capacity(total_len);
+        for (k, v) in entries {
+            map.insert((*k).to_string(), v.clone());
+        }
+        for i in 0..total_len.saturating_sub(entries.len()) {
+            map.insert(format!("pad_{i}"), json!(i));
+        }
+        map
+    }
+
+    struct PairCase<'a> {
+        label: &'a str,
+        entries: &'a [(&'a str, Value)],
+        want1: Option<Value>,
+        want2: Option<Value>,
+    }
+
+    #[test]
+    fn get_pair_reads_both_orders_caps_and_lazy_second_hash() {
+        const CAP: usize = 6;
+        let cases = [
+            PairCase {
+                label: "k1_then_k2",
+                entries: &[("k1", json!("a")), ("k2", json!("b"))],
+                want1: Some(json!("a")),
+                want2: Some(json!("b")),
+            },
+            PairCase {
+                label: "k2_then_k1",
+                entries: &[("k2", json!("b")), ("k1", json!("a"))],
+                want1: Some(json!("a")),
+                want2: Some(json!("b")),
+            },
+            PairCase {
+                label: "only_k1",
+                entries: &[("k1", json!("a"))],
+                want1: Some(json!("a")),
+                want2: None,
+            },
+            PairCase {
+                label: "only_k2",
+                entries: &[("k2", json!("b"))],
+                want1: None,
+                want2: Some(json!("b")),
+            },
+            PairCase {
+                label: "neither",
+                entries: &[],
+                want1: None,
+                want2: None,
+            },
+        ];
+
+        for case in &cases {
+            let label = case.label;
+            let entries = case.entries;
+            let want1 = &case.want1;
+            let want2 = &case.want2;
+            for len in [entries.len(), CAP, CAP + 1] {
+                let map = padded_map(entries, len);
+                let is_linear = len <= CAP;
+
+                let _ = take_counts();
+                let (v1, v2) = get_pair(&map, "k1", "k2", CAP, |_| true);
+                let (lin, hash) = take_counts();
+                assert_eq!(v1, want1.as_ref(), "{label} len={len} need_k2=true v1");
+                assert_eq!(v2, want2.as_ref(), "{label} len={len} need_k2=true v2");
+                assert_eq!(
+                    (lin, hash),
+                    if is_linear { (1, 0) } else { (0, 2) },
+                    "{label} len={len} need_k2=true counts"
+                );
+
+                // Above CAP, need_k2=false skips hashing k2 and returns None for v2.
+                let _ = take_counts();
+                let (v1, v2) = get_pair(&map, "k1", "k2", CAP, |_| false);
+                let (lin, hash) = take_counts();
+                assert_eq!(v1, want1.as_ref(), "{label} len={len} need_k2=false v1");
+                assert_eq!(
+                    v2,
+                    if is_linear { want2.as_ref() } else { None },
+                    "{label} len={len} need_k2=false v2"
+                );
+                assert_eq!(
+                    (lin, hash),
+                    if is_linear { (1, 0) } else { (0, 1) },
+                    "{label} len={len} need_k2=false counts"
+                );
+            }
+        }
+    }
+}
