@@ -8811,7 +8811,10 @@ async fn unrelated_zmq_reservation_lift_keeps_fresh_grpc_push_across_active_memb
         grpc_gate: parking_lot::Mutex::new(Some((grpc_entered_tx, grpc_release_rx))),
     });
     let engine = ScriptedEngine::new(Script::Split {
-        events: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 20))])),
+        events: Box::new(Script::StreamOpen(vec![
+            Ok(load_of(1, 15)),
+            Ok(load_of(1, 20)),
+        ])),
         loads: Box::new(Script::StreamOpen(vec![
             Ok(load_of(1, 5)),
             Ok(load_of(1, 10)),
@@ -9256,6 +9259,14 @@ async fn superseded_zmq_delivery_during_grpc_member_drain_does_not_mark_silent_g
         .await;
     }
 
+    assert!(
+        rank1_zmq
+            .runtime_state()
+            .expect("rank1 zmq runtime")
+            .pushes_load_records(),
+        "earlier ungated ZMQ load sets pushed_loads before incompatible replacement"
+    );
+
     let rank0_grpc = engine.rank_worker(base, 0, 4);
     let rank1_grpc = engine.rank_worker(base, 1, 4);
     registry
@@ -9263,6 +9274,10 @@ async fn superseded_zmq_delivery_during_grpc_member_drain_does_not_mark_silent_g
         .expect("register rank0 grpc");
     registry.register_or_replace(Arc::clone(&rank1_grpc));
     let rt1 = rank1_grpc.runtime_state().expect("rank1 runtime");
+    assert!(
+        !rt1.pushes_load_records(),
+        "incompatible ZMQ-to-gRPC replacement clears prior ZMQ pushed_loads"
+    );
 
     seed_shared_slot(
         &collector,
@@ -9296,14 +9311,10 @@ async fn superseded_zmq_delivery_during_grpc_member_drain_does_not_mark_silent_g
             .await
             .expect("remove_member_count entered")
             .expect("remove entered channel");
-        assert!(
-            rt1.pushes_load_records(),
-            "earlier ungated ZMQ load sets pushed_loads before dropping sw1"
-        );
     }
     assert!(
         !rt1.pushes_load_records(),
-        "canceled switch clears pushed_loads before superseded ZMQ load releases"
+        "pushed_loads stays clear before superseded ZMQ load releases"
     );
 
     let mut retry =
