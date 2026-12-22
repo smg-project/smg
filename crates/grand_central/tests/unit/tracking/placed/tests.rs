@@ -1527,4 +1527,22 @@ mod kept_send {
             "reacquired lazy end handle must credit completion once on drop"
         );
     }
+
+    #[test]
+    fn credit_only_unleased_end_is_non_empty_but_takes_no_tokens() {
+        let engine = hosted(&power_of_two_spec());
+        let w = ready_worker("http://placed-takes-tokens:8000", MODEL);
+        let members = single_pool(vec![Arc::clone(&w)]);
+
+        let placed = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        let guard = placed.guard_keeping_end(None);
+        let kept_end = RequestEnd::of(&guard);
+        assert!(!kept_end.is_empty());
+        assert!(!kept_end.takes_tokens());
+        let lazy_end = placed.end_of(|| RequestEnd::of(&guard));
+        assert!(!lazy_end.is_empty());
+        assert!(!lazy_end.takes_tokens());
+        drop((lazy_end, kept_end, guard, placed));
+    }
 }

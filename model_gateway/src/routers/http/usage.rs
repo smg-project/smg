@@ -49,7 +49,7 @@ fn reads_usage(route: &str) -> bool {
 
 #[inline(always)]
 pub(crate) fn end_takes(end: &RequestEnd, callers: &Callers) -> bool {
-    !end.is_empty() && callers.limits_tokens()
+    end.takes_tokens() && callers.limits_tokens()
 }
 
 #[inline]

@@ -1166,6 +1166,13 @@ impl TestFeed {
         Self(tx)
     }
 
+    fn replace(&self, next: LoadSnapshot) {
+        self.0.send_modify(|snapshot| {
+            *snapshot = Arc::new(next);
+            PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
+        });
+    }
+
     /// Publish `loads` as the current snapshot; a report without a sample instant is sampled now.
     pub fn publish(&self, loads: &HashMap<String, WorkerLoadResponse>) {
         let previous = self.0.borrow().clone();
@@ -1189,12 +1196,11 @@ impl TestFeed {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot {
+        self.replace(LoadSnapshot {
             entries,
             counts,
             ..LoadSnapshot::default()
-        }));
-        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
+        });
     }
 
     /// Publish `loads`, and a starting record for each of `joined`: the snapshot of a monitor whose
@@ -1243,11 +1249,10 @@ impl TestFeed {
                 (Arc::<str>::from(url), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot {
+        self.replace(LoadSnapshot {
             entries,
             ..LoadSnapshot::default()
-        }));
-        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
+        });
     }
 
     /// Publish `loads` while reconciling each worker's `local_at_sample` against its load timeline,
@@ -1294,12 +1299,11 @@ impl TestFeed {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot {
+        self.replace(LoadSnapshot {
             entries,
             counts,
             ..LoadSnapshot::default()
-        }));
-        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
+        });
     }
 }
 
@@ -4123,5 +4127,65 @@ mod tests {
             1,
             "slot fold must preserve full 64-bit denominators and match exact bucket total"
         );
+    }
+
+    #[test]
+    fn test_feed_publish_advances_published_loads_before_waking_readers() {
+        use std::{hint::spin_loop, thread};
+
+        const STEPS: usize = 60;
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|r| rx = r);
+        let mut rx = rx.expect("receiver attached");
+        let url = "http://test-feed-order:8000";
+        let min_expected: Arc<Vec<AtomicU64>> =
+            Arc::new((0..=STEPS).map(|_| AtomicU64::new(0)).collect());
+        let reader_min = Arc::clone(&min_expected);
+        let reader = thread::spawn(move || {
+            let mut seen = 0_usize;
+            while seen < STEPS {
+                let snap = rx.borrow_and_update().clone();
+                let current = snap
+                    .entries
+                    .get(url)
+                    .and_then(|e| e.sample.as_ref())
+                    .and_then(|s| s.load.loads.first())
+                    .and_then(|r| usize::try_from(r.num_running_reqs).ok())
+                    .unwrap_or(0);
+                if current > seen {
+                    let expected = reader_min[current].load(Ordering::Acquire);
+                    assert!(
+                        published_loads() >= expected,
+                        "snapshot {current} became visible before PUBLISHED_LOADS reached {expected}"
+                    );
+                    seen = current;
+                } else {
+                    spin_loop();
+                }
+            }
+        });
+
+        for step in 1..=STEPS {
+            let mut loads = HashMap::new();
+            loads.insert(
+                url.to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        num_running_reqs: i32::try_from(step).expect("step fits in i32"),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            min_expected[step].store(published_loads() + 1, Ordering::Release);
+            match step % 3 {
+                0 => feed.publish_with_workers(&[], &loads),
+                1 => feed.publish(&loads),
+                _ => feed.publish_with_starting(&loads, &[url]),
+            }
+        }
+        reader.join().expect("reader thread finished");
     }
 }

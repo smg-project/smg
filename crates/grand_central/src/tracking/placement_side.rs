@@ -768,6 +768,12 @@ impl RequestEnd {
         self.0.is_empty()
     }
 
+    #[inline]
+    #[must_use]
+    pub fn takes_tokens(&self) -> bool {
+        self.0 .0.is_some()
+    }
+
     /// A replica of `guard` that keeps the handle on `guard`'s end, so [`Self::of`] the replica
     /// answers the same request's end.
     #[inline(never)]

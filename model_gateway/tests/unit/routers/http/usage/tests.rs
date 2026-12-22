@@ -1536,3 +1536,132 @@ fn a_chat_or_completions_streams_worker_is_asked_under_a_limit_of_tokens_alone()
         assert!(!asks_frame(route, limited.callers()), "{route}");
     }
 }
+
+#[test]
+fn credit_only_unleased_end_skips_token_usage_beside_token_limited_binding() {
+    use smg_grand_central::document::{Admission, AppliedSpec, PolicySpec};
+    use smg_worker::test_support::ready_worker;
+
+    use crate::routers::common::{
+        placement::{select_single, tests::engine_on, PlacementInputs, Stated},
+        snapshot::{RoutingPool, WorkerRegistry},
+    };
+
+    let registry = WorkerRegistry::new();
+    registry
+        .register(ready_worker("http://h:1", "free"))
+        .expect("free worker registers");
+    registry
+        .register(ready_worker("http://h:2", "charged"))
+        .expect("charged worker registers");
+
+    for preset in ["least_load", "power_of_two"] {
+        let mut document = PolicySpec::preset(preset).expect("stock preset");
+        document.generation = 1;
+        let admission: Admission = serde_json::from_value(serde_json::json!({
+            "rate_limits": [{ "by": "admission", "tokens_per_minute": 600 }]
+        }))
+        .expect("token rate limit admission");
+        document.admissions.insert("limited".to_owned(), admission);
+        let mut charged_binding = document.bindings[0].clone();
+        charged_binding.matcher.model = "charged".into();
+        charged_binding.admission = Some("limited".to_owned());
+        document.bindings[0].matcher.model = "free".into();
+        document.bindings.push(charged_binding);
+
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        engine_on(
+            &policies,
+            AppliedSpec::validate(&document).expect("mixed-binding spec validates"),
+        );
+        let callers = policies.callers();
+        assert!(callers.limits_tokens(), "{preset}: document limits tokens");
+
+        let free_placed = select_single(
+            &registry,
+            &policies,
+            "free",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .expect("free request places");
+        let free_guard = free_placed.guard_keeping_end(None);
+        let free_end = RequestEnd::of(&free_guard);
+        assert!(
+            !free_end.is_empty(),
+            "{preset}: credit-only end stays non-empty for outcome reporting"
+        );
+        assert!(
+            !free_end.takes_tokens(),
+            "{preset}: credit-only end takes no tokens"
+        );
+        assert!(
+            !end_takes(&free_end, callers),
+            "{preset}: credit-only end must not take tokens"
+        );
+        assert!(
+            StreamUsageObserver::for_readers(
+                None,
+                RESPONSES_ROUTE,
+                &free_end,
+                callers,
+                CachedPart::Stated,
+            )
+            .is_none(),
+            "{preset}: credit-only end must not allocate SSE usage observer"
+        );
+        let lazy_end = free_placed.end_of(|| RequestEnd::of(&free_guard));
+        assert!(
+            !lazy_end.is_empty(),
+            "{preset}: lazy credit-only end stays non-empty"
+        );
+        assert!(
+            !lazy_end.takes_tokens(),
+            "{preset}: lazy credit-only end takes no tokens"
+        );
+        assert!(
+            !end_takes(&lazy_end, callers),
+            "{preset}: lazy credit-only end must not take tokens"
+        );
+        drop((lazy_end, free_end, free_guard, free_placed));
+
+        let charged_placed = select_single(
+            &registry,
+            &policies,
+            "charged",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .expect("charged request places");
+        let charged_guard = charged_placed.guard_keeping_end(None);
+        let charged_end = RequestEnd::of(&charged_guard);
+        assert!(
+            !charged_end.is_empty(),
+            "{preset}: token-limited end is non-empty"
+        );
+        assert!(
+            charged_end.takes_tokens(),
+            "{preset}: token-limited end takes tokens"
+        );
+        assert!(
+            end_takes(&charged_end, callers),
+            "{preset}: token-limited end still takes tokens"
+        );
+        assert!(
+            StreamUsageObserver::for_readers(
+                None,
+                RESPONSES_ROUTE,
+                &charged_end,
+                callers,
+                CachedPart::Stated,
+            )
+            .is_some(),
+            "{preset}: token-limited end still creates SSE usage observer"
+        );
+        drop((charged_end, charged_guard, charged_placed));
+    }
+}

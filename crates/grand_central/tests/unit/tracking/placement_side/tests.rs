@@ -1653,6 +1653,7 @@ fn the_readers_of_a_shared_end_each_add_their_part() {
     second.add_tokens(7, 4);
     let end = second.take(false);
     assert!(!end.is_empty());
+    assert!(end.takes_tokens());
     end.report(200, || true);
     shared.add_tokens(9, 9);
     drop((end, guard));
@@ -1728,6 +1729,7 @@ fn an_empty_handle_adds_no_tokens() {
     let end = RequestEnd::default();
     end.add_tokens(7, 5);
     assert!(end.is_empty());
+    assert!(!end.takes_tokens());
     let shared = SharedEnd::among(RequestEnd::default());
     shared.reader().add_tokens(7, 5);
     assert!(shared.take(false).is_empty());
