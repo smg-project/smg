@@ -1,6 +1,6 @@
 use tokenizers::{
     decoders::DecoderWrapper, pattern::Pattern, pre_tokenizers::metaspace::PrependScheme,
-    utils::SysRegex,
+    utils::SysRegex, Decoder as _,
 };
 
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
 thread_local! {
     static ZERO_WIDTH_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ZERO_WIDTH_FULL_SCAN_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ZERO_WIDTH_REPLAY_STAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -25,11 +26,21 @@ fn count_zero_width_full_scan(bytes: usize) {
 }
 
 #[cfg(test)]
+fn count_zero_width_replay_stage() {
+    ZERO_WIDTH_REPLAY_STAGES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
 pub(crate) fn zero_width_probe_stats() -> (u64, u64) {
     (
         ZERO_WIDTH_PROBES.with(std::cell::Cell::get),
         ZERO_WIDTH_FULL_SCAN_BYTES.with(std::cell::Cell::get),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn zero_width_replay_stages() -> u64 {
+    ZERO_WIDTH_REPLAY_STAGES.with(std::cell::Cell::get)
 }
 
 /// A piece of decoded text with one `(start_tok, end_tok)` half-open input-token range per byte
@@ -164,15 +175,154 @@ fn stage_always_rewrites_prefix(stage: &DecoderWrapper) -> bool {
     }
 }
 
+#[derive(Clone)]
+struct TextPiece {
+    text: String,
+    source: (u32, u32),
+}
+
+enum ReplayedPrefix {
+    NotNeeded,
+    Removed,
+    Text(String),
+}
+
+fn union_text_sources(pieces: &[TextPiece]) -> (u32, u32) {
+    let mut start = u32::MAX;
+    let mut end = 0u32;
+    for p in pieces {
+        start = start.min(p.source.0);
+        end = end.max(p.source.1);
+    }
+    if start == u32::MAX {
+        (0, 0)
+    } else {
+        (start, end)
+    }
+}
+
+fn close_text_byte_run(
+    bytes: &mut Vec<u8>,
+    sources: &mut Vec<(u32, u32)>,
+    out: &mut Vec<TextPiece>,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        out.push(TextPiece {
+            text: valid.to_string(),
+            source: union_owners(sources),
+        });
+    } else {
+        for &source in sources.iter() {
+            out.push(TextPiece {
+                text: "\u{FFFD}".to_string(),
+                source,
+            });
+        }
+    }
+    bytes.clear();
+    sources.clear();
+}
+
+fn replay_stage_text(stage: &DecoderWrapper, pieces: Vec<TextPiece>) -> Option<Vec<TextPiece>> {
+    #[cfg(test)]
+    count_zero_width_replay_stage();
+    if pieces.is_empty() {
+        return Some(pieces);
+    }
+    match stage {
+        DecoderWrapper::Sequence(seq) => {
+            let mut cur = pieces;
+            for sub in seq.get_decoders() {
+                cur = replay_stage_text(sub, cur)?;
+            }
+            Some(cur)
+        }
+        DecoderWrapper::Fuse(_) | DecoderWrapper::ByteLevel(_) => {
+            let source = union_text_sources(&pieces);
+            let texts: Vec<String> = pieces.into_iter().map(|p| p.text).collect();
+            let out = stage.decode_chain(texts).ok()?;
+            Some(
+                out.into_iter()
+                    .map(|text| TextPiece { text, source })
+                    .collect(),
+            )
+        }
+        DecoderWrapper::Replace(_)
+        | DecoderWrapper::Strip(_)
+        | DecoderWrapper::Metaspace(_)
+        | DecoderWrapper::WordPiece(_)
+        | DecoderWrapper::BPE(_) => {
+            let (texts, sources): (Vec<String>, Vec<(u32, u32)>) =
+                pieces.into_iter().map(|p| (p.text, p.source)).unzip();
+            let out = stage.decode_chain(texts).ok()?;
+            if out.len() != sources.len() {
+                return None;
+            }
+            Some(
+                out.into_iter()
+                    .zip(sources)
+                    .map(|(text, source)| TextPiece { text, source })
+                    .collect(),
+            )
+        }
+        DecoderWrapper::ByteFallback(_) => {
+            let mut out = Vec::with_capacity(pieces.len());
+            let mut run_bytes = Vec::new();
+            let mut run_sources = Vec::new();
+            for piece in pieces {
+                if let Some(byte) = byte_token(&piece.text) {
+                    run_bytes.push(byte);
+                    run_sources.push(piece.source);
+                } else {
+                    close_text_byte_run(&mut run_bytes, &mut run_sources, &mut out);
+                    out.push(piece);
+                }
+            }
+            close_text_byte_run(&mut run_bytes, &mut run_sources, &mut out);
+            Some(out)
+        }
+        DecoderWrapper::CTC(ctc) => {
+            let mut deduped: Vec<TextPiece> = Vec::with_capacity(pieces.len());
+            for piece in pieces {
+                if let Some(prev) = deduped.last_mut().filter(|p| p.text == piece.text) {
+                    prev.source = (
+                        prev.source.0.min(piece.source.0),
+                        prev.source.1.max(piece.source.1),
+                    );
+                } else {
+                    deduped.push(piece);
+                }
+            }
+            let mut out = Vec::with_capacity(deduped.len());
+            for mut piece in deduped {
+                piece.text = piece.text.replace(&ctc.pad_token, "");
+                if ctc.cleanup {
+                    for (pat, repl) in CLEANUP_RULES {
+                        piece.text = piece.text.replace(pat, repl);
+                    }
+                    piece.text = piece.text.replace(&ctc.word_delimiter_token, " ");
+                }
+                if !piece.text.is_empty() {
+                    out.push(piece);
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
 struct PrefixReplay<'a> {
     preceding: &'a [&'a DecoderWrapper],
-    initial: &'a [TrackedPiece],
+    initial: &'a [TextPiece],
     always_replay: bool,
     has_byte_fallback: bool,
 }
 
 impl<'a> PrefixReplay<'a> {
-    fn replay_for(&self, left_end: usize) -> Option<String> {
+    fn replay_for(&self, left_end: usize, piece_source: (u32, u32)) -> Option<ReplayedPrefix> {
         let needs_replay = self.always_replay
             || (self.has_byte_fallback
                 && left_end > 0
@@ -180,11 +330,17 @@ impl<'a> PrefixReplay<'a> {
                 && byte_token(&self.initial[left_end - 1].text).is_some()
                 && byte_token(&self.initial[left_end].text).is_some());
         if !needs_replay {
-            return None;
+            return Some(ReplayedPrefix::NotNeeded);
         }
         let end = left_end.min(self.initial.len());
-        let pieces = run_stages(self.preceding, self.initial[..end].to_vec(), false, None)?;
-        Some(pieces.into_iter().last().map_or_default(|p| p.text))
+        let mut cur = self.initial[..end].to_vec();
+        for &stage in self.preceding {
+            cur = replay_stage_text(stage, cur)?;
+        }
+        match cur.into_iter().rev().find(|p| p.source.1 > piece_source.0) {
+            Some(matched) => Some(ReplayedPrefix::Text(matched.text)),
+            None => Some(ReplayedPrefix::Removed),
+        }
     }
 }
 
@@ -210,7 +366,21 @@ fn run_stages(
         seen_rewrite |= stage_always_rewrites_prefix(stage);
         seen_byte_fallback |= matches!(stage, DecoderWrapper::ByteFallback(_));
     }
-    let initial = needs_snapshot.then(|| pieces.clone());
+    let initial: Option<Vec<TextPiece>> = needs_snapshot.then(|| {
+        pieces
+            .iter()
+            .map(|p| TextPiece {
+                text: p.text.clone(),
+                source: p.source,
+            })
+            .collect()
+    });
+    let mut has_later_replace = vec![false; stages.len()];
+    let mut seen_later_replace = false;
+    for idx in (0..stages.len()).rev() {
+        has_later_replace[idx] = seen_later_replace;
+        seen_later_replace |= matches!(stages[idx], DecoderWrapper::Replace(_));
+    }
 
     let mut cur = pieces;
     let mut always_replay = false;
@@ -226,7 +396,8 @@ fn run_stages(
                 },
             )
         });
-        cur = apply_single_stage(stage, cur, finish, cuts, replay.as_ref())?;
+        let stage_cuts = (!has_later_replace[idx]).then_some(cuts).flatten();
+        cur = apply_single_stage(stage, cur, finish, stage_cuts, replay.as_ref())?;
         always_replay |= stage_always_rewrites_prefix(stage);
         has_byte_fallback |= matches!(stage, DecoderWrapper::ByteFallback(_));
     }
@@ -588,7 +759,7 @@ impl<'a> RegexProbes<'a> {
         }
     }
 
-    fn left_matches_at(&self, prefix: &str, force_verify_on_hit: bool) -> bool {
+    fn left_matches_at(&self, prefix: &str) -> bool {
         let end = prefix.len();
         #[cfg(test)]
         count_zero_width_probe();
@@ -596,7 +767,7 @@ impl<'a> RegexProbes<'a> {
             if re.find_iter(prefix).next() != Some((end, end)) {
                 return false;
             }
-            if !self.needs_verify_on_hit && !force_verify_on_hit {
+            if !self.needs_verify_on_hit {
                 return true;
             }
         }
@@ -605,6 +776,38 @@ impl<'a> RegexProbes<'a> {
         self.regex
             .find_iter(prefix)
             .any(|(s, e)| s == end && e == end)
+    }
+
+    fn left_matches_replayed(
+        &self,
+        replayed_text: &str,
+        expected_before: &str,
+        content: &str,
+    ) -> bool {
+        #[cfg(test)]
+        count_zero_width_probe();
+        #[cfg(test)]
+        count_zero_width_full_scan(replayed_text.len());
+        let Ok(matches) = self.regex.find_matches(replayed_text) else {
+            return false;
+        };
+        let mut out_pos = 0usize;
+        for ((s, e), is_match) in matches {
+            if !is_match {
+                let seg = &replayed_text[s..e];
+                if !expected_before[out_pos..].starts_with(seg) {
+                    return false;
+                }
+                out_pos += seg.len();
+            } else if out_pos == expected_before.len() {
+                return true;
+            } else if !expected_before[out_pos..].starts_with(content) {
+                return false;
+            } else {
+                out_pos += content.len();
+            }
+        }
+        false
     }
 }
 
@@ -766,12 +969,21 @@ fn replace_regex(
             } else {
                 let left_owner = piece.owners[start - 1];
                 let raw_prefix = &piece.text[..start];
-                let replayed = replay.and_then(|r| r.replay_for(left_owner.1 as usize));
-                let (prefix, force_verify) = match replayed.as_deref() {
-                    Some(text) => (text, text != raw_prefix),
-                    None => (raw_prefix, false),
+                let replayed = match replay {
+                    Some(r) => r.replay_for(left_owner.1 as usize, piece.source)?,
+                    None => ReplayedPrefix::NotNeeded,
                 };
-                if probes.left_matches_at(prefix, force_verify) {
+                let left_owns = match replayed {
+                    ReplayedPrefix::Removed => false,
+                    ReplayedPrefix::NotNeeded => probes.left_matches_at(raw_prefix),
+                    ReplayedPrefix::Text(text) if text == raw_prefix => {
+                        probes.left_matches_at(raw_prefix)
+                    }
+                    ReplayedPrefix::Text(text) => {
+                        probes.left_matches_replayed(&text, &new_text, content)
+                    }
+                };
+                if left_owns {
                     left_owner
                 } else {
                     piece.owners[start]
@@ -808,21 +1020,22 @@ fn apply_metaspace_piece(piece: TrackedPiece, marker: char, drop_marker: bool) -
     }
 }
 
+const CLEANUP_RULES: [(&str, &str); 11] = [
+    (" .", "."),
+    (" ?", "?"),
+    (" !", "!"),
+    (" ,", ","),
+    (" ' ", "'"),
+    (" n't", "n't"),
+    (" 'm", "'m"),
+    (" do not", " don't"),
+    (" 's", "'s"),
+    (" 've", "'ve"),
+    (" 're", "'re"),
+];
+
 fn cleanup_tracked(piece: &mut TrackedPiece) {
-    const RULES: [(&str, &str); 11] = [
-        (" .", "."),
-        (" ?", "?"),
-        (" !", "!"),
-        (" ,", ","),
-        (" ' ", "'"),
-        (" n't", "n't"),
-        (" 'm", "'m"),
-        (" do not", " don't"),
-        (" 's", "'s"),
-        (" 've", "'ve"),
-        (" 're", "'re"),
-    ];
-    for (pat, repl) in RULES {
+    for (pat, repl) in CLEANUP_RULES {
         replace_literal(piece, pat, repl);
     }
 }

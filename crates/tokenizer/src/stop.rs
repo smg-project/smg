@@ -3414,5 +3414,190 @@ mod tests {
             dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
             vec![0..8]
         );
+
+        // 30. Lengthened prefix replay `Replace(/mid$/, "mid\u{FFFD}") -> Replace(/mid\K/, "+")`
+        // matches the insertion at byte 3 (`mid+`) instead of requiring end-of-replayed-text.
+        let lengthen_re_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "mid$"}, "content": "mid\u{FFFD}"},
+                    {"type": "Replace", "pattern": {"Regex": "mid\\K"}, "content": "+"}
+                ]
+            }
+        });
+        let lengthen_re_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            lengthen_re_file.path(),
+            serde_json::to_vec(&lengthen_re_def).unwrap(),
+        )
+        .unwrap();
+        let lengthen_re_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(lengthen_re_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(lengthen_re_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "mid+tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..4]
+        );
+
+        // 31. Intermediate Replace stages keep exact owners whenever a later Replace may replay.
+        let inter_cut_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "mid\\K"}, "content": "x"},
+                    {"type": "Replace", "pattern": {"String": "end\u{FFFD}tail"}, "content": "tail"},
+                    {"type": "Replace", "pattern": {"Regex": "x\\K"}, "content": "\u{FFFD}"}
+                ]
+            }
+        });
+        let inter_cut_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            inter_cut_file.path(),
+            serde_json::to_vec(&inter_cut_def).unwrap(),
+        )
+        .unwrap();
+        let inter_cut_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(inter_cut_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(inter_cut_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 4, 2, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 2, None)
+                .unwrap();
+        }
+        assert_eq!(out, "midx\u{FFFD}tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![7..7]
+        );
+
+        // 32. Replay selects pieces by source range and treats a CTC-removed piece as absent.
+        let ctc_drop_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "p": 1, "<0x61>": 2, "<0x62>": 3}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Replace", "pattern": {"Regex": "a$"}, "content": "<pad>"},
+                    {"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": false},
+                    {"type": "Replace", "pattern": {"Regex": "p\\K|(?=b)"}, "content": "\u{FFFD}"}
+                ]
+            }
+        });
+        let ctc_drop_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            ctc_drop_file.path(),
+            serde_json::to_vec(&ctc_drop_def).unwrap(),
+        )
+        .unwrap();
+        let ctc_drop_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(ctc_drop_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(ctc_drop_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 2, 3].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "p\u{FFFD}a\u{FFFD}b");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![4..5]
+        );
+
+        // 33. Nonrecursive text-only replay keeps 4 chained Replace(/(?=a)|$/, "\u{FFFD}") stages
+        // over 512 marked `a` tokens bounded (thousands of stage replays, never exponential).
+        let deep_chain_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=a)|$"}, "content": "\u{FFFD}"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=a)|$"}, "content": "\u{FFFD}"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=a)|$"}, "content": "\u{FFFD}"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=a)|$"}, "content": "\u{FFFD}"}
+                ]
+            }
+        });
+        let deep_chain_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            deep_chain_file.path(),
+            serde_json::to_vec(&deep_chain_def).unwrap(),
+        )
+        .unwrap();
+        let deep_chain_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(deep_chain_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let replays_before = crate::tracked_decode::zero_width_replay_stages();
+        let (_, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let mut dec =
+            StopSequenceDecoder::new(deep_chain_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for _ in 0..512 {
+            dec.process_token_into_tracking(1, &mut out, true, None)
+                .unwrap();
+        }
+        dec.finish_into(&mut out).unwrap();
+        let replays_after = crate::tracked_decode::zero_width_replay_stages();
+        let (_, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        let ranges: Vec<_> = dec.drain_resolved_stop_ranges().collect();
+        assert_eq!(ranges.len(), 512);
+        assert_eq!(ranges[0], 0..25);
+        assert_eq!(ranges[511].end, out.len());
+        assert!(
+            replays_after - replays_before <= 512 * 10,
+            "chained replay stages exploded: got {}",
+            replays_after - replays_before
+        );
+        assert_eq!(
+            scans_after - scans_before,
+            0,
+            "pure zero-width chained replacements must stay on O(1) end-anchored probes"
+        );
     }
 }
