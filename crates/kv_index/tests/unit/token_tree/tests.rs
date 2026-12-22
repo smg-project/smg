@@ -8934,4 +8934,84 @@ fn evict_tenant_revalidates_cached_unowned_ancestors_after_reattachment() {
     );
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // Split of a cached Owner(G)'s `below` hop: a t1 insert ending inside B's edge puts a new
+    // prefix X between G and B with t1 attached, so the shortcut must stop trusting B -> G.
+    let tree = TokenTree::with_config(1, EvictionPolicy::Fifo);
+    let p1234 = [444_001, 444_002, 444_003, 444_004];
+    let p1235 = [444_001, 444_002, 444_003, 444_005];
+    let s_path = [444_001, 444_008];
+    let p9 = [444_009];
+    tree.insert_tokens(&p1234, "t1");
+    tree.insert_tokens(&p1234, "t2");
+    tree.insert_tokens(&p1234[..1], "t2");
+    tree.insert_tokens(&p1235, "t1");
+    tree.insert_tokens(&p1235, "t2");
+    tree.insert_tokens(&p9, "t1");
+
+    let g_node = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&p1234[..1], 1))
+            .expect("root G")
+            .value(),
+    );
+    let b_node = Arc::clone(
+        g_node
+            .children
+            .get(&page_key_of(&p1234[1..2], 1))
+            .expect("two-token B under G")
+            .value(),
+    );
+    assert_eq!(b_node.tokens.read().len(), 2);
+    assert!(node_parent_is(&b_node, &g_node));
+    let mut s_node: Option<NodeRef> = None;
+    let mut steps = 0usize;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {
+            steps += 1;
+            if steps == 1 {
+                tree.insert_tokens(&s_path, "t1");
+                s_node = Some(Arc::clone(
+                    g_node
+                        .children
+                        .get(&page_key_of(&s_path[1..], 1))
+                        .expect("blocker S")
+                        .value(),
+                ));
+                tree.evict_tenant(&tenant("t1"), 3);
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 3);
+                assert!(g_node.tenant_last_access_time.contains_key("t1"));
+                assert!(!b_node.tenant_last_access_time.contains_key("t1"));
+            } else if steps == 2 {
+                tree.insert_tokens(&p1234[..2], "t1");
+                let x_node = Arc::clone(
+                    g_node
+                        .children
+                        .get(&page_key_of(&p1234[1..2], 1))
+                        .expect("split prefix X")
+                        .value(),
+                );
+                assert!(!node_parent_is(&b_node, &g_node));
+                assert!(node_parent_is(&b_node, &x_node));
+                assert!(x_node.tenant_last_access_time.contains_key("t1"));
+                assert!(!b_node.tenant_last_access_time.contains_key("t1"));
+                let _ = tree.remove_tenant_and_cleanup(
+                    s_node.as_ref().expect("S inserted on step 1"),
+                    &tenant("t1"),
+                );
+                assert_eq!(tree.tenant_token_size(&tenant("t1")), 3);
+            }
+        },
+        || {},
+    );
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "split above cached below B must invalidate Owner(G) shortcut and evict new prefix X"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
