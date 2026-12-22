@@ -3603,7 +3603,11 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
     }
 
     pa_mask.store(0, SeqCst);
-    engine.sweep(Instant::now());
+    let b_only = LoadSnapshot::from_loads_for_test(vec![(
+        pb_url.to_owned(),
+        one_rank_load_reqs_only(0, 0.0, 0.0),
+    )]);
+    engine.admitted_loads(&b_only, Instant::now());
     tokio::select! {
         biased;
         turn = &mut turn_a => assert_eq!(turn, Turn::Now),

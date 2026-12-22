@@ -1068,7 +1068,8 @@ pub(super) struct Since {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     worker: (WorkerId, u16, u16),
-    /// Updated before publishing the senders table. Zero while retired; reactivating stores 2 until `sync_senders`.
+    /// Updated before publishing the senders table. Zero while retired. Reactivating stores 2 so
+    /// a booked send reaches live peers (`Booking::sent`) until `sync_senders` sets the count.
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     unobservable: bool,
@@ -2428,12 +2429,11 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     let Some(new_pub) = new.publication_at(&held.filed, held.worker.as_ref()) else {
         return;
     };
-    let cur_pub = slot
+    let retained_pub = slot
         .as_ref()
         .and_then(|old| old.publication_at(&held.filed, held.worker.as_ref()))
-        .unwrap_or(0)
-        .max(held.publication);
-    if new_pub > cur_pub {
+        .unwrap_or(0);
+    if new_pub > held.publication && new_pub >= retained_pub {
         *slot = Some(Arc::clone(new));
     }
 }
