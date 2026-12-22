@@ -26,13 +26,63 @@ use std::{
 };
 
 use crate::{
-    chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
+    chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage, ThinkingType},
     common::{invalid, Tool, ToolChoice},
     ext::{
         kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
         ProviderExt,
     },
 };
+
+/// Values a profile overwrote before a worker card could resolve the model. Only destructive
+/// rewrites need storage: GLM and K3 agree on the defaults for omitted sampling fields.
+#[derive(Clone, Debug, Default)]
+pub struct ChatProfileRewrites {
+    flash_sampling: Option<(Option<f32>, Option<f32>, Option<i32>)>,
+    reasoning_effort: Option<String>,
+    thinking_effort: Option<String>,
+    adaptive: bool,
+}
+
+impl ChatProfileRewrites {
+    fn restore_thinking(self, req: &mut ChatCompletionRequest) {
+        if let Some(effort) = self.reasoning_effort {
+            req.reasoning_effort = Some(effort);
+        }
+        if let Some(thinking) = &mut req.thinking {
+            if let Some(effort) = self.thinking_effort {
+                thinking.effort = Some(effort);
+            }
+            if self.adaptive {
+                thinking.r#type = Some(ThinkingType::Adaptive);
+            }
+        }
+    }
+}
+
+fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&'static str>) {
+    let rewrite = |effort: &mut String| {
+        let mapped = level(effort)?;
+        (mapped != effort).then(|| std::mem::replace(effort, mapped.into()))
+    };
+    if let Some(original) = req.reasoning_effort.as_mut().and_then(rewrite) {
+        req.profile_rewrites
+            .get_or_insert_default()
+            .reasoning_effort
+            .get_or_insert(original);
+    }
+    if let Some(original) = req
+        .thinking
+        .as_mut()
+        .and_then(|t| t.effort.as_mut())
+        .and_then(rewrite)
+    {
+        req.profile_rewrites
+            .get_or_insert_default()
+            .thinking_effort
+            .get_or_insert(original);
+    }
+}
 
 /// What the configured model aliases record for a name. An alias is resolved
 /// into the request's model id before the response side reads it, so the
@@ -307,8 +357,11 @@ impl ProviderProfile {
         effort
     }
 
-    /// Revalidate `tool_choice` and apply resolved-model series rules (`GLM-5.3`, `Kimi K3`)
-    /// before Chat dispatch.
+    /// Recheck `tool_choice` before Chat dispatch. GLM-5.3 fills sampling defaults, checks
+    /// thinking and maps efforts; Flash also applies `do_sample` and zero `top_p` overrides
+    /// and checks the effective sampling values. Kimi K3 fills defaults and checks sampling,
+    /// `n`, thinking and strict tools against the client's inputs, not Flash's overrides.
+    /// This does not repeat general ingress validation or restore stripped message extensions.
     pub fn prepare_resolved_chat(
         self,
         req: &mut ChatCompletionRequest,
@@ -321,16 +374,33 @@ impl ProviderProfile {
         match self {
             Self::Zai => {
                 let flash = self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
-                if flash {
-                    zai::apply_flash_sampling(req);
-                }
                 if flash || self.is_resolved_series(requested, canonical, zai::is_glm53_name) {
+                    if let Some(original) = req.profile_rewrites.take() {
+                        original.restore_thinking(req);
+                    }
+                    zai::apply_sampling_defaults(req);
+                    if flash {
+                        zai::apply_flash_sampling(req);
+                        zai::validate_flash_sampling(req)?;
+                    }
+                    zai::validate_glm53_thinking(req)?;
                     zai::map_glm53_efforts(req);
                 }
                 Ok(())
             }
             Self::Kimi if self.is_resolved_series(requested, canonical, kimi::is_k3_name) => {
-                kimi::validate_strict_tools(req)
+                if let Some(original) = req.profile_rewrites.take() {
+                    if let Some(sampling) = original.flash_sampling {
+                        (req.temperature, req.top_p, req.top_k) = sampling;
+                        if let Some(k) = req.top_k {
+                            crate::sampling_params::validate_top_k_value(k)
+                                .map_err(|e| crate::common::on_field(e, "top_k"))?;
+                        }
+                    }
+                    original.restore_thinking(req);
+                }
+                kimi::apply_k3_defaults(req);
+                kimi::validate_k3(req)
             }
             _ => Ok(()),
         }
@@ -1395,6 +1465,74 @@ fn root_role_error() -> validator::ValidationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_values_survive_normalization_but_are_not_wire_fields() {
+        let mut req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "preserve-input/glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.6, "top_p": 0.95, "do_sample": false,
+        }))
+        .expect("chat request");
+        ProviderProfile::Zai.normalize_chat(&mut req);
+        ProviderProfile::Zai.normalize_chat(&mut req);
+        let wire = serde_json::to_value(&req).expect("serialize chat");
+        assert!(wire.get("profile_rewrites").is_none());
+        assert_eq!(wire["top_p"], 1.0);
+        ProviderProfile::Kimi
+            .prepare_resolved_chat(
+                &mut req,
+                "preserve-input/glm-5.3-flash",
+                Some("preserve-input/kimi-k3"),
+            )
+            .expect("valid K3 sampling");
+        assert_eq!(
+            (req.temperature, req.top_p, req.top_k),
+            (Some(0.6), Some(0.95), None)
+        );
+        assert_eq!(
+            (req.n, req.frequency_penalty, req.presence_penalty),
+            (Some(1), Some(0.0), Some(0.0))
+        );
+        let mut supplied = wire;
+        supplied["profile_rewrites"] = serde_json::json!({"adaptive":true});
+        let parsed: ChatCompletionRequest = serde_json::from_value(supplied).expect("chat request");
+        assert!(parsed.profile_rewrites.is_none());
+    }
+
+    #[test]
+    fn a_resolved_series_reads_thinking_before_deepseek_aliases_it() {
+        let model = "preserve-thinking/deepseek-v4-pro";
+        for (target, fields, code) in [
+            (
+                "kimi-k3",
+                serde_json::json!({"thinking":{"type":"adaptive"}}),
+                "thinking_type_not_supported",
+            ),
+            (
+                "kimi-k3",
+                serde_json::json!({"thinking":{"effort":"medium"}}),
+                "thinking_effort_invalid",
+            ),
+            (
+                "glm-5.3",
+                serde_json::json!({"reasoning_effort":"ultra"}),
+                "reasoning_effort_not_allowed",
+            ),
+        ] {
+            let mut body = fields;
+            body["model"] = serde_json::json!(model);
+            body["messages"] = serde_json::json!([{"role":"user", "content":"hi"}]);
+            let mut req: ChatCompletionRequest =
+                serde_json::from_value(body).expect("chat request");
+            ProviderProfile::DeepSeek.normalize_chat(&mut req);
+            let profile = ProviderProfile::for_resolved_model(model, Some(target));
+            let err = profile
+                .prepare_resolved_chat(&mut req, model, Some(target))
+                .expect_err("original input is invalid for the resolved series");
+            assert_eq!(err.code, code);
+        }
+    }
 
     #[test]
     fn only_the_kimi_profile_exposes_message_declared_tools() {

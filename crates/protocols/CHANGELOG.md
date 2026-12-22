@@ -52,9 +52,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   requested model name and its one alias resolution, keeping the vendor-contract binding rule
   beside `ProviderProfile::register_model_aliases`. The second maps a Responses
   `reasoning.effort` for a converted Chat prompt under the resolved model (GLM-5.3 levels). The
-  third revalidates `tool_choice` and applies resolved-model series rules (GLM-5.3, Kimi K3)
-  before Chat dispatch, and the fourth formats a validation error with the same 400 response
-  shape as `ValidatedJson`.
+  third rechecks `tool_choice` before Chat dispatch. GLM-5.3 fills sampling defaults, checks
+  thinking and maps efforts. Flash also applies `do_sample` and zero `top_p` overrides and checks
+  effective sampling. Kimi K3 fills defaults and checks sampling, `n`, thinking and strict tools
+  against the original inputs. The fourth formats a validation error as `ValidatedJson` does.
+- `ChatCompletionRequest.profile_rewrites` keeps values changed at ingress so a worker card
+  resolving to a different contract does not validate the rewritten values as client input.
+  This field is not on the wire. Full Rust struct literals must set `profile_rewrites: None`.
 - Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
   the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
   to `false` and is serialized only when true. The response omits the ids unless requested.

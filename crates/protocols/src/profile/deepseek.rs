@@ -115,19 +115,11 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     // thinking on), so the request reads as `enabled` from here on.
     if let Some(thinking) = req.thinking.as_mut() {
         if thinking.r#type == Some(ThinkingType::Adaptive) {
+            req.profile_rewrites.get_or_insert_default().adaptive = true;
             thinking.r#type = Some(ThinkingType::Enabled);
         }
-        if let Some(effort) = thinking.effort.as_mut() {
-            if let Some(level) = vendor_alias(effort) {
-                *effort = level.into();
-            }
-        }
     }
-    if let Some(effort) = req.reasoning_effort.as_mut() {
-        if let Some(level) = vendor_alias(effort) {
-            *effort = level.into();
-        }
-    }
+    super::map_chat_efforts(req, vendor_alias);
     drop_forced_choice_without_tools(req);
     // Native V4 and V4.1 renderers have different defaults and effort
     // precedence. Resolve the provider contract once and pass the same

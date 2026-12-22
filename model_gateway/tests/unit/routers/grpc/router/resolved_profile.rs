@@ -762,3 +762,192 @@ async fn a_card_only_alias_of_k3_or_glm53_applies_resolved_rules_without_configu
         [[EFFORT_ID, LOW_ID]; 3].map(Vec::from)
     );
 }
+
+async fn chat_under_alias(
+    router: &GrpcRouter,
+    alias: &str,
+    mut fields: serde_json::Value,
+) -> Response {
+    fields["model"] = json!(alias);
+    fields["messages"] = json!([{"role": "user", "content": "hi"}]);
+    let chat: ChatCompletionRequest = validated(fields).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    router
+        .route_chat(None, &tenant, Arc::new(chat), alias)
+        .await
+}
+
+async fn assert_refused_before_dispatch(response: Response, seen: &Seen, code: &str) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(
+        (
+            status,
+            payload["error"]["code"].as_str(),
+            prompt_sent(seen).is_some()
+        ),
+        (StatusCode::BAD_REQUEST, Some(code), false),
+        "{payload}"
+    );
+}
+
+#[tokio::test]
+async fn resolved_flash_applies_defaults_before_greedy_overrides() {
+    const ALIAS: &str = "flash-defaults/glm-5.3-flash";
+    const K2: &str = "flash-defaults/kimi-k2";
+    const LIVE: &str = "flash-defaults/glm-5.3-flash-live";
+    ProviderProfile::register_model_aliases([(K2, LIVE), (ALIAS, K2)]);
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(LIVE).with_alias(ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (fields, temperature, top_p, top_k) in [
+        (json!({"do_sample":true}), 1.0, 0.95, -1),
+        (json!({"do_sample":false}), 0.0, 1.0, 1),
+        (
+            json!({"temperature":0.6, "top_p":0.7, "top_k":8}),
+            0.6,
+            0.7,
+            8,
+        ),
+    ] {
+        let response = chat_under_alias(&router, ALIAS, fields).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sp = seen
+            .lock()
+            .expect("recorded request")
+            .take()
+            .expect("reached engine")
+            .sampling_params
+            .expect("sampling params");
+        assert_eq!(
+            (sp.temperature, sp.top_p, sp.top_k),
+            (Some(temperature), Some(top_p), Some(top_k))
+        );
+    }
+    for (fields, code) in [
+        (json!({"temperature":1.5}), "temperature_out_of_range"),
+        (json!({"do_sample":"true"}), "invalid_flash_boolean"),
+    ] {
+        assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn resolved_glm53_rejects_disabled_thinking_and_none_efforts() {
+    const ALIAS: &str = "glm-thinking/glm-5.3";
+    const K2: &str = "glm-thinking/kimi-k2";
+    const LIVE: &str = "glm-thinking/glm-5.3-live";
+    ProviderProfile::register_model_aliases([(K2, LIVE), (ALIAS, K2)]);
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(LIVE).with_alias(ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (fields, code) in [
+        (
+            json!({"reasoning_effort":"none"}),
+            "reasoning_effort_not_allowed",
+        ),
+        (
+            json!({"thinking":{"effort":"none"}}),
+            "reasoning_effort_not_allowed",
+        ),
+        (
+            json!({"thinking":{"type":"disabled"}}),
+            "thinking_disabled_not_supported",
+        ),
+        (
+            json!({"thinking":{"type":"adaptive"}}),
+            "thinking_type_not_supported",
+        ),
+    ] {
+        assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn resolved_k3_enforces_single_choice_sampling_and_thinking() {
+    const ALIAS: &str = "k3-choice/kimi-k3";
+    const GLM: &str = "k3-choice/glm-5.2";
+    const LIVE: &str = "k3-choice/kimi-k3-live";
+    ProviderProfile::register_model_aliases([(GLM, LIVE), (ALIAS, GLM)]);
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Zai);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(LIVE).with_alias(ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (fields, code) in [
+        (json!({"n":2}), "n_not_allowed"),
+        (
+            json!({"presence_penalty":0.1}),
+            "presence_penalty_not_allowed",
+        ),
+        (
+            json!({"frequency_penalty":0.1}),
+            "frequency_penalty_not_allowed",
+        ),
+        (
+            json!({"thinking":{"effort":"medium"}}),
+            "thinking_effort_invalid",
+        ),
+    ] {
+        assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn resolved_k3_checks_the_values_flash_replaced() {
+    const ALIAS: &str = "k3-original/fast";
+    ProviderProfile::register_model_aliases([(ALIAS, "k3-original/glm-5.3-flash")]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("k3-original/kimi-k3").with_alias(ALIAS),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (fields, code) in [
+        (json!({"do_sample":false,"top_p":0.7}), "top_p_not_allowed"),
+        (
+            json!({"do_sample":false,"temperature":0.3}),
+            "temperature_not_allowed",
+        ),
+        (json!({"top_p":0.0}), "top_p_not_allowed"),
+        (json!({"do_sample":false,"top_k":0}), "invalid_value"),
+        (
+            json!({"thinking":{"effort":"medium"}}),
+            "thinking_effort_invalid",
+        ),
+    ] {
+        assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
+            .await;
+    }
+    let response = chat_under_alias(
+        &router,
+        ALIAS,
+        json!({"do_sample":false,"temperature":0.6,"top_p":0.95,"top_k":8}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sp = seen
+        .lock()
+        .expect("recorded request")
+        .take()
+        .expect("reached engine")
+        .sampling_params
+        .expect("sampling params");
+    assert_eq!(
+        (sp.temperature, sp.top_p, sp.top_k),
+        (Some(0.6), Some(0.95), Some(8))
+    );
+}

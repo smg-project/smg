@@ -34,9 +34,12 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
             .include_usage
             .get_or_insert(true);
     }
-    if !is_k3(&req.model) {
-        return;
+    if is_k3(&req.model) {
+        apply_k3_defaults(req);
     }
+}
+
+pub(super) fn apply_k3_defaults(req: &mut ChatCompletionRequest) {
     req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
     req.top_p.get_or_insert(DEFAULT_TOP_P);
     req.presence_penalty.get_or_insert(0.0);
@@ -44,17 +47,15 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     req.n.get_or_insert(1);
 }
 
-pub(super) fn validate_strict_tools(
-    req: &ChatCompletionRequest,
-) -> Result<(), validator::ValidationError> {
+pub(super) fn validate_k3(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    validate_sampling(req)?;
+    validate_thinking(req)?;
     endless::validate_strict_tools(req)
 }
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if is_k3(&req.model) {
-        validate_sampling(req)?;
-        validate_thinking(req)?;
-        endless::validate_strict_tools(req)?;
+        validate_k3(req)?;
     }
     validate_message_tools(req)
 }

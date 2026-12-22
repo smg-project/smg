@@ -1454,6 +1454,11 @@ pub struct ChatCompletionRequest {
     /// Request ID forwarded to the backend for log correlation (an engine extension)
     pub rid: Option<String>,
 
+    /// Original values replaced by a provider at ingress. Never read from or written to JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub profile_rewrites: Option<Box<crate::profile::ChatProfileRewrites>>,
+
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1678,6 +1683,7 @@ macro_rules! chat_request_optional_fields {
                 messages: _,
                 model: _,
                 $( $field: _, )*
+                profile_rewrites: _,
                 other: _,
             } = req;
         };
@@ -1921,6 +1927,7 @@ fn wire_default_chat_request_with(
         return_prompt_text: false,
         sampling_seed: None,
         rid: None,
+        profile_rewrites: None,
         other,
     }
 }

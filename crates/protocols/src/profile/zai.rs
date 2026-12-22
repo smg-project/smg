@@ -82,21 +82,32 @@ pub(super) fn glm53_level(effort: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn apply_sampling_defaults(req: &mut ChatCompletionRequest) {
+    req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
+    req.top_p.get_or_insert(DEFAULT_TOP_P);
+}
+
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let flash = is_glm53_flash(&req.model);
     if (req.temperature.is_none() || req.top_p.is_none())
         && (flash || is_series(&req.model, &DEFAULTS_MARKERS))
     {
-        req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
-        req.top_p.get_or_insert(DEFAULT_TOP_P);
+        apply_sampling_defaults(req);
     }
     if flash {
+        let sampling = (req.temperature, req.top_p, req.top_k);
         apply_flash_sampling(req);
+        if sampling != (req.temperature, req.top_p, req.top_k) {
+            req.profile_rewrites
+                .get_or_insert_default()
+                .flash_sampling
+                .get_or_insert(sampling);
+        }
     }
     if (req.reasoning_effort.is_some() || req.thinking.as_ref().is_some_and(|t| t.effort.is_some()))
         && (flash || is_glm53(&req.model))
     {
-        map_glm53_efforts(req);
+        super::map_chat_efforts(req, glm53_level);
     }
     if let Some(clear) = req.thinking.as_ref().and_then(|t| t.clear_thinking) {
         req.chat_template_kwargs
@@ -124,7 +135,7 @@ pub(super) fn apply_flash_sampling(req: &mut ChatCompletionRequest) {
 pub(super) fn map_glm53_efforts(req: &mut ChatCompletionRequest) {
     for effort in super::effort_fields(req) {
         if let Some(level) = glm53_level(effort) {
-            *effort = level.into();
+            level.clone_into(effort);
         }
     }
 }
@@ -133,16 +144,10 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     if is_glm53_flash(&req.model) {
         validate_flash_sampling(req)?;
     }
-    let glm53 = is_glm53(&req.model);
-    validate_thinking_type(req, glm53)?;
-    if glm53 {
-        validate_thinking_enabled(req)?;
-        validate_efforts(
-            req,
-            |effort| glm53_level(effort).is_some(),
-            "low, high or max, or minimal, medium or xhigh",
-        )?;
+    if is_glm53(&req.model) {
+        validate_glm53_thinking(req)?;
     } else {
+        validate_thinking_type(req, false)?;
         validate_efforts(
             req,
             |effort| REASONING_EFFORTS.contains(&effort),
@@ -153,7 +158,21 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     validate_content_parts(req)
 }
 
-fn validate_flash_sampling(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+pub(super) fn validate_glm53_thinking(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
+    validate_thinking_type(req, true)?;
+    validate_thinking_enabled(req)?;
+    validate_efforts(
+        req,
+        |effort| glm53_level(effort).is_some(),
+        "low, high or max, or minimal, medium or xhigh",
+    )
+}
+
+pub(super) fn validate_flash_sampling(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
     if req
         .other
         .get(DO_SAMPLE)
