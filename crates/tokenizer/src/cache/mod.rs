@@ -359,21 +359,9 @@ impl Decoder for CachedTokenizer {
 
     fn decode_window_owners(
         &self,
-        ids: &[TokenIdType],
-        prefix_index: usize,
-        prefix: &str,
-        emitted: &str,
-        skip_special_tokens: bool,
-        finish: Option<bool>,
+        query: &crate::traits::WindowOwnersQuery<'_>,
     ) -> Option<crate::traits::WindowOwners> {
-        self.inner.decode_window_owners(
-            ids,
-            prefix_index,
-            prefix,
-            emitted,
-            skip_special_tokens,
-            finish,
-        )
+        self.inner.decode_window_owners(query)
     }
 
     fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {

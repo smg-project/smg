@@ -1061,7 +1061,7 @@ fn a_framing_table_streams_post_eot_text_when_past_the_end() {
 fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback() {
     use llm_tokenizer::{
         stop::{SequenceDecoderOutput, StopSequenceConfig},
-        traits::{AppendedStep, DecodeStep, IncrementalDecoder, WindowOwners},
+        traits::{AppendedStep, DecodeStep, IncrementalDecoder, WindowOwners, WindowOwnersQuery},
         Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTokens,
     };
 
@@ -1418,23 +1418,8 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         fn uses_byte_fallback(&self) -> bool {
             self.inner.uses_byte_fallback()
         }
-        fn decode_window_owners(
-            &self,
-            ids: &[u32],
-            prefix_index: usize,
-            prefix: &str,
-            emitted: &str,
-            skip_special_tokens: bool,
-            finish: Option<bool>,
-        ) -> Option<WindowOwners> {
-            self.inner.decode_window_owners(
-                ids,
-                prefix_index,
-                prefix,
-                emitted,
-                skip_special_tokens,
-                finish,
-            )
+        fn decode_window_owners(&self, query: &WindowOwnersQuery<'_>) -> Option<WindowOwners> {
+            self.inner.decode_window_owners(query)
         }
         fn decode_step_reporting(
             &self,

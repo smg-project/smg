@@ -669,14 +669,24 @@ pub(crate) fn resolve_window_marks(
         }
         return 0;
     }
-    if let Some(owners) = tokenizer.decode_window_owners(
-        flush.ids,
-        flush.prefix_index,
-        flush.old_prefix,
-        flush.emitted,
-        flush.skip_special_tokens,
+    let mut query_boundaries = Vec::with_capacity(1 + marks.len() * 2);
+    query_boundaries.push(pending_before);
+    for &(s, e) in marks.iter() {
+        query_boundaries.push(s);
+        query_boundaries.push(e);
+    }
+    query_boundaries.sort_unstable();
+    query_boundaries.dedup();
+    let query = crate::traits::WindowOwnersQuery {
+        ids: flush.ids,
+        prefix_index: flush.prefix_index,
+        prefix: flush.old_prefix,
+        emitted: flush.emitted,
+        skip_special_tokens: flush.skip_special_tokens,
         finish,
-    ) {
+        query_boundaries: Some(&query_boundaries),
+    };
+    if let Some(owners) = tokenizer.decode_window_owners(&query) {
         let map_boundary = |k: usize| -> usize {
             owners
                 .pending_dense

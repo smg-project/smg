@@ -4110,14 +4110,13 @@ impl Decoder for HuggingFaceTokenizer {
 
     fn decode_window_owners(
         &self,
-        ids: &[TokenIdType],
-        prefix_index: usize,
-        prefix: &str,
-        emitted: &str,
-        skip_special_tokens: bool,
-        finish: Option<bool>,
+        query: &crate::traits::WindowOwnersQuery<'_>,
     ) -> Option<crate::traits::WindowOwners> {
-        let held = prefix_index.min(ids.len());
+        let ids = query.ids;
+        let held = query.prefix_index.min(ids.len());
+        let skip_special_tokens = query.skip_special_tokens;
+        let finish = query.finish;
+        let emitted = query.emitted;
         let active_ids = match finish {
             Some(unseeded) if self.has_byte_fallback => {
                 let pending = &ids[held..];
@@ -4133,11 +4132,11 @@ impl Decoder for HuggingFaceTokenizer {
             _ => ids,
         };
         let seeded_prefix;
-        let prefix = if prefix.is_empty() && held > 0 {
+        let prefix = if query.prefix.is_empty() && held > 0 {
             seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
             seeded_prefix.as_str()
         } else {
-            prefix
+            query.prefix
         };
         let full_pending_boundaries = ids.len().saturating_sub(held) + 1;
         let (full_text, full_owners, mut pending_dense, base_dense) =
@@ -4177,10 +4176,23 @@ impl Decoder for HuggingFaceTokenizer {
                     base_dense = dense;
                     pending_dense.push(0);
                 }
+                let abs_cuts: Option<Vec<u32>> = query.query_boundaries.map(|bounds| {
+                    let tail = pending_dense.last().copied().unwrap_or(0);
+                    let mut cuts = Vec::with_capacity(bounds.len() + 1);
+                    cuts.push(base_dense);
+                    for &k in bounds {
+                        let rel = pending_dense.get(k).copied().unwrap_or(tail);
+                        cuts.push(base_dense + rel);
+                    }
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    cuts
+                });
                 let (text, owners) = crate::tracked_decode::decode_chain_tracked(
                     self.core.tokenizer.get_decoder(),
                     pieces,
                     finish.is_some(),
+                    abs_cuts.as_deref(),
                 )?;
                 (text, owners, pending_dense, base_dense)
             };

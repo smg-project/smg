@@ -2589,7 +2589,15 @@ mod tests {
         assert!(sparse_tok.incremental_decoder(false).is_none());
         assert!(
             sparse_tok
-                .decode_window_owners(&[7], 0, "", "", false, None)
+                .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                    ids: &[7],
+                    prefix_index: 0,
+                    prefix: "",
+                    emitted: "",
+                    skip_special_tokens: false,
+                    finish: None,
+                    query_boundaries: None,
+                })
                 .is_none(),
             "sparse Tiktoken decode_window_owners must return None on unknown IDs instead of panicking"
         );
@@ -2609,7 +2617,15 @@ mod tests {
 
         // 16. Finish truncation populates pending_dense for all original pending boundaries (0..=4).
         let cut_owners = cut_tok
-            .decode_window_owners(&[241, 193, 191, 197], 0, "", "\u{FFFD}", true, Some(true))
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &[241, 193, 191, 197],
+                prefix_index: 0,
+                prefix: "",
+                emitted: "\u{FFFD}",
+                skip_special_tokens: true,
+                finish: Some(true),
+                query_boundaries: None,
+            })
             .expect("cut owners");
         assert_eq!(cut_owners.pending_dense, vec![0, 1, 2, 3, 3]);
 
@@ -2739,7 +2755,15 @@ mod tests {
         let split_expected = format!("\u{FFFD}{}", "a+d".repeat(500));
         let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
         let split_owners = zw_long_tok
-            .decode_window_owners(&split_ids, 0, "", &split_expected, false, None)
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &split_ids,
+                prefix_index: 0,
+                prefix: "",
+                emitted: &split_expected,
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
             .expect("split owners");
         let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(split_owners.byte_owners.len(), split_expected.len());
@@ -2774,7 +2798,15 @@ mod tests {
         );
         let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
         let mixed_owners = mixed_lb_tok
-            .decode_window_owners(&split_ids, 0, "", &split_expected, false, None)
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &split_ids,
+                prefix_index: 0,
+                prefix: "",
+                emitted: &split_expected,
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
             .expect("mixed lookbehind split owners");
         let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(mixed_owners.byte_owners, split_owners.byte_owners);
@@ -2784,6 +2816,53 @@ mod tests {
             0,
             "mixed lookbehind probe must stay end-anchored without full-prefix scan"
         );
+
+        let keep_out_split_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": zw_long_vocab},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=d)|\\s+\\K"}, "content": "+"}
+                ]
+            }
+        });
+        let keep_out_split_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            keep_out_split_file.path(),
+            serde_json::to_vec(&keep_out_split_def).unwrap(),
+        )
+        .unwrap();
+        let keep_out_split_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(keep_out_split_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let keep_out_split_owners = keep_out_split_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &split_ids,
+                prefix_index: 0,
+                prefix: "",
+                emitted: &split_expected,
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: Some(&[0, 1]),
+            })
+            .expect("keep_out split owners");
+        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        assert_eq!(
+            keep_out_split_owners.byte_owners.len(),
+            split_expected.len()
+        );
+        assert_eq!(
+            probes_after - probes_before,
+            0,
+            "query_boundaries must skip keep-out probes on non-query split boundaries"
+        );
+        assert_eq!(scans_after - scans_before, 0);
 
         // 20. Extended-mode regex comment `(?x)z # comment` keeps provenance tracking active.
         let comment_re_def = serde_json::json!({
@@ -2970,7 +3049,15 @@ mod tests {
                 .unwrap(),
         );
         let keep_out_la_owners = keep_out_la_tok
-            .decode_window_owners(&[1, 6], 0, "", "mid\u{FFFD}tail", false, None)
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &[1, 6],
+                prefix_index: 0,
+                prefix: "",
+                emitted: "mid\u{FFFD}tail",
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
             .expect("keep_out_la owners");
         assert_eq!(keep_out_la_owners.byte_owners[0..3], [(0, 1); 3]);
         assert_eq!(keep_out_la_owners.byte_owners[3..6], [(1, 2); 3]);
@@ -3064,16 +3151,147 @@ mod tests {
         let lb_only_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::HuggingFaceTokenizer::from_file(lb_only_file.path().to_str().unwrap()).unwrap(),
         );
-        let mut dec = StopSequenceDecoder::new(lb_only_tok, StopSequenceConfig::default(), false);
+        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let lb_only_owners = lb_only_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &[257, 260],
+                prefix_index: 0,
+                prefix: "",
+                emitted: "\u{FFFD}+de",
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
+            .expect("lb_only owners");
+        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        assert_eq!(probes_after - probes_before, 1);
+        assert_eq!(scans_after - scans_before, 0);
+        assert_eq!(lb_only_owners.byte_owners[0..4], [(0, 1); 4]);
+        assert_eq!(lb_only_owners.byte_owners[4..6], [(1, 2); 2]);
+
+        // 26. Alternation `e|end.\K|(?=t)` preserves winning `e` match instead of end-anchored `\K`.
+        let keep_out_alt_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "e|end.\\K|(?=t)"}, "content": "+"}
+                ]
+            }
+        });
+        let keep_out_alt_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            keep_out_alt_file.path(),
+            serde_json::to_vec(&keep_out_alt_def).unwrap(),
+        )
+        .unwrap();
+        let keep_out_alt_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(keep_out_alt_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(keep_out_alt_tok, StopSequenceConfig::default(), false);
         let mut out = String::new();
-        for (idx, &id) in [257u32, 260].iter().enumerate() {
+        for (idx, &id) in [4u32, 6].iter().enumerate() {
             dec.process_token_into_tracking(id, &mut out, idx == 0, None)
                 .unwrap();
         }
-        assert_eq!(out, "\u{FFFD}+de");
+        assert_eq!(out, "+nd\u{FFFD}+tail");
         assert_eq!(
             dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
-            vec![0..4]
+            vec![0..6]
         );
+
+        // 27. Match-start anchor `(?=d)|(?<=d)\G` keeps iterator cursor so EOS owns both `\u{FFFD}`.
+        let match_anchor_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=d)|(?<=d)\\G"}, "content": "\u{FFFD}"}
+                ]
+            }
+        });
+        let match_anchor_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            match_anchor_file.path(),
+            serde_json::to_vec(&match_anchor_def).unwrap(),
+        )
+        .unwrap();
+        let match_anchor_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(match_anchor_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(match_anchor_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "mi\u{FFFD}d\u{FFFD}tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..9]
+        );
+
+        // 28. Lookahead-uncovered consuming match `(?=ab)|a|(?<=a)` verifies hit on full prefix.
+        let la_uncover_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1, "b": 2}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=ab)|a|(?<=a)"}, "content": "+"}
+                ]
+            }
+        });
+        let la_uncover_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            la_uncover_file.path(),
+            serde_json::to_vec(&la_uncover_def).unwrap(),
+        )
+        .unwrap();
+        let la_uncover_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(la_uncover_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let la_uncover_owners = la_uncover_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &[1, 2],
+                prefix_index: 0,
+                prefix: "",
+                emitted: "+a+b",
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
+            .expect("la_uncover owners");
+        assert_eq!(la_uncover_owners.byte_owners[0..2], [(0, 1); 2]);
+        assert_eq!(la_uncover_owners.byte_owners[2..4], [(1, 2); 2]);
     }
 }

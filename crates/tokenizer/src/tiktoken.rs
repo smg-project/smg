@@ -2125,14 +2125,14 @@ impl Decoder for TiktokenTokenizer {
 
     fn decode_window_owners(
         &self,
-        ids: &[TokenIdType],
-        prefix_index: usize,
-        prefix: &str,
-        emitted: &str,
-        skip_special_tokens: bool,
-        finish: Option<bool>,
+        query: &crate::traits::WindowOwnersQuery<'_>,
     ) -> Option<crate::traits::WindowOwners> {
-        let held = prefix_index.min(ids.len());
+        let ids = query.ids;
+        let held = query.prefix_index.min(ids.len());
+        let skip_special_tokens = query.skip_special_tokens;
+        let finish = query.finish;
+        let emitted = query.emitted;
+        let prefix = query.prefix;
         let mut pending_dense = Vec::with_capacity(ids.len().saturating_sub(held) + 1);
         let mut kept: Vec<(u32, TokenIdType)> = Vec::with_capacity(ids.len());
         let mut dense = 0u32;

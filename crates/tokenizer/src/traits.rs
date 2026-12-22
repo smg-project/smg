@@ -263,6 +263,19 @@ pub struct WindowOwners {
     pub pending_dense: Vec<u32>,
 }
 
+/// Inputs to [`Decoder::decode_window_owners`].
+pub struct WindowOwnersQuery<'a> {
+    pub ids: &'a [TokenIdType],
+    pub prefix_index: usize,
+    pub prefix: &'a str,
+    pub emitted: &'a str,
+    pub skip_special_tokens: bool,
+    pub finish: Option<bool>,
+    /// Pending token boundaries the caller will query; when `Some`, zero-width regex probes are
+    /// skipped at token boundaries that cannot affect any listed cut.
+    pub query_boundaries: Option<&'a [usize]>,
+}
+
 pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {
     match text {
         Some(text) if !text.is_empty() => {
@@ -850,25 +863,10 @@ pub trait Decoder: Send + Sync {
         self.incremental_decoder(skip_special_tokens)
     }
 
-    /// Returns per-byte dense pending-token ownership for `emitted` (produced by
-    /// `ids[prefix_index..]`), or `None` to fall back to prefix-diff resolution.
-    fn decode_window_owners(
-        &self,
-        ids: &[TokenIdType],
-        prefix_index: usize,
-        prefix: &str,
-        emitted: &str,
-        skip_special_tokens: bool,
-        finish: Option<bool>,
-    ) -> Option<WindowOwners> {
-        let _ = (
-            ids,
-            prefix_index,
-            prefix,
-            emitted,
-            skip_special_tokens,
-            finish,
-        );
+    /// Returns per-byte dense pending-token ownership for `query.emitted` (produced by
+    /// `query.ids[query.prefix_index..]`), or `None` to fall back to prefix-diff resolution.
+    fn decode_window_owners(&self, query: &WindowOwnersQuery<'_>) -> Option<WindowOwners> {
+        let _ = query;
         None
     }
 }

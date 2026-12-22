@@ -143,6 +143,7 @@ pub(crate) fn decode_chain_tracked(
     decoder: Option<&DecoderWrapper>,
     pieces: Vec<TrackedPiece>,
     finish: bool,
+    cuts: Option<&[u32]>,
 ) -> Option<(String, Vec<(u32, u32)>)> {
     let Some(decoder) = decoder else {
         let mut text = String::new();
@@ -158,7 +159,7 @@ pub(crate) fn decode_chain_tracked(
         }
         return Some((text, owners));
     };
-    let final_pieces = apply_stage(decoder, pieces, finish)?;
+    let final_pieces = apply_stage(decoder, pieces, finish, cuts)?;
     let total: usize = final_pieces.iter().map(|p| p.text.len()).sum();
     let mut text = String::with_capacity(total);
     let mut owners = Vec::with_capacity(total);
@@ -173,12 +174,13 @@ fn apply_stage(
     decoder: &DecoderWrapper,
     pieces: Vec<TrackedPiece>,
     finish: bool,
+    cuts: Option<&[u32]>,
 ) -> Option<Vec<TrackedPiece>> {
     match decoder {
         DecoderWrapper::Sequence(seq) => {
             let mut cur = pieces;
             for sub in seq.get_decoders() {
-                cur = apply_stage(sub, cur, finish)?;
+                cur = apply_stage(sub, cur, finish, cuts)?;
             }
             Some(cur)
         }
@@ -205,7 +207,7 @@ fn apply_stage(
         ),
         DecoderWrapper::ByteFallback(_) => Some(apply_byte_fallback(pieces)),
         DecoderWrapper::ByteLevel(_) => Some(vec![apply_byte_level(pieces, finish)]),
-        DecoderWrapper::Replace(rule) => apply_replace(pieces, rule),
+        DecoderWrapper::Replace(rule) => apply_replace(pieces, rule, cuts),
         DecoderWrapper::Metaspace(ms) => {
             let marker = ms.get_replacement();
             let drop_first = ms.get_prepend_scheme() != PrependScheme::Never;
@@ -348,8 +350,7 @@ fn apply_byte_level(pieces: Vec<TrackedPiece>, finish: bool) -> TrackedPiece {
 struct RegexProbes<'a> {
     regex: &'a SysRegex,
     zero_width_at_end: Option<SysRegex>,
-    end_anchored: Option<SysRegex>,
-    has_keep_out: bool,
+    needs_verify_on_hit: bool,
 }
 
 fn compile_wrapped_regex(prefix: &str, expr: &str, suffix: &str) -> Option<SysRegex> {
@@ -358,7 +359,7 @@ fn compile_wrapped_regex(prefix: &str, expr: &str, suffix: &str) -> Option<SysRe
         .or_else(|| SysRegex::new(&format!("{prefix}{expr}\n{suffix}")).ok())
 }
 
-fn has_unescaped_keep_out(expr: &str) -> bool {
+fn has_unescaped_esc(expr: &str, target: u8) -> bool {
     let bytes = expr.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -368,7 +369,7 @@ fn has_unescaped_keep_out(expr: &str) -> bool {
                 slashes += 1;
                 i += 1;
             }
-            if slashes & 1 == 1 && i < bytes.len() && bytes[i] == b'K' {
+            if slashes & 1 == 1 && i < bytes.len() && bytes[i] == target {
                 return true;
             }
         } else {
@@ -378,20 +379,55 @@ fn has_unescaped_keep_out(expr: &str) -> bool {
     false
 }
 
+fn has_unescaped_char(expr: &str, target: u8) -> bool {
+    let bytes = expr.as_bytes();
+    let mut slashes = 0usize;
+    for &b in bytes {
+        if b == b'\\' {
+            slashes += 1;
+        } else {
+            if b == target && slashes & 1 == 0 {
+                return true;
+            }
+            slashes = 0;
+        }
+    }
+    false
+}
+
+fn owners_separated_by_cuts(left: (u32, u32), right: (u32, u32), cuts: &[u32]) -> bool {
+    let start_bucket = |s: u32| cuts.partition_point(|&c| c <= s);
+    let end_bucket = |e: u32| cuts.partition_point(|&c| c < e);
+    start_bucket(left.0) != start_bucket(right.0) || end_bucket(left.1) != end_bucket(right.1)
+}
+
 impl<'a> RegexProbes<'a> {
     fn new(regex: &'a SysRegex, expr: &str) -> Self {
-        let has_keep_out = has_unescaped_keep_out(expr);
+        let needs_full_prefix = has_unescaped_esc(expr, b'K')
+            || has_unescaped_esc(expr, b'G')
+            || expr.contains("\\g<0>")
+            || expr.contains("\\g'0'")
+            || expr.contains("(?R)")
+            || expr.contains("(?0)");
+        let needs_verify_on_hit = has_unescaped_char(expr, b'$')
+            || has_unescaped_esc(expr, b'z')
+            || has_unescaped_esc(expr, b'Z')
+            || has_unescaped_esc(expr, b'b')
+            || has_unescaped_esc(expr, b'B')
+            || expr.contains("(?=")
+            || expr.contains("(?!")
+            || expr.contains("(?~");
         // `\z(?=(?:expr)\z)\z` has fixed match length 0 with a trailing `\z`, so Oniguruma
         // jumps directly to `end` in O(1) while preserving the full prefix for lookbehinds/anchors.
-        let zero_width_at_end = compile_wrapped_regex("\\z(?=(?:", expr, ")\\z)\\z");
-        let end_anchored = (has_keep_out || zero_width_at_end.is_none())
-            .then(|| compile_wrapped_regex("(?:", expr, ")\\z"))
-            .flatten();
+        let zero_width_at_end = if needs_full_prefix {
+            None
+        } else {
+            compile_wrapped_regex("\\z(?=(?:", expr, ")\\z)\\z")
+        };
         Self {
             regex,
             zero_width_at_end,
-            end_anchored,
-            has_keep_out,
+            needs_verify_on_hit,
         }
     }
 
@@ -400,17 +436,16 @@ impl<'a> RegexProbes<'a> {
         #[cfg(test)]
         count_zero_width_probe();
         if let Some(re) = &self.zero_width_at_end {
-            if re.find_iter(prefix).next() == Some((start, start)) {
-                return true;
-            }
-            if !self.has_keep_out {
+            if re.find_iter(prefix).next() != Some((start, start)) {
                 return false;
+            }
+            if !self.needs_verify_on_hit {
+                return true;
             }
         }
         #[cfg(test)]
         count_zero_width_full_scan(start);
-        let matcher = self.end_anchored.as_ref().unwrap_or(self.regex);
-        matcher
+        self.regex
             .find_iter(prefix)
             .any(|(s, e)| s == start && e == start)
     }
@@ -419,6 +454,7 @@ impl<'a> RegexProbes<'a> {
 fn apply_replace(
     mut pieces: Vec<TrackedPiece>,
     rule: &tokenizers::normalizers::Replace,
+    cuts: Option<&[u32]>,
 ) -> Option<Vec<TrackedPiece>> {
     let serialized = serde_json::to_value(rule).ok()?;
     let pattern = &serialized["pattern"];
@@ -432,7 +468,7 @@ fn apply_replace(
         let regex = SysRegex::new("").ok()?;
         let probes = RegexProbes::new(&regex, "");
         for piece in &mut pieces {
-            replace_regex(piece, &probes, &rule.content)?;
+            replace_regex(piece, &probes, &rule.content, cuts)?;
         }
         return Some(pieces);
     }
@@ -440,7 +476,7 @@ fn apply_replace(
     let regex = SysRegex::new(expr).ok()?;
     let probes = RegexProbes::new(&regex, expr);
     for piece in &mut pieces {
-        replace_regex(piece, &probes, &rule.content)?;
+        replace_regex(piece, &probes, &rule.content, cuts)?;
     }
     Some(pieces)
 }
@@ -536,7 +572,12 @@ fn replace_literal(piece: &mut TrackedPiece, pattern: &str, content: &str) {
     piece.owners = new_owners;
 }
 
-fn replace_regex(piece: &mut TrackedPiece, probes: &RegexProbes<'_>, content: &str) -> Option<()> {
+fn replace_regex(
+    piece: &mut TrackedPiece,
+    probes: &RegexProbes<'_>,
+    content: &str,
+    cuts: Option<&[u32]>,
+) -> Option<()> {
     let matches = probes.regex.find_matches(&piece.text).ok()?;
     let mut new_text = String::with_capacity(piece.text.len());
     let mut new_owners = Vec::with_capacity(piece.owners.len());
@@ -557,7 +598,11 @@ fn replace_regex(piece: &mut TrackedPiece, probes: &RegexProbes<'_>, content: &s
                 piece.owners.first().copied().unwrap_or(piece.source)
             } else if start == piece.text.len() {
                 piece.owners.last().copied().unwrap_or(piece.source)
-            } else if piece.owners[start - 1] == piece.owners[start] {
+            } else if piece.owners[start - 1] == piece.owners[start]
+                || cuts.is_some_and(|c| {
+                    !owners_separated_by_cuts(piece.owners[start - 1], piece.owners[start], c)
+                })
+            {
                 piece.owners[start]
             } else if probes.left_matches_at(&piece.text, start) {
                 piece.owners[start - 1]
