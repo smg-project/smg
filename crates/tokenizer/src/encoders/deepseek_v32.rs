@@ -17,9 +17,10 @@ use serde_json::Value;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
-        drop_thinking_would_change, field, find_last_user_index, push_response_format, text,
-        to_json, tool_schemas, tools_from_openai_format, PromptScratchHold, Turn, ASSISTANT,
-        ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
+        drop_thinking_would_change, field, find_last_user_index, push_response_format,
+        render_request_tools_schemas, text, to_json, tool_schemas, PromptScratchHold, Turn,
+        ASSISTANT, ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
+        USER_SP_TOKEN,
     },
     marks::{self, PromptSink, SpanPrompt},
     RendererProfile,
@@ -230,13 +231,15 @@ fn push_tools_and_response_format<S: PromptSink>(
     push_response_format(prompt, response_format);
 }
 
-fn render_request_tools_schemas(request_tools: &[Value]) -> String {
-    let clean_tools = marks::without_marks(request_tools);
-    let converted = tools_from_openai_format(&clean_tools);
-    if converted.is_empty() {
-        String::new()
-    } else {
-        tool_schemas(&converted)
+fn resolve_request_tools_schemas<'a>(
+    request_tools: &[Value],
+    prepared_tools: Option<&'a PreparedTools>,
+) -> Cow<'a, str> {
+    match prepared_tools {
+        Some(prepared) => prepared
+            .native_tools_text(request_tools, NativeToolsFormat::DeepseekSchemas)
+            .unwrap_or_else(|_| Cow::Owned(render_request_tools_schemas(request_tools))),
+        None => Cow::Owned(render_request_tools_schemas(request_tools)),
     }
 }
 
@@ -677,16 +680,8 @@ fn render_into<S: PromptSink>(
             .and_then(|m| field(m, "role"))
             .and_then(Value::as_str)
             == Some("system");
-        let schemas: Cow<'_, str> = prepared_tools
-            .and_then(|p| {
-                p.native_tools_text(
-                    request_tools,
-                    NativeToolsFormat::DeepseekSchemas,
-                    render_request_tools_schemas,
-                )
-            })
-            .unwrap_or_else(|| Cow::Owned(render_request_tools_schemas(request_tools)));
         if !first_is_system {
+            let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
             synthetic_leading_system = true;
             push_tools_and_response_format(prompt, &schemas, None);
         } else if let Some(first) = full_messages.first() {
@@ -694,12 +689,14 @@ fn render_into<S: PromptSink>(
             match text(first, "role") {
                 "system" => {
                     let turn = Turn::read(0, full_messages)?;
+                    let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
                     prompt.push_str(turn.content);
                     push_tools_and_response_format(prompt, &schemas, turn.response_format);
                     idx = 1;
                 }
                 "developer" => {
                     let turn = Turn::read(0, full_messages)?;
+                    let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
                     let opens_thinking =
                         equals_last_user(0, last_user_idx) && thinking_mode.is_thinking();
                     render_developer_with_schemas(prompt, &turn, &schemas, opens_thinking)?;
@@ -1767,126 +1764,116 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn native_tools_text_isolates_formats_enforces_byte_cap_and_filters_empty() {
-        use crate::chat_template::MAX_NATIVE_TOOLS_TEXT_BYTES;
-
+    fn native_tools_text_charges_tojson_budget_enforces_boundary_and_handles_empty() {
         let empty_prep = PreparedTools::new(vec![]);
-        assert!(empty_prep
-            .native_tools_text(&[], NativeToolsFormat::DeepseekSchemas, |_| {
-                panic!("empty slice must not invoke builder")
-            })
-            .is_none());
+        let empty_out = empty_prep
+            .native_tools_text(&[], NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(empty_out, Cow::Borrowed("")));
+        assert_eq!(empty_prep.native_builds(), 0);
         assert!(!empty_prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
 
-        let tool = json!({
-            "type": "function",
-            "function": {"name": "slot_fn", "parameters": {"type": "object"}}
-        });
-        let prep_slots = PreparedTools::new(vec![tool.clone()]);
-        let ds_first = prep_slots
-            .native_tools_text(
-                prep_slots.tools(),
-                NativeToolsFormat::DeepseekSchemas,
-                |_| "ds-text".to_owned(),
-            )
-            .expect("deepseek slot");
-        assert!(matches!(ds_first, Cow::Borrowed("ds-text")));
-        let other_first = prep_slots
-            .native_tools_text(prep_slots.tools(), NativeToolsFormat::Other, |_| {
-                "other-text".to_owned()
-            })
-            .expect("other format slot");
-        assert!(matches!(other_first, Cow::Borrowed("other-text")));
-        let ds_second = prep_slots
-            .native_tools_text(
-                prep_slots.tools(),
-                NativeToolsFormat::DeepseekSchemas,
-                |_| panic!("deepseek slot must stay cached"),
-            )
-            .expect("deepseek slot warm");
-        assert!(matches!(ds_second, Cow::Borrowed("ds-text")));
+        let make_tools = |count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": format!("tool_{i}"),
+                            "description": format!("Tool {i} executes indexed operations."),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"q": {"type": "string"}},
+                                "required": ["q"]
+                            }
+                        }
+                    })
+                })
+                .collect()
+        };
 
-        let at_cap_text = "a".repeat(MAX_NATIVE_TOOLS_TEXT_BYTES);
-        let prep_at_cap = PreparedTools::new(vec![tool.clone()]);
-        let got_at_cap = prep_at_cap
-            .native_tools_text(
-                prep_at_cap.tools(),
-                NativeToolsFormat::DeepseekSchemas,
-                |_| at_cap_text.clone(),
-            )
-            .expect("at-cap text cached");
-        assert!(matches!(got_at_cap, Cow::Borrowed(_)));
-        assert_eq!(&*got_at_cap, at_cap_text);
+        for count in [4usize, 64] {
+            let tools = make_tools(count);
+            let want = render_request_tools_schemas(&tools);
+            let prep = PreparedTools::new(tools);
+            let first = prep
+                .native_tools_text(prep.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert!(matches!(first, Cow::Borrowed(_)), "count={count}");
+            assert_eq!(&*first, want, "count={count}");
+            assert!(prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+            assert_eq!(prep.native_builds(), 1, "count={count}");
+            assert_eq!(prep.budget_used(), want.len(), "count={count}");
+            let weight_texts =
+                prep.compact_json_len_for_test() * PreparedTools::KEPT_TOJSON_TEXTS_PER_TOOL;
+            assert!(
+                prep.budget_used() <= weight_texts,
+                "count={count}: kept {} B exceeded gateway texts weight {weight_texts} B",
+                prep.budget_used()
+            );
+            let first_ptr = first.as_ptr();
+            let second = prep
+                .native_tools_text(prep.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert_eq!(second.as_ptr(), first_ptr, "count={count}");
+            assert_eq!(prep.native_builds(), 1, "count={count}");
+        }
+
+        // Exact budget boundary: fits at cap vs. 1 byte over remaining budget.
+        let boundary_tools = make_tools(2);
+        let want_boundary = render_request_tools_schemas(&boundary_tools);
+        let prep_at_cap = PreparedTools::new(boundary_tools.clone());
+        let cap = prep_at_cap.budget_cap_for_native();
+        assert!(cap > want_boundary.len());
+        assert!(prep_at_cap.precharge_budget_for_test(cap - want_boundary.len()));
+        let got_at = prep_at_cap
+            .native_tools_text(prep_at_cap.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_at, Cow::Borrowed(_)));
+        assert_eq!(&*got_at, want_boundary);
         assert!(prep_at_cap.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
-        let ptr_at_cap = got_at_cap.as_ptr();
-        let got_at_cap_warm = prep_at_cap
-            .native_tools_text(
-                prep_at_cap.tools(),
-                NativeToolsFormat::DeepseekSchemas,
-                |_| panic!("at-cap slot must not rebuild"),
-            )
-            .expect("at-cap warm");
-        assert_eq!(got_at_cap_warm.as_ptr(), ptr_at_cap);
+        assert_eq!(prep_at_cap.budget_used(), cap);
 
-        let over_cap_text = "b".repeat(MAX_NATIVE_TOOLS_TEXT_BYTES + 1);
-        let prep_over = PreparedTools::new(vec![tool]);
-        let mut over_builds = 0usize;
-        let got_over = prep_over
-            .native_tools_text(
-                prep_over.tools(),
-                NativeToolsFormat::DeepseekSchemas,
-                |_| {
-                    over_builds += 1;
-                    over_cap_text.clone()
-                },
-            )
-            .expect("first over-cap call returns owned output without rebuilding");
-        assert_eq!(over_builds, 1);
-        assert!(matches!(got_over, Cow::Owned(_)));
-        assert_eq!(&*got_over, over_cap_text);
+        let prep_over = PreparedTools::new(boundary_tools.clone());
+        let pre_over = cap - want_boundary.len() + 1;
+        assert!(prep_over.precharge_budget_for_test(pre_over));
+        let got_over_first = prep_over
+            .native_tools_text(prep_over.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_over_first, Cow::Owned(_)));
+        assert_eq!(&*got_over_first, want_boundary);
         assert!(!prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
-        assert!(prep_over
-            .native_tools_text(
-                prep_over.tools(),
-                NativeToolsFormat::DeepseekSchemas,
-                |_| { panic!("subsequent over-cap call must return None directly") }
-            )
-            .is_none());
+        assert_eq!(prep_over.budget_used(), pre_over);
+        let got_over_second = prep_over
+            .native_tools_text(prep_over.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_over_second, Cow::Owned(_)));
+        assert_eq!(&*got_over_second, want_boundary);
 
-        let huge_tool = vec![json!({
-            "type": "function",
-            "function": {
-                "name": "huge",
-                "description": "z".repeat(MAX_NATIVE_TOOLS_TEXT_BYTES),
-                "parameters": {"type": "object"}
-            }
-        })];
-        let prep_huge = PreparedTools::new(huge_tool.clone());
         let msgs = [user("hi")];
         let ep = EncodeParams::default();
-        let (want, _) =
-            render_spans(&msgs, Some(&huge_tool), None, ThinkingMode::Chat, &ep, 0).unwrap();
-        let (cold, _) = render_spans(
+        let (want_sp, _) = render_spans(
             &msgs,
-            Some(prep_huge.tools()),
-            Some(&prep_huge),
+            Some(&boundary_tools),
+            None,
             ThinkingMode::Chat,
             &ep,
             0,
         )
         .unwrap();
-        let (warm, _) = render_spans(
-            &msgs,
-            Some(prep_huge.tools()),
-            Some(&prep_huge),
-            ThinkingMode::Chat,
-            &ep,
-            0,
-        )
-        .unwrap();
-        assert_eq!(cold.text(), want.text());
-        assert_eq!(warm.text(), want.text());
-        assert!(!prep_huge.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        for pass in ["cold", "warm"] {
+            let (got_sp, _) = render_spans(
+                &msgs,
+                Some(prep_over.tools()),
+                Some(&prep_over),
+                ThinkingMode::Chat,
+                &ep,
+                0,
+            )
+            .unwrap();
+            assert_eq!(got_sp.text(), want_sp.text(), "over-budget render {pass}");
+            assert!(!prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        }
     }
 
     #[test]
@@ -1961,15 +1948,29 @@ pub(crate) mod tests {
             drop_thinking: false,
         };
         for (tlabel, list) in &tool_lists {
-            let prep = PreparedTools::new(list.clone());
             for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
                 for (mlabel, msgs) in &msgs_table {
+                    let prep = PreparedTools::new(list.clone());
+                    assert!(
+                        !prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                        "fresh prep must start cold {tlabel}/{mlabel}/{mode:?}"
+                    );
                     let (want, want_a) =
                         render_spans(msgs, Some(list), None, mode, &ep, 0).unwrap();
                     let (cold, cold_a) =
                         render_spans(msgs, Some(prep.tools()), Some(&prep), mode, &ep, 0).unwrap();
+                    assert_eq!(
+                        prep.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                        !list.is_empty(),
+                        "slot fill after cold {tlabel}/{mlabel}/{mode:?}"
+                    );
                     let (warm, warm_a) =
                         render_spans(msgs, Some(prep.tools()), Some(&prep), mode, &ep, 0).unwrap();
+                    assert_eq!(
+                        prep.native_builds(),
+                        usize::from(!list.is_empty()),
+                        "warm must not rebuild {tlabel}/{mlabel}/{mode:?}"
+                    );
                     assert_eq!(
                         cold.text(),
                         want.text(),
@@ -2022,11 +2023,40 @@ pub(crate) mod tests {
                     }
                 }
             }
+            // Cross-context reuse: one PreparedTools warmed in Chat reused across modes and shapes.
+            let shared_prep = PreparedTools::new(list.clone());
+            for (mode, (mlabel, msgs)) in [
+                (ThinkingMode::Chat, &msgs_table[0]),
+                (ThinkingMode::Thinking, &msgs_table[1]),
+                (ThinkingMode::Thinking, &msgs_table[2]),
+                (ThinkingMode::Chat, &msgs_table[3]),
+            ] {
+                let (want, _) = render_spans(msgs, Some(list), None, mode, &ep, 0).unwrap();
+                let (got, _) = render_spans(
+                    msgs,
+                    Some(shared_prep.tools()),
+                    Some(&shared_prep),
+                    mode,
+                    &ep,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(
+                    got.text(),
+                    want.text(),
+                    "cross-context reuse {tlabel}/{mlabel}/{mode:?}"
+                );
+            }
+            assert_eq!(
+                shared_prep.native_builds(),
+                usize::from(!list.is_empty()),
+                "cross-context reuse built more than once for {tlabel}"
+            );
             if *tlabel == "marked" {
                 let (sp, _) = render_spans(
                     &[user("hi")],
-                    Some(prep.tools()),
-                    Some(&prep),
+                    Some(shared_prep.tools()),
+                    Some(&shared_prep),
                     ThinkingMode::Chat,
                     &ep,
                     0,
@@ -2187,9 +2217,10 @@ pub(crate) mod tests {
             json!({"role": "system", "ro\u{FDD0}le": "developer", "content": ""}),
             user("u"),
         ];
+        let prep_empty_dev = PreparedTools::new(vec![mk_fn("empty_dev_fn", "Ed")]);
         let Err(want_err) = render_spans(
             &diff_a_msgs,
-            Some(prep_ov.tools()),
+            Some(prep_empty_dev.tools()),
             None,
             ThinkingMode::Chat,
             &ep,
@@ -2199,8 +2230,8 @@ pub(crate) mod tests {
         };
         let Err(got_err) = render_spans(
             &diff_a_msgs,
-            Some(prep_ov.tools()),
-            Some(&prep_ov),
+            Some(prep_empty_dev.tools()),
+            Some(&prep_empty_dev),
             ThinkingMode::Chat,
             &ep,
             0,
@@ -2208,10 +2239,20 @@ pub(crate) mod tests {
             panic!("expected InvalidMessage on empty colliding developer turn with prepared_tools");
         };
         assert_eq!(got_err.to_string(), want_err.to_string());
+        let _ = &prep_empty_dev;
         let DsEncodingError::InvalidMessage { msg, .. } = got_err else {
             panic!("expected InvalidMessage, got {got_err:?}");
         };
         assert!(!msg.contains("\"tools\""));
+
+        let empty_dev_embedded = [
+            json!({"role": "developer", "content": "", "tools": [mk_fn("emb_dev", "E")]}),
+            user("u"),
+        ];
+        assert!(matches!(
+            render_spans(&empty_dev_embedded, None, None, ThinkingMode::Chat, &ep, 0),
+            Err(DsEncodingError::InvalidMessage { .. })
+        ));
 
         let diff_b_msgs = [
             json!({
@@ -2275,10 +2316,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prepared_tools_cache_concurrent_64_threads_builds_once_with_one_text() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc, Barrier,
-        };
+        use std::sync::{Arc, Barrier};
 
         let tools: Vec<Value> = (0..4)
             .map(|i| {
@@ -2292,28 +2330,20 @@ pub(crate) mod tests {
                 })
             })
             .collect();
+        let want_schemas = render_request_tools_schemas(&tools);
 
         let prep_direct = Arc::new(PreparedTools::new(tools.clone()));
-        let builds = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(64));
         let direct_results: Vec<(usize, String)> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..64)
                 .map(|_| {
                     let p = Arc::clone(&prep_direct);
-                    let b = Arc::clone(&builds);
                     let bar = Arc::clone(&barrier);
                     s.spawn(move || {
                         bar.wait();
                         let text = p
-                            .native_tools_text(
-                                p.tools(),
-                                NativeToolsFormat::DeepseekSchemas,
-                                |slice| {
-                                    b.fetch_add(1, Ordering::Relaxed);
-                                    render_request_tools_schemas(slice)
-                                },
-                            )
-                            .expect("guard matches");
+                            .native_tools_text(p.tools(), NativeToolsFormat::DeepseekSchemas)
+                            .unwrap();
                         assert!(matches!(text, Cow::Borrowed(_)));
                         (text.as_ptr() as usize, text.into_owned())
                     })
@@ -2321,11 +2351,41 @@ pub(crate) mod tests {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert_eq!(prep_direct.native_builds(), 1);
         let (first_ptr, ref first_str) = direct_results[0];
+        assert_eq!(first_str, &want_schemas);
         for (tid, (ptr, txt)) in direct_results.iter().enumerate() {
             assert_eq!(*ptr, first_ptr, "thread {tid} pointer mismatch");
             assert_eq!(txt, first_str, "thread {tid} text mismatch");
+        }
+
+        // Over-budget 64-thread race: one keep/reject decision, every caller still gets full text.
+        let prep_over = Arc::new(PreparedTools::new(tools.clone()));
+        let cap = prep_over.budget_cap_for_native();
+        assert!(prep_over.precharge_budget_for_test(cap));
+        let barrier_over = Arc::new(Barrier::new(64));
+        let over_results: Vec<(bool, String)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..64)
+                .map(|_| {
+                    let p = Arc::clone(&prep_over);
+                    let bar = Arc::clone(&barrier_over);
+                    s.spawn(move || {
+                        bar.wait();
+                        let text = p
+                            .native_tools_text(p.tools(), NativeToolsFormat::DeepseekSchemas)
+                            .unwrap();
+                        let owned = matches!(text, Cow::Owned(_));
+                        (owned, text.into_owned())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(prep_over.native_builds(), 1);
+        assert!(!prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        for (tid, (owned, txt)) in over_results.iter().enumerate() {
+            assert!(*owned, "over-budget thread {tid} must return Cow::Owned");
+            assert_eq!(txt, &want_schemas, "over-budget thread {tid} text mismatch");
         }
 
         let msgs = [user("hi")];
@@ -2333,7 +2393,7 @@ pub(crate) mod tests {
         let ep = EncodeParams::default();
         let (want, _) =
             render_spans(msgs_ref, Some(&tools), None, ThinkingMode::Chat, &ep, 0).unwrap();
-        let prep_spans = Arc::new(PreparedTools::new(tools));
+        let prep_spans = Arc::new(PreparedTools::new(tools.clone()));
         let barrier2 = Arc::new(Barrier::new(64));
         let outputs: Vec<String> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..64)
@@ -2357,8 +2417,44 @@ pub(crate) mod tests {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        assert_eq!(prep_spans.native_builds(), 1);
         for (tid, out) in outputs.iter().enumerate() {
             assert_eq!(out, want.text(), "thread {tid} rendered prompt mismatch");
+        }
+
+        let prep_spans_over = Arc::new(PreparedTools::new(tools));
+        assert!(prep_spans_over.precharge_budget_for_test(cap));
+        let barrier3 = Arc::new(Barrier::new(64));
+        let over_outputs: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..64)
+                .map(|_| {
+                    let p = Arc::clone(&prep_spans_over);
+                    let bar = Arc::clone(&barrier3);
+                    s.spawn(move || {
+                        bar.wait();
+                        let (sp, _) = render_spans(
+                            msgs_ref,
+                            Some(p.tools()),
+                            Some(&p),
+                            ThinkingMode::Chat,
+                            &ep,
+                            0,
+                        )
+                        .unwrap();
+                        sp.into_text()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(prep_spans_over.native_builds(), 1);
+        assert!(!prep_spans_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        for (tid, out) in over_outputs.iter().enumerate() {
+            assert_eq!(
+                out,
+                want.text(),
+                "over-budget thread {tid} rendered prompt mismatch"
+            );
         }
     }
 

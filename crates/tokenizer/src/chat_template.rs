@@ -10,7 +10,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
 };
 
@@ -1090,25 +1090,22 @@ pub struct ChatTemplateParams<'a> {
     pub prepared_tools: Option<&'a PreparedTools>,
 }
 
-/// Maximum byte length retained in one native-tools text slot on [`PreparedTools`].
-/// Larger outputs stay uncached so each slot bounds memory outside [`TojsonBudget`].
-pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
-
 /// Output format of a native tool-schema text slot on [`PreparedTools`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
 pub(crate) enum NativeToolsFormat {
     /// Newline-joined spaced JSON schemas shared by DeepSeek V3.2, V4, and V4.1.
-    DeepseekSchemas = 0,
-    #[cfg(test)]
-    Other = 1,
+    DeepseekSchemas,
 }
 
 impl NativeToolsFormat {
-    #[cfg(not(test))]
-    const SLOTS: usize = 1;
-    #[cfg(test)]
-    const SLOTS: usize = 2;
+    fn build(self, tools: &[JsonValue]) -> Result<String> {
+        let builder: fn(&[JsonValue]) -> Result<String> = match self {
+            Self::DeepseekSchemas => {
+                |slice| Ok(crate::encoders::render_request_tools_schemas(slice))
+            }
+        };
+        builder(tools)
+    }
 }
 
 /// The tools of a request converted for the render once, so a caller can keep
@@ -1124,23 +1121,21 @@ pub struct PreparedTools {
     /// as these were, for a checkpoint whose own tokenizer class reads them
     /// so ([`Self::key_sorted`]); made on the first such render.
     key_sorted: OnceLock<Box<PreparedTools>>,
-    /// Per-format native tool-schema text slots, each capped at
-    /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] outside [`TojsonBudget`].
-    native_tools_text: [OnceLock<Option<String>>; NativeToolsFormat::SLOTS],
+    /// Lazily cached DeepSeek tool-schema text charged to [`TojsonBudget`].
+    deepseek_schemas: OnceLock<Option<String>>,
 }
 
 impl PreparedTools {
     /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-    /// JSON length) capping list/nested texts and all owned option keys (reserving
-    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap,
-    /// and native tool-schema slots carry their own byte cap.
+    /// JSON length) capping list/nested/native texts and all owned option keys
+    /// (reserving `8 B` per tool slot for tool keys); top-level tool texts sit
+    /// outside the cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
     /// Converts `tools` into prepared sequence and map values. One lazily sized
-    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
-    /// shallow (depth <= 2) map texts plus all owned option keys, reserving `8 B`
-    /// per tool slot for top-level tool texts; native tool-schema slots cap
-    /// themselves separately at `MAX_NATIVE_TOOLS_TEXT_BYTES`.
+    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list,
+    /// shallow (depth <= 2) map, and native tool-schema texts plus all owned
+    /// option keys, reserving `8 B` per tool slot for top-level tool texts.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
@@ -1148,6 +1143,11 @@ impl PreparedTools {
             used: AtomicUsize::new(0),
             sizing: Mutex::new(()),
         });
+        #[cfg(test)]
+        Self::native_build_counts()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(Arc::as_ptr(&budget) as usize));
         let items = budget
             .tools
             .iter()
@@ -1167,7 +1167,7 @@ impl PreparedTools {
             budget,
             value,
             key_sorted: OnceLock::new(),
-            native_tools_text: std::array::from_fn(|_| OnceLock::new()),
+            deepseek_schemas: OnceLock::new(),
         }
     }
 
@@ -1197,44 +1197,117 @@ impl PreparedTools {
         std::ptr::eq(self.tools().as_ptr(), tools.as_ptr()) && self.tools().len() == tools.len()
     }
 
-    /// Lazily caches `format`'s native tool-schema text when `tools` is the
-    /// non-empty slice owned immutably by `TojsonBudget` for `&self`'s lifetime
-    /// (preventing aliasing). Outputs past [`MAX_NATIVE_TOOLS_TEXT_BYTES`] are
-    /// returned once as `Cow::Owned` without retaining bytes in the slot.
+    fn native_slot(&self, format: NativeToolsFormat) -> &OnceLock<Option<String>> {
+        match format {
+            NativeToolsFormat::DeepseekSchemas => &self.deepseek_schemas,
+        }
+    }
+
+    /// Renders and lazily caches `format`'s native tool-schema text when `tools`
+    /// is the non-empty slice owned immutably by `TojsonBudget` for `&self`'s
+    /// lifetime. Kept bytes are charged to `TojsonBudget` (already counted in
+    /// the gateway's set weight); misses and over-budget renders return
+    /// `Cow::Owned` and builder errors leave the slot unset.
     pub(crate) fn native_tools_text(
         &self,
         tools: &[JsonValue],
         format: NativeToolsFormat,
-        build: impl FnOnce(&[JsonValue]) -> String,
-    ) -> Option<Cow<'_, str>> {
-        if tools.is_empty() || !self.is_of(tools) {
-            return None;
+    ) -> Result<Cow<'_, str>> {
+        if tools.is_empty() {
+            return Ok(Cow::Borrowed(""));
         }
-        let slot = &self.native_tools_text[format as usize];
+        if !self.is_of(tools) {
+            return format.build(tools).map(Cow::Owned);
+        }
+        let slot = self.native_slot(format);
         if let Some(cached) = slot.get() {
-            return cached.as_deref().map(Cow::Borrowed);
+            return match cached {
+                Some(text) => Ok(Cow::Borrowed(text.as_str())),
+                None => format.build(tools).map(Cow::Owned),
+            };
         }
-        let mut overflow: Option<String> = None;
-        let cached = slot.get_or_init(|| {
-            let text = build(self.tools());
-            if text.len() <= MAX_NATIVE_TOOLS_TEXT_BYTES {
-                Some(text)
+        let resolved = {
+            let guard = self
+                .budget
+                .sizing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = slot.get() {
+                cached.as_deref().map(Cow::Borrowed)
             } else {
-                overflow = Some(text);
-                None
+                #[cfg(test)]
+                {
+                    let mut counts = Self::native_build_counts()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *counts
+                        .entry(Arc::as_ptr(&self.budget) as usize)
+                        .or_insert(0) += 1;
+                }
+                let text = format.build(self.tools())?;
+                if self
+                    .budget
+                    .try_charge_with(CacheKind::Native, text.len(), 0, None, Some(&guard))
+                {
+                    let stored = slot.get_or_init(|| Some(text));
+                    stored.as_deref().map(Cow::Borrowed)
+                } else {
+                    let _ = slot.set(None);
+                    Some(Cow::Owned(text))
+                }
             }
-        });
-        match cached {
-            Some(text) => Some(Cow::Borrowed(text.as_str())),
-            None => overflow.map(Cow::Owned),
+        };
+        match resolved {
+            Some(text) => Ok(text),
+            None => format.build(tools).map(Cow::Owned),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn has_native_tools_text(&self, format: NativeToolsFormat) -> bool {
-        self.native_tools_text[format as usize]
-            .get()
-            .is_some_and(Option::is_some)
+        self.native_slot(format).get().is_some_and(Option::is_some)
+    }
+
+    #[cfg(test)]
+    fn native_build_counts() -> &'static Mutex<HashMap<usize, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_builds(&self) -> usize {
+        Self::native_build_counts()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(Arc::as_ptr(&self.budget) as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_used(&self) -> usize {
+        self.budget.used.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_cap_for_native(&self) -> usize {
+        let limit = self.budget.ensure_exact_limit(None);
+        let reserve = self
+            .budget
+            .tools
+            .len()
+            .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES);
+        limit.saturating_sub(reserve)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn precharge_budget_for_test(&self, bytes: usize) -> bool {
+        self.budget.try_charge(CacheKind::Native, bytes, 0, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compact_json_len_for_test(&self) -> usize {
+        compact_json_len(&self.budget.tools)
     }
 
     /// These tools with the keys of every map in them sorted, at every depth
@@ -1278,11 +1351,10 @@ struct TojsonBudget {
     /// Monotone lazy cap: `0` unsized, else `KEPT_TOJSON_TEXTS_PER_TOOL * min_json_len`
     /// upgraded once to `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len | EXACT_LIMIT_BIT`.
     limit: AtomicUsize,
-    /// Capped bytes reserved by list/nested texts and every entry's owned option
-    /// keys (never exceeds `limit`); top-level tool texts and native tool-schema
-    /// slots sit outside this cap.
+    /// Capped bytes reserved by list/nested/native texts and every entry's owned
+    /// option keys (never exceeds `limit`); top-level tool texts sit outside it.
     used: AtomicUsize,
-    /// Serializes one-time lower-bound and exact sizing in separate critical sections.
+    /// Serializes one-time lower-bound sizing, exact sizing, and native slot fills.
     sizing: Mutex<()>,
 }
 
@@ -1296,13 +1368,12 @@ enum CacheKind {
     Tool,
     /// Shallow nested map (`depth 1..=2`): reserves text plus keys within unreserved budget.
     Nested,
+    /// Native encoder tool-schema text slot: reserves text bytes within unreserved budget.
+    Native,
 }
 
 impl TojsonBudget {
-    #[cold]
-    #[inline(never)]
-    fn ensure_min_limit(&self) -> (usize, bool) {
-        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+    fn ensure_min_limit_locked(&self, _guard: &MutexGuard<'_, ()>) -> (usize, bool) {
         let cur = self.limit.load(Ordering::Acquire);
         if cur != 0 {
             return (cur & LIMIT_VALUE_MASK, (cur & EXACT_LIMIT_BIT) != 0);
@@ -1318,8 +1389,16 @@ impl TojsonBudget {
 
     #[cold]
     #[inline(never)]
-    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
-        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+    fn ensure_min_limit(&self) -> (usize, bool) {
+        let guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_min_limit_locked(&guard)
+    }
+
+    fn ensure_exact_limit_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        compact_list_len: Option<usize>,
+    ) -> usize {
         let cur = self.limit.load(Ordering::Acquire);
         if (cur & EXACT_LIMIT_BIT) != 0 {
             return cur & LIMIT_VALUE_MASK;
@@ -1339,6 +1418,13 @@ impl TojsonBudget {
         exact
     }
 
+    #[cold]
+    #[inline(never)]
+    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
+        let guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_exact_limit_locked(&guard, compact_list_len)
+    }
+
     fn try_charge(
         &self,
         kind: CacheKind,
@@ -1346,9 +1432,22 @@ impl TojsonBudget {
         key_bytes: usize,
         compact_list_len: Option<usize>,
     ) -> bool {
+        self.try_charge_with(kind, text_bytes, key_bytes, compact_list_len, None)
+    }
+
+    fn try_charge_with(
+        &self,
+        kind: CacheKind,
+        text_bytes: usize,
+        key_bytes: usize,
+        compact_list_len: Option<usize>,
+        held: Option<&MutexGuard<'_, ()>>,
+    ) -> bool {
         let Some(charge) = (match kind {
             CacheKind::Tool => Some(key_bytes),
-            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
+            CacheKind::List | CacheKind::Nested | CacheKind::Native => {
+                text_bytes.checked_add(key_bytes)
+            }
         }) else {
             return false;
         };
@@ -1357,7 +1456,7 @@ impl TojsonBudget {
         }
         let reserve = match kind {
             CacheKind::Tool => 0,
-            CacheKind::List | CacheKind::Nested => self
+            CacheKind::List | CacheKind::Nested | CacheKind::Native => self
                 .tools
                 .len()
                 .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
@@ -1366,11 +1465,17 @@ impl TojsonBudget {
         let mut exact_checked = (raw & EXACT_LIMIT_BIT) != 0;
         let mut limit = if compact_list_len.is_some() && !exact_checked {
             exact_checked = true;
-            self.ensure_exact_limit(compact_list_len)
+            match held {
+                Some(g) => self.ensure_exact_limit_locked(g, compact_list_len),
+                None => self.ensure_exact_limit(compact_list_len),
+            }
         } else if raw != 0 {
             raw & LIMIT_VALUE_MASK
         } else {
-            let (lim, exact) = self.ensure_min_limit();
+            let (lim, exact) = match held {
+                Some(g) => self.ensure_min_limit_locked(g),
+                None => self.ensure_min_limit(),
+            };
             exact_checked = exact;
             lim
         };
@@ -1394,7 +1499,10 @@ impl TojsonBudget {
             if exact_checked {
                 return false;
             }
-            limit = self.ensure_exact_limit(compact_list_len);
+            limit = match held {
+                Some(g) => self.ensure_exact_limit_locked(g, compact_list_len),
+                None => self.ensure_exact_limit(compact_list_len),
+            };
             cap = limit.saturating_sub(reserve);
             exact_checked = true;
         }
