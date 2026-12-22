@@ -13,6 +13,7 @@ from textwrap import dedent
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from smg.launch_router import RouterArgs, launch_router, parse_router_args
 from smg.router import Router, build_control_plane_auth_config, policy_from_str
 from smg.router_args import DOCUMENT_REPLACES
@@ -974,6 +975,10 @@ class TestTheRouterRefusesWhatTheCliRefuses:
             self.router(encode_policy=PolicyType.CacheAware, port=0).start()
 
 
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="controller address is supported only on Linux and macOS",
+)
 class TestGrandCentralAddressZmqRefusal:
     """Explicit ZMQ flags (including the default 3600 timeout) and worker URLs
     supplied beside a controller address are refused before routing-mode filtering."""
@@ -1038,3 +1043,40 @@ class TestGrandCentralAddressZmqRefusal:
                 )
             ).start()
         assert "ZMQ" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "inactive_urls",
+    [
+        {"encode_urls": [("tcp://127.0.0.1:5555", None)]},
+        {"worker_urls": ["ipc:///tmp/engine.ipc"]},
+    ],
+)
+def test_print_policy_spec_pd_ignores_inactive_zmq_urls_for_transport(capfd, inactive_urls):
+    """Transport selection reads only the active routing mode's URLs, so inactive
+    ZMQ URLs forwarded for controller validation do not drop HTTP PD's single-request
+    binding from --print-policy-spec."""
+    Router.from_args(
+        RouterArgs(
+            print_policy_spec=True,
+            pd_disaggregation=True,
+            enable_igw=False,
+        )
+    ).start()
+    baseline = yaml.safe_load(capfd.readouterr().out)
+
+    Router.from_args(
+        RouterArgs(
+            print_policy_spec=True,
+            pd_disaggregation=True,
+            enable_igw=False,
+            grand_central="on",
+            grand_central_address="ctl:30100",
+            **inactive_urls,
+        )
+    ).start()
+    printed = yaml.safe_load(capfd.readouterr().out)
+
+    single_bindings = [b for b in printed["bindings"] if b.get("plan") is None]
+    assert single_bindings, f"HTTP PD single-request binding dropped: {printed['bindings']}"
+    assert printed == baseline

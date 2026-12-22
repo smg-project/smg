@@ -441,14 +441,14 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Run these checks first in [`Self::validate`] and alone for `--print-policy-spec` on
-    /// a routing-only configuration. They read no files. Startup checks the Consul address
-    /// and environment when it resolves discovery settings.
     #[cfg(test)]
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_routing_with_inputs(config, &[], false)
     }
 
+    /// Run these checks first in [`Self::validate_with_inputs`] and alone for
+    /// `--print-policy-spec` on a routing-only configuration. They read no files. Startup checks
+    /// the Consul address and environment when it resolves discovery settings.
     pub(crate) fn validate_routing_with_inputs(
         config: &RouterConfig,
         supplied_worker_urls: &[String],

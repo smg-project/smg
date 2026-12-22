@@ -3105,7 +3105,7 @@ class RouterArgs:
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",
             type=int,
-            default=RouterArgs.zmq_startup_timeout_secs,
+            default=argparse.SUPPRESS,
             help=(
                 "Seconds any one stage of a ZMQ engine's startup handshake (its HELLO, "
                 "its READY, its input registration) may stay silent before the router "
