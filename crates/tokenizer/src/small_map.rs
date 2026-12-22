@@ -13,9 +13,6 @@ thread_local! {
 }
 
 /// Looks up `key` linearly when `map.len() <= max_linear`, else delegates to `Map::get`.
-///
-/// `preserve_order` makes `Map::get` SipHash `key`; `Map` guarantees unique keys, so
-/// whole-key linear comparison returns the same entry as `Map::get`.
 #[inline(always)]
 pub(crate) fn get<'a>(
     map: &'a Map<String, Value>,

@@ -4844,11 +4844,10 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
-/// Maximum field count scanned linearly by pre-render message scanners before
-/// falling back to `serde_json::Map`'s hashed lookup.
+/// Linear-scan cap for pre-render message and content-part lookups: router-built
+/// messages carry more optional fields than DeepSeek's turn objects; wider maps hash.
 const MESSAGE_PRESCAN_LINEAR_MAX: usize = 16;
 
-/// Looks up `key` in a pre-render message or content-part map via [`crate::small_map::get`].
 #[inline]
 fn small_map_get<'a>(
     map: &'a serde_json::Map<String, JsonValue>,
@@ -4857,7 +4856,6 @@ fn small_map_get<'a>(
     crate::small_map::get(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
 }
 
-/// Mutable counterpart of [`small_map_get`] via [`crate::small_map::get_mut`].
 #[inline]
 fn small_map_get_mut<'a>(
     map: &'a mut serde_json::Map<String, JsonValue>,
@@ -4866,9 +4864,10 @@ fn small_map_get_mut<'a>(
     crate::small_map::get_mut(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
 }
 
-/// The role of a chat message, scanned unconditionally without a length cap so
-/// single-key role checks on String-format templates pay no cap branch; messages
-/// routinely put `role` first.
+/// The role of a chat message, found by walking its entries rather than by
+/// the map's lookup, which hashes the key: a message holds a handful of
+/// entries, the role first in the messages a router hands over, and the
+/// rewrite steps below read the role of every message on every render.
 fn message_role(message: &serde_json::Value) -> Option<&str> {
     let (_, role) = message
         .as_object()?
