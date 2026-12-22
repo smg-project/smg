@@ -146,6 +146,11 @@ impl TokenSpan {
     fn shares_slice_at(&self, offset: usize, other: &Self) -> bool {
         Arc::ptr_eq(&self.buf, &other.buf) && self.start as usize + offset == other.start as usize
     }
+
+    #[inline]
+    fn is_contiguous_with(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.buf, &next.buf) && self.start.checked_add(self.len) == Some(next.start)
+    }
 }
 
 impl std::ops::Deref for TokenSpan {
@@ -323,7 +328,8 @@ impl BranchTracker {
     fn finish_mark(&mut self, page_size: usize) -> bool {
         let mut new_alive = 0;
         let mut new_active = Vec::new();
-        let mut segments = Vec::new();
+        let mut segments: Vec<TokenSpan> = Vec::new();
+        let mut changed = false;
         let mut i = 0;
         while i < self.active.len() {
             #[cfg(test)]
@@ -336,6 +342,7 @@ impl BranchTracker {
                 let rebinds = std::mem::take(&mut node.rebinds);
                 let next = old_len.min(seen);
                 if next == 0 {
+                    changed = true;
                     let parent = node.parent;
                     let key = node.key;
                     node.tokens = TokenSpan::empty();
@@ -355,11 +362,19 @@ impl BranchTracker {
                     i += 1;
                     continue;
                 }
+                changed = true;
                 (old_len, next, rebinds, node.tokens.clone())
             };
 
             rebinds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len().cmp(&a.1.len())));
             segments.clear();
+            let push_segment = |segments: &mut Vec<TokenSpan>, seg: TokenSpan| {
+                if let Some(last) = segments.last_mut().filter(|s| s.is_contiguous_with(&seg)) {
+                    last.len += seg.len;
+                } else {
+                    segments.push(seg);
+                }
+            };
             let mut cursor = 0usize;
             for (start_off, span) in rebinds {
                 if start_off < cursor || start_off >= next {
@@ -370,13 +385,16 @@ impl BranchTracker {
                     continue;
                 }
                 if start_off > cursor {
-                    segments.push(old_tokens.subspan(cursor, start_off - cursor));
+                    push_segment(
+                        &mut segments,
+                        old_tokens.subspan(cursor, start_off - cursor),
+                    );
                 }
-                segments.push(span.subspan(0, seg_len));
+                push_segment(&mut segments, span.subspan(0, seg_len));
                 cursor = start_off + seg_len;
             }
             if cursor < next {
-                segments.push(old_tokens.subspan(cursor, next - cursor));
+                push_segment(&mut segments, old_tokens.subspan(cursor, next - cursor));
             }
 
             if segments.len() == 1 {
@@ -427,6 +445,39 @@ impl BranchTracker {
             i += 1;
         }
         self.active.extend(new_active);
+        if changed {
+            let mut coalesced = false;
+            for &id in &self.active {
+                if self.nodes[id].tokens.is_empty() {
+                    continue;
+                }
+                while self.nodes[id].children.len() == 1 {
+                    let Some(&child_id) = self.nodes[id].children.values().next() else {
+                        break;
+                    };
+                    if !self.nodes[id]
+                        .tokens
+                        .is_contiguous_with(&self.nodes[child_id].tokens)
+                    {
+                        break;
+                    }
+                    #[cfg(test)]
+                    PURGE_TRACKER_STEPS.with(|n| n.set(n.get() + 1));
+                    let child_len = self.nodes[child_id].tokens.len;
+                    let grandchildren = std::mem::take(&mut self.nodes[child_id].children);
+                    self.nodes[child_id].tokens = TokenSpan::empty();
+                    self.nodes[id].tokens.len += child_len;
+                    for &gc in grandchildren.values() {
+                        self.nodes[gc].parent = id;
+                    }
+                    self.nodes[id].children = grandchildren;
+                    coalesced = true;
+                }
+            }
+            if coalesced {
+                self.active.retain(|&id| !self.nodes[id].tokens.is_empty());
+            }
+        }
         let shrank = new_alive < self.alive_tokens;
         self.alive_tokens = new_alive;
         shrank
@@ -463,9 +514,10 @@ fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 
     }
 }
 
-/// Lock order: parent `children` shard, child `leaf_state`, then the `tenant_token_count`, root
-/// tenant, or `hashed` rows taken by credit and hash registration under the guard. Never lock a
-/// parent shard while held, and never wait for a leaf guard while holding any of those rows.
+/// Lock order: parent `children` shard, child `leaf_state`, child `tokens`, `tenant_token_count`,
+/// then node/root `tenant_last_access_time` or `hashed` rows taken by credit, debit, and hash
+/// registration under the guard. Never lock a parent shard while held, and never wait for a leaf
+/// guard while holding any of those rows.
 struct ExtendGuard {
     node: NodeRef,
     locked: bool,
@@ -1836,8 +1888,7 @@ impl TokenTree {
             return;
         }
 
-        let over_budget =
-            |pending: usize| self.tenant_token_size(tenant).saturating_sub(pending) > max_tokens;
+        let over_budget = || self.tenant_token_size(tenant) > max_tokens;
 
         let mut leaves: Vec<(NodeRef, u64)> = Vec::new();
         let mut heap: BinaryHeap<Reverse<((i64, u64), usize)>> = BinaryHeap::new();
@@ -1879,9 +1930,9 @@ impl TokenTree {
 
             let mut evicted = 0usize;
             let mut broken_link = false;
-            while over_budget(evicted) {
+            while over_budget() {
                 step();
-                if !over_budget(evicted) {
+                if !over_budget() {
                     break;
                 }
                 let Some(Reverse((_, idx))) = heap.pop() else {
@@ -1889,22 +1940,23 @@ impl TokenTree {
                 };
 
                 let node = &leaf_data[idx];
+                seen.remove(&(Arc::as_ptr(node) as usize));
                 let Some((node_tokens, promotion)) = self.remove_tenant_and_cleanup_with(
                     node,
                     tenant,
+                    Some(false),
                     &seen,
                     &mut blocked,
-                    |removed| over_budget(evicted + removed),
+                    over_budget,
                     &mut after_remove,
                     &mut before_leaf_check,
                 ) else {
-                    seen.remove(&(Arc::as_ptr(node) as usize));
                     continue;
                 };
                 evicted += node_tokens;
 
                 match promotion {
-                    AncestorPromotion::Promote(parent_node, parent_ts) if over_budget(evicted) => {
+                    AncestorPromotion::Promote(parent_node, parent_ts) if over_budget() => {
                         if seen.insert(Arc::as_ptr(&parent_node) as usize) {
                             let priority = self.compute_eviction_priority(&parent_node, parent_ts);
                             let new_idx = leaf_data.len();
@@ -1918,7 +1970,6 @@ impl TokenTree {
             }
 
             step();
-            self.sub_tenant_tokens(tenant, evicted);
             total_evicted += evicted;
 
             let pass_end = self.tenant_token_size(tenant);
@@ -2006,15 +2057,17 @@ impl TokenTree {
         &self,
         node: &NodeRef,
         tenant_id: &Q,
+        debit: Option<bool>,
     ) -> Option<(usize, AncestorLookup)>
     where
+        SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
         let _evict = EvictGuard::lock(node);
         if Self::has_child_with_tenant(node, tenant_id) {
             return None;
         }
-        Some(self.remove_tenant_tokens(node, tenant_id))
+        Some(self.remove_tenant_tokens(node, tenant_id, debit))
     }
 
     fn remove_tenant_if_leaf_or_blockers<Q: Hash + Eq + ?Sized>(
@@ -2023,6 +2076,7 @@ impl TokenTree {
         tenant_id: &Q,
     ) -> Result<(usize, AncestorLookup), Vec<TokenPageKey>>
     where
+        SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
         let _evict = EvictGuard::lock(node);
@@ -2030,7 +2084,7 @@ impl TokenTree {
         if !blockers.is_empty() {
             return Err(blockers);
         }
-        Ok(self.remove_tenant_tokens(node, tenant_id))
+        Ok(self.remove_tenant_tokens(node, tenant_id, Some(false)))
     }
 
     fn collect_tenant_blockers<Q: Hash + Eq + ?Sized>(
@@ -2080,9 +2134,10 @@ impl TokenTree {
         match self.remove_tenant_and_cleanup_with(
             node,
             tenant_id,
+            None,
             &seen,
             &mut blocked,
-            |_| true,
+            || true,
             || {},
             |_| {},
         ) {
@@ -2100,19 +2155,20 @@ impl TokenTree {
         &self,
         node: &NodeRef,
         tenant_id: &TenantId,
+        debit: Option<bool>,
         seen: &HashSet<usize, FxBuildHasher>,
         blocked: &mut HashMap<usize, (Weak<Node>, Vec<TokenPageKey>), FxBuildHasher>,
-        want_parent: impl Fn(usize) -> bool,
+        want_parent: impl Fn() -> bool,
         mut after_remove: impl FnMut(),
         mut before_leaf_check: impl FnMut(&NodeRef),
     ) -> Option<(usize, AncestorPromotion)> {
         let (node_tokens, parent_snapshot) =
-            self.remove_tenant_if_leaf(node, tenant_id.as_ref())?;
+            self.remove_tenant_if_leaf(node, tenant_id.as_ref(), debit)?;
         let mut check = |start| {
             self.eligible_tenant_ancestor(start, tenant_id, seen, blocked, &mut before_leaf_check)
         };
         let promotion = if node_tokens == 0 {
-            if want_parent(0) {
+            if want_parent() {
                 check(parent_snapshot)
             } else {
                 AncestorPromotion::None
@@ -2120,7 +2176,7 @@ impl TokenTree {
         } else {
             after_remove();
             let detached = self.detach_empty_ancestors_lookup(node);
-            if want_parent(node_tokens) {
+            if want_parent() {
                 match detached {
                     AncestorLookup::Root => AncestorPromotion::None,
                     AncestorLookup::Found(candidate) => {
@@ -2220,14 +2276,22 @@ impl TokenTree {
         &self,
         node: &NodeRef,
         tenant_id: &Q,
+        debit: Option<bool>,
     ) -> (usize, AncestorLookup)
     where
+        SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
         // Ownership removal and length read share one `tokens` read guard, so a concurrent split
         // cannot leave the tenant's prefix counted with no node behind it.
         let tokens = node.tokens.read();
         let parent_snapshot = self.parent_lookup(node);
+        if !node.tenant_last_access_time.contains_key(tenant_id) {
+            return (0, parent_snapshot);
+        }
+        // Hold `tenant_token_count` across ownership removal so no concurrent sweep sees the
+        // stripped node while its tokens still count toward live budget.
+        let mut count = debit.and_then(|_| self.tenant_token_count.get_mut(tenant_id));
         // Eviction skips `self.root`, but keep its bit cleared under the shard lock if passed.
         let removed = if Arc::ptr_eq(node, &self.root) {
             node.tenant_last_access_time
@@ -2239,11 +2303,19 @@ impl TokenTree {
         } else {
             node.tenant_last_access_time.remove(tenant_id).is_some()
         };
-        if !removed {
-            return (0, parent_snapshot);
+        let len = if removed { tokens.len() } else { 0 };
+        drop(tokens);
+        if len > 0 {
+            if let (Some(clear_root_at_zero), Some(count)) = (debit, count.as_deref_mut()) {
+                let dec = len.min(*count);
+                *count -= dec;
+                self.total_token_count.fetch_sub(dec, Ordering::Relaxed);
+                if clear_root_at_zero && *count == 0 {
+                    self.clear_root_row(tenant_id);
+                }
+            }
         }
-
-        (tokens.len(), parent_snapshot)
+        (len, parent_snapshot)
     }
 
     /// Remove empty nodes walking up via parent pointers.
@@ -2373,30 +2445,16 @@ impl TokenTree {
         });
     }
 
-    fn sub_tenant_tokens_inner<Q: Hash + Eq + ?Sized>(
-        &self,
-        tenant: &Q,
-        tokens: usize,
-        clear_root_at_zero: bool,
-    ) where
-        SizeKey: Borrow<Q>,
-        TenantKey: Borrow<Q>,
-    {
+    #[cfg(test)]
+    fn sub_tenant_tokens(&self, tenant: &TenantId, tokens: usize) {
         if tokens == 0 {
             return;
         }
-        if let Some(mut count) = self.tenant_token_count.get_mut(tenant) {
+        if let Some(mut count) = self.tenant_token_count.get_mut(tenant.as_ref()) {
             let removed = tokens.min(*count);
             *count -= removed;
             self.total_token_count.fetch_sub(removed, Ordering::Relaxed);
-            if clear_root_at_zero && *count == 0 {
-                self.clear_root_row(tenant);
-            }
         }
-    }
-
-    fn sub_tenant_tokens(&self, tenant: &TenantId, tokens: usize) {
-        self.sub_tenant_tokens_inner(tenant.as_ref(), tokens, false);
     }
 
     /// Not synchronized with concurrent mutation: callers must quiesce writers first.
@@ -2498,7 +2556,6 @@ impl TokenTree {
             witnesses.clear();
             pending.clear();
 
-            let mut removed = 0;
             let mut broken_link = false;
             while let Some((node, from_pending)) = nodes
                 .pop()
@@ -2524,7 +2581,6 @@ impl TokenTree {
                     removal
                 };
                 let detached_parent = if node_tokens > 0 {
-                    removed += node_tokens;
                     self.detach_empty_ancestors(&node)
                 } else {
                     None
@@ -2586,7 +2642,6 @@ impl TokenTree {
                     }
                 }
             }
-            self.sub_tenant_tokens(tenant_id, removed);
             let remaining = self.tenant_token_size(tenant_id);
             if remaining == 0 || (!broken_link && budget_passes == Self::PURGE_PASSES) {
                 break;
@@ -2629,8 +2684,9 @@ impl TokenTree {
             };
             std::mem::swap(&mut active_root_keys, &mut next_root_keys);
             after_recollect(passes + 1);
-            let retry_progress =
-                broken_link && (balance_shrank || got < min_collected || tracker_shrank);
+            let mut unscoped = !scoped;
+            let retry_progress = broken_link
+                && (balance_shrank || (!scoped && got < min_collected) || tracker_shrank);
             min_balance = min_balance.min(remaining);
             if !retry_progress || nodes.is_empty() {
                 if budget_passes == Self::PURGE_PASSES {
@@ -2647,16 +2703,21 @@ impl TokenTree {
                         None,
                         &mut active_root_keys,
                     );
+                    unscoped = true;
                 }
                 if got != remaining {
+                    active_root_keys.clear();
                     let full = Self::collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
                     got = if full > 0 { full } else { got };
+                    unscoped = true;
                 }
             }
             if nodes.is_empty() {
                 break;
             }
-            min_collected = min_collected.min(got);
+            if unscoped {
+                min_collected = min_collected.min(got);
+            }
             passes += 1;
             after_collect(passes);
         }
@@ -2869,7 +2930,8 @@ impl TokenTree {
                     continue;
                 };
                 promoted.remove(&(Arc::as_ptr(&node) as usize, TenantKey::clone(&tenant)));
-                let Some((node_tokens, _)) = self.remove_tenant_if_leaf(&node, &tenant) else {
+                let Some((node_tokens, _)) = self.remove_tenant_if_leaf(&node, &tenant, Some(true))
+                else {
                     continue;
                 };
                 let Some(parent) = (if node_tokens == 0 {
@@ -2890,9 +2952,7 @@ impl TokenTree {
                         }
                     }
                 } else {
-                    let candidate = self.detach_empty_ancestors(&node);
-                    self.sub_tenant_tokens_inner(&tenant, node_tokens, true);
-                    candidate
+                    self.detach_empty_ancestors(&node)
                 }) else {
                     continue;
                 };
