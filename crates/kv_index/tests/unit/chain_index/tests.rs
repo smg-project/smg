@@ -956,6 +956,7 @@ fn stale_table_headers_are_read_without_panicking() {
     let child_table = arena.alloc_table(MIN_TABLE_SLOTS).expect("room");
     arena.table_put(child_table, 0xabcd, 7, 1);
     let partial_table = arena.alloc_partials(MIN_TABLE_SLOTS).expect("room");
+    assert!(!is_inline_partial(partial_table));
     arena.partial_put(partial_table, 3, 5);
     let forwards_table = arena.alloc_forwards(MIN_TABLE_SLOTS).expect("room");
     arena.forwards_push(forwards_table, 4, 9, 2);
@@ -970,10 +971,12 @@ fn stale_table_headers_are_read_without_panicking() {
             arena.word(table).store(garbage, Ordering::Relaxed);
             let _ = arena.table_find(table, 0xabcd);
             let _ = arena.forwards_find(table, 4);
-            let _ = arena.partial_find(table, 3);
             let _ = arena.partial_max(table);
-            let (_, used) = arena.partials_shape(table);
-            let _ = arena.words(table + 2, used).len();
+            if !is_inline_partial(table) {
+                let _ = arena.partial_find(table, 3);
+                let (_, used) = arena.partials_shape(table);
+                let _ = arena.words(table + 2, used).len();
+            }
         }
     }
     let index = ChainIndex::with_max_workers(8);
@@ -3052,27 +3055,101 @@ fn a_prefix_store_with_no_room_for_its_entry_is_declined_and_counted() {
     let index = ChainIndex::with_max_workers(8);
     let a = index.intern_worker("a").expect("id");
     let b = index.intern_worker("b").expect("id");
-    let mut maps = [ChainBlockMap::default(), ChainBlockMap::default()];
+    let c = index.intern_worker("c").expect("id");
+    let mut maps = [
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    ];
     let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
     let blocks = blocks_of(&chain);
     index
         .apply_stored(a, &blocks, None, &mut maps[0])
         .expect("store");
     index
+        .apply_stored(b, &blocks[..4], None, &mut maps[1])
+        .expect("first prefix fits inline");
+    index
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
     assert!(matches!(
-        index.apply_stored(b, &blocks[..4], None, &mut maps[1]),
+        index.apply_stored(c, &blocks[..3], None, &mut maps[2]),
         Err(ApplyError::ArenaCapReached { placed: 0 })
     ));
     assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
-    assert_eq!(index.worker_block_count(b), 0);
-    assert_eq!(scores(&index, &chain[..4]), vec![(a, 4)]);
+    assert_eq!(index.worker_block_count(c), 0);
+    assert_eq!(index.worker_block_count(b), 4);
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 4)]);
 }
 
 #[test]
 fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    index
+        .apply_stored(b, &blocks, None, &mut map_b)
+        .expect("store b");
+    let tail_a: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(a, &tail_a, &mut map_a);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let tail_b: Vec<SequenceHash> = blocks[6..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(b, &tail_b, &mut map_b);
+    assert_eq!(index.worker_block_count(b), 0);
+    assert!(map_b.is_empty());
+    assert_eq!(index.worker_block_count(a), 5);
+    assert_eq!(scores(&index, &chain), vec![(a, 5)]);
+}
+
+#[test]
+fn a_lone_prefix_store_succeeds_without_arena_words_at_the_end_of_the_arena() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let version_before = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    index
+        .apply_stored(b, &blocks[..4], None, &mut map_b)
+        .expect("first prefix needs no arena words");
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    assert_eq!(
+        run.version.load(Ordering::Relaxed) - version_before,
+        2,
+        "one seqlock step publishes the inline partial"
+    );
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 0);
+    assert_eq!(index.worker_block_count(b), 4);
+    let stats = index.stats();
+    assert_eq!(stats.partial_entries, 1);
+    assert_eq!(stats.max_partials, 1);
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 4)]);
+}
+
+#[test]
+fn a_first_tail_eviction_keeps_the_prefix_at_the_end_of_the_arena() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
@@ -3081,15 +3158,277 @@ fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
     index
         .apply_stored(w, &blocks, None, &mut map)
         .expect("store");
+    let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
+    let version_before = index.slab.run(run_id).version.load(Ordering::Relaxed);
     index
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
     let tail: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w, &tail, &mut map);
-    assert_eq!(index.worker_block_count(w), 0);
-    assert_eq!(scores(&index, &chain), vec![]);
-    assert!(map.is_empty());
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    assert_eq!(
+        run.version.load(Ordering::Relaxed) - version_before,
+        2,
+        "tail eviction stays inside one nested seqlock step"
+    );
+    assert_eq!(index.worker_block_count(w), 5);
+    assert_eq!(index.entry_count(), 5);
+    assert_eq!(scores(&index, &chain), vec![(w, 5)]);
+    assert_eq!(index.stats().partial_entries, 1);
+
+    let rest: Vec<SequenceHash> = blocks[..5].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &rest, &mut map);
+    assert!(index.is_empty());
+    assert_eq!(index.stats().runs_live, 0);
+    assert!(index.arena.free_partials.iter().all(|q| q.is_empty()));
+}
+
+#[test]
+fn inline_partial_lifecycle_encoding_split_and_walk_invariants() {
+    for &(worker, cutoff) in &[
+        (0u32, 1u32),
+        (1, 7),
+        (63, 4096),
+        (1023, 1),
+        (1023, 815_558),
+        (517, WORD_CHUNK as u32 - 3),
+    ] {
+        let raw = encode_inline_partial(worker, cutoff);
+        assert!(is_inline_partial(raw));
+        assert_ne!(raw, NONE);
+        assert_eq!(decode_inline_partial(raw), (worker, cutoff));
+    }
+    assert!(!is_inline_partial(NONE));
+
+    let index = ChainIndex::with_max_workers(1024);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let c = index.intern_worker("c").expect("id");
+    let (mut map_a, mut map_b, mut map_c) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..12).map(|p| content(91, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let used_before = index.arena.used();
+    let free_before = index.arena.free_words();
+
+    index
+        .apply_stored(b, &blocks[..3], None, &mut map_b)
+        .expect("lone prefix");
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(index.arena.free_words(), free_before);
+    assert_eq!(index.arena.partial_cutoff(NONE, b), None);
+    let (run, writer) = index.slab.run_and_writer(run_id);
+    let (window, _) = run.snapshot_full(writer);
+    assert_eq!(index.held_in(run_id, &window, a), 12);
+    assert_eq!(index.held_in(run_id, &window, b), 3);
+    assert_eq!(index.held_in(run_id, &window, c), 0);
+    let raw = run.partials.load(Ordering::Relaxed);
+    assert_eq!(index.arena.partial_cutoff(raw, b), Some(3));
+    assert_eq!(index.arena.partial_cutoff(raw, c), None);
+    assert_eq!(index.arena.partial_max(raw), 3);
+    assert_eq!(index.arena.partial_live(raw), 1);
+    assert_eq!(index.arena.partial_entries(raw), vec![(b, 3)]);
+    assert_eq!(index.find_matches(&chain, true).scores.len(), 2);
+
+    let v0 = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index
+        .apply_stored(b, &blocks[..3], None, &mut map_b)
+        .expect("noop restore");
+    assert_eq!(index.slab.run(run_id).version.load(Ordering::Relaxed), v0);
+
+    index
+        .apply_stored(b, &blocks[3..7], Some(blocks[2].seq_hash), &mut map_b)
+        .expect("grow inline prefix");
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v0,
+        2
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 12), (b, 7)]);
+
+    let v1 = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index.apply_removed(b, &[blocks[5].seq_hash, blocks[6].seq_hash], &mut map_b);
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v1,
+        2
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 12), (b, 5)]);
+
+    let v2 = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index
+        .apply_stored(b, &blocks[5..], Some(blocks[4].seq_hash), &mut map_b)
+        .expect("promote inline to full");
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(
+        index.slab.run(run_id).partials.load(Ordering::Relaxed),
+        NONE
+    );
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v2,
+        2
+    );
+
+    index.apply_removed(b, &[blocks[11].seq_hash, blocks[10].seq_hash], &mut map_b);
+    let words_before_second = index.arena.used();
+    index
+        .apply_stored(c, &blocks[..4], None, &mut map_c)
+        .expect("second prefix allocates table");
+    assert_eq!(
+        index.arena.used() - words_before_second,
+        4,
+        "second prefix allocates a 2-slot (4-word) table"
+    );
+    assert!(!is_inline_partial(
+        index.slab.run(run_id).partials.load(Ordering::Relaxed)
+    ));
+    let (table_window, _) = run.snapshot_full(writer);
+    assert_eq!(index.held_in(run_id, &table_window, b), 10);
+    assert_eq!(index.held_in(run_id, &table_window, c), 4);
+    let mut kept = Vec::new();
+    let within = [u64::MAX; MAX_WORDS];
+    index.deepest_into(&chain, |h| h.0, &within, 3, |_| 0, &mut kept);
+    kept.sort_unstable();
+    assert_eq!(kept, vec![(a, 12), (b, 10), (c, 4)]);
+
+    let words_before_split = index.arena.used();
+    index.apply_removed(a, &[blocks[5].seq_hash], &mut map_a);
+    let suffix_id = index
+        .resolve(map_b.get(blocks[6].seq_hash).expect("suffix"))
+        .expect("resolved")
+        .0
+        .run;
+    let suffix_raw = index.slab.run(suffix_id).partials.load(Ordering::Relaxed);
+    assert!(is_inline_partial(suffix_raw));
+    assert_eq!(decode_inline_partial(suffix_raw), (b, 4));
+    assert!(index.arena.used() > words_before_split);
+    assert_eq!(scores(&index, &chain), vec![(a, 5), (b, 10), (c, 4)]);
+
+    let arena = &index.arena;
+    assert_eq!(arena.partials_from(&[]), Some(NONE));
+    let u = arena.used();
+    let one = arena.partials_from(&[(b, 4)]).expect("inline");
+    assert!(is_inline_partial(one));
+    assert_eq!(arena.used(), u);
+    arena.free_partials(one);
+    assert_eq!(decode_inline_partial(one), (b, 4));
+    let two = arena.partials_from(&[(b, 4), (c, 3)]).expect("table");
+    assert!(!is_inline_partial(two));
+    assert_eq!(arena.partial_live(two), 2);
+    let free_before_two = arena.free_words();
+    arena.free_partials(two);
+    assert_eq!(arena.free_words(), free_before_two + 6);
+
+    let big = arena.alloc_partials(MAX_PARTIAL * 2).expect("big table");
+    for w in 0..(MAX_PARTIAL as u32 + 5) {
+        assert!(arena.partial_put(big, w % MAX_PARTIAL as u32, 1));
+    }
+    let mut buf = [0u64; MAX_PARTIAL];
+    assert_eq!(arena.read_partial_table(big, &mut buf), MAX_PARTIAL);
+    arena.free_partials(big);
+}
+
+#[test]
+fn alloc_partials_aligns_after_odd_array_bumps_and_across_chunk_bounds() {
+    let arena = WordArena::new();
+    let a1 = arena
+        .alloc_array((1..9u32).map(u64::from), 8)
+        .expect("first 9-word array");
+    assert_eq!(a1, 2);
+    assert_eq!(arena.used(), 10);
+    let a2 = arena
+        .alloc_array((101..109u32).map(u64::from), 8)
+        .expect("second 9-word array");
+    assert_eq!(a2, 11);
+    assert_eq!(arena.used(), 19);
+
+    let t2 = arena.alloc_partials(2).expect("aligned 2-slot table");
+    assert_eq!(t2, 20);
+    assert!(!is_inline_partial(t2));
+    assert_eq!(arena.used(), 24);
+    assert_eq!(arena.word(18).load(Ordering::Relaxed), 108);
+
+    let t4 = arena.alloc_partials(4).expect("already-even 4-slot table");
+    assert_eq!(t4, 24);
+    assert!(!is_inline_partial(t4));
+    assert_eq!(arena.used(), 30);
+
+    arena.next.store((WORD_CHUNK - 5) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some((WORD_CHUNK - 4) as u32));
+    assert_eq!(arena.used(), WORD_CHUNK as u64);
+
+    arena.next.store((WORD_CHUNK - 3) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some(WORD_CHUNK as u32));
+    assert_eq!(arena.used(), (WORD_CHUNK + 4) as u64);
+
+    arena.next.store((WORD_CHUNK - 1) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some(WORD_CHUNK as u32));
+    assert_eq!(arena.used(), (WORD_CHUNK + 4) as u64);
+
+    let end = WORD_DIR * WORD_CHUNK;
+    arena.next.store((end - 3) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), None);
+    assert_eq!(arena.used(), (end - 3) as u64);
+
+    arena.next.store((end - 1) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), None);
+    assert_eq!(arena.used(), (end - 1) as u64);
+
+    arena.next.store((end - 5) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some((end - 4) as u32));
+    assert_eq!(arena.used(), end as u64);
+
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let c = index.intern_worker("c").expect("id");
+    let (mut map_a, mut map_b, mut map_c) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain1: Vec<ContentHash> = (0..6).map(|p| content(201, p)).collect();
+    let chain2: Vec<ContentHash> = (0..6).map(|p| content(202, p)).collect();
+    let blocks1 = blocks_of(&chain1);
+    let blocks2 = blocks_of(&chain2);
+    index
+        .apply_stored(a, &blocks1, None, &mut map_a)
+        .expect("store chain1");
+    index
+        .apply_stored(a, &blocks2, None, &mut map_a)
+        .expect("store chain2");
+    assert_eq!(index.arena.used() & 1, 1);
+
+    index
+        .apply_stored(b, &blocks2[..3], None, &mut map_b)
+        .expect("inline partial");
+    let odd_before = index.arena.used();
+    index
+        .apply_stored(c, &blocks2[..4], None, &mut map_c)
+        .expect("table partial after odd bump");
+    let run_id = map_a.get(blocks2[0].seq_hash).expect("mapped").run;
+    let table = index.slab.run(run_id).partials.load(Ordering::Relaxed);
+    assert_eq!(table as u64, odd_before + 1);
+    assert!(!is_inline_partial(table));
+    assert_eq!(scores(&index, &chain2), vec![(a, 6), (b, 3), (c, 4)]);
+    assert_eq!(scores(&index, &chain1), vec![(a, 6)]);
+
+    index.apply_cleared(b, &mut map_b);
+    index.apply_cleared(c, &mut map_c);
+    assert_eq!(
+        index.slab.run(run_id).partials.load(Ordering::Relaxed),
+        NONE
+    );
+    assert_eq!(index.stats().partial_entries, 0);
 }
 
 #[test]

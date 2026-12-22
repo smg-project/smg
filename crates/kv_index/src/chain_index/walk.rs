@@ -136,24 +136,19 @@ impl ChainIndex {
                     *word = coverage.word(index);
                 }
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
-                // entry, so the coverage word is read again after the partial table and a bit seen
+                // entry, so the coverage word is read again after a partial table and a bit seen
                 // either time counts.
                 let mut partials = 0usize;
-                if window.partials != NONE
+                if is_inline_partial(window.partials) {
+                    partials = Self::load_inline_partial(window.partials, &mut partial);
+                } else if window.partials != NONE
                     && (position == 0
                         || alive[..words]
                             .iter()
                             .zip(&held)
                             .any(|(word, whole)| word & !whole != 0))
                 {
-                    let (_, used) = self.arena.partials_shape(window.partials);
-                    for slot in self.arena.words(window.partials + 2, used) {
-                        let entry = slot.load(Ordering::Relaxed);
-                        if entry != 0 && entry != TOMB && partials < MAX_PARTIAL {
-                            partial[partials] = entry;
-                            partials += 1;
-                        }
-                    }
+                    partials = self.arena.read_partial_table(window.partials, &mut partial);
                     for (index, word) in held[..words].iter_mut().enumerate() {
                         *word |= coverage.word(index);
                     }
@@ -184,7 +179,6 @@ impl ChainIndex {
                 }
                 // A split cuts a run before it makes the holders that reach the cut whole, so the
                 // stretch may be the whole run.
-                let mut through = [0u64; MAX_WORDS];
                 for &entry in &partial[..partials] {
                     let worker = entry as u32;
                     let (index, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
@@ -193,29 +187,32 @@ impl ChainIndex {
                     }
                     let cutoff = (entry >> 32) as usize;
                     if cutoff >= matched {
-                        through[index] |= bit;
+                        held[index] |= bit;
                     } else {
                         holders.one(worker, (position + cutoff) as u32);
                         // Reported here: not among the holders dropped below.
                         alive[index] &= !bit;
                     }
                 }
+                let mut any = 0u64;
                 if position > 0 {
                     for (index, word) in alive[..words].iter_mut().enumerate() {
-                        let dropped = *word & !held[index] & !through[index];
+                        let kept = *word & held[index];
+                        let dropped = *word & !kept;
+                        *word = kept;
+                        any |= kept;
                         if dropped != 0 {
                             holders.word(index, dropped, position as u32);
                         }
                     }
-                    for (index, word) in alive[..words].iter_mut().enumerate() {
-                        *word &= held[index] | through[index];
-                    }
                 } else {
                     for (index, word) in alive[..words].iter_mut().enumerate() {
-                        *word = held[index] | through[index];
+                        let kept = held[index];
+                        *word = kept;
+                        any |= kept;
                     }
                 }
-                if alive[..words].iter().all(|word| *word == 0) {
+                if any == 0 {
                     return walked;
                 }
                 position += matched;
@@ -230,6 +227,14 @@ impl ChainIndex {
             emit(&alive[..words], position as u32, holders);
             walked
         })
+    }
+
+    #[cold]
+    #[inline(always)]
+    fn load_inline_partial(raw: u32, partial: &mut [u64; MAX_PARTIAL]) -> usize {
+        let (worker, cutoff) = decode_inline_partial(raw);
+        partial[0] = (u64::from(cutoff) << 32) + u64::from(worker);
+        1
     }
 }
 
