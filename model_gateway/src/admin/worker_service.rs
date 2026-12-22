@@ -749,7 +749,7 @@ impl WorkerService {
 
         // The queue's claim comes before the reservation, so a POST refused here reserves nothing
         // and no id without a job behind it is left for a DELETE to mark.
-        if !queue.claim_if_idle(&job) {
+        let Some(claim) = queue.claim_if_idle(&job) else {
             let worker_id = self
                 .worker_registry
                 .get_id_by_url_or_reservation(&worker_url);
@@ -757,7 +757,7 @@ impl WorkerService {
                 url: WorkerSpec::new(worker_url).redacted_url(),
                 worker_id,
             });
-        }
+        };
 
         // The stable id for the 202, reserved behind the claim. A mapping
         // found here has no job behind it: a reservation left over (a
@@ -768,7 +768,7 @@ impl WorkerService {
         // Declared before the guard, so dropped after it: cancelling the slot wait releases this
         // reservation while the claim still holds the URL, and failures never keep it (#1533).
         let submitted = {
-            let submission = pin!(queue.submit_claimed(job));
+            let submission = pin!(queue.submit_claimed(job, claim));
             let mut reservation =
                 ReservationGuard::new(&self.worker_registry, queue, &worker_url, &worker_id);
             let submitted = submission.await;

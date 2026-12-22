@@ -2255,10 +2255,10 @@ async fn a_failed_claimed_submission_releases_its_claim() {
         registration_mode: WorkerRegistrationMode::CreateOnly,
         expected_pool_tls_digest: None,
     };
-    assert!(queue.claim_if_idle(&job()));
-    assert!(queue.submit_claimed(job()).await.is_err());
+    let claim = queue.claim_if_idle(&job()).expect("claim acquired");
+    assert!(queue.submit_claimed(job(), claim).await.is_err());
     assert!(
-        queue.claim_if_idle(&job()),
+        queue.claim_if_idle(&job()).is_some(),
         "a failed submission left its claim"
     );
 }
@@ -2362,7 +2362,7 @@ async fn an_update_submitted_unless_registering_leaves_a_registrations_entry() {
         expected_pool_tls_digest: None,
     };
     assert!(
-        queue.claim_if_idle(&registration),
+        queue.claim_if_idle(&registration).is_some(),
         "the registration takes the entry"
     );
     QueueTest::record_job_completion(
@@ -2444,11 +2444,10 @@ async fn a_claimed_submission_dropped_in_its_slot_wait_leaves_no_entry() {
         registration_mode: WorkerRegistrationMode::CreateOnly,
         expected_pool_tls_digest: None,
     };
-    assert!(
-        queue.claim_if_idle(&registration),
-        "the URL takes the next claim"
-    );
-    let dropped = tokio::time::timeout(wait, queue.submit_claimed(registration)).await;
+    let claim = queue
+        .claim_if_idle(&registration)
+        .expect("the URL takes the next claim");
+    let dropped = tokio::time::timeout(wait, queue.submit_claimed(registration, claim)).await;
     assert!(
         dropped.is_err(),
         "the registration's submission waits for a slot"

@@ -404,9 +404,9 @@ async fn queue_removal(
         ),
         asker,
     };
-    if queue.claim_if_idle(&job) {
+    if let Some(claim) = queue.claim_if_idle(&job) {
         return queue
-            .submit_claimed(job)
+            .submit_claimed(job, claim)
             .await
             .map(|()| CleanupRemoval::Queued);
     }

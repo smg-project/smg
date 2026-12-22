@@ -139,6 +139,10 @@ impl Default for JobQueueConfig {
     }
 }
 
+/// Token proving ownership of a URL claim returned by [`JobQueue::claim_if_idle`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClaimToken(u64);
+
 /// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
     tx: mpsc::Sender<Queued<H::Job>>,
@@ -221,6 +225,7 @@ mod slots {
     #[derive(Default)]
     pub struct UrlMeta {
         pub owner: Option<(u64, &'static str)>,
+        pub owner_active: bool,
         pub unowned: Vec<(u64, &'static str)>,
         pub max_ok: u64,
     }
@@ -230,21 +235,23 @@ mod slots {
             self.owner.is_none() && self.unowned.is_empty()
         }
 
+        pub(super) fn has_in_flight(&self) -> bool {
+            self.owner_active || !self.unowned.is_empty()
+        }
+
         pub(super) fn owner_seq(&self) -> Option<u64> {
             self.owner.map(|(seq, _)| seq)
         }
 
         pub(super) fn remove_unowned(&mut self, seq: u64) {
             self.unowned.retain(|(id, _)| *id != seq);
-            if self.unowned.is_empty() {
-                self.max_ok = 0;
-            }
         }
     }
 
     pub struct StatusTrack {
         pub status: Arc<DashMap<String, JobStatus>>,
         pub urls: DashMap<String, UrlMeta>,
+        pub replace_keys: DashMap<String, Vec<String>>,
         next_seq: AtomicU64,
     }
 
@@ -253,12 +260,29 @@ mod slots {
             Self {
                 status,
                 urls: DashMap::new(),
+                replace_keys: DashMap::new(),
                 next_seq: AtomicU64::new(0),
             }
         }
 
         pub(super) fn next_seq(&self) -> u64 {
             self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
+        }
+
+        fn record_replace_key(replace_keys: &DashMap<String, Vec<String>>, url: &str, sk: &str) {
+            let mut keys = replace_keys.entry(url.to_string()).or_default();
+            if !keys.iter().any(|k| k == sk) {
+                keys.push(sk.to_string());
+            }
+        }
+
+        pub(super) fn prune_replace_key(&self, url: &str, sk: &str) {
+            if let Entry::Occupied(mut keys) = self.replace_keys.entry(url.to_string()) {
+                keys.get_mut().retain(|k| k != sk);
+                if keys.get().is_empty() {
+                    keys.remove();
+                }
+            }
         }
 
         pub(super) fn drop_unowned(&self, key: &str, seq: u64) {
@@ -288,26 +312,29 @@ mod slots {
             job_type: &'static str,
             seq: u64,
         ) -> bool {
-            match status_map.entry(url.to_string()) {
-                Entry::Occupied(e) if e.get().job_type == guard_type && is_active(e.get()) => false,
-                entry => {
-                    if urls
-                        .get(url)
-                        .is_some_and(|m| m.unowned.iter().any(|(_, k)| *k == guard_type))
-                    {
-                        return false;
-                    }
-                    let mut meta = urls.entry(url.to_string()).or_default();
-                    if matches!(&entry, Entry::Occupied(e) if is_active(e.get())) {
-                        if let Some(prev) = meta.owner.take() {
-                            meta.unowned.push(prev);
-                        }
-                    }
-                    entry.insert(JobStatus::pending(job_type, url));
-                    meta.owner = Some((seq, job_type));
-                    true
+            let entry = match status_map.entry(url.to_string()) {
+                Entry::Occupied(e) if e.get().job_type == guard_type && is_active(e.get()) => {
+                    return false;
+                }
+                entry => entry,
+            };
+            let mut meta = match urls.entry(url.to_string()) {
+                Entry::Occupied(m) if m.get().unowned.iter().any(|(_, k)| *k == guard_type) => {
+                    return false;
+                }
+                meta => meta.or_default(),
+            };
+            if matches!(&entry, Entry::Occupied(e) if is_active(e.get())) {
+                if let Some(prev) = meta.owner.take() {
+                    meta.unowned.push(prev);
                 }
             }
+            let _status = entry.insert(JobStatus::pending(job_type, url));
+            meta.owner = Some((seq, job_type));
+            meta.owner_active = true;
+            drop(meta);
+            drop(_status);
+            true
         }
 
         pub(super) fn claim_unless_in_flight(
@@ -327,17 +354,20 @@ mod slots {
             job_type: &'static str,
             seq: u64,
         ) -> bool {
-            match status_map.entry(url.to_string()) {
-                Entry::Occupied(e) if is_active(e.get()) => false,
-                entry => {
-                    if urls.get(url).is_some_and(|m| !m.unowned.is_empty()) {
-                        return false;
-                    }
-                    entry.insert(JobStatus::pending(job_type, url));
-                    urls.entry(url.to_string()).or_default().owner = Some((seq, job_type));
-                    true
-                }
-            }
+            let entry = match status_map.entry(url.to_string()) {
+                Entry::Occupied(e) if is_active(e.get()) => return false,
+                entry => entry,
+            };
+            let mut meta = match urls.entry(url.to_string()) {
+                Entry::Occupied(m) if !m.get().unowned.is_empty() => return false,
+                meta => meta.or_default(),
+            };
+            let _status = entry.insert(JobStatus::pending(job_type, url));
+            meta.owner = Some((seq, job_type));
+            meta.owner_active = true;
+            drop(meta);
+            drop(_status);
+            true
         }
 
         pub(super) fn clear_claim(&self, url: &str, job_type: &'static str, seq: u64) {
@@ -353,11 +383,14 @@ mod slots {
             if let Entry::Occupied(e) = entry {
                 if owns_claim(meta.get().owner_seq(), e.get(), job_type, seq) {
                     e.remove();
+                    meta.get_mut().owner = None;
+                    meta.get_mut().owner_active = false;
                 }
             }
             if seq != 0 {
                 if meta.get().owner_seq() == Some(seq) {
                     meta.get_mut().owner = None;
+                    meta.get_mut().owner_active = false;
                 }
                 meta.get_mut().remove_unowned(seq);
             }
@@ -376,26 +409,49 @@ mod slots {
         ) -> InFlightSlot {
             let seq = self.next_seq();
             let status_key = target_worker_id.map(replace_key);
-            if status_key.is_some() {
-                let _entry = self.status.entry(url.to_string());
-                self.urls
-                    .entry(url.to_string())
-                    .or_default()
-                    .unowned
-                    .push((seq, job_type));
+            if let Some(sk) = status_key.as_deref() {
+                Self::admit_key_with_index(
+                    &self.status,
+                    &self.urls,
+                    Some(&self.replace_keys),
+                    sk,
+                    url,
+                    job_type,
+                    reg_type,
+                    None,
+                    seq,
+                    true,
+                );
+                let entry = self.status.entry(url.to_string());
+                let mut meta = self.urls.entry(url.to_string()).or_default();
+                meta.unowned.push((seq, job_type));
+                if let Some(claim_seq) = claimed {
+                    if let Entry::Occupied(e) = entry {
+                        if owns_claim(meta.owner_seq(), e.get(), job_type, claim_seq) {
+                            e.remove();
+                            meta.owner = None;
+                            meta.owner_active = false;
+                        }
+                    }
+                    if meta.owner_seq() == Some(claim_seq) {
+                        meta.owner = None;
+                        meta.owner_active = false;
+                    }
+                    meta.remove_unowned(claim_seq);
+                }
+            } else {
+                Self::admit_key(
+                    &self.status,
+                    &self.urls,
+                    url,
+                    url,
+                    job_type,
+                    reg_type,
+                    claimed,
+                    seq,
+                    false,
+                );
             }
-            let target = status_key.as_deref().unwrap_or(url);
-            Self::admit_key(
-                &self.status,
-                &self.urls,
-                target,
-                url,
-                job_type,
-                reg_type,
-                claimed,
-                seq,
-                status_key.is_some(),
-            );
             InFlightSlot {
                 track: Arc::clone(self),
                 key: url.to_string(),
@@ -420,6 +476,27 @@ mod slots {
             seq: u64,
             scoped: bool,
         ) {
+            Self::admit_key_with_index(
+                status_map, urls, None, target, url, job_type, reg_type, claimed, seq, scoped,
+            );
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "admits one job under the status entry lock"
+        )]
+        fn admit_key_with_index(
+            status_map: &DashMap<String, JobStatus>,
+            urls: &DashMap<String, UrlMeta>,
+            replace_keys: Option<&DashMap<String, Vec<String>>>,
+            target: &str,
+            url: &str,
+            job_type: &'static str,
+            reg_type: &'static str,
+            claimed: Option<u64>,
+            seq: u64,
+            scoped: bool,
+        ) {
             let entry = status_map.entry(target.to_string());
             let mut meta = urls.entry(target.to_string()).or_default();
             if let Some(claim_seq) = claimed {
@@ -431,11 +508,21 @@ mod slots {
                     {
                         e.insert(JobStatus::pending(job_type, url));
                         meta.owner = Some((seq, job_type));
+                        meta.owner_active = true;
+                        if let Some(index) = replace_keys {
+                            Self::record_replace_key(index, url, target);
+                        }
                     }
                     Entry::Occupied(_) => meta.unowned.push((seq, job_type)),
                     Entry::Vacant(e) => {
-                        e.insert(JobStatus::pending(job_type, url));
+                        let _status = e.insert(JobStatus::pending(job_type, url));
                         meta.owner = Some((seq, job_type));
+                        meta.owner_active = true;
+                        if let Some(index) = replace_keys {
+                            Self::record_replace_key(index, url, target);
+                        }
+                        drop(meta);
+                        drop(_status);
                     }
                 }
             } else if !scoped
@@ -448,8 +535,14 @@ mod slots {
                         meta.unowned.push(prev);
                     }
                 }
-                entry.insert(JobStatus::pending(job_type, url));
+                let _status = entry.insert(JobStatus::pending(job_type, url));
                 meta.owner = Some((seq, job_type));
+                meta.owner_active = true;
+                if let Some(index) = replace_keys {
+                    Self::record_replace_key(index, url, target);
+                }
+                drop(meta);
+                drop(_status);
             }
         }
 
@@ -463,8 +556,11 @@ mod slots {
             };
             if can_write(cur, meta.max_ok, slot.seq) {
                 meta.remove_unowned(slot.seq);
-                entry.insert(JobStatus::processing(job_type, url));
+                let _status = entry.insert(JobStatus::processing(job_type, url));
                 meta.owner = Some((slot.seq, job_type));
+                meta.owner_active = true;
+                drop(meta);
+                drop(_status);
             }
         }
 
@@ -479,14 +575,26 @@ mod slots {
         ) {
             let entry = self.status.entry(key.to_string());
             let mut meta = self.urls.entry(key.to_string()).or_default();
-            meta.remove_unowned(seq);
+            let max_ok = meta.max_ok;
+            let mut status_absent = false;
             match result {
                 Some(Ok(_)) => {
-                    meta.max_ok = meta.max_ok.max(seq);
-                    if let Entry::Occupied(e) = entry {
-                        if can_clear(meta.owner, e.get(), job_type, seq, retire_only) {
-                            e.remove();
-                            meta.owner = None;
+                    meta.max_ok = max_ok.max(seq);
+                    match entry {
+                        Entry::Occupied(e) => {
+                            if can_clear(meta.owner, e.get(), job_type, seq, retire_only) {
+                                e.remove();
+                                meta.owner = None;
+                                meta.owner_active = false;
+                                status_absent = true;
+                            }
+                        }
+                        Entry::Vacant(_) => {
+                            if !retire_only && meta.owner_seq() == Some(seq) {
+                                meta.owner = None;
+                                meta.owner_active = false;
+                            }
+                            status_absent = true;
                         }
                     }
                 }
@@ -495,20 +603,65 @@ mod slots {
                         Entry::Occupied(e) => Some((meta.owner_seq().unwrap_or(0), e.get())),
                         Entry::Vacant(_) => None,
                     };
-                    if can_write(cur, meta.max_ok, seq) {
-                        entry.insert(JobStatus::failed(job_type, url, error.clone()));
+                    if can_write(cur, max_ok, seq) {
+                        let _status = entry.insert(JobStatus::failed(job_type, url, error.clone()));
                         meta.owner = Some((seq, job_type));
+                        meta.owner_active = false;
+                        meta.remove_unowned(seq);
+                        drop(meta);
+                        drop(_status);
+                        return;
                     }
+                    status_absent = matches!(entry, Entry::Vacant(_));
                 }
-                _ => {}
+                _ => {
+                    status_absent = matches!(entry, Entry::Vacant(_));
+                }
             }
-            if meta.unowned.is_empty() {
-                meta.max_ok = 0;
-            }
+            meta.remove_unowned(seq);
             let empty = meta.is_empty();
+            if empty && status_absent && key.starts_with(REPLACE_PREFIX) {
+                self.prune_replace_key(url, key);
+            }
             drop(meta);
             if empty {
                 self.urls.remove_if(key, |_, m| m.is_empty());
+            }
+        }
+
+        fn retire_replacements(&self, url: &str, seq: u64) {
+            let Some(keys) = self.replace_keys.get(url).map(|entry| entry.clone()) else {
+                return;
+            };
+            for rk in keys {
+                let entry = self.status.entry(rk.clone());
+                match self.urls.entry(rk.clone()) {
+                    Entry::Occupied(mut meta) => {
+                        let status_absent = match entry {
+                            Entry::Occupied(e)
+                                if e.get().worker_url == url
+                                    && !is_active(e.get())
+                                    && meta.get().owner_seq().unwrap_or(0) < seq =>
+                            {
+                                e.remove();
+                                meta.get_mut().owner = None;
+                                meta.get_mut().owner_active = false;
+                                true
+                            }
+                            Entry::Occupied(_) => false,
+                            Entry::Vacant(_) => true,
+                        };
+                        if status_absent && meta.get().is_empty() {
+                            self.prune_replace_key(url, &rk);
+                            meta.remove();
+                        }
+                    }
+                    Entry::Vacant(_) => {
+                        if matches!(entry, Entry::Vacant(_)) {
+                            self.prune_replace_key(url, &rk);
+                        }
+                    }
+                }
             }
         }
 
@@ -534,20 +687,7 @@ mod slots {
             }
             slot.armed = false;
             if slot.status_key.is_none() && result.is_ok() {
-                self.status.retain(|key, st| {
-                    if key.starts_with(REPLACE_PREFIX) && st.worker_url == url && !is_active(st) {
-                        if let Entry::Occupied(mut meta) = self.urls.entry(key.clone()) {
-                            if meta.get().owner_seq().unwrap_or(0) < slot.seq {
-                                meta.get_mut().owner = None;
-                                if meta.get().is_empty() {
-                                    meta.remove();
-                                }
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                });
+                self.retire_replacements(url, slot.seq);
             }
         }
     }
@@ -763,26 +903,17 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Only the caller that holds the claim can prepare the job and pass it to
     /// [`Self::submit_claimed`].
-    pub fn claim_if_idle(&self, job: &H::Job) -> bool {
+    pub fn claim_if_idle(&self, job: &H::Job) -> Option<ClaimToken> {
         self.track
             .claim(job.key(), job.job_type(), job.job_type())
-            .is_some()
+            .map(ClaimToken)
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
     /// A submission refused or dropped before it holds a slot owns no job, so
     /// its claim goes with it (`submit_inner`'s hold on the entry).
-    pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
-        let claim_seq = match self.status_map.get(job.key()) {
-            Some(e) if e.job_type == job.job_type() && e.status == "pending" => self
-                .track
-                .urls
-                .get(job.key())
-                .and_then(|meta| meta.owner_seq())
-                .unwrap_or(0),
-            _ => 0,
-        };
-        self.submit_inner(job, Some(claim_seq), None).await
+    pub async fn submit_claimed(&self, job: H::Job, claim: ClaimToken) -> Result<(), String> {
+        self.submit_inner(job, Some(claim.0), None).await
     }
 
     /// `Ok(false)` when a job of any type is in flight; the caller's next occasion submits again.
@@ -910,12 +1041,22 @@ impl<H: JobHost> JobQueue<H> {
                 .inspect(|&s| seq = s)
                 .is_some()
         }) {
-            let mut slot = InFlightSlot {
-                track: Arc::clone(track),
-                key: worker_url.to_string(),
-                seq,
-                status_key: None,
-                armed: true,
+            let mut slot = if job.target_worker_id().is_some() {
+                track.admit(
+                    worker_url,
+                    job.job_type(),
+                    H::Job::REGISTRATION_TYPE,
+                    Some(seq),
+                    job.target_worker_id(),
+                )
+            } else {
+                InFlightSlot {
+                    track: Arc::clone(track),
+                    key: worker_url.to_string(),
+                    seq,
+                    status_key: None,
+                    armed: true,
+                }
             };
             let job_type = job.job_type();
             debug!(
@@ -1104,14 +1245,14 @@ impl<H: JobHost> JobQueue<H> {
     }
 
     pub(super) fn has_in_flight(&self, worker_url: &str) -> bool {
-        self.status_map
+        self.track
+            .urls
             .get(worker_url)
-            .is_some_and(|status| is_active(&status))
+            .is_some_and(|meta| meta.has_in_flight())
             || self
-                .track
-                .urls
+                .status_map
                 .get(worker_url)
-                .is_some_and(|meta| !meta.unowned.is_empty())
+                .is_some_and(|status| is_active(&status))
     }
 
     /// Gets the host if it is still alive.
@@ -1381,9 +1522,15 @@ impl<H: JobHost> JobQueue<H> {
                 if Self::status_expired(value, now, STATUS_TTL) {
                     if let Entry::Occupied(mut meta) = track.urls.entry(key.clone()) {
                         meta.get_mut().owner = None;
+                        meta.get_mut().owner_active = false;
                         if meta.get().is_empty() {
+                            if key.starts_with(REPLACE_PREFIX) {
+                                track.prune_replace_key(&value.worker_url, key);
+                            }
                             meta.remove();
                         }
+                    } else if key.starts_with(REPLACE_PREFIX) {
+                        track.prune_replace_key(&value.worker_url, key);
                     }
                     false
                 } else {
