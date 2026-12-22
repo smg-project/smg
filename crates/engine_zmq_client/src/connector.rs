@@ -810,6 +810,16 @@ struct RoutingState {
     ranks: HashMap<u32, RankAccounting>,
 }
 
+impl RoutingState {
+    fn observed(&self, index: u32, received: ReceivedLoad) -> (EngineLoad, std::time::Instant) {
+        let mut load = received.load;
+        if matches!(self.ranks.get(&index), Some(r) if r.idle == Idle::Confirmed) {
+            load.active_kv_usage = Some(0.0);
+        }
+        (load, received.received_at)
+    }
+}
+
 #[cfg(test)]
 impl RoutingState {
     fn has_inflight(&self, request_id: &str) -> bool {
@@ -2034,18 +2044,20 @@ impl<P: EngineProtocol> Client<P> {
         engine_index: u32,
     ) -> Option<(EngineLoad, std::time::Instant)> {
         let routing = self.inner.routing.lock();
-        let ReceivedLoad {
-            mut load,
-            received_at,
-        } = *routing.load.get(&engine_index)?;
-        if routing
-            .ranks
-            .get(&engine_index)
-            .is_some_and(|rank| rank.idle == Idle::Confirmed)
-        {
-            load.active_kv_usage = Some(0.0);
+        Some(routing.observed(engine_index, *routing.load.get(&engine_index)?))
+    }
+
+    /// Latest load and receipt time for every reported engine, sorted by engine index.
+    pub fn engine_load_observations(&self) -> Vec<(u32, EngineLoad, std::time::Instant)> {
+        let routing = self.inner.routing.lock();
+        let mut out = Vec::with_capacity(routing.load.len());
+        for (&index, &received) in &routing.load {
+            let (load, received_at) = routing.observed(index, received);
+            out.push((index, load, received_at));
         }
-        Some((load, received_at))
+        drop(routing);
+        out.sort_unstable_by_key(|(index, _, _)| *index);
+        out
     }
 
     /// Latest reported load, receipt time, sample age, and measurement instant (`None` if cold).
@@ -2056,9 +2068,7 @@ impl<P: EngineProtocol> Client<P> {
         let now = measured_at.into_std();
         let rank = routing.ranks.get(&index);
         let idle = rank.is_some_and(|r| r.idle == Idle::Confirmed);
-        if idle {
-            received.load.active_kv_usage = Some(0.0);
-        }
+        received.load = routing.observed(index, received).0;
         let zero_while_idle = aging == IdleAging::ZeroWhileIdle;
         let age = if zero_while_idle && idle && rank.is_some_and(|r| r.inflight.is_empty()) {
             Duration::ZERO
