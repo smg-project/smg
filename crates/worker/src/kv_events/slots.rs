@@ -13,13 +13,14 @@ use super::{roster::EngineRoster, subscription::SubscriptionKind};
 use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
 
 pub(super) type DeliveryGate = Arc<parking_lot::RwLock<bool>>;
+pub(super) type DrainedMember = (Arc<dyn Worker>, u64);
 
 pub(super) struct DrainedActive {
     pub abort: tokio::task::AbortHandle,
     pub kind: SubscriptionKind,
     pub roster: Weak<ArcSwap<EngineRoster>>,
     pub connected: Arc<AtomicBool>,
-    pub drained_members: Arc<OnceLock<Vec<Arc<dyn Worker>>>>,
+    pub drained_members: Arc<OnceLock<Vec<DrainedMember>>>,
     pub done: watch::Receiver<()>,
 }
 
