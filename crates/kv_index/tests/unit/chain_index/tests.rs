@@ -3762,3 +3762,372 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
+
+fn ref_scores(reference: &ReferenceIndexer, query: &[ContentHash]) -> Vec<(u32, u32)> {
+    reference.find_matches(query).into_iter().collect()
+}
+
+fn deepest_scores(index: &ChainIndex, query: &[ContentHash]) -> Vec<(u32, u32)> {
+    let mut kept = Vec::new();
+    index.deepest_into(query, |c| c.0, &[u64::MAX], 8, |_| 0, &mut kept);
+    kept.sort_unstable();
+    kept
+}
+
+#[test]
+fn diverging_mid_run_store_past_partial_holder_heals_to_reference_scores() {
+    let index = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(73, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(w0, &blocks, None, &mut m0).expect("w0");
+    reference.apply_stored(w0, &blocks, None).expect("ref w0");
+    index.apply_stored(w1, &blocks, None, &mut m1).expect("w1");
+    reference.apply_stored(w1, &blocks, None).expect("ref w1");
+
+    let twins = twins_of(&blocks[4..6]);
+    index
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .expect("twins");
+    reference
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+        .expect("ref twins");
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &removed, &mut m1);
+    reference.apply_removed(w1, &removed);
+
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(74, 6));
+    let diverged_blocks = blocks_of(&diverged);
+    index
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .expect("diverged d6");
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .expect("ref diverged d6");
+
+    let after_split = index.stats();
+    assert_eq!(after_split.splits_by_mid_run_store, 1);
+    assert_eq!(after_split.runs_live, 3);
+    assert_eq!(after_split.blocks_live, 9);
+    assert_eq!(after_split.partial_entries, 1);
+    assert_eq!(index.worker_block_count(w0), 8);
+    assert_eq!(index.worker_block_count(w1), 5);
+    assert_eq!(scores(&index, &diverged), vec![(w0, 6), (w1, 4)]);
+
+    let prefix_run = m0.get(blocks[0].seq_hash).expect("prefix").run;
+    let suffix_run = index
+        .resolve(m0.get(blocks[6].seq_hash).expect("suffix"))
+        .expect("resolved suffix")
+        .0
+        .run;
+    let d6_run = m1.get(diverged_blocks[6].seq_hash).expect("d6").run;
+    assert_eq!(
+        index.slab.writer(d6_run).parent.load(Ordering::Acquire),
+        prefix_run
+    );
+    assert_eq!(
+        index.slab.run(suffix_run).children.load(Ordering::Relaxed),
+        NONE
+    );
+
+    index
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+        .expect("heal gap");
+    reference
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+        .expect("ref heal gap");
+
+    let healed = index.stats();
+    assert_eq!(healed.partial_entries, 0);
+    assert_eq!(healed.runs_live, 3);
+    assert_eq!(healed.blocks_live, 9);
+    assert_eq!(index.worker_block_count(w0), 8);
+    assert_eq!(index.worker_block_count(w1), 7);
+    let expected = ref_scores(&reference, &diverged);
+    assert_eq!(expected, vec![(w0, 6), (w1, 7)]);
+    assert_eq!(scores(&index, &diverged), expected);
+    assert_eq!(deepest_scores(&index, &diverged), expected);
+    assert_eq!(scores(&index, &chain), ref_scores(&reference, &chain));
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    index
+        .apply_stored(w2, &diverged_blocks, None, &mut m2)
+        .expect("w2 diverged");
+    reference
+        .apply_stored(w2, &diverged_blocks, None)
+        .expect("ref w2 diverged");
+    assert_eq!(index.stats().runs_live, 3);
+    assert_eq!(index.stats().blocks_live, 9);
+    assert_eq!(index.entry_count(), 9);
+    assert_eq!(index.worker_block_count(w2), 7);
+    assert_eq!(scores(&index, &diverged), ref_scores(&reference, &diverged));
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn diverging_mid_run_store_removals_preserve_counts_and_unlink_runs() {
+    let index = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let words_before = words_in_use(&index);
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(75, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(w0, &blocks, None, &mut m0).expect("w0");
+    reference.apply_stored(w0, &blocks, None).expect("ref w0");
+    index.apply_stored(w1, &blocks, None, &mut m1).expect("w1");
+    reference.apply_stored(w1, &blocks, None).expect("ref w1");
+
+    let twins = twins_of(&blocks[4..6]);
+    index
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .expect("twins");
+    reference
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+        .expect("ref twins");
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &removed, &mut m1);
+    reference.apply_removed(w1, &removed);
+
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(76, 6));
+    let diverged_blocks = blocks_of(&diverged);
+    index
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .expect("diverged d6");
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .expect("ref diverged d6");
+
+    let died_before_suffix = index.stats().runs_died;
+    let suffix_hashes = [blocks[6].seq_hash, blocks[7].seq_hash];
+    index.apply_removed(w0, &suffix_hashes, &mut m0);
+    reference.apply_removed(w0, &suffix_hashes);
+    let after_suffix_remove = index.stats();
+    assert_eq!(after_suffix_remove.runs_died, died_before_suffix + 1);
+    assert_eq!(after_suffix_remove.runs_live, 2);
+    assert_eq!(after_suffix_remove.blocks_live, 7);
+    assert_eq!(after_suffix_remove.partial_entries, 1);
+    assert_eq!(index.worker_block_count(w0), 6);
+    assert_eq!(index.worker_block_count(w1), 5);
+    assert_eq!(scores(&index, &chain), vec![(w0, 6), (w1, 4)]);
+    assert_eq!(scores(&index, &diverged), vec![(w0, 6), (w1, 4)]);
+
+    let died_before_d6 = index.stats().runs_died;
+    index.apply_removed(w1, &[diverged_blocks[6].seq_hash], &mut m1);
+    reference.apply_removed(w1, &[diverged_blocks[6].seq_hash]);
+    let after_d6_remove = index.stats();
+    assert_eq!(after_d6_remove.runs_died, died_before_d6 + 1);
+    assert_eq!(after_d6_remove.runs_live, 1);
+    assert_eq!(after_d6_remove.blocks_live, 6);
+    assert_eq!(after_d6_remove.partial_entries, 1);
+    assert_eq!(index.worker_block_count(w0), 6);
+    assert_eq!(index.worker_block_count(w1), 4);
+    assert_eq!(scores(&index, &diverged), vec![(w0, 6), (w1, 4)]);
+
+    index
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .expect("re-store d6");
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .expect("ref re-store d6");
+    assert_eq!(index.stats().runs_live, 2);
+    assert_eq!(index.stats().blocks_live, 7);
+    assert_eq!(index.worker_block_count(w1), 5);
+
+    let w1_partial: Vec<SequenceHash> = blocks[..4].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &w1_partial, &mut m1);
+    reference.apply_removed(w1, &w1_partial);
+    let after_partial_remove = index.stats();
+    assert_eq!(after_partial_remove.partial_entries, 0);
+    assert_eq!(after_partial_remove.runs_live, 2);
+    assert_eq!(after_partial_remove.blocks_live, 7);
+    assert_eq!(index.worker_block_count(w0), 6);
+    assert_eq!(index.worker_block_count(w1), 1);
+    assert_eq!(scores(&index, &diverged), vec![(w0, 6)]);
+
+    let prefix_hashes: Vec<SequenceHash> = blocks[..6].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w0, &prefix_hashes, &mut m0);
+    reference.apply_removed(w0, &prefix_hashes);
+    let after_prefix_remove = index.stats();
+    assert_eq!(after_prefix_remove.runs_live, 2);
+    assert_eq!(after_prefix_remove.blocks_live, 7);
+    assert_eq!(index.worker_block_count(w0), 0);
+    assert_eq!(index.worker_block_count(w1), 1);
+
+    let died_before_final = index.stats().runs_died;
+    let remaining_w1 = [
+        diverged_blocks[6].seq_hash,
+        twins[0].seq_hash,
+        twins[1].seq_hash,
+    ];
+    index.apply_removed(w1, &remaining_w1, &mut m1);
+    reference.apply_removed(w1, &remaining_w1);
+    let final_stats = index.stats();
+    assert_eq!(final_stats.runs_died, died_before_final + 2);
+    assert_eq!(final_stats.runs_live, 0);
+    assert_eq!(final_stats.blocks_live, 0);
+    assert_eq!(index.worker_block_count(w0), 0);
+    assert_eq!(index.worker_block_count(w1), 0);
+    assert!(index.is_empty());
+    assert!(m0.is_empty());
+    assert!(m1.is_empty());
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(words_in_use(&index), words_before);
+}
+
+#[test]
+fn mid_run_store_past_partial_holder_joins_existing_sibling_and_matching_suffix() {
+    let index = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(77, p)).collect();
+    let blocks = blocks_of(&chain);
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(78, 6));
+    let diverged_blocks = blocks_of(&diverged);
+
+    index.apply_stored(w0, &blocks, None, &mut m0).expect("w0");
+    reference.apply_stored(w0, &blocks, None).expect("ref w0");
+    index
+        .apply_stored(w2, &diverged_blocks, None, &mut m2)
+        .expect("w2 sibling");
+    reference
+        .apply_stored(w2, &diverged_blocks, None)
+        .expect("ref w2 sibling");
+    index.apply_stored(w1, &blocks, None, &mut m1).expect("w1");
+    reference.apply_stored(w1, &blocks, None).expect("ref w1");
+
+    let twins = twins_of(&blocks[4..6]);
+    index
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .expect("twins");
+    reference
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash))
+        .expect("ref twins");
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &removed, &mut m1);
+    reference.apply_removed(w1, &removed);
+
+    index
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1)
+        .expect("join existing sibling");
+    reference
+        .apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash))
+        .expect("ref join existing sibling");
+    assert_eq!(index.stats().splits_by_mid_run_store, 1);
+    assert_eq!(index.stats().runs_live, 3);
+    assert_eq!(index.stats().blocks_live, 9);
+    assert_eq!(index.entry_count(), 9);
+
+    index
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash), &mut m1)
+        .expect("heal sibling gap");
+    reference
+        .apply_stored(w1, &blocks[4..6], Some(blocks[3].seq_hash))
+        .expect("ref heal sibling gap");
+    assert_eq!(scores(&index, &diverged), ref_scores(&reference, &diverged));
+    assert_eq!(index.debug_blocks(), reference.blocks());
+
+    let chain_b: Vec<ContentHash> = (0..8).map(|p| content(79, p)).collect();
+    let blocks_b = blocks_of(&chain_b);
+    index
+        .apply_stored(w0, &blocks_b, None, &mut m0)
+        .expect("w0 b");
+    reference
+        .apply_stored(w0, &blocks_b, None)
+        .expect("ref w0 b");
+    index
+        .apply_stored(w1, &blocks_b, None, &mut m1)
+        .expect("w1 b");
+    reference
+        .apply_stored(w1, &blocks_b, None)
+        .expect("ref w1 b");
+    let twins_b = twins_of(&blocks_b[4..6]);
+    index
+        .apply_stored(w1, &twins_b, Some(blocks_b[3].seq_hash), &mut m1)
+        .expect("twins b");
+    reference
+        .apply_stored(w1, &twins_b, Some(blocks_b[3].seq_hash))
+        .expect("ref twins b");
+    let removed_b: Vec<SequenceHash> = blocks_b[4..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &removed_b, &mut m1);
+    reference.apply_removed(w1, &removed_b);
+
+    index
+        .apply_stored(w1, &blocks_b[6..8], Some(twins_b[1].seq_hash), &mut m1)
+        .expect("descend matching suffix");
+    reference
+        .apply_stored(w1, &blocks_b[6..8], Some(twins_b[1].seq_hash))
+        .expect("ref descend matching suffix");
+    assert_eq!(index.stats().splits_by_mid_run_store, 2);
+    assert_eq!(index.stats().runs_live, 5);
+    assert_eq!(index.stats().blocks_live, 17);
+    assert_eq!(index.worker_block_count(w1), 13);
+
+    index
+        .apply_stored(w1, &blocks_b[4..6], Some(blocks_b[3].seq_hash), &mut m1)
+        .expect("heal b gap");
+    reference
+        .apply_stored(w1, &blocks_b[4..6], Some(blocks_b[3].seq_hash))
+        .expect("ref heal b gap");
+    assert_eq!(scores(&index, &chain_b), vec![(w0, 8), (w1, 8)]);
+    assert_eq!(scores(&index, &chain_b), ref_scores(&reference, &chain_b));
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn mid_run_store_split_declines_at_arena_cap() {
+    let index = ChainIndex::with_max_workers(8);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(80, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(w0, &blocks, None, &mut m0).expect("w0");
+    index.apply_stored(w1, &blocks, None, &mut m1).expect("w1");
+
+    let twins = twins_of(&blocks[4..6]);
+    index
+        .apply_stored(w1, &twins, Some(blocks[3].seq_hash), &mut m1)
+        .expect("twins");
+    let removed: Vec<SequenceHash> = blocks[4..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &removed, &mut m1);
+
+    let mut diverged = chain[..6].to_vec();
+    diverged.push(content(81, 6));
+    let diverged_blocks = blocks_of(&diverged);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    assert!(matches!(
+        index.apply_stored(w1, &diverged_blocks[6..], Some(twins[1].seq_hash), &mut m1),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(index.stats().splits_by_mid_run_store, 0);
+    assert_eq!(index.stats().cap_refusals, 1);
+    assert_eq!(index.stats().runs_live, 1);
+    assert_eq!(index.worker_block_count(w1), 4);
+}
