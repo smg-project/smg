@@ -454,7 +454,7 @@ fn scan_steered_decodes(
     (tried_facts, tried_cx): (&RequestFacts<'_>, &Constraints<'_>),
     asked_whole: bool,
     mode: SoftMode<'_>,
-    firsts_open: &mut dyn FnMut(&[u32]) -> bool,
+    firsts_open: &mut dyn FnMut(&[u32], &mut Buffers) -> bool,
     scratch: &mut Scratch,
 ) -> (u32, u32) {
     use std::cmp::Ordering;
@@ -803,14 +803,14 @@ fn scan_steered_decodes(
     if saw_tried && any_untried && (!tabled || !(at_top && soft_top_classes == open_marks)) {
         let mut use_first_soft = track_first;
         if matches!(mode, SoftMode::Ordered) {
-            // Non-row-wise soft filters may hold state, so run `run_soft_ordered` once on the
-            // scope that will actually place the prefill instead of speculatively running both.
+            // Non-row-wise soft filters may hold state, so they run on one scope only: the
+            // first-listed rows when `firsts_open` says a first-partner prefill opens, else all.
             let split_first = track_first
                 && firsts
                 && any_first_untried
                 && first_untried_count < untried_count
                 && scratch.firsts.len() > 1
-                && firsts_open(&scratch.firsts);
+                && firsts_open(&scratch.firsts, &mut scratch.single);
             use_first_soft = split_first;
             if split_first {
                 let first_words =
@@ -909,7 +909,7 @@ fn steer_open_decodes(
     (decode_profile, decode_facts, decode_cx): (Planned<'_>, &RequestFacts<'_>, &Constraints<'_>),
     asked_whole: bool,
     vetoed: AllVetoed,
-    firsts_open: &mut dyn FnMut(&[u32]) -> bool,
+    firsts_open: &mut dyn FnMut(&[u32], &mut Buffers) -> bool,
     scratch: &mut Scratch,
 ) -> (u32, u32) {
     let mode = soft_mode(&decode_profile);
@@ -960,7 +960,7 @@ fn try_steer_decodes(
     prefill_target: Option<u32>,
     asked_whole: bool,
     vetoed: AllVetoed,
-    firsts_open: &mut dyn FnMut(&[u32]) -> bool,
+    firsts_open: &mut dyn FnMut(&[u32], &mut Buffers) -> bool,
     scratch: &mut Scratch,
 ) -> Option<(u32, u32)> {
     (prefill_target.or(decode_cx.target_worker).is_none()
@@ -1161,23 +1161,35 @@ impl Engine {
             "the first partners do not stand within the pair table: {:?}",
             pools.first.within(&pools.table)
         );
+        // The lifted constraints are a second value beside the stated ones, which the pair's
+        // default still reads: it judges the pool with no lift.
+        let lifted_run = self.weighing_lift(prefill_index, vetoed, cx);
+        let run_cx = lifted_run.as_ref().unwrap_or(cx);
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
         let steered = if !decode_facts.tried.is_empty() || !decode_cx.excluded.is_empty() {
-            let mut prefill_firsts_open = |first_classes: &[u32]| {
-                if self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts)
-                    || !prefill_profile.hard_filters().all(|f| f.row_wise())
-                {
-                    return false;
+            let mut prefill_firsts_open = |first_classes: &[u32], buf: &mut Buffers| {
+                if prefill_profile.hard_filters().all(|f| f.row_wise()) {
+                    return places::rows(prefills, run_cx).any(|p| {
+                        classed(first_classes, p.pair_class)
+                            && prefill_profile
+                                .hard_filters()
+                                .all(|f| f.keep(&prefill_facts, p, run_cx))
+                    });
                 }
-                let lifted = self.weighing_lift(prefill_index, vetoed, cx);
-                let run_cx = lifted.as_ref().unwrap_or(cx);
-                places::rows(prefills, run_cx).any(|p| {
-                    classed(first_classes, p.pair_class)
-                        && prefill_profile
-                            .hard_filters()
-                            .all(|f| f.keep(&prefill_facts, p, run_cx))
-                })
+                buf.reserve(prefills.len());
+                buf.keep_none();
+                buf.open(prefills.len(), run_cx);
+                buf.retain(|i| classed(first_classes, prefills[i as usize].pair_class));
+                for hard in prefill_profile.hard_filters() {
+                    if buf.is_empty() {
+                        return false;
+                    }
+                    buf.retain_by(hard, &prefill_facts, prefills, run_cx);
+                }
+                let open = !buf.is_empty();
+                buf.keep_none();
+                open
             };
             try_steer_decodes(
                 &pools,
@@ -1242,10 +1254,6 @@ impl Engine {
             (key, firsts_key)
         };
         scratch.single.no_lift();
-        // The lifted constraints are a second value beside the stated ones, which the pair's
-        // default still reads: it judges the pool with no lift.
-        let lifted_run = self.weighing_lift(prefill_index, vetoed, cx);
-        let run_cx = lifted_run.as_ref().unwrap_or(cx);
         let mut firsts = firsts_key != 0;
         let prefill_fold = || self.row_tests[usize::from(prefill_index)];
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);

@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Borrow,
+    collections::HashMap,
     fmt,
     future::Future,
     num::NonZeroU16,
@@ -3855,150 +3856,187 @@ fn pair_pass(
             ));
         }
     }
-    struct ResolvedPrefill {
-        prefill: usize,
-        tier: u8,
-        decodes: Vec<usize>,
-        checked: bool,
-    }
-
-    let mut resolved_decodes: Option<Vec<ResolvedPrefill>> = None;
     if !inputs.tried.is_empty()
         && !strict_target(decode_policy.as_ref(), inputs.headers)
         && !strict_target(prefill_policy.as_ref(), inputs.headers)
     {
-        let resolve_one = |i: usize| -> Option<(u8, Vec<usize>, bool, bool)> {
-            let rt = on_own_runtime.then(|| pairs.prefill[i].metadata().spec.runtime_type);
-            let partners = &pairs.partners[i];
-            let mut open_decodes = Vec::with_capacity(partners.len());
-            let mut entry_saw_tried = false;
-            let mut entry_saw_closed = false;
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct PartnerKey {
+            partners: *const Arc<dyn Worker>,
+            len: usize,
+            runtime: Option<RuntimeType>,
+        }
+        struct TierSummary {
+            tier: u8,
+            open_count: usize,
+            open_hash: u64,
+            saw_tried: bool,
+        }
+        struct PartnerGroup {
+            key: PartnerKey,
+            sample_prefill: usize,
+            tier: u8,
+            open_count: usize,
+            open_hash: u64,
+            checked: bool,
+        }
+        let mix_index = |j: usize| {
+            let mut x = (j as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        let resolve_tier = |partners: &[Arc<dyn Worker>], rt: Option<RuntimeType>| {
+            let mut open_count = 0usize;
+            let mut open_hash = 0u64;
+            let mut saw_tried = false;
+            let mut any_room = false;
+            let mut any_room_untried = false;
+            let mut any_untried = false;
             for (j, d) in partners.iter().enumerate() {
                 if !partner_open(d, rt) {
-                    entry_saw_closed = true;
                     continue;
                 }
-                if was_tried(d.as_ref(), inputs.tried) {
-                    entry_saw_tried = true;
-                }
-                open_decodes.push(j);
+                open_count += 1;
+                open_hash ^= mix_index(j);
+                let tried = was_tried(d.as_ref(), inputs.tried);
+                let room = pd_admission::has_free_room(d.as_ref());
+                saw_tried |= tried;
+                any_room |= room;
+                any_untried |= !tried;
+                any_room_untried |= room && !tried;
             }
-            if open_decodes.is_empty() {
+            if open_count == 0 {
                 return None;
             }
-            let kept_room = narrow_indices(&mut open_decodes, |j| {
-                pd_admission::has_free_room(partners[j].as_ref())
-            });
-            let kept_untried = narrow_indices(&mut open_decodes, |j| {
-                !was_tried(partners[j].as_ref(), inputs.tried)
-            });
-            let tier = if kept_room && kept_untried {
+            let tier = if any_room_untried {
                 0
-            } else if kept_untried {
+            } else if !any_room && any_untried {
                 1
             } else {
                 2
             };
-            Some((tier, open_decodes, entry_saw_tried, entry_saw_closed))
+            Some(TierSummary {
+                tier,
+                open_count,
+                open_hash,
+                saw_tried,
+            })
         };
 
+        const LINEAR_GROUP_LIMIT: usize = 16;
+        let mut groups: Vec<PartnerGroup> = Vec::new();
+        let mut group_index: Option<HashMap<PartnerKey, usize>> = None;
+        let mut group_of: Vec<usize> = Vec::with_capacity(open.len());
         let mut saw_tried = false;
-        let mut saw_closed = false;
-        let mut resolved = Vec::with_capacity(open.len());
         for &i in &open {
-            if let Some((tier, decodes, entry_saw_tried, entry_saw_closed)) = resolve_one(i) {
-                saw_tried |= entry_saw_tried;
-                saw_closed |= entry_saw_closed;
-                resolved.push(ResolvedPrefill {
-                    prefill: i,
-                    tier,
-                    decodes,
-                    checked: false,
-                });
+            let rt = on_own_runtime.then(|| pairs.prefill[i].metadata().spec.runtime_type);
+            let partners = &pairs.partners[i];
+            let key = PartnerKey {
+                partners: partners.as_ptr(),
+                len: partners.len(),
+                runtime: rt,
+            };
+            let existing = if let Some(map) = group_index.as_ref() {
+                map.get(&key).copied()
             } else {
-                saw_closed = true;
-            }
+                groups.iter().position(|g| g.key == key)
+            };
+            let idx = match existing {
+                Some(idx) => idx,
+                None => {
+                    let idx = groups.len();
+                    let (tier, open_count, open_hash) = match resolve_tier(partners, rt) {
+                        Some(summary) => {
+                            saw_tried |= summary.saw_tried;
+                            (summary.tier, summary.open_count, summary.open_hash)
+                        }
+                        None => (u8::MAX, 0, 0),
+                    };
+                    groups.push(PartnerGroup {
+                        key,
+                        sample_prefill: i,
+                        tier,
+                        open_count,
+                        open_hash,
+                        checked: false,
+                    });
+                    if let Some(map) = group_index.as_mut() {
+                        map.insert(key, idx);
+                    } else if groups.len() == LINEAR_GROUP_LIMIT {
+                        let mut map = HashMap::with_capacity(groups.len() * 2);
+                        for (k, g) in groups.iter().enumerate() {
+                            map.insert(g.key, k);
+                        }
+                        group_index = Some(map);
+                    }
+                    idx
+                }
+            };
+            group_of.push(idx);
         }
-        if resolved.is_empty() {
+        let live_groups = groups.iter().filter(|g| g.tier != u8::MAX).count();
+        let mut best = groups.iter().map(|g| g.tier).min().unwrap_or(u8::MAX);
+        if live_groups == 0 || best == u8::MAX {
             return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
-        if saw_tried {
-            let mut best = resolved.iter().map(|r| r.tier).min().unwrap_or(2);
-            let mut need_check = best < 2 || saw_closed;
-            let max_passes = resolved.len() + 3;
+        let sole_fresh_winner = groups.iter().filter(|g| g.tier == best).count() == 1
+            && groups
+                .last()
+                .is_some_and(|g| g.tier == best && g.key.len == 1);
+        if saw_tried && live_groups > 1 && !sole_fresh_winner {
+            let max_passes = live_groups + 3;
             for _ in 0..max_passes {
-                if !need_check {
-                    break;
-                }
-                let mut any_closed = false;
-                for entry in &mut resolved {
-                    if entry.tier != best || entry.checked {
+                let mut partners_changed = false;
+                for group in &mut groups {
+                    if group.tier != best || group.checked {
                         continue;
                     }
-                    let rt = on_own_runtime
-                        .then(|| pairs.prefill[entry.prefill].metadata().spec.runtime_type);
-                    let partners = &pairs.partners[entry.prefill];
-                    let covered_all = entry.decodes.len() == partners.len();
-                    let mut closed = false;
-                    let mut room_kept = 0usize;
-                    let mut write = 0usize;
-                    for read in 0..entry.decodes.len() {
-                        let j = entry.decodes[read];
-                        if !partner_open(&partners[j], rt) {
-                            closed = true;
-                            continue;
+                    let partners = &pairs.partners[group.sample_prefill];
+                    if let Some(summary) = resolve_tier(partners, group.key.runtime) {
+                        if summary.open_count != group.open_count
+                            || summary.open_hash != group.open_hash
+                        {
+                            partners_changed = true;
                         }
-                        entry.decodes[write] = j;
-                        if best == 0 && pd_admission::has_free_room(partners[j].as_ref()) {
-                            entry.decodes.swap(room_kept, write);
-                            room_kept += 1;
-                        }
-                        write += 1;
-                    }
-                    entry.decodes.truncate(write);
-                    any_closed |= closed;
-                    if best == 0 && room_kept > 0 {
-                        entry.decodes.truncate(room_kept);
-                        entry.checked = true;
-                    } else if best > 0 && !entry.decodes.is_empty() {
-                        entry.checked = true;
-                    } else if covered_all {
-                        if entry.decodes.is_empty() {
-                            entry.tier = u8::MAX;
-                        } else {
-                            entry.tier = 1;
-                            entry.checked = true;
-                        }
-                    } else if let Some((new_tier, new_decodes, _, _)) = resolve_one(entry.prefill) {
-                        entry.tier = new_tier;
-                        entry.decodes = new_decodes;
-                        entry.checked = true;
+                        group.tier = summary.tier;
+                        group.open_count = summary.open_count;
+                        group.open_hash = summary.open_hash;
+                        group.checked = true;
                     } else {
-                        entry.tier = u8::MAX;
+                        partners_changed = true;
+                        group.tier = u8::MAX;
+                        group.open_count = 0;
+                        group.open_hash = 0;
+                        group.checked = true;
                     }
                 }
-                resolved.retain(|r| r.tier != u8::MAX);
-                if resolved.is_empty() {
+                let new_best = groups.iter().map(|g| g.tier).min().unwrap_or(u8::MAX);
+                if new_best == u8::MAX {
                     return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
                 }
-                let new_best = resolved.iter().map(|r| r.tier).min().unwrap_or(2);
-                if any_closed {
-                    for entry in &mut resolved {
-                        entry.checked = false;
+                if partners_changed {
+                    for group in &mut groups {
+                        if group.tier != u8::MAX {
+                            group.checked = false;
+                        }
                     }
                 }
                 best = new_best;
-                need_check = any_closed
-                    || (best < 2 && resolved.iter().any(|r| r.tier == best && !r.checked));
+                if !partners_changed && !groups.iter().any(|g| g.tier == best && !g.checked) {
+                    break;
+                }
             }
-            if best < 2 {
-                resolved.retain(|r| r.tier == best);
-            }
-            open = resolved.iter().map(|r| r.prefill).collect();
-            resolved_decodes = Some(resolved);
-        } else {
-            open = resolved.iter().map(|r| r.prefill).collect();
         }
+        let mut write = 0;
+        for read in 0..open.len() {
+            let tier = groups[group_of[read]].tier;
+            if (saw_tried && tier == best) || (!saw_tried && tier != u8::MAX) {
+                open[write] = open[read];
+                write += 1;
+            }
+        }
+        open.truncate(write);
     }
     let mut prefill = Narrowed::at(&pairs.prefill, open);
     if !inputs.tried.is_empty() && !strict_target(prefill_policy.as_ref(), inputs.headers) {
@@ -4050,30 +4088,21 @@ fn pair_pass(
         ));
     }
     let prefill_pos = prefill.position(prefill_idx);
-    let decode = if let Some(entry) = resolved_decodes.and_then(|mut list| {
-        list.iter()
-            .position(|r| r.prefill == prefill_pos)
-            .map(|i| list.swap_remove(i))
-    }) {
-        Narrowed::at(&pairs.partners[prefill_pos], entry.decodes)
-    } else {
-        let decode_runtime = on_own_runtime.then(|| selected_prefill.metadata().spec.runtime_type);
-        let mut decode = Narrowed::of(&pairs.partners[prefill_pos], |d| {
-            partner_open(d, decode_runtime)
-        });
-        if decode.workers().is_empty() {
-            debug!(
-                ?decode_runtime,
-                "The selected prefill's partners went unavailable"
-            );
-            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
-        }
-        retain_decodes_with_a_room(decode_policy.as_ref(), inputs.headers, &mut decode);
-        if !inputs.tried.is_empty() && !strict_target(decode_policy.as_ref(), inputs.headers) {
-            decode.narrow_to(|d| !was_tried(d, inputs.tried));
-        }
-        decode
-    };
+    let decode_runtime = on_own_runtime.then(|| selected_prefill.metadata().spec.runtime_type);
+    let mut decode = Narrowed::of(&pairs.partners[prefill_pos], |d| {
+        partner_open(d, decode_runtime)
+    });
+    if decode.workers().is_empty() {
+        debug!(
+            ?decode_runtime,
+            "The selected prefill's partners went unavailable"
+        );
+        return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+    }
+    retain_decodes_with_a_room(decode_policy.as_ref(), inputs.headers, &mut decode);
+    if !inputs.tried.is_empty() && !strict_target(decode_policy.as_ref(), inputs.headers) {
+        decode.narrow_to(|d| !was_tried(d, inputs.tried));
+    }
     let selected_decode = if lift_decode {
         overload::least_loaded_uniform(decode.workers().iter(), &mut rand::rng())
             .cloned()
@@ -4125,20 +4154,6 @@ fn pair_pass(
         decode: selected_decode,
         runtime,
     })
-}
-
-fn narrow_indices(indices: &mut Vec<usize>, mut keep: impl FnMut(usize) -> bool) -> bool {
-    let mut kept = 0;
-    for at in 0..indices.len() {
-        if keep(indices[at]) {
-            indices.swap(kept, at);
-            kept += 1;
-        }
-    }
-    if kept > 0 && kept < indices.len() {
-        indices.truncate(kept);
-    }
-    kept > 0
 }
 
 /// Each candidate's gate is read once: a room taken between two reads of the same worker could
