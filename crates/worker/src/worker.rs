@@ -419,7 +419,7 @@ impl ProviderType {
             Some(Self::Gemini)
         } else if model_lower.starts_with("claude") {
             Some(Self::Anthropic)
-        } else if model_lower.starts_with("gpt")
+        } else if (model_lower.starts_with("gpt") && !is_gpt_oss_model(&model_lower))
             || model_lower.starts_with("o1")
             || model_lower.starts_with("o3")
         {
@@ -428,6 +428,16 @@ impl ProviderType {
             None
         }
     }
+}
+
+fn is_gpt_oss_model(model_lower: &str) -> bool {
+    model_lower.split(['/', ':']).any(|seg| {
+        seg.strip_prefix("gpt-oss").is_some_and(|rest| {
+            rest.as_bytes()
+                .first()
+                .is_none_or(|b| matches!(b, b'-' | b'_' | b'.' | b'0'..=b'9'))
+        })
+    })
 }
 
 impl std::fmt::Display for ProviderType {
@@ -3869,5 +3879,50 @@ mod prefill_work_tests {
         assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
         rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
         assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
+    }
+}
+
+#[cfg(test)]
+mod provider_type_tests {
+    use super::*;
+
+    #[test]
+    fn from_model_name_excludes_gpt_oss_while_keeping_openai_gpt_prefixes() {
+        for passthrough in [
+            "gpt-oss",
+            "gpt-oss-20b",
+            "gpt-oss-120b",
+            "GPT-OSS-20B",
+            "gpt-oss:20b",
+            "gpt-oss_20b",
+            "gpt-oss.20b",
+            "gpt-oss20b",
+            "gpt-oss/20b",
+            "openai/gpt-oss-120b",
+            "custom-local-model",
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(passthrough),
+                None,
+                "expected None for {passthrough}"
+            );
+        }
+
+        for (model, expected) in [
+            ("gpt-4o", ProviderType::OpenAI),
+            ("gpt-5", ProviderType::OpenAI),
+            ("gpt-ossified", ProviderType::OpenAI),
+            ("o1-mini", ProviderType::OpenAI),
+            ("o3-mini", ProviderType::OpenAI),
+            ("grok-3", ProviderType::XAI),
+            ("claude-3-5-sonnet", ProviderType::Anthropic),
+            ("gemini-2.5-pro", ProviderType::Gemini),
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(model),
+                Some(expected),
+                "unexpected provider for {model}"
+            );
+        }
     }
 }

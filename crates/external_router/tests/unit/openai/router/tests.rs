@@ -181,3 +181,55 @@ fn resolve_provider_prefers_effective_provider_override_over_spec_and_name_heuri
         "OpenAIProvider must strip SGLang-only fields"
     );
 }
+
+#[test]
+fn resolve_provider_keeps_bare_gpt_oss_on_default_passthrough() {
+    let registry = ProviderRegistry::new();
+    let fallback = SpecOnlyWorker {
+        spec_provider: None,
+    };
+
+    for model in [
+        "gpt-oss",
+        "gpt-oss-20b",
+        "gpt-oss-120b",
+        "GPT-OSS-20B",
+        "gpt-oss:20b",
+        "openai/gpt-oss-120b",
+    ] {
+        let resolved = resolve_provider(&registry, &fallback, model);
+        assert!(
+            Arc::ptr_eq(&resolved, &registry.default_provider_arc()),
+            "{model} must resolve to default passthrough provider"
+        );
+        let mut payload = serde_json::json!({
+            "model": model,
+            "top_k": 5,
+            "regex": "[a-z]+"
+        });
+        resolved
+            .transform_request(&mut payload, Endpoint::Chat)
+            .expect("passthrough transform succeeds");
+        assert_eq!(payload["top_k"], 5, "top_k stripped for {model}: {payload}");
+        assert_eq!(
+            payload["regex"], "[a-z]+",
+            "regex stripped for {model}: {payload}"
+        );
+    }
+
+    let resolved_openai = resolve_provider(&registry, &fallback, "gpt-4o");
+    assert!(!Arc::ptr_eq(
+        &resolved_openai,
+        &registry.default_provider_arc()
+    ));
+    let mut openai_payload = serde_json::json!({
+        "model": "gpt-4o",
+        "top_k": 5,
+        "regex": "[a-z]+"
+    });
+    resolved_openai
+        .transform_request(&mut openai_payload, Endpoint::Chat)
+        .expect("OpenAI provider transform succeeds");
+    assert!(openai_payload.get("top_k").is_none(), "{openai_payload}");
+    assert!(openai_payload.get("regex").is_none(), "{openai_payload}");
+}

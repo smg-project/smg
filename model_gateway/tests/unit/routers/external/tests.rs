@@ -579,6 +579,401 @@ async fn refreshed_qwen_omni_on_grok_proxy_keeps_passthrough_responses_item_refe
     assert_eq!(chats[0]["regex"], "[a-z]+");
 }
 
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn refreshed_bare_gpt_oss_keeps_passthrough_chat_payload() {
+    use std::sync::OnceLock;
+
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use openai_protocol::model_card::ModelCard;
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_external_router::{
+        openai::OpenAIRouter, openai_bridge::FormatRegistry, realtime::RealtimeRegistry,
+    };
+    use smg_mcp::{McpConfig, McpOrchestrator};
+    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+    use tokio::net::TcpListener;
+
+    let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let received_for_route = Arc::clone(&received);
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        {"id": "gpt-oss-20b"},
+                        {"id": "gpt-oss:20b"},
+                        {"id": "gpt-4o"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let received = Arc::clone(&received_for_route);
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_owned();
+                    received.lock().expect("received lock").push(body);
+                    Json(json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub upstream");
+    let addr = listener.local_addr().expect("stub upstream addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only stub upstream aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+
+    let client = Arc::new(
+        crate::server::worker_client_builder()
+            .no_proxy()
+            .build()
+            .expect("build loopback client"),
+    );
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("initial-model"))
+            .http_client(client)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("register proxy");
+
+    let mcp = McpOrchestrator::new(McpConfig::default())
+        .await
+        .expect("mcp orchestrator");
+    let ctx = ExternalContext {
+        request_timeout: Duration::from_secs(5),
+        retry: RetryConfig::default(),
+        workers: GatewayWorkers::source(Arc::clone(&registry)),
+        mcp: Arc::new(OnceLock::from(Arc::new(mcp))),
+        mcp_formats: FormatRegistry::new(),
+        responses: Arc::new(MemoryResponseStorage::new()),
+        conversations: Arc::new(MemoryConversationStorage::new()),
+        conversation_items: Arc::new(MemoryConversationItemStorage::new()),
+        realtime: Arc::new(RealtimeRegistry::new()),
+        webrtc_bind_addr: None,
+        webrtc_stun_server: None,
+    };
+    let router = OpenAIRouter::new(&ctx).await.expect("build OpenAIRouter");
+    let tenant_meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+
+    let send_chat = |model: &str| {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_k": 5,
+            "regex": "[a-z]+",
+            "repetition_penalty": 1.1,
+            "chat_template_kwargs": {"enable_thinking": false}
+        }))
+        .expect("chat request");
+        req
+    };
+
+    for model in ["gpt-oss-20b", "gpt-oss:20b", "gpt-4o"] {
+        let resp = router
+            .route_chat(None, &tenant_meta, send_chat(model), model)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK, "chat failed for {model}");
+    }
+    server.abort();
+
+    assert_eq!(worker.effective_provider_for_model("gpt-oss-20b"), None);
+    assert_eq!(worker.effective_provider_for_model("gpt-oss:20b"), None);
+    assert_eq!(
+        worker.effective_provider_for_model("gpt-4o"),
+        Some(ProviderType::OpenAI)
+    );
+
+    let payloads = received.lock().expect("received lock");
+    assert_eq!(payloads.len(), 3);
+    for (idx, model) in [(0, "gpt-oss-20b"), (1, "gpt-oss:20b")] {
+        let body = &payloads[idx];
+        assert_eq!(body["model"], model);
+        assert_eq!(body["top_k"], 5, "top_k stripped for {model}: {body}");
+        assert_eq!(
+            body["regex"], "[a-z]+",
+            "regex stripped for {model}: {body}"
+        );
+        assert_eq!(
+            body["repetition_penalty"], 1.1,
+            "repetition_penalty stripped for {model}: {body}"
+        );
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"], false,
+            "chat_template_kwargs stripped for {model}: {body}"
+        );
+    }
+
+    let gpt4o_body = &payloads[2];
+    assert_eq!(gpt4o_body["model"], "gpt-4o");
+    assert!(gpt4o_body.get("top_k").is_none(), "{gpt4o_body}");
+    assert!(gpt4o_body.get("regex").is_none(), "{gpt4o_body}");
+    assert!(
+        gpt4o_body.get("repetition_penalty").is_none(),
+        "{gpt4o_body}"
+    );
+    assert!(
+        gpt4o_body.get("chat_template_kwargs").is_none(),
+        "{gpt4o_body}"
+    );
+}
+
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn registered_xai_proxy_keeps_xai_transform_for_refreshed_qwen_model() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    };
+
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use openai_protocol::{
+        responses::{ResponseContentPart, ResponseInput, ResponseInputOutputItem},
+        worker::WorkerSpec,
+    };
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_external_router::{
+        openai::OpenAIRouter, openai_bridge::FormatRegistry, realtime::RealtimeRegistry,
+    };
+    use smg_mcp::{McpConfig, McpOrchestrator};
+    use smg_worker::jobs::WorkerJobAsker;
+    use tokio::net::TcpListener;
+    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        workflow::{
+            data::WorkerRegistrationMode,
+            steps::{
+                create_worker_workflow_data, ActivateWorkersStep, ClassifyWorkerTypeStep,
+                CreateExternalWorkersStep, DiscoverModelsStep, RegisterWorkersStep,
+            },
+        },
+    };
+
+    let models_calls = Arc::new(AtomicUsize::new(0));
+    let models_calls_route = Arc::clone(&models_calls);
+    let received_responses = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let responses_for_route = Arc::clone(&received_responses);
+
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let calls = Arc::clone(&models_calls_route);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(json!({ "data": [{"id": "grok-3"}] }))
+                    } else {
+                        Json(json!({
+                            "data": [
+                                {"id": "grok-3"},
+                                {"id": "Qwen/Qwen2.5-Omni-7B"}
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let received = Arc::clone(&responses_for_route);
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_owned();
+                    received.lock().expect("responses lock").push(body);
+                    Json(json!({
+                        "id": "resp_test",
+                        "object": "response",
+                        "status": "completed",
+                        "model": model,
+                        "output": []
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub upstream");
+    let addr = listener.local_addr().expect("stub upstream addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only stub upstream aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+
+    let url = format!("http://{addr}");
+    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    let spec: WorkerSpec = serde_json::from_value(json!({
+        "url": url,
+        "runtime_type": "external",
+        "provider": "xai",
+        "api_key": "test-xai-key",
+    }))
+    .expect("xai proxy spec");
+    let data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app_ctx),
+        WorkerJobAsker::Api,
+    );
+    let mut workflow_ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+    assert_eq!(
+        ClassifyWorkerTypeStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("classify"),
+        StepResult::Success
+    );
+    assert_eq!(
+        DiscoverModelsStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("discover"),
+        StepResult::Success
+    );
+    assert_eq!(
+        CreateExternalWorkersStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("create"),
+        StepResult::Success
+    );
+    assert_eq!(
+        RegisterWorkersStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("register"),
+        StepResult::Success
+    );
+    assert_eq!(
+        ActivateWorkersStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("activate"),
+        StepResult::Success
+    );
+
+    let worker = app_ctx
+        .worker_registry
+        .get_by_url(&url)
+        .expect("registered xai proxy");
+
+    let mcp = McpOrchestrator::new(McpConfig::default())
+        .await
+        .expect("mcp orchestrator");
+    let ctx = ExternalContext {
+        request_timeout: Duration::from_secs(5),
+        retry: RetryConfig::default(),
+        workers: GatewayWorkers::source(Arc::clone(&app_ctx.worker_registry)),
+        mcp: Arc::new(OnceLock::from(Arc::new(mcp))),
+        mcp_formats: FormatRegistry::new(),
+        responses: Arc::new(MemoryResponseStorage::new()),
+        conversations: Arc::new(MemoryConversationStorage::new()),
+        conversation_items: Arc::new(MemoryConversationItemStorage::new()),
+        realtime: Arc::new(RealtimeRegistry::new()),
+        webrtc_bind_addr: None,
+        webrtc_stun_server: None,
+    };
+    let router = OpenAIRouter::new(&ctx).await.expect("build OpenAIRouter");
+    let tenant_meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+
+    let req = ResponsesRequest {
+        model: "Qwen/Qwen2.5-Omni-7B".to_string(),
+        input: ResponseInput::Items(vec![ResponseInputOutputItem::Message {
+            id: "msg_prior".to_string(),
+            role: "assistant".to_string(),
+            content: vec![ResponseContentPart::OutputText {
+                text: "Prior answer.".to_string(),
+                annotations: vec![],
+                logprobs: None,
+            }],
+            status: Some("completed".to_string()),
+            phase: None,
+        }]),
+        ..Default::default()
+    };
+
+    let resp = router
+        .route_responses(None, &tenant_meta, req, "Qwen/Qwen2.5-Omni-7B")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    server.abort();
+
+    assert!(
+        models_calls.load(Ordering::SeqCst) >= 2,
+        "expected initial discovery plus lazy refresh"
+    );
+    assert_eq!(
+        worker.default_provider(),
+        Some(&ProviderType::XAI),
+        "production registration must preserve configured xAI provider"
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("Qwen/Qwen2.5-Omni-7B"),
+        Some(ProviderType::XAI),
+        "configured xAI proxy must keep XAI fallback for refreshed Qwen model"
+    );
+
+    let responses = received_responses.lock().expect("responses lock");
+    assert_eq!(responses.len(), 1);
+    let body = &responses[0];
+    assert_eq!(body["model"], "Qwen/Qwen2.5-Omni-7B");
+    assert_eq!(
+        body["input"][0]["content"][0]["type"], "input_text",
+        "XAIProvider must rewrite output_text to input_text on configured xAI proxy: {body}"
+    );
+    assert!(
+        body["input"][0].get("id").is_none(),
+        "XAIProvider must strip item id: {body}"
+    );
+    assert!(
+        body["input"][0].get("status").is_none(),
+        "XAIProvider must strip item status: {body}"
+    );
+}
+
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn external_router_fails_closed_when_inference_pool_scope_is_present() {

@@ -1,7 +1,10 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{HealthCheckConfig, ProviderType, WorkerSpec},
+};
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::LazyHttpClient},
     health::{
@@ -18,7 +21,7 @@ use tracing::{debug, info};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::{grpc::backend_client::BasicWorkerBuilder, provider_support},
     workflow::data::{require_app_context, WorkerWorkflowData},
 };
 
@@ -37,6 +40,7 @@ struct ExternalWorkerParts<'a> {
     /// The discovered models; none for a wildcard worker, which accepts any
     /// model and forwards the user's auth.
     model_cards: &'a [ModelCard],
+    provider: Option<ProviderType>,
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
     priority: u32,
@@ -51,7 +55,9 @@ struct ExternalWorkerParts<'a> {
 
 fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     // No cards is the wildcard worker: the builder reads an empty list so.
-    let mut builder = BasicWorkerBuilder::new(parts.url)
+    let mut spec = WorkerSpec::new(parts.url);
+    spec.provider = parts.provider;
+    let mut builder = BasicWorkerBuilder::from_spec(spec)
         .engine_connector(parts.engine_connector)
         .models(parts.model_cards.to_vec())
         .worker_type(WorkerType::Regular)
@@ -141,6 +147,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
         let labels: HashMap<String, String> = config.labels.clone();
 
         let normalized_url = normalize_external_url(&config.url);
+        let provider = provider_support::provider_of(config)
+            .or_else(|| ProviderType::from_url(&normalized_url));
 
         if model_cards.is_empty() {
             debug!(
@@ -159,6 +167,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             url: &normalized_url,
             engine_connector: app_context.engine_connector(),
             model_cards,
+            provider,
             api_key: config.api_key.as_deref(),
             labels: &labels,
             priority: config.priority,
