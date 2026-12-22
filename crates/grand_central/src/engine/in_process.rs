@@ -181,7 +181,7 @@ pub struct InProcess {
     document: Arc<ArcSwap<InForce>>,
     /// Usually published after the spec; see `number_first` in Self::apply for the lease exception.
     applied: AtomicU64,
-    /// [`Self::apply`] enables `sent.in_flight` with Release before publishing the spec. Guard
+    /// [`Self::apply`] enables `candidate.in_flight` with Release before publishing the spec. Guard
     /// paths that test this flag need just one Acquire load to see it's disabled.
     reads_in_flight: AtomicBool,
     words: AtomicU8,
@@ -918,7 +918,7 @@ impl InProcess {
     }
 
     /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
-    /// an unleased prefill's own guard): judges the worker's `sent.in_flight` members, then takes
+    /// an unleased prefill's own guard): judges the worker's `candidate.in_flight` members, then takes
     /// the lease's guard credit.
     pub(crate) fn replica_guard_added(
         door: &'static Self,
@@ -960,7 +960,9 @@ impl InProcess {
                 };
                 let now = Instant::now();
                 door.word_caught(|| {
-                    if admitted.restated_of_added(&target, &door.clock, now) {
+                    let (reopened, faults) = admitted.restated_of_added(&target, &door.clock, now);
+                    door.note_upkeep(faults);
+                    if reopened {
                         door.tickets.reported(&*document, now);
                     }
                 });
@@ -2206,9 +2208,7 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2
-            && !records.has_ranks()
-            && records.stands(workers, smg_worker::runtime::published_word());
+        let drawn = rows >= 2 && !records.has_ranks() && records.stands();
         if drawn {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
@@ -2258,7 +2258,7 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let pick = place::picked(&decision)?;
+        let pick = place::picked_local(self, &decision)?;
         let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
         Ok((*target, pick.trace.lifted))
     }
@@ -2623,13 +2623,14 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decode_decided(&self.in_force(), maker, (held, None), now)
+        let doc = self.in_force_for(held.lease.generation);
+        self.decode_decided::<false>(&doc, maker, (held, None), now)
     }
 }
 
 impl InProcess {
     #[cfg_attr(not(test), inline(always))]
-    fn decode_decided(
+    fn decode_decided<const DEFER: bool>(
         &self,
         document: &InForce,
         #[cfg(not(test))] maker: &impl LendsLists,
@@ -2659,7 +2660,7 @@ impl InProcess {
                         }
                         None => first,
                     };
-                    pair::decided_again(
+                    pair::decided_again::<DEFER>(
                         own,
                         &lists,
                         &mut request,
@@ -2791,21 +2792,13 @@ fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
     Some(rows)
 }
 
-const ASKS_ITS_LIST: usize = 3;
-
 #[inline]
-fn resting(members: &PoolMembers, places: usize) -> Option<&PoolRecords> {
-    let workers = &members.workers;
-    if places.saturating_mul(ASKS_ITS_LIST) < workers.len() {
-        return None;
-    }
+fn resting(members: &PoolMembers) -> Option<&PoolRecords> {
     let records = members.records.get()?;
-    if records.fixed().len() != workers.len() {
+    if records.fixed().len() != members.workers.len() {
         return None;
     }
-    records
-        .stands(workers, smg_worker::runtime::published_word())
-        .then_some(records)
+    records.stands().then_some(records)
 }
 
 const FOLDS_ITS_KEY: usize = 4;
@@ -2815,7 +2808,7 @@ fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
     if places.is_empty() {
         return None;
     }
-    let records = resting(members, places.len())?;
+    let records = resting(members)?;
     if places.len() > FOLDS_ITS_KEY {
         if let Some(kept) = records.key_at(places) {
             return Some(kept);

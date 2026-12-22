@@ -117,69 +117,78 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             }
             other => panic!("a Welcome answers a Hello: {other:?}"),
         };
-        assert_eq!(window, 128);
+        assert_eq!(window, 1_024);
 
-        let (requests, sent) = mpsc::channel(256);
+        let (requests, sent) = mpsc::channel(window as usize);
         let mut answers = client
             .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
             .await
             .expect("a present gateway's stream opens")
             .into_inner();
-        for id in 0..window {
-            requests
-                .send({
-                    let mut decide_request = DecideRequest::default();
-                    decide_request.request_id = id.to_be_bytes().to_vec();
-                    decide_request.facts = Some({
-                        let mut request_facts = RequestFacts::default();
-                        request_facts.model = MODEL.to_owned();
-                        request_facts.seed = u64::from(id);
-                        request_facts.budget_micros = 5_000_000;
-                        request_facts
-                    });
-                    decide_request.constraints = None;
-                    decide_request.again = false;
-                    decide_request
-                })
-                .await
-                .expect("the stream takes the request");
-        }
         let (mut decided, mut credit) = (0u32, 0u32);
         let mut seen = BTreeSet::new();
         let mut term = None;
-        while credit < window {
-            let answer = timeout(Duration::from_secs(20), answers.message())
-                .await
-                .expect("an answer within the case's patience")
-                .expect("an answer, not a status")
-                .expect("an answer, not the stream's end");
-            let first = *term.get_or_insert(answer.term);
-            assert_eq!(answer.term, first, "the first take's term: {answer:?}");
-            match answer.answer {
-                Some(decide_answer::Answer::Decision(Decision {
-                    outcome: Some(decision::Outcome::Pick(pick)),
-                    ..
-                })) => {
-                    let bytes: [u8; 4] = answer
-                        .request_id
-                        .as_slice()
-                        .try_into()
-                        .expect("four-byte request id");
-                    let id = u32::from_be_bytes(bytes);
-                    assert!(id < window && seen.insert(id), "unexpected id {id}");
-                    let target = pick.targets.first().expect("a target").id;
-                    assert!(workers.contains(&target), "{target}");
-                    decided += 1;
+        let refill = window / 8;
+        let batch = refill / 2;
+        for start in (0..window).step_by(batch as usize) {
+            let end = (start + batch).min(window);
+            for id in start..end {
+                requests
+                    .send({
+                        let mut decide_request = DecideRequest::default();
+                        decide_request.request_id = id.to_be_bytes().to_vec();
+                        decide_request.facts = Some({
+                            let mut request_facts = RequestFacts::default();
+                            request_facts.model = MODEL.to_owned();
+                            request_facts.seed = u64::from(id);
+                            request_facts.budget_micros = 5_000_000;
+                            request_facts
+                        });
+                        decide_request.constraints = None;
+                        decide_request.again = false;
+                        decide_request
+                    })
+                    .await
+                    .expect("the stream takes the request");
+            }
+            let target_credit = (end / refill) * refill;
+            while decided < end || credit < target_credit {
+                let answer = timeout(Duration::from_secs(20), answers.message())
+                    .await
+                    .expect("an answer within the case's patience")
+                    .expect("an answer, not a status")
+                    .expect("an answer, not the stream's end");
+                let first = *term.get_or_insert(answer.term);
+                assert_eq!(answer.term, first, "the first take's term: {answer:?}");
+                match answer.answer {
+                    Some(decide_answer::Answer::Decision(Decision {
+                        outcome: Some(decision::Outcome::Pick(pick)),
+                        ..
+                    })) => {
+                        let bytes: [u8; 4] = answer
+                            .request_id
+                            .as_slice()
+                            .try_into()
+                            .expect("four-byte request id");
+                        let id = u32::from_be_bytes(bytes);
+                        assert!(id < window && seen.insert(id), "unexpected id {id}");
+                        let target = pick.targets.first().expect("a target").id;
+                        assert!(workers.contains(&target), "{target}");
+                        decided += 1;
+                    }
+                    Some(decide_answer::Answer::Credit(Credit { window: grant, .. })) => {
+                        assert!(answer.request_id.is_empty());
+                        assert_eq!((grant, decided % grant), (refill, 0));
+                        credit += grant;
+                    }
+                    other => panic!("a pick or a credit: {other:?}"),
                 }
-                Some(decide_answer::Answer::Credit(Credit { window: grant, .. })) => {
-                    assert!(answer.request_id.is_empty());
-                    assert_eq!((grant, decided % grant), (window / 2, 0));
-                    credit += grant;
-                }
-                other => panic!("a pick or a credit: {other:?}"),
             }
         }
-        assert_eq!((decided, seen.len() as u32), (window, window));
+        assert_eq!(
+            (decided, credit, seen.len() as u32),
+            (window, window, window)
+        );
 
         requests
             .send({

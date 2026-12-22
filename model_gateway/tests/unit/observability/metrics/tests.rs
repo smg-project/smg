@@ -2482,3 +2482,29 @@ fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() 
         "metrics past the cache cap must still be recorded"
     );
 }
+
+#[test]
+fn init_startup_series_registers_embeddings_and_classify_retry_series() {
+    let rendered = render_with_recorder(init_startup_series);
+    for worker_type in ["regular", "prefill", "decode"] {
+        let worker_label = format!("worker_type=\"{worker_type}\"");
+        for endpoint in ["embeddings", "classify"] {
+            let endpoint_label = format!("endpoint=\"{endpoint}\"");
+            for family in [
+                "smg_worker_retries_total",
+                "smg_worker_retries_exhausted_total",
+            ] {
+                let prefix = format!("{family}{{");
+                assert!(
+                    rendered.lines().any(|line| {
+                        line.starts_with(&prefix)
+                            && line.contains(&worker_label)
+                            && line.contains(&endpoint_label)
+                            && line.ends_with(" 0")
+                    }),
+                    "missing {family} for {worker_label} {endpoint_label}:\n{rendered}"
+                );
+            }
+        }
+    }
+}

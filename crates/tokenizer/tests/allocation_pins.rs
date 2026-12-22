@@ -2499,8 +2499,8 @@ fn marked_jinja_owned_entry_skips_message_clone() {
     );
 }
 
-/// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held
-/// scratch buffer and adds 0 allocations over a non-continuation render (2 KB and 100 KB).
+/// DeepSeek V3.2 direct-span rendering reserves `assistant_prefix` capacity in
+/// `SpanPrompt`, so a continuation appends in place with 2 allocations total (2 KB and 100 KB).
 #[test]
 fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
     use serde_json::json;
@@ -2525,6 +2525,28 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
         HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
             .expect("load deepseek v3.2 tokenizer"),
     );
+
+    // A single user turn emits 4 controls (BOS + User + Assistant + </think>), so
+    // dropping BOS from `controls` capacity triggers a `Vec` reallocation (3 allocs).
+    let tok_one = Arc::clone(&tok);
+    std::thread::spawn(move || {
+        let one_turn = vec![json!({ "role": "user", "content": "Hello" })];
+        let _ = tok_one
+            .apply_chat_template_with_encoding(&one_turn, ChatTemplateParams::default(), None)
+            .expect("warm 1-turn render");
+        let (out, calls) = allocations_during(|| {
+            tok_one
+                .apply_chat_template_with_encoding(&one_turn, ChatTemplateParams::default(), None)
+                .expect("1-turn render")
+        });
+        assert!(out.text.ends_with("</think>"));
+        assert_eq!(
+            calls, 2,
+            "1-turn V3.2 render made {calls} allocs (SpanPrompt text + controls)"
+        );
+    })
+    .join()
+    .expect("1-turn worker thread");
 
     for (label, body_len) in [("2kb", 2_000usize), ("100kb", 100_000usize)] {
         let tok = Arc::clone(&tok);
@@ -2567,7 +2589,7 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
             assert_eq!(c100_out.text, format!("{}{p100}", base_out.text));
             assert_eq!(
                 base_calls, 2,
-                "warm V3.2 {label} base render made {base_calls} allocs (flatten text + controls)"
+                "warm V3.2 {label} base render made {base_calls} allocs (SpanPrompt text + controls)"
             );
             assert_eq!(
                 c1_calls, base_calls,
@@ -2581,6 +2603,214 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
         .join()
         .expect("v32 continuation thread");
     }
+}
+
+#[test]
+fn deepseek_v32_tools_render_skips_message_and_tool_clone() {
+    use serde_json::{json, Map, Value};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV32ForCausalLM"]}"#,
+    )
+    .expect("write config.json");
+    let specials = [
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}User\u{ff5c}>",
+        "<\u{ff5c}Assistant\u{ff5c}>",
+        "<think>",
+        "</think>",
+        "\u{ff5c}DSML\u{ff5c}",
+    ];
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &specials);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    let tok = Arc::new(
+        HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+            .expect("load deepseek v3.2 tokenizer"),
+    );
+
+    let make_tool = |name: &str, prop_count: usize| -> Value {
+        let mut props = Map::new();
+        for i in 0..prop_count {
+            props.insert(
+                format!("field_{i:02}"),
+                json!({ "type": "string", "description": format!("desc-{i:02}") }),
+            );
+        }
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": "Search indexed records",
+                "parameters": { "type": "object", "properties": Value::Object(props) }
+            }
+        })
+    };
+    let thin_tools = vec![make_tool("lookup_0", 2)];
+    let rich_tools = vec![make_tool("lookup_0", 40)];
+    let four_tools: Vec<Value> = (0..4)
+        .map(|i| make_tool(&format!("lookup_{i}"), 8))
+        .collect();
+    fn assert_single_leading_tools(text: &str, ctx: &str) {
+        assert_eq!(
+            text.matches("## Tools\n").count(),
+            1,
+            "{ctx}: expected single tools block"
+        );
+        let tools_pos = text
+            .find("## Tools\n")
+            .unwrap_or_else(|| panic!("{ctx}: missing tools block"));
+        let user_pos = text
+            .find("<\u{ff5c}User\u{ff5c}>")
+            .unwrap_or_else(|| panic!("{ctx}: missing first user turn"));
+        assert!(
+            tools_pos < user_pos,
+            "{ctx}: tools block must precede first user turn"
+        );
+    }
+
+    for with_sys in [true, false] {
+        let tok = Arc::clone(&tok);
+        let thin = thin_tools.clone();
+        let rich = rich_tools.clone();
+        let four = four_tools.clone();
+        std::thread::spawn(move || {
+            let make_conv = |turns: usize| -> Vec<Value> {
+                let mut v = Vec::with_capacity(turns + usize::from(with_sys));
+                if with_sys {
+                    v.push(json!({ "role": "system", "content": "Be terse." }));
+                }
+                for i in 0..turns {
+                    let role = if i % 2 == 0 { "user" } else { "assistant" };
+                    v.push(json!({ "role": role, "content": format!("turn-{i}-body") }));
+                }
+                v
+            };
+            let short = make_conv(2);
+            let long = make_conv(40);
+            let twenty = make_conv(20);
+            fn mk(ts: &[Value]) -> ChatTemplateParams<'_> {
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(ts),
+                    ..Default::default()
+                }
+            }
+            let _ = tok
+                .apply_chat_template_with_encoding(&long, mk(&rich), None)
+                .unwrap_or_else(|e| panic!("with_sys={with_sys}: warm failed: {e}"));
+            let (s_out, s_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&short, mk(&thin), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: short failed: {e}"))
+            });
+            let (l_out, l_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&long, mk(&thin), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: long failed: {e}"))
+            });
+            assert_single_leading_tools(&s_out.text, &format!("with_sys={with_sys} short"));
+            assert_single_leading_tools(&l_out.text, &format!("with_sys={with_sys} long"));
+            assert!(
+                l_out.text.contains("turn-39-body"),
+                "with_sys={with_sys}: missing final turn"
+            );
+            assert!(
+                !l_out.generation_prompt,
+                "with_sys={with_sys}: trailing assistant must set generation_prompt=false"
+            );
+            assert!(
+                matches!(l_out.encoding, PromptEncoding::FromText),
+                "with_sys={with_sys}: expected FromText encoding"
+            );
+            // Bound constant tool-serialization and span-sink allocations without message/tool clones.
+            assert!(
+                s_calls <= 24,
+                "with_sys={with_sys}: 2-turn 1-tool render exceeded absolute ceiling ({s_calls})"
+            );
+            assert!(
+                l_calls <= s_calls + 8,
+                "with_sys={with_sys}: 40-turn V3.2 tool render must not clone messages \
+                 ({l_calls} vs 2-turn {s_calls})"
+            );
+
+            let (rich_out, rich_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&short, mk(&rich), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: rich tools failed: {e}"))
+            });
+            assert_single_leading_tools(&rich_out.text, &format!("with_sys={with_sys} rich"));
+            assert!(
+                rich_out.text.contains("field_39"),
+                "with_sys={with_sys}: missing rich tool field_39"
+            );
+            assert!(
+                rich_calls <= s_calls + 12,
+                "with_sys={with_sys}: 40-property tool render must not clone tools \
+                 ({rich_calls} vs 2-property {s_calls})"
+            );
+
+            let (four_out, four_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&twenty, mk(&four), None)
+                    .unwrap_or_else(|e| panic!("with_sys={with_sys}: 4-tool render failed: {e}"))
+            });
+            assert_single_leading_tools(&four_out.text, &format!("with_sys={with_sys} four"));
+            assert!(
+                four_out.text.contains("lookup_3"),
+                "with_sys={with_sys}: missing 4th tool"
+            );
+            assert!(
+                four_calls <= 40,
+                "with_sys={with_sys}: 20-turn 4-tool render exceeded clone-free ceiling ({four_calls})"
+            );
+        })
+        .join()
+        .unwrap_or_else(|_| panic!("with_sys={with_sys}: v32 tools pin thread panicked"));
+    }
+
+    let tok_body = Arc::clone(&tok);
+    std::thread::spawn(move || {
+        let thin_p = || ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(thin_tools.as_slice()),
+            ..Default::default()
+        };
+        let small = vec![json!({ "role": "user", "content": "0123456789" })];
+        let big = vec![json!({ "role": "user", "content": "a".repeat(100_000) })];
+        let _ = tok_body
+            .apply_chat_template_with_encoding(&big, thin_p(), None)
+            .expect("warm big body with tools");
+        let b0 = bytes();
+        let (small_out, small_calls) = allocations_during(|| {
+            tok_body
+                .apply_chat_template_with_encoding(&small, thin_p(), None)
+                .expect("small body with tools")
+        });
+        let small_bytes = bytes().wrapping_sub(b0);
+        let b1 = bytes();
+        let (big_out, big_calls) = allocations_during(|| {
+            tok_body
+                .apply_chat_template_with_encoding(&big, thin_p(), None)
+                .expect("big body with tools")
+        });
+        let big_bytes = bytes().wrapping_sub(b1);
+        assert_single_leading_tools(&small_out.text, "small_body");
+        assert_single_leading_tools(&big_out.text, "big_body");
+        assert!(big_out.text.len() > 100_000);
+        assert!(
+            big_calls <= small_calls + 4,
+            "100 KB V3.2 tool render must not re-flatten or clone body ({big_calls} vs 10 B {small_calls})"
+        );
+        let small_extra = small_bytes.saturating_sub(small_out.text.capacity());
+        let big_extra = big_bytes.saturating_sub(big_out.text.capacity());
+        assert!(
+            big_extra <= small_extra + 4096,
+            "100 KB V3.2 tool render must not clone body bytes \
+             (extra {big_extra} B vs 10 B extra {small_extra} B)"
+        );
+    })
+    .join()
+    .expect("v32 tools body pin thread");
 }
 
 #[test]

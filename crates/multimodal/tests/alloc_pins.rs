@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use common::counting_alloc::{Counting, LARGE, OWN};
+use common::counting_alloc::{counted, Count, Counting, LARGE};
 use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
@@ -23,9 +23,9 @@ use llm_multimodal::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processors::{
-            nemotron_omni::NemotronGeometry, DeepseekV41Processor, Gemma4Processor,
-            Inkling2ImageProcessor, InklingImageProcessor, MiniMaxM3VisionProcessor,
-            MuseSparkVisionProcessor, NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
+            nemotron_omni::NemotronGeometry, Gemma4Processor, Inkling2ImageProcessor,
+            InklingImageProcessor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor,
+            NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         TransformError, VideoClipOptions, VisionPreProcessor,
@@ -45,25 +45,6 @@ fn window() -> MutexGuard<'static, ()> {
     WINDOW
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Count {
-    calls: usize,
-    bytes: usize,
-    large: usize,
-}
-
-fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
-    let [calls, bytes, large] = OWN.get();
-    let value = work();
-    let [calls_after, bytes_after, large_after] = OWN.get();
-    let count = Count {
-        calls: calls_after - calls,
-        bytes: bytes_after - bytes,
-        large: large_after - large,
-    };
-    (value, count)
 }
 
 #[test]
@@ -392,9 +373,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 17,
-            avx2: 18,
-            avx512: 18,
+            portable: 16,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -432,9 +413,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 17,
-            avx2: 18,
-            avx512: 18,
+            portable: 16,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -1684,7 +1665,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         "video_maintain_aspect_ratio": true
     })));
     let step3 = Step3VLProcessor::new();
-    let deepseek = DeepseekV41Processor::new();
     let gemma4 = Gemma4Processor::new();
     let inkling = InklingImageProcessor::new();
     let inkling2 = Inkling2ImageProcessor::new();
@@ -1706,7 +1686,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         frame_indices: vec![0, 15],
     };
     type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
-    let roads: [Road<'_>; 12] = [
+    let roads: [Road<'_>; 11] = [
         (
             "packed image",
             Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
@@ -1746,10 +1726,6 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         (
             "two views and their crops in one batch",
             Box::new(|| step3.preprocess(&[&wide, &wide]).expect("preprocess")),
-        ),
-        (
-            "deepseek_v41 image",
-            Box::new(|| deepseek.preprocess(&[&image]).expect("preprocess")),
         ),
         (
             "gemma4 image",
@@ -2259,7 +2235,7 @@ fn pixel_bytes(inputs: &PreprocessedEncoderInputs) -> &[u8] {
 
 #[test]
 fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
-    use llm_multimodal::vision::processors::PixtralProcessor;
+    use llm_multimodal::vision::processors::{DeepseekV41Processor, PixtralProcessor};
 
     let _window = window();
     assert_eq!(
@@ -2267,16 +2243,25 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
-    let processor = PixtralProcessor::new();
+    let pixtral = PixtralProcessor::new();
+    let deepseek = DeepseekV41Processor::new();
     let mut failures = Vec::new();
     println!(
-        "size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
+        "model size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
     );
-    for (width, height, images, short) in [
-        (640_u32, 480_u32, 2_usize, false),
-        (640, 480, 3, false),
-        (128, 128, 2, true),
+    for (processor, width, height, images, short) in [
+        (
+            &pixtral as &dyn VisionPreProcessor,
+            640_u32,
+            480_u32,
+            2_usize,
+            false,
+        ),
+        (&pixtral, 640, 480, 3, false),
+        (&pixtral, 128, 128, 2, true),
+        (&deepseek, 640, 480, 2, false),
     ] {
+        let case = format!("{} {width}x{height}, {images}", processor.model_name());
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
         }));
@@ -2301,24 +2286,22 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         let (third, without) = counted(run);
         drop((second, third));
         println!(
-            "{width}x{height}, {images} | {tensor} | {}, {} | {}, {}",
+            "{case} | {tensor} | {}, {} | {}, {}",
             with.calls, with.bytes, without.calls, without.bytes
         );
         if (tensor < buffer_pool::SMALLEST) != short {
             failures.push(format!(
-                "{width}x{height}, {images}: a tensor of {tensor} bytes is on the other side of \
+                "{case}: a tensor of {tensor} bytes is on the other side of \
                  the pool's smallest class"
             ));
         }
         if !same {
-            failures.push(format!(
-                "{width}x{height}, {images}: the bytes differ on the storage it took"
-            ));
+            failures.push(format!("{case}: the bytes differ on the storage it took"));
         }
         let kept = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
         if (without.calls, without.bytes) != (with.calls + 1, with.bytes + kept) {
             failures.push(format!(
-                "{width}x{height}, {images}: {} calls and {} bytes with the returned storage, \
+                "{case}: {} calls and {} bytes with the returned storage, \
                  {} and {} without: the difference is not the tensor's one buffer of {kept} bytes",
                 with.calls, with.bytes, without.calls, without.bytes
             ));
