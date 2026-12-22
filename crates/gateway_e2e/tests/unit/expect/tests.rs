@@ -1744,6 +1744,284 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
 }
 
 #[test]
+fn epd_in_turn_checks_encode_alternation_on_images_and_zero_encodes_on_text() {
+    let epd_cell = "
+shows: EPD turns.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: e2, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: p2, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+  - { name: d2, wire: grpc, role: decode }
+script:
+  - send: { as: text, count: 2 }
+  - send:
+      as: burst
+      count: 6
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+expect:
+  - answers: { of: text, status: 200, in_turn: true }
+  - answers: { of: burst, status: 200, in_turn: true }
+";
+    let cell = crate::cell::parse(epd_cell).unwrap();
+    let run = |text_enc: [&[&str]; 2], img_enc: [&[&str]; 6]| -> Vec<String> {
+        use crate::receipts::{Receipt, Receipts};
+
+        let mut receipts = Receipts::default();
+        let mut records = Vec::new();
+        let mut seq = 0;
+        let mut push_pair = |send: &str, number: u32, p: &str, d: &str, enc: &[&str]| {
+            let id = receipts.issue(send, number, None, false, None, None);
+            for w in [p, d] {
+                seq += 1;
+                records.push(Receipt {
+                    worker: w.to_string(),
+                    role: None,
+                    seq,
+                    arrived_unix_ns: seq,
+                    request_id: id.clone(),
+                    x_request_id: None,
+                });
+            }
+            Answer {
+                id,
+                encodes: enc.iter().map(|s| (*s).to_string()).collect(),
+                ..answer(200, Some(d), 2)
+            }
+        };
+        let text = [("p1", "d1"), ("p2", "d2")]
+            .into_iter()
+            .zip(text_enc)
+            .enumerate()
+            .map(|(i, ((p, d), enc))| push_pair("text", i as u32, p, d, enc))
+            .collect();
+        let burst = [
+            ("p1", "d1"),
+            ("p2", "d2"),
+            ("p1", "d1"),
+            ("p2", "d2"),
+            ("p1", "d1"),
+            ("p2", "d2"),
+        ]
+        .into_iter()
+        .zip(img_enc)
+        .enumerate()
+        .map(|(i, ((p, d), enc))| push_pair("burst", i as u32, p, d, enc))
+        .collect();
+        receipts.ingest(records);
+        let seen = Seen {
+            answers: BTreeMap::from([("text".to_string(), text), ("burst".to_string(), burst)]),
+            receipts,
+            ..Seen::default()
+        };
+        check(&cell, &seen, &|text| text.to_string())
+    };
+
+    let (e1, e2, none): (&[&str], &[&str], &[&str]) = (&["e1"], &["e2"], &[]);
+    assert_eq!(
+        run([none, none], [e1, e2, e1, e2, e1, e2]),
+        Vec::<String>::new()
+    );
+
+    let consecutive = run([none, none], [e1, e1, e1, e2, e2, e2]);
+    assert!(
+        consecutive
+            .iter()
+            .any(|f| f.contains("encode workers did not serve in turn from answer 2")),
+        "{consecutive:?}"
+    );
+
+    let missing = run([none, none], [e1, none, e1, e2, e1, e2]);
+    assert!(
+        missing
+            .iter()
+            .any(|f| f.contains("encode workers did not serve in turn from answer 2")),
+        "{missing:?}"
+    );
+
+    let leaked_text = run([e1, none], [e1, e2, e1, e2, e1, e2]);
+    assert!(
+        leaked_text
+            .iter()
+            .any(|f| f.contains("`text`:") && f.contains("answer 1") && f.contains("encode")),
+        "{leaked_text:?}"
+    );
+}
+
+#[test]
+fn epd_answers_worker_counts_encodes_per_send_and_ignores_refusal_parts() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let cell = crate::cell::parse(
+        "
+shows: Per-send encode counts and assistant refusal handling.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: e2, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: prime
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+  - send:
+      as: replayed
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: assistant
+            content:
+              - { type: refusal, refusal: \"declined\" }
+          - role: user
+            content: hello
+expect:
+  - answers: { of: prime, status: 200, worker: { e1: 1, e2: 1, d1: 2 }, in_turn: true }
+  - answers: { of: replayed, status: 200, worker: { e1: 0, e2: 0, d1: 2 }, in_turn: true }
+",
+    )
+    .unwrap();
+
+    let run = |prime_enc: [&[&str]; 2], replayed_enc: [&[&str]; 2]| -> Vec<String> {
+        let mut receipts = Receipts::default();
+        let mut records = Vec::new();
+        let mut seq = 0;
+        let mut make = |send: &str, encs: [&[&str]; 2]| -> Vec<Answer> {
+            encs.into_iter()
+                .enumerate()
+                .map(|(i, enc)| {
+                    let id = receipts.issue(send, i as u32, None, false, None, None);
+                    for w in ["p1", "d1"] {
+                        seq += 1;
+                        records.push(Receipt {
+                            worker: w.to_string(),
+                            role: None,
+                            seq,
+                            arrived_unix_ns: seq,
+                            request_id: id.clone(),
+                            x_request_id: None,
+                        });
+                    }
+                    Answer {
+                        id,
+                        encodes: enc.iter().map(|s| (*s).to_string()).collect(),
+                        ..answer(200, Some("d1"), 2)
+                    }
+                })
+                .collect()
+        };
+        let prime = make("prime", prime_enc);
+        let replayed = make("replayed", replayed_enc);
+        receipts.ingest(records);
+        let seen = Seen {
+            answers: BTreeMap::from([
+                ("prime".to_string(), prime),
+                ("replayed".to_string(), replayed),
+            ]),
+            receipts,
+            ..Seen::default()
+        };
+        check(&cell, &seen, &|text| text.to_string())
+    };
+
+    let (e1, e2, none): (&[&str], &[&str], &[&str]) = (&["e1"], &["e2"], &[]);
+    assert_eq!(run([e1, e2], [none, none]), Vec::<String>::new());
+
+    let wrong_split = run([e2, e2], [none, none]);
+    assert!(
+        wrong_split
+            .iter()
+            .any(|f| f.contains("`prime`: `e1` encoded 0")),
+        "{wrong_split:?}"
+    );
+    assert!(
+        wrong_split
+            .iter()
+            .any(|f| f.contains("`prime`: `e2` encoded 2")),
+        "{wrong_split:?}"
+    );
+
+    let encoded_refusal = run([e1, e2], [e1, none]);
+    assert!(
+        encoded_refusal
+            .iter()
+            .any(|f| f.contains("`replayed`:") && f.contains("encode")),
+        "{encoded_refusal:?}"
+    );
+}
+
+#[test]
+fn epd_answers_worker_counts_distinct_encoders_per_answer_without_in_turn() {
+    let cell_with = |counts: &str| {
+        crate::cell::parse(&format!(
+            "
+shows: Multi-image answers count each encoder once per answer.
+workers:
+  - {{ name: e1, wire: grpc, role: encode }}
+  - {{ name: e2, wire: grpc, role: encode }}
+  - {{ name: p1, wire: grpc, role: prefill }}
+  - {{ name: d1, wire: grpc, role: decode }}
+script:
+  - send:
+      as: multi
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - {{ type: image_url, image_url: {{ url: \"data:image/png;base64,AA==\" }} }}
+              - {{ type: image_url, image_url: {{ url: \"data:image/png;base64,BB==\" }} }}
+expect:
+  - answers: {{ of: multi, status: 200, worker: {{ {counts}, d1: 2 }} }}
+"
+        ))
+        .unwrap()
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "multi".to_string(),
+            vec![
+                Answer {
+                    encodes: vec!["e1".into(), "e1".into()],
+                    ..answer(200, Some("d1"), 2)
+                },
+                Answer {
+                    encodes: vec!["e2".into(), "e2".into()],
+                    ..answer(200, Some("d1"), 2)
+                },
+            ],
+        )]),
+        ..Seen::default()
+    };
+    assert_eq!(
+        check(&cell_with("e1: 1, e2: 1"), &seen, &|t| t.to_string()),
+        Vec::<String>::new()
+    );
+    let over = check(&cell_with("e1: 2, e2: 2"), &seen, &|t| t.to_string());
+    assert!(
+        over.iter().any(|f| f.contains("`multi`: `e1` encoded 1")),
+        "{over:?}"
+    );
+    assert!(
+        over.iter().any(|f| f.contains("`multi`: `e2` encoded 1")),
+        "{over:?}"
+    );
+}
+
+#[test]
 fn calls_expectation_checks_method_counts_per_worker() {
     let seen = Seen {
         calls: BTreeMap::from([(
