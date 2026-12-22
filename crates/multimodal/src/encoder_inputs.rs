@@ -1018,6 +1018,7 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
 thread_local! {
     static F16_SCALAR_TAIL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BF16_STRIDED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_WORDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cold]
@@ -1076,6 +1077,11 @@ pub(crate) fn bf16_avx2_stats() -> (usize, usize) {
 #[cfg(test)]
 pub(crate) fn bf16_strided_calls() -> usize {
     BF16_STRIDED_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_words_calls() -> usize {
+    BF16_WORDS_CALLS.with(std::cell::Cell::get)
 }
 
 #[inline]
@@ -1162,11 +1168,17 @@ macro_rules! bf16_dispatch {
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
 fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
+    #[cfg(test)]
+    BF16_WORDS_CALLS.with(|c| c.set(c.get() + 1));
     bf16_dispatch!(dst, src);
 }
 
 /// Writes `rows` strided `tile`-float segments from `plane` (`stride` apart, starting at `x0`)
 /// into `dst` as `bfloat16`, entering the multiversioned clone once per call instead of per row.
+///
+/// # Panics
+///
+/// Panics if `dst.len() != rows.len() * tile * 2` or `x0 + tile > stride`.
 #[cfg_attr(
     all(target_arch = "x86_64", not(target_feature = "avx2")),
     multiversion::multiversion(targets("x86_64+avx2"))
@@ -1186,6 +1198,10 @@ pub(crate) fn write_bf16_strided_rows(
         dst.len(),
         rows.len().saturating_mul(run_bytes),
         "bfloat16 strided row destination length mismatch"
+    );
+    assert!(
+        x0.checked_add(tile).is_some_and(|end| end <= stride),
+        "bfloat16 strided row runs past its row"
     );
     if run_bytes == 0 || rows.is_empty() {
         return;
@@ -1984,7 +2000,7 @@ mod tests {
     }
 
     #[test]
-    fn bf16_avx2_kernel_preserves_lane_order_ties_nans_and_all_lengths_0_to_80() {
+    fn bf16_avx2_kernel_matches_scalar_across_lanes_specials_and_lengths_0_to_80() {
         let specials = [
             f32::from_bits(0x0000_0000),
             f32::from_bits(0x8000_0000),
@@ -2099,11 +2115,18 @@ mod tests {
                 .collect();
             let mut got = vec![0x5A_u8; row_count * tile * 2];
             let s0 = bf16_strided_calls();
+            let w0 = bf16_words_calls();
             let (c0, v0) = bf16_avx2_stats();
             write_bf16_strided_rows(&mut got, &plane, w, x0, tile, 3..3 + row_count);
             let s1 = bf16_strided_calls();
+            let w1 = bf16_words_calls();
             let (c1, v1) = bf16_avx2_stats();
             assert_eq!(s1 - s0, 1, "strided entry count at tile={tile}");
+            assert_eq!(
+                w1 - w0,
+                0,
+                "strided rows must not dispatch per row at tile={tile}"
+            );
             assert_eq!(
                 c1 - c0,
                 if active { row_count } else { 0 },
@@ -2137,6 +2160,30 @@ mod tests {
             write_bf16_strided_rows(&mut dst, &plane, 64, 0, 32, 0..4);
         });
         assert!(long.is_err(), "oversized destination slice must panic");
+    }
+
+    #[test]
+    fn bf16_strided_rows_rejects_row_overrun() {
+        let plane = vec![1.0f32; 8];
+        for (stride, x0, tile, dst_len, label) in [
+            (4usize, 3usize, 2usize, 4usize, "two-row overrun"),
+            (4, usize::MAX, 1, 2, "x0+tile overflow"),
+        ] {
+            let err = std::panic::catch_unwind(|| {
+                let mut dst = vec![0u8; dst_len];
+                write_bf16_strided_rows(&mut dst, &plane, stride, x0, tile, 0..1);
+            })
+            .expect_err(label);
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("runs past its row"),
+                "{label}: expected row-overrun panic, got {msg:?}"
+            );
+        }
     }
 
     #[test]

@@ -2364,17 +2364,24 @@ mod tests {
         let p1 = Phi3VisionProcessor::with_config(1);
         let sq = create_test_image(TILE_SIZE, TILE_SIZE, Rgb([10, 20, 30]));
         let s0 = crate::encoder_inputs::bf16_strided_calls();
+        let w0 = crate::encoder_inputs::bf16_words_calls();
         let (c0, v0) = crate::encoder_inputs::bf16_avx2_stats();
         let wire_sq = p1
             .preprocess_wire(&[&sq], EncoderDtype::BFloat16)
             .unwrap()
             .unwrap();
         let s1 = crate::encoder_inputs::bf16_strided_calls();
+        let w1 = crate::encoder_inputs::bf16_words_calls();
         let (c1, v1) = crate::encoder_inputs::bf16_avx2_stats();
         assert_eq!(
             s1 - s0,
             3,
             "unpadded 1x1 image enters strided writer once per plane"
+        );
+        assert_eq!(
+            w1 - w0,
+            1,
+            "unpadded 1x1 image enters write_bf16_words only for the global crop"
         );
         assert_eq!(
             c1 - c0,
@@ -2409,17 +2416,24 @@ mod tests {
         let image_rows = hd_h as usize - white.above - white.below;
         let tiles = ((hd_w as usize / tile) * (hd_h as usize / tile)).min(2);
         let s0 = crate::encoder_inputs::bf16_strided_calls();
+        let w0 = crate::encoder_inputs::bf16_words_calls();
         let (c0, v0) = crate::encoder_inputs::bf16_avx2_stats();
         let wire_wide = p2
             .preprocess_wire(&[&wide], EncoderDtype::BFloat16)
             .unwrap()
             .unwrap();
         let s1 = crate::encoder_inputs::bf16_strided_calls();
+        let w1 = crate::encoder_inputs::bf16_words_calls();
         let (c1, v1) = crate::encoder_inputs::bf16_avx2_stats();
         assert_eq!(
             s1 - s0,
             3 * tiles,
             "white-banded image enters strided writer once per tile plane"
+        );
+        assert_eq!(
+            w1 - w0,
+            1,
+            "white-banded image enters write_bf16_words only for the global crop"
         );
         assert_eq!(
             c1 - c0,
