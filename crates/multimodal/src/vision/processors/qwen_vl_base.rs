@@ -3932,29 +3932,44 @@ mod layout_tests {
         assert!(u8_wire.is_none(), "Uint8 preprocess_wire must return None");
         assert_eq!(u8_calls, 0, "Uint8 must not enter band writer");
 
-        // Dirty-pool test: recycle 0xA5-filled buffers matching wire length and verify complete overwrite.
-        for patch in [14usize, 16usize] {
-            let proc = make_proc(patch, 2, clip_mean, clip_std);
-            let (w, h) = (patch * 4, patch * 2);
-            let img = hashed(w, h);
-            let want = proc
-                .preprocess(&[&img])
-                .unwrap()
-                .encoder_input
-                .write_as(EncoderDtype::BFloat16);
-            buffer_pool::recycle(vec![0xA5u8; want.len()]);
-            let got = proc
-                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
-                .unwrap()
-                .unwrap()
-                .encoder_input
-                .into_bytes_as(EncoderDtype::BFloat16)
-                .unwrap();
-            assert_eq!(
-                got, want,
-                "patch={patch}: dirty pooled wire buffer must be overwritten whole"
-            );
-        }
+        // 224x224 aligns with both 2*14 and 2*16 and produces a 602,112 B wire above SMALLEST.
+        static DIRTY_POOL: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&DIRTY_POOL, || {
+            for patch in [14usize, 16usize] {
+                let proc = make_proc(patch, 2, clip_mean, clip_std);
+                let img = hashed(224, 224);
+                let want = proc
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16);
+                assert!(
+                    want.len() >= buffer_pool::SMALLEST,
+                    "patch={patch}: wire length {} must meet SMALLEST",
+                    want.len()
+                );
+                let mut seeded = buffer_pool::take(want.len());
+                seeded.fill(0xA5);
+                let seeded_ptr = seeded.as_ptr();
+                buffer_pool::recycle(seeded);
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                assert_eq!(
+                    got.as_ptr(),
+                    seeded_ptr,
+                    "patch={patch}: preprocess_wire must reuse the seeded dirty pool buffer"
+                );
+                assert_eq!(
+                    got, want,
+                    "patch={patch}: dirty pooled wire buffer must be overwritten whole"
+                );
+            }
+        });
     }
 
     #[test]
