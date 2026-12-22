@@ -511,3 +511,230 @@ fn default_matches_associated_constants() {
     assert_eq!(from_default.fail_us, from_consts.fail_us);
     assert_eq!(from_default.decay_us, from_consts.decay_us);
 }
+
+#[test]
+fn expired_tpot_not_revived_by_single_token_prefill_sample() {
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+
+    for alpha in [LatencyFeedback::DEFAULT_ALPHA, 1.0] {
+        let scorer = LatencyFeedback::new(alpha, 3_000, 30_000);
+        let init = lease_at(1_000_000, 1_000);
+        let fast = ok_outcome(pool[1].id, Side::Single, 30_000, 120_000, 1_000, 10);
+        let slow_decode = ok_outcome(pool[0].id, Side::Single, 30_000, 300_000, 1_000, 10);
+        for _ in 0..3 {
+            scorer.on_completed(&init, &fast);
+            scorer.on_completed(&init, &slow_decode);
+        }
+        scorer.score(
+            &RequestFacts {
+                now_micros: 1_500_000,
+                ..RequestFacts::default()
+            },
+            &pool,
+            &kept,
+            &mut out,
+        );
+        assert!(
+            out[0] < 0.5,
+            "alpha={alpha}: 3x decode straggler should start penalized, got {}",
+            out[0]
+        );
+
+        scorer.on_completed(&lease_at(39_500_000, 1_000), &fast);
+        scorer.score(
+            &RequestFacts {
+                now_micros: 40_000_000,
+                ..RequestFacts::default()
+            },
+            &pool,
+            &kept,
+            &mut out,
+        );
+        assert_eq!(out, [1.0, 1.0], "alpha={alpha}: straggler should decay");
+
+        let one_tok = ok_outcome(pool[0].id, Side::Single, 30_000, 40_000, 1_000, 1);
+        scorer.on_completed(&lease_at(40_000_000, 1_000), &one_tok);
+        scorer.score(
+            &RequestFacts {
+                now_micros: 40_100_000,
+                ..RequestFacts::default()
+            },
+            &pool,
+            &kept,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [1.0, 1.0],
+            "alpha={alpha}: 1-token prefill sample revived expired TPOT penalty"
+        );
+    }
+
+    let baseline = LatencyFeedback::new(1.0, 3_000, 30_000);
+    let old_fast = ok_outcome(pool[0].id, Side::Single, 30_000, 66_000, 1_000, 10);
+    baseline.on_completed(&lease_at(1_000_000, 1_000), &old_fast);
+    let one_tok = ok_outcome(pool[0].id, Side::Single, 30_000, 40_000, 1_000, 1);
+    let fresh_peer = ok_outcome(pool[1].id, Side::Single, 30_000, 120_000, 1_000, 10);
+    baseline.on_completed(&lease_at(40_000_000, 1_000), &one_tok);
+    baseline.on_completed(&lease_at(40_000_000, 1_000), &fresh_peer);
+    baseline.score(
+        &RequestFacts {
+            now_micros: 40_200_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        [1.0, 1.0],
+        "expired TPOT must be excluded from the baseline median"
+    );
+}
+
+#[test]
+fn recovered_straggler_serving_cached_hits_recovers_within_decay_ms() {
+    let scorer = LatencyFeedback::new(0.25, 3_000, 30_000);
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+
+    let init = lease_at(1_000_000, 1_000);
+    let fast = ok_outcome(pool[1].id, Side::Single, 30_000, 110_000, 1_000, 10);
+    let slow = ok_outcome(pool[0].id, Side::Single, 90_000, 330_000, 1_000, 10);
+    for _ in 0..3 {
+        scorer.on_completed(&init, &fast);
+        scorer.on_completed(&init, &slow);
+    }
+    scorer.score(
+        &RequestFacts {
+            now_micros: 1_500_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
+    assert!(
+        out[0] < 0.5,
+        "3x straggler should start penalized, got {}",
+        out[0]
+    );
+
+    let mut cached_hit = ok_outcome(pool[0].id, Side::Single, 15_000, 95_000, 1_000, 10);
+    cached_hit.tokens_cached = 990;
+    for sec in 2..=31u64 {
+        let lease = lease_at(sec * 1_000_000, 1_000);
+        scorer.on_completed(&lease, &fast);
+        scorer.on_completed(&lease, &cached_hit);
+    }
+    for now in [31_000_000u64, 31_500_000] {
+        scorer.score(
+            &RequestFacts {
+                now_micros: now,
+                ..RequestFacts::default()
+            },
+            &pool,
+            &kept,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [1.0, 1.0],
+            "recovered straggler serving 990/1000 cache hits stayed penalized at now={now}"
+        );
+    }
+}
+
+#[test]
+fn one_token_pd_decode_with_measured_ttft_skips_tpot_fallback() {
+    let scorer = LatencyFeedback::default();
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+
+    let warm_lease = lease_at(1_000_000, 1_000);
+    for c in &pool {
+        let decode = ok_outcome(c.id, Side::Decode, 30_000, 120_000, 1_000, 10);
+        for _ in 0..3 {
+            scorer.on_completed(&warm_lease, &decode);
+        }
+    }
+
+    let one_tok_pd = ok_outcome(pool[0].id, Side::Decode, 120_000, 130_000, 1_000, 1);
+    for _ in 0..3 {
+        scorer.on_completed(&lease_at(1_200_000, 1_000), &one_tok_pd);
+        scorer.score(
+            &RequestFacts {
+                now_micros: 1_500_000,
+                ..RequestFacts::default()
+            },
+            &pool,
+            &kept,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [1.0, 1.0],
+            "1-token PD decode with measured TTFT charged prefill wait as TPOT"
+        );
+    }
+
+    let missing_ttft = LatencyFeedback::default();
+    let slow_no_ttft = ok_outcome(pool[0].id, Side::Decode, 0, 250_000, 1_000, 1);
+    let fast_no_ttft = ok_outcome(pool[1].id, Side::Decode, 0, 10_000, 1_000, 1);
+    missing_ttft.on_completed(&warm_lease, &slow_no_ttft);
+    missing_ttft.on_completed(&warm_lease, &fast_no_ttft);
+    missing_ttft.score(
+        &RequestFacts {
+            now_micros: 1_500_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept,
+        &mut out,
+    );
+    assert_eq!(out[1], 1.0);
+    assert!(
+        out[0] < 0.2,
+        "ttft==0 decode straggler should still be penalized via fallback, got {}",
+        out[0]
+    );
+}
+
+#[test]
+fn two_worker_duration_fallback_ties_with_streaming_peer() {
+    let scorer = LatencyFeedback::default();
+    let pool = [candidate(0), candidate(1)];
+    let kept = [0, 1];
+    let mut out = [0.0f32; 2];
+    let facts = RequestFacts {
+        now_micros: 1_500_000,
+        ..RequestFacts::default()
+    };
+
+    for c in &pool {
+        let stream = ok_outcome(c.id, Side::Single, 45_000, 135_000, 1_000, 10);
+        for _ in 0..3 {
+            scorer.on_completed(&lease_at(1_000_000, 1_000), &stream);
+        }
+    }
+
+    for (tokens_in, tokens_out, dur) in
+        [(1_000, 4, 75_000), (2_000, 4, 105_000), (1_000, 1, 45_000)]
+    {
+        let fallback = ok_outcome(pool[0].id, Side::Single, 0, dur, tokens_in, tokens_out);
+        for _ in 0..5 {
+            scorer.on_completed(&lease_at(1_000_000, tokens_in), &fallback);
+            scorer.score(&facts, &pool, &kept, &mut out);
+            assert_eq!(
+                out,
+                [1.0, 1.0],
+                "2-worker fallback (in={tokens_in}, out={tokens_out}, dur={dur}) broke tie"
+            );
+        }
+    }
+}
