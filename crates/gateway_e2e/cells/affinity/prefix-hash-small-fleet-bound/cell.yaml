@@ -1,0 +1,80 @@
+shows: Under prefix_hash on four workers, an owner holding five requests beside one on each peer keeps its keys, and one holding nine spills every key off to the less loaded peers.
+
+not_under:
+  - file: not-under-unbounded.yaml
+    why: Without bounded_load, worker a keeps the prompts it owns even while holding nine in flight.
+
+workers:
+  # Each worker carries a distinct context length so x-pin holds exact in-flight
+  # counts on each worker. One decode pass every 100 ms keeps 6,000-token open
+  # requests in flight for the cell's whole length.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: c
+    args: [--context-length, "16384", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: d
+    args: [--context-length, "8192", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # Total 8 in flight across 4 workers -> mean with incoming = 2.25.
+  # Relative bound alone is 2.8125, while the swing margin of 4 gives 6.25 >= 5.
+  - send:
+      as: hold-a-five
+      count: 5
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: hold-b
+      count: 1
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: hold-c
+      count: 1
+      open: true
+      headers: { x-pin: c }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: hold-d
+      count: 1
+      open: true
+      headers: { x-pin: d }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: under
+      count: 48
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "Under prompt ${n}: unique prefix hashed across four workers while worker a holds five in flight and each peer holds one." }]
+  # Raise worker a to 9 in flight -> total 12, mean with incoming = 3.25.
+  # Effective margin is min(10, max(4, ceil(2 * sqrt(3.25)))) = 4 -> bound 7.25 < 9.
+  - send:
+      as: hold-a-four-more
+      count: 4
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: over
+      count: 48
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "Over prompt ${n}: unique prefix hashed across four workers while worker a holds nine in flight and each peer holds one." }]
+
+expect:
+  # A worker owns none of 48 distinct prompts on a four-worker ring with a chance
+  # near one in a million ((3/4)^48).
+  - answers:
+      of: under
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 }, c: { min: 1 }, d: { min: 1 } }
+  - answers:
+      of: over
+      status: 200
+      worker: { a: 0, b: { min: 1 }, c: { min: 1 }, d: { min: 1 } }
