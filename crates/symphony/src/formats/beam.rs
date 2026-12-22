@@ -310,4 +310,98 @@ mod tests {
         let message = adapt::chat::message(0, &events).message;
         assert_eq!(message.content.as_deref(), Some("OK<|return|>tail"));
     }
+
+    #[test]
+    fn past_the_end_tokenized_stops_ignore_ordinary_return_text() {
+        use crate::{
+            event::Events,
+            input::{EngineFinish, Input, TokenSpan},
+            parser::Parser,
+        };
+
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        let mut engine = Engine::new(beam(), Declared::default())
+            .past_the_end()
+            .with_stop_token_ids([105, 106]);
+        let mut out = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: prompt,
+                },
+                &mut out,
+            )
+            .expect("prompt");
+
+        let feed_tokens =
+            |engine: &mut Engine, tokens: &[(u32, &str)], out: &mut Events<'static>| {
+                let mut text = String::new();
+                let mut spans = Vec::with_capacity(tokens.len());
+                let mut ids = Vec::with_capacity(tokens.len());
+                for &(id, piece) in tokens {
+                    let start = text.len();
+                    text.push_str(piece);
+                    spans.push(TokenSpan {
+                        token_id: id,
+                        start,
+                        end: text.len(),
+                        continued: false,
+                    });
+                    ids.push(id);
+                }
+                let mut local = Events::new();
+                engine
+                    .feed(
+                        Input::Delta {
+                            token_ids: &ids,
+                            text: &text,
+                            spans: &spans,
+                        },
+                        &mut local,
+                    )
+                    .expect("delta");
+                for event in local.consume() {
+                    out.push(event.into_owned());
+                }
+            };
+
+        feed_tokens(
+            &mut engine,
+            &[
+                (103, "<|channel|>"),
+                (200, "analysis"),
+                (102, "<|message|>"),
+                (201, "<|ret"),
+                (202, "urn|>"),
+                (101, "<|end|>"),
+                (100, "<|start|>"),
+                (203, "assistant"),
+                (103, "<|channel|>"),
+                (204, "final"),
+                (102, "<|message|>"),
+                (205, "OK"),
+                (101, "<|end|>"),
+                (105, "<|return|>"),
+                (206, "tail"),
+            ],
+            &mut out,
+        );
+        let mut end = Events::new();
+        engine
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Length,
+                },
+                &mut end,
+            )
+            .expect("end");
+        for event in end.consume() {
+            out.push(event.into_owned());
+        }
+        let events = out.into_owned().drain();
+        let message = adapt::chat::message(0, &events).message;
+        assert_eq!(message.reasoning_content.as_deref(), Some("<|return|>"));
+        assert_eq!(message.content.as_deref(), Some("OKtail"));
+    }
 }

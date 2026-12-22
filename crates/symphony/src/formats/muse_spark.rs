@@ -873,4 +873,22 @@ mod tests {
             assert_eq!(content(&events), "Sunny.tail", "{end_of_text:?}");
         }
     }
+
+    #[test]
+    fn past_the_end_ignores_quoted_stop_in_json_answer_at_every_split() {
+        let output = " to=user<|message|>{\"x\":\"<|end_of_text|>\"}<|eom|><|end_of_text|>";
+        let expected = "{\"x\":\"<|end_of_text|>\"}";
+        for split in 0..=output.len() {
+            let pieces = [&output[..split], &output[split..]];
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared())
+                    .reads_json_answer()
+                    .past_the_end(),
+                PROMPT,
+                &pieces,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), expected, "split at {split}");
+        }
+    }
 }

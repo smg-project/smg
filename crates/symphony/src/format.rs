@@ -653,6 +653,14 @@ impl Format {
         &self.extra_stop_tokens
     }
 
+    /// All stop tokens declared on the table, both terminal and non-terminal.
+    pub fn all_stop_tokens(&self) -> impl Iterator<Item = &str> {
+        self.stop_tokens
+            .iter()
+            .chain(self.extra_stop_tokens.iter())
+            .map(String::as_str)
+    }
+
     #[must_use]
     pub(crate) fn stops_the_engine_at<'t>(
         mut self,

@@ -87,6 +87,7 @@ impl ResponseProcessor {
         let mut flushed = Delta::default();
         let mut events = Events::new();
         let mut reader = Reader::new(assignment, tools, &mut events)?
+            .with_stop_tokenizer(tokenizer.as_ref())
             .first_call_only(original_request.first_tool_call_only);
         let stopped = reader
             .read_whole(stop_decoder, complete.output_ids(), &mut delta, &mut events)

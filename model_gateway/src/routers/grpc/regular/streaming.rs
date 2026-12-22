@@ -3114,6 +3114,7 @@ impl<'a> ChatStream<'a> {
             Some(reader) => reader,
             None => reader.insert(
                 Reader::new(assignment, tools.clone().unwrap_or_default(), &mut events)?
+                    .with_stop_tokenizer(self.tokenizer.as_ref())
                     .first_call_only(self.spec.first_tool_call_only)
                     .starts_calls_at_name(),
             ),
@@ -3262,6 +3263,7 @@ impl<'a> ChatStream<'a> {
                     self.spec.tools.clone().unwrap_or_default(),
                     &mut events,
                 )?
+                .with_stop_tokenizer(self.tokenizer.as_ref())
                 .first_call_only(self.spec.first_tool_call_only)
                 .starts_calls_at_name(),
             ),

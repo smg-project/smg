@@ -3,7 +3,7 @@
 
 use std::sync::{atomic::AtomicBool, Arc, LazyLock};
 
-use llm_tokenizer::stop::StopSequenceDecoder;
+use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
 use openai_protocol::{
     common::{Tool, ToolChoice},
     profile::ProviderProfile,
@@ -417,6 +417,8 @@ struct Undecided {
 
 pub(crate) struct Reader {
     engine: Engine,
+    format: Arc<Format>,
+    past_the_end: bool,
     table: &'static str,
     tally: Tally,
     last_token: Option<u32>,
@@ -457,6 +459,8 @@ impl Reader {
         }
         let mut reader = Self {
             table: assignment.table(),
+            format: Arc::clone(&assignment.format),
+            past_the_end: assignment.past_the_end,
             engine,
             tally: Tally::new(assignment.past_the_end),
             last_token: None,
@@ -548,6 +552,25 @@ impl Reader {
 
     pub(crate) fn first_call_only(mut self, on: bool) -> Self {
         self.first_call_only = on;
+        self
+    }
+
+    pub(crate) fn with_stop_tokenizer(mut self, tokenizer: &dyn Tokenizer) -> Self {
+        if self.past_the_end {
+            let mut ids: Vec<u32> = tokenizer.eos_token_ids().to_vec();
+            for stop in self.format.all_stop_tokens() {
+                if let Ok(encoding) = tokenizer.encode(stop, false) {
+                    if let [id] = encoding.token_ids() {
+                        if !ids.contains(id) {
+                            ids.push(*id);
+                        }
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                self.engine = self.engine.with_stop_token_ids(ids);
+            }
+        }
         self
     }
 

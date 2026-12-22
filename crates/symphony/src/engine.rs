@@ -65,6 +65,9 @@ pub struct Engine {
     json_answer: bool,
     past_the_end: bool,
     passed_the_stop: bool,
+    tokenized_stops: bool,
+    stop_token_ids: Vec<u32>,
+    stop_byte_end: Option<usize>,
     stop_tail: String,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
@@ -141,6 +144,22 @@ impl Quoted {
             }
         }
     }
+}
+
+fn longest_stop_prefix_suffix(text: &str, stops: &[String]) -> usize {
+    let mut best = 0;
+    for stop in stops {
+        let limit = text.len().min(stop.len().saturating_sub(1));
+        for len in (best + 1..=limit).rev() {
+            if text.as_bytes()[text.len() - len..] == stop.as_bytes()[..len]
+                && text.is_char_boundary(text.len() - len)
+            {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
 }
 
 fn text_event_like<'d>(like: &Event<'_>, text: Cow<'d, str>) -> Event<'d> {
@@ -404,6 +423,9 @@ impl Engine {
             json_answer: false,
             past_the_end: false,
             passed_the_stop: false,
+            tokenized_stops: false,
+            stop_token_ids: Vec::new(),
+            stop_byte_end: None,
             stop_tail: String::new(),
             quoted: Quoted::default(),
             handed: None,
@@ -435,6 +457,13 @@ impl Engine {
     #[must_use]
     pub fn past_the_end(mut self) -> Self {
         self.past_the_end = true;
+        self
+    }
+
+    /// Supplies the ignored stop token IDs so tokenized streams verify stop boundaries by ID.
+    #[must_use]
+    pub fn with_stop_token_ids(mut self, ids: impl IntoIterator<Item = u32>) -> Self {
+        self.stop_token_ids = ids.into_iter().collect();
         self
     }
 
@@ -759,7 +788,10 @@ impl Engine {
     }
 
     fn text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
-        if self.json_answer && self.emits() == Emits::Content && self.in_json() {
+        let track_json = self.json_answer && self.emits() == Emits::Content && self.in_json();
+        let quoted_before =
+            (track_json && !self.format.hands_on_json(self.state)).then_some(self.quoted);
+        if track_json {
             if self.format.hands_on_json(self.state) {
                 self.hold_handed(&text);
             } else {
@@ -770,6 +802,35 @@ impl Engine {
             self.end_stay(out);
             if self.passed_the_stop {
                 out.push_content(self.tokens.text(text));
+            } else if self.tokenized_stops {
+                if let Some(stop_end) = self.stop_byte_end {
+                    let cur = self.tokens.emitted();
+                    if cur >= stop_end {
+                        self.passed_the_stop = true;
+                        out.push_content(self.tokens.text(text));
+                    } else if cur + text.len() <= stop_end {
+                        if cur + text.len() == stop_end {
+                            self.passed_the_stop = true;
+                        }
+                        out.push(Event::Dropped {
+                            text: self.tokens.text(text),
+                            why: DropReason::Wrapper,
+                        });
+                    } else {
+                        let split = stop_end - cur;
+                        out.push(Event::Dropped {
+                            text: self.tokens.text(part(&text, 0..split)),
+                            why: DropReason::Wrapper,
+                        });
+                        self.passed_the_stop = true;
+                        out.push_content(self.tokens.text(part(&text, split..text.len())));
+                    }
+                } else {
+                    out.push(Event::Dropped {
+                        text: self.tokens.text(text),
+                        why: DropReason::Wrapper,
+                    });
+                }
             } else if self.past_the_end {
                 if let Some(end) = self.scan_extra_stop(&text) {
                     out.push(Event::Dropped {
@@ -793,8 +854,16 @@ impl Engine {
             }
             return;
         }
-        if self.past_the_end && !self.passed_the_stop && !self.quoted() {
-            let _ = self.scan_extra_stop(&text);
+        if self.past_the_end
+            && !self.passed_the_stop
+            && !self.tokenized_stops
+            && !self.format.extra_stop_tokens().is_empty()
+        {
+            if let Some(quoted) = quoted_before {
+                self.scan_extra_stop_unquoted(&text, quoted);
+            } else if !self.quoted() {
+                let _ = self.scan_extra_stop(&text);
+            }
         }
         match self.emits() {
             Emits::Content | Emits::Reasoning if self.format.is_trimmed(self.state) => {
@@ -1207,8 +1276,9 @@ impl Engine {
             });
             return;
         }
-        let is_stop =
-            self.past_the_end && self.format.is_stop_token(self.format.terminal_text(index));
+        let is_stop = self.past_the_end
+            && !self.tokenized_stops
+            && self.format.is_stop_token(self.format.terminal_text(index));
         self.terminal_step(index, out);
         if is_stop {
             self.passed_the_stop = true;
@@ -1262,67 +1332,69 @@ impl Engine {
         self.take_row(index, next, None, out);
     }
 
+    fn scan_extra_stop_unquoted(&mut self, text: &str, mut quoted: Quoted) {
+        let mut run_start = (!quoted.in_string).then_some(0);
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            if quoted.in_string {
+                if quoted.escaped {
+                    quoted.escaped = false;
+                } else if byte == b'\\' {
+                    quoted.escaped = true;
+                } else if byte == b'"' {
+                    quoted.in_string = false;
+                    run_start = Some(i + 1);
+                }
+            } else if byte == b'"' {
+                if let Some(start) = run_start.take() {
+                    if start < i && self.scan_extra_stop(&text[start..i]).is_some() {
+                        return;
+                    }
+                }
+                self.stop_tail.clear();
+                quoted.in_string = true;
+            }
+        }
+        if let Some(start) = run_start {
+            if start < text.len() {
+                let _ = self.scan_extra_stop(&text[start..]);
+            }
+        }
+    }
+
     fn scan_extra_stop(&mut self, text: &str) -> Option<usize> {
         let stops = self.format.extra_stop_tokens();
         if stops.is_empty() || text.is_empty() {
             return None;
         }
-        let max_len = stops.iter().map(String::len).max().unwrap_or(0);
-        let tail_len = self.stop_tail.len();
-        let mut earliest: Option<usize> = None;
-
-        if tail_len > 0 {
-            let mut prefix_end = text.len().min(max_len.saturating_sub(1));
-            while prefix_end < text.len() && !text.is_char_boundary(prefix_end) {
-                prefix_end += 1;
+        if self.stop_tail.is_empty() {
+            if let Some(end) = stops
+                .iter()
+                .filter_map(|stop| Some(text.find(stop.as_str())? + stop.len()))
+                .min()
+            {
+                self.passed_the_stop = true;
+                return Some(end);
             }
-            let mut combined = String::with_capacity(tail_len + prefix_end);
-            combined.push_str(&self.stop_tail);
-            combined.push_str(&text[..prefix_end]);
-            for stop in stops {
-                if let Some(pos) = combined.find(stop.as_str()) {
-                    let end = pos + stop.len();
-                    if end > tail_len {
-                        let in_text = end - tail_len;
-                        earliest = Some(earliest.map_or(in_text, |cur| cur.min(in_text)));
-                    }
-                }
+            let keep = longest_stop_prefix_suffix(text, stops);
+            if keep > 0 {
+                self.stop_tail.push_str(&text[text.len() - keep..]);
             }
+            return None;
         }
-
-        for stop in stops {
-            if let Some(pos) = text.find(stop.as_str()) {
-                let end = pos + stop.len();
-                earliest = Some(earliest.map_or(end, |cur| cur.min(end)));
-            }
-        }
-
-        if let Some(end) = earliest {
+        let before = self.stop_tail.len();
+        self.stop_tail.push_str(text);
+        if let Some(end) = stops
+            .iter()
+            .filter_map(|stop| Some(self.stop_tail.find(stop.as_str())? + stop.len()))
+            .min()
+        {
             self.passed_the_stop = true;
             self.stop_tail.clear();
-            return Some(end);
+            return Some(end - before);
         }
-
-        let keep = max_len.saturating_sub(1);
-        if keep > 0 {
-            if text.len() >= keep {
-                let mut start = text.len() - keep;
-                while start < text.len() && !text.is_char_boundary(start) {
-                    start += 1;
-                }
-                self.stop_tail.clear();
-                self.stop_tail.push_str(&text[start..]);
-            } else {
-                self.stop_tail.push_str(text);
-                if self.stop_tail.len() > keep {
-                    let mut start = self.stop_tail.len() - keep;
-                    while start < self.stop_tail.len() && !self.stop_tail.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    self.stop_tail.drain(..start);
-                }
-            }
-        }
+        let keep = longest_stop_prefix_suffix(&self.stop_tail, stops);
+        let cut = self.stop_tail.len() - keep;
+        self.stop_tail.drain(..cut);
         None
     }
 
@@ -1738,7 +1810,19 @@ impl Parser for Engine {
                     return Err(ParseError::Lifecycle("delta after end".to_string()));
                 }
                 self.stage = Stage::Streaming;
+                let delta_start = self.tokens.received();
                 self.tokens.note(text, spans);
+                if self.past_the_end && !self.stop_token_ids.is_empty() && !spans.is_empty() {
+                    self.tokenized_stops = true;
+                    if self.stop_byte_end.is_none() {
+                        for span in spans {
+                            if !span.continued && self.stop_token_ids.contains(&span.token_id) {
+                                self.stop_byte_end = Some(delta_start + span.end);
+                                break;
+                            }
+                        }
+                    }
+                }
                 // A delta that is text whole, with no header pending, is taken as the one piece
                 // the scan would make of it, without the scan and the piece.
                 if self.pending.is_none() && self.scanner.reads_as_text(text) {
