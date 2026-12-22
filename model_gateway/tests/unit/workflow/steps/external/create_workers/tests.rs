@@ -74,6 +74,9 @@ async fn create_external_workers_step_carries_configured_and_url_providers() {
             Some(ProviderType::XAI),
         ),
         ("https://api.x.ai", None, Some(ProviderType::XAI)),
+        ("https://x.ai", None, Some(ProviderType::XAI)),
+        ("https://api.box.ai", None, None),
+        ("https://helix.ai", None, None),
         ("api.openai.com", None, Some(ProviderType::OpenAI)),
         ("http://internal-proxy:8000", None, None),
     ];
@@ -112,4 +115,85 @@ async fn create_external_workers_step_carries_configured_and_url_providers() {
             "unexpected default_provider for {url}"
         );
     }
+}
+
+#[tokio::test]
+async fn create_external_workers_step_preserves_configured_models_when_discovery_is_empty() {
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
+    use smg_worker::jobs::WorkerJobAsker;
+    use wfaas::WorkflowInstanceId;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        routers::common::snapshot::WorkerRegistry,
+        workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data},
+    };
+
+    let run = |spec: WorkerSpec, discovered: Vec<ModelCard>| async move {
+        let app_ctx =
+            app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+        let mut data = create_worker_workflow_data(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            app_ctx,
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::External);
+        data.model_cards = discovered;
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateExternalWorkersStep
+                .execute(&mut ctx)
+                .await
+                .expect("create external worker"),
+            StepResult::Success
+        );
+        Arc::clone(&ctx.data.actual_workers.as_ref().expect("workers")[0])
+    };
+
+    let mut configured = WorkerSpec::new("http://internal-proxy:8000");
+    configured.runtime_type = RuntimeType::External;
+    configured.provider = Some(ProviderType::XAI);
+    configured.models = vec![
+        ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI),
+        ModelCard::new("grok-3"),
+    ]
+    .into();
+    let kept = run(configured.clone(), vec![]).await;
+    assert!(
+        !kept.metadata().is_wildcard(),
+        "configured cards must survive skipped discovery"
+    );
+    assert_eq!(
+        kept.metadata().model_ids().collect::<Vec<_>>(),
+        ["gpt-4o", "grok-3"]
+    );
+    assert_eq!(
+        kept.effective_provider_for_model("gpt-4o"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        kept.effective_provider_for_model("grok-3"),
+        Some(ProviderType::XAI)
+    );
+
+    let mut empty = WorkerSpec::new("http://internal-proxy:8000");
+    empty.runtime_type = RuntimeType::External;
+    empty.provider = Some(ProviderType::XAI);
+    let wildcard = run(empty, vec![]).await;
+    assert!(
+        wildcard.metadata().is_wildcard(),
+        "worker becomes wildcard only when neither discovery nor config lists models"
+    );
+
+    let discovered = run(
+        configured,
+        vec![ModelCard::new("discovered-only").with_provider(ProviderType::XAI)],
+    )
+    .await;
+    assert_eq!(
+        discovered.metadata().model_ids().collect::<Vec<_>>(),
+        ["discovered-only"]
+    );
 }

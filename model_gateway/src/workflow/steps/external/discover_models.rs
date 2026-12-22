@@ -2,7 +2,11 @@ use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
-use openai_protocol::{model_card::ModelCard, model_type::ModelType, worker::ProviderType};
+use openai_protocol::{
+    model_card::ModelCard,
+    model_type::ModelType,
+    worker::{is_gpt_oss_model, ProviderType},
+};
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
@@ -163,16 +167,18 @@ fn is_passthrough_segment(seg: &str) -> bool {
             .strip_prefix(['-', '_'])
             .and_then(|s| s.as_bytes().first())
             .is_some_and(u8::is_ascii_digit),
-        _ => [
-            "gpt-oss",
-            "meta-llama",
-            "open-mistral",
-            "open-mixtral",
-            "seed-oss",
-            "z-ai",
-        ]
-        .iter()
-        .any(|prefix| has_prefix_boundary(seg, prefix)),
+        _ => {
+            is_gpt_oss_model(seg)
+                || [
+                    "meta-llama",
+                    "open-mistral",
+                    "open-mixtral",
+                    "seed-oss",
+                    "z-ai",
+                ]
+                .iter()
+                .any(|prefix| has_prefix_boundary(seg, prefix))
+        }
     }
 }
 
@@ -184,10 +190,7 @@ pub(crate) fn is_known_passthrough_model(id: &str) -> bool {
 pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
     let id_lower = id.to_lowercase();
 
-    if (id_lower.starts_with("gpt")
-        && !id_lower
-            .split(['/', ':'])
-            .any(|seg| has_prefix_boundary(seg, "gpt-oss")))
+    if (id_lower.starts_with("gpt") && !is_gpt_oss_model(&id_lower))
         || id_lower.starts_with("o1")
         || id_lower.starts_with("o3")
         || id_lower.starts_with("dall-e")

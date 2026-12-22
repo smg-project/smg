@@ -379,13 +379,13 @@ impl ProviderType {
     pub fn from_url(url: &str) -> Option<Self> {
         let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
 
-        if host.ends_with("openai.com") {
+        if host_matches_domain(&host, "openai.com") {
             Some(Self::OpenAI)
-        } else if host.ends_with("x.ai") {
+        } else if host_matches_domain(&host, "x.ai") {
             Some(Self::XAI)
-        } else if host.ends_with("anthropic.com") {
+        } else if host_matches_domain(&host, "anthropic.com") {
             Some(Self::Anthropic)
-        } else if host.ends_with("googleapis.com") {
+        } else if host_matches_domain(&host, "googleapis.com") {
             Some(Self::Gemini)
         } else {
             None
@@ -430,13 +430,24 @@ impl ProviderType {
     }
 }
 
-fn is_gpt_oss_model(model_lower: &str) -> bool {
-    model_lower.split(['/', ':']).any(|seg| {
-        seg.strip_prefix("gpt-oss").is_some_and(|rest| {
-            rest.as_bytes()
-                .first()
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|subdomain| !subdomain.is_empty())
+}
+
+/// True when any `/` or `:` segment starts with `gpt-oss` at a token boundary.
+pub fn is_gpt_oss_model(model: &str) -> bool {
+    model.split(['/', ':']).any(|seg| {
+        let bytes = seg.as_bytes();
+        bytes.len() >= 7
+            && bytes[..7].eq_ignore_ascii_case(b"gpt-oss")
+            && bytes
+                .get(7)
                 .is_none_or(|b| matches!(b, b'-' | b'_' | b'.' | b'0'..=b'9'))
-        })
     })
 }
 
@@ -3907,6 +3918,10 @@ mod provider_type_tests {
                 "expected None for {passthrough}"
             );
         }
+        assert!(is_gpt_oss_model("GPT-OSS-20B"));
+        assert!(is_gpt_oss_model("openai/gpt-oss_20b"));
+        assert!(!is_gpt_oss_model("gpt-ossified"));
+        assert!(!is_gpt_oss_model("gpt-4o"));
 
         for (model, expected) in [
             ("gpt-4o", ProviderType::OpenAI),
@@ -3922,6 +3937,51 @@ mod provider_type_tests {
                 ProviderType::from_model_name(model),
                 Some(expected),
                 "unexpected provider for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_url_requires_exact_or_dot_delimited_provider_domains() {
+        for unrelated in [
+            "https://api.box.ai",
+            "https://api.box.ai/v1",
+            "https://helix.ai",
+            "https://notopenai.com",
+            "https://myanthropic.com",
+            "https://evilgoogleapis.com",
+            "https://x.ai.example.com",
+            "https://.x.ai",
+            "http://internal-proxy:8000",
+        ] {
+            assert_eq!(
+                ProviderType::from_url(unrelated),
+                None,
+                "expected None for {unrelated}"
+            );
+        }
+
+        for (url, expected) in [
+            ("https://x.ai", ProviderType::XAI),
+            ("https://api.x.ai", ProviderType::XAI),
+            ("https://api.x.ai/v1", ProviderType::XAI),
+            ("https://us.api.x.ai", ProviderType::XAI),
+            ("https://API.X.AI", ProviderType::XAI),
+            ("https://api.x.ai.", ProviderType::XAI),
+            ("https://openai.com", ProviderType::OpenAI),
+            ("https://api.openai.com", ProviderType::OpenAI),
+            ("https://anthropic.com", ProviderType::Anthropic),
+            ("https://api.anthropic.com", ProviderType::Anthropic),
+            ("https://googleapis.com", ProviderType::Gemini),
+            (
+                "https://generativelanguage.googleapis.com",
+                ProviderType::Gemini,
+            ),
+        ] {
+            assert_eq!(
+                ProviderType::from_url(url),
+                Some(expected),
+                "unexpected provider for {url}"
             );
         }
     }

@@ -974,6 +974,171 @@ async fn registered_xai_proxy_keeps_xai_transform_for_refreshed_qwen_model() {
     );
 }
 
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn keyless_xai_proxy_preserves_configured_openai_card_and_responses_item_reference_id() {
+    use std::sync::OnceLock;
+
+    use axum::{routing::post, Json, Router};
+    use openai_protocol::worker::WorkerSpec;
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_external_router::{
+        openai::OpenAIRouter, openai_bridge::FormatRegistry, realtime::RealtimeRegistry,
+    };
+    use smg_mcp::{McpConfig, McpOrchestrator};
+    use smg_worker::jobs::WorkerJobAsker;
+    use tokio::net::TcpListener;
+    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        workflow::{
+            data::WorkerRegistrationMode,
+            steps::{
+                create_worker_workflow_data, ActivateWorkersStep, ClassifyWorkerTypeStep,
+                CreateExternalWorkersStep, DiscoverModelsStep, RegisterWorkersStep,
+            },
+        },
+    };
+
+    let received_responses = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let responses_for_route = Arc::clone(&received_responses);
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let received = Arc::clone(&responses_for_route);
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_owned();
+                received.lock().expect("responses lock").push(body);
+                Json(json!({
+                    "id": "resp_test",
+                    "object": "response",
+                    "status": "completed",
+                    "model": model,
+                    "output": []
+                }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub upstream");
+    let addr = listener.local_addr().expect("stub upstream addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only stub upstream aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+
+    let url = format!("http://{addr}");
+    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    let spec: WorkerSpec = serde_json::from_value(json!({
+        "url": url,
+        "runtime_type": "external",
+        "provider": "xai",
+        "models": [{"id": "gpt-4o", "provider": "openai"}],
+    }))
+    .expect("keyless xai proxy spec");
+    let data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app_ctx),
+        WorkerJobAsker::Api,
+    );
+    let mut workflow_ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+    assert_eq!(
+        ClassifyWorkerTypeStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("classify"),
+        StepResult::Success
+    );
+    assert_eq!(
+        DiscoverModelsStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("discover"),
+        StepResult::Success
+    );
+    assert_eq!(
+        CreateExternalWorkersStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("create"),
+        StepResult::Success
+    );
+    assert_eq!(
+        RegisterWorkersStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("register"),
+        StepResult::Success
+    );
+    assert_eq!(
+        ActivateWorkersStep
+            .execute(&mut workflow_ctx)
+            .await
+            .expect("activate"),
+        StepResult::Success
+    );
+
+    let worker = app_ctx
+        .worker_registry
+        .get_by_url(&url)
+        .expect("registered keyless xai proxy");
+    assert_eq!(
+        worker.effective_provider_for_model("gpt-4o"),
+        Some(ProviderType::OpenAI),
+        "configured gpt-4o OpenAI card must override xAI worker default"
+    );
+
+    let mcp = McpOrchestrator::new(McpConfig::default())
+        .await
+        .expect("mcp orchestrator");
+    let ctx = ExternalContext {
+        request_timeout: Duration::from_secs(5),
+        retry: RetryConfig::default(),
+        workers: GatewayWorkers::source(Arc::clone(&app_ctx.worker_registry)),
+        mcp: Arc::new(OnceLock::from(Arc::new(mcp))),
+        mcp_formats: FormatRegistry::new(),
+        responses: Arc::new(MemoryResponseStorage::new()),
+        conversations: Arc::new(MemoryConversationStorage::new()),
+        conversation_items: Arc::new(MemoryConversationItemStorage::new()),
+        realtime: Arc::new(RealtimeRegistry::new()),
+        webrtc_bind_addr: None,
+        webrtc_stun_server: None,
+    };
+    let router = OpenAIRouter::new(&ctx).await.expect("build OpenAIRouter");
+    let tenant_meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+    let req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-4o",
+        "input": [{"type": "item_reference", "id": "msg_ref_123"}]
+    }))
+    .expect("responses request");
+
+    let resp = router
+        .route_responses(None, &tenant_meta, req, "gpt-4o")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    server.abort();
+
+    let responses = received_responses.lock().expect("responses lock");
+    assert_eq!(responses.len(), 1);
+    let body = &responses[0];
+    assert_eq!(body["input"][0]["type"], "item_reference");
+    assert_eq!(
+        body["input"][0]["id"], "msg_ref_123",
+        "OpenAI card must preserve item_reference.id instead of applying XAIProvider: {body}"
+    );
+}
+
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn external_router_fails_closed_when_inference_pool_scope_is_present() {
