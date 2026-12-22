@@ -1,5 +1,6 @@
 //! Parameters named by an attribute, written from the table's own tags in the family's spelling
-//! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's.
+//! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's. A strict DSML tool's arguments are its
+//! schema in xgrammar's DeepSeek style.
 
 use std::sync::Arc;
 
@@ -105,9 +106,14 @@ fn string_attribute_calls(
     let invokes = tools
         .iter()
         .map(|tool| {
+            let arguments = if tool.function.strict == Some(true) {
+                markers.arguments_in_style(tool, schema_style(tags))
+            } else {
+                Grammar::Star(Box::new(parameter.clone()))
+            };
             Tag::new(
                 format!("{}{}\">\n", markers.call_open, tool.function.name),
-                Grammar::Star(Box::new(parameter.clone())),
+                arguments,
                 format!("{}\n", markers.call_close),
             )
         })
@@ -117,6 +123,16 @@ fn string_attribute_calls(
         count.separated(invokes),
         Grammar::ConstString(count.end(block.close)),
     ]))
+}
+
+/// The xgrammar style that writes a schema's properties in `tags`: DeepSeek V4.1 puts a space after
+/// the DSML token, V4 and V3.2 do not.
+fn schema_style(tags: &Tags) -> &'static str {
+    if tags.parameter_open == Tags::DSML.parameter_open {
+        "deepseek_v4_1_xml"
+    } else {
+        "deepseek_xml"
+    }
 }
 
 /// What ends a value: its own closing tag, and the terminals the table has a row for out of the

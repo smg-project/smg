@@ -1,13 +1,11 @@
 //! Keyed arguments written from the table's own tags, for the spellings the engines' `glm_xml`
 //! style does not write; GLM 4.7's and IQuest's compact spelling keeps that style.
 
-use std::sync::Arc;
-
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use super::{calls, CallMarkers, Count, Grammar, Tag, WayIn};
-use crate::{format::Whitespace, tagged::keyed::Tags};
+use crate::tagged::keyed::Tags;
 
 pub(super) fn calls(
     markers: &CallMarkers<'_>,
@@ -43,29 +41,17 @@ pub(super) fn calls(
     })
 }
 
-/// The `glm_xml` style ends a value at `</arg_value>` alone, so the schema excludes the call exits,
-/// which the engine takes wherever they stand inside a call.
 pub(super) fn compact_calls(
     markers: &CallMarkers<'_>,
     tools: &[&Tool],
     count: Count<'_>,
 ) -> Grammar {
-    let excludes: Vec<String> = markers
-        .call_exits
-        .iter()
-        .map(|exit| exit.to_string())
-        .collect();
     let tags = tools
         .iter()
         .map(|tool| {
             Tag::new(
                 format!("{}{}", markers.call_open, tool.function.name),
-                Grammar::JsonSchema {
-                    schema: Arc::new(tool.function.parameters_schema().clone()),
-                    style: Some("glm_xml".to_string()),
-                    excludes: excludes.clone(),
-                    whitespace: Whitespace::Free,
-                },
+                markers.arguments_in_style(tool, "glm_xml"),
                 markers.call_close,
             )
         })
