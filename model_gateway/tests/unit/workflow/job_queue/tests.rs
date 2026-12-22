@@ -1598,6 +1598,18 @@ fn a_claimed_submissions_pending_write_leaves_another_jobs_entry_alone() {
     QueueTest::write_pending(&map, url, "RefreshWorkerLabels", true);
     assert_eq!(map.get(url).unwrap().job_type, "AddWorker");
     QueueTest::write_pending(&map, url, "RefreshWorkerLabels", false);
+    assert_eq!(map.get(url).unwrap().job_type, "AddWorker");
+    map.insert(url.to_string(), JobStatus::processing("AddWorker", url));
+    QueueTest::write_pending(&map, url, "RefreshWorkerLabels", false);
+    assert_eq!(map.get(url).unwrap().job_type, "AddWorker");
+    map.insert(
+        url.to_string(),
+        JobStatus::failed("AddWorker", url, "boom".to_string()),
+    );
+    QueueTest::write_pending(&map, url, "RefreshWorkerLabels", false);
+    assert_eq!(map.get(url).unwrap().job_type, "RefreshWorkerLabels");
+    map.insert(url.to_string(), JobStatus::pending("RemoveWorker", url));
+    QueueTest::write_pending(&map, url, "RefreshWorkerLabels", false);
     assert_eq!(map.get(url).unwrap().job_type, "RefreshWorkerLabels");
     map.remove(url);
     QueueTest::write_pending(&map, url, "RefreshWorkerLabels", true);
@@ -1770,7 +1782,7 @@ async fn a_kept_job_runs_at_the_dispatcher_completion_of_its_holder() {
     let context = create_test_app_context();
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
     let url = "http://w:8001";
-    QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
+    QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
     let kept = Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),

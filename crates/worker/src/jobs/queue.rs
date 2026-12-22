@@ -109,6 +109,7 @@ pub struct JobQueue<H: JobHost> {
 struct Queued<J> {
     job: J,
     waiter: Option<u64>,
+    owns_status: bool,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -606,9 +607,13 @@ impl<H: JobHost> JobQueue<H> {
         if let Some(claim) = claim.as_mut() {
             claim.held = true;
         }
-        Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
+        let owns_status = Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
-        permit.send(Queued { job, waiter });
+        permit.send(Queued {
+            job,
+            waiter,
+            owns_status,
+        });
 
         let (queue_depth, available_permits) = self.get_load_info();
         debug!(
@@ -706,6 +711,19 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
+    /// Drops the cancel mark and all holder counts for an abandoned id.
+    pub fn retire_cancel_mark(&self, id: &WorkerId) {
+        match self.mark_holders.entry(id.clone()) {
+            Entry::Occupied(count) => {
+                self.cancelled_before_start.remove(id);
+                count.remove();
+            }
+            Entry::Vacant(_) => {
+                self.cancelled_before_start.remove(id);
+            }
+        }
+    }
+
     async fn process_job(
         queued: Queued<H::Job>,
         host: Weak<H>,
@@ -715,17 +733,23 @@ impl<H: JobHost> JobQueue<H> {
         cancelled_before_start: Arc<DashSet<WorkerId>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
-        let Queued { job, waiter } = queued;
+        let Queued {
+            job,
+            waiter,
+            owns_status,
+        } = queued;
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
         let start = std::time::Instant::now();
 
-        Self::record_own_status(
-            &status_map,
-            &worker_url,
-            job_type,
-            Some(JobStatus::processing(job_type, &worker_url)),
-        );
+        if owns_status {
+            Self::record_own_status(
+                &status_map,
+                &worker_url,
+                job_type,
+                Some(JobStatus::processing(job_type, &worker_url)),
+            );
+        }
 
         debug!(
             asker = job.asker().map(field::debug),
@@ -764,7 +788,22 @@ impl<H: JobHost> JobQueue<H> {
                 if result.is_err() {
                     host.failed_with_id(&job, own_id.as_ref());
                 }
-                Self::record_job_completion(job_type, &worker_url, duration, &result, &status_map);
+                if owns_status {
+                    Self::record_job_completion(
+                        job_type,
+                        &worker_url,
+                        duration,
+                        &result,
+                        &status_map,
+                    );
+                } else if let Err(error) = &result {
+                    warn!(
+                        "Failed job: type={}, worker={}, error={}",
+                        job_type,
+                        H::Job::shown_key(job_type, &worker_url),
+                        error
+                    );
+                }
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
@@ -780,10 +819,12 @@ impl<H: JobHost> JobQueue<H> {
             }
             None => {
                 let error_msg = format!("{} dropped", H::NAME);
-                status_map.insert(
-                    worker_url.clone(),
-                    JobStatus::failed(job_type, &worker_url, error_msg.clone()),
-                );
+                if owns_status {
+                    status_map.insert(
+                        worker_url.clone(),
+                        JobStatus::failed(job_type, &worker_url, error_msg.clone()),
+                    );
+                }
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(
                     "{} dropped, cannot process job: type={}, worker={}",
@@ -862,7 +903,7 @@ impl<H: JobHost> JobQueue<H> {
         url: &str,
         job_type: &'static str,
         own_only: bool,
-    ) {
+    ) -> bool {
         if own_only {
             Self::record_own_status(
                 status_map,
@@ -870,8 +911,20 @@ impl<H: JobHost> JobQueue<H> {
                 job_type,
                 Some(JobStatus::pending(job_type, url)),
             );
+            true
         } else {
-            status_map.insert(url.to_string(), JobStatus::pending(job_type, url));
+            match status_map.entry(url.to_string()) {
+                Entry::Occupied(entry)
+                    if entry.get().job_type == H::Job::REGISTRATION_TYPE
+                        && matches!(entry.get().status.as_str(), "pending" | "processing") =>
+                {
+                    false
+                }
+                entry => {
+                    entry.insert(JobStatus::pending(job_type, url));
+                    true
+                }
+            }
         }
     }
 

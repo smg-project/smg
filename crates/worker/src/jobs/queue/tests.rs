@@ -304,6 +304,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     held.send(Queued {
         job: Work::Other("last"),
         waiter: None,
+        owns_status: true,
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -880,4 +881,67 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         vec![Some(old_id), Some(retry_id)],
         "both process_job and run_kept must forward the start mark_id to failed_with_id"
     );
+}
+
+#[tokio::test]
+async fn retire_cancel_mark_clears_mark_and_all_holders_for_abandoned_id() {
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let abandoned = WorkerId::new();
+    let other = WorkerId::new();
+
+    queue.set_cancel_mark(&abandoned);
+    queue.set_cancel_mark(&abandoned);
+    queue.set_cancel_mark(&other);
+    assert_eq!(queue.mark_holders.get(&abandoned).map(|c| *c), Some(2));
+    assert!(queue.cancelled_before_start.contains(&abandoned));
+
+    queue.retire_cancel_mark(&abandoned);
+    assert!(!queue.cancelled_before_start.contains(&abandoned));
+    assert!(!queue.mark_holders.contains_key(&abandoned));
+    assert!(queue.cancelled_before_start.contains(&other));
+    assert_eq!(queue.mark_holders.get(&other).map(|c| *c), Some(1));
+
+    queue.clear_cancel_mark(&abandoned);
+    queue.retire_cancel_mark(&abandoned);
+    assert!(queue.cancelled_before_start.contains(&other));
+    assert_eq!(queue.mark_holders.get(&other).map(|c| *c), Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_submit_leaves_in_flight_registration_claim_intact_through_completion() {
+    for (fail, job) in [
+        (false, Work::Removal("late-non-reg")),
+        (true, Work::Other("late-same-type")),
+    ] {
+        let ScriptQueue {
+            host: _host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::new(fail);
+        let registration = Work::Other("parked-registration");
+        assert!(queue.claim_if_idle(&registration));
+        let key = registration.key();
+
+        release.send(()).unwrap();
+        let outcome = queue.submit_and_wait(job, Duration::from_secs(1)).await;
+        let _ = next(&mut started).await;
+        if fail {
+            assert_eq!(
+                outcome,
+                Err(JobOutcomeError::Failed("job refused".to_string()))
+            );
+        } else {
+            assert_eq!(outcome, Ok("job done".to_string()));
+        }
+
+        let status = queue
+            .get_status(key)
+            .expect("registration claim survives plain submit execution");
+        assert_eq!(
+            (status.job_type.as_str(), status.status.as_str()),
+            (Work::REGISTRATION_TYPE, "pending"),
+            "plain submit (fail={fail}) must not overwrite or clear an active registration claim"
+        );
+    }
 }

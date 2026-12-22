@@ -603,18 +603,25 @@ impl IntoResponse for GetWorkerResponse {
     }
 }
 
-/// Releases a URL's reservation on drop unless disarmed after the queue accepts the job.
+/// Releases an abandoned reservation and its cancel mark on drop unless disarmed.
 struct ReservationGuard<'a> {
     registry: &'a WorkerRegistry,
+    queue: &'a JobQueue,
     url: &'a str,
     worker_id: &'a WorkerId,
     armed: bool,
 }
 
 impl<'a> ReservationGuard<'a> {
-    fn new(registry: &'a WorkerRegistry, url: &'a str, worker_id: &'a WorkerId) -> Self {
+    fn new(
+        registry: &'a WorkerRegistry,
+        queue: &'a JobQueue,
+        url: &'a str,
+        worker_id: &'a WorkerId,
+    ) -> Self {
         Self {
             registry,
+            queue,
             url,
             worker_id,
             armed: true,
@@ -631,6 +638,7 @@ impl Drop for ReservationGuard<'_> {
         if self.armed {
             self.registry
                 .release_reservation_if_id(self.url, self.worker_id);
+            self.queue.retire_cancel_mark(self.worker_id);
         }
     }
 }
@@ -762,7 +770,7 @@ impl WorkerService {
         let submitted = {
             let submission = pin!(queue.submit_claimed(job));
             let mut reservation =
-                ReservationGuard::new(&self.worker_registry, &worker_url, &worker_id);
+                ReservationGuard::new(&self.worker_registry, queue, &worker_url, &worker_id);
             let submitted = submission.await;
             if submitted.is_ok() {
                 reservation.disarm();

@@ -53,6 +53,10 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         queue.kept.get(url).is_some_and(|slots| !slots.is_empty())
     }
 
+    pub fn mark_holders(queue: &JobQueue<H>) -> &DashMap<WorkerId, usize> {
+        &queue.mark_holders
+    }
+
     pub async fn reserve_slot(queue: &JobQueue<H>) -> Option<impl Sized + '_> {
         queue.tx.reserve().await.ok()
     }

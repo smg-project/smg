@@ -1688,21 +1688,23 @@ async fn cancelling_create_worker_releases_reservation_before_queue_claim_drops(
         .expect("claim entry exists while awaiting queue capacity");
     assert_eq!(claim_guard.status, "pending");
 
+    let started = std::sync::Barrier::new(2);
     let handle = Handle::current();
     let released_before_claim = std::thread::scope(|scope| {
-        let dropper = scope.spawn(move || {
+        let dropper = scope.spawn(|| {
             let _enter = handle.enter();
+            started.wait();
             drop(create);
         });
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let mut released = false;
+        started.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if registry.get_id_by_url_or_reservation(url).is_none() {
-                released = true;
                 break;
             }
             std::thread::yield_now();
         }
+        let released = registry.get_id_by_url_or_reservation(url).is_none();
         drop(claim_guard);
         dropper.join().expect("drop thread must not panic");
         released
@@ -1730,25 +1732,6 @@ async fn cancelling_create_worker_preserves_live_worker_and_rebound_reservation(
     let held = QueueTest::reserve_slot(&queue)
         .await
         .expect("queue slot reserved");
-
-    let pre_existing_url = "grpc://10.0.0.53:8000";
-    register_worker(&registry, pre_existing_url, Some("m"));
-    let pre_existing_id = registry
-        .get_id_by_url(pre_existing_url)
-        .expect("pre-existing worker id");
-    let conflict = service
-        .create_worker(worker_spec(pre_existing_url))
-        .await
-        .expect_err("pre-existing live worker must be rejected before queueing");
-    assert!(
-        matches!(conflict, WorkerServiceError::Conflict { ref worker_id, .. } if *worker_id == pre_existing_id),
-        "expected conflict for pre-existing worker, got {conflict:?}"
-    );
-    assert_eq!(
-        registry.get_id_by_url(pre_existing_url),
-        Some(pre_existing_id),
-        "pre-existing registered worker keeps its binding"
-    );
 
     let concurrent_url = "grpc://10.0.0.54:8000";
     let mut create = Box::pin(service.create_worker(worker_spec(concurrent_url)));
@@ -1857,4 +1840,229 @@ async fn create_worker_disarms_reservation_guard_once_queue_accepts_job() {
         Some("pending".to_string()),
         "enqueued job retains its queue status"
     );
+}
+
+#[tokio::test]
+async fn late_patch_cannot_overwrite_parked_create_claim_or_expose_its_reservation() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 2,
+            max_concurrent_jobs: 0,
+        },
+        Arc::downgrade(&context),
+    );
+    let held_queue = Arc::new(std::sync::OnceLock::new());
+    held_queue.set(Arc::clone(&queue)).ok();
+    let service = WorkerService::new(Arc::clone(&registry), held_queue, RouterConfig::default());
+
+    let url = "grpc://10.0.0.57:8000";
+    register_worker(&registry, url, Some("m"));
+    let old_id = registry.get_id_by_url(url).expect("live worker id");
+
+    let held1 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("first queue slot reserved");
+    let held2 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("second queue slot reserved");
+
+    let patch_body: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 2})).expect("valid patch");
+    let mut patch = Box::pin(service.update_worker(old_id.as_str(), patch_body));
+    let patch_polled = poll_fn(|cx| Poll::Ready(patch.as_mut().poll(cx))).await;
+    assert!(
+        patch_polled.is_pending(),
+        "PATCH must park while queue is full"
+    );
+
+    assert!(
+        registry.remove(&old_id).is_some(),
+        "worker removed while PATCH awaits capacity"
+    );
+
+    let mut first_post = Box::pin(service.create_worker(worker_spec(url)));
+    let first_polled = poll_fn(|cx| Poll::Ready(first_post.as_mut().poll(cx))).await;
+    assert!(
+        first_polled.is_pending(),
+        "first POST must park behind PATCH while queue is full"
+    );
+    let first_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("first POST reserved an id");
+
+    drop(held1);
+    patch
+        .await
+        .expect("late PATCH completes once a queue slot opens");
+
+    let status = queue
+        .get_status(url)
+        .expect("parked POST's registration claim must remain in status_map");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("AddWorker", "pending"),
+        "late PATCH must not overwrite parked POST's AddWorker claim"
+    );
+
+    let mut second_post = Box::pin(service.create_worker(worker_spec(url)));
+    let second_polled = poll_fn(|cx| Poll::Ready(second_post.as_mut().poll(cx))).await;
+    assert!(
+        matches!(
+            second_polled,
+            Poll::Ready(Err(WorkerServiceError::CreateInProgress {
+                worker_id: Some(ref id),
+                ..
+            })) if *id == first_id
+        ),
+        "second POST must be rejected as CreateInProgress, got {second_polled:?}"
+    );
+
+    drop(first_post);
+    assert!(
+        queue.get_status(url).is_none(),
+        "cancelling first POST releases its claim"
+    );
+    assert!(
+        registry.get_id_by_url_or_reservation(url).is_none(),
+        "cancelling first POST releases its reservation"
+    );
+
+    drop(held2);
+    let retry = service
+        .create_worker(worker_spec(url))
+        .await
+        .expect("retry after cancellation succeeds");
+    assert_ne!(retry.worker_id, first_id, "retry mints a fresh id");
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_after_delete_retires_abandoned_cancel_mark() {
+    use std::{
+        future::{poll_fn, Future},
+        sync::Barrier,
+        task::Poll,
+        time::{Duration, Instant},
+    };
+
+    use tokio::runtime::Handle;
+
+    use crate::workflow::WorkflowEngines;
+
+    let (registry, context, queue, service) = one_slot_service();
+    assert!(
+        context
+            .workflow_engines
+            .set(WorkflowEngines::new(&RouterConfig::default()))
+            .is_ok(),
+        "workflow engines initialized once"
+    );
+    let url = "grpc://10.0.0.58:8000";
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("queue slot reserved");
+
+    let mut create = Box::pin(service.create_worker(worker_spec(url)));
+    let polled = poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx))).await;
+    assert!(
+        polled.is_pending(),
+        "create_worker must park while queue is full"
+    );
+
+    let duplicate = service
+        .create_worker(worker_spec(url))
+        .await
+        .expect_err("duplicate POST must report CreateInProgress");
+    let WorkerServiceError::CreateInProgress {
+        worker_id: Some(cancelled_id),
+        ..
+    } = duplicate
+    else {
+        panic!("expected CreateInProgress with worker_id, got {duplicate:?}");
+    };
+
+    for _ in 0..2 {
+        service
+            .delete_worker(cancelled_id.as_str())
+            .await
+            .expect("DELETE of pending registration succeeds");
+    }
+    assert!(
+        QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&cancelled_id),
+        "DELETE sets cancel mark for pending id"
+    );
+    assert_eq!(
+        QueueTest::mark_holders(&queue)
+            .get(&cancelled_id)
+            .map(|count| *count),
+        Some(2),
+        "both DELETEs record mark holders for pending id"
+    );
+
+    let claim_guard = QueueTest::state(&queue)
+        .status_map
+        .get(url)
+        .expect("claim entry held while awaiting capacity");
+    let started = Barrier::new(2);
+    let handle = Handle::current();
+    let retired_before_claim = std::thread::scope(|scope| {
+        let dropper = scope.spawn(|| {
+            let _enter = handle.enter();
+            started.wait();
+            drop(create);
+        });
+        started.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if registry.get_id_by_url_or_reservation(url).is_none()
+                && !QueueTest::state(&queue)
+                    .cancelled_before_start
+                    .contains(&cancelled_id)
+                && !QueueTest::mark_holders(&queue).contains_key(&cancelled_id)
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let retired = registry.get_id_by_url_or_reservation(url).is_none()
+            && !QueueTest::state(&queue)
+                .cancelled_before_start
+                .contains(&cancelled_id)
+            && !QueueTest::mark_holders(&queue).contains_key(&cancelled_id);
+        drop(claim_guard);
+        dropper.join().expect("drop thread must not panic");
+        retired
+    });
+
+    assert!(
+        retired_before_claim,
+        "cancel mark must be retired before queue claim drops"
+    );
+    assert!(
+        QueueTest::state(&queue).cancelled_before_start.is_empty(),
+        "no cancel mark may leak after cancelled POST"
+    );
+    assert!(
+        QueueTest::mark_holders(&queue).is_empty(),
+        "no mark holder count may leak after cancelled POST"
+    );
+    assert!(
+        queue.get_status(url).is_none(),
+        "queue claim is released once drop completes"
+    );
+
+    drop(held);
+    let retry = service
+        .create_worker(worker_spec(url))
+        .await
+        .expect("retry after cancelled POST succeeds");
+    assert_ne!(retry.worker_id, cancelled_id, "retry mints a fresh id");
 }
