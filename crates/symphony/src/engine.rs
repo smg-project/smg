@@ -66,7 +66,7 @@ pub struct Engine {
     past_the_end: bool,
     passed_the_stop: bool,
     tokenized_stops: bool,
-    stop_token_ids: Vec<u32>,
+    stop_mode: StopMode,
     stop_candidates: VecDeque<StopCandidate>,
     active_stop: Option<StopCandidate>,
     parsed: usize,
@@ -93,6 +93,13 @@ thread_local! {
 }
 
 const HELD_TAG: usize = 128;
+
+#[derive(Debug)]
+enum StopMode {
+    Text,
+    TokenIds(Vec<u32>),
+    Explicit,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct StopCandidate {
@@ -434,7 +441,7 @@ impl Engine {
             past_the_end: false,
             passed_the_stop: false,
             tokenized_stops: false,
-            stop_token_ids: Vec::new(),
+            stop_mode: StopMode::Text,
             stop_candidates: VecDeque::new(),
             active_stop: None,
             parsed: 0,
@@ -465,23 +472,61 @@ impl Engine {
     }
 
     /// Framing text after the first stop is content, not dropped: the output runs on past the
-    /// model's stop (`ignore_eos`). Without [`Self::with_stop_token_ids`] (or when spans are
-    /// absent or invalid), the stop is matched by [`Format::stop_tokens`] text; with stop IDs on a
-    /// valid tokenized stream, only a listed token ID marks the stop.
+    /// model's stop (`ignore_eos`). Without [`Self::with_stop_token_ids`] or
+    /// [`Self::with_explicit_stop_ranges`] (or when spans are absent or invalid), the stop is
+    /// matched by [`Format::stop_tokens`] text; otherwise only supplied token IDs or byte ranges
+    /// mark the stop.
     #[must_use]
     pub fn past_the_end(mut self) -> Self {
         self.past_the_end = true;
         self
     }
 
-    /// Under [`Self::past_the_end`], the stop is the first unquoted token whose ID is in `ids`:
-    /// once valid spans arrive, stop-token text no longer counts (unless spans later become
-    /// uncounted), so any omitted EOS or single-token table stop is never seen, while listed IDs
-    /// outside the table's own names (such as tokenizer EOS IDs) also count.
+    /// Under [`Self::past_the_end`], the stop is the first unquoted token whose ID is in `ids`
+    /// (including an empty list when no stop IDs exist): once valid spans arrive, stop-token text
+    /// no longer counts unless spans become uncounted, so omitted stops are never seen while
+    /// listed IDs outside the table's own names (such as tokenizer EOS IDs) also count.
     #[must_use]
     pub fn with_stop_token_ids(mut self, ids: impl IntoIterator<Item = u32>) -> Self {
-        self.stop_token_ids = ids.into_iter().collect();
+        self.stop_mode = StopMode::TokenIds(ids.into_iter().collect());
         self
+    }
+
+    /// Under [`Self::past_the_end`], the stop is supplied directly as decoded byte ranges via
+    /// [`Self::note_stop_range`] (for callers with pre-buffer stop origins); text-mode stop
+    /// matching stays off while spans remain valid and counted.
+    #[must_use]
+    pub fn with_explicit_stop_ranges(mut self) -> Self {
+        self.stop_mode = StopMode::Explicit;
+        self.tokenized_stops = true;
+        self
+    }
+
+    /// Records the exact decoded byte range of a stop token under
+    /// [`Self::with_explicit_stop_ranges`], in non-decreasing start order.
+    pub fn note_stop_range(&mut self, range: Range<usize>) {
+        if !self.past_the_end
+            || self.passed_the_stop
+            || self.active_stop.is_some()
+            || !matches!(self.stop_mode, StopMode::Explicit)
+            || !self.tokenized_stops
+            || range.start > range.end
+        {
+            return;
+        }
+        if self
+            .stop_candidates
+            .back()
+            .is_some_and(|last| range.start < last.start)
+        {
+            return;
+        }
+        self.stop_candidates.push_back(StopCandidate {
+            token_id: 0,
+            start: range.start,
+            end: range.end,
+            empty: range.start == range.end,
+        });
     }
 
     /// The engine that starts a JSON call at its name: `ToolCallStart` comes once the name's
@@ -840,7 +885,10 @@ impl Engine {
                             why: DropReason::Wrapper,
                         });
                     } else {
-                        let split = stop.end - pos;
+                        let mut split = stop.end - pos;
+                        while split < text.len() && !text.is_char_boundary(split) {
+                            split += 1;
+                        }
                         out.push(Event::Dropped {
                             text: self.tokens.text(part(&text, 0..split)),
                             why: DropReason::Wrapper,
@@ -848,7 +896,9 @@ impl Engine {
                         self.passed_the_stop = true;
                         self.active_stop = None;
                         self.stop_candidates.clear();
-                        out.push_content(self.tokens.text(part(&text, split..text.len())));
+                        if split < text.len() {
+                            out.push_content(self.tokens.text(part(&text, split..text.len())));
+                        }
                     }
                 } else {
                     out.push(Event::Dropped {
@@ -879,7 +929,11 @@ impl Engine {
             }
             return;
         }
-        if self.tokenized_stops && !self.passed_the_stop && self.active_stop.is_none() {
+        if self.tokenized_stops
+            && !self.passed_the_stop
+            && self.active_stop.is_none()
+            && !self.stop_candidates.is_empty()
+        {
             let whole_quoted = if quoted_before.is_some() {
                 false
             } else {
@@ -1397,6 +1451,7 @@ impl Engine {
                 }
                 if !quoted.in_string {
                     self.active_stop = Some(cand);
+                    self.stop_candidates.clear();
                     return;
                 }
             }
@@ -1416,6 +1471,7 @@ impl Engine {
             self.stop_candidates.pop_front();
             if !quoted {
                 self.active_stop = Some(cand);
+                self.stop_candidates.clear();
                 return;
             }
         }
@@ -1908,7 +1964,10 @@ impl Parser for Engine {
                 self.stage = Stage::Streaming;
                 let delta_start = self.tokens.received();
                 self.tokens.note(text, spans);
-                if self.past_the_end && !self.passed_the_stop && !self.stop_token_ids.is_empty() {
+                if self.past_the_end
+                    && !self.passed_the_stop
+                    && !matches!(self.stop_mode, StopMode::Text)
+                {
                     if !self.tokens.counting() {
                         if self.active_stop.is_some_and(|stop| self.parsed >= stop.end) {
                             self.passed_the_stop = true;
@@ -1916,81 +1975,47 @@ impl Parser for Engine {
                         self.tokenized_stops = false;
                         self.stop_candidates.clear();
                         self.active_stop = None;
-                    } else if !spans.is_empty() {
-                        self.tokenized_stops = true;
-                        let mut active_extended = false;
-                        let mut extended_idx: Option<usize> = None;
-                        for (span_idx, span) in spans.iter().enumerate() {
-                            if !self.stop_token_ids.contains(&span.token_id) {
-                                continue;
-                            }
-                            let start = delta_start + span.start;
-                            let end = delta_start + span.end;
-                            if span.continued {
-                                let extend_active = !active_extended
-                                    && self.active_stop.is_some_and(|active| {
-                                        if active.token_id != span.token_id {
-                                            return false;
-                                        }
-                                        if active.empty {
-                                            return true;
-                                        }
-                                        if active.end != start {
-                                            return false;
-                                        }
-                                        let waiting = self
-                                            .stop_candidates
-                                            .iter()
-                                            .filter(|c| c.token_id == span.token_id && c.empty)
-                                            .count();
-                                        if waiting == 0 {
-                                            return true;
-                                        }
-                                        let incoming = spans[span_idx..]
-                                            .iter()
-                                            .take_while(|s| {
-                                                s.continued || s.token_id != span.token_id
-                                            })
-                                            .filter(|s| s.continued && s.token_id == span.token_id)
-                                            .count();
-                                        incoming > waiting
-                                    });
-                                if extend_active {
-                                    if let Some(active) = self.active_stop.as_mut() {
+                    } else if let StopMode::TokenIds(ids) = &self.stop_mode {
+                        if !spans.is_empty() {
+                            self.tokenized_stops = true;
+                            for span in spans {
+                                if !ids.contains(&span.token_id) {
+                                    continue;
+                                }
+                                let start = delta_start + span.start;
+                                let end = delta_start + span.end;
+                                if let Some(active) = self.active_stop.as_mut() {
+                                    if span.continued
+                                        && active.token_id == span.token_id
+                                        && (active.empty || active.end == start)
+                                    {
                                         if active.empty {
                                             active.start = start;
                                             active.empty = start == end;
                                         }
                                         active.end = end;
-                                        active_extended = true;
-                                        continue;
                                     }
+                                    continue;
                                 }
-                                let min_idx = extended_idx.map_or(0, |i| i + 1);
-                                if let Some((offset, prev)) = self
-                                    .stop_candidates
-                                    .iter_mut()
-                                    .skip(min_idx)
-                                    .enumerate()
-                                    .find(|(_, c)| {
+                                if span.continued {
+                                    if let Some(prev) = self.stop_candidates.iter_mut().find(|c| {
                                         c.token_id == span.token_id && (c.empty || c.end == start)
-                                    })
-                                {
-                                    if prev.empty {
-                                        prev.start = start;
-                                        prev.empty = start == end;
+                                    }) {
+                                        if prev.empty {
+                                            prev.start = start;
+                                            prev.empty = start == end;
+                                        }
+                                        prev.end = end;
                                     }
-                                    prev.end = end;
-                                    extended_idx = Some(min_idx + offset);
+                                    continue;
                                 }
-                                continue;
+                                self.stop_candidates.push_back(StopCandidate {
+                                    token_id: span.token_id,
+                                    start,
+                                    end,
+                                    empty: start == end,
+                                });
                             }
-                            self.stop_candidates.push_back(StopCandidate {
-                                token_id: span.token_id,
-                                start,
-                                end,
-                                empty: start == end,
-                            });
                         }
                     }
                 }

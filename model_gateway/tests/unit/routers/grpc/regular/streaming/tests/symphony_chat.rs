@@ -3586,4 +3586,109 @@ async fn symphony_streams_post_eot_text_under_ignore_eos_on_framing_tables() {
             "whole={whole}"
         );
     }
+
+    for whole in [true, false] {
+        let mut multi_frag_spec = assigned(
+            chat_spec(true),
+            (*Table::GptOss.shared()).clone(),
+            "<|start|>assistant",
+        );
+        multi_frag_spec.ignore_eos = true;
+        multi_frag_spec.symphony.past_the_end = true;
+        multi_frag_spec.stop = Some(openai_protocol::common::StringOrArray::Array(vec![
+            "<|return|>X".to_string(),
+            "n|>tX".to_string(),
+        ]));
+        let multi_frag_tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::RETURN]));
+        let prefix = StopTokenTokenizer::ids_for("<|channel|>final<|message|>OK<|end|>");
+        let tail = StopTokenTokenizer::ids_for("tail");
+        let multi_frag_responses = if whole {
+            let mut all = prefix;
+            all.push(StopTokenTokenizer::RETURN);
+            all.extend(tail);
+            vec![chunk_of_ids(0, all), complete(0, "length")]
+        } else {
+            vec![
+                chunk_of_ids(0, prefix),
+                chunk_of_ids(0, vec![StopTokenTokenizer::RETURN]),
+                chunk_of_ids(0, tail[..2].to_vec()),
+                chunk_of_ids(0, tail[2..].to_vec()),
+                complete(0, "length"),
+            ]
+        };
+        let (mf_res, mf_events) =
+            stream_events_through(multi_frag_tokenizer, multi_frag_responses, multi_frag_spec)
+                .await;
+        assert!(mf_res.is_ok(), "{mf_res:?}");
+        assert_eq!(
+            chat_text(&mf_events, 0, "content"),
+            "OKtail",
+            "multi_frag whole={whole}"
+        );
+    }
+
+    for split_after_t in [false, true] {
+        let mut delayed_json_spec = assigned(
+            chat_spec(true),
+            (*Table::MuseSpark.shared()).clone(),
+            "<|start|>assistant",
+        );
+        delayed_json_spec.ignore_eos = true;
+        delayed_json_spec.symphony.past_the_end = true;
+        delayed_json_spec.symphony.json_answer = true;
+        delayed_json_spec.stop = Some(openai_protocol::common::StringOrArray::Array(vec![
+            "\"}<|eot|>X".to_string(),
+            "<|eot|>tX".to_string(),
+        ]));
+        let delayed_json_tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::EOT]));
+        let prefix = StopTokenTokenizer::ids_for(" to=user<|message|>{\"x\":\"ok\"}");
+        let tail = StopTokenTokenizer::ids_for("tail");
+        let delayed_responses = if split_after_t {
+            let mut first = prefix;
+            first.push(StopTokenTokenizer::EOT);
+            first.push(tail[0]);
+            vec![
+                chunk_of_ids(0, first),
+                chunk_of_ids(0, tail[1..].to_vec()),
+                complete(0, "length"),
+            ]
+        } else {
+            let mut all = prefix;
+            all.push(StopTokenTokenizer::EOT);
+            all.extend(tail);
+            vec![chunk_of_ids(0, all), complete(0, "length")]
+        };
+        let (dj_res, dj_events) =
+            stream_events_through(delayed_json_tokenizer, delayed_responses, delayed_json_spec)
+                .await;
+        assert!(dj_res.is_ok(), "{dj_res:?}");
+        assert_eq!(
+            chat_text(&dj_events, 0, "content"),
+            "{\"x\":\"ok\"}tail",
+            "split_after_t={split_after_t}"
+        );
+    }
+
+    let mut no_stop_id_spec = assigned(
+        chat_spec(true),
+        (*Table::GptOss.shared()).clone(),
+        "<|start|>assistant",
+    );
+    no_stop_id_spec.ignore_eos = true;
+    no_stop_id_spec.marked_by_the_model = true;
+    no_stop_id_spec.symphony.past_the_end = true;
+    let no_stop_responses = vec![
+        chunk(0, "<|channel|>analysis<|message|><|ret"),
+        chunk(
+            0,
+            "urn|><|end|><|start|>assistant<|channel|>final<|message|>OK<|end|>",
+        ),
+        complete(0, "length"),
+    ];
+    let (ns_res, ns_events) = stream_events(no_stop_responses, no_stop_id_spec).await;
+    assert!(ns_res.is_ok(), "{ns_res:?}");
+    assert_eq!(chat_text(&ns_events, 0, "reasoning_content"), "<|return|>");
+    assert_eq!(chat_text(&ns_events, 0, "content"), "OK");
 }

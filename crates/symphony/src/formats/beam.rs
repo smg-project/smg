@@ -648,4 +648,65 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn past_the_end_empty_stop_ids_keeps_valid_spans_out_of_text_mode() {
+        use crate::{
+            event::Events,
+            input::{EngineFinish, Input, TokenSpan},
+            parser::Parser,
+        };
+
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        let mut engine = Engine::new(beam(), Declared::default())
+            .past_the_end()
+            .with_stop_token_ids([]);
+        let mut out = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: prompt,
+                },
+                &mut out,
+            )
+            .expect("prompt");
+        let text = "<|channel|>analysis<|message|><|return|><|end|><|start|>assistant<|channel|>final<|message|>OK<|end|>";
+        let spans = [TokenSpan {
+            token_id: 1,
+            start: 0,
+            end: text.len(),
+            continued: false,
+        }];
+        let mut local = Events::new();
+        engine
+            .feed(
+                Input::Delta {
+                    token_ids: &[1],
+                    text,
+                    spans: &spans,
+                },
+                &mut local,
+            )
+            .expect("delta");
+        for event in local.consume() {
+            out.push(event.into_owned());
+        }
+        let mut end = Events::new();
+        engine
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Length,
+                },
+                &mut end,
+            )
+            .expect("end");
+        for event in end.consume() {
+            out.push(event.into_owned());
+        }
+        let events = out.into_owned().drain();
+        let message = adapt::chat::message(0, &events).message;
+        assert_eq!(message.reasoning_content.as_deref(), Some("<|return|>"));
+        assert_eq!(message.content.as_deref(), Some("OK"));
+    }
 }

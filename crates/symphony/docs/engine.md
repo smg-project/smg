@@ -188,8 +188,9 @@ is a later step).
   terminal with no row from the state and what the scanner held at the end included, is
   `Dropped { Wrapper }` at every finish—except after the first unquoted stop under
   `Engine::past_the_end`, where framing text becomes `Content`; on valid tokenized streams with
-  `Engine::with_stop_token_ids`, only listed token IDs mark that stop (otherwise `Format::stop_tokens`
-  text does), and the state's rows still move the engine.
+  `Engine::with_stop_token_ids` or `Engine::with_explicit_stop_ranges`, only listed token IDs or
+  explicit byte ranges mark that stop (otherwise `Format::stop_tokens` text does), and the state's
+  rows still move the engine.
 - A terminal with no row from the state is the state's text, as the model wrote it (dropped where
   the template discards the state's text). Where that text is the table's own content, a
   `Malformed { MarkerOutOfPlace }` event of no bytes stands before it, so a reader counts a frame

@@ -2,7 +2,6 @@
 //! stop decoder's output, one per choice.
 
 use std::{
-    collections::VecDeque,
     ops::Range,
     sync::{atomic::AtomicBool, Arc, LazyLock},
 };
@@ -426,9 +425,8 @@ pub(crate) struct Reader {
     table: &'static str,
     tally: Tally,
     last_token: Option<u32>,
-    last_non_stop_token: Option<u32>,
     stop_atoms: Vec<(u32, Option<String>)>,
-    pending_stop_origins: VecDeque<(u32, Range<usize>)>,
+    pending_stop_ranges: Vec<Range<usize>>,
     read: usize,
     ended: bool,
     first_call_only: bool,
@@ -471,9 +469,8 @@ impl Reader {
             engine,
             tally: Tally::new(assignment.past_the_end),
             last_token: None,
-            last_non_stop_token: None,
             stop_atoms: Vec::new(),
-            pending_stop_origins: VecDeque::new(),
+            pending_stop_ranges: Vec::new(),
             read: 0,
             ended: false,
             first_call_only: false,
@@ -623,11 +620,8 @@ impl Reader {
             };
             push_stop_atom(&mut atoms, id, atom);
         }
-        if !atoms.is_empty() {
-            let ids: Vec<u32> = atoms.iter().map(|(id, _)| *id).collect();
-            self.engine = self.engine.with_stop_token_ids(ids);
-            self.stop_atoms = atoms;
-        }
+        self.engine = self.engine.with_explicit_stop_ranges();
+        self.stop_atoms = atoms;
         self
     }
 
@@ -640,94 +634,6 @@ impl Reader {
 
     fn is_stop_token_id(&self, token_id: u32) -> bool {
         self.stop_atoms.iter().any(|(id, _)| *id == token_id)
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn push_released_spans(
-        &mut self,
-        delta: &mut Delta,
-        base: usize,
-        start: usize,
-        end: usize,
-        token_id: u32,
-        origin: Option<Range<usize>>,
-        continued_current: bool,
-    ) {
-        let abs_end = base + end;
-        let mut cursor = start;
-        if let Some(orig) = &origin {
-            if orig.end > abs_end {
-                let held_start = orig.start.max(abs_end);
-                if held_start < orig.end {
-                    self.pending_stop_origins
-                        .push_back((token_id, held_start..orig.end));
-                }
-            }
-        }
-        while let Some(&(stop_id, ref range)) = self.pending_stop_origins.front() {
-            if range.end <= base + cursor {
-                self.pending_stop_origins.pop_front();
-                continue;
-            }
-            if range.start >= abs_end {
-                break;
-            }
-            let ov_start = range.start.max(base + cursor) - base;
-            let ov_end = range.end.min(abs_end) - base;
-            if !delta.text.is_char_boundary(ov_start) || !delta.text.is_char_boundary(ov_end) {
-                break;
-            }
-            if ov_start > cursor {
-                let pre_id = self.last_non_stop_token.unwrap_or(token_id);
-                delta.spans.push(TokenSpan {
-                    token_id: pre_id,
-                    start: cursor,
-                    end: ov_start,
-                    continued: true,
-                });
-            }
-            delta.spans.push(TokenSpan {
-                token_id: stop_id,
-                start: ov_start,
-                end: ov_end,
-                continued: true,
-            });
-            cursor = ov_end;
-            if range.end <= abs_end {
-                self.pending_stop_origins.pop_front();
-            } else {
-                if let Some((_, front)) = self.pending_stop_origins.front_mut() {
-                    front.start = abs_end;
-                }
-                break;
-            }
-        }
-        if !continued_current || cursor < end {
-            if !continued_current {
-                if let Some(orig) = origin.filter(|orig| orig.start > base + cursor) {
-                    let split_abs = orig.start.min(abs_end);
-                    if split_abs > base + cursor {
-                        let stop_start = split_abs - base;
-                        if delta.text.is_char_boundary(stop_start) {
-                            let pre_id = self.last_non_stop_token.unwrap_or(token_id);
-                            delta.spans.push(TokenSpan {
-                                token_id: pre_id,
-                                start: cursor,
-                                end: stop_start,
-                                continued: true,
-                            });
-                            cursor = stop_start;
-                        }
-                    }
-                }
-            }
-            delta.spans.push(TokenSpan {
-                token_id,
-                start: cursor,
-                end,
-                continued: continued_current,
-            });
-        }
     }
 
     /// Not applied under a choice that drops calls or first-call-only: a call ending before its
@@ -774,11 +680,11 @@ impl Reader {
         delta: &mut Delta,
     ) -> Result<bool, SymphonyError> {
         let mut stopped = false;
-        let base = self.read;
         let track_origins = !self.stop_atoms.is_empty();
         for &token_id in token_ids {
             let start = delta.text.len();
-            let origin = if track_origins {
+            if track_origins {
+                let decoded_before = decoder.decoded_bytes();
                 let atom = self.stop_atom(token_id);
                 let (step, origin) = decoder
                     .process_token_into_with_origin(token_id, &mut delta.text, atom)
@@ -788,7 +694,11 @@ impl Reader {
                         ))
                     })?;
                 stopped = step.stopped();
-                origin
+                if self.is_stop_token_id(token_id) {
+                    let decoded_after = decoder.decoded_bytes();
+                    self.pending_stop_ranges
+                        .push(origin.unwrap_or(decoded_before..decoded_after));
+                }
             } else {
                 stopped = decoder
                     .process_token_into(token_id, &mut delta.text)
@@ -798,22 +708,13 @@ impl Reader {
                         ))
                     })?
                     .stopped();
-                None
-            };
-            let end = delta.text.len();
-            if track_origins {
-                self.push_released_spans(delta, base, start, end, token_id, origin, false);
-                if !self.is_stop_token_id(token_id) {
-                    self.last_non_stop_token = Some(token_id);
-                }
-            } else {
-                delta.spans.push(TokenSpan {
-                    token_id,
-                    start,
-                    end,
-                    continued: false,
-                });
             }
+            delta.spans.push(TokenSpan {
+                token_id,
+                start,
+                end: delta.text.len(),
+                continued: false,
+            });
             delta.tokens.push(token_id);
             self.last_token = Some(token_id);
             if stopped {
@@ -853,22 +754,16 @@ impl Reader {
             return Ok(());
         }
         delta.clear();
-        let len = text.len();
+        delta
+            .spans
+            .extend(self.last_token.map(|token_id| TokenSpan {
+                token_id,
+                start: 0,
+                end: text.len(),
+                continued: true,
+            }));
         delta.text = text;
-        if let Some(token_id) = self.last_token {
-            if !self.pending_stop_origins.is_empty() {
-                let base = self.read;
-                self.push_released_spans(delta, base, 0, len, token_id, None, true);
-            } else {
-                delta.spans.push(TokenSpan {
-                    token_id,
-                    start: 0,
-                    end: len,
-                    continued: true,
-                });
-            }
-        }
-        self.read += len;
+        self.read += delta.text.len();
         if self.undecided.is_some() && !self.decide(delta, out)? {
             return Ok(());
         }
@@ -921,6 +816,11 @@ impl Reader {
     }
 
     fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), SymphonyError> {
+        if matches!(input, Input::Delta { .. }) {
+            for range in self.pending_stop_ranges.drain(..) {
+                self.engine.note_stop_range(range);
+            }
+        }
         let before = out.len();
         let last = out.as_slice().last().map_or(0, telemetry::bytes_of);
         self.engine.feed(input, out).map_err(|e| {

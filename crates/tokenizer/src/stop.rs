@@ -308,6 +308,11 @@ impl StopSequenceDecoder {
         self.rules.matcher.is_some()
     }
 
+    /// Decoded UTF-8 bytes observed so far, including bytes held for stop matching.
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes
+    }
+
     /// Whether `token_id` is one of the request's stop token IDs, hidden or visible.
     pub fn stops_on_id(&self, token_id: TokenIdType) -> bool {
         self.rules.hidden_stop_ids.contains(token_id)
