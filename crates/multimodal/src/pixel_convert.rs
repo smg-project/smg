@@ -287,6 +287,19 @@ impl WireWriter {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[inline]
+    pub(crate) fn bf16_affine_params(&self) -> Option<([f32; 3], [f32; 3])> {
+        if let Self::Half {
+            formula: Some(formula),
+            ..
+        } = self
+        {
+            return formula.affine_params();
+        }
+        None
+    }
+
     #[inline]
     pub(crate) fn uses_bf16_affine_twin(
         &self,
@@ -1198,6 +1211,14 @@ mod formula {
     }
 
     impl Bf16Formula {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(crate) fn affine_params(&self) -> Option<([f32; 3], [f32; 3])> {
+            match self.kind {
+                Bf16Kind::Affine(slope, intercept) => Some((slope, intercept)),
+                Bf16Kind::ThreeOp(..) => None,
+            }
+        }
+
         pub(crate) fn reproducing(norm: &PixelNorm, tables: &[[u16; 256]; 3]) -> Option<Self> {
             if !vector::detected() {
                 return None;
@@ -1595,7 +1616,7 @@ mod neon {
         reason = "a build with AVX2 on for all of its code calls no kernel"
     )
 )]
-mod avx2 {
+pub(crate) mod avx2 {
     use core::arch::x86_64::{
         __m128i, __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
         _mm256_andnot_si256, _mm256_blend_epi16, _mm256_castps_si256, _mm256_castsi256_ps,
@@ -1809,6 +1830,324 @@ mod avx2 {
                 store_head(out1_rest, &w);
             }
         }};
+    }
+
+    #[cfg(all(test, not(target_feature = "avx2")))]
+    thread_local! {
+        static PATCH_GRID_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn patch_grid_calls() -> usize {
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            PATCH_GRID_CALLS.with(std::cell::Cell::get)
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            0
+        }
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    macro_rules! write_bf16_patch_grid_body {
+        (
+            $patch:expr, $temporal:expr, $twin:expr, $raw:expr, $width:expr, $merge_size:expr,
+            $pc_blocks:expr, $block_start:expr, $band:expr, $slope:expr, $intercept:expr, $mul_add:ident
+        ) => {{
+            const { assert!($patch == 14 || $patch == 16, "supported patch sizes are 14 and 16") };
+            const { assert!($temporal == 1 || $temporal == 2, "supported temporal sizes are 1 and 2") };
+            use crate::vision::rgb_runs::avx2::deinterleave16;
+            let sl = [
+                _mm256_set1_ps($slope[0]),
+                _mm256_set1_ps($slope[1]),
+                _mm256_set1_ps($slope[2]),
+            ];
+            let ic = [
+                _mm256_set1_ps($intercept[0]),
+                _mm256_set1_ps($intercept[1]),
+                _mm256_set1_ps($intercept[2]),
+            ];
+            let bias = _mm256_set1_epi32(0x8000);
+            let lo = _mm256_set1_epi32(0xffff);
+            let merged_patch = $merge_size * $patch;
+            let plane = $patch * $patch;
+            let plane_bytes = plane * 2;
+            let chan_bytes = $temporal * plane_bytes;
+            let sub_bytes = 3 * chan_bytes;
+            let block_bytes = $merge_size * $merge_size * sub_bytes;
+            let row_stride = $width * 3;
+            let mut r_u8 = [0u8; 256];
+            let mut g_u8 = [0u8; 256];
+            let mut b_u8 = [0u8; 256];
+            for (bi, chunk) in $band.chunks_exact_mut(block_bytes).enumerate() {
+                let blk = $block_start + bi;
+                let y0 = (blk / $pc_blocks) * merged_patch;
+                let x0 = (blk % $pc_blocks) * merged_patch;
+                for mh in 0..$merge_size {
+                    for mw in 0..$merge_size {
+                        let sub_y = y0 + mh * $patch;
+                        let col_byte = (x0 + mw * $patch) * 3;
+                        for dy in 0..$patch {
+                            let row_start = (sub_y + dy) * row_stride;
+                            let row_slice = &$raw[row_start + col_byte..row_start + row_stride];
+                            let rgb48 = if let Some(c) = row_slice.first_chunk::<48>() {
+                                *c
+                            } else {
+                                let row = &row_slice[..$patch * 3];
+                                let mut tmp = [0u8; 48];
+                                tmp[..32].copy_from_slice(&row[..32]);
+                                let tail = $patch * 3 - 16;
+                                tmp[tail..$patch * 3].copy_from_slice(&row[tail..$patch * 3]);
+                                tmp
+                            };
+                            let [pr, pg, pb] = deinterleave16(rgb48);
+                            let ro = dy * $patch;
+                            // 13 * 14 + 16 = 198 <= 256; each next row overwrites the 2 extra bytes.
+                            r_u8[ro..ro + 16].copy_from_slice(&pr);
+                            g_u8[ro..ro + 16].copy_from_slice(&pg);
+                            b_u8[ro..ro + 16].copy_from_slice(&pb);
+                        }
+                        let sub_start = (mh * $merge_size + mw) * sub_bytes;
+                        let (r_ch, rest) =
+                            chunk[sub_start..sub_start + sub_bytes].split_at_mut(chan_bytes);
+                        let (g_ch, b_ch) = rest.split_at_mut(chan_bytes);
+                        for (ch, (src_u8, dst_ch)) in [
+                            (&r_u8[..plane], r_ch),
+                            (&g_u8[..plane], g_ch),
+                            (&b_u8[..plane], b_ch),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let (d0, d1) = dst_ch.split_at_mut(plane_bytes);
+                            let (chunks32, rest32) = src_u8.as_chunks::<32>();
+                            if $temporal == 2 && $twin {
+                                #[cfg(test)]
+                                super::twin14_probe::record();
+                                let (o0_64, o0_rest) = d0.as_chunks_mut::<64>();
+                                let (o1_64, o1_rest) = d1.as_chunks_mut::<64>();
+                                for (c32, (o0, o1)) in
+                                    chunks32.iter().zip(o0_64.iter_mut().zip(o1_64.iter_mut()))
+                                {
+                                    let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*c32);
+                                    let w: [u8; 64] = bytemuck::must_cast([
+                                        bf16_words_eo!(c0, sl[ch], ic[ch], bias, lo, $mul_add),
+                                        bf16_words_eo!(c1, sl[ch], ic[ch], bias, lo, $mul_add),
+                                    ]);
+                                    *o0 = w;
+                                    *o1 = w;
+                                }
+                                if !rest32.is_empty() {
+                                    let w = bf16_words_eo!(
+                                        load_head::<16>(rest32),
+                                        sl[ch],
+                                        ic[ch],
+                                        bias,
+                                        lo,
+                                        $mul_add
+                                    );
+                                    store_head(o0_rest, &w);
+                                    store_head(o1_rest, &w);
+                                }
+                            } else {
+                                let (o0_64, o0_rest) = d0.as_chunks_mut::<64>();
+                                for (c32, o0) in chunks32.iter().zip(o0_64.iter_mut()) {
+                                    let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*c32);
+                                    *o0 = bytemuck::must_cast([
+                                        bf16_words_eo!(c0, sl[ch], ic[ch], bias, lo, $mul_add),
+                                        bf16_words_eo!(c1, sl[ch], ic[ch], bias, lo, $mul_add),
+                                    ]);
+                                }
+                                if !rest32.is_empty() {
+                                    let w = bf16_words_eo!(
+                                        load_head::<16>(rest32),
+                                        sl[ch],
+                                        ic[ch],
+                                        bias,
+                                        lo,
+                                        $mul_add
+                                    );
+                                    store_head(o0_rest, &w);
+                                }
+                                if $temporal == 2 {
+                                    d1.copy_from_slice(d0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[target_feature(enable = "avx2,fma")]
+    #[expect(clippy::too_many_arguments, reason = "hoisted patch-grid band writer")]
+    fn write_bf16_patch_grid_fma<const PATCH: usize, const TEMPORAL: usize, const TWIN: bool>(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) {
+        write_bf16_patch_grid_body!(
+            PATCH,
+            TEMPORAL,
+            TWIN,
+            raw,
+            width,
+            merge_size,
+            pc_blocks,
+            block_start,
+            band,
+            slope,
+            intercept,
+            fma_op
+        );
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    #[expect(clippy::too_many_arguments, reason = "hoisted patch-grid band writer")]
+    fn write_bf16_patch_grid_avx2<const PATCH: usize, const TEMPORAL: usize, const TWIN: bool>(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) {
+        write_bf16_patch_grid_body!(
+            PATCH,
+            TEMPORAL,
+            TWIN,
+            raw,
+            width,
+            merge_size,
+            pc_blocks,
+            block_start,
+            band,
+            slope,
+            intercept,
+            mul_add_op
+        );
+    }
+
+    /// Writes a band of `merge_size × merge_size` RGB sub-patches (`PATCH` ∈ {14, 16},
+    /// `TEMPORAL` ∈ {1, 2}) directly into `bfloat16` wire bytes under one AVX2 dispatch.
+    #[cfg_attr(
+        not(target_feature = "avx2"),
+        multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))
+    )]
+    #[expect(clippy::too_many_arguments, reason = "hoisted patch-grid band writer")]
+    pub(crate) fn write_bf16_affine_patch_grid<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) -> bool {
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            multiversion::target::match_target! {
+                "x86_64+avx2+fma" => {
+                    #[cfg(test)]
+                    PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
+                    write_bf16_patch_grid_fma::<PATCH, TEMPORAL, TWIN>(
+                        raw, width, merge_size, pc_blocks, block_start, band, slope, intercept,
+                    );
+                    true
+                }
+                "x86_64+avx2" => {
+                    #[cfg(test)]
+                    PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
+                    write_bf16_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
+                        raw, width, merge_size, pc_blocks, block_start, band, slope, intercept,
+                    );
+                    true
+                }
+                _ => {
+                    let _ = (
+                        raw,
+                        width,
+                        merge_size,
+                        pc_blocks,
+                        block_start,
+                        band,
+                        slope,
+                        intercept,
+                    );
+                    false
+                }
+            }
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            let _ = (
+                raw,
+                width,
+                merge_size,
+                pc_blocks,
+                block_start,
+                band,
+                slope,
+                intercept,
+            );
+            false
+        }
+    }
+
+    #[cfg(all(test, not(target_feature = "avx2")))]
+    #[multiversion(targets("x86_64+avx2"))]
+    #[expect(clippy::too_many_arguments, reason = "non-FMA AVX2 test hook")]
+    pub(super) fn write_bf16_affine_patch_grid_nofma_for_test<
+        const PATCH: usize,
+        const TEMPORAL: usize,
+        const TWIN: bool,
+    >(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => {
+                write_bf16_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
+                    raw, width, merge_size, pc_blocks, block_start, band, slope, intercept,
+                );
+                true
+            }
+            _ => {
+                let _ = (
+                    raw,
+                    width,
+                    merge_size,
+                    pc_blocks,
+                    block_start,
+                    band,
+                    slope,
+                    intercept,
+                );
+                false
+            }
+        }
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -5063,6 +5402,163 @@ pub(crate) mod tests {
             );
             assert_eq!(t0, want_t);
             assert_eq!(t1, want_t);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[test]
+    fn bf16_affine_patch_grid_matches_scalar_reference_at_every_subpatch_and_short_tail() {
+        let clip_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [
+                0.481_454_66_f64 as f32,
+                0.457_827_5,
+                0.408_210_73_f64 as f32,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32,
+                0.261_302_58_f64 as f32,
+                0.275_777_11_f64 as f32,
+            ],
+            channel_block: 196,
+        };
+        let writer = WireWriter::new(&clip_norm, EncoderDtype::BFloat16).unwrap();
+        let Some((slope, intercept)) = writer.bf16_affine_params() else {
+            return;
+        };
+        let tables = clip_norm
+            .table_f32()
+            .map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
+
+        let scalar_ref = |raw: &[u8],
+                          width: usize,
+                          patch: usize,
+                          merge_size: usize,
+                          temporal: usize,
+                          pc_blocks: usize,
+                          block_start: usize,
+                          n_blocks: usize|
+         -> Vec<u8> {
+            let plane = patch * patch;
+            let chan = temporal * plane;
+            let sub = 3 * chan;
+            let block_bytes = merge_size * merge_size * sub * 2;
+            let mut out = vec![0x5Au8; n_blocks * block_bytes];
+            for bi in 0..n_blocks {
+                let blk = block_start + bi;
+                let y0 = (blk / pc_blocks) * merge_size * patch;
+                let x0 = (blk % pc_blocks) * merge_size * patch;
+                let chunk = &mut out[bi * block_bytes..(bi + 1) * block_bytes];
+                for mh in 0..merge_size {
+                    for mw in 0..merge_size {
+                        let sub_off = (mh * merge_size + mw) * sub * 2;
+                        for (ch, ch_table) in tables.iter().enumerate() {
+                            for dy in 0..patch {
+                                for dx in 0..patch {
+                                    let px = ((y0 + mh * patch + dy) * width
+                                        + (x0 + mw * patch + dx))
+                                        * 3
+                                        + ch;
+                                    let w = ch_table[usize::from(raw[px])];
+                                    for t in 0..temporal {
+                                        let pos =
+                                            sub_off + (ch * chan + t * plane + dy * patch + dx) * 2;
+                                        chunk[pos..pos + 2].copy_from_slice(&w);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let make_rgb = |w: usize, h: usize, seed: u32| -> Vec<u8> {
+            let mut s = seed.wrapping_mul(0x9e37_79b9) ^ 0xa5a5_5a5a;
+            (0..w * h * 3)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s >> 24) as u8
+                })
+                .collect()
+        };
+
+        // Patch 14: single-patch width 14 (42 trailing bytes < 48 on every row), odd blocks, twin true & false, temporal 1 & 2.
+        for (merge, pc, pr, start, count) in [
+            (1usize, 1usize, 1usize, 0usize, 1usize),
+            (2, 1, 1, 0, 1),
+            (2, 3, 2, 1, 5),
+        ] {
+            let (w, h) = (pc * merge * 14, pr * merge * 14);
+            let raw = make_rgb(w, h, (w * 31 + h) as u32);
+            let want_t2 = scalar_ref(&raw, w, 14, merge, 2, pc, start, count);
+            for use_twin in [true, false] {
+                let mut got = vec![0xA5u8; want_t2.len()];
+                let ok = if use_twin {
+                    avx2::write_bf16_affine_patch_grid::<14, 2, true>(
+                        &raw, w, merge, pc, start, &mut got, slope, intercept,
+                    )
+                } else {
+                    avx2::write_bf16_affine_patch_grid::<14, 2, false>(
+                        &raw, w, merge, pc, start, &mut got, slope, intercept,
+                    )
+                };
+                assert!(ok);
+                assert_eq!(got, want_t2, "patch14 w={w} h={h} twin={use_twin}");
+
+                let mut nofma = vec![0xA5u8; want_t2.len()];
+                let ok_nf = if use_twin {
+                    avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, true>(
+                        &raw, w, merge, pc, start, &mut nofma, slope, intercept,
+                    )
+                } else {
+                    avx2::write_bf16_affine_patch_grid_nofma_for_test::<14, 2, false>(
+                        &raw, w, merge, pc, start, &mut nofma, slope, intercept,
+                    )
+                };
+                assert!(ok_nf);
+                assert_eq!(nofma, want_t2, "patch14 nofma w={w} h={h} twin={use_twin}");
+            }
+
+            let want_t1 = scalar_ref(&raw, w, 14, merge, 1, pc, start, count);
+            let mut got_t1 = vec![0xA5u8; want_t1.len()];
+            assert!(avx2::write_bf16_affine_patch_grid::<14, 1, false>(
+                &raw,
+                w,
+                merge,
+                pc,
+                start,
+                &mut got_t1,
+                slope,
+                intercept,
+            ));
+            assert_eq!(got_t1, want_t1, "patch14 temporal=1 w={w} h={h}");
+        }
+
+        // Patch 16: single block and odd multi-block band, FMA and non-FMA equal.
+        for (merge, pc, pr, start, count) in
+            [(2usize, 1usize, 1usize, 0usize, 1usize), (2, 3, 2, 1, 5)]
+        {
+            let (w, h) = (pc * merge * 16, pr * merge * 16);
+            let raw = make_rgb(w, h, (w * 17 + h) as u32);
+            let want = scalar_ref(&raw, w, 16, merge, 2, pc, start, count);
+            let mut got = vec![0xA5u8; want.len()];
+            assert!(avx2::write_bf16_affine_patch_grid::<16, 2, false>(
+                &raw, w, merge, pc, start, &mut got, slope, intercept,
+            ));
+            assert_eq!(got, want, "patch16 w={w} h={h}");
+            let mut nofma = vec![0xA5u8; want.len()];
+            assert!(avx2::write_bf16_affine_patch_grid_nofma_for_test::<
+                16,
+                2,
+                false,
+            >(
+                &raw, w, merge, pc, start, &mut nofma, slope, intercept,
+            ));
+            assert_eq!(nofma, want, "patch16 nofma w={w} h={h}");
         }
     }
 
