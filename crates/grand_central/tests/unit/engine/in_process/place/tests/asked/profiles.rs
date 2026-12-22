@@ -746,3 +746,63 @@ async fn a_locked_prompt_tokens_pair_does_not_save_a_profile_from_another_models
     );
     placement.decode_placed(asked, &request).expect("a decode");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_sole_uncached_max_pair_keeps_its_profile_when_the_gateway_misses_locally() {
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {{
+                "first": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                "turns": {{ "filter": ["healthy"], "pick": "round-robin" }}
+            }},
+            "bindings": [
+                {{
+                    "match": {{ "model": "{MODEL}", "uncached_tokens": {{ "max": 64 }} }},
+                    "plan": "pd-pair",
+                    "profile": {{ "prefill": "first", "decode": "first" }},
+                    "override": "allowed"
+                }}
+            ]
+        }}"#
+    );
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("the spec parses");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let mut peer = Peer::speaking(4, 3);
+    peer.read_hello().await;
+    let pair = PairHost::of(InProcess::new(applied), 3, 0, &peer).paired_with_all();
+    let tokens: Vec<u32> = (0..128).collect();
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens),
+            ..Prompt::NONE
+        },
+        ..again(&pair)
+    };
+    let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+    let ask = naming_ask(&pair.host, &request, b"turns");
+    let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+    assert_eq!(sent.named_profile, b"turns");
+    assert!(sent.decode_later);
+    let mut placement = asked.place(&request).expect("a placement");
+    assert!(placement.decode_chosen());
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the prefill's dispatch");
+    };
+    let ask = placement.decode_asked(&pair.host.objects, &request, WAIT);
+    let decode = (pair.rows(0).0, pair.rows(1).1);
+    let told = pairs_under(&[decode], &[proto::Side::Decode]);
+    let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+    assert_eq!(sent.decode_of, Some(LEASE));
+    assert_eq!(
+        sent.named_profile, b"turns",
+        "sole uncached_tokens.max binding must keep its accepted profile on deferred decode"
+    );
+    placement.decode_placed(asked, &request).expect("a decode");
+}

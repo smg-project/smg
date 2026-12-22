@@ -1304,3 +1304,264 @@ fn a_deferred_decode_does_not_resurrect_a_profile_ignored_at_prefill_after_reloa
         );
     }
 }
+
+#[test]
+fn an_ignored_profile_keeps_its_key_ring_decode_owner_after_reload() {
+    use crate::policies::consistent_hashing::LentRing;
+
+    let build = |generation: u64, cold_min: u32| {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": {generation},
+              "plans": {{ "pd-pair": {{ "decode": "after-prefill" }} }},
+              "view": {{ "max_block_hashes": 512 }},
+              "profiles": {{
+                "base": {{ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }},
+                "turns": {{ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": {cold_min} }} }},
+                  "plan": "pd-pair", "profile": {{ "prefill": "base", "decode": "base" }} }},
+                {{ "match": {{ "model": "{BOOKED}" }},
+                  "plan": "pd-pair", "profile": {{ "prefill": "base", "decode": "base" }},
+                  "override": "allowed" }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("spec");
+        let served_cat = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+        AppliedSpec::validate_in(&document, &served_cat, &[]).expect("validates")
+    };
+
+    let (bed, _, _) = pair_bed_with_head(build(1, 64), false);
+    for idx in 1..4 {
+        let key = format!("http://d{idx}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role: Role::Decode,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&bed.0, &bed.1, facts);
+    }
+    let generation = generation_of(&bed.1, BOOKED).expect("generation");
+    let ring = bed.1.ring(&generation, BOOKED);
+    let decode_owner = |place: u64| {
+        let mut url_out = String::new();
+        ring.walk(place, &mut |url| {
+            if url.starts_with("http://d") {
+                url_out = url.to_owned();
+                true
+            } else {
+                false
+            }
+        });
+        url_out
+    };
+    let pos_a = 1_u64;
+    let owner_a = decode_owner(pos_a);
+    let pos_b = (1_u64..10_000)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .find(|&p| decode_owner(p) != owner_a)
+        .expect("two distinct decode ring owners");
+
+    let hand = open(&bed.0, GATEWAY);
+    let make_frame = |id: u8, place: u64, name: &[u8], later: bool| {
+        let mut frame = keyed(pair_prompt(id, 8, later, false), 17);
+        frame.named_profile = name.to_vec();
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.block_hashes = (9_001..=9_008).collect();
+        facts.ring_positions = vec![place];
+        frame
+    };
+    let mut leases = Vec::new();
+    for (id, place, name) in [
+        (1, pos_a, &b""[..]),
+        (2, pos_b, &b""[..]),
+        (3, pos_a, &b"turns"[..]),
+        (4, pos_b, &b"turns"[..]),
+    ] {
+        let (_, lease) = pair_filed(&bed, make_frame(id, place, name, true), false);
+        let lease = lease.expect("pair lease");
+        let dispatched = sent(&lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(&bed.0, &hand, &dispatched, Instant::now()).expect("dispatched");
+        leases.push((id, place, name, lease.id));
+    }
+
+    bed.0.apply(build(2, 256)).expect("reloaded");
+
+    let picks: Vec<WorkerId> = leases
+        .into_iter()
+        .map(|(id, place, name, lease_id)| {
+            let decision = decode_again_under(&bed, lease_id, make_frame(id, place, name, false));
+            pairs_of(&decision)[0].1
+        })
+        .collect();
+    assert_ne!(picks[0], picks[1], "two key ring places pick two decodes");
+    assert_eq!(
+        (picks[2], picks[3]),
+        (picks[0], picks[1]),
+        "ignored profile must keep the same key-ring decode owner as an unnamed request after reload"
+    );
+}
+
+#[test]
+fn an_ignored_profile_keeps_matching_and_drops_mismatched_prefix_rings_after_reload() {
+    use crate::policies::consistent_hashing::LentRing;
+
+    let initial = || {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "plans": {{ "pd-pair": {{ "decode": "after-prefill" }} }},
+              "view": {{ "max_block_hashes": 512 }},
+              "profiles": {{
+                "p256": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }},
+                "turns": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": 64 }} }},
+                  "plan": "pd-pair", "profile": {{ "prefill": "p256", "decode": "p256" }} }},
+                {{ "match": {{ "model": "{BOOKED}" }},
+                  "plan": "pd-pair", "profile": {{ "prefill": "p256", "decode": "p256" }},
+                  "override": "allowed" }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("spec");
+        let served_cat = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+        AppliedSpec::validate_in(&document, &served_cat, &[]).expect("validates")
+    };
+    let reloaded = |generation: u64, turns_prefix: u32| {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": {generation},
+              "plans": {{ "pd-pair": {{ "decode": "after-prefill" }} }},
+              "view": {{ "max_block_hashes": 512 }},
+              "profiles": {{
+                "p256": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }},
+                "turns": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": {turns_prefix} }} }}], "pick": "best" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "model": "{BOOKED}" }},
+                  "plan": "pd-pair", "profile": {{ "prefill": "p256", "decode": "p256" }},
+                  "override": "allowed" }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("spec");
+        let served_cat = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+        AppliedSpec::validate_in(&document, &served_cat, &[]).expect("validates")
+    };
+
+    let (bed, _, _) = pair_bed_with_head(initial(), false);
+    for idx in 1..4 {
+        let key = format!("http://d{idx}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role: Role::Decode,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&bed.0, &bed.1, facts);
+    }
+    let generation = generation_of(&bed.1, BOOKED).expect("generation");
+    let ring = bed.1.ring(&generation, BOOKED);
+    let decode_owner = |place: u64| {
+        let mut url_out = String::new();
+        ring.walk(place, &mut |url| {
+            if url.starts_with("http://d") {
+                url_out = url.to_owned();
+                true
+            } else {
+                false
+            }
+        });
+        url_out
+    };
+    let pos_a = 1_u64;
+    let owner_a = decode_owner(pos_a);
+    let pos_b = (1_u64..10_000)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .find(|&p| decode_owner(p) != owner_a)
+        .expect("two distinct decode ring owners");
+
+    let hand = open(&bed.0, GATEWAY);
+    let make_frame = |id: u8, place: u64, later: bool| {
+        let mut frame = keyed(pair_prompt(id, 8, later, false), 17);
+        frame.named_profile = b"turns".to_vec();
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.block_hashes = (9_001..=9_008).collect();
+        facts.ring_positions = vec![place];
+        frame
+    };
+    let mut leases = Vec::new();
+    for (id, place) in [(1, pos_a), (2, pos_b), (3, pos_a), (4, pos_b)] {
+        let (_, lease) = pair_filed(&bed, make_frame(id, place, true), false);
+        let lease = lease.expect("pair lease");
+        let dispatched = sent(&lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(&bed.0, &hand, &dispatched, Instant::now()).expect("dispatched");
+        leases.push((id, place, lease.id));
+    }
+
+    bed.0.apply(reloaded(2, 256)).expect("reloaded same prefix");
+    let same_a = pairs_of(&decode_again_under(
+        &bed,
+        leases[0].2,
+        make_frame(leases[0].0, leases[0].1, false),
+    ))[0]
+        .1;
+    let same_b = pairs_of(&decode_again_under(
+        &bed,
+        leases[1].2,
+        make_frame(leases[1].0, leases[1].1, false),
+    ))[0]
+        .1;
+    assert_ne!(
+        same_a, same_b,
+        "compatible prefix_tokens head rule must keep the lent decode ring after reload"
+    );
+
+    bed.0
+        .apply(reloaded(3, 512))
+        .expect("reloaded mismatched prefix");
+    let diff_a = pairs_of(&decode_again_under(
+        &bed,
+        leases[2].2,
+        make_frame(leases[2].0, leases[2].1, false),
+    ))[0]
+        .1;
+    let diff_b = pairs_of(&decode_again_under(
+        &bed,
+        leases[3].2,
+        make_frame(leases[3].0, leases[3].1, false),
+    ))[0]
+        .1;
+    assert_eq!(
+        diff_a, diff_b,
+        "mismatched prefix_tokens head rule must drop the incompatible lent ring after reload"
+    );
+}

@@ -594,6 +594,43 @@ fn named_ring<'a>(
     ring_under::<true>(objects, generation, spec, asked, (phase, held_tokens))
 }
 
+#[cold]
+#[inline(never)]
+fn ignored_name_ring_matches(
+    world: &StoreSnapshot,
+    (frame, read): (&Checked, &FrameLists<'_>),
+    over_none: &FrameRequest<'_>,
+    est: u32,
+) -> bool {
+    let own = world.spec().engine();
+    let model = frame.model();
+    let profiles = own.ring_profiles_of(model, Phase::Prefill, || frame.facts(read, 0, 0));
+    if own.key_place_of(profiles)
+        || (own.matches_by_estimate()
+            && own.estimates_binding(&frame.facts(read, 0, 0), Phase::Prefill))
+    {
+        return true;
+    }
+    let facts_at = || {
+        let mut facts = frame.facts(read, 0, 0);
+        facts.held_tokens = est;
+        facts
+    };
+    let Some(base_rule) = own.head_rule_of(own.ring_profiles_of(model, Phase::Prefill, facts_at))
+    else {
+        return false;
+    };
+    let Some((named, _)) = world
+        .front()
+        .naming(over_none, Phase::Prefill, frame.named_profile())
+    else {
+        return false;
+    };
+    let named = named.deciding_spec().engine();
+    let chosen = named.ring_profiles_of(model, Phase::Prefill, facts_at);
+    !named.key_place_of(chosen) && named.head_rule_of(chosen) == Some(base_rule)
+}
+
 fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
     let registry = objects.registry();
     if model == UNKNOWN_MODEL_ID {
@@ -1437,12 +1474,12 @@ pub(crate) fn decide_decode(
                         spec,
                         (Phase::Prefill, est),
                     );
+                    // Prefill ignored the name; drop the ring only if the gateway could
+                    // have cut positions under a different head rule after reload.
                     if !held_pair.named
                         && frame.names_profile()
-                        && !world
-                            .spec()
-                            .engine()
-                            .estimates_binding(&frame.facts(&read, 0, 0), Phase::Prefill)
+                        && ring.is_some()
+                        && !ignored_name_ring_matches(world, (frame, &read), &over_none(), est)
                     {
                         ring = None;
                     }

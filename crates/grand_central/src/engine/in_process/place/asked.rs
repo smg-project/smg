@@ -874,19 +874,16 @@ impl<G: Generation> Asked<'_, G> {
             // name a different default at decode time.
             let phase = request.phase();
             let engine_ref = spec.engine();
-            let est = engine_ref
-                .matches_by_estimate()
-                .then(|| made.matched_whole(spec))
-                .filter(|w| engine_ref.estimates_binding(w, phase));
             placement.named = match engine_ref.binding_position(request.model, phase) {
                 Some(binding) => document
                     .named(binding, &named)
                     .ok()
                     .flatten()
                     .and_then(|(_, number)| number),
-                None if est.is_some() => est.as_ref().and_then(|w| {
-                    document.number_for(engine_ref.estimate_takers(w, phase), &named)
-                }),
+                None if engine_ref.matches_by_estimate() => {
+                    let whole = made.matched_whole(spec);
+                    document.number_for(engine_ref.estimate_takers(&whole, phase), &named)
+                }
                 None => {
                     let binding = engine.naming_binding(&document, request).ok();
                     let binding = binding.and_then(|(binding, _)| binding);
