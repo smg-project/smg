@@ -3,7 +3,7 @@ use std::{
     panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc as std_mpsc,
+        mpsc as std_mpsc, OnceLock,
     },
     task::Wake,
     thread,
@@ -2083,6 +2083,7 @@ bindings:
             }
         };
         assert_eq!(retry_barrier.code(), Code::FailedPrecondition);
+        wait_applied(&store).await;
         let retry_chosen_after = holder.object_of(chosen_w).expect("chosen obj").load();
         let retry_prov_after = holder.object_of(provisional_w).expect("prov obj").load();
         assert_eq!(
@@ -5269,6 +5270,34 @@ fn dropping_report_stream_closes_receiver_under_state_lock() {
             );
             assert!(poll(pin!(peer.reports.next())).is_pending());
             assert!(link.shared.state().leases.is_empty());
+
+            let redial_session = link.session().expect("redial session stands");
+            let mut retired = Marks::default();
+            let mut state = link.shared.state();
+            assert!(
+                !state
+                    .current(redial_session)
+                    .expect("redial session open")
+                    .reports
+                    .is_closed(),
+                "report sender starts open before hand_back"
+            );
+            let mut unread = state
+                .current(redial_session)
+                .and_then(|open| open.unread.take());
+            assert!(unread.is_some(), "redial session holds unread receiver");
+            state.hand_back(unread.as_mut(), &mut retired);
+            assert!(
+                state
+                    .current(redial_session)
+                    .expect("redial session open")
+                    .reports
+                    .is_closed(),
+                "State::hand_back must close the report receiver before Shared::state unlocks"
+            );
+            drop(state);
+            drop(retired);
+            drop(unread);
         },
     );
 }
@@ -5285,6 +5314,7 @@ fn redial_with_two_panicking_retired_marks_contains_second_panic() {
 
             let ran1 = Arc::new(AtomicBool::new(false));
             let ran2 = Arc::new(AtomicBool::new(false));
+            let first_panic = Arc::new(OnceLock::new());
             let mut live_pendings = Vec::new();
 
             for (lease_id, pair_req, decode_req, ran, msg) in [
@@ -5307,8 +5337,10 @@ fn redial_with_two_panicking_retired_marks_contains_second_panic() {
                 );
                 let _ = within(pair.wait()).await.expect("pair delivered");
                 let mark = link.waits_put_out(lease_id).expect("pair wait mark");
+                let first_panic = Arc::clone(&first_panic);
                 let (_, waker) = drop_waker(move || {
                     ran.store(true, Ordering::SeqCst);
+                    let _ = first_panic.set(msg);
                     panic_any(msg);
                 });
                 let mut cx = Context::from_waker(&waker);
@@ -5353,10 +5385,14 @@ fn redial_with_two_panicking_retired_marks_contains_second_panic() {
                 let _ = peer.redial_speaking(8, PAGED_FROM);
             }));
             let payload = panicked.expect_err("first panicking retired mark must resume");
-            assert!(matches!(
+            let expected = *first_panic
+                .get()
+                .expect("first panicking retired mark must record its payload");
+            assert_eq!(
                 panic_str(payload.as_ref()),
-                Some("redial-mark-1" | "redial-mark-2")
-            ));
+                Some(expected),
+                "cleanup must resume the first retired mark panic, not the second"
+            );
             assert!(
                 ran1.load(Ordering::SeqCst) && ran2.load(Ordering::SeqCst),
                 "both retired mark waker destructors must run without double-panic abort"
@@ -5387,6 +5423,7 @@ fn hello_with_two_panicking_retired_marks_contains_second_panic() {
 
             let ran1 = Arc::new(AtomicBool::new(false));
             let ran2 = Arc::new(AtomicBool::new(false));
+            let first_panic = Arc::new(OnceLock::new());
 
             for (lease_id, req_id, ran, msg) in [
                 (303u64, 1u8, Arc::clone(&ran1), "hello-mark-1"),
@@ -5408,8 +5445,10 @@ fn hello_with_two_panicking_retired_marks_contains_second_panic() {
                 );
                 let _ = within(single.wait()).await.expect("single delivered");
                 let mark = link.waits_put_out(lease_id).expect("single wait mark");
+                let first_panic = Arc::clone(&first_panic);
                 let (_, waker) = drop_waker(move || {
                     ran.store(true, Ordering::SeqCst);
+                    let _ = first_panic.set(msg);
                     panic_any(msg);
                 });
                 let mut cx = Context::from_waker(&waker);
@@ -5427,10 +5466,14 @@ fn hello_with_two_panicking_retired_marks_contains_second_panic() {
                 let _ = link.shared.hello(GATEWAY, WELCOME_TERM, PAGED_FROM);
             }));
             let payload = panicked.expect_err("first panicking retired mark must resume");
-            assert!(matches!(
+            let expected = *first_panic
+                .get()
+                .expect("first panicking retired mark must record its payload");
+            assert_eq!(
                 panic_str(payload.as_ref()),
-                Some("hello-mark-1" | "hello-mark-2")
-            ));
+                Some(expected),
+                "cleanup must resume the first lapsed mark panic, not the second"
+            );
             assert!(
                 ran1.load(Ordering::SeqCst) && ran2.load(Ordering::SeqCst),
                 "both lapsed mark waker destructors must run without double-panic abort"

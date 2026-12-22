@@ -829,6 +829,8 @@ impl State {
         let Some(unread) = unread else {
             return;
         };
+        // Closed under the lock: a report sent after the caller unlocks fails as `Closed` and
+        // waits in the line, instead of landing in the receiver the caller then drops.
         unread.close();
         while let Ok((frame, made)) = unread.try_recv() {
             if let Some(made) = made {
