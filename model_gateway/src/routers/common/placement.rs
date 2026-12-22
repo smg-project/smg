@@ -50,12 +50,14 @@ use smg_worker::{
     registry::RoutingSnapshot,
     runtime::PoolRoutingSummary,
 };
+use tokio::time::{Instant as TokioInstant, Sleep};
 use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
 use crate::{
     middleware::{
-        scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, ReportedRefusal,
+        scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, sse_keepalive,
+        ReportedRefusal,
     },
     observability::{
         cache_trace,
@@ -1875,107 +1877,128 @@ impl HttpBody for PrependedBody {
         if let Some(Ok(frame)) = &self.first {
             if let Some(data) = frame.data_ref() {
                 let len = data.len() as u64;
-                hint.set_lower(hint.lower().saturating_add(len));
                 if let Some(upper) = hint.upper() {
                     hint.set_upper(upper.saturating_add(len));
                 }
+                hint.set_lower(hint.lower().saturating_add(len));
             }
         }
         hint
     }
 }
 
+fn prepend_frame(response: Response, first: Result<Frame<Bytes>, axum::Error>) -> Response {
+    response.map(|inner| {
+        Body::new(PrependedBody {
+            first: Some(first),
+            inner,
+        })
+    })
+}
+
+struct PendingKeepAlive {
+    deadline: TokioInstant,
+    frame: Bytes,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl PendingKeepAlive {
+    fn poll_expired(&mut self, cx: &mut std::task::Context<'_>) -> Option<Bytes> {
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(self.deadline)));
+        sleep
+            .as_mut()
+            .poll(cx)
+            .is_ready()
+            .then(|| self.frame.clone())
+    }
+}
+
 struct PendingFirstFrame {
-    response: Option<Response>,
-    wait: Option<Preemptible>,
+    pending: Option<(Response, Preemptible)>,
+    keep_alive: Option<PendingKeepAlive>,
 }
 
 impl PendingFirstFrame {
     fn new(response: Response, wait: Preemptible) -> Self {
+        let keep_alive =
+            sse_keepalive::pending_for(&response).map(|(interval, frame)| PendingKeepAlive {
+                deadline: TokioInstant::now() + interval,
+                frame,
+                sleep: None,
+            });
         Self {
-            response: Some(response),
-            wait: Some(wait),
+            pending: Some((response, wait)),
+            keep_alive,
         }
     }
 
-    fn finish_commit(
+    fn commit(
         response: Response,
         wait: Preemptible,
+        wrap: impl FnOnce(Response) -> Response,
         cx: &mut std::task::Context<'_>,
     ) -> Response {
         if wait.commit() {
-            return response;
+            return wrap(response);
         }
-        drop(response);
+        drop((response, wrap));
         poll_preemptible(&wait, cx).unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)))
     }
 
-    /// Races a streaming body's first non-empty frame against preemption before the 200 head
+    /// Races a body's first non-empty frame against preemption and SSE keep-alive before the head
     /// leaves, so a preempted stream returns 503 instead of closing an empty 200 response.
     fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Response> {
         use std::task::Poll;
 
-        let Some(wait) = self.wait.as_ref() else {
-            return Poll::Ready(preempted(Some(NonZeroU16::MIN)));
-        };
-        if let Some(refusal) = poll_preemptible(wait, cx) {
-            self.response = None;
-            self.wait = None;
+        #[expect(clippy::expect_used, reason = "polled only until Ready")]
+        let (mut response, wait) = self
+            .pending
+            .take()
+            .expect("PendingFirstFrame polled after completion");
+        if let Some(refusal) = poll_preemptible(&wait, cx) {
+            self.keep_alive = None;
             return Poll::Ready(refusal);
         }
-        let Some(response) = self.response.as_mut() else {
-            return Poll::Ready(preempted(Some(NonZeroU16::MIN)));
-        };
-        if !response.status().is_success()
-            || response.body().is_end_stream()
-            || response.body().size_hint().exact().is_some()
-        {
-            let response = self.response.take();
-            let wait = self.wait.take();
-            return Poll::Ready(match (response, wait) {
-                (Some(response), Some(wait)) => Self::finish_commit(response, wait, cx),
-                _ => preempted(Some(NonZeroU16::MIN)),
-            });
+        if response.body().is_end_stream() {
+            self.keep_alive = None;
+            return Poll::Ready(Self::commit(response, wait, |r| r, cx));
         }
         loop {
             match Pin::new(response.body_mut()).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
                 Poll::Ready(first) => {
-                    let wait = self.wait.take();
-                    if !wait.as_ref().is_some_and(Preemptible::commit) {
-                        drop(first);
-                        self.response = None;
-                        let refusal = wait
-                            .as_ref()
-                            .and_then(|wait| poll_preemptible(wait, cx))
-                            .unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
-                        return Poll::Ready(refusal);
-                    }
-                    drop(wait);
-                    let Some(response) = self.response.take() else {
-                        return Poll::Ready(preempted(Some(NonZeroU16::MIN)));
-                    };
-                    let response = match first {
-                        Some(first) => response.map(|inner| {
-                            Body::new(PrependedBody {
-                                first: Some(first),
-                                inner,
-                            })
-                        }),
-                        None => response.map(|_| Body::empty()),
-                    };
-                    return Poll::Ready(response);
+                    self.keep_alive = None;
+                    return Poll::Ready(Self::commit(
+                        response,
+                        wait,
+                        |response| match first {
+                            Some(first) => prepend_frame(response, first),
+                            None => response.map(|_| Body::empty()),
+                        },
+                        cx,
+                    ));
                 }
                 Poll::Pending => {
-                    if let Some(refusal) = self
-                        .wait
-                        .as_ref()
-                        .and_then(|wait| poll_preemptible(wait, cx))
-                    {
-                        self.response = None;
-                        self.wait = None;
+                    if let Some(refusal) = poll_preemptible(&wait, cx) {
+                        self.keep_alive = None;
                         return Poll::Ready(refusal);
                     }
+                    if let Some(frame) = self
+                        .keep_alive
+                        .as_mut()
+                        .and_then(|keep_alive| keep_alive.poll_expired(cx))
+                    {
+                        self.keep_alive = None;
+                        return Poll::Ready(Self::commit(
+                            response,
+                            wait,
+                            |response| prepend_frame(response, Ok(Frame::data(frame))),
+                            cx,
+                        ));
+                    }
+                    self.pending = Some((response, wait));
                     return Poll::Pending;
                 }
             }
@@ -2062,9 +2085,8 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
                     }
                     Poll::Pending => Poll::Pending,
                 },
-                WatchProj::Done => {
-                    Poll::Ready(Watched::from_answer(preempted(Some(NonZeroU16::MIN))))
-                }
+                #[expect(clippy::unreachable, reason = "Future::poll is not called after Ready")]
+                WatchProj::Done => unreachable!("Watch polled after completion"),
             }
         }
     }

@@ -1488,6 +1488,8 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
         req
     };
 
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
     let low_req = sse_chat();
     #[expect(
         clippy::disallowed_methods,
@@ -1495,16 +1497,31 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
     )]
     let low = tokio::spawn({
         let app = app.clone();
-        async move { app.oneshot(low_req).await.expect("low response") }
+        async move {
+            let mut work = std::pin::pin!(app.oneshot(low_req));
+            std::future::poll_fn(|cx| {
+                ::metrics::with_local_recorder(&recorder, || work.as_mut().poll(cx))
+            })
+            .await
+            .expect("low response")
+        }
     });
 
     until(
-        "low-priority SSE request reaches worker and receives 200 head",
-        || taken.load(Ordering::SeqCst) == 1,
+        "gateway receives and records the upstream 200 head before first SSE byte",
+        || {
+            handle.render().lines().any(|line| {
+                line.starts_with("smg_router_upstream_responses_total{")
+                    && line.contains(r#"status_code="200""#)
+                    && line.ends_with(" 1")
+            })
+        },
     )
     .await;
-    // Give reqwest time to receive the upstream 200 OK SSE head while prefill holds the first byte.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !low.is_finished(),
+        "gateway must hold the 200 head until the first SSE byte"
+    );
 
     let mut high_req = sse_chat();
     high_req

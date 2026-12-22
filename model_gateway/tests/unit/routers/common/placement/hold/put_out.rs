@@ -691,3 +691,370 @@ fn a_watch_holds_its_work_once() {
         "a work of {alone} bytes watched takes {answering}, and {fallible} where it may hand back"
     );
 }
+
+struct HintedPendingBody {
+    rx: mpsc::Receiver<Result<Bytes, Infallible>>,
+    _placed: Placed,
+    lower: u64,
+    upper: u64,
+}
+
+impl HttpBody for HintedPendingBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.rx).poll_recv(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                let len = bytes.len() as u64;
+                self.lower = self.lower.saturating_sub(len);
+                self.upper = self.upper.saturating_sub(len);
+                Poll::Ready(Some(Ok(Frame::data(bytes))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = SizeHint::new();
+        hint.set_lower(self.lower);
+        hint.set_upper(self.upper);
+        hint
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_error_stream_stays_preemptible_before_its_first_byte() {
+    let (registry, policies) = with_the_right();
+    let worker = RefCell::new(None);
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, mut response) = stream_over(placed.expect("the load limit has room"));
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        *worker.borrow_mut() = Some(frames);
+        response
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(
+        parked.is_pending(),
+        "a stalled 400 error stream must stay preemptible before its first byte"
+    );
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let Poll::Ready(refusal) = poll_noting(victim.as_mut()).0 else {
+        panic!("preempting a stalled 400 error stream must answer 503");
+    };
+    assert_put_out(&refusal);
+    assert!(
+        worker.borrow().as_ref().expect("the work ran").is_closed(),
+        "preemption drops the stalled error stream and releases its load guard"
+    );
+    placed_at_its_turn(turning, &registry, &policies).await;
+
+    let worker = RefCell::new(None);
+    let error_delivers = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, mut response) = stream_over(placed.expect("the load limit has room"));
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        *worker.borrow_mut() = Some(frames);
+        response
+    };
+    let mut delivered = pin!(watched(&policies, error_delivers));
+    assert!(poll_noting(delivered.as_mut()).0.is_pending());
+    let tx = worker.borrow_mut().take().expect("the work ran");
+    tx.send(Ok(Bytes::from_static(b"bad"))).await.expect("send");
+    drop(tx);
+    let response = delivered.await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(&body[..], b"bad");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_body_with_an_exact_size_hint_stays_preemptible_before_its_first_byte() {
+    let (registry, policies) = with_the_right();
+    let worker = RefCell::new(None);
+    let exact_work = async {
+        let hold = RequestHold::default();
+        let placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        let (tx, rx) = mpsc::channel(1);
+        *worker.borrow_mut() = Some(tx);
+        Response::new(Body::new(HintedPendingBody {
+            rx,
+            _placed: placed,
+            lower: 4,
+            upper: 4,
+        }))
+    };
+    let mut exact_victim = pin!(watched(&policies, exact_work));
+    let (parked, wake) = poll_noting(exact_victim.as_mut());
+    assert!(
+        parked.is_pending(),
+        "a pending body with an exact size hint must stay preemptible before its first byte"
+    );
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let Poll::Ready(refusal) = poll_noting(exact_victim.as_mut()).0 else {
+        panic!("preempting a pending exact-hint body must answer 503");
+    };
+    assert_put_out(&refusal);
+    assert!(
+        worker.borrow().as_ref().expect("the work ran").is_closed(),
+        "preemption drops the pending exact-hint body"
+    );
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bounded_streaming_body_replays_its_first_frame_without_panicking_on_size_hint() {
+    let (registry, policies) = with_the_right();
+    let worker = RefCell::new(None);
+    let work = async {
+        let hold = RequestHold::default();
+        let placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        let (tx, rx) = mpsc::channel(1);
+        *worker.borrow_mut() = Some(tx);
+        Response::new(Body::new(HintedPendingBody {
+            rx,
+            _placed: placed,
+            lower: 0,
+            upper: 4,
+        }))
+    };
+    let mut victim = pin!(watched(&policies, work));
+    assert!(poll_noting(victim.as_mut()).0.is_pending());
+    let tx = worker.borrow_mut().take().expect("the work ran");
+    tx.send(Ok(Bytes::from_static(b"abcd")))
+        .await
+        .expect("send");
+    drop(tx);
+    let head = victim.await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let hint = head.body().size_hint();
+    assert_eq!(hint.lower(), 4);
+    assert_eq!(hint.upper(), Some(4));
+    let mut body = at_the_edge(head).into_body();
+    let first = body.frame().await.expect("frame").expect("ok");
+    assert_eq!(first.into_data().ok(), Some(Bytes::from_static(b"abcd")));
+    assert!(body.frame().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_sse_stream_releases_at_the_keep_alive_deadline_and_commits() {
+    use std::sync::Mutex;
+
+    use axum::{
+        extract::Request,
+        http::{header::CONTENT_TYPE, Method},
+        routing::post,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    use crate::middleware::SseKeepAlive;
+
+    const SECS: u64 = 15;
+    type FrameTx = mpsc::Sender<Result<Bytes, Infallible>>;
+    type FrameSlot = Arc<Mutex<Option<FrameTx>>>;
+
+    let sse_app = |secs: u64,
+                   registry: Arc<WorkerRegistry>,
+                   policies: Arc<PolicyRegistry>,
+                   slot: FrameSlot| {
+        let make = move || {
+            let registry = Arc::clone(&registry);
+            let policies = Arc::clone(&policies);
+            let slot = Arc::clone(&slot);
+            move || {
+                let registry = Arc::clone(&registry);
+                let policies = Arc::clone(&policies);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let work_policies = Arc::clone(&policies);
+                    let work = async move {
+                        let hold = RequestHold::default();
+                        let placed = ask_as(&registry, &work_policies, ("", UNDER), &hold)
+                            .expect("the load limit has room");
+                        let (tx, mut response) = stream_over(placed);
+                        response
+                            .headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                        *slot.lock().expect("slot") = Some(tx);
+                        response
+                    };
+                    watched(&policies, work).await
+                }
+            }
+        };
+        Router::new()
+            .route("/v1/chat/completions", post(make()))
+            .route("/v1/messages", post(make()))
+            .route_layer(SseKeepAlive::every_secs(secs).layer())
+    };
+
+    let post_req = |path: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .body(Body::empty())
+            .expect("request")
+    };
+
+    let (registry, policies) = under_always();
+    let policies = Arc::new(policies);
+    let slot = Arc::new(Mutex::new(None));
+    let app = sse_app(
+        SECS,
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        Arc::clone(&slot),
+    );
+
+    let mut pending = pin!(app.clone().oneshot(post_req("/v1/chat/completions")));
+    assert!(
+        poll_noting(pending.as_mut()).0.is_pending(),
+        "silent SSE stream holds the 200 head before keep-alive fires"
+    );
+    tokio::time::sleep(Duration::from_secs(SECS - 1)).await;
+    assert!(
+        poll_noting(pending.as_mut()).0.is_pending(),
+        "silent SSE stream stays held just before the keep-alive deadline"
+    );
+    let head = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .expect("silent SSE stream must release at the keep-alive deadline")
+        .expect("service ok");
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
+    let first = tokio::time::timeout(Duration::ZERO, body.frame())
+        .await
+        .expect("keep-alive ping must arrive immediately with the released head")
+        .expect("ping frame")
+        .expect("ok");
+    assert_eq!(
+        first.into_data().ok(),
+        Some(Bytes::from_static(b": ping\n\n"))
+    );
+
+    let mut turning = arrival(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        futures::poll!(&mut turning).is_pending(),
+        "keep-alive release commits the placement so later arrivals wait"
+    );
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+
+    let second = tokio::time::timeout(Duration::from_secs(SECS + 1), body.frame())
+        .await
+        .expect("EdgeBody continues emitting keep-alive pings on schedule")
+        .expect("second ping")
+        .expect("ok");
+    assert_eq!(
+        second.into_data().ok(),
+        Some(Bytes::from_static(b": ping\n\n"))
+    );
+
+    let tx = slot.lock().expect("slot").take().expect("worker sender");
+    tx.send(Ok(Bytes::from_static(b"data: 1\n\n")))
+        .await
+        .expect("send chunk");
+    let data = tokio::time::timeout(Duration::from_secs(1), body.frame())
+        .await
+        .expect("upstream chunk arrives")
+        .expect("chunk")
+        .expect("ok");
+    assert_eq!(
+        data.into_data().ok(),
+        Some(Bytes::from_static(b"data: 1\n\n"))
+    );
+    drop((tx, body));
+    placed_at_its_turn(turning, &registry, &policies).await;
+
+    let mut messages = pin!(app.clone().oneshot(post_req("/v1/messages")));
+    assert!(poll_noting(messages.as_mut()).0.is_pending());
+    let head = tokio::time::timeout(Duration::from_secs(SECS + 1), messages)
+        .await
+        .expect("messages stream releases at keep-alive deadline")
+        .expect("service ok");
+    let mut body = at_the_edge(head).into_body();
+    let ping = tokio::time::timeout(Duration::ZERO, body.frame())
+        .await
+        .expect("messages ping immediate")
+        .expect("frame")
+        .expect("ok");
+    assert_eq!(
+        ping.into_data().ok(),
+        Some(Bytes::from_static(
+            b"event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        ))
+    );
+    drop((slot.lock().expect("slot").take(), body));
+
+    let mut preempted_early = pin!(app.oneshot(post_req("/v1/chat/completions")));
+    let (parked, wake) = poll_noting(preempted_early.as_mut());
+    assert!(parked.is_pending());
+    tokio::time::sleep(Duration::from_secs(SECS - 5)).await;
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let Poll::Ready(Ok(refusal)) = poll_noting(preempted_early.as_mut()).0 else {
+        panic!("preemption before keep-alive deadline must still answer 503");
+    };
+    assert_put_out(&refusal);
+    drop(slot.lock().expect("slot").take());
+    placed_at_its_turn(turning, &registry, &policies).await;
+
+    let disabled = sse_app(
+        0,
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        Arc::clone(&slot),
+    );
+    let mut silent = pin!(disabled.oneshot(post_req("/v1/chat/completions")));
+    assert!(poll_noting(silent.as_mut()).0.is_pending());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let (parked, wake) = poll_noting(silent.as_mut());
+    assert!(
+        parked.is_pending(),
+        "keep-alive disabled (0) keeps silent stream preemptible"
+    );
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let Poll::Ready(Ok(refusal)) = poll_noting(silent.as_mut()).0 else {
+        panic!("preempting a silent stream with keep-alive disabled must answer 503");
+    };
+    assert_put_out(&refusal);
+    drop(slot.lock().expect("slot").take());
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "PendingFirstFrame polled after completion")]
+async fn a_completed_pending_first_frame_panics_on_repoll_instead_of_fabricating_503() {
+    let (registry, policies) = with_the_right();
+    let work = async {
+        let hold = RequestHold::default();
+        let _placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        let wait = take_preemptible().expect("preemptible wait");
+        let mut pending = PendingFirstFrame::new(head(StatusCode::OK), wait);
+        let ready = std::future::poll_fn(|cx| pending.poll(cx)).await;
+        assert_eq!(ready.status(), StatusCode::OK);
+        let _ = std::future::poll_fn(|cx| pending.poll(cx)).await;
+        head(StatusCode::OK)
+    };
+    let _ = watched(&policies, work).await;
+}
