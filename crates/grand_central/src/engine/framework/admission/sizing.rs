@@ -37,11 +37,10 @@ impl DirtyPage {
             self.summary.fetch_or(word_bit, SeqCst);
         }
     }
-    fn clear(&self, offset: usize) -> bool {
-        let bit = 1_u64 << (offset & 63);
-        self.words[offset >> 6].fetch_and(!bit, SeqCst) & bit != 0
+    fn clear(&self, offset: usize) {
+        self.words[offset >> 6].fetch_and(!(1_u64 << (offset & 63)), SeqCst);
     }
-    fn drain(&self, base: usize, visit: &mut impl FnMut(usize)) {
+    fn drain_while(&self, base: usize, visit: &mut impl FnMut(usize) -> bool) -> bool {
         if self.summary.load(SeqCst) != 0 {
             let mut summary = self.summary.swap(0, SeqCst);
             while summary != 0 {
@@ -49,11 +48,16 @@ impl DirtyPage {
                 summary &= summary - 1;
                 let mut bits = self.words[word].swap(0, SeqCst);
                 while bits != 0 {
-                    visit(base + (word << 6) + bits.trailing_zeros() as usize);
+                    if !visit(base + (word << 6) + bits.trailing_zeros() as usize) {
+                        self.words[word].fetch_or(bits, SeqCst);
+                        self.summary.fetch_or((1_u64 << word) | summary, SeqCst);
+                        return true;
+                    }
                     bits &= bits - 1;
                 }
             }
         }
+        false
     }
 }
 
@@ -142,37 +146,47 @@ impl Dirty {
             }
         }
     }
-    pub(super) fn clear(&self, slot: u32) -> bool {
+    pub(super) fn clear(&self, slot: u32) {
         let idx = slot as usize;
         if idx < PAGE_SLOTS {
-            self.inline.clear(idx)
+            self.inline.clear(idx);
         } else if slot != NO_SLOT {
             let page_idx = (idx / PAGE_SLOTS) - 1;
             let overflow = self.overflow.load();
-            overflow
-                .as_deref()
-                .and_then(|o| o.pages.get(page_idx))
-                .is_some_and(|page| page.clear(idx % PAGE_SLOTS))
-        } else {
-            false
+            if let Some(page) = overflow.as_deref().and_then(|o| o.pages.get(page_idx)) {
+                page.clear(idx % PAGE_SLOTS);
+            }
         }
     }
     pub(super) fn drain(&self, mut visit: impl FnMut(usize)) {
-        self.inline.drain(0, &mut visit);
+        let _ = self.drain_while(|slot| {
+            visit(slot);
+            true
+        });
+    }
+    pub(super) fn drain_while(&self, mut visit: impl FnMut(usize) -> bool) -> bool {
+        if self.inline.drain_while(0, &mut visit) {
+            return true;
+        }
         if self.overflowed.load(SeqCst) && self.overflowed.swap(false, SeqCst) {
             let overflow = self.overflow.load();
-            if let Some(o) = overflow.as_deref() {
-                o.root.drain(0, &mut |group_idx| {
-                    if let Some(group) = o.groups.get(group_idx) {
-                        group.drain(group_idx * PAGE_SLOTS, &mut |page_idx| {
-                            if let Some(page) = o.pages.get(page_idx) {
-                                page.drain((page_idx + 1) * PAGE_SLOTS, &mut visit);
-                            }
-                        });
-                    }
-                });
+            let more = overflow.as_deref().is_some_and(|o| {
+                o.root.drain_while(0, &mut |g| {
+                    o.groups.get(g).is_none_or(|grp| {
+                        !grp.drain_while(g * PAGE_SLOTS, &mut |p| {
+                            o.pages
+                                .get(p)
+                                .is_none_or(|pg| !pg.drain_while((p + 1) * PAGE_SLOTS, &mut visit))
+                        })
+                    })
+                })
+            });
+            if more {
+                self.overflowed.store(true, SeqCst);
+                return true;
             }
         }
+        false
     }
 }
 
@@ -225,7 +239,7 @@ impl Sizing {
         let eq = |(cur, _): &(Arc<WorkerLoad>, bool)| Arc::ptr_eq(cur, load);
         if g.members.get(idx).and_then(Option::as_ref).is_some_and(eq) {
             g.members[idx] = None;
-            let _ = self.dirty.clear(slot);
+            self.dirty.clear(slot);
             g.free.push(slot);
         }
     }
@@ -236,7 +250,7 @@ impl Sizing {
     }
     pub(super) fn refresh_slot(&self, slot: u32, load: &WorkerLoad) {
         if slot != NO_SLOT {
-            let _ = self.dirty.clear(slot);
+            self.dirty.clear(slot);
             self.refresh_load(slot, load);
         }
     }

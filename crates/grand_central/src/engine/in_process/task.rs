@@ -175,7 +175,15 @@ impl InProcess {
     }
 
     pub(crate) fn wake_tickets(&self, now: Instant) {
-        let _woken = self.held(|| self.tickets.wake_deferred_orders(&*self.in_force(), now));
+        let _woken = self.held(|| {
+            let doc = self.in_force();
+            let adm = doc.spec.engine().admitted();
+            if adm.is_some_and(|a| a.reconcile_pending_stale()) {
+                self.tickets.reported(&*doc, now);
+            } else {
+                self.tickets.wake_deferred_orders(&*doc, now);
+            }
+        });
     }
 
     async fn run_with(&self, upkeep: impl Fn(Instant)) {

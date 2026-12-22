@@ -1,6 +1,7 @@
 //! End-to-end rollback unwind reconciliation in O(1) with immediate waiter wakeups.
 
 use std::{
+    collections::HashSet,
     future::Future,
     pin::pin,
     sync::{
@@ -8,9 +9,10 @@ use std::{
         Arc,
     },
     task::{Context, Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use smg_worker::{
     identity::basic::Worker,
@@ -23,8 +25,11 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::admission::{at_the_unobservable_recheck, on_worker_load},
+        decision::Target,
+        framework::admission::{at_the_unobservable_recheck, on_worker_load, Part},
         in_process::tickets::{tests::at_the_wake_one, Rooms},
+        records::WorkerVerdict,
+        worker_id, Role,
     },
     tracking::Placed,
 };
@@ -301,4 +306,169 @@ async fn mixed_room_drop_turn_and_unbook_hold_guard_do_not_scan_observable_worke
         drop(place_a(Some(t2)).expect("t2 places once u0 reopens"));
         drop(engine.turn(t3));
     }
+}
+
+#[tokio::test]
+async fn observable_rollback_burst_bounds_placement_work_and_drains_via_background_wake() {
+    const BURST: usize = 16;
+    let limit =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
+    let engine = counting_hosted(&two_model_spec("model-a", limit.clone(), "model-b", limit));
+
+    let workers_a: Vec<Arc<dyn Worker>> = (0..FLEET)
+        .map(|i| ready_worker(&format!("http://127.0.0.1:{}", 24_000 + i), "model-a"))
+        .collect();
+    let workers_b: Vec<Arc<dyn Worker>> = (0..16)
+        .map(|i| ready_worker(&format!("http://127.0.0.1:{}", 25_000 + i), "model-b"))
+        .collect();
+    let ids_a: Vec<_> = workers_a.iter().map(|w| worker_id(&**w)).collect();
+    let members_a = PublishedList::new(Arc::from(workers_a.clone()));
+    let members_b = PublishedList::new(Arc::from(workers_b));
+
+    let place_a = |ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of("model-a", WorkerLists::Single(members_a.lent()))
+        })
+    };
+    let place_b = || {
+        engine.place(&PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("model-b", WorkerLists::Single(members_b.lent()))
+        })
+    };
+
+    drop(place_a(None).expect("staffs model-a"));
+    drop(place_b().expect("staffs model-b"));
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room_a = Rooms::room(&*doc, "obs", "model-a", FIRST).expect("room-a");
+
+    let _g_rest: Vec<_> = workers_a[BURST..]
+        .iter()
+        .map(|w| Placed::from(Arc::clone(w)).guard(None))
+        .collect();
+    for (i, &id) in ids_a[..BURST].iter().enumerate() {
+        let target = Target {
+            position: u32::try_from(i).expect("burst index fits u32"),
+            id,
+            dp_rank: 0,
+            pair: None,
+        };
+        assert!(admitted.record(
+            Key::Seed(1000 + i as u64),
+            &room_a,
+            Part::default(),
+            FIRST,
+            &target
+        ));
+    }
+
+    let Err(Unplaced::Held(t_wait)) = place_a(None) else {
+        panic!("waiter must queue when all 64 workers are saturated");
+    };
+    let (woke_wait, waker_wait) = recording_waker();
+    let mut cx_wait = Context::from_waker(&waker_wait);
+    let mut turn_wait = pin!(engine.turn(t_wait));
+    assert!(turn_wait.as_mut().poll(&mut cx_wait).is_pending());
+
+    for i in 0..BURST {
+        admitted.rollback_unbook(Key::Seed(1000 + i as u64), FIRST);
+    }
+    assert!(room_a.needs_unobservable_recheck());
+    assert!(room_a.unbooking_closed());
+
+    let seen_placement = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let placement_reads = Arc::new(AtomicUsize::new(0));
+    let other_reads = Arc::new(AtomicUsize::new(0));
+    let seen_cb = Arc::clone(&seen_placement);
+    let reads_cb = Arc::clone(&placement_reads);
+    let other_cb = Arc::clone(&other_reads);
+    let hook = on_worker_load(move |w| {
+        let url = w.url();
+        if let Some(port) = url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if (24_000..24_000 + BURST).contains(&port) {
+                seen_cb.lock().insert(url.to_owned());
+                reads_cb.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+        }
+        other_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Single placement must reconcile only an O(1) bounded slice and schedule background draining.
+    let Err(Unplaced::Held(t_arrival)) = place_a(None) else {
+        panic!("arrival must queue while burst reconciliation remains pending");
+    };
+    drop(hook);
+
+    let first_distinct = seen_placement.lock().len();
+    assert!(
+        (1..=2).contains(&first_distinct),
+        "single placement must reconcile O(1) dirty members, got {first_distinct} of {BURST}"
+    );
+    assert!(
+        placement_reads.load(Ordering::SeqCst) <= 4,
+        "single placement must do O(1) load reads, got {}",
+        placement_reads.load(Ordering::SeqCst)
+    );
+    assert_eq!(other_reads.load(Ordering::SeqCst), 0);
+    assert!(
+        room_a.needs_unobservable_recheck() && room_a.unbooking_closed(),
+        "pending gate must stay armed while remaining dirty members await background drain"
+    );
+
+    // Verify background wake was scheduled and drains the remaining dirty members cleanly.
+    tokio::time::timeout(Duration::from_millis(50), engine.ticket_wake().notified())
+        .await
+        .expect("bounded placement must notify the background wake path");
+
+    let seen_bg = Arc::new(Mutex::new(seen_placement.lock().clone()));
+    let seen_bg_cb = Arc::clone(&seen_bg);
+    let other_bg = Arc::new(AtomicUsize::new(0));
+    let other_bg_cb = Arc::clone(&other_bg);
+    let hook_bg = on_worker_load(move |w| {
+        let url = w.url();
+        if let Some(port) = url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if (24_000..24_000 + BURST).contains(&port) {
+                seen_bg_cb.lock().insert(url.to_owned());
+                return;
+            }
+        }
+        other_bg_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    engine.wake_tickets(Instant::now());
+    drop(hook_bg);
+
+    assert_eq!(
+        seen_bg.lock().len(),
+        BURST,
+        "background wake must drain all remaining rolled-back members"
+    );
+    assert_eq!(other_bg.load(Ordering::SeqCst), 0);
+    assert!(!room_a.needs_unobservable_recheck());
+    assert!(!room_a.unbooking_closed());
+    for &id in &ids_a[..BURST] {
+        assert_eq!(
+            admitted
+                .verdicts(&room_a, Some(-100))
+                .overloaded(Role::Single, (id, 0)),
+            Some(false)
+        );
+    }
+    assert!(woke_wait.0.load(Ordering::SeqCst));
+    assert_eq!(
+        turn_wait.as_mut().poll(&mut cx_wait),
+        Poll::Ready(Turn::Now)
+    );
+    drop(place_a(Some(t_wait)).expect("waiter places once burst finishes draining"));
+    drop(engine.turn(t_arrival));
 }

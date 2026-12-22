@@ -337,10 +337,16 @@ impl<'d> Loaded<'_, 'd> {
         if reopened {
             self.object.tickets.reported(self.document, now);
         }
-        if limits.needs_unobservable_recheck()
-            && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())
-        {
-            self.object.tickets.reported(self.document, now);
+        if limits.needs_unobservable_recheck() {
+            let (reopened, more) = admitted.recheck_stale_bounded(limits);
+            if more {
+                self.object.tickets.orders_wake().notify_one();
+            }
+            if !more && (reopened | admitted.takes_owed()) {
+                self.object.tickets.reported(self.document, now);
+            } else if admitted.takes_owed() {
+                self.object.tickets.woken(self.document, now);
+            }
         }
         Some((admitted, limits))
     }

@@ -675,9 +675,14 @@ impl Since {
             self.load.add_unsent(-1);
         }
         if self.load.over.load(SeqCst) & RETIRED == 0 {
-            self.load_limits.mark_stale_member(self.stale_slot);
+            self.mark_stale();
         }
         self.mark_sizing_dirty();
+    }
+
+    pub(super) fn mark_stale(&self) {
+        self.stale_pending.store(true, SeqCst);
+        self.load_limits.mark_stale_member(self.stale_slot);
     }
 
     #[inline(always)]
