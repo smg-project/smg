@@ -1,4 +1,4 @@
-//! `sent.in_flight` on the `prefill` role.
+//! `candidate.in_flight` on the `prefill` role.
 
 use std::{
     future::Future,
@@ -37,7 +37,7 @@ fn unobservable_sides() -> (Sides, Arc<dyn Worker>) {
 
 fn prefill_limit(limit: u32) -> PolicySpec {
     let load_limits = json!({
-        "prefill": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }],
+        "prefill": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }],
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     holding(presets, 1, load_limits, 8)
@@ -291,7 +291,7 @@ async fn a_replicated_prefill_batch_guard_counts_every_replica_for_preemption() 
         "prefill": [{
             "limit": 2,
             "reopen_at_percent": 25,
-            "metrics": [{ "name": "sent.in_flight" }]
+            "metrics": [{ "name": "candidate.in_flight" }]
         }]
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -553,7 +553,7 @@ async fn a_replicated_prefill_batch_guard_catches_judgment_unwind_and_registers_
         "prefill": [{
             "limit": 2,
             "reopen_at_percent": 25,
-            "metrics": [{ "name": "sent.in_flight" }]
+            "metrics": [{ "name": "candidate.in_flight" }]
         }]
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");

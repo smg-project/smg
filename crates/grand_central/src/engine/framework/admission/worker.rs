@@ -757,7 +757,7 @@ impl Since {
     /// thresholds before reading the tally. Sequential consistency forces one to see
     /// the other's write.
     ///
-    /// On a live `sent.in_flight` member, newly published overload marks are
+    /// On a live `candidate.in_flight` member, newly published overload marks are
     /// revalidated against current live load in [`Self::stabilize`]: `+free`
     /// deltas from clearing CAS transitions are held until the follow-up
     /// re-cross finishes so concurrent increments cannot observe transient free
@@ -869,7 +869,7 @@ impl Since {
         self.stabilize(true, false)
     }
 
-    /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
+    /// Rechecks an unobservable `candidate.in_flight` member (no `WorkerRuntime`
     /// observer), serialized under `Admitted::kept`. On a sized pool, only owes
     /// a sizing wake when live `in_flight` actually fell below the last observed
     /// value, avoiding per-request wake passes under a steady backlog.
@@ -894,7 +894,7 @@ impl Since {
 
     /// Reconciles overload marks on this member until both clearing CAS
     /// transitions (re-crossed before publishing `+free`) and newly added CAS
-    /// marks (revalidated on live `sent.in_flight` members) stabilize.
+    /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool, allow_new_marks: bool) -> bool {

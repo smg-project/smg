@@ -584,7 +584,7 @@ async fn a_late_pick_behind_an_expired_owner_counts_under_the_next_generation_an
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
     };
     let requests = json!([{ "name": "sent.requests" }]);
-    let both = json!([{ "name": "sent.requests" }, { "name": "sent.in_flight" }]);
+    let both = json!([{ "name": "sent.requests" }, { "name": "candidate.in_flight" }]);
 
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1, both))));
     let list = pool(1);
@@ -651,7 +651,7 @@ fn a_late_pick_that_unwinds_in_the_next_documents_load_read_leaves_nothing_booke
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
     };
     let requests = json!([{ "name": "sent.requests" }]);
-    let both = json!([{ "name": "sent.requests" }, { "name": "sent.in_flight" }]);
+    let both = json!([{ "name": "sent.requests" }, { "name": "candidate.in_flight" }]);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1, requests))));
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
@@ -684,7 +684,7 @@ fn in_flight_spec(generation: u64, limit: u32) -> AppliedSpec {
         .holding_requests()
         .counting_worker_load();
     let limits =
-        json!({ "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }] });
+        json!({ "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let doc = holding(stock("round_robin"), generation, limits, 8);
     AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
 }
@@ -697,7 +697,7 @@ async fn a_reload_keeps_unsent_in_flight_and_ahead_guard_restore_across_generati
 
     engine.apply(in_flight_spec(2, 1)).expect("applies gen 2");
     let Err(Unplaced::Held(ticket)) = place_now(engine, &members).map(|_| ()) else {
-        panic!("gen 2 must hold while gen 1's unsent sent.in_flight booking stands");
+        panic!("gen 2 must hold while gen 1's unsent candidate.in_flight booking stands");
     };
     let mut turn = pin!(engine.turn(ticket));
     let mut cx = Context::from_waker(Waker::noop());
@@ -1014,14 +1014,14 @@ fn a_guard_ahead_acquired_while_in_flight_is_disabled_does_not_double_count_when
 
     engine
         .apply(single_req_spec(2, 2))
-        .expect("applies gen 2 without sent.in_flight");
+        .expect("applies gen 2 without candidate.in_flight");
     let ahead = first.guard_ahead(None);
 
     engine
         .apply(in_flight_spec(3, 2))
-        .expect("restores sent.in_flight in gen 3");
+        .expect("restores candidate.in_flight in gen 3");
     let second = place_now(engine, &members).expect(
-        "guard_ahead acquired while sent.in_flight was disabled must count once when restored",
+        "guard_ahead acquired while candidate.in_flight was disabled must count once when restored",
     );
     let Err(Unplaced::Held(full)) = place_now(engine, &members).map(|_| ()) else {
         panic!("2 of 2 fills gen 3 limit");
@@ -1046,9 +1046,9 @@ fn a_guard_ahead_acquired_while_in_flight_is_disabled_does_not_double_count_when
     let ahead_plain = first_plain.guard_ahead(None);
     engine
         .apply(in_flight_spec(5, 2))
-        .expect("restores sent.in_flight in gen 5");
+        .expect("restores candidate.in_flight in gen 5");
     let second_plain = place_now(engine, &members).expect(
-        "guard_ahead acquired under plain spec must count once when sent.in_flight returns",
+        "guard_ahead acquired under plain spec must count once when candidate.in_flight returns",
     );
     let Err(Unplaced::Held(full3)) = place_now(engine, &members).map(|_| ()) else {
         panic!("2 of 2 fills gen 5 limit");
@@ -1072,8 +1072,10 @@ fn a_prefill_unsent_ahead_acquired_while_in_flight_is_disabled_does_not_double_c
         let doc = holding(presets, generation, limits, 8);
         AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
     };
-    let pair_engine: &'static InProcess =
-        Box::leak(Box::new(InProcess::new(pair_prefill(1, "sent.in_flight"))));
+    let pair_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(pair_prefill(
+        1,
+        "candidate.in_flight",
+    ))));
     let sides = single_pair_sides();
     let place_pair = || pair_engine.place(&sides.request(false));
     let placed_a = PlacedPair::by_engine(place_pair().expect("pair 1/2"), Stated::nothing())
@@ -1083,14 +1085,14 @@ fn a_prefill_unsent_ahead_acquired_while_in_flight_is_disabled_does_not_double_c
 
     pair_engine
         .apply(pair_prefill(2, "sent.requests"))
-        .expect("applies gen 2 without sent.in_flight");
+        .expect("applies gen 2 without candidate.in_flight");
     let prefill_ahead = unsent_a.ahead(worker_a, None);
 
     pair_engine
-        .apply(pair_prefill(3, "sent.in_flight"))
-        .expect("restores sent.in_flight in gen 3");
+        .apply(pair_prefill(3, "candidate.in_flight"))
+        .expect("restores candidate.in_flight in gen 3");
     let pair_b = place_pair().expect(
-        "Unsent::ahead acquired while sent.in_flight was disabled must count once when restored",
+        "Unsent::ahead acquired while candidate.in_flight was disabled must count once when restored",
     );
     let Err(Unplaced::Held(pair_full)) = place_pair().map(|_| ()) else {
         panic!("2 of 2 fills gen 3 prefill limit");
@@ -1340,8 +1342,7 @@ async fn a_retained_booking_taken_on_an_alternate_worker_keeps_the_booked_worker
         .holding_requests()
         .counting_worker_load();
     let passthrough_in_flight = |generation: u64, limit: u32| {
-        let limits =
-            json!({ "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let limits = json!({ "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }] });
         let doc = holding(stock("passthrough"), generation, limits, 8);
         AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
     };
@@ -1381,13 +1382,13 @@ async fn a_retained_booking_taken_on_an_alternate_worker_keeps_the_booked_worker
 
     engine
         .apply(AppliedSpec::validate_in(&plain_spec(2), &catalog, &[]).expect("validates"))
-        .expect("disables sent.in_flight in gen 2");
+        .expect("disables candidate.in_flight in gen 2");
     let ahead = placed.guard_ahead(None);
     assert_eq!((worker_a.load(), worker_b.load()), (0, 1));
 
     engine
         .apply(passthrough_in_flight(3, 1))
-        .expect("restores sent.in_flight at limit 1 in gen 3");
+        .expect("restores candidate.in_flight at limit 1 in gen 3");
     let closed_before_drop = match place_now(engine, &only_a) {
         Ok(warmup) => {
             drop(warmup);
@@ -1440,9 +1441,9 @@ async fn a_reload_from_sent_requests_to_sent_in_flight_keeps_unsent_bookings_and
     let first = place_now(engine, &members).expect("books 1/1 under gen 1 sent.requests");
     engine
         .apply(in_flight_spec(2, 1))
-        .expect("reloads to gen 2 sent.in_flight at limit 1");
+        .expect("reloads to gen 2 candidate.in_flight at limit 1");
     let Err(Unplaced::Held(ticket)) = place_now(engine, &members).map(|_| ()) else {
-        panic!("reloading from sent.requests to sent.in_flight at limit 1 must hold behind unsent booking");
+        panic!("reloading from sent.requests to candidate.in_flight at limit 1 must hold behind unsent booking");
     };
     let mut turn = pin!(engine.turn(ticket));
     let mut cx = Context::from_waker(Waker::noop());
@@ -1452,7 +1453,7 @@ async fn a_reload_from_sent_requests_to_sent_in_flight_keeps_unsent_bookings_and
     assert_eq!(
         turn.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
-        "releasing gen 1 sent.requests booking wakes gen 2 sent.in_flight waiter"
+        "releasing gen 1 sent.requests booking wakes gen 2 candidate.in_flight waiter"
     );
     let woken = engine
         .place(&PlaceRequest {
@@ -1472,12 +1473,12 @@ async fn a_reload_from_sent_requests_to_sent_in_flight_keeps_unsent_bookings_and
 
     engine
         .apply(in_flight_spec(4, 2))
-        .expect("reloads to gen 4 sent.in_flight at limit 2");
+        .expect("reloads to gen 4 candidate.in_flight at limit 2");
     let b = place_now(engine, &members).expect(
-        "guard_ahead acquired under sent.requests must count once when sent.in_flight turns on",
+        "guard_ahead acquired under sent.requests must count once when candidate.in_flight turns on",
     );
     let Err(Unplaced::Held(full)) = place_now(engine, &members).map(|_| ()) else {
-        panic!("2/2 fills gen 4 sent.in_flight limit");
+        panic!("2/2 fills gen 4 candidate.in_flight limit");
     };
     engine.give_up(full, ReleaseReason::Abandoned);
 
@@ -1510,13 +1511,13 @@ async fn a_reload_from_sent_requests_to_sent_in_flight_keeps_unsent_bookings_and
     let prefill_ahead = unsent_a.ahead(worker_a, None);
 
     pair_engine
-        .apply(pair_prefill(2, "sent.in_flight"))
-        .expect("reloads pair prefill to sent.in_flight at limit 2");
+        .apply(pair_prefill(2, "candidate.in_flight"))
+        .expect("reloads pair prefill to candidate.in_flight at limit 2");
     let pair_b = place_pair().expect(
-        "prefill Unsent::ahead acquired under sent.requests must count once under sent.in_flight",
+        "prefill Unsent::ahead acquired under sent.requests must count once under candidate.in_flight",
     );
     let Err(Unplaced::Held(pair_full)) = place_pair().map(|_| ()) else {
-        panic!("2/2 fills pair prefill sent.in_flight limit");
+        panic!("2/2 fills pair prefill candidate.in_flight limit");
     };
     pair_engine.give_up(pair_full, ReleaseReason::Abandoned);
     drop((prefill_ahead, unsent_a, placed_a.decode, pair_b));
@@ -1830,9 +1831,9 @@ async fn a_release_captured_under_a_plain_document_wakes_a_restored_generations_
 
     if_engine
         .apply(in_flight_spec(3, 1))
-        .expect("restores sent.in_flight at limit 1 in gen 3");
+        .expect("restores candidate.in_flight at limit 1 in gen 3");
     let Err(Unplaced::Held(if_ticket)) = place_now(if_engine, &unobs_members).map(|_| ()) else {
-        panic!("gen 3 sent.in_flight must hold behind live raw guard");
+        panic!("gen 3 candidate.in_flight must hold behind live raw guard");
     };
     let mut if_turn = pin!(if_engine.turn(if_ticket));
     assert!(if_turn.as_mut().poll(&mut cx).is_pending());
@@ -1849,7 +1850,7 @@ async fn a_release_captured_under_a_plain_document_wakes_a_restored_generations_
             ticket: Some(if_ticket),
             ..request(-100, 0, None, WorkerLists::Single(unobs_members.lent()))
         })
-        .expect("woken gen 3 sent.in_flight ticket places");
+        .expect("woken gen 3 candidate.in_flight ticket places");
     drop(if_woken);
     assert_eq!(record_count(if_engine), 0);
 }
@@ -1864,7 +1865,7 @@ async fn a_load_panic_during_equal_size_cross_reload_conversion_closes_upper_in_
             holding(
                 stock("round_robin"),
                 generation,
-                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                 4,
             ),
             json!([
@@ -1872,7 +1873,7 @@ async fn a_load_panic_during_equal_size_cross_reload_conversion_closes_upper_in_
                 { "priority": -1, "size": 4, "timeout_ms": 1000 }
             ]),
         );
-        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates banded sent.in_flight")
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates banded candidate.in_flight")
     };
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(banded_in_flight(1))));
     let list = pool(1);
@@ -1892,7 +1893,7 @@ async fn a_load_panic_during_equal_size_cross_reload_conversion_closes_upper_in_
 
     engine
         .apply(banded_in_flight(2))
-        .expect("reloads to gen 2 banded sent.in_flight");
+        .expect("reloads to gen 2 banded candidate.in_flight");
     let Err(Unplaced::Held(low_closed)) = place_band(-11, None).map(|_| ()) else {
         panic!("50% lower band closes at 1/2 in gen 2");
     };
@@ -2365,7 +2366,7 @@ fn a_load_panic_during_conversion_recheck_confirms_provisional_mark_under_finite
                     "reopen_at_percent": 50,
                     "metrics": [
                         { "name": "sent.requests" },
-                        { "name": "sent.in_flight" },
+                        { "name": "candidate.in_flight" },
                     ],
                 }]
             }),

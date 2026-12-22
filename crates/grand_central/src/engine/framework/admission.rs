@@ -1219,7 +1219,7 @@ struct WorkerLoad {
     near: Tally,
     /// Odd while a restate holds sends in neither [`BookedSlot::on`] nor what it states.
     restating: AtomicU32,
-    /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
+    /// First-pool `candidate.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
