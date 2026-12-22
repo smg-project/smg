@@ -609,7 +609,7 @@ impl<'a> PairLists<'a> {
         };
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
-            .judged_by(Role::Prefill, verdicts.as_ref())
+            .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()))
             .unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
@@ -655,7 +655,7 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts

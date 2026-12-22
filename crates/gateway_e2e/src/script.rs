@@ -120,6 +120,10 @@ pub struct Answer {
     pub headers: BTreeMap<String, String>,
     pub body: String,
     pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encodes_incomplete: bool,
     pub took_ms: u64,
     #[serde(skip)]
     pub sent_at: Duration,
@@ -172,6 +176,8 @@ pub struct SpecEdit {
 pub struct Seen {
     pub answers: BTreeMap<String, Vec<Answer>>,
     pub received: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub calls: BTreeMap<String, BTreeMap<String, u64>>,
     pub own: BTreeMap<String, u64>,
     #[serde(skip)]
     pub own_before_replace: BTreeMap<String, u64>,
@@ -578,14 +584,17 @@ async fn finish_seen(
     seen: &mut Seen,
 ) -> Result<()> {
     for worker in &bed.workers {
-        let all = bed.received(client, worker).await?;
+        let (all, calls) = bed.ops_counts(client, worker).await?;
         let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
         seen.received
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
+        if !calls.is_empty() {
+            seen.calls.insert(worker.name.clone(), calls);
+        }
         seen.own.insert(worker.name.clone(), own);
     }
     let gateways = bed.gateway_names();
-    if gateways.is_empty() {
+    if gateways.is_empty() && bed.controller_name().is_none() {
         bail!("the bed has no gateway");
     }
     seen.gateways.clone_from(&gateways);
