@@ -216,7 +216,10 @@ async fn load_tokenizer_of_import(
     let spec = &worker.metadata().spec;
     let cards = worker.models();
     for model_id in worker_model_ids(worker) {
-        if context.tokenizer_registry.contains(&model_id) {
+        if context
+            .tokenizer_load_failures
+            .has_committed_tokenizer(&context.tokenizer_registry, &model_id)
+        {
             continue;
         }
         let card = cards.iter().find(|c| c.id == model_id);
@@ -233,6 +236,12 @@ async fn load_tokenizer_of_import(
             .is_some_and(|live| Arc::ptr_eq(&live, worker))
         {
             return;
+        }
+        if context
+            .tokenizer_load_failures
+            .has_committed_tokenizer(&context.tokenizer_registry, &model_id)
+        {
+            continue;
         }
         let submit_now = match (
             mode,
@@ -253,6 +262,7 @@ async fn load_tokenizer_of_import(
             (ImportLoadMode::ReadyRecovery, Some(src)) => context
                 .tokenizer_load_failures
                 .should_submit_ready_recovery(
+                    &context.tokenizer_registry,
                     &model_id,
                     PendingReadyRecovery {
                         worker_id: worker_id.clone(),

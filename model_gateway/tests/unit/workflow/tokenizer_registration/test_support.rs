@@ -62,6 +62,12 @@ impl TokenizerLoadFailures {
             .map_or(0, |s| s.active_candidates.len())
     }
 
+    pub(crate) fn pending_recovery_count(&self, model: &str) -> usize {
+        self.by_model
+            .get(model)
+            .map_or(0, |s| s.pending_recoveries.len())
+    }
+
     pub(crate) fn terminal_failure(&self, model: &str) -> Option<TokenizerLoadFailure> {
         self.by_model.get(model).and_then(|s| s.failure.clone())
     }

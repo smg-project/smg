@@ -171,6 +171,7 @@ struct ModelLoadState {
     pending_failure: Option<TokenizerLoadFailure>,
     handoff_job_id: Option<String>,
     deferred_error: Option<String>,
+    provisional_id: Option<String>,
     active_candidates: HashMap<String, TokenizerCandidate>,
     pending_recoveries: VecDeque<PendingReadyRecovery>,
 }
@@ -178,6 +179,12 @@ struct ModelLoadState {
 impl ModelLoadState {
     fn has_active(&self) -> bool {
         self.in_flight > 0 || self.pending_restores > 0
+    }
+
+    fn has_committed(&self, registry: &TokenizerRegistry, model: &str) -> bool {
+        registry
+            .get_by_name(model)
+            .is_some_and(|entry| self.provisional_id.as_deref() != Some(entry.id.as_str()))
     }
 
     fn is_removed(&self) -> bool {
@@ -414,6 +421,67 @@ impl TokenizerLoadFailures {
         state.active_candidates.insert(job_id.to_owned(), cand);
     }
 
+    fn update_active_candidate(&self, model: &str, job_id: &str, cand: TokenizerCandidate) {
+        if let Some(mut state) = self.by_model.get_mut(model) {
+            if let Some(slot) = state.active_candidates.get_mut(job_id) {
+                *slot = cand;
+            }
+        }
+    }
+
+    fn mark_provisional(&self, model: &str, id: &str) {
+        self.by_model
+            .entry(model.to_owned())
+            .or_default()
+            .provisional_id = Some(id.to_owned());
+    }
+
+    fn commit_provisional(&self, registry: &TokenizerRegistry, model: &str, id: &str) {
+        if let Some(mut state) = self.by_model.get_mut(model) {
+            if state.provisional_id.as_deref() == Some(id) {
+                state.provisional_id = None;
+                if registry
+                    .get_by_name(model)
+                    .is_some_and(|entry| entry.id == id)
+                {
+                    state.pending_recoveries.clear();
+                }
+            }
+        }
+        self.forget_if_blank(model);
+    }
+
+    fn rollback_provisional(&self, registry: &TokenizerRegistry, model: &str, id: &str) -> bool {
+        let removed = match self.by_model.get_mut(model) {
+            Some(mut state) => {
+                let removed = registry.remove_if_id(model, id).is_some();
+                if state.provisional_id.as_deref() == Some(id) {
+                    state.provisional_id = None;
+                }
+                removed
+            }
+            None => registry.remove_if_id(model, id).is_some(),
+        };
+        self.forget_if_blank(model);
+        removed
+    }
+
+    pub(crate) fn has_committed_tokenizer(
+        &self,
+        registry: &TokenizerRegistry,
+        model: &str,
+    ) -> bool {
+        let Some(entry) = registry.get_by_name(model) else {
+            return false;
+        };
+        if let Some(state) = self.by_model.get(model) {
+            return state.has_committed(registry, model);
+        }
+        registry
+            .get_by_name(model)
+            .is_some_and(|now| now.id == entry.id)
+    }
+
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
     /// was never called. In that case this creates no state.
     #[deprecated(
@@ -506,7 +574,7 @@ impl TokenizerLoadFailures {
             state.handoff_job_id = None;
             state.in_flight = state.in_flight.saturating_sub(1);
         }
-        if !state.has_active() {
+        if !state.has_active() && state.provisional_id.is_none() {
             entry.remove();
             return true;
         }
@@ -543,20 +611,21 @@ impl TokenizerLoadFailures {
         })
     }
 
-    /// Return `true` to submit immediately; if a load or restore is active, remember `recovery`
-    /// under lock.
+    /// Return `true` to submit immediately; if a load, restore, or provisional publication is
+    /// active, remember `recovery` under lock.
     pub(crate) fn should_submit_ready_recovery(
         &self,
+        registry: &TokenizerRegistry,
         model: &str,
         recovery: PendingReadyRecovery,
     ) -> bool {
         let Some(mut s) = self.by_model.get_mut(model) else {
-            return true;
+            return !self.has_committed_tokenizer(registry, model);
         };
-        if s.is_removed() {
+        if s.has_committed(registry, model) || s.is_removed() {
             return false;
         }
-        if !s.has_active() {
+        if !s.has_active() && s.provisional_id.is_none() {
             return true;
         }
         s.pending_recoveries.retain(|r| r.worker.strong_count() > 0);
@@ -615,7 +684,7 @@ impl TokenizerLoadFailures {
         if matches!(kind, CompletionKind::RestoreCancel) && s.has_active() {
             return;
         }
-        let published = registry.contains(model);
+        let published = s.has_committed(registry, model);
         let removed = s.is_removed();
         if published {
             s.failure = None;
@@ -693,7 +762,7 @@ impl TokenizerLoadFailures {
                 s.note_pending_failure(TokenizerLoadFailure::Failed(error.to_owned()));
                 return;
             }
-            let published = registry.contains(model);
+            let published = s.has_committed(registry, model);
             let removed = s.is_removed();
             if !published && !removed && self.try_defer_failed_load(&mut s, model, error) {
                 s.pending_failure = None;
@@ -828,7 +897,7 @@ impl TokenizerLoadFailures {
             if matches!(mode, FailedLoadMode::DeferToEvents { .. }) && s.handoff_job_id.is_some() {
                 return None;
             }
-            let published = registry.contains(model);
+            let published = s.has_committed(registry, model);
             let removed = s.is_removed();
             if !published && !removed {
                 match mode {
@@ -867,7 +936,10 @@ impl TokenizerLoadFailures {
             }
             drop(s);
             self.forget_if_blank(model);
-        } else if let Some(error) = mode.error().filter(|_| !registry.contains(model)) {
+        } else if let Some(error) = mode
+            .error()
+            .filter(|_| !self.has_committed_tokenizer(registry, model))
+        {
             if workers.contains_canonical_model(model) {
                 if self.record(model, TokenizerLoadFailure::Failed(error.to_owned())) {
                     warn_failed = Some(error.to_owned());
@@ -912,7 +984,7 @@ impl TokenizerLoadFailures {
             }
             let removed = s.is_removed();
             s.clear_flight();
-            if !registry.contains(model) && workers.contains_canonical_model(model) {
+            if !s.has_committed(registry, model) && workers.contains_canonical_model(model) {
                 let failure = if removed {
                     TokenizerLoadFailure::Removed
                 } else {
@@ -950,7 +1022,7 @@ impl TokenizerLoadFailures {
 
     fn forget_if_blank(&self, model: &str) {
         self.by_model.remove_if(model, |_, state| {
-            !state.has_active() && state.failure.is_none()
+            !state.has_active() && state.failure.is_none() && state.provisional_id.is_none()
         });
     }
 
@@ -1189,18 +1261,44 @@ struct PublishedGuard<'a> {
 }
 
 impl PublishedGuard<'_> {
+    fn commit(mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        self.ctx.tokenizer_load_failures.commit_provisional(
+            &self.ctx.tokenizer_registry,
+            self.name,
+            &id,
+        );
+        // Record worker ownership only on commit so release cannot take and restore a provisional
+        // tokenizer; drop the record if an operator deleted `id` before this point.
+        self.ctx.worker_loaded_tokenizers.insert(id.clone());
+        if !self
+            .ctx
+            .tokenizer_registry
+            .get_by_id(&id)
+            .is_some_and(|e| e.name == self.name)
+        {
+            self.ctx.worker_loaded_tokenizers.remove(&id);
+        }
+    }
+
     fn rollback(&mut self) -> bool {
         let Some(id) = self.id.take() else {
             return false;
         };
-        let removed = self
-            .ctx
-            .tokenizer_registry
-            .remove_if_id(self.name, &id)
-            .is_some();
+        let removed = self.ctx.tokenizer_load_failures.rollback_provisional(
+            &self.ctx.tokenizer_registry,
+            self.name,
+            &id,
+        );
         if removed {
             self.ctx.multimodal_config_registry.remove(&id);
-            self.ctx.worker_loaded_tokenizers.remove(&id);
+            info!(
+                model = %self.name,
+                tokenizer_id = %id,
+                "Rolled back a worker tokenizer whose post-publication revalidation failed or was cut short"
+            );
         }
         *self.next_id = TokenizerRegistry::generate_id();
         removed
@@ -1242,6 +1340,7 @@ async fn execute_worker_load(
 ) -> WorkflowResult<StepResult> {
     let cfg = &context.data.config;
     let (name, cache_config) = (cfg.name.clone(), cfg.cache_config.clone());
+    let job_id = context.data.job_id.as_deref().unwrap_or(&cfg.id).to_owned();
     let mut cand = (cfg.source.clone(), cfg.chat_template_path.clone());
 
     for _ in 0..MAX_WORKER_REVALIDATION_ROUNDS {
@@ -1253,6 +1352,9 @@ async fn execute_worker_load(
                 }
             }
         }
+        app_context
+            .tokenizer_load_failures
+            .update_active_candidate(&name, &job_id, cand.clone());
         #[cfg(test)]
         tests::run_step_hook("before_lock", &cand.0).await;
 
@@ -1282,9 +1384,9 @@ async fn execute_worker_load(
                     ensure_worker_backed(&ctx, &name, &cand, supplier.as_ref(), &stale).await?;
                     *supplier_slot.lock() = supplier;
                     cache_multimodal_config(mm_config, &ctx, &id, &name);
-                    // Record ownership under the per-name lock before publication so readers
-                    // can identify worker-loaded entries as soon as they appear.
-                    ctx.worker_loaded_tokenizers.insert(id);
+                    // Mark provisional before publication so Ready recoveries stay queued and
+                    // release skips this entry until post-publication validation commits.
+                    ctx.tokenizer_load_failures.mark_provisional(&name, &id);
                     Ok(tokenizer)
                 }
             })
@@ -1303,7 +1405,9 @@ async fn execute_worker_load(
                     let supplier = supplier_slot.lock().take();
                     let live = snapshot_live_candidates(app_context, &name).await?;
                     if live.is_backed(&cand, supplier.as_ref()) {
-                        guard.id = None;
+                        #[cfg(test)]
+                        tests::run_step_hook("before_commit", &name).await;
+                        guard.commit();
                     } else {
                         #[cfg(test)]
                         tests::run_step_hook("before_rollback_remove", &cand.0).await;
@@ -1346,7 +1450,14 @@ async fn execute_worker_load(
         };
         match finish_stale(&name, &cand.0, live, allow_retry)? {
             ControlFlow::Break(()) => return Ok(StepResult::Success),
-            ControlFlow::Continue(next) => cand = next,
+            ControlFlow::Continue(next) => {
+                cand = next;
+                app_context.tokenizer_load_failures.update_active_candidate(
+                    &name,
+                    &job_id,
+                    cand.clone(),
+                );
+            }
         }
     }
 
@@ -1865,9 +1976,11 @@ pub fn create_tokenizer_workflow_data(
     config: TokenizerConfigRequest,
     app_context: Arc<AppContext>,
 ) -> TokenizerWorkflowData {
+    let job_id = Some(config.id.clone());
     TokenizerWorkflowData {
         config,
         vocab_size: None,
+        job_id,
         app_context: Some(app_context),
     }
 }

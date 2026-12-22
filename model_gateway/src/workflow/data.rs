@@ -91,6 +91,9 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 pub struct TokenizerWorkflowData {
     pub config: TokenizerConfigRequest,
     pub vocab_size: Option<usize>,
+    /// Original queue job ID, kept independent of `config.id` rotations on rollback.
+    #[serde(default)]
+    pub(crate) job_id: Option<String>,
     /// Transient: re-initialize after deserialization.
     #[serde(skip, default)]
     pub app_context: Option<Arc<AppContext>>,

@@ -1523,6 +1523,7 @@ struct TestStepHooks {
     after_load: Option<PhaseHook>,
     before_current_worker: Option<PhaseHook>,
     after_template: Option<PhaseHook>,
+    before_commit: Option<PhaseHook>,
     before_rollback_remove: Option<PhaseHook>,
 }
 
@@ -1562,6 +1563,7 @@ async fn execute_load_step(
             "after_load" | "after_load_mm" => hooks.after_load.clone(),
             "before_current_worker" => hooks.before_current_worker.clone(),
             "after_template" => hooks.after_template.clone(),
+            "before_commit" => hooks.before_commit.clone(),
             "before_rollback_remove" => hooks.before_rollback_remove.clone(),
             _ => None,
         };
@@ -2338,6 +2340,10 @@ async fn a_departed_models_queued_load_does_not_publish_an_aliasing_models_token
         StepResult::Success
     );
     assert!(
+        stale_ctx.data.vocab_size.is_none(),
+        "stale load must skip publication rather than publishing an aliasing model's tokenizer before cleanup"
+    );
+    assert!(
         app_context
             .tokenizer_registry
             .get_by_name("model-a")
@@ -2985,9 +2991,14 @@ async fn losing_rollback_removal_race_preserves_missing_source_failure() {
                 assert!(ctx.worker_registry.remove(&w1).is_some());
                 ReleaseTokenizerStep::release_if_unserved(&ctx, "m");
                 assert!(
-                    !ctx.tokenizer_registry.contains("m"),
-                    "normal release won the removal race before rollback"
+                    ctx.tokenizer_registry.contains("m"),
+                    "release must leave provisional entries alone"
                 );
+                assert!(
+                    ctx.tokenizer_registry.remove_by_id("t1").is_some(),
+                    "operator removal won the removal race before rollback"
+                );
+                assert!(!ctx.tokenizer_registry.contains("m"));
                 ctx.worker_registry
                     .register(worker_without_source("grpc://w2:30000", "m"))
                     .expect("register source-less worker");
@@ -3076,6 +3087,11 @@ async fn losing_rollback_removal_race_after_empty_snapshot_preserves_missing_sou
         Box::pin(async move {
             if !flag.swap(true, Ordering::SeqCst) {
                 ReleaseTokenizerStep::release_if_unserved(&ctx, "m");
+                assert!(
+                    ctx.tokenizer_registry.contains("m"),
+                    "release must leave provisional entries alone"
+                );
+                assert!(ctx.tokenizer_registry.remove_by_id("t1").is_some());
                 assert!(!ctx.tokenizer_registry.contains("m"));
                 ctx.worker_registry
                     .register(worker_without_source("grpc://w2:30000", "m"))
@@ -3143,6 +3159,11 @@ async fn losing_rollback_removal_race_succeeds_when_another_tokenizer_replaced_i
             if ctx.tokenizer_registry.contains("m") && !raced.swap(true, Ordering::SeqCst) {
                 assert!(ctx.worker_registry.remove(&w1).is_some());
                 ReleaseTokenizerStep::release_if_unserved(&ctx, "m");
+                assert!(
+                    ctx.tokenizer_registry.contains("m"),
+                    "release must leave provisional entries alone"
+                );
+                assert!(ctx.tokenizer_registry.remove_by_id("t1").is_some());
                 ctx.worker_registry
                     .register(worker_without_source("grpc://w2:30000", "m"))
                     .expect("register source-less worker");
@@ -3684,7 +3705,7 @@ async fn delayed_success_after_delete_preserves_removed_marker() {
         failures.blocks_reconcile("m", "/src/other", None),
         "delayed success of deleted entry must preserve removed_during_flight"
     );
-    assert!(!failures.should_submit_ready_recovery("m", recovery.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", recovery.clone()));
 
     let retry =
         failures.finish_failed_load(&registry, &workers, "m", Some("j-a"), "a failed", |_| true);
@@ -3694,7 +3715,7 @@ async fn delayed_success_after_delete_preserves_removed_marker() {
     );
     assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
     assert!(failures.blocks_auto_reload("m"));
-    assert!(!failures.should_submit_ready_recovery("m", recovery));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", recovery));
 
     failures.load_started_job("m", "j-c", ("/src/c".to_owned(), None));
     registry
@@ -3766,6 +3787,7 @@ fn per_job_candidates_retire_on_completion_handoff_and_overlap() {
 
     failures.load_started_job("m", "j-c", ("/src/c".to_owned(), None));
     assert!(!failures.should_submit_ready_recovery(
+        &registry,
         "m",
         PendingReadyRecovery {
             worker_id,
@@ -3866,8 +3888,8 @@ async fn flapping_worker_ready_events_do_not_starve_usable_recovery_candidate() 
     };
 
     failures.load_started_job("m", "j0", cand_b.clone());
-    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
-    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_a.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_b.clone()));
     let (h0, picked0) = failures
         .finish_failed_load(
             &registry,
@@ -3888,8 +3910,8 @@ async fn flapping_worker_ready_events_do_not_starve_usable_recovery_candidate() 
         .is_none());
 
     failures.load_started_job("m", "j1", cand_b.clone());
-    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
-    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_b.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_a.clone()));
     let (h1, picked1) = failures
         .finish_failed_load(
             &registry,
@@ -3903,7 +3925,7 @@ async fn flapping_worker_ready_events_do_not_starve_usable_recovery_candidate() 
     assert_eq!(picked1, cand_b);
     failures.load_started_job("m", &h1, picked1);
 
-    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_b.clone()));
     let (h2, picked2) = failures
         .finish_failed_load(
             &registry,
@@ -3931,8 +3953,8 @@ async fn flapping_worker_ready_events_do_not_starve_usable_recovery_candidate() 
 
     assert!(registry.remove("m").is_some());
     failures.load_started_job("m", "j2", ("/src/init".to_owned(), None));
-    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
-    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_a.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_b.clone()));
     workers.transition_status(&id_a, WorkerStatus::NotReady);
     let (h3, picked3) = failures
         .finish_failed_load(
@@ -3947,7 +3969,7 @@ async fn flapping_worker_ready_events_do_not_starve_usable_recovery_candidate() 
     assert_eq!(picked3, cand_b);
     failures.load_started_job("m", &h3, picked3);
     workers.transition_status(&id_a, WorkerStatus::Ready);
-    assert!(!failures.should_submit_ready_recovery("m", rec_a));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec_a));
     note_tokenizer_removed(&failures, &workers, "m");
     assert!(failures
         .finish_failed_load(
@@ -4022,6 +4044,7 @@ async fn delayed_success_after_delete_and_alias_replacement_does_not_retain_remo
     assert!(workers.contains_canonical_model("d"));
     assert!(!failures.blocks_reconcile("d", "/src/d2", None));
     assert!(failures.should_submit_ready_recovery(
+        &registry,
         "d",
         PendingReadyRecovery {
             worker_id: id_d2.clone(),
@@ -4138,6 +4161,7 @@ async fn removal_warning_emits_once_when_last_in_flight_completion_makes_removal
 
     failures.load_started_job("m", "j-e", ("/src/e".to_owned(), None));
     assert!(!failures.should_submit_ready_recovery(
+        &registry,
         "m",
         PendingReadyRecovery {
             worker_id,
@@ -4298,7 +4322,7 @@ fn deferred_untracked_failure_preserves_removal_overlap_and_unattached_fallback(
     let mut rx = failures.attach_deferred_recoveries();
 
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec.clone()));
     note_tokenizer_load_outcome(&failures, &registry, &workers, "m", &Err("boom".to_owned()));
     assert_eq!(failures.in_flight_count("m"), 1);
     assert_eq!(failures.get("m"), None);
@@ -4313,7 +4337,7 @@ fn deferred_untracked_failure_preserves_removal_overlap_and_unattached_fallback(
     assert_eq!(removed_warning_count(&warns), 1);
 
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec.clone()));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -4344,7 +4368,7 @@ fn deferred_untracked_failure_preserves_removal_overlap_and_unattached_fallback(
 
     drop(rx);
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -4575,7 +4599,7 @@ fn deferred_recovery_reports_latest_failure_when_later_load_fails_before_dequeue
     let mut rx = failures.attach_deferred_recoveries();
 
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec.clone()));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -4619,7 +4643,7 @@ fn deferred_recovery_reports_latest_failure_when_later_load_fails_before_dequeue
 
     workers.transition_status(&worker_id, WorkerStatus::Ready);
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec.clone()));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -4665,7 +4689,7 @@ fn deferred_recovery_reports_latest_failure_when_later_load_fails_before_dequeue
 
     workers.transition_status(&worker_id, WorkerStatus::Ready);
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec.clone()));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -4697,7 +4721,7 @@ fn deferred_recovery_reports_latest_failure_when_later_load_fails_before_dequeue
 
     workers.transition_status(&worker_id, WorkerStatus::Ready);
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -4903,7 +4927,7 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
     };
 
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec1));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec1));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -4964,7 +4988,7 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
         candidate: ("/src/rep".to_owned(), None),
     };
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec2));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec2));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -5005,7 +5029,7 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
         candidate: ("/src/solo".to_owned(), None),
     };
     failures.load_started("m");
-    assert!(!failures.should_submit_ready_recovery("m", rec3));
+    assert!(!failures.should_submit_ready_recovery(&registry, "m", rec3));
     note_tokenizer_load_outcome(
         &failures,
         &registry,
@@ -5028,4 +5052,637 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
         .is_none());
     assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
     assert!(warn_errors.lock().is_empty());
+}
+
+#[tokio::test]
+async fn release_cannot_take_and_restore_provisional_tokenizer_rejected_by_validation() {
+    let old_dir = tokenizer_dir_with_token("old_tok");
+    let new_dir = tokenizer_dir_with_token("new_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let w1 = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register initial worker");
+    let app_context = app_context(workers);
+
+    let raced = Arc::new(AtomicBool::new(false));
+    let raced_ref = Arc::clone(&raced);
+    let ctx_ref = Arc::clone(&app_context);
+    let new_source_ref = new_source.clone();
+    let before_current_worker: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx_ref);
+        let raced = Arc::clone(&raced_ref);
+        let w1 = w1.clone();
+        let new_source = new_source_ref.clone();
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m") && !raced.swap(true, Ordering::SeqCst) {
+                assert!(
+                    !ctx.worker_loaded_tokenizers.contains("t1"),
+                    "provisional tokenizer ID must stay out of worker_loaded_tokenizers until validation commits"
+                );
+                assert!(ctx.worker_registry.remove(&w1).is_some());
+                ReleaseTokenizerStep::release_if_unserved(&ctx, "m");
+                assert!(
+                    ctx.tokenizer_registry
+                        .get_by_name("m")
+                        .is_some_and(|e| e.id == "t1"),
+                    "release must not take a provisional tokenizer before validation commits"
+                );
+                ctx.worker_registry
+                    .register(worker_with_source(
+                        "grpc://w2:30000",
+                        "m",
+                        &new_source,
+                        None,
+                    ))
+                    .expect("register replacement worker");
+            }
+        })
+    });
+    let hooks = TestStepHooks {
+        before_current_worker: Some(before_current_worker),
+        ..Default::default()
+    };
+
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        execute_load_step(&mut ctx, hooks)
+            .await
+            .expect("rollback retries against replacement source"),
+        StepResult::Success
+    );
+    assert!(raced.load(Ordering::SeqCst));
+
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement tokenizer published");
+    assert_ne!(entry.id, "t1");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("new_tok"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_tok"), None);
+    assert!(
+        app_context.worker_loaded_tokenizers.contains(&entry.id),
+        "committed worker tokenizer ID must be recorded in worker_loaded_tokenizers"
+    );
+
+    let w2 = app_context
+        .worker_registry
+        .get_id_by_url("grpc://w2:30000")
+        .expect("replacement worker id");
+    assert!(app_context.worker_registry.remove(&w2).is_some());
+    ReleaseTokenizerStep::release_if_unserved(&app_context, "m");
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+    assert!(!app_context.worker_loaded_tokenizers.contains(&entry.id));
+
+    // If the last worker leaves after validation passes but before commit records ownership,
+    // removal's release skips the provisional entry and commit's post-commit recheck releases it.
+    let w3 = app_context
+        .worker_registry
+        .register(worker_with_source(
+            "grpc://w3:30000",
+            "m-commit-race",
+            &new_source,
+            None,
+        ))
+        .expect("register worker for commit-race model");
+    let ctx_commit = Arc::clone(&app_context);
+    let left_before_commit = Arc::new(AtomicBool::new(false));
+    let left_ref = Arc::clone(&left_before_commit);
+    let before_commit: PhaseHook = Arc::new(move |_model, _tpl| {
+        let ctx = Arc::clone(&ctx_commit);
+        let left = Arc::clone(&left_ref);
+        let w3 = w3.clone();
+        Box::pin(async move {
+            assert!(ctx.worker_registry.remove(&w3).is_some());
+            ReleaseTokenizerStep::release_if_unserved(&ctx, "m-commit-race");
+            assert!(
+                ctx.tokenizer_registry
+                    .get_by_name("m-commit-race")
+                    .is_some_and(|e| e.id == "t-commit-race"),
+                "release before commit must leave provisional entry untouched"
+            );
+            left.store(true, Ordering::SeqCst);
+        })
+    });
+    let mut commit_ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t-commit-race", "m-commit-race", &new_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        execute_load_step(
+            &mut commit_ctx,
+            TestStepHooks {
+                before_commit: Some(before_commit),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("commit-race load completes"),
+        StepResult::Success
+    );
+    assert!(left_before_commit.load(Ordering::SeqCst));
+    assert!(
+        app_context
+            .tokenizer_registry
+            .get_by_name("m-commit-race")
+            .is_none(),
+        "post-commit membership recheck must release an entry whose last worker left before commit"
+    );
+    assert!(!app_context
+        .worker_loaded_tokenizers
+        .contains("t-commit-race"));
+}
+
+#[tokio::test]
+async fn ready_recovery_during_provisional_validation_retries_on_timeout_and_discards_on_commit() {
+    use smg_worker::registry::RemoteWorkerState;
+
+    use crate::workflow::{
+        worker_events::{finish_tokenizer_load, spawn_worker_event_reactions},
+        JobQueue, JobQueueConfig, WorkflowEngines,
+    };
+
+    fn remote_import(url: &str, model: &str, source: &str) -> RemoteWorkerState {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .connection_mode(ConnectionMode::Grpc)
+            .label("tokenizer_path", source)
+            .health_config(no_health_check())
+            .build();
+        RemoteWorkerState {
+            worker_id: format!("peer-{model}"),
+            model_id: model.to_owned(),
+            url: url.to_owned(),
+            health: false,
+            version: 1,
+            spec: serde_json::to_vec(&worker.metadata().spec).expect("serialize worker spec"),
+        }
+    }
+
+    async fn wait_events_drained(app_context: &AppContext, sentinel: &str) {
+        let id = app_context
+            .worker_registry
+            .register(worker_without_source(
+                &format!("grpc://{sentinel}:30000"),
+                sentinel,
+            ))
+            .expect("register barrier worker");
+        assert!(app_context
+            .tokenizer_load_failures
+            .record(sentinel, TokenizerLoadFailure::NoSource));
+        assert!(app_context.worker_registry.remove(&id).is_some());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app_context.tokenizer_load_failures.get(sentinel).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker event task drained barrier");
+    }
+
+    let old_dir = tokenizer_dir_with_token("old_tok");
+    let ready_dir = tokenizer_dir_with_token("ready_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let ready_source = ready_dir.path().to_str().unwrap().to_string();
+
+    let app_context = app_context(WorkerRegistry::new());
+    app_context
+        .worker_registry
+        .on_remote_worker_state(&remote_import("grpc://peer1:30000", "m", &ready_source));
+    app_context
+        .worker_registry
+        .on_remote_worker_state(&remote_import("grpc://peer2:30000", "m2", &ready_source));
+    let w2_id = app_context
+        .worker_registry
+        .get_id_by_url("grpc://peer1:30000")
+        .expect("imported worker for m");
+    let w4_id = app_context
+        .worker_registry
+        .get_id_by_url("grpc://peer2:30000")
+        .expect("imported worker for m2");
+
+    spawn_worker_event_reactions(&app_context);
+    wait_events_drained(&app_context, "sync-init").await;
+
+    app_context
+        .worker_job_queue
+        .set(JobQueue::new(
+            JobQueueConfig::default(),
+            Arc::downgrade(&app_context),
+        ))
+        .ok();
+    app_context
+        .workflow_engines
+        .set(WorkflowEngines::new(&app_context.router_config))
+        .ok();
+
+    let w1_id = app_context
+        .worker_registry
+        .register(worker_with_source(
+            "grpc://local1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register local worker for m");
+    app_context
+        .tokenizer_load_failures
+        .load_started_job("m", "j1", (old_source.clone(), None));
+
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let paused_slot = Arc::new(Mutex::new(Some(paused_tx)));
+    let ctx_ref = Arc::clone(&app_context);
+    let before_current_worker: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx_ref);
+        let paused_slot = Arc::clone(&paused_slot);
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m") {
+                if let Some(tx) = paused_slot.lock().await.take() {
+                    let _ = tx.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    });
+    let mut ctx1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("j1", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test aborts the spawned task")]
+    let attempt1 = tokio::spawn(async move {
+        execute_load_step(
+            &mut ctx1,
+            TestStepHooks {
+                before_current_worker: Some(before_current_worker),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    paused_rx
+        .await
+        .expect("attempt 1 paused during provisional validation");
+    assert!(app_context.tokenizer_registry.contains("m"));
+
+    assert!(app_context
+        .worker_registry
+        .transition_status(&w2_id, WorkerStatus::Ready)
+        .is_some());
+    wait_events_drained(&app_context, "sync-ready-m").await;
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_recovery_count("m"),
+        1,
+        "Ready transition during provisional validation must be queued instead of skipped"
+    );
+
+    assert!(app_context.worker_registry.remove(&w1_id).is_some());
+    attempt1.abort();
+    let _ = attempt1.await;
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+
+    finish_tokenizer_load(&app_context, "m", "j1", &Err("step timed out".to_owned())).await;
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("m"),
+        None,
+        "timed-out provisional load must hand off to the queued Ready worker instead of recording terminal failure"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !app_context.tokenizer_registry.contains("m") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Ready recovery handoff published tokenizer for m");
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("recovered tokenizer");
+    assert_eq!(entry.source, ready_source);
+    assert_eq!(entry.tokenizer.token_to_id("ready_tok"), Some(0));
+
+    app_context
+        .worker_registry
+        .register(worker_with_source(
+            "grpc://local2:30000",
+            "m2",
+            &old_source,
+            None,
+        ))
+        .expect("register local worker for m2");
+    app_context
+        .tokenizer_load_failures
+        .load_started_job("m2", "j2", (old_source.clone(), None));
+
+    let (paused2_tx, paused2_rx) = oneshot::channel();
+    let (resume2_tx, resume2_rx) = oneshot::channel();
+    let gate2 = Arc::new(Mutex::new(Some((paused2_tx, resume2_rx))));
+    let ctx_ref2 = Arc::clone(&app_context);
+    let before_current_worker2: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx_ref2);
+        let gate2 = Arc::clone(&gate2);
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m2") {
+                if let Some((tx, rx)) = gate2.lock().await.take() {
+                    let _ = tx.send(());
+                    let _ = rx.await;
+                }
+            }
+        })
+    });
+    let mut ctx2 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("j2", "m2", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let attempt2 = tokio::spawn(async move {
+        execute_load_step(
+            &mut ctx2,
+            TestStepHooks {
+                before_current_worker: Some(before_current_worker2),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    paused2_rx
+        .await
+        .expect("attempt 2 paused during provisional validation");
+    assert!(app_context
+        .worker_registry
+        .transition_status(&w4_id, WorkerStatus::Ready)
+        .is_some());
+    wait_events_drained(&app_context, "sync-ready-m2").await;
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_recovery_count("m2"),
+        1,
+        "Ready transition must stay queued while validation is still pending"
+    );
+
+    let _ = resume2_tx.send(());
+    assert_eq!(
+        attempt2
+            .await
+            .expect("attempt 2 task completes")
+            .expect("attempt 2 commits"),
+        StepResult::Success
+    );
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_recovery_count("m2"),
+        0,
+        "Ready recoveries must be discarded once provisional validation commits"
+    );
+    finish_tokenizer_load(&app_context, "m2", "j2", &Ok("ok".to_owned())).await;
+    let entry2 = app_context
+        .tokenizer_registry
+        .get_by_name("m2")
+        .expect("committed tokenizer for m2");
+    assert_eq!(entry2.source, old_source);
+    assert_eq!(entry2.tokenizer.token_to_id("old_tok"), Some(0));
+}
+
+#[tokio::test]
+async fn candidate_switches_update_active_candidates_under_original_job_id_for_reconciliation() {
+    use crate::workflow::worker_events::finish_tokenizer_load;
+
+    let dir_a = tokenizer_dir_with_token("tok_a");
+    let dir_b = tokenizer_dir_with_token("tok_b");
+    let dir_c = tokenizer_dir_with_token("tok_c");
+    let source_a = dir_a.path().to_str().unwrap().to_string();
+    let source_b = dir_b.path().to_str().unwrap().to_string();
+    let source_c = dir_c.path().to_str().unwrap().to_string();
+    let bad_source_b = format!("{source_b}-missing");
+
+    // 1. Pre-lock switch (line 1252) updates tracked candidate from A to B.
+    let workers1 = WorkerRegistry::new();
+    workers1
+        .register(worker_with_source("grpc://wb:30000", "m1", &source_b, None))
+        .expect("register worker B");
+    let ctx1_app = app_context(workers1);
+    ctx1_app
+        .tokenizer_load_failures
+        .load_started_job("m1", "job-1", (source_a.clone(), None));
+
+    let checked_prelock = Arc::new(AtomicBool::new(false));
+    let checked_prelock_ref = Arc::clone(&checked_prelock);
+    let ctx1_ref = Arc::clone(&ctx1_app);
+    let sa1 = source_a.clone();
+    let sb1 = source_b.clone();
+    let before_lock1: PhaseHook = Arc::new(move |src, _tpl| {
+        let ctx = Arc::clone(&ctx1_ref);
+        let checked = Arc::clone(&checked_prelock_ref);
+        let sa = sa1.clone();
+        let sb = sb1.clone();
+        let src = src.to_owned();
+        Box::pin(async move {
+            assert_eq!(src, sb);
+            assert!(
+                !ctx.tokenizer_load_failures
+                    .blocks_reconcile("m1", &sa, None),
+                "pre-lock switch to B must stop suppressing candidate A"
+            );
+            assert!(
+                ctx.tokenizer_load_failures
+                    .blocks_reconcile("m1", &sb, None),
+                "pre-lock switch to B must suppress current candidate B"
+            );
+            checked.store(true, Ordering::SeqCst);
+        })
+    });
+    let mut wf1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("job-1", "m1", &source_a, None, true),
+            Arc::clone(&ctx1_app),
+        ),
+    );
+    assert_eq!(
+        execute_load_step(
+            &mut wf1,
+            TestStepHooks {
+                before_lock: Some(before_lock1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("load B succeeds"),
+        StepResult::Success
+    );
+    assert!(checked_prelock.load(Ordering::SeqCst));
+    finish_tokenizer_load(&ctx1_app, "m1", "job-1", &Ok("ok".to_owned())).await;
+    assert_eq!(
+        ctx1_app
+            .tokenizer_load_failures
+            .active_candidate_count("m1"),
+        0
+    );
+
+    // 2. Post-rollback switch (line 1349) + retry after rotating publication ID still updates
+    //    the original queue job ID so reconciliation does not suppress returning A.
+    let workers2 = WorkerRegistry::new();
+    let w_id = workers2
+        .register(worker_with_source("grpc://w2:30000", "m2", &source_a, None))
+        .expect("register worker A");
+    let ctx2_app = app_context(workers2);
+    ctx2_app
+        .tokenizer_load_failures
+        .load_started_job("m2", "job-2", (source_a.clone(), None));
+
+    let switched = Arc::new(AtomicBool::new(false));
+    let switched_ref = Arc::clone(&switched);
+    let ctx2_cw = Arc::clone(&ctx2_app);
+    let bad_b_cw = bad_source_b.clone();
+    let w_id_cw = w_id.clone();
+    let before_current_worker2: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx2_cw);
+        let switched = Arc::clone(&switched_ref);
+        let bad_b = bad_b_cw.clone();
+        let w_id = w_id_cw.clone();
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m2") && !switched.swap(true, Ordering::SeqCst) {
+                assert!(ctx.worker_registry.replace(
+                    &w_id,
+                    worker_with_source("grpc://w2:30000", "m2", &bad_b, None),
+                ));
+            }
+        })
+    });
+
+    let checked_post_rollback = Arc::new(AtomicBool::new(false));
+    let checked_pr_ref = Arc::clone(&checked_post_rollback);
+    let ctx2_bl = Arc::clone(&ctx2_app);
+    let sa2 = source_a.clone();
+    let bad_b_bl = bad_source_b.clone();
+    let before_lock2: PhaseHook = Arc::new(move |src, _tpl| {
+        let ctx = Arc::clone(&ctx2_bl);
+        let checked = Arc::clone(&checked_pr_ref);
+        let sa = sa2.clone();
+        let bad_b = bad_b_bl.clone();
+        let src = src.to_owned();
+        Box::pin(async move {
+            if src == bad_b {
+                assert!(
+                    !ctx.tokenizer_load_failures.blocks_reconcile("m2", &sa, None),
+                    "after rollback switches to B and rotates publication ID, returning A must not be suppressed"
+                );
+                assert!(
+                    ctx.tokenizer_load_failures
+                        .blocks_reconcile("m2", &bad_b, None),
+                    "after rollback switches to B, B must be tracked as active under original job ID"
+                );
+                checked.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+
+    let mut wf2 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("job-2", "m2", &source_a, None, true),
+            Arc::clone(&ctx2_app),
+        ),
+    );
+    assert!(
+        execute_load_step(
+            &mut wf2,
+            TestStepHooks {
+                before_lock: Some(before_lock2),
+                before_current_worker: Some(before_current_worker2),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err(),
+        "loading missing source B fails attempt 1"
+    );
+    assert!(switched.load(Ordering::SeqCst));
+    assert!(checked_post_rollback.load(Ordering::SeqCst));
+    assert_ne!(
+        wf2.data.config.id, "job-2",
+        "rollback must have rotated the publication ID away from the original queue job ID"
+    );
+
+    // Retry attempt 2 (with rotated config.id) switches to C and still updates original job-2.
+    assert!(ctx2_app.worker_registry.replace(
+        &w_id,
+        worker_with_source("grpc://w2:30000", "m2", &source_c, None),
+    ));
+    let checked_retry = Arc::new(AtomicBool::new(false));
+    let checked_retry_ref = Arc::clone(&checked_retry);
+    let ctx2_bl_retry = Arc::clone(&ctx2_app);
+    let bad_b_retry = bad_source_b.clone();
+    let sc_retry = source_c.clone();
+    let before_lock_retry: PhaseHook = Arc::new(move |src, _tpl| {
+        let ctx = Arc::clone(&ctx2_bl_retry);
+        let checked = Arc::clone(&checked_retry_ref);
+        let bad_b = bad_b_retry.clone();
+        let sc = sc_retry.clone();
+        let src = src.to_owned();
+        Box::pin(async move {
+            assert_eq!(src, sc);
+            assert!(
+                !ctx.tokenizer_load_failures
+                    .blocks_reconcile("m2", &bad_b, None),
+                "retry attempt switching to C must replace B under original job ID"
+            );
+            assert!(
+                ctx.tokenizer_load_failures
+                    .blocks_reconcile("m2", &sc, None),
+                "retry attempt switching to C must suppress C under original job ID"
+            );
+            checked.store(true, Ordering::SeqCst);
+        })
+    });
+    assert_eq!(
+        execute_load_step(
+            &mut wf2,
+            TestStepHooks {
+                before_lock: Some(before_lock_retry),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("retry attempt publishes C"),
+        StepResult::Success
+    );
+    assert!(checked_retry.load(Ordering::SeqCst));
+    finish_tokenizer_load(&ctx2_app, "m2", "job-2", &Ok("ok".to_owned())).await;
+    assert_eq!(
+        ctx2_app
+            .tokenizer_load_failures
+            .active_candidate_count("m2"),
+        0,
+        "retiring the original queue job ID must clear the updated active candidate"
+    );
 }

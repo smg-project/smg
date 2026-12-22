@@ -1612,9 +1612,11 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
             worker: Arc::downgrade(&worker),
             candidate: cand.clone(),
         };
-        assert!(!app
-            .tokenizer_load_failures
-            .should_submit_ready_recovery("m", recovery.clone()));
+        assert!(!app.tokenizer_load_failures.should_submit_ready_recovery(
+            &app.tokenizer_registry,
+            "m",
+            recovery.clone()
+        ));
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::NotReady);
         let retry = app.tokenizer_load_failures.finish_failed_load(
@@ -1642,9 +1644,11 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
             .transition_status(&worker_id, WorkerStatus::Ready);
         app.tokenizer_load_failures
             .load_started_job("m", "j2", cand.clone());
-        assert!(!app
-            .tokenizer_load_failures
-            .should_submit_ready_recovery("m", recovery.clone()));
+        assert!(!app.tokenizer_load_failures.should_submit_ready_recovery(
+            &app.tokenizer_registry,
+            "m",
+            recovery.clone()
+        ));
         note_tokenizer_removed(&app.tokenizer_load_failures, &app.worker_registry, "m");
         assert!(app
             .tokenizer_load_failures
@@ -1672,9 +1676,11 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
 
         app.tokenizer_load_failures
             .load_started_job("m", "j3", cand.clone());
-        assert!(!app
-            .tokenizer_load_failures
-            .should_submit_ready_recovery("m", recovery));
+        assert!(!app.tokenizer_load_failures.should_submit_ready_recovery(
+            &app.tokenizer_registry,
+            "m",
+            recovery
+        ));
         let (handoff_id, handoff_cand) = app
             .tokenizer_load_failures
             .finish_failed_load(
