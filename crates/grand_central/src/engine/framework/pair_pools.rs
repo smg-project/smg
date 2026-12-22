@@ -1,10 +1,10 @@
 use rustc_hash::FxHashMap;
 
-#[cfg(feature = "in-process")]
-use super::pair_classes::PartnerClasses;
 #[cfg(doc)]
 use super::Engine;
-use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
+use super::{
+    column_fits, debug_assert_cells, debug_assert_indexed, pair_classes::PartnerClasses, ClassBits,
+};
 use crate::{
     engine::{
         decision::PairSide,
@@ -33,7 +33,6 @@ pub struct PairPools<'a> {
     pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
     /// `None` when duplicate ids exist.
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
-    #[cfg(feature = "in-process")]
     pub(crate) classes: Option<&'a PartnerClasses>,
 }
 
@@ -306,8 +305,9 @@ impl<'a> FirstPartners<'a> {
         self.lists.classes.is_empty()
     }
 
-    pub(super) fn listed(&self, table: &PairTable<'_>, marks: &mut ClassBits) {
-        let width = table.width();
+    pub(super) fn listed(&self, width: usize, marks: &mut ClassBits) {
+        #[cfg(test)]
+        FIRST_LISTED_BUILDS.with(|n| n.set(n.get() + 1));
         marks.reset(width);
         for class in self
             .lists
@@ -358,6 +358,17 @@ impl<'a> PairPools<'a> {
             prefills,
             decodes,
             ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub(super) fn decode_width(&self) -> usize {
+        if self.table.is_empty() {
+            0
+        } else if let Some(classes) = self.classes {
+            classes.decode_width()
+        } else {
+            self.table.width()
         }
     }
 
@@ -426,4 +437,14 @@ impl<'a> PairPools<'a> {
             (pool, facts)
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIRST_LISTED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_first_listed_builds() -> usize {
+    FIRST_LISTED_BUILDS.with(|count| count.replace(0))
 }

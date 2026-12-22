@@ -2304,6 +2304,137 @@ fn a_pairs_retry_narrows_prefill_tiers_in_a_single_pass() {
             "{label}: fallback reads at most once per prefill ({reads} > {})",
             t0_down.len()
         );
+
+        // Soft-filter fallback on the final prefill stage (every prefill is tried): NotTried
+        // empties and restores best-tier survivors without a second pair_class read.
+        let mut all_tried: Vec<WorkerId> = prefills.iter().map(|p| p.id).collect();
+        all_tried.push(WorkerId(200));
+        let _ = take_prefill_tier_reads();
+        let decision = engine.decide_pair(
+            &RequestFacts {
+                model: "m",
+                tried: &all_tried,
+                ..RequestFacts::default()
+            },
+            &PoolFacts::default(),
+            pools,
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut scratch,
+        );
+        let reads = take_prefill_tier_reads();
+        let lead = decision
+            .pick()
+            .expect("pair")
+            .targets
+            .first()
+            .expect("lead");
+        assert_eq!(
+            (lead.position, lead.pair.expect("decode").decode_position),
+            (31, 2),
+            "{label}: soft-filter fallback must still prefer tier-0 prefill"
+        );
+        let expected_reads = if hosted {
+            prefills.len()
+        } else {
+            prefills.len() + FOLD_LEAD
+        };
+        assert_eq!(
+            reads, expected_reads,
+            "{label}: soft-filter fallback must read each prefill pair_class once (plus FOLD_LEAD on folded bail-out)"
+        );
+    }
+
+    // Hard-only staged prefill (no soft filters) and reordered staged prefill (soft before hard).
+    let prefills: Vec<Candidate> = (0..16u32)
+        .map(|i| row(i, 100 + u64::from(i), if i == 15 { 2 } else { 1 }, true))
+        .collect();
+    let decodes = [
+        row(0, 200, 1, true),
+        row(1, 201, 1, false),
+        row(2, 202, 2, true),
+    ];
+    let facts = RequestFacts {
+        model: "m",
+        tried: &[WorkerId(200)],
+        ..RequestFacts::default()
+    };
+    let make_decode = || Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    for (name, filters) in [
+        (
+            "hard-only",
+            vec![
+                Box::new(Hosted(Box::new(Healthy))) as Box<dyn Filter>,
+                Box::new(NotOverloaded),
+                Box::new(HasCapacity),
+            ],
+        ),
+        (
+            "reordered",
+            vec![
+                Box::new(NotTried) as Box<dyn Filter>,
+                Box::new(Hosted(Box::new(Healthy))),
+                Box::new(HasCapacity),
+            ],
+        ),
+    ] {
+        let engine = Engine::new(
+            vec![
+                Profile {
+                    name: "prefill".into(),
+                    filters,
+                    scorers: Vec::new(),
+                    picker: Box::new(Passthrough),
+                },
+                make_decode(),
+            ],
+            vec![Binding {
+                decode_profile: Some(1),
+                ..pair_binding()
+            }],
+            1,
+            Needs::default(),
+        );
+        let _ = take_prefill_tier_reads();
+        let decision = engine.decide_pair(
+            &facts,
+            &PoolFacts::default(),
+            PairPools {
+                prefills: &prefills,
+                decodes: &decodes,
+                ..PairPools::default()
+            },
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        let reads = take_prefill_tier_reads();
+        let lead = decision
+            .pick()
+            .expect("pair")
+            .targets
+            .first()
+            .expect("lead");
+        assert_eq!(
+            (lead.position, lead.pair.expect("decode").decode_position),
+            (15, 2),
+            "{name}: staged prefill must compact to tier 0 in its final retain"
+        );
+        assert_eq!(
+            reads,
+            prefills.len(),
+            "{name}: staged prefill must read each prefill pair_class once"
+        );
     }
 }
 
@@ -2940,5 +3071,782 @@ fn a_pairs_retry_evaluates_staged_soft_filters_in_a_single_decode_pass() {
         word_calls.load(Ordering::Relaxed),
         1,
         "non-chosen class-1 untried decode must be evaluated once under >64 soft filters"
+    );
+}
+
+#[test]
+fn a_pairs_retry_preserves_ordered_survivors_for_non_row_wise_soft_filters() {
+    use std::sync::{
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    // Stateful non-row-wise soft filter that latches the first pair_class it sees.
+    #[derive(Debug)]
+    struct FirstSeenClass {
+        latched: Arc<AtomicU32>,
+        retain_calls: Arc<AtomicUsize>,
+    }
+
+    impl Filter for FirstSeenClass {
+        fn name(&self) -> &'static str {
+            "first-seen-class"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            false
+        }
+
+        fn refuses_by_reports(&self) -> bool {
+            false
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            let _ = self.latched.compare_exchange(
+                0,
+                c.pair_class,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            c.pair_class == self.latched.load(Ordering::Relaxed)
+        }
+
+        fn retain(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            cx: &Constraints<'_>,
+            kept: &mut Vec<u32>,
+        ) {
+            self.retain_calls.fetch_add(1, Ordering::Relaxed);
+            kept.retain(|&i| self.keep(facts, &candidates[i as usize], cx));
+        }
+    }
+
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        ..candidate(pos, 0)
+    };
+    let make_prefill = || Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let prefills = [
+        row(0, 10, 3, true),
+        row(1, 11, 1, true),
+        row(2, 12, 2, true),
+    ];
+    let ends = [1, 2, 3];
+    let classes = [1, 2, 3];
+
+    // Case A: HasRoom followed by stateful non-row-wise FirstSeenClass.
+    // Untried rows: [full class 1, free class 2, free class 1]. Ordered stages eliminate full
+    // class 1 before FirstSeenClass runs, so FirstSeenClass sees free class 2 first and picks P2.
+    let latched = Arc::new(AtomicU32::new(0));
+    let retain_calls = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::new(
+        vec![
+            make_prefill(),
+            Profile {
+                name: "decode".into(),
+                filters: vec![
+                    Box::new(Healthy),
+                    Box::new(NotOverloaded),
+                    Box::new(HasRoom),
+                    Box::new(FirstSeenClass {
+                        latched: Arc::clone(&latched),
+                        retain_calls: Arc::clone(&retain_calls),
+                    }),
+                    Box::new(NotTried),
+                ],
+                scorers: Vec::new(),
+                picker: Box::new(Passthrough),
+            },
+        ],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let decodes = [
+        row(0, 200, 3, true),
+        row(1, 201, 1, false),
+        row(2, 202, 2, true),
+        row(3, 203, 1, true),
+    ];
+    let decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: PairTable::new(&ends, &classes),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead = decision
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (2, 2),
+        "ordered non-row-wise soft filter must not see full class 1 eliminated by HasRoom"
+    );
+    assert_eq!(latched.load(Ordering::Relaxed), 2);
+    assert!(retain_calls.load(Ordering::Relaxed) >= 2);
+
+    // Case B: When HasRoom empties (all untried rows full), ordered fallback restores all untried
+    // rows before FirstSeenClass runs, so FirstSeenClass latches class 1.
+    let latched_full = Arc::new(AtomicU32::new(0));
+    let retain_full = Arc::new(AtomicUsize::new(0));
+    let engine_full = Engine::new(
+        vec![
+            make_prefill(),
+            Profile {
+                name: "decode".into(),
+                filters: vec![
+                    Box::new(Healthy),
+                    Box::new(NotOverloaded),
+                    Box::new(HasRoom),
+                    Box::new(FirstSeenClass {
+                        latched: Arc::clone(&latched_full),
+                        retain_calls: Arc::clone(&retain_full),
+                    }),
+                    Box::new(NotTried),
+                ],
+                scorers: Vec::new(),
+                picker: Box::new(Passthrough),
+            },
+        ],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let decodes_full = [
+        row(0, 200, 3, true),
+        row(1, 201, 1, false),
+        row(2, 202, 2, false),
+    ];
+    let decision_full = engine_full.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes_full,
+            table: PairTable::new(&ends, &classes),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead_full = decision_full
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_full.position,
+            lead_full.pair.expect("decode").decode_position
+        ),
+        (1, 1),
+        "when HasRoom empties, restored untried rows feed FirstSeenClass in order"
+    );
+    assert_eq!(latched_full.load(Ordering::Relaxed), 1);
+
+    // Case C: Single non-row-wise soft filter must also run through `retain`, not `SoftMode::One`.
+    let latched_one = Arc::new(AtomicU32::new(0));
+    let retain_one = Arc::new(AtomicUsize::new(0));
+    let engine_one = Engine::new(
+        vec![
+            make_prefill(),
+            Profile {
+                name: "decode".into(),
+                filters: vec![
+                    Box::new(Healthy),
+                    Box::new(NotOverloaded),
+                    Box::new(FirstSeenClass {
+                        latched: Arc::clone(&latched_one),
+                        retain_calls: Arc::clone(&retain_one),
+                    }),
+                    Box::new(NotTried),
+                ],
+                scorers: Vec::new(),
+                picker: Box::new(Passthrough),
+            },
+        ],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let decision_one = engine_one.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes_full,
+            table: PairTable::new(&ends, &classes),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert_eq!(
+        decision_one
+            .pick()
+            .expect("pair")
+            .targets
+            .first()
+            .expect("lead")
+            .position,
+        1
+    );
+    assert!(
+        retain_one.load(Ordering::Relaxed) >= 2,
+        "single non-row-wise soft filter must evaluate via retain during retry steering"
+    );
+}
+
+#[test]
+fn a_pairs_retry_reuses_precomputed_first_partner_bits_from_partner_classes() {
+    use crate::{
+        engine::framework::pair_classes::PartnerClasses,
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let make_prefill = || Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![make_prefill(), decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    // P0: table {D0 (tried), D1 (full), D2 (free fallback)}, first {D0, D1}.
+    // P1: table {D3 (free)}, first {D3}.
+    let pc = PartnerClasses::number_first(4, [(&[0, 1, 2][..], &[0, 1][..]), (&[3][..], &[3][..])]);
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        ..candidate(pos, 0)
+    };
+    let prefills: Vec<Candidate> = pc
+        .prefills()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 10 + i as u64, c, true))
+        .collect();
+    let rooms = [true, false, true, true];
+    let decodes: Vec<Candidate> = pc
+        .decodes()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 200 + i as u64, c, rooms[i]))
+        .collect();
+
+    let _ = pair_pools::take_first_listed_builds();
+    let decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: pc.table(),
+            first: pc.first(),
+            classes: Some(&pc),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let builds = pair_pools::take_first_listed_builds();
+    let lead = decision
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (1, 3),
+        "stock HasRoom retry must prefer P1's free first partner over P0's fallback"
+    );
+    assert_eq!(
+        builds, 0,
+        "retry with PartnerClasses must reuse precomputed first-partner bits without rebuilding"
+    );
+}
+
+#[test]
+fn a_pairs_retry_avoids_quadratic_bitset_resets_across_improving_masks() {
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, Healthy, NotOverloaded, NotTried},
+    };
+
+    #[derive(Debug)]
+    struct RankBit(u32);
+
+    impl Filter for RankBit {
+        fn name(&self) -> &'static str {
+            "rank-bit"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn refuses_by_reports(&self) -> bool {
+            false
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            (c.in_flight & (1u32 << self.0)) != 0
+        }
+    }
+
+    const N: u32 = 1024;
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let mut decode_filters: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(NotOverloaded)];
+    for bit in (0..10u32).rev() {
+        decode_filters.push(Box::new(RankBit(bit)));
+    }
+    decode_filters.push(Box::new(NotTried));
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: decode_filters,
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+
+    let ends: Vec<u32> = (1..=N).collect();
+    let classes: Vec<u32> = (1..=N).collect();
+    let prefills: Vec<Candidate> = (0..N)
+        .map(|i| Candidate {
+            id: WorkerId(10_000 + u64::from(i)),
+            position: i,
+            pair_class: i + 1,
+            has_capacity: true,
+            ..candidate(i, 0)
+        })
+        .collect();
+    let mut decodes = Vec::with_capacity(N as usize + 1);
+    decodes.push(Candidate {
+        id: WorkerId(99_999),
+        position: 0,
+        pair_class: 1,
+        has_room: true,
+        in_flight: 0,
+        ..candidate(0, 0)
+    });
+    for i in 0..N {
+        decodes.push(Candidate {
+            id: WorkerId(20_000 + u64::from(i)),
+            position: i + 1,
+            pair_class: i + 1,
+            has_room: true,
+            in_flight: i,
+            ..candidate(i + 1, 0)
+        });
+    }
+
+    let mut scratch = Scratch::new();
+    let _ = take_retry_bitset_writes();
+    let decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(99_999)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: PairTable::new(&ends, &classes),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let writes = take_retry_bitset_writes();
+    let lead = decision
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (N - 1, N),
+        "strictly ascending 10-bit rank must select the top-ranked class"
+    );
+    assert!(
+        writes <= 2 * N as usize,
+        "1024 improving promotions must clear only touched words in O(N), not O(N^2/64) (got {writes} word writes)"
+    );
+}
+
+#[test]
+fn a_pairs_retry_exits_early_when_tried_class_is_exhausted() {
+    use rustc_hash::FxHashMap;
+
+    use crate::{
+        engine::framework::pair_classes::PartnerClasses,
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        ..candidate(pos, 0)
+    };
+    let mut scratch = Scratch::new();
+
+    // Case A: [1 (D0 tried, healthy), 2 (D1..D63 healthy, free)] -> exits after <= 2 rows.
+    let rest: Vec<u32> = (1..64).collect();
+    let pc = PartnerClasses::number(64, [&[0u32][..], rest.as_slice()]);
+    let prefills: Vec<Candidate> = pc
+        .prefills()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 10 + i as u64, c, true))
+        .collect();
+    let decodes: Vec<Candidate> = pc
+        .decodes()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 200 + i as u64, c, true))
+        .collect();
+    let places: FxHashMap<WorkerId, u32> = decodes.iter().map(|d| (d.id, d.position)).collect();
+
+    let _ = pair::take_decode_partner_rows();
+    let decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            table: pc.table(),
+            decode_places: Some(&places),
+            classes: Some(&pc),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let visited = pair::take_decode_partner_rows();
+    let lead = decision
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (1, 1),
+        "must pick P1/D1 when class 1 has only tried D0"
+    );
+    assert!(
+        visited <= 2,
+        "exhausted tried class 1 must allow early exit after 2 rows (visited {visited})"
+    );
+
+    // Case B: D0 (class 1, tried) has open breaker (fails Healthy) -> still exits after <= 2 rows.
+    let mut decodes_down = decodes.clone();
+    decodes_down[0].health.breaker_open = true;
+    let _ = pair::take_decode_partner_rows();
+    let decision_down = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(200)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes_down,
+            table: pc.table(),
+            decode_places: Some(&places),
+            classes: Some(&pc),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let visited_down = pair::take_decode_partner_rows();
+    let lead_down = decision_down
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_down.position,
+            lead_down.pair.expect("decode").decode_position
+        ),
+        (1, 1)
+    );
+    assert!(
+        visited_down <= 2,
+        "open breaker on exhausted tried class 1 must still exit after 2 rows (visited {visited_down})"
+    );
+
+    // Case C: Tried sole class-1 decode sits at tail D63 while D0..D62 are class 2 -> 1 row.
+    let head: Vec<u32> = (0..63).collect();
+    let pc_tail = PartnerClasses::number(64, [&[63u32][..], head.as_slice()]);
+    let prefills_tail: Vec<Candidate> = pc_tail
+        .prefills()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 10 + i as u64, c, true))
+        .collect();
+    let decodes_tail: Vec<Candidate> = pc_tail
+        .decodes()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 300 + i as u64, c, true))
+        .collect();
+    let places_tail: FxHashMap<WorkerId, u32> =
+        decodes_tail.iter().map(|d| (d.id, d.position)).collect();
+    let _ = pair::take_decode_partner_rows();
+    let decision_tail = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(363)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills_tail,
+            decodes: &decodes_tail,
+            table: pc_tail.table(),
+            decode_places: Some(&places_tail),
+            classes: Some(&pc_tail),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let visited_tail = pair::take_decode_partner_rows();
+    let lead_tail = decision_tail
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_tail.position,
+            lead_tail.pair.expect("decode").decode_position
+        ),
+        (1, 0)
+    );
+    assert!(
+        visited_tail <= 1,
+        "tail exhausted tried class must exit after opening class 2 on row 0 (visited {visited_tail})"
+    );
+
+    // Case D: Class 1 has 2 decodes (D0 tried, D1 untried full); D2..D63 are class 2 free -> 3 rows.
+    let rest_two: Vec<u32> = (2..64).collect();
+    let pc_two = PartnerClasses::number(64, [&[0u32, 1][..], rest_two.as_slice()]);
+    let prefills_two: Vec<Candidate> = pc_two
+        .prefills()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 10 + i as u64, c, true))
+        .collect();
+    let decodes_two: Vec<Candidate> = pc_two
+        .decodes()
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| row(i as u32, 400 + i as u64, c, i != 1))
+        .collect();
+    let places_two: FxHashMap<WorkerId, u32> =
+        decodes_two.iter().map(|d| (d.id, d.position)).collect();
+    let _ = pair::take_decode_partner_rows();
+    let decision_two = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(400)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills_two,
+            decodes: &decodes_two,
+            table: pc_two.table(),
+            decode_places: Some(&places_two),
+            classes: Some(&pc_two),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let visited_two = pair::take_decode_partner_rows();
+    let lead_two = decision_two
+        .pick()
+        .expect("pair")
+        .targets
+        .first()
+        .expect("lead");
+    assert_eq!(
+        (
+            lead_two.position,
+            lead_two.pair.expect("decode").decode_position
+        ),
+        (1, 2)
+    );
+    assert!(
+        visited_two <= 3,
+        "exhausting class 1 on full D1 then opening class 2 on D2 must exit in 3 rows (visited {visited_two})"
     );
 }

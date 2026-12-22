@@ -991,11 +991,15 @@ struct RetryTiers {
     active: bool,
     classes: [Vec<u32>; 2],
     firsts: [Vec<u32>; 2],
-    hard: ClassBits,
-    soft: ClassBits,
+    hard: SparseBits,
+    soft: SparseBits,
     first_listed: ClassBits,
-    first_soft: ClassBits,
+    first_soft: SparseBits,
+    done: SparseBits,
     words: [Vec<u64>; 3],
+    tried_rows: Vec<u32>,
+    class_counts: Vec<u32>,
+    touched_classes: Vec<u32>,
 }
 
 impl RetryTiers {
@@ -1138,6 +1142,7 @@ struct Buffers {
     prefer: bool,
     counted: Vec<u32>,
     preferred: [Vec<u32>; 2],
+    tiers: Vec<u8>,
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
     #[cfg(feature = "in-process")]
@@ -1712,34 +1717,14 @@ impl Buffers {
         self.kept.retain(|&row| keep(row));
     }
 
-    #[inline(always)]
-    fn prefer(&mut self, candidates: &[Candidate]) {
-        if self.prefer {
-            self.prefer_classes(candidates);
-        }
-    }
-
     #[cold]
     #[inline(never)]
-    fn prefer_classes(&mut self, candidates: &[Candidate]) {
-        let [t0, t1] = &self.preferred;
-        if t0.is_empty() && t1.is_empty() {
-            return;
-        }
+    fn compact_tiers(&mut self) {
         let mut best = 2u8;
         let mut write = 0usize;
         for read in 0..self.kept.len() {
             let row = self.kept[read];
-            let class = candidates[row as usize].pair_class;
-            #[cfg(test)]
-            PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
-            let tier = if !t0.is_empty() && classed(t0, class) {
-                0
-            } else if best >= 1 && !t1.is_empty() && classed(t1, class) {
-                1
-            } else {
-                2
-            };
+            let tier = self.tiers[row as usize];
             if tier < best {
                 best = tier;
                 write = 0;
@@ -1752,6 +1737,91 @@ impl Buffers {
         if best < 2 {
             self.kept.truncate(write);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retain_pred_tiered(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        let mut best = 2u8;
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let row = self.kept[read];
+            let tier = self.tiers[row as usize];
+            if write > 0 && tier > best {
+                continue;
+            }
+            if !keep(row) {
+                continue;
+            }
+            if write == 0 || tier < best {
+                best = tier;
+                write = 0;
+            }
+            self.kept[write] = row;
+            write += 1;
+        }
+        self.kept.truncate(write);
+        places::debug_assert_ascending(&self.kept);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retain_soft_tiered(
+        &mut self,
+        soft: &dyn Filter,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) {
+        let not_tried_ids = (soft as &dyn Any)
+            .is::<NotTried>()
+            .then(|| {
+                (needs_index(facts.tried, cx.excluded)
+                    && self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT)
+                    .then(|| self.exclusions.prepare(facts.tried, cx.excluded))
+            })
+            .flatten();
+        let mut best = 2u8;
+        let mut write = 0usize;
+        let mut fb_best = 2u8;
+        self.before_soft.clear();
+        for read in 0..self.kept.len() {
+            let row = self.kept[read];
+            let tier = self.tiers[row as usize];
+            if write == 0 {
+                if tier < fb_best {
+                    fb_best = tier;
+                    self.before_soft.clear();
+                    self.before_soft.push(row);
+                } else if tier == fb_best {
+                    self.before_soft.push(row);
+                }
+            }
+            if write > 0 && tier > best {
+                continue;
+            }
+            let c = &candidates[row as usize];
+            let pass = match not_tried_ids {
+                Some(ids) => !ids.contains(c.id),
+                None => soft.keep(facts, c, cx),
+            };
+            if !pass {
+                continue;
+            }
+            if write == 0 || tier < best {
+                best = tier;
+                write = 0;
+            }
+            self.kept[write] = row;
+            write += 1;
+        }
+        if write > 0 {
+            self.kept.truncate(write);
+        } else {
+            self.kept.clear();
+            self.kept.extend_from_slice(&self.before_soft);
+        }
+        places::debug_assert_ascending(&self.kept);
     }
 
     #[inline(always)]
@@ -2131,6 +2201,8 @@ impl ClassBits {
     fn reset(&mut self, width: usize) {
         self.words.clear();
         self.words.resize(width.div_ceil(64), 0);
+        #[cfg(test)]
+        RETRY_BITSET_WRITES.with(|n| n.set(n.get() + self.words.len()));
     }
 
     /// A number the set was not sized for is left out.
@@ -2164,6 +2236,47 @@ impl ClassBits {
             })
             .map(move |left| at * 64 + left.trailing_zeros())
         })
+    }
+}
+
+#[derive(Debug, Default)]
+struct SparseBits {
+    bits: ClassBits,
+    touched: Vec<usize>,
+}
+
+impl SparseBits {
+    fn prepare(&mut self, width: usize) {
+        self.clear_touched();
+        self.bits.words.resize(width.div_ceil(64), 0);
+    }
+
+    fn clear_touched(&mut self) {
+        for idx in self.touched.drain(..) {
+            self.bits.words[idx] = 0;
+            #[cfg(test)]
+            RETRY_BITSET_WRITES.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    fn insert(&mut self, class: u32) -> bool {
+        let idx = class as usize / 64;
+        let Some(word) = self.bits.words.get_mut(idx) else {
+            return false;
+        };
+        if *word == 0 {
+            self.touched.push(idx);
+        }
+        *word |= 1 << (class % 64);
+        true
+    }
+
+    fn has(&self, class: u32) -> bool {
+        self.bits.has(class)
+    }
+
+    fn as_bits(&self) -> &ClassBits {
+        &self.bits
     }
 }
 
@@ -2636,6 +2749,9 @@ fn filter(
     if buf.is_empty() {
         return Some(NO_STAGE);
     }
+    if buf.prefer {
+        return filter_preferred(profile, facts, cx, buf, set);
+    }
     if let Some(p) = partnered {
         intact = false;
         match only(p) {
@@ -2681,7 +2797,6 @@ fn filter(
                     );
                 }
             }
-            buf.prefer(candidates);
             return None;
         }
     };
@@ -2697,7 +2812,139 @@ fn filter(
             retain_soft_stage(buf, s, facts, candidates, cx, &mut intact);
         }
     }
-    buf.prefer(candidates);
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn filter_preferred(
+    profile: Planned<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: Set<'_>,
+) -> Option<&'static str> {
+    let Set {
+        candidates,
+        partnered,
+        encode,
+        ..
+    } = set;
+    let (hard_len, soft_len) = match profile.filter_parts() {
+        FilterParts::InOrder(h, s) => (h.len(), s.len()),
+        FilterParts::Reordered(h, s) => (h.len(), s.len()),
+    };
+    if buf.tiers.len() < candidates.len() {
+        buf.tiers.resize(candidates.len(), 2);
+    }
+    if let Some(p) = partnered {
+        let mut write = 0usize;
+        for read in 0..buf.kept.len() {
+            let row = buf.kept[read];
+            let c = candidates[row as usize].pair_class;
+            #[cfg(test)]
+            PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
+            let tier = if !buf.preferred[0].is_empty() && classed(&buf.preferred[0], c) {
+                0u8
+            } else if !buf.preferred[1].is_empty() && classed(&buf.preferred[1], c) {
+                1u8
+            } else if classed(p, c) {
+                2u8
+            } else {
+                continue;
+            };
+            buf.tiers[row as usize] = tier;
+            buf.kept[write] = row;
+            write += 1;
+        }
+        buf.kept.truncate(write);
+        if buf.is_empty() {
+            return Some(PARTNERED);
+        }
+    } else {
+        for &row in &buf.kept {
+            let c = candidates[row as usize].pair_class;
+            #[cfg(test)]
+            PREFILL_TIER_READS.with(|n| n.set(n.get() + 1));
+            buf.tiers[row as usize] =
+                if !buf.preferred[0].is_empty() && classed(&buf.preferred[0], c) {
+                    0
+                } else if !buf.preferred[1].is_empty() && classed(&buf.preferred[1], c) {
+                    1
+                } else {
+                    2
+                };
+        }
+    }
+    if !encode && hard_len == 0 && soft_len == 0 {
+        buf.compact_tiers();
+        return None;
+    }
+    if encode {
+        buf.retain(|i| candidates[i as usize].ec_compatible);
+        if buf.is_empty() {
+            return Some(EC_COMPATIBLE);
+        }
+        if hard_len == 0 && soft_len == 0 {
+            buf.retain_pred_tiered(|row| vision_fits(facts, &candidates[row as usize]));
+            if buf.is_empty() {
+                return Some(VISION);
+            }
+            return None;
+        }
+        buf.retain(|i| vision_fits(facts, &candidates[i as usize]));
+        if buf.is_empty() {
+            return Some(VISION);
+        }
+    }
+    let hard_at = |k: usize| match profile.filter_parts() {
+        FilterParts::InOrder(h, _) => &h[k],
+        FilterParts::Reordered(h, _) => &profile.filters[h[k] as usize],
+    };
+    let soft_at = |k: usize| match profile.filter_parts() {
+        FilterParts::InOrder(_, s) => &s[k],
+        FilterParts::Reordered(_, s) => &profile.filters[s[k] as usize],
+    };
+    if soft_len > 0 {
+        for k in 0..hard_len {
+            let f = &**hard_at(k);
+            buf.retain_by(f, facts, candidates, cx);
+            if buf.is_empty() {
+                return Some(vetoed::emptied(f.name(), profile, facts, cx, buf, set));
+            }
+        }
+        for k in 0..(soft_len - 1) {
+            buf.retain_soft(soft_at(k), facts, candidates, cx);
+        }
+        let last = soft_at(soft_len - 1);
+        if last.row_wise() {
+            buf.retain_soft_tiered(&**last, facts, candidates, cx);
+        } else {
+            buf.retain_soft(last, facts, candidates, cx);
+            buf.compact_tiers();
+        }
+        return None;
+    }
+    for k in 0..(hard_len - 1) {
+        let f = &**hard_at(k);
+        buf.retain_by(f, facts, candidates, cx);
+        if buf.is_empty() {
+            return Some(vetoed::emptied(f.name(), profile, facts, cx, buf, set));
+        }
+    }
+    let last = &**hard_at(hard_len - 1);
+    if last.row_wise() {
+        buf.retain_pred_tiered(|row| last.keep(facts, &candidates[row as usize], cx));
+        if buf.is_empty() {
+            return Some(vetoed::emptied(last.name(), profile, facts, cx, buf, set));
+        }
+    } else {
+        buf.retain_by(last, facts, candidates, cx);
+        if buf.is_empty() {
+            return Some(vetoed::emptied(last.name(), profile, facts, cx, buf, set));
+        }
+        buf.compact_tiers();
+    }
     None
 }
 
@@ -11004,6 +11251,7 @@ impl Engine {
 thread_local! {
     static KEPT_WHERE_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PREFILL_TIER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETRY_BITSET_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -11014,6 +11262,11 @@ fn take_kept_where_tested() -> usize {
 #[cfg(test)]
 fn take_prefill_tier_reads() -> usize {
     PREFILL_TIER_READS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn take_retry_bitset_writes() -> usize {
+    RETRY_BITSET_WRITES.with(|count| count.replace(0))
 }
 
 #[cfg(test)]
