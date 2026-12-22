@@ -6423,15 +6423,13 @@ impl ClipBicubic {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn resize_lanczos_torch_aa_rgb_into(
+fn check_lanczos_torch_aa_rgb_args(
     data: &[u8],
     width: u32,
     height: u32,
     out_w: u32,
     out_h: u32,
-    out: &mut [u8],
-) -> Result<()> {
+) -> Result<usize> {
     let (in_w, in_h) = (width as usize, height as usize);
     let expected = in_w.saturating_mul(in_h).saturating_mul(3);
     if data.len() != expected {
@@ -6445,14 +6443,26 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_into(
             "torch lanczos RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
         )));
     }
-    let expected_out = (out_w as usize)
+    (out_w as usize)
         .checked_mul(out_h as usize)
         .and_then(|pixels| pixels.checked_mul(3))
         .ok_or_else(|| {
             TransformError::ShapeError(format!(
                 "torch lanczos RGB output {out_w}x{out_h} overflows byte length"
             ))
-        })?;
+        })
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn resize_lanczos_torch_aa_rgb_into(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+) -> Result<()> {
+    let expected_out = check_lanczos_torch_aa_rgb_args(data, width, height, out_w, out_h)?;
     if out.len() != expected_out {
         return Err(TransformError::ShapeError(format!(
             "torch lanczos RGB destination has {} bytes, expected {expected_out} for {out_w}x{out_h}",
@@ -6478,28 +6488,26 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_bytes(
     out_w: u32,
     out_h: u32,
 ) -> Result<Vec<u8>> {
-    let (in_w, in_h) = (width as usize, height as usize);
-    let expected = in_w.saturating_mul(in_h).saturating_mul(3);
-    if data.len() != expected {
-        return Err(TransformError::ShapeError(format!(
-            "torch lanczos RGB source has {} bytes, expected {expected} for {width}x{height}",
-            data.len()
-        )));
+    let expected_out = check_lanczos_torch_aa_rgb_args(data, width, height, out_w, out_h)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut out = plain_buffer(expected_out);
+        resize_lanczos_torch_aa_rgb_into(data, width, height, out_w, out_h, &mut out)?;
+        Ok(out)
     }
-    if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
-        return Err(TransformError::ShapeError(format!(
-            "torch lanczos RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
-        )));
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = expected_out;
+        Ok(resize_torch_uint8_rgb(
+            data,
+            width,
+            height,
+            out_w,
+            out_h,
+            PilResizeFilter::Lanczos,
+            Buffers::Fresh,
+        ))
     }
-    Ok(resize_torch_uint8_rgb(
-        data,
-        width,
-        height,
-        out_w,
-        out_h,
-        PilResizeFilter::Lanczos,
-        Buffers::Fresh,
-    ))
 }
 
 /// On x86-64 the result and band buffers are the pool's: a caller done with the bytes hands them
@@ -11438,6 +11446,31 @@ mod tests {
                 ),
                 &format!("torch lanczos, {what}"),
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn resize_lanczos_torch_aa_rgb_into_matches_bytes_and_rejects_bad_dest() {
+        for (in_w, in_h, out_w, out_h) in [(64_u32, 48, 28, 28), (28, 28, 56, 42), (28, 28, 28, 28)]
+        {
+            let src: Vec<u8> = (0..(in_w * in_h * 3) as usize)
+                .map(|i| ((i * 29 + 7) & 0xff) as u8)
+                .collect();
+            let expected =
+                resize_lanczos_torch_aa_rgb_bytes(&src, in_w, in_h, out_w, out_h).unwrap();
+            let mut out = vec![0x5a_u8; expected.len()];
+            resize_lanczos_torch_aa_rgb_into(&src, in_w, in_h, out_w, out_h, &mut out).unwrap();
+            assert_eq!(out, expected);
+
+            for bad_len in [expected.len() - 1, expected.len() + 1] {
+                let mut bad = vec![0xa5_u8; bad_len];
+                let err =
+                    resize_lanczos_torch_aa_rgb_into(&src, in_w, in_h, out_w, out_h, &mut bad)
+                        .expect_err("wrong destination length must fail");
+                assert!(matches!(err, TransformError::ShapeError(_)), "got {err:?}");
+                assert!(bad.iter().all(|&b| b == 0xa5));
+            }
         }
     }
 
