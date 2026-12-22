@@ -54,7 +54,7 @@
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
-//! one two-word header if the pair fits a chunk, else two: 16 bytes/block full, about
+//! one header word if the pair fits a chunk, else two: 16 bytes/block full, about
 //! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
 //! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
@@ -102,6 +102,7 @@ pub(crate) mod tests;
 mod walk;
 
 use arena::*;
+use pair::*;
 use slab::*;
 
 const ROOT_SHARDS: u32 = 64;
@@ -1748,19 +1749,12 @@ impl ChainIndex {
         let base = run.base.load(Ordering::Relaxed) as usize;
         let len = run.len();
         let header = self.arena.array_header(block);
-        let (used, capacity) = unpack(header.load(Ordering::Acquire));
+        let (used, class) = unpack_array(header.load(Ordering::Acquire));
         let end = base + len;
-        let claimed = end == used as usize
-            && end + blocks.len() <= capacity as usize
-            && header
-                .compare_exchange(
-                    pack(used, capacity),
-                    pack((end + blocks.len()) as u32, capacity),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok();
-        if claimed {
+        if used as usize == end && end + blocks.len() <= class_capacity(class) {
+            // Only this locked trailing run ends at `used`; adding `blocks.len()` stays within
+            // `ARRAY_USED_MASK` and commutes with concurrent `refs` updates in bits 28..64.
+            header.fetch_add(blocks.len() as u64, Ordering::AcqRel);
             // Release stores: a reader may still hold this array from its life before, and must
             // see, in its version check, the step that ended that life.
             let slots = self.arena.words(block + end as u32, blocks.len());

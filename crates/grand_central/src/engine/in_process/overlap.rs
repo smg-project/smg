@@ -305,7 +305,7 @@ pub(crate) fn deepest_sharded_within_groups(
     let (mut cut, mut can_prune, mut attempt) = (Cut::default(), within.len() <= 16, 0usize);
     let mut use_top;
     loop {
-        use_top = can_prune && groups.is_empty();
+        use_top = can_prune && attempt < 15 && groups.is_empty();
         #[cfg(test)]
         if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
             hook();
@@ -328,6 +328,7 @@ pub(crate) fn deepest_sharded_within_groups(
             };
             shard.score_into(hashes, |h| *h, false, &mut hit);
         }
+        attempt += 1;
         if !groups.is_empty() {
             if use_top {
                 can_prune = false;
@@ -339,7 +340,6 @@ pub(crate) fn deepest_sharded_within_groups(
             let g = Some(groups);
             keep_within_groups(g, hashes, block_size, usize::MAX, &mut |_| 0, kept);
         }
-        attempt += 1;
         if !multi || attempt >= 16 || !load_gens(&mut gens, within_mask, &mut shard_gen) {
             break;
         }

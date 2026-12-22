@@ -35,15 +35,15 @@ mod tests;
 /// no lane until a later statement of it finds a place.
 pub const INDEX_WORKERS: usize = 1_024;
 
-const INDEX_SHARDS: usize = 8;
+pub(super) const INDEX_SHARDS: usize = 8;
 const SHARD_WORKERS: usize = INDEX_WORKERS / INDEX_SHARDS;
-const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
+pub(super) const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
 const SHARD_BAND: usize = 8;
 const ACTIVE_BITS: u32 = 20;
 const ACTIVE_MASK: u64 = (1 << ACTIVE_BITS) - 1;
 const _: () = assert!(WORDS_PER_SHARD == 2 && INDEX_WORKERS == INDEX_SHARDS * 128);
 
-fn to_sharded(dense: u32) -> Option<u32> {
+pub(super) fn to_sharded(dense: u32) -> Option<u32> {
     let shard = dense as usize / SHARD_WORKERS;
     (shard < INDEX_SHARDS).then(|| ((shard as u32) << SHARD_SHIFT) | (dense % SHARD_WORKERS as u32))
 }
@@ -52,7 +52,7 @@ fn from_sharded(id: u32) -> u32 {
     ShardedChainIndex::shard_of(id) as u32 * SHARD_WORKERS as u32 + ShardedChainIndex::local_id(id)
 }
 
-fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
+pub(super) fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
     let n = |s: usize| (live[s * 2].count_ones() + live[s * 2 + 1].count_ones()) as usize;
     (0..INDEX_SHARDS).find(|&s| n(s) < SHARD_BAND).or_else(|| {
         (0..INDEX_SHARDS)
@@ -74,14 +74,14 @@ impl Drop for GenGuard<'_> {
     }
 }
 
-struct DenseSharded {
-    index: ShardedChainIndex,
+pub(super) struct DenseSharded {
+    pub(super) index: ShardedChainIndex,
     live: Mutex<[u64; INDEX_WORKERS / 64]>,
     gens: [ShardGen; INDEX_SHARDS],
 }
 
 impl DenseSharded {
-    fn intern_worker(&self, name: &str) -> Option<u32> {
+    pub(super) fn intern_worker(&self, name: &str) -> Option<u32> {
         let mut live = self.live.lock();
         if let Some(id) = self.index.worker_id(name) {
             return Some(from_sharded(id));
@@ -91,7 +91,7 @@ impl DenseSharded {
         Some(dense)
     }
 
-    fn bump_gen<R>(&self, id: u32, op: impl FnOnce() -> R) -> R {
+    pub(super) fn bump_gen<R>(&self, id: u32, op: impl FnOnce() -> R) -> R {
         use std::sync::atomic::fence;
         let state = &self.gens[ShardedChainIndex::shard_of(id)].0;
         state.fetch_add(1, Ordering::AcqRel);
@@ -100,7 +100,7 @@ impl DenseSharded {
         op()
     }
 
-    fn apply_stored(
+    pub(super) fn apply_stored(
         &self,
         w: u32,
         blocks: &[StoredBlock],
@@ -117,7 +117,7 @@ impl DenseSharded {
         self.bump_gen(id, || self.index.apply_stored(id, blocks, parent, map))
     }
 
-    fn apply_removed(&self, w: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
+    pub(super) fn apply_removed(&self, w: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
         if let Some(id) = to_sharded(w)
             .filter(|&id| !map.is_empty() && hashes.iter().any(|&h| self.index.is_held(id, map, h)))
         {
@@ -125,7 +125,7 @@ impl DenseSharded {
         }
     }
 
-    fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
+    pub(super) fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
         if let Some(id) = to_sharded(worker).filter(|_| !map.is_empty()) {
             self.bump_gen(id, || self.index.apply_cleared(id, map));
         } else if map.is_empty() && map.capacity() != 0 {
@@ -147,8 +147,8 @@ impl DenseSharded {
         to_sharded(worker).map_or(0, |id| self.index.worker_block_count(id))
     }
 
-    #[cfg(any(feature = "controller", test))]
-    fn shard_gen(&self, shard: usize) -> (u64, bool) {
+    #[cfg(feature = "controller")]
+    pub(super) fn shard_gen(&self, shard: usize) -> (u64, bool) {
         let raw = self.gens[shard].0.load(Ordering::Acquire);
         (raw >> ACTIVE_BITS, raw & ACTIVE_MASK != 0)
     }
@@ -159,13 +159,18 @@ impl DenseSharded {
     }
 
     #[cfg(any(feature = "controller", test))]
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.index.is_empty()
     }
 }
 
 #[cfg(test)]
 impl DenseSharded {
+    #[cfg(feature = "controller")]
+    pub(super) fn new_for_test() -> Self {
+        Index::new().chain
+    }
+
     fn current_size(&self) -> usize {
         self.index.current_size()
     }
@@ -448,6 +453,11 @@ impl LentIndex {
 
     pub(super) fn blocks(&self, id: u32) -> usize {
         self.index.chain.worker_block_count(id)
+    }
+
+    #[cfg(test)]
+    fn groups(&self) -> &GroupViews {
+        &self.index.groups
     }
 
     pub(super) fn deepest_into(
