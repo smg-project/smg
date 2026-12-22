@@ -147,6 +147,27 @@ impl Memberships {
             .or_else(|| self.lingering.get(&hash))
             .copied()
     }
+
+    fn move_retained(&mut self, old: SequenceHash, prefix: SequenceHash) {
+        let Some(mask) = self.retained.remove(&old) else {
+            return;
+        };
+        let held = self.retained.entry(prefix).or_insert(0);
+        let overlap = *held & mask;
+        *held |= mask;
+        for group in bits(mask) {
+            let old_extra = self.extra_copies.remove(&(old, group as u8)).unwrap_or(0);
+            if overlap & (1 << group) != 0 {
+                let extra = self.extra_copies.entry((prefix, group as u8)).or_insert(0);
+                *extra = extra
+                    .saturating_add(1)
+                    .saturating_add(old_extra)
+                    .min(COPIES_CAP - 1);
+            } else if old_extra > 0 {
+                self.extra_copies.insert((prefix, group as u8), old_extra);
+            }
+        }
+    }
 }
 
 /// One worker's non-main memberships, written by its event stream and read during routing.
@@ -215,9 +236,7 @@ impl WorkerGroups {
                 .remove(&hash)
                 .or_else(|| inner.by_engine.get(&hash).copied());
             if let Some(old) = old.filter(|&old| old != prefix) {
-                if let Some(mask) = inner.retained.remove(&old) {
-                    *inner.retained.entry(prefix).or_insert(0) |= mask;
-                }
+                inner.move_retained(old, prefix);
             }
             inner.by_engine.insert(hash, prefix);
             if let Some(mask) = inner.pending.remove(&hash) {

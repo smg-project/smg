@@ -589,3 +589,159 @@ fn a_bucket_of_the_group_maps_does_not_follow_from_the_key_alone() {
         }
     }
 }
+
+#[test]
+fn moving_a_single_retained_block_updates_cap_without_adding_extra_copies() {
+    let chain = prefixes(2);
+    let root = request_prefix_hashes(&[ContentHash(101)]);
+    let view = view(1, GroupKind::State, 2, &[1]);
+
+    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&chain, 2, 16).depth, 0);
+    assert_eq!(view.cap(&root, 1, 16).depth, 1);
+
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(view.cap(&root, 1, 16).depth, 0);
+
+    // Re-storing at the same prefix leaves its duplicate copy count unchanged.
+    view.group_stored(1, &[engine(1), engine(1)]);
+    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&root, 1, 16).depth, 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn moving_a_retained_block_migrates_extra_copies_to_the_new_prefix() {
+    let chain = prefixes(2);
+    let root = request_prefix_hashes(&[ContentHash(101)]);
+    for linger in [false, true] {
+        let view = view(1, GroupKind::State, 2, &[1]);
+        view.group_stored(1, &[engine(1)]);
+        if linger {
+            view.main_removed(&[engine(1)]);
+        }
+
+        view.main_stored(None, &[(engine(1), ContentHash(101))]);
+        assert_eq!(view.retained_blocks(), 1);
+        assert_eq!(view.cap(&chain, 2, 16).depth, 0);
+        assert_eq!(view.cap(&root, 1, 16).depth, 1);
+
+        view.group_removed(1, &[engine(1)]);
+        assert_eq!(
+            view.retained_blocks(),
+            1,
+            "second copy moved with the block (linger={linger})"
+        );
+        assert_eq!(view.cap(&root, 1, 16).depth, 1);
+        view.group_removed(1, &[engine(1)]);
+        assert_eq!(view.retained_blocks(), 0);
+        assert_eq!(view.cap(&root, 1, 16).depth, 0);
+    }
+}
+
+#[test]
+fn moving_a_retained_block_leaves_no_stale_extra_copies_at_the_old_prefix() {
+    let chain = prefixes(2);
+    for linger in [false, true] {
+        let view = view(1, GroupKind::State, 2, &[1]);
+        view.group_stored(1, &[engine(1)]);
+        if linger {
+            view.main_removed(&[engine(1)]);
+        }
+
+        view.main_stored(None, &[(engine(1), ContentHash(101))]);
+        view.main_stored(Some(engine(0)), &[(engine(2), ContentHash(101))]);
+        view.group_stored(1, &[engine(2)]);
+        assert_eq!(view.cap(&chain, 2, 16).depth, 2);
+
+        view.group_removed(1, &[engine(2)]);
+        assert_eq!(
+            view.cap(&chain, 2, 16).depth,
+            0,
+            "no stale extra copy left at old prefix (linger={linger})"
+        );
+        assert_eq!(view.retained_blocks(), 1);
+    }
+}
+
+#[test]
+fn moving_a_retained_block_onto_an_occupied_prefix_merges_and_caps_copies() {
+    let chain = prefixes(2);
+    let root = request_prefix_hashes(&[ContentHash(101)]);
+    let view = view(1, GroupKind::State, 2, &[]);
+    view.learn(2, Some(GroupKind::State), 0);
+    view.learn(3, Some(GroupKind::State), 0);
+    view.main_stored(None, &[(engine(2), ContentHash(101))]);
+
+    // Group 1 overlaps (2 at old + 1 at dest = 3); group 2 only moves (2); group 3 only stays (2).
+    view.group_stored(1, &[engine(1), engine(1), engine(2)]);
+    view.group_stored(2, &[engine(1), engine(1)]);
+    view.group_stored(3, &[engine(2), engine(2)]);
+
+    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&chain, 2, 16).depth, 0);
+    assert_eq!(view.cap(&root, 1, 16).depth, 1);
+
+    for left in (1..=2).rev() {
+        view.group_removed(1, &[engine(1)]);
+        assert_eq!(
+            view.cap(&root, 1, 16).depth,
+            1,
+            "group 1 still retains {left} copy(ies)"
+        );
+    }
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(
+        view.cap(&root, 1, 16),
+        Cap {
+            depth: 0,
+            by: Some(1)
+        }
+    );
+    assert_eq!(view.retained_blocks(), 1);
+
+    view.group_removed(2, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(2, &[engine(1)]);
+    assert_eq!(
+        view.retained_blocks(),
+        1,
+        "group 3 still retains two copies"
+    );
+
+    view.group_removed(3, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(3, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(Some(engine(0)), &[(engine(3), ContentHash(101))]);
+    view.group_stored(1, &[engine(3)]);
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(
+        view.retained_blocks(),
+        0,
+        "no stale extra copy left at old prefix after overlapping move"
+    );
+
+    // Merged copy counts saturate at COPIES_CAP.
+    let capped = self::view(1, GroupKind::State, 2, &[]);
+    capped.main_stored(None, &[(engine(2), ContentHash(101))]);
+    for _ in 0..COPIES_CAP {
+        capped.group_stored(1, &[engine(1), engine(2)]);
+    }
+    capped.main_stored(None, &[(engine(1), ContentHash(101))]);
+    for _ in 0..COPIES_CAP - 1 {
+        capped.group_removed(1, &[engine(1)]);
+        assert_eq!(capped.retained_blocks(), 1);
+        assert_eq!(capped.cap(&root, 1, 16).depth, 1);
+    }
+    capped.group_removed(1, &[engine(1)]);
+    assert_eq!(capped.retained_blocks(), 0);
+    assert_eq!(capped.cap(&root, 1, 16).depth, 0);
+}
