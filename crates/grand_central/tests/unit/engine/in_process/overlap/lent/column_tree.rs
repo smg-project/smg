@@ -418,16 +418,42 @@ fn a_request_asked_alone_at_a_sides_phase_walks_the_tree_the_pairs_side_walks() 
         let whole = table.column_tree().expect("the tree of a column");
         assert!(ptr::eq(whole, walks.1), "one tree of the place");
         let key = entry.named.as_ref().map(|(_, key)| key);
-        let (mut column, mut decided, mut seen) = (Column::default(), None, Vec::new());
+        let mut column = Column::default();
+        for (places, bits, want) in [
+            (&[][..], 0u64, 0),
+            (&[0][..], 1 << 0, 0),
+            (&[1][..], 1 << 1, 4),
+            (&[0, 2][..], (1 << 0) | (1 << 2), 0),
+            (&[0, 1, 2][..], (1 << 0) | (1 << 1) | (1 << 2), 4),
+        ] {
+            let mask = [bits];
+            for eligible in [Eligible::Places(places), Eligible::Bits(&mask)] {
+                let mut decided = None;
+                walk_side(
+                    Some(walks).zip(key),
+                    (&bed.workers, eligible),
+                    &paired,
+                    &mut column,
+                    &mut decided,
+                    |_| None,
+                    |rows, _| {
+                        assert_eq!(held(rows.rows()), [(0, 0), (0, 4), (0, 0), (0, 0)]);
+                        assert_eq!(rows.deepest(), want);
+                    },
+                );
+            }
+        }
+        let (mut decided, mut seen) = (None, Vec::new());
         walk_side(
             Some(walks).zip(key),
-            &bed.workers,
+            (&bed.workers, Eligible::All),
             &paired,
             &mut column,
             &mut decided,
             |decision| decision.pick().map(|_| bed.workers[2].url()),
             |rows, decided| {
-                seen = held(rows);
+                seen = held(rows.rows());
+                assert_eq!(rows.deepest(), 4);
                 *decided = Some(picked(2, bed.ids[2]));
             },
         );

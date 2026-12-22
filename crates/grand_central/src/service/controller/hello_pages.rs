@@ -12,7 +12,7 @@ use std::{
 use rustc_hash::FxHashMap;
 use tonic::Status;
 
-use super::{decide, lifecycle};
+use super::lifecycle;
 use crate::{
     engine::{
         decision::{Pair, Target, Targets},
@@ -37,10 +37,7 @@ use crate::{
 };
 
 /// No store bounds leases, so the session does.
-pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
-
-// A link lists its leases up to the bound the two sides hold alike.
-const _: () = assert!(LEASES_MAX == HELLO_LEASES);
+pub(crate) const LEASES_MAX: u32 = HELLO_LEASES;
 
 const STEP: usize = 512;
 
@@ -371,7 +368,7 @@ impl Asserted {
             gateway,
             request: self.request,
             target: self.lease.booked,
-            picked: PickRecord::of(&targets),
+            picked: PickRecord::of(&targets).as_restored(),
             decode: None,
             untold: false,
             term: self.term,
@@ -415,7 +412,7 @@ impl Asserted {
         };
         DecodeSide {
             target: self.lease.booked,
-            picked: PickRecord::of_decodes(&targets),
+            picked: PickRecord::of_decodes(&targets).as_restored(),
             session: self.lease.session,
             session_verdict: SessionVerdict::None,
             state,

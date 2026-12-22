@@ -148,16 +148,19 @@ If the worker is listed, the step waits until every gateway lists it as healthy 
 On the controller replica, `restart: lead` ends its process where one still runs, frozen or not, and starts a new one on the same ports.
 The step waits until the new process answers ready, and no longer.
 The new process keeps nothing of the one before, and answers `Busy` until its worker list is proven: [the controller bed](deployment.md#a-controller-that-fails) says what a script waits for.
-Restarting a gateway is not supported yet.
+Under `controller`, `restart: g1` ends a gateway process where one still runs (discarding its open requests after `SIGKILL`) and starts a fresh process on the same ports (same `$HOSTNAME-$port` identity), waiting until it lists every live worker as healthy.
+Restarting a gateway without `controller` is not supported yet.
 
 **`replace`** removes a listed worker, ends its process if running, starts a fresh process on the same ports, and registers it again, waiting until every gateway lists it as healthy under a new worker ID: `replace: a`.
 Its earlier received count and receipts are preserved.
-Replacing a gateway or controller replica is not supported yet.
+Under `controller`, `replace: g1` ends a gateway process where one still runs (discarding its open requests after `SIGKILL`) and starts a fresh process on new loopback ports (a new `$HOSTNAME-$port` identity), updating the gateway's URL and metrics address and waiting until it lists every live worker as healthy.
+Replacing a gateway without `controller`, or a controller replica, is not supported yet.
 
 **`kill`** ends a running worker process abruptly without removing it from the gateways, preserving its earlier received count and receipts: `kill: b`.
 A killed worker cannot take direct sends (`send.to`), `state_load` or `health` until a later `restart` or `replace` starts it again.
 On the controller replica, `kill: lead` ends its process abruptly, frozen or not: its gateways keep the worker list they had.
-Killing a gateway, or `{ process, at }` at a lease point, is not supported yet.
+Under `controller`, `kill: g1` ends a running gateway process abruptly (discarding its open requests after `SIGKILL`); no send, metric read, readiness wait or worker membership step may target or depend on a stopped gateway, and the script must restart or replace it before ending.
+Killing a gateway without `controller`, or `{ process, at }` at a lease point, is not supported yet.
 
 **`pause`** freezes the controller replica's process, which keeps its state and its connections and answers nothing: `pause: lead`.
 The step ends once the process stands stopped.
@@ -246,8 +249,8 @@ Nor are `each`, the count of each worker alone, and `fleet`, the workers' count 
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
 | `is`, `min`, `max` | The value itself, the least value, the greatest value. One of these or `rose` at least. |
 | `of` | The gateway or controller replica whose page is read, or `each` gateway alone. Refused as `null`. Unwritten, the first gateway. |
-| `since`, `until` | Marks (refused as `null`, and in `until` steps): the value is read at `until` (unwritten, the script's end), and `rose` from `since` (must stand before `until`). No mark reads a controller replica that is killed or frozen. |
-| `rose` | A value, or a map of `min` and `max` (refused as `null` or empty): how much the value rose from `since` to `until` (or the script's end). Requires `since`, and `since` requires `rose`; on a controller replica, cannot span a controller `restart`. A series absent at `since` counts as 0; one absent at both reads rose by 0 when another sample of its metric name appears on either page. |
+| `since`, `until` | Marks (refused as `null`, and in `until` steps): the value is read at `until` (unwritten, the script's end), and `rose` from `since` (must stand before `until`). No mark reads a controller replica or gateway that is stopped or frozen. |
+| `rose` | A value, or a map of `min` and `max` (refused as `null` or empty): how much the value rose from `since` to `until` (or the script's end). Requires `since`, and `since` requires `rose`; cannot span a `restart` or `replace` of the controller replica or gateway it reads. A series absent at `since` counts as 0; one absent at both reads rose by 0 when another sample of its metric name appears on either page. |
 
 A label's value is the text written: `band: 0` and `le: 0.50` name the values `0` and `0.50`.
 A label's value may also be `{ not: x }`, any value but `x`; that is not supported yet.
