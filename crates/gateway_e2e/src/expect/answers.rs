@@ -305,11 +305,16 @@ fn prefill_side(
         .iter()
         .filter(|(worker, _)| prefill.contains(worker.as_str()))
         .collect();
+    let one_worker = want.one_worker && !prefill.is_empty();
     let in_turn = want.in_turn == Some(Some(true)) && !prefill.is_empty();
-    let word = match counted.first() {
-        Some(_) => "worker",
-        None if in_turn => "in_turn",
-        None => return,
+    let word = if !counted.is_empty() {
+        "worker"
+    } else if one_worker {
+        "one_worker"
+    } else if in_turn {
+        "in_turn"
+    } else {
+        return;
     };
     let named = |answer: &Answer| prefill.get(answer.worker.as_deref()?).copied();
     for (index, answer) in got.iter().enumerate() {
@@ -354,22 +359,43 @@ fn prefill_side(
         })
         .collect();
     let share = |name: &str| by_answer.iter().filter(|by| by.contains(&name)).count();
+    let by_prefill = || {
+        let none = by_answer.iter().filter(|by| by.is_empty()).count();
+        let each = prefill.iter().map(|name| format!("{name} {}", share(name)));
+        each.chain([format!("none {none}")])
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     for (worker, bound) in counted {
         let count = share(worker) as u64;
         if !bound.holds(count) {
-            let none = by_answer.iter().filter(|by| by.is_empty()).count();
-            let each = prefill.iter().map(|name| format!("{name} {}", share(name)));
-            let parts = each.chain([format!("none {none}")]).collect::<Vec<_>>();
             findings.push(format!(
                 "`{of}`: `{worker}` received the request of {count} of the {} answers, where \
                  the cell expects {bound} (by prefill worker: {})",
                 got.len(),
-                parts.join(", ")
+                by_prefill()
             ));
         }
     }
     let by_receipt = got.iter().any(|answer| named(answer).is_none());
-    if !in_turn || !by_receipt {
+    if !by_receipt {
+        return;
+    }
+    if one_worker {
+        let one = by_answer.first().and_then(|by| by.first()).copied();
+        let holds = one.is_some_and(|first| {
+            by_answer
+                .iter()
+                .all(|by| !by.is_empty() && by.iter().all(|&worker| worker == first))
+        });
+        if !holds {
+            findings.push(format!(
+                "`{of}`: one prefill worker was to receive every request (by prefill worker: {})",
+                by_prefill()
+            ));
+        }
+    }
+    if !in_turn {
         return;
     }
     let served: Vec<Option<&str>> = by_answer

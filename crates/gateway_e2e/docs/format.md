@@ -225,14 +225,16 @@ A header's map may also hold `less_seconds_since`, a mark before the send that l
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
-For a pair that is the decode worker: `one_worker` and `in_turn: false` read the decode side alone, and `received` and `attempts` read both sides.
+For a pair that is the decode worker: `in_turn: false` reads the decode side alone, and `received` and `attempts` read both sides.
 `worker` counts each side of a pair by the worker's name: a decode worker for the answers that name it, and a prefill worker for the answers whose request it received, by the receipts `attempts` counts.
 A request counts once for a prefill worker, however often that worker received it.
+`one_worker: true` holds of each side of a pair: one decode worker by that header, and one prefill worker alone receiving every request by those receipts.
+A request with no prefill receipt, or a receipt from a second prefill worker, fails `one_worker: true`; repeated receipts from the same prefill worker still hold.
 `in_turn: true` holds of each side of a pair: the decode workers by that header, and the prefill workers by each request's receipts, the ones `attempts` counts, in the order sent.
 A request with no prefill receipt, or more than one, even two from the same worker, breaks the prefill workers' turns at its own place.
 Those receipts are matched by request ID: `in_turn: true` on a pair is refused for the request IDs that `attempts` refuses.
-It and a prefill worker's count fail in the run where a request shares a receipt with another request (or shares an echoed ID), or where an answer has no receipt of its own while a prefill worker's receipt matches no request.
-An answer that names a prefill worker comes from a route that takes one worker and no pair, as `/v1/messages/count_tokens` does: `worker` and `in_turn` read it by that header alone, and read no receipt of it.
+It, `one_worker: true`, and a prefill worker's count fail in the run where a request shares a receipt with another request (or shares an echoed ID), or where an answer has no receipt of its own while a prefill worker's receipt matches no request.
+An answer that names a prefill worker comes from a route that takes one worker and no pair, as `/v1/messages/count_tokens` does: `worker`, `one_worker`, and `in_turn` read it by that header alone, and read no receipt of it.
 An answer that names none, as a refusal the gateway gives itself, counts for no worker but a prefill worker that received its request.
 A request that got no answer at all fails the cell.
 
