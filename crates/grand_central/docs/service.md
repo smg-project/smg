@@ -100,9 +100,9 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
 - A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
-- Only `Replicate` uses the certificate to identify the caller.
-- Other calls requiring a principal use a listener configured with `--identity-as-told`.
-- A stated subject is a visible ASCII token of at most 253 bytes without commas.
+- It admits every principal-gated call under the certificate subject (`METHOD_MTLS`: sole URI SAN, else sole non-wildcard DNS SAN, else sole CN).
+- `Replicate` matches the peer certificate against the replica id; a listener without a client CA requires `--identity-as-told` for principal-gated calls.
+- A stated or certificate-derived subject is a visible ASCII token of at most 253 bytes without commas.
 - The service checks the scope before the principal.
 
 ### Leader election
@@ -865,7 +865,8 @@ It builds the protocol and the clients, and no part of the controller.
   The flag names the PEM file of the root that proves the service's certificate.
   The gateway trusts that root alone and holds the certificate to the address's host.
 
-- For such a gateway start the service with `--tls-cert` and `--tls-key`, and name the gateway listener in `--identity-as-told` still: the gateway presents no certificate of its own.
+- For server-only TLS, start the service with `--tls-cert` and `--tls-key`, and list the gateway listener in `--identity-as-told`.
+  For mutual TLS, add `--gateway-client-ca` on the controller and `--grand-central-client-cert-path` and `--grand-central-client-key-path` on the gateway, omitting `gateway` from `--identity-as-told`.
 
 - The gateway's start reads the root file as its dial does.
   A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
@@ -889,9 +890,8 @@ It builds the protocol and the clients, and no part of the controller.
   The gateway probes none.
   A row that states no HTTP/2 is dialed over HTTP/1.1: a control call's row, and one found by an address with no scheme.
 
-- It states its name as `<HOSTNAME>-<port>`, with its own listen port.
-  Its start logs that name in the line `Grand Central: gateway <name> follows the workers of the controller at <address>`, which ends `, under TLS` for a TLS dial.
-  With no `HOSTNAME`, or under port 0, the name is random.
+- Without mutual TLS, it states `<HOSTNAME>-<port>` (or a random name with no `HOSTNAME` or port 0); under mutual TLS, it states its certificate subject.
+  Its start logs `Grand Central: gateway <name> follows the workers of the controller at <address>`, ending `, under TLS` or `, under mutual TLS`.
 
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
   Each gateway's retry warning then says that another gateway states its name, with the name as `gateway_id`.
@@ -1089,10 +1089,10 @@ The call takes no principal.
   Every catalog takes `match.priority`.
 
 - No frame states a request's estimated uncached tokens.
-  The controller takes the estimate itself, where it decides a single request's frame.
-  It is the frame's prompt less the blocks that the deepest holder of its own list holds, by its own index of cache events.
+  The controller estimates them when deciding a single, pair or encode frame.
+  It subtracts the deepest cached prefix in its cache-event index (for pairs and `epd`, over the prefill list).
 
-- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on a `single` binding, and refuses it on a `pd-pair` or an `epd` binding by the field's path.
+- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, and still refuses `override: allowed` beside it.
   The same section says what else it refuses there, and what a gateway that decides by itself estimates.
 
 - The controller pushes such a spec too.
@@ -1224,6 +1224,10 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - Resume from a term and sequence.
   A position outside the retained history can require a new snapshot.
+
+- On a held resume with no pending event to send, the response carries `x-smg-watch-caught-up`.
+  A watcher may then treat its held rows as current.
+  Older controllers never send it, so quiet reconnects keep copied vetoes lowered until an event or snapshot lands.
 
 - The service refuses `with_needs`.
 

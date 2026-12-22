@@ -77,7 +77,7 @@ The record writer and its tests are 3,354 more.
   under a binding whose own profile places a routing key by its own text a named request's frame states that key's place alone, and the controller's own ring places a prompt named to `prefix_hash` there;
   under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
   a match by the estimate (`match.uncached_tokens`) is built on a binding of any plan, in a host that asks by the placing calls, off the model's index of cache events alone, a pair's and an encode request's over the prefill list, whose decode decided again states the count of the request's first call, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and beside `override: allowed`, where the lookup of the binding that takes a named request takes its one estimate;
-  through a served controller it is built on a `single` binding alone: no frame carries an estimate, so the controller takes one where it decides the frame, off its own index of cache events, holds the bindings that the estimate tells apart to one key and one reading of a hash ring, and lets no request name its profile there;
+  through a served controller it is built on `single`, `pd-pair` and `epd` bindings: no frame carries an estimate, so the controller takes one where it decides the frame, off its own index of cache events, holds the bindings that the estimate tells apart to one key and one reading of a hash ring, and lets no request name its profile there;
   Hosts and controllers accept matches on prompt size, tenant, priority and headers under `pd-pair` and `epd` when they supply those facts.
   Bindings that can take the same requests must agree on the plan and, under either of these plans, the overload block.
   Neither plan allows a ring on a binding with a canary.
@@ -227,8 +227,7 @@ The record writer and its tests are 3,354 more.
 
 - A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage unless it carries an item and names its worker, the gRPC pair and the encode request at a first attempt and at a retry, held to one runtime and transport or to none, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
   an encode request with an item that names its worker, and a pair or an encode request whose held workers the controller reads by two numbers, are decided by the gateway's own engine (section 11);
-  the gateway presents no certificate of its own to the controller (section 11);
-  the gateway judges no followed worker overloaded, so a binding's `overload.enabled` has no reader there; it stores the controller's published overload bit but does not act on it yet (section 11)
+  the gateway polls no load under a controller and propagates the controller's published overload bit onto followed worker objects under the pushed document's `overload.enabled` switch (section 11)
 
 - User stages in WebAssembly and over gRPC: a document names a plugin of either kind that its host loaded in code (section 12);
   no stock program takes a list of plugins

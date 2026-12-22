@@ -35,6 +35,11 @@ pub(crate) fn booked(admitted: &Admitted) -> usize {
     parts
 }
 
+pub(crate) fn with_kept_locked<R>(admitted: &Admitted, f: impl FnOnce() -> R) -> R {
+    let _kept = admitted.kept.lock();
+    f()
+}
+
 pub(crate) fn worker_on_reader(admitted: &Admitted, pool: usize) -> Box<dyn Fn() -> i64> {
     let kept = admitted.kept.lock();
     let loads: Vec<_> = kept
@@ -135,12 +140,12 @@ pub(crate) fn at_the_rejudge(step: impl FnOnce() + 'static) {
 }
 
 pub(crate) fn released(admitted: &Admitted, pool: usize) {
-    for members in admitted.senders.load().values() {
+    admitted.senders.load().for_each(&mut |_, members| {
         let of_pool = members.iter().filter(|member| member.pool == pool);
         for member in of_pool.filter(|member| member.load.on.read().0 > 0) {
             member.unpicked(Part::default(), 0, true);
         }
-    }
+    });
 }
 
 /// Each shard holds one booking map and three charge maps, even when empty.
@@ -180,4 +185,17 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
     let admitted = spec.engine().admitted().expect("an admission");
     assert!(admitted.bookings.get().is_none());
+}
+
+#[cfg(feature = "controller")]
+impl Admitted {
+    pub(crate) fn out_was_put_out(&self, lease: u64) -> bool {
+        use super::{Key, OfLease};
+
+        let standing = self.bookings.of(Key::Lease(lease)).lock();
+        matches!(
+            standing.outs.get(&lease),
+            Some(OfLease::Listed { listed, .. }) if listed.was_put_out()
+        )
+    }
 }

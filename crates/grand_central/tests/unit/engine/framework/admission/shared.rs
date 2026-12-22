@@ -323,8 +323,8 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     for (others, starved, passes) in rows {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let entry = BandTerms {
-            bands: (-10, -1),
-            reserved_share: 0.2,
+            bands: (-100, -11),
+            limit_percent: 80,
             ..BandTerms::default()
         };
         let hold = Hold {
@@ -618,7 +618,7 @@ fn resized_dispatch_behind_an_ended_send_is_not_double_counted() {
     tally.dispatched(&lease, &target, Side::Single, 0, || true);
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(1)),
-        (FIRST, false),
+        FIRST,
         (room.ids[0], 0),
         (sized(60), None)
     ));

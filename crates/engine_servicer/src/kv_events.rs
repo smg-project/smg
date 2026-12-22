@@ -27,6 +27,7 @@ use zeromq::{
     DealerSocket, Endpoint, SocketOptions, SubSocket, ZmqError, ZmqMessage,
 };
 
+pub(crate) use crate::load_report::Sample;
 use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
@@ -66,6 +67,8 @@ pub(crate) const HISTORY_BATCHES_ENV: &str = "SMG_KV_EVENT_HISTORY_BATCHES";
 pub(crate) const HISTORY_BYTES_ENV: &str = "SMG_KV_EVENT_HISTORY_BYTES";
 pub const DEFAULT_HISTORY_BATCHES: usize = 10_000;
 pub const DEFAULT_HISTORY_BYTES: usize = 256 << 20;
+/// Unrecovered losses above this clear pre-gap live state, matching the gateway's cursor.
+const GAP_CLEAR_THRESHOLD: u64 = 1_024;
 const DEFAULT_REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Silence after a replay page's first batch that ends the page: the engine
 /// sends its buffer in one burst, so a pause this long means the rest was
@@ -551,10 +554,31 @@ pub(crate) fn install_handshake_relay(
     }
 }
 
+pub(crate) struct LoadSample {
+    pub(crate) record: common::EngineLoad,
+    pub(crate) sampled_at: Option<Instant>,
+    pub(crate) measured_at: Option<tokio::time::Instant>,
+}
+
+impl LoadSample {
+    pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
+        Self {
+            record,
+            sampled_at: None,
+            measured_at: Some(tokio::time::Instant::now()),
+        }
+    }
+}
+
 pub(crate) trait LoadSource: Send + Sync {
     /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
     /// relay's to set.
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
+
+    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        self.load(dp_rank).map(LoadSample::measured_now)
+    }
 
     /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
     /// snapshot chunk or a `load_only` batch.
@@ -565,7 +589,7 @@ pub(crate) trait RankLoads: Send + Sync {
     /// Status and record come from a single lookup so a snapshot arriving between two reads cannot
     /// certify an earlier placeholder; `None` while the engine is not connected or for an
     /// unmanaged rank.
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)>;
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Sample)>;
 
     #[cfg(test)]
     fn rank_load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
@@ -592,14 +616,28 @@ pub(crate) trait RankLoads: Send + Sync {
 }
 
 /// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
-/// entry's `num_waiting_uncached_tokens`.
-pub(crate) fn record_with_queue<L>(load: &L, queued: i32) -> common::EngineLoad
+/// entry's `num_waiting_uncached_tokens`, and `age_ms` from `sample` (0 for placeholders).
+pub(crate) fn record_with_queue<L>(load: &L, queued: i32, sample: Sample) -> common::EngineLoad
 where
     common::EngineLoad: for<'a> From<&'a L>,
 {
     let mut record = common::EngineLoad::from(load);
     record.waiting_uncached_tokens = Some(u32::try_from(queued).unwrap_or(0));
+    if let Some(sample) = sample {
+        record.age_ms = ceil_millis(sample.age);
+    }
     record
+}
+
+/// Adds rounded-up time elapsed since `at` to `batch.load.age_ms`.
+pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::time::Instant>) {
+    if let (Some(load), Some(at)) = (batch.load.as_mut(), at) {
+        load.age_ms = load.age_ms.saturating_add(ceil_millis(at.elapsed()));
+    }
+}
+
+fn ceil_millis(duration: Duration) -> u32 {
+    u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// The relay's load source over a servicer state, held weakly (the relay
@@ -611,13 +649,17 @@ pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_sample(dp_rank).map(|sample| sample.record)
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
         let state = self.0.upgrade()?;
         let (mut record, reported) = state.rank_load_with_status(dp_rank)?;
         let engine = state.engine_link();
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
-        record.dp_rank_count = if reported {
+        record.dp_rank_count = if reported.is_some() {
             u32::try_from(state.rank_count()).ok()
         } else {
             // 0 marks a zero-filled placeholder for an unreported rank so the
@@ -625,7 +667,11 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             Some(0)
         };
         record.dp_rank_mask = state.rank_mask();
-        Some(record)
+        Some(LoadSample {
+            record,
+            sampled_at: reported.map(|sample| sample.received_at),
+            measured_at: reported.map(|sample| sample.measured_at),
+        })
     }
 
     fn note_engine_progress(&self) {
@@ -637,6 +683,7 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
 
 pub(crate) struct RankClock {
     last_record: Option<common::EngineLoad>,
+    last_sampled_at: Option<Instant>,
     last_sent_at: Option<tokio::time::Instant>,
     idle_heartbeats: u32,
 }
@@ -645,6 +692,7 @@ impl RankClock {
     pub(crate) const fn new() -> Self {
         Self {
             last_record: None,
+            last_sampled_at: None,
             last_sent_at: None,
             idle_heartbeats: 0,
         }
@@ -653,14 +701,22 @@ impl RankClock {
     pub(crate) fn due(
         &mut self,
         record: &common::EngineLoad,
+        sampled_at: Option<Instant>,
         now: tokio::time::Instant,
         heartbeat_interval: Duration,
         heartbeat_backoff: Duration,
     ) -> bool {
+        let prefill = record
+            .estimated_running_prefill_tokens
+            .zip(record.estimated_prefill_token_rate);
         let changed = self
             .last_record
             .as_ref()
-            .is_none_or(|last| load_changed(last, record));
+            .is_none_or(|last| load_changed(last, record))
+            || (sampled_at.is_some()
+                && sampled_at != self.last_sampled_at
+                && prefill
+                    .is_some_and(|(w, r)| w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0));
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
@@ -697,8 +753,14 @@ impl RankClock {
         self.last_sent_at.map(|at| at + after)
     }
 
-    pub(crate) fn sent(&mut self, record: &common::EngineLoad, now: tokio::time::Instant) {
+    pub(crate) fn sent(
+        &mut self,
+        record: &common::EngineLoad,
+        sampled_at: Option<Instant>,
+        now: tokio::time::Instant,
+    ) {
         self.last_record = Some(record.clone());
+        self.last_sampled_at = sampled_at;
         self.last_sent_at = Some(now);
     }
 
@@ -825,14 +887,8 @@ struct RankRecord {
     /// nothing from before it, which is how a relay that started (or
     /// restarted) after the publisher tells a resume from before its time.
     started_at: Option<u64>,
-    /// Sequences of this incarnation before the record that even the
-    /// engine's replay no longer had: what a snapshot cannot cover, as
-    /// counted; [`Self::unknown_before`] is what a snapshot reports.
+    /// Unrecovered sequences since incarnation start or last clear.
     unknown_before: u64,
-    /// Whether a relayed batch of this incarnation carried the engine's
-    /// `AllBlocksCleared`: nothing from before it is live, so the sequences
-    /// before the record no longer matter to a snapshot.
-    cleared: bool,
     /// What a replay relayed past the last live batch: the publisher's live
     /// copies of those sequences may still be queued on the socket (the
     /// start replay pages on to the engine's newest batch while the socket
@@ -949,20 +1005,12 @@ impl RankRecord {
             cursor: None,
             started_at: None,
             unknown_before: 0,
-            cleared: false,
             replayed_ahead: None,
         }
     }
 
-    /// Publisher sequences before the record that a snapshot cannot cover:
-    /// what even the engine's replay did not give, until the engine clears
-    /// its cache.
     fn unknown_before(&self) -> u64 {
-        if self.cleared {
-            0
-        } else {
-            self.unknown_before
-        }
+        self.unknown_before
     }
 
     fn admit(&self, seq: u64, startup_clear: bool) -> Admission {
@@ -1032,11 +1080,26 @@ impl Shared {
         record.cursor = None;
         record.started_at = None;
         record.unknown_before = 0;
-        record.cleared = false;
         record.replayed_ahead = None;
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
         self.generation
+    }
+
+    fn lose_range(&mut self, index: usize, dp_rank: Option<i32>, from: u64, to: u64) {
+        if to < from {
+            return;
+        }
+        let lost = (to - from).saturating_add(1);
+        let record = &mut self.ranks[index];
+        record.history.push_lost_range(from, to);
+        record.cursor = Some(to);
+        record.unknown_before = record.unknown_before.saturating_add(lost);
+        self.counts.gap_batches_lost += lost;
+        if lost > GAP_CLEAR_THRESHOLD {
+            self.state.clear_rank(dp_rank);
+        }
+        self.snapshot_build = Weak::new();
     }
 
     /// Every source's normalizer counters summed.
@@ -1280,7 +1343,7 @@ impl KvEventRelay {
             }
             record.cursor = Some(sequence);
             if clears_rank(&batch) {
-                record.cleared = true;
+                record.unknown_before = 0;
             }
             shared.state.apply(&batch);
             shared.counts.relayed += 1;
@@ -1569,8 +1632,8 @@ impl KvEventRelay {
     }
 
     /// `None` when the build cannot be joined: none, failed, cut before a restart, a window that no
-    /// longer reaches back to its cut, or a rank whose unknown count changed since. A refused build
-    /// goes to `rejected`, to be dropped after the lock, as it may be a snapshot's last reference.
+    /// longer reaches back to its cut or has a hole, or a rank whose unknown count changed since.
+    /// A refused build goes to `rejected`, dropped after the lock as it may be the last reference.
     fn join_snapshot(
         &self,
         shared: &Shared,
@@ -1599,7 +1662,7 @@ impl KvEventRelay {
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
-                Some(cut) => record.history.after(cut.through).ok()?,
+                Some(cut) => record.history.unbroken_after(cut.through)?,
                 None if record.history.is_empty() => Vec::new(),
                 None if record.history.complete_from_start() => record.history.all(),
                 None => return None,
@@ -1799,7 +1862,7 @@ struct Subscriber {
     /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
     /// keep the other ranks' records waiting.
     next_tick: tokio::time::Instant,
-    due: VecDeque<common::KvEventBatch>,
+    due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
 }
@@ -1828,21 +1891,24 @@ impl Subscriber {
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
-        batch.load = self
-            .current(rank)
-            .map(|record| self.record(rank, record, false, now));
+        let current = self.current(rank);
+        let (sampled_at, measured_at) = current.as_ref().map_or((None, None), |sample| {
+            (sample.sampled_at, sample.measured_at)
+        });
+        batch.load = current.map(|sample| self.record(rank, sample.record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
             clock.published(now);
             if let Some(record) = &batch.load {
-                clock.sent(record, now);
+                clock.sent(record, sampled_at, now);
             }
         }
+        add_queue_age(&mut batch, measured_at);
         batch
     }
 
-    fn current(&self, rank: Option<i32>) -> Option<common::EngineLoad> {
-        self.source.as_ref()?.load(rank)
+    fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
+        self.source.as_ref()?.load_sample(rank)
     }
 
     fn record(
@@ -1883,30 +1949,32 @@ impl Subscriber {
                 None if self.records_before_first_batch => 0,
                 None => continue,
             };
-            let Some(current) = self.current(Some(rank)) else {
+            let Some(sample) = self.current(Some(rank)) else {
                 continue;
             };
+            let (current, sampled_at) = (sample.record, sample.sampled_at);
             let (interval, backoff) = (self.heartbeat_interval, self.heartbeat_backoff);
             let due = self
                 .clocks
                 .get_mut(index)
-                .is_some_and(|clock| clock.due(&current, now, interval, backoff));
+                .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
             if !due {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
             let record = self.record(Some(rank), current, true, now);
             if let Some(clock) = self.clocks.get_mut(index) {
-                clock.sent(&record, now);
+                clock.sent(&record, sampled_at, now);
             }
-            self.due.push_back(common::KvEventBatch {
+            let batch = common::KvEventBatch {
                 sequence_number,
                 timestamp: unix_seconds(),
                 events: Vec::new(),
                 dp_rank: Some(rank),
                 snapshot: None,
                 load: Some(record),
-            });
+            };
+            self.due.push_back((batch, sample.measured_at));
         }
     }
 
@@ -1915,7 +1983,8 @@ impl Subscriber {
             return None;
         }
         loop {
-            if let Some(batch) = self.due.pop_front() {
+            if let Some((mut batch, measured_at)) = self.due.pop_front() {
+                add_queue_age(&mut batch, measured_at);
                 return Some(Ok(batch));
             }
             match &mut self.snapshot {
@@ -2351,9 +2420,7 @@ impl Relaying<'_> {
                     .push((sequence, digest)),
             }
             if clears_rank(&batch) {
-                // The engine's cache is empty, so the snapshots cover the rank whole from here on;
-                // a flag, not a reset of the count: the replay paths settle the count afterwards.
-                record.cleared = true;
+                record.unknown_before = 0;
             }
             shared.state.apply(&batch);
             shared.counts.relayed += 1;
@@ -2385,7 +2452,7 @@ impl Relaying<'_> {
     async fn recover_gap(&mut self, gap: RangeInclusive<u64>) {
         let (from, to) = (*gap.start(), *gap.end());
         lock(self.shared).counts.publisher_gaps += 1;
-        let filled = self.fill(gap, false).await;
+        let filled = self.fill(gap).await;
         let counts = lock(self.shared).counts.clone();
         warn!(
             endpoint = %self.source.endpoint,
@@ -2404,14 +2471,13 @@ impl Relaying<'_> {
     /// ask its replay for everything before, and record what even the replay
     /// no longer had as unknown before the record's start.
     async fn recover_start(&mut self, first_seen: u64) {
-        let filled = self.fill(0..=first_seen - 1, true).await;
+        let filled = self.fill(0..=first_seen - 1).await;
         let counts = {
             let mut shared = lock(self.shared);
-            shared.ranks[self.index].unknown_before = filled.unknown_before;
             shared.counts.unknown_before_start += filled.unknown_before;
             shared.counts.clone()
         };
-        if filled.unknown_before == 0 {
+        if filled.lost == 0 {
             info!(
                 endpoint = %self.source.endpoint,
                 rank = self.source.rank,
@@ -2427,10 +2493,11 @@ impl Relaying<'_> {
                 rank = self.source.rank,
                 first_seen,
                 recovered = filled.recovered,
+                lost = filled.lost,
                 unknown_before = filled.unknown_before,
                 ?counts,
-                "KV event relay joined a publisher already counting and its replay does not \
-                 reach back to the start; the history and the snapshots start late"
+                "KV event relay joined a publisher already counting and its replay did not \
+                 cover every batch before"
             );
         }
     }
@@ -2525,12 +2592,9 @@ impl Relaying<'_> {
                         // A live batch got in first and settled the start.
                         return true;
                     }
-                    // Before the first batch is visible: a snapshot taken
-                    // between pages must not read the history as whole.
-                    shared.ranks[self.index].unknown_before = unknown_before;
-                }
-                if unknown_before > 0 {
-                    self.lose(0, head - 1);
+                    if unknown_before > 0 {
+                        shared.lose_range(self.index, Some(self.source.rank), 0, head - 1);
+                    }
                 }
                 first = Some(head);
                 expected = head;
@@ -2579,7 +2643,6 @@ impl Relaying<'_> {
         let complete = replay.complete() && !rolled && anchor_confirmed;
         let counts = {
             let mut shared = lock(self.shared);
-            shared.ranks[self.index].unknown_before = unknown_before;
             shared.counts.unknown_before_start += unknown_before;
             shared.counts.primed_batches += taken;
             shared.counts.clone()
@@ -2612,11 +2675,8 @@ impl Relaying<'_> {
         true
     }
 
-    /// What the replay gives up to the gap's end is relayed under its sequence; what it does not
-    /// becomes holes. At the start (`at_start`), what the replay no longer reaches is recorded as
-    /// `unknown_before` before any batch of the gap is visible, so a snapshot taken between pages
-    /// never reads the history as whole.
-    async fn fill(&mut self, gap: RangeInclusive<u64>, at_start: bool) -> Filled {
+    /// Relays what the replay returns up to the gap's end; anything missing becomes holes.
+    async fn fill(&mut self, gap: RangeInclusive<u64>) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());
         let mut expected = from;
         let mut filled = Filled {
@@ -2653,9 +2713,6 @@ impl Relaying<'_> {
                     }
                     if first_known.is_none() {
                         first_known = Some(sequence);
-                        if at_start {
-                            lock(self.shared).ranks[self.index].unknown_before = sequence - from;
-                        }
                     }
                     if expected < sequence {
                         filled.lost += sequence - expected;
@@ -2668,9 +2725,6 @@ impl Relaying<'_> {
             }
         }
         filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
-        if at_start && first_known.is_none() {
-            lock(self.shared).ranks[self.index].unknown_before = filled.unknown_before;
-        }
         if expected <= to {
             filled.lost += to + 1 - expected;
             self.lose(expected, to);
@@ -2681,11 +2735,7 @@ impl Relaying<'_> {
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        let mut shared = lock(self.shared);
-        let record = &mut shared.ranks[self.index];
-        record.history.push_lost_range(from, to);
-        record.cursor = Some(to);
-        shared.counts.gap_batches_lost += to + 1 - from;
+        lock(self.shared).lose_range(self.index, Some(self.source.rank), from, to);
     }
 }
 
@@ -2697,7 +2747,7 @@ struct Replay<'a> {
     until: Option<u64>,
     timeout: Duration,
     idle: Duration,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     next: u64,
     overlap: bool,
     pages: usize,
@@ -2743,7 +2793,7 @@ impl<'a> Replay<'a> {
             until,
             timeout,
             idle,
-            deadline: Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
+            deadline: tokio::time::Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
             next: from,
             overlap,
             pages: 0,
@@ -2761,7 +2811,7 @@ impl<'a> Replay<'a> {
             self.stop("page bound");
             return Ok(None);
         }
-        if Instant::now() >= self.deadline {
+        if tokio::time::Instant::now() >= self.deadline {
             self.stop("time budget");
             return Ok(None);
         }
@@ -2868,11 +2918,11 @@ async fn replay_page(
     endpoint: &str,
     from: u64,
     until: Option<u64>,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     timeout: Duration,
     idle: Duration,
 ) -> Result<(Vec<(u64, Vec<u8>)>, PageEnd), String> {
-    let left = || deadline.saturating_duration_since(Instant::now());
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut dealer = DealerSocket::new();
     match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
         Ok(Ok(())) => {}

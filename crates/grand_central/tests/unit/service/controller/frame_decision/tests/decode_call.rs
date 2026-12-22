@@ -1,5 +1,5 @@
 use super::*;
-use crate::document::spec::Bounds;
+use crate::{document::spec::Bounds, service::controller::frame_loads::tests::silent};
 
 /// `index` selects the prefill dispatch target. The lease is the prefill's, with decode deferred.
 fn held_pair_at(
@@ -162,7 +162,7 @@ fn a_decode_call_ahead_of_the_last_calls_dispatch_frame_takes_another_decode() {
         )
     });
     let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
-    lifecycle::tells(&store, &objects);
+    lifecycle::tells(&store, &objects, silent());
     let hand = Hand::new(GATEWAY);
     // This single sample predates all calls, so it retires none of their sends.
     let now = Instant::now() + Duration::from_millis(10);
@@ -506,7 +506,7 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
     let p = side_member(&store, &objects, "p0", Role::Prefill, None);
     let d = side_member(&store, &objects, "d0", Role::Decode, None);
     MemoryStore::set_term(&store, 1);
-    lifecycle::tells(&store, &objects);
+    lifecycle::tells(&store, &objects, silent());
     let hand = Hand::new(GATEWAY);
     let now = Instant::now();
     let sent = |lease: LeaseId, index: u32| {
@@ -616,7 +616,7 @@ fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
         let p = side_member(&store, &objects, "p0", Role::Prefill, None);
         let d = side_member(&store, &objects, "d0", Role::Decode, None);
         MemoryStore::set_term(&store, 1);
-        lifecycle::tells(&store, &objects);
+        lifecycle::tells(&store, &objects, silent());
         let hand = Hand::new(GATEWAY);
         let now = Instant::now();
         let mut words = Vec::new();

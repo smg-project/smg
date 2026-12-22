@@ -5271,6 +5271,49 @@ fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
     }
 }
 
+#[test]
+fn mesh_imported_worker_uses_shared_default_health_config() {
+    use crate::worker::{HealthCheckConfig, WorkerSpec};
+
+    let registry = WorkerRegistry::new();
+    let expected = HealthCheckConfig {
+        timeout_secs: 5,
+        check_interval_secs: 60,
+        success_threshold: 2,
+        failure_threshold: 3,
+        disable_health_check: false,
+        drain_settle_secs: 5,
+    };
+    let spec = WorkerSpec::new("http://remote-spec:8080");
+    let spec_bytes = serde_json::to_vec(&spec).expect("spec encodes");
+
+    registry.on_remote_worker_state(&remote_state(
+        "peer-bare",
+        "http://remote-bare:8080",
+        true,
+        vec![],
+    ));
+    registry.on_remote_worker_state(&remote_state(
+        "peer-spec",
+        "http://remote-spec:8080",
+        true,
+        spec_bytes,
+    ));
+
+    let local = BasicWorkerBuilder::new("http://local:8080").build();
+    assert_eq!(local.metadata().health_config, expected);
+
+    for url in ["http://remote-bare:8080", "http://remote-spec:8080"] {
+        let imported = registry.get_by_url(url).expect("imported worker");
+        assert_eq!(
+            imported.metadata().health_config,
+            local.metadata().health_config,
+            "{url}"
+        );
+        assert_eq!(imported.metadata().health_config, expected, "{url}");
+    }
+}
+
 fn count_worker_id_eqs<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let before = WORKER_ID_EQ_CALLS.with(std::cell::Cell::get);
     let out = f();
@@ -5635,6 +5678,8 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
         }
     );
     assert!(registry.indexed_group_keys(&w1).is_empty());
+    assert!(registry.registered_models(&w1).is_none());
+    assert!(registry.registered_models(&w1_next).is_some());
     assert_eq!(
         registry.indexed_group_keys(&w1_next),
         vec![m1_prefill_grpc.clone()]
@@ -5645,6 +5690,7 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
     assert!(registry.load_group_keys().is_empty());
     assert!(registry.model_group_summaries.is_empty());
     assert!(registry.worker_indexed_models.is_empty());
+    assert!(registry.worker_registered_models.is_empty());
 }
 
 #[test]
@@ -5952,10 +5998,96 @@ fn release_reservation_cannot_unbind_url_during_register_inner_before_workers_in
     assert_eq!(registry.len(), 1);
     assert!(!series.is_retired(url));
     assert!(health_listed());
-
     metrics::with_local_recorder(&recorder, || {
         assert!(registry.remove(&first_id).is_some());
     });
+}
+
+#[test]
+fn reregistered_worker_visible_in_snapshot_already_has_active_metrics() {
+    use std::time::Duration;
+
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let url = "http://reregister-active-metrics-race:8080";
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let unavail_value = || -> Option<f64> {
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        let prefix = format!("smg_kv_events_unavailable{{worker=\"{url}\"}}");
+        rendered
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+    };
+
+    let registry = WorkerRegistry::new();
+    let first = make_worker();
+    let first_id = metrics::with_local_recorder(&recorder, || {
+        let id = registry.register(Arc::clone(&first)).expect("first");
+        assert!(registry.remove(&id).is_some());
+        id
+    });
+    let _ = first_id;
+    assert!(series.is_retired(url), "removed URL starts retired");
+
+    let second = make_worker();
+    let (reached_rx, resume_tx) = registry.arm_after_worker_insert_pause();
+    let (seen_active, gauge_value, second_id) = std::thread::scope(|scope| {
+        let register_handle = scope.spawn(|| {
+            metrics::with_local_recorder(&recorder, || registry.register(Arc::clone(&second)))
+        });
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("register_inner pauses right after workers.insert");
+
+        let visible = registry
+            .get_all_with_ids()
+            .into_iter()
+            .any(|(_, w)| Arc::ptr_eq(&w, &second));
+        assert!(
+            visible,
+            "re-registered worker is already visible in snapshot"
+        );
+        let seen_active = !series.is_retired(url);
+        let gauge =
+            metrics::with_local_recorder(&recorder, || Metrics::kv_events_unavailable_gauge(url));
+        gauge.set(1.0);
+        let gauge_value = unavail_value();
+
+        resume_tx.send(()).expect("resume registration");
+        let second_id = register_handle
+            .join()
+            .expect("registration finishes")
+            .expect("second worker registers");
+        (seen_active, gauge_value, second_id)
+    });
+
+    metrics::with_local_recorder(&recorder, || {
+        assert!(registry.remove(&second_id).is_some());
+    });
+    drop((first, second));
+    series.run_upkeep();
+
+    assert!(
+        seen_active,
+        "URL metrics must be active before worker is published in registry.workers"
+    );
+    assert_eq!(
+        gauge_value,
+        Some(1.0),
+        "gauge captured from snapshot right after workers.insert must not be a no-op"
+    );
 }
 
 #[test]
@@ -6182,6 +6314,15 @@ impl<G: Generation> super::WorkerRegistry<G> {
         let (reached_tx, reached_rx) = test_mpsc::channel();
         let (resume_tx, resume_rx) = test_mpsc::channel();
         self.transition_test_hooks.lock().before_worker_insert = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_after_worker_insert_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_worker_insert = Some((reached_tx, resume_rx));
         (reached_rx, resume_tx)
     }
 
