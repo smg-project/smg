@@ -214,8 +214,14 @@ impl<'a> TemplateFacts<'a> {
             }
             Expr::UnaryOp(unary) => self.visit_expr(&unary.expr, in_loop, false),
             Expr::BinOp(binary) => {
-                self.visit_expr(&binary.left, in_loop, false);
-                self.visit_expr(&binary.right, in_loop, false);
+                let mut cur = binary;
+                loop {
+                    self.visit_expr(&cur.right, in_loop, false);
+                    match &cur.left {
+                        Expr::BinOp(left) => cur = left,
+                        other => break self.visit_expr(other, in_loop, false),
+                    }
+                }
             }
             Expr::Compare(compare) => {
                 self.visit_expr(&compare.expr, in_loop, false);
@@ -282,21 +288,29 @@ fn may_slice_messages(template: &str) -> bool {
     let bytes = template.as_bytes();
     let needle = b"messages";
     let mut offset = 0;
+    let mut clean_until = 0;
     while let Some(rel) = memchr::memmem::find(&bytes[offset..], needle) {
         let after = offset + rel + needle.len();
-        let rest = &bytes[after..];
-        let trimmed = rest
+        let ws = bytes[after..]
             .iter()
-            .position(|byte| !byte.is_ascii_whitespace())
-            .map_or(&[][..], |index| &rest[index..]);
-        if let Some(inside) = trimmed.strip_prefix(b"[") {
-            for &byte in inside {
-                if byte == b':' {
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .count();
+        #[cfg(test)]
+        tests::PREFILTER_SCANNED.with(|n| n.set(n.get() + ws + 1));
+        if bytes.get(after + ws) == Some(&b'[') {
+            let inside = after + ws + 1;
+            if inside > clean_until {
+                let Some(rel_end) = memchr::memchr2(b':', b']', &bytes[inside..]) else {
+                    #[cfg(test)]
+                    tests::PREFILTER_SCANNED.with(|n| n.set(n.get() + bytes.len() - inside));
+                    return false;
+                };
+                #[cfg(test)]
+                tests::PREFILTER_SCANNED.with(|n| n.set(n.get() + rel_end + 1));
+                if bytes[inside + rel_end] == b':' {
                     return true;
                 }
-                if byte == b']' {
-                    break;
-                }
+                clean_until = inside + rel_end;
             }
         }
         offset = after;
@@ -396,7 +410,13 @@ pub(super) fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    std::thread_local! {
+        pub(super) static PREFILTER_SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
 
     #[test]
     fn splice_bounds_and_overlaps_abort_whole_rewrite() {
