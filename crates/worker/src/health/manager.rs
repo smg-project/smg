@@ -369,9 +369,20 @@ struct LivenessProbeGate {
     revision: u64,
     not_before: Option<tokio::time::Instant>,
     queued: bool,
+    dispatched: bool,
 }
 
 impl LivenessProbeGate {
+    fn for_worker(worker: &Arc<dyn Worker>, revision: u64) -> Self {
+        Self {
+            worker: Arc::downgrade(worker),
+            revision,
+            not_before: None,
+            queued: false,
+            dispatched: false,
+        }
+    }
+
     fn matches(&self, worker: &Arc<dyn Worker>, revision: u64) -> bool {
         self.revision == revision
             && self
@@ -379,6 +390,24 @@ impl LivenessProbeGate {
                 .upgrade()
                 .is_some_and(|current| Arc::ptr_eq(&current, worker))
     }
+}
+
+fn ready_unreachable_probed(snapshot: &ProbeSnapshot, config: &WorkerManagerConfig) -> bool {
+    snapshot.worker.stall_reason() == Some(StallReason::Unreachable)
+        && snapshot.status == WorkerStatus::Ready
+        && matches!(
+            ProbeSlot::of_snapshot(
+                snapshot.worker.as_ref(),
+                snapshot.status,
+                snapshot.origin,
+                config,
+            ),
+            ProbeSlot::Probe(_)
+        )
+}
+
+fn timeout_gap(worker: &dyn Worker) -> Duration {
+    Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1))
 }
 
 struct ProbeDispatch<'a> {
@@ -396,9 +425,42 @@ impl LivenessProbeGates {
         if self
             .0
             .get(worker_id)
-            .is_some_and(|gate| !gate.matches(worker, revision))
+            .is_some_and(|g| !g.matches(worker, revision))
         {
             self.0.remove(worker_id);
+        }
+    }
+
+    fn gate_for(
+        &mut self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+    ) -> &mut LivenessProbeGate {
+        let gate = self
+            .0
+            .entry(worker_id.clone())
+            .or_insert_with(|| LivenessProbeGate::for_worker(worker, revision));
+        if !gate.matches(worker, revision) {
+            *gate = LivenessProbeGate::for_worker(worker, revision);
+        }
+        gate
+    }
+
+    fn has_dispatched(
+        &self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+    ) -> bool {
+        self.0
+            .get(worker_id)
+            .is_some_and(|g| g.matches(worker, revision) && g.dispatched)
+    }
+
+    fn clear_queued(&mut self, worker_id: &WorkerId) {
+        if let Some(gate) = self.0.get_mut(worker_id) {
+            gate.queued = false;
         }
     }
 
@@ -429,40 +491,21 @@ impl LivenessProbeGates {
         next_check: &mut DeadlineSchedule,
         config: &WorkerManagerConfig,
     ) {
-        if snapshot.worker.stall_reason() != Some(StallReason::Unreachable)
-            || snapshot.status != WorkerStatus::Ready
-        {
-            return;
-        }
-        let slot = ProbeSlot::of_snapshot(
-            snapshot.worker.as_ref(),
-            snapshot.status,
-            snapshot.origin,
-            config,
-        );
-        if !matches!(slot, ProbeSlot::Probe(_)) {
+        if !ready_unreachable_probed(snapshot, config) {
             return;
         }
         let now = tokio::time::Instant::now();
-        let due = match self.0.get_mut(worker_id) {
-            Some(gate) if gate.matches(&snapshot.worker, snapshot.revision) => {
-                gate.queued = true;
-                gate.not_before.filter(|&at| at > now).unwrap_or(now)
-            }
-            _ => {
-                self.0.insert(
-                    worker_id.clone(),
-                    LivenessProbeGate {
-                        worker: Arc::downgrade(&snapshot.worker),
-                        revision: snapshot.revision,
-                        not_before: None,
-                        queued: true,
-                    },
-                );
-                now
-            }
-        };
-        next_check.bring_forward(worker_id.clone(), due);
+        let due = self
+            .0
+            .get(worker_id)
+            .filter(|g| g.matches(&snapshot.worker, snapshot.revision))
+            .and_then(|g| g.not_before)
+            .filter(|&at| at > now)
+            .unwrap_or(now);
+        if next_check.bring_forward(worker_id.clone(), due) {
+            self.gate_for(worker_id, &snapshot.worker, snapshot.revision)
+                .queued = true;
+        }
     }
 
     fn probe_unreachable_all<G: Generation>(
@@ -472,14 +515,8 @@ impl LivenessProbeGates {
         in_flight: &HashSet<WorkerId>,
         config: &WorkerManagerConfig,
     ) {
-        for descriptor in registry.reconcile_snapshot() {
-            self.probe_unreachable(
-                registry,
-                &descriptor.worker_id,
-                next_check,
-                in_flight,
-                config,
-            );
+        for d in registry.reconcile_snapshot() {
+            self.probe_unreachable(registry, &d.worker_id, next_check, in_flight, config);
         }
     }
 
@@ -488,21 +525,15 @@ impl LivenessProbeGates {
         worker_id: &WorkerId,
         worker: &Arc<dyn Worker>,
         revision: u64,
+        launched_status: WorkerStatus,
         launched_at: tokio::time::Instant,
     ) {
-        let Some(gate) = self.0.get_mut(worker_id) else {
-            return;
-        };
-        if !gate.matches(worker, revision) {
-            self.0.remove(worker_id);
-            return;
-        }
-        if gate.queued {
-            let gap = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
-            gate.not_before = Some(deadline_after(launched_at, gap));
-            gate.queued = false;
+        let gate = self.gate_for(worker_id, worker, revision);
+        gate.dispatched = true;
+        if std::mem::take(&mut gate.queued) && launched_status == WorkerStatus::Ready {
+            gate.not_before = Some(deadline_after(launched_at, timeout_gap(worker.as_ref())));
         } else if gate.not_before.is_some_and(|at| launched_at >= at) {
-            self.0.remove(worker_id);
+            gate.not_before = None;
         }
     }
 
@@ -524,40 +555,20 @@ impl LivenessProbeGates {
             self.probe_unreachable_snapshot(worker_id, &snapshot, next_check, config);
             return;
         }
-        if snapshot.worker.stall_reason() == Some(StallReason::Unreachable)
-            && snapshot.status == WorkerStatus::Ready
-        {
-            let slot = ProbeSlot::of_snapshot(
-                snapshot.worker.as_ref(),
-                snapshot.status,
-                snapshot.origin,
-                config,
-            );
-            if matches!(slot, ProbeSlot::Probe(_)) {
-                let gap = Duration::from_secs(
-                    snapshot.worker.metadata().health_config.timeout_secs.max(1),
-                );
-                let due = deadline_after(launched_at, gap);
-                self.0.insert(
-                    worker_id.clone(),
-                    LivenessProbeGate {
-                        worker: Arc::downgrade(&snapshot.worker),
-                        revision: snapshot.revision,
-                        not_before: Some(due),
-                        queued: true,
-                    },
-                );
-                next_check.bring_forward(worker_id.clone(), due);
-            }
+        if ready_unreachable_probed(&snapshot, config) {
+            let due = deadline_after(launched_at, timeout_gap(snapshot.worker.as_ref()));
+            let queued = next_check.bring_forward(worker_id.clone(), due);
+            let gate = self.gate_for(worker_id, &snapshot.worker, snapshot.revision);
+            gate.not_before = Some(due);
+            gate.queued = queued;
+            gate.dispatched = true;
             return;
         }
         let now = tokio::time::Instant::now();
-        if self
-            .0
-            .get(worker_id)
-            .is_some_and(|gate| !gate.queued && gate.not_before.is_some_and(|at| now >= at))
-        {
-            self.0.remove(worker_id);
+        if let Some(gate) = self.0.get_mut(worker_id) {
+            if !gate.queued && gate.not_before.is_some_and(|at| now >= at) {
+                gate.not_before = None;
+            }
         }
     }
 
@@ -567,9 +578,10 @@ impl LivenessProbeGates {
 
     fn retain_matching<G: Generation>(&mut self, registry: &WorkerRegistry<G>) {
         self.0.retain(|worker_id, gate| {
+            gate.queued = false;
             registry
                 .snapshot_for_probe(worker_id)
-                .is_some_and(|snapshot| gate.matches(&snapshot.worker, snapshot.revision))
+                .is_some_and(|s| gate.matches(&s.worker, s.revision))
         });
     }
 }
@@ -704,15 +716,16 @@ impl DeadlineSchedule {
         self.ordered.insert(DeadlineKey::Entry(deadline, worker_id));
     }
 
-    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) {
+    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) -> bool {
         if self
             .deadlines
             .get(&worker_id)
             .is_some_and(|&old| old <= deadline)
         {
-            return;
+            return false;
         }
         self.insert(worker_id, deadline);
+        true
     }
 
     fn remove(&mut self, worker_id: &WorkerId) {
@@ -1170,18 +1183,12 @@ async fn run_health_loop<G: Generation>(
                     }) => Some(worker_id.clone()),
                     _ => None,
                 };
-                match &event {
-                    Ok(WorkerEvent::Removed { worker_id, .. }) => liveness_gates.remove(worker_id),
-                    Ok(WorkerEvent::Replaced { worker_id, new, .. }) => {
-                        liveness_gates.drop_stale(worker_id, new, new.revision());
-                    }
-                    _ => {}
-                }
                 match apply_registry_event(
                     event,
                     &registry,
                     &mut next_check,
                     &mut pending_removals,
+                    &mut liveness_gates,
                     &config,
                 ) {
                     ControlFlow::Break(()) => break,
@@ -1209,7 +1216,6 @@ async fn run_health_loop<G: Generation>(
                     );
                 }
                 if lagged {
-                    liveness_gates.retain_matching(&registry);
                     liveness_gates.probe_unreachable_all(
                         &registry,
                         &mut next_check,
@@ -1234,6 +1240,7 @@ fn apply_registry_event<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     next_check: &mut DeadlineSchedule,
     pending_removals: &mut HashMap<WorkerId, u64>,
+    liveness_gates: &mut LivenessProbeGates,
     config: &WorkerManagerConfig,
 ) -> ControlFlow<(), Option<RemovalCandidate>> {
     match event {
@@ -1267,10 +1274,24 @@ fn apply_registry_event<G: Generation>(
             }) = registry.snapshot_for_probe(&worker_id)
             else {
                 next_check.remove(&worker_id);
+                liveness_gates.remove(&worker_id);
                 pending_removals.remove(&worker_id);
                 return ControlFlow::Continue(None);
             };
+            liveness_gates.drop_stale(&worker_id, &worker, revision);
             let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
+            if matches!(slot, ProbeSlot::Probe(_))
+                && next_check.contains_key(&worker_id)
+                && liveness_gates.has_dispatched(&worker_id, &worker, revision)
+            {
+                pending_removals.remove(&worker_id);
+                return ControlFlow::Continue(None);
+            }
+            if matches!(slot, ProbeSlot::Probe(_)) {
+                liveness_gates.clear_queued(&worker_id);
+            } else {
+                liveness_gates.remove(&worker_id);
+            }
             schedule_at(
                 next_check,
                 worker_id.clone(),
@@ -1289,6 +1310,7 @@ fn apply_registry_event<G: Generation>(
         }
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
+            liveness_gates.remove(&worker_id);
             pending_removals.remove(&worker_id);
         }
         Ok(WorkerEvent::StatusChanged {
@@ -1298,6 +1320,9 @@ fn apply_registry_event<G: Generation>(
         }) => {
             if new_status != WorkerStatus::Failed {
                 pending_removals.remove(&worker_id);
+            }
+            if new_status != WorkerStatus::Ready {
+                liveness_gates.clear_queued(&worker_id);
             }
             if !next_check.contains_key(&worker_id) {
                 if let Some(ProbeSnapshot {
@@ -1338,6 +1363,7 @@ fn apply_registry_event<G: Generation>(
                 )
             });
             reconcile_from_registry(registry, next_check, config);
+            liveness_gates.retain_matching(registry);
         }
         Err(broadcast::error::RecvError::Closed) => {
             debug!("WorkerEvent channel closed; WorkerManager exiting");
@@ -1457,7 +1483,7 @@ fn queue_due_probes_with_gates<G: Generation>(
 
         next_check.insert(worker_id.clone(), deadline_after(now, interval));
         in_flight.insert(worker_id.clone());
-        liveness_gates.on_launched(&worker_id, &worker, expected_revision, now);
+        liveness_gates.on_launched(&worker_id, &worker, expected_revision, launched_status, now);
         let http2_sink = http2_sink
             .filter(|_| {
                 launched_status == WorkerStatus::Ready
