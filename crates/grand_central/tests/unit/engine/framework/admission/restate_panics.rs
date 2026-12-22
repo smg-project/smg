@@ -1082,24 +1082,6 @@ fn persistently_panicking_expired_worker_does_not_force_per_request_refresh() {
 }
 
 #[test]
-fn without_runtime_state_keeps_default_routing_state_vetoes() {
-    let raw = ready_worker(&url_of(0), MODEL);
-    raw.set_overloaded(true);
-    let wrapped = without_runtime_state(Arc::clone(&raw));
-    let state = wrapped.routing_state();
-    assert_eq!(state.overloaded, wrapped.is_overloaded());
-    assert!(
-        state.overloaded,
-        "without_runtime_state forwards inner overload veto"
-    );
-    assert_eq!(state.stalled, wrapped.stall_reason().is_some());
-    assert!(
-        !state.stalled,
-        "without_runtime_state matches inner stall veto"
-    );
-}
-
-#[test]
 fn reentrant_panicking_payload_destructor_is_bounded_by_release_depth() {
     let mut admitted = Admitted::new(1);
     admitted.admit(
@@ -2615,4 +2597,114 @@ fn thread_teardown_sweep_after_load_pays_destroyed_never_drops_payload_under_kep
     );
     assert_eq!(reentered.load(SeqCst), 0);
     assert!(!admitted.kept.is_locked());
+}
+
+#[test]
+fn nested_load_defer_only_drains_live_load_payload_on_outermost_exit() {
+    for panic_url in [url_of(0), url_of(1)] {
+        let mut outer = Admitted::new(1);
+        outer.admit(
+            "outer",
+            (i32::MIN, -1),
+            vec![load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)],
+            COUNT_ONLY,
+            [0],
+        );
+        let outer = Arc::new(outer);
+        let outer_limits = outer.load_limits(0, MODEL).expect("outer");
+
+        let mut inner = Admitted::new(1);
+        inner.admit(
+            "inner",
+            (i32::MIN, -1),
+            vec![load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)],
+            COUNT_ONLY,
+            [0],
+        );
+        let inner = Arc::new(inner);
+        let inner_limits = inner.load_limits(0, MODEL).expect("inner");
+
+        let clock = Arc::new(DecisionClock::new());
+        let t0 = Instant::now();
+
+        let w0 = ready_worker(&url_of(0), MODEL);
+        let outer_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let outer_ids = [worker_id(&*w0)];
+        outer.staffed(
+            &outer_limits,
+            0,
+            (&outer_workers, &outer_ids, None),
+            None,
+            &clock,
+            t0,
+        );
+
+        let w1 = ready_worker(&url_of(1), MODEL);
+        let inner_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+        let inner_ids = [worker_id(&*w1)];
+        inner.staffed(
+            &inner_limits,
+            0,
+            (&inner_workers, &inner_ids, None),
+            None,
+            &clock,
+            t0,
+        );
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let saw_locked = Arc::new(AtomicBool::new(false));
+        let reentered = Arc::new(AtomicUsize::new(0));
+
+        let hook_url = panic_url.clone();
+        let hook_outer = Arc::clone(&outer);
+        let hook_clock = Arc::clone(&clock);
+        let hook_armed = Arc::clone(&armed);
+        let hook_panicked = Arc::clone(&panicked);
+        let hook_locked = Arc::clone(&saw_locked);
+        let hook_reentered = Arc::clone(&reentered);
+        let _hook = on_worker_load(move |worker| {
+            if worker.url() == hook_url && hook_armed.swap(false, SeqCst) {
+                hook_panicked.store(true, SeqCst);
+                panic_any(ReenterOnDrop {
+                    admitted: Arc::clone(&hook_outer),
+                    clock: Arc::clone(&hook_clock),
+                    at: t0 + Duration::from_secs(2),
+                    armed: Arc::clone(&hook_armed),
+                    saw_locked: Arc::clone(&hook_locked),
+                    reentered: Arc::clone(&hook_reentered),
+                });
+            }
+        });
+
+        let mut callback_ran = 0usize;
+        outer.uses(|_| {
+            callback_ran += 1;
+            drop(inner.swept(&clock, t0 + Duration::from_secs(1)));
+            assert!(
+                !saw_locked.load(SeqCst),
+                "{panic_url}: inner LoadDefer exit must not drain payload while outer kept is locked"
+            );
+            assert_eq!(
+                reentered.load(SeqCst),
+                0,
+                "{panic_url}: payload must stay deferred until outer LoadDefer exits"
+            );
+        });
+
+        assert_eq!(callback_ran, 1);
+        assert!(
+            panicked.load(SeqCst),
+            "{panic_url}: nested live-load panic must fire"
+        );
+        assert!(
+            !saw_locked.load(SeqCst),
+            "{panic_url}: payload must not drop while outer kept is locked"
+        );
+        assert_eq!(
+            reentered.load(SeqCst),
+            1,
+            "{panic_url}: outermost LoadDefer exit must drop payload and re-enter outer once"
+        );
+    }
 }

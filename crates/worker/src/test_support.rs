@@ -390,6 +390,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn panicking_reads_status_bit_does_not_trip_routing_state() {
+        use std::{
+            panic::{catch_unwind, AssertUnwindSafe},
+            sync::{
+                atomic::{AtomicU8, Ordering},
+                Arc,
+            },
+        };
+
+        use super::{panicking_reads, ready_worker, PANIC_ROUTING_STATE, PANIC_STATUS};
+        use crate::worker::WorkerStatus;
+
+        let inner = ready_worker("http://panic-status:8000", "m");
+        inner.set_status(WorkerStatus::NotReady);
+        let mask = Arc::new(AtomicU8::new(PANIC_STATUS));
+        let wrapped = panicking_reads(inner, Arc::clone(&mask));
+
+        let state = wrapped.routing_state();
+        assert!(!state.healthy);
+        assert!(catch_unwind(AssertUnwindSafe(|| wrapped.status())).is_err());
+
+        mask.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
+        assert!(catch_unwind(AssertUnwindSafe(|| wrapped.routing_state())).is_err());
+    }
 }
 
 #[derive(Debug, Default)]
@@ -966,6 +992,9 @@ impl Worker for UnobservableWorker {
         );
         if let Some(reads) = &self.reads {
             reads.fetch_add(1, Ordering::Relaxed);
+            return self.inner.routing_state();
+        }
+        if self.panic_on.is_some() {
             return self.inner.routing_state();
         }
         RoutingState {
