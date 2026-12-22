@@ -699,7 +699,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   The lease returns a side at a time, and whole or not at all: a side on a worker the controller does not list restores neither.
 
 - A prefill the page says was dispatched files the pair, and the decode's dispatch follows where its entry states one.
-  A pair both sides of which wait is filed by its prefill's own `Dispatched` frame.
+  A pair both sides of which wait is filed by its own `Dispatched` frame: its prefill's, or its decode's where a parallel dispatch says that first.
 
 - A decode side stated chosen is restored chosen.
   It books nothing until its own `Dispatched` frame.
