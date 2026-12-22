@@ -3933,7 +3933,7 @@ mod layout_tests {
         assert_eq!(u8_calls, 0, "Uint8 must not enter band writer");
 
         // 224x224 aligns with both 2*14 and 2*16 and produces a 602,112 B wire above SMALLEST.
-        static DIRTY_POOL: BufferPool = BufferPool::new();
+        static DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&DIRTY_POOL, || {
             for patch in [14usize, 16usize] {
                 let proc = make_proc(patch, 2, clip_mean, clip_std);
