@@ -239,6 +239,7 @@ thread_local! {
 #[cfg(all(test, feature = "controller"))]
 thread_local! {
     static STAGED_REACH_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CUT_PARTS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "in-process")]
@@ -370,15 +371,21 @@ impl CutParts {
 }
 
 #[cfg(feature = "controller")]
+enum PendingSource {
+    Stated(Box<[Option<Stated>]>),
+    Parts(Box<CutParts>),
+}
+
+#[cfg(feature = "controller")]
 pub(super) struct PendingCut {
-    parts: CutParts,
+    source: PendingSource,
     missed: u64,
 }
 
 #[cfg(feature = "controller")]
 pub(super) enum StagedCut {
     Ready,
-    Miss(Option<Box<PendingCut>>),
+    Miss(Option<PendingCut>),
 }
 
 #[cfg(feature = "controller")]
@@ -518,9 +525,28 @@ impl Members {
                 return staged_status(by_role);
             }
             let (stated, missed) = state(&self.members);
+            assert_eq!(stated.len(), self.members.len(), "one answer a member");
+            let staged_total: usize = staged.iter().map(ListReach::worker_count).sum();
+            let present = usize::try_from(missed)
+                .ok()
+                .and_then(|missed| self.members.len().checked_sub(missed));
+            debug_assert_eq!(
+                Some(stated.iter().filter(|entry| entry.is_some()).count()),
+                present,
+                "missed must count None entries in stated"
+            );
+            if present != Some(staged_total) {
+                return StagedCut::Miss(Some(PendingCut {
+                    source: PendingSource::Stated(stated),
+                    missed,
+                }));
+            }
             let parts = self.cut_parts(&stated);
             if !reach_matches_staged(staged, &parts.reach) {
-                return StagedCut::Miss(Some(Box::new(PendingCut { parts, missed })));
+                return StagedCut::Miss(Some(PendingCut {
+                    source: PendingSource::Parts(Box::new(parts)),
+                    missed,
+                }));
             }
             let cut = parts.into_cut(|_| Arc::clone(staged));
             (self.by_role.set(self.with_cells(cut)).is_ok(), missed)
@@ -545,7 +571,11 @@ impl Members {
             if self.by_role.get().is_some() {
                 return;
             }
-            let cut = pending.parts.into_cut(|reach| self.lazy_reach(reach));
+            let parts = match pending.source {
+                PendingSource::Stated(stated) => self.cut_parts(&stated),
+                PendingSource::Parts(parts) => *parts,
+            };
+            let cut = parts.into_cut(|reach| self.lazy_reach(reach));
             self.by_role.set(self.with_cells(cut)).is_ok()
         };
         if installed {
@@ -642,8 +672,15 @@ impl Members {
         STAGED_REACH_MISSES.with(|n| n.replace(0))
     }
 
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn take_cut_parts_calls() -> usize {
+        CUT_PARTS_CALLS.with(|n| n.replace(0))
+    }
+
     /// Check the count in every build. A short zip would silently omit workers.
     fn cut_parts(&self, stated: &[Option<Stated>]) -> CutParts {
+        #[cfg(all(test, feature = "controller"))]
+        CUT_PARTS_CALLS.with(|n| n.set(n.get() + 1));
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();

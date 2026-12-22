@@ -1362,7 +1362,7 @@ impl Objects<Members> {
             let next = reload()?;
             if Arc::ptr_eq(&generation, &next) {
                 if let Some(pending) = pending {
-                    generation.commit_fallback_cut(*pending, record_unstated);
+                    generation.commit_fallback_cut(pending, record_unstated);
                 }
                 break;
             }

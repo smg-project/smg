@@ -1255,6 +1255,244 @@ fn same_generation_staging_mismatch_fallback_looks_up_fleet_once() {
     assert_eq!(Members::take_staged_reach_misses(), 0);
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn removal_mismatch_skips_cut_parts_and_clones_when_advancing() {
+    use crate::worker_host::objects::take_fixed_facts_calls;
+
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(SINGLE_1, Role::Single, false);
+    replica.write(PREFILL, Role::Prefill, false);
+    replica.write(DECODE, Role::Decode, false);
+    let stale_fleet = replica.objects.registry().global_generation();
+    assert!(!stale_fleet.is_cut(), "uncarried fleet starts uncut");
+    assert_eq!(stale_fleet.members().len(), 4);
+
+    replica.remove(SINGLE_1);
+    let current_fleet = replica.objects.registry().global_generation();
+    assert!(!Arc::ptr_eq(&stale_fleet, &current_fleet));
+    assert_eq!(current_fleet.members().len(), 3);
+
+    let default_stated = Stated {
+        facts: FixedFacts::default(),
+        reach: Reach {
+            wires: Default::default(),
+            from: Reachability::Any,
+        },
+    };
+    let counts_before: Vec<usize> = stale_fleet
+        .members()
+        .iter()
+        .map(Arc::strong_count)
+        .collect();
+    let _ = Members::take_cut_parts_calls();
+    let miss = stale_fleet.try_cut_staged(
+        |members| {
+            let stated = members
+                .iter()
+                .map(|worker| (worker.url() != SINGLE_1).then_some(default_stated))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            (stated, 1)
+        },
+        |_| panic!("mismatch must not commit"),
+    );
+    assert!(matches!(miss, StagedCut::Miss(Some(_))));
+    let counts_while_pending: Vec<usize> = stale_fleet
+        .members()
+        .iter()
+        .map(Arc::strong_count)
+        .collect();
+    assert_eq!(
+        (Members::take_cut_parts_calls(), counts_while_pending),
+        (0, counts_before),
+        "removal mismatch must skip cut_parts and avoid cloning surviving workers"
+    );
+    drop(miss);
+    assert!(!stale_fleet.is_cut());
+
+    let unstated_before = replica.objects.unstated();
+    let _ = take_fixed_facts_calls();
+    let _ = Members::take_cut_parts_calls();
+    let _ = Members::take_staged_reach_misses();
+    let recovered = replica
+        .objects
+        .ready_generation(Arc::clone(&stale_fleet), || {
+            Some(replica.objects.registry().global_generation())
+        })
+        .expect("advances to current staged fleet");
+    assert!(Arc::ptr_eq(&recovered, &current_fleet));
+    assert!(recovered.is_staged_cut());
+    assert!(!stale_fleet.is_cut());
+    assert_eq!(
+        Members::take_cut_parts_calls(),
+        1,
+        "only the newer staged generation should run cut_parts"
+    );
+    assert_eq!(Members::take_staged_reach_misses(), 0);
+    assert_eq!(replica.objects.unstated(), unstated_before);
+    assert_eq!(
+        replica
+            .objects
+            .lent(&recovered, Role::Single)
+            .workers
+            .iter()
+            .map(|w| w.url())
+            .collect::<Vec<_>>(),
+        [SINGLE_0]
+    );
+    assert_eq!(
+        replica
+            .objects
+            .lent(&recovered, Role::Prefill)
+            .workers
+            .iter()
+            .map(|w| w.url())
+            .collect::<Vec<_>>(),
+        [PREFILL]
+    );
+    assert_eq!(
+        replica
+            .objects
+            .lent(&recovered, Role::Decode)
+            .workers
+            .iter()
+            .map(|w| w.url())
+            .collect::<Vec<_>>(),
+        [DECODE]
+    );
+
+    let _ = Members::take_cut_parts_calls();
+    let _ = Members::take_staged_reach_misses();
+    let second = replica
+        .objects
+        .ready_generation(Arc::clone(&stale_fleet), || {
+            Some(replica.objects.registry().global_generation())
+        })
+        .expect("advances to already-cut current fleet");
+    assert!(Arc::ptr_eq(&second, &current_fleet));
+    assert!(!stale_fleet.is_cut());
+    assert_eq!(
+        Members::take_cut_parts_calls(),
+        0,
+        "advancing to an already-cut generation must run zero cut_parts"
+    );
+    assert_eq!(Members::take_staged_reach_misses(), 0);
+
+    let _ = take_fixed_facts_calls();
+    let _ = Members::take_cut_parts_calls();
+    let _ = Members::take_staged_reach_misses();
+    let same_gen = replica
+        .objects
+        .ready_generation(Arc::clone(&stale_fleet), || Some(Arc::clone(&stale_fleet)))
+        .expect("same-generation fallback commits deferred cut");
+    assert!(Arc::ptr_eq(&same_gen, &stale_fleet));
+    assert_eq!(take_fixed_facts_calls(), 1);
+    assert_eq!(Members::take_cut_parts_calls(), 1);
+    assert_eq!(Members::take_staged_reach_misses(), 1);
+    assert_eq!(replica.objects.unstated(), unstated_before + 1);
+    assert_eq!(
+        replica
+            .objects
+            .lent(&same_gen, Role::Single)
+            .workers
+            .iter()
+            .map(|w| w.url())
+            .collect::<Vec<_>>(),
+        [SINGLE_0]
+    );
+    assert_eq!(
+        replica
+            .objects
+            .lent(&same_gen, Role::Prefill)
+            .workers
+            .iter()
+            .map(|w| w.url())
+            .collect::<Vec<_>>(),
+        [PREFILL]
+    );
+    assert_eq!(
+        replica
+            .objects
+            .lent(&same_gen, Role::Decode)
+            .workers
+            .iter()
+            .map(|w| w.url())
+            .collect::<Vec<_>>(),
+        [DECODE]
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn same_count_reach_mismatch_retains_cut_parts_for_fallback() {
+    use crate::store::GatewayId;
+
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(PREFILL, Role::Prefill, false);
+    let fleet = replica.objects.registry().global_generation();
+    assert!(!fleet.is_cut(), "uncarried fleet starts uncut");
+
+    let local_reach = Reach {
+        wires: Default::default(),
+        from: Reachability::Gateway(GatewayId(7)),
+    };
+    let any_reach = Reach {
+        wires: Default::default(),
+        from: Reachability::Any,
+    };
+    let _ = Members::take_cut_parts_calls();
+    let _ = Members::take_staged_reach_misses();
+    let StagedCut::Miss(Some(pending)) = fleet.try_cut_staged(
+        |members| {
+            let stated = members
+                .iter()
+                .map(|worker| {
+                    let reach = if worker.url() == SINGLE_0 {
+                        local_reach
+                    } else {
+                        any_reach
+                    };
+                    Some(Stated {
+                        facts: FixedFacts::default(),
+                        reach,
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            (stated, 0)
+        },
+        |_| panic!("reach mismatch must not commit"),
+    ) else {
+        panic!("same-count reach mismatch must return pending fallback");
+    };
+    assert!(!fleet.is_cut());
+    assert_eq!(Members::take_cut_parts_calls(), 1);
+
+    let mut committed = None;
+    fleet.commit_fallback_cut(pending, |missed| committed = Some(missed));
+    assert_eq!(committed, Some(0));
+    assert_eq!(
+        Members::take_cut_parts_calls(),
+        0,
+        "committing retained CutParts must not rebuild cut_parts"
+    );
+    assert_eq!(Members::take_staged_reach_misses(), 1);
+    assert!(fleet.is_cut());
+    assert!(!fleet.is_staged_cut());
+    let no_lookup = |_: &[Arc<dyn Worker>]| panic!("already cut");
+    assert_eq!(
+        fleet.reach(Role::Single, no_lookup).workers(),
+        &[local_reach]
+    );
+    assert_eq!(
+        fleet.reach(Role::Prefill, no_lookup).workers(),
+        &[any_reach]
+    );
+}
+
 mod encode;
 mod gateway_pairing;
 mod pairs;
