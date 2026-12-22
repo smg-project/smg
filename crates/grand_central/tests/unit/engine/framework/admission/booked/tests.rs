@@ -276,6 +276,8 @@ fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
                 worker: (worker.0, worker.1, 1),
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
+                restate_started: AtomicU64::new(0),
+                restate_published: AtomicU64::new(0),
             }),
             unobservable: false,
             last_unobservable_in_flight: AtomicI64::new(0),
@@ -355,7 +357,7 @@ fn claim_does_not_upgrade_replaced_worker_under_slots_lock() {
     impl Drop for CheckUnlocked {
         fn drop(&mut self) {
             assert!(
-                !self.slots.0.is_locked(),
+                !self.slots.map.is_locked(),
                 "worker destructor must not run under Slots lock"
             );
             self.saw_unlocked.store(true, SeqCst);

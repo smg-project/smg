@@ -1932,3 +1932,495 @@ async fn a_load_panic_during_equal_size_cross_reload_conversion_closes_upper_in_
     assert_eq!(list[0].load(), 0);
     assert_eq!(record_count(engine), 0);
 }
+
+#[test]
+fn overlapping_dispatch_without_credit_read_keeps_reopen_hysteresis() {
+    let reopen_spec = |generation: u64| {
+        let rule = json!({
+            "limit": 2,
+            "reopen_at_percent": 25,
+            "metrics": [{ "name": "sent.requests" }],
+        });
+        holding(
+            stock("round_robin"),
+            generation,
+            json!({ "single": [rule] }),
+            8,
+        )
+    };
+    let engine = hosted(&reopen_spec(1));
+    let list = pool(1);
+    let members = Arc::new(PublishedList::new(Arc::clone(&list)));
+    let mut a = place_now(engine, &members).expect("A books 1/2");
+    let members_hook = Arc::clone(&members);
+    let stayed_closed_mid_pause = Arc::new(AtomicBool::new(false));
+    let closed_hook = Arc::clone(&stayed_closed_mid_pause);
+    at_the_credit(move || {
+        let b = place_now(engine, &members_hook).expect("B books genuine 2/2 while A converts");
+        let Err(Unplaced::Held(at_full)) = place_now(engine, &members_hook).map(|_| ()) else {
+            panic!("2/2 must close worker");
+        };
+        engine.give_up(at_full, ReleaseReason::Abandoned);
+        drop(b);
+        if let Err(Unplaced::Held(hysteresis)) = place_now(engine, &members_hook).map(|_| ()) {
+            closed_hook.store(true, SeqCst);
+            engine.give_up(hysteresis, ReleaseReason::Abandoned);
+        }
+    });
+    a.sent(Side::Single);
+    assert!(
+        stayed_closed_mid_pause.load(SeqCst),
+        "cancelling B after genuine 2/2 without a credit read must stay closed at 1/2 under 25% reopen"
+    );
+    let Err(Unplaced::Held(still_closed)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("worker must stay closed at 1/2 after A finishes converting under 25% reopen");
+    };
+    engine.give_up(still_closed, ReleaseReason::Abandoned);
+    let done = Outcome {
+        served: worker_id(list[0].as_ref()),
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    a.ended(Side::Single, done);
+    drop(a);
+    engine.sweep(Instant::now());
+    drop(place_now(engine, &members).expect("completion reopens worker at 0/2"));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_captured_dispatch_notifies_active_siblings_across_consecutive_reloads() {
+    let two_spec = |generation: u64| {
+        let mut doc = single_spec(generation, 1);
+        let other = doc.admissions["batch"].clone();
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+    let engine = hosted(&two_spec(1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = PublishedList::new(Arc::clone(&list));
+    let other_req = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+    };
+
+    // Part A: gen 1 staffs A and B; gen 2 (retained) staffs only A; gen 3 staffs only B.
+    drop(engine.place(&other_req()).expect("gen 1 staffs B at 0/1"));
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let gen1 = engine.in_force();
+
+    engine
+        .apply(validated(&two_spec(2)))
+        .expect("applies gen 2");
+    let Err(Unplaced::Held(probe_a)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 2 staffs A closed at 1/1 behind gen 1's booking");
+    };
+    engine.give_up(probe_a, ReleaseReason::Abandoned);
+    let _retained_gen2 = engine.in_force();
+
+    engine
+        .apply(validated(&two_spec(3)))
+        .expect("applies gen 3");
+    drop(
+        engine
+            .place(&other_req())
+            .expect("gen 3 staffs only B at 0/1"),
+    );
+
+    let lent = HeldDecision {
+        decision: &outcome.decision,
+        lease: &lease,
+        index: 0,
+        target: &target,
+        decode: HeldDecode {
+            session: lease.session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    let dispatch = Dispatch {
+        target_index: 0,
+        side: Side::Single,
+        since_decision_micros: 0,
+    };
+    engine.told_in_line(&gen1, &lent, Said::Dispatched(dispatch, Instant::now()));
+
+    let Err(Unplaced::Held(held_b)) = engine.place(&other_req()).map(|_| ()) else {
+        panic!("captured gen 1 dispatch must close gen 3 sibling B across consecutive reloads");
+    };
+    engine.give_up(held_b, ReleaseReason::Abandoned);
+
+    let done = Outcome {
+        served: target.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    engine.told_in_line(&gen1, &lent, Said::Completed(done));
+    engine.sweep(Instant::now());
+    drop(
+        engine
+            .place(&other_req())
+            .expect("gen 3 sibling B reopens after completion and sweep"),
+    );
+    assert_eq!(record_count(engine), 0);
+
+    // Part B: fast-path owner (gen 4 staffs only A, gen 5 staffs only B so gen 4 still owns A).
+    let engine2 = hosted(&two_spec(4));
+    let list2 = pool(1);
+    let members2 = PublishedList::new(Arc::clone(&list2));
+    let other_members2 = PublishedList::new(list2);
+    let other_req2 = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members2.lent()))
+    };
+    let mut asks2 = Asks::of(stated(), Some(&members2));
+    asks2.request.facts.priority = -100;
+    let out2 = decided(engine2, &asks2);
+    let lease2 = out2.lease.expect("a lease").lease;
+    let target2 = *out2
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let gen4 = engine2.in_force();
+
+    engine2
+        .apply(validated(&two_spec(5)))
+        .expect("applies gen 5");
+    drop(
+        engine2
+            .place(&other_req2())
+            .expect("gen 5 staffs only B at 0/1"),
+    );
+    let lent2 = HeldDecision {
+        decision: &out2.decision,
+        lease: &lease2,
+        index: 0,
+        target: &target2,
+        decode: HeldDecode {
+            session: lease2.session,
+            tokens: lease2.tokens,
+            chars: lease2.chars,
+            bytes: lease2.bytes,
+            chosen: false,
+        },
+    };
+    engine2.told_in_line(&gen4, &lent2, Said::Dispatched(dispatch, Instant::now()));
+    let Err(Unplaced::Held(held_b2)) = engine2.place(&other_req2()).map(|_| ()) else {
+        panic!("captured gen 4 dispatch whose owner stayed in gen 4 must close gen 5 sibling B");
+    };
+    engine2.give_up(held_b2, ReleaseReason::Abandoned);
+    let done2 = Outcome {
+        served: target2.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    engine2.told_in_line(&gen4, &lent2, Said::Completed(done2));
+    engine2.sweep(Instant::now());
+    drop(engine2.place(&other_req2()).expect("gen 5 B reopens"));
+    assert_eq!(record_count(engine2), 0);
+}
+
+#[test]
+fn a_sibling_notified_after_credit_hook_sweep_does_not_latch_false_overload() {
+    let two_ttl_spec = |generation: u64, picker: &str| {
+        let mut doc = holding(
+            stock(picker),
+            generation,
+            json!({
+                "single": [{
+                    "limit": 2,
+                    "reopen_at_percent": 25,
+                    "metrics": [{ "name": "sent.requests" }],
+                }]
+            }),
+            8,
+        );
+        for profile in doc.profiles.values_mut() {
+            profile.sent_ttl_ms = Some(60_000);
+        }
+        let other = doc.admissions["batch"].clone();
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+
+    // Part A: shared DispatchCredit (kept across reload); sweep at credit hook leaves B open.
+    for (picker_gen2, expect_open_before_sweep) in [
+        ("round_robin", true),
+        ("round_robin", false),
+        ("random", false),
+    ] {
+        let engine = hosted(&two_ttl_spec(1, "round_robin"));
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let other_members = PublishedList::new(list);
+        let other_req = || PlaceRequest {
+            model: "other-model",
+            ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+        };
+
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        let outcome = decided(engine, &asks);
+        let lease = outcome.lease.expect("a lease").lease;
+        let target = *outcome
+            .decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .expect("a target");
+        let key = (
+            lease.generation,
+            booked::booked(&outcome.decision, &lease).expect("gen 1 booking key"),
+        );
+        let replaced = engine.in_force();
+
+        engine
+            .apply(validated(&two_ttl_spec(2, picker_gen2)))
+            .expect("applies gen 2");
+        drop(engine.place(&other_req()).expect("gen 2 staffs B at 0/2"));
+        drop(place_now(engine, &members).expect("gen 2 staffs A at 1/2"));
+
+        at_the_credit(move || {
+            engine.sweep(Instant::now());
+        });
+        replaced
+            .spec
+            .engine()
+            .dispatched_held(&lease, &target, Side::Single, 0, || true, key);
+
+        if expect_open_before_sweep {
+            drop(engine.place(&other_req()).expect(
+                "sibling B whose restate already saw the shared credit must stay open immediately",
+            ));
+            // Restore clean 1/2 state (the probe above booked 2/2 and dropped back to 1/2).
+            let Err(Unplaced::Held(hysteresis)) = engine.place(&other_req()).map(|_| ()) else {
+                panic!("genuine 2/2 -> 1/2 on B must preserve 25% reopen hysteresis");
+            };
+            engine.give_up(hysteresis, ReleaseReason::Abandoned);
+            assert_eq!(record_count(engine), 0);
+            continue;
+        }
+
+        engine.sweep(Instant::now());
+        let b2 = engine
+            .place(&other_req())
+            .expect("sibling B must not latch a false 2/2 overload after sweep at credit hook");
+        drop(b2);
+        let Err(Unplaced::Held(hysteresis)) = engine.place(&other_req()).map(|_| ()) else {
+            panic!("genuine 2/2 -> 1/2 on B must preserve 25% reopen hysteresis");
+        };
+        engine.give_up(hysteresis, ReleaseReason::Abandoned);
+        assert_eq!(record_count(engine), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_captured_completion_rejudges_and_wakes_a_sibling_first_staffed_after_reload() {
+    let two_spec = |generation: u64, limit_a: u32, limit_b: u32| {
+        let mut doc = single_spec(generation, limit_a);
+        let mut other = doc.admissions["batch"].clone();
+        other.load_limits = serde_json::from_value(single_requests(limit_b)).expect("limits");
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+    fn make_lent<'a>(
+        decision: &'a Decision,
+        lease: &'a Lease,
+        target: &'a Target,
+    ) -> HeldDecision<'a> {
+        HeldDecision {
+            decision,
+            lease,
+            index: 0,
+            target,
+            decode: HeldDecode {
+                session: lease.session,
+                tokens: lease.tokens,
+                chars: lease.chars,
+                bytes: lease.bytes,
+                chosen: false,
+            },
+        }
+    }
+    let dispatch = Dispatch {
+        target_index: 0,
+        side: Side::Single,
+        since_decision_micros: 0,
+    };
+
+    // Part A: gen 1 staffs only A (limit 2); gen 2 staffs A and B (limit 2).
+    // Part B: gen 1 staffs only A (limit 3, gen1.owes.1 == 0); gen 2 staffs only B (limit 2).
+    for (limit_a_gen1, staff_a_in_gen2) in [(2, true), (3, false)] {
+        let engine = hosted(&two_spec(1, limit_a_gen1, 2));
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let other_members = PublishedList::new(list);
+        let other_req = |ticket: Option<Ticket>| PlaceRequest {
+            model: "other-model",
+            ..request(-100, 0, ticket, WorkerLists::Single(other_members.lent()))
+        };
+
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        let out_x = decided(engine, &asks);
+        let lease_x = out_x.lease.expect("lease X").lease;
+        let target_x = *out_x
+            .decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .expect("target X");
+        let gen1 = engine.in_force();
+        let lent_x = make_lent(&out_x.decision, &lease_x, &target_x);
+        engine.told_in_line(&gen1, &lent_x, Said::Dispatched(dispatch, Instant::now()));
+
+        let out_y = decided(engine, &asks);
+        let lease_y = out_y.lease.expect("lease Y").lease;
+        let target_y = *out_y
+            .decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .expect("target Y");
+        let lent_y = make_lent(&out_y.decision, &lease_y, &target_y);
+
+        engine
+            .apply(validated(&two_spec(2, 2, 2)))
+            .expect("applies gen 2");
+        if staff_a_in_gen2 {
+            let Err(Unplaced::Held(probe_a)) = place_now(engine, &members).map(|_| ()) else {
+                panic!("gen 2 staffs A closed at 2/2 behind X + Y");
+            };
+            engine.give_up(probe_a, ReleaseReason::Abandoned);
+        }
+        drop(
+            engine
+                .place(&other_req(None))
+                .expect("gen 2 staffs B open at 1/2 behind X's credit"),
+        );
+
+        // Resume Y's captured gen 1 dispatch to close gen 2 sibling B at 2/2.
+        engine.told_in_line(&gen1, &lent_y, Said::Dispatched(dispatch, Instant::now()));
+        let Err(Unplaced::Held(ticket_b)) = engine.place(&other_req(None)).map(|_| ()) else {
+            panic!("Y's captured dispatch must close gen 2 sibling B at 2/2");
+        };
+        let mut turn = pin!(engine.turn(ticket_b));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        // Resume X's captured gen 1 completion: must rejudge gen 2 B and wake its ticket without sweep.
+        let done = Outcome {
+            served: target_x.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        };
+        engine.told_in_line(&gen1, &lent_x, Said::Completed(done));
+        assert_eq!(
+            turn.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "captured gen 1 completion must rejudge gen 2 sibling B and wake its ticket without a sweep"
+        );
+        let woken = engine
+            .place(&other_req(Some(ticket_b)))
+            .expect("woken gen 2 sibling B ticket places at 1/2");
+        let done_y = Outcome {
+            served: target_y.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        };
+        engine.told_in_line(&gen1, &lent_y, Said::Completed(done_y));
+        drop(woken);
+        assert_eq!(record_count(engine), 0);
+    }
+}
+
+#[test]
+fn a_load_panic_during_conversion_recheck_confirms_provisional_mark_under_finite_ttl() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let mixed_ttl_spec = |generation: u64| {
+        let mut doc = holding(
+            stock("round_robin"),
+            generation,
+            json!({
+                "single": [{
+                    "limit": 3,
+                    "reopen_at_percent": 50,
+                    "metrics": [
+                        { "name": "sent.requests" },
+                        { "name": "sent.in_flight" },
+                    ],
+                }]
+            }),
+            8,
+        );
+        for profile in doc.profiles.values_mut() {
+            profile.sent_ttl_ms = Some(60_000);
+        }
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates mixed finite-TTL spec")
+    };
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(mixed_ttl_spec(1))));
+    let list = pool(1);
+    let members = Arc::new(PublishedList::new(Arc::clone(&list)));
+
+    let mut a = place_now(engine, &members).expect("A books under gen 1");
+    let ahead = a.guard_ahead(None);
+    assert_eq!(list[0].load(), 1);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_in = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_in.load(SeqCst) {
+            panic_any("worker load panic during finite-TTL conversion recheck");
+        }
+    });
+
+    let gen2 = mixed_ttl_spec(2);
+    let members_hook = Arc::clone(&members);
+    let armed_hook = Arc::clone(&armed);
+    at_the_credit(move || {
+        engine.apply(gen2).expect("applies gen 2 at credit hook");
+        // Gen 2 join restates: credit(1) + on(1) + in_flight(1) = 3/3 -> provisional mark.
+        let Err(Unplaced::Held(t)) = place_now(engine, &members_hook).map(|_| ()) else {
+            panic!("gen 2 join restate at credit hook must close provisionally at 3/3");
+        };
+        engine.give_up(t, ReleaseReason::Abandoned);
+        // Arm load panic for the conversion recheck immediately after the credit hook returns.
+        armed_hook.store(true, SeqCst);
+    });
+
+    a.sent(Side::Single);
+    armed.store(false, SeqCst);
+
+    // Recovery restate reads 1 (credit) + 1 (in_flight) = 2/3, above the 50% (1.5) reopen threshold.
+    engine.sweep(Instant::now());
+    let Err(Unplaced::Held(stayed_closed)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("infinite load-panic sentinel during conversion recheck must confirm provisional mark so 2/3 stays closed above 50% reopen");
+    };
+    engine.give_up(stayed_closed, ReleaseReason::Abandoned);
+
+    // Dropping the ahead guard brings load to 1/3 <= 1.5, reopening on sweep.
+    drop(ahead);
+    engine.sweep(Instant::now());
+    let after = place_now(engine, &members).expect("worker reopens at 1/3 <= 1.5 after guard drop");
+    drop((a, after));
+    assert_eq!(list[0].load(), 0);
+    assert_eq!(record_count(engine), 0);
+}

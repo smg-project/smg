@@ -18,9 +18,9 @@ use tracing::warn;
 
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
-    Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
-    USAGE_WARNED,
+    CreditWindow, Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated,
+    Tally, Update, NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -29,6 +29,7 @@ use crate::{
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
+    tracking::dispatch_credit::DispatchCredit,
 };
 
 #[derive(Debug)]
@@ -606,11 +607,19 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn sent(&self, part: Part, held: Option<u32>) {
+    pub(super) fn sent_since(&self, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
         if !self.owns_slot() {
-            return self.sent_slow(part, held);
+            return self.sent_slow(part, held, window);
         }
+        self.sent_as_owner(part, held, window);
+    }
+
+    #[inline(always)]
+    fn sent_as_owner(&self, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
         let left = self.left_of(part, held);
+        if window.before != 0 && self.load.restate_started.load(SeqCst) > window.before {
+            return self.sent_overlapped(part, left, held, window);
+        }
         self.load.on.add(part, left);
         self.load.sent.add(part, left);
         self.judged();
@@ -619,14 +628,55 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn sent_slow(&self, part: Part, held: Option<u32>) {
+    fn sent_slow(&self, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
         if let Some(owner) = self.owner_slow() {
-            let left = owner.left_of(part, held);
-            owner.load.on.add(part, left);
-            owner.load.sent.add(part, left);
-            owner.judged();
-            owner.recheck_owner();
+            owner.sent_as_owner(part, held, window);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_overlapped(&self, part: Part, left: i64, held: Option<u32>, window: CreditWindow<'_>) {
+        if self.load.generation.load(SeqCst) != self.load_limits.generation {
+            return self.sent_slow(part, held, window);
+        }
+        if window.after != 0
+            && self.load.restate_published.load(SeqCst) > window.after
+            && self.all_dispatch_credits_covered(window.wrote)
+        {
+            self.load_limits.close(self.pool);
+            if self.load.generation.load(SeqCst) != self.load_limits.generation {
+                self.rejudge_owner(false);
+            }
+            return;
+        }
+        self.load.converting.add(part, left);
+        self.load.on.add(part, left);
+        self.load.sent.add(part, left);
+        self.judged();
+        self.load.convert_epoch.fetch_add(1, SeqCst);
+        self.load.converting.less(one(part, left));
+        self.recheck_marks();
+        self.recheck_owner_marks();
+    }
+
+    fn all_dispatch_credits_covered(&self, wrote: &dyn Fn(&Arc<DispatchCredit>) -> bool) -> bool {
+        let mut any = false;
+        for (rule, _) in self.load_limits.limits() {
+            if rule.pool != self.pool || !rule.reads_dispatch_credits() {
+                continue;
+            }
+            any = true;
+            let whole = rule.terms.sent_requests == 0.0 && rule.terms.sent_tokens == 0.0
+                || rule.sent.as_ref().is_some_and(|c| wrote(c.leader()));
+            let left =
+                rule.uncached == 0.0 || rule.left.as_ref().is_some_and(|c| wrote(c.leader()));
+            let untold = rule.untold.as_ref().is_some_and(|c| wrote(c.leader()));
+            if !((whole && left) || untold) {
+                return false;
+            }
+        }
+        any
     }
 
     #[inline(always)]
@@ -693,7 +743,9 @@ impl Since {
     pub(super) fn judged(&self) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
-            if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
+            let has_prov = self.load.provisional.load(SeqCst) != 0;
+            if (newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends())) || has_prov
+            {
                 return self.stabilize(false, true);
             }
         }
@@ -717,9 +769,8 @@ impl Since {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let convert_epoch = self.load.convert_epoch.load(SeqCst);
-        let mut saw_converting = self.load.converting.requests.load(SeqCst) != 0;
         let mut marks = 0;
-        let mut finite_marks = 0_u64;
+        let mut prov_marks = 0_u64;
         let rules = load_limits.readings(&self.load);
         for (at, (rule, stated)) in rules.enumerate() {
             if rule.pool != self.pool || !rule.reads_sends() {
@@ -730,15 +781,18 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let (held, added) = rule.live(&self.load, turn, held, stated);
+            let reading = rule.live_reading(&self.load, turn, held, stated, convert_epoch);
             for level in 0..entries.levels() {
                 let bit = over_bit(at, level);
-                if (mask & bit != 0 || added.is_infinite())
-                    && load_limits.reaches(rule.marks(entries, level, cap).0, held, added)
+                let over = rule.marks(entries, level, cap).0;
+                if (mask & bit != 0 || reading.added.is_infinite())
+                    && load_limits.reaches(over, reading.held, reading.added)
                 {
                     marks |= bit;
-                    if !added.is_infinite() {
-                        finite_marks |= bit;
+                    if !reading.added.is_infinite()
+                        && !load_limits.reaches(over, reading.held, reading.certain)
+                    {
+                        prov_marks |= bit;
                     }
                 }
             }
@@ -751,12 +805,10 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
-        saw_converting |= self.load.converting.requests.load(SeqCst) != 0
-            || self.load.convert_epoch.load(SeqCst) != convert_epoch;
-        if saw_converting && newly_set & finite_marks != 0 {
+        if newly_set & prov_marks != 0 {
             self.load
                 .provisional
-                .fetch_or(newly_set & finite_marks, SeqCst);
+                .fetch_or(newly_set & prov_marks, SeqCst);
         }
         load_limits.moved_over(was, was | marks);
         let should_close = match pending {
@@ -844,7 +896,9 @@ impl Since {
                 recrossed = self.crossed_with_pending(Some(&mut pending), mask);
                 net_cleared &= !recrossed;
             }
-            if !live || (recrossed == 0 && step.added == 0) {
+            if !(live || self.load.provisional.load(SeqCst) != 0)
+                || (recrossed == 0 && step.added == 0)
+            {
                 break;
             }
         }
@@ -883,7 +937,6 @@ impl Since {
             let was_panicked = self.load.load_panicked.load(SeqCst);
             let prov = self.load.provisional.load(SeqCst);
             let convert_epoch = self.load.convert_epoch.load(SeqCst);
-            let mut saw_converting = self.load.converting.requests.load(SeqCst) != 0;
             let mut next = was;
             let mut add_prov = 0_u64;
             let mut confirm_prov = 0_u64;
@@ -899,24 +952,30 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let (held, added, exact) = rule.live_exact(&self.load, turn, held, stated);
-                let mark_new = allow_new_marks || added.is_infinite();
+                let reading = rule.live_reading(&self.load, turn, held, stated, convert_epoch);
+                let mark_new = allow_new_marks || reading.added.is_infinite();
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let latched = was & bit != 0 && prov & bit == 0;
                     let overloaded = if latched {
-                        !load_limits.is_back((over, back), held, added, 0.0)
+                        !load_limits.is_back((over, back), reading.held, reading.added, 0.0)
                     } else if was & bit != 0 {
-                        load_limits.reaches(over, held, added)
+                        load_limits.reaches(over, reading.held, reading.added)
                     } else {
-                        mark_new && load_limits.reaches(over, held, added)
+                        mark_new && load_limits.reaches(over, reading.held, reading.added)
                     };
                     if overloaded {
                         next |= bit;
-                        if was & bit == 0 && !added.is_infinite() {
-                            add_prov |= bit;
-                        } else if prov & bit != 0 && exact {
+                        let definite = reading.added.is_infinite()
+                            || load_limits.reaches(over, reading.held, reading.certain);
+                        if was & bit == 0 {
+                            if !definite {
+                                add_prov |= bit;
+                            }
+                        } else if prov & bit != 0
+                            && (reading.added.is_infinite() || (reading.exact && definite))
+                        {
                             confirm_prov |= bit;
                         }
                     } else {
@@ -932,10 +991,13 @@ impl Since {
                 was = self.load.over.load(SeqCst);
                 continue;
             }
-            saw_converting |= self.load.converting.requests.load(SeqCst) != 0
-                || self.load.convert_epoch.load(SeqCst) != convert_epoch;
             if next == was {
-                if !saw_converting && confirm_prov != 0 {
+                if confirm_prov != 0 {
+                    let now = self.load.over.load(SeqCst);
+                    if now != was {
+                        was = now;
+                        continue;
+                    }
                     self.load.provisional.fetch_and(!confirm_prov, SeqCst);
                 }
                 if self.load.load_panicked.load(SeqCst) {
@@ -962,10 +1024,10 @@ impl Since {
                     load_limits.moved_over(was, next);
                     let added = next & !was;
                     let cleared = was & !next;
-                    if saw_converting && added & add_prov != 0 {
+                    if added & add_prov != 0 {
                         self.load.provisional.fetch_or(added & add_prov, SeqCst);
                     }
-                    let drop_prov = cleared | if saw_converting { 0 } else { confirm_prov };
+                    let drop_prov = cleared | confirm_prov;
                     if drop_prov != 0 {
                         self.load.provisional.fetch_and(!drop_prov, SeqCst);
                     }

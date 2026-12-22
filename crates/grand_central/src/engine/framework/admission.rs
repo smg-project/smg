@@ -383,7 +383,12 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
-    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+    fn live_units_split(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
         if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
             return None;
         }
@@ -401,31 +406,123 @@ impl LoadLimitRule {
             return None;
         }
         let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
+        let cred = [s.0 + u.0, s.1 + u.1, rem];
+        let unsent = [
+            (on.0 - sent.0).max(0) as f64,
+            (on.1 - sent.1).max(0) as f64,
+            (on.2 - sent.2).max(0) as f64,
+        ];
+        Some((cred, unsent))
+    }
+
+    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+        let (cred, unsent) = self.live_units_split(load, turn, sends)?;
         Some([
-            s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
-            s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
-            rem + (on.2 - sent.2).max(0) as f64,
+            cred[0] + unsent[0],
+            cred[1] + unsent[1],
+            cred[2] + unsent[2],
         ])
     }
 
-    fn live_exact(
+    fn certain_on(
+        &self,
+        load: &WorkerLoad,
+        on: (i64, i64, i64),
+        in_f: f64,
+        sends: f64,
+        convert_epoch: u64,
+    ) -> f64 {
+        let added = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
+        if added.is_infinite() || !self.reads_dispatch_credits() || sends <= 0.0 {
+            return added;
+        }
+        let conv = (load.converting.requests.load(SeqCst) != 0).then(|| load.converting.read());
+        let epoch_moved = load.convert_epoch.load(SeqCst) != convert_epoch;
+        if conv.is_none() && !epoch_moved {
+            return added;
+        }
+        let on_dc = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, 0.0]);
+        if on_dc <= 0.0 {
+            return added;
+        }
+        let dup = match conv.filter(|_| !epoch_moved) {
+            Some(c) => self
+                .weighed_units([
+                    c.0.clamp(0, on.0.max(0)) as f64,
+                    c.1.clamp(0, on.1.max(0)) as f64,
+                    c.2.clamp(0, on.2.max(0)) as f64,
+                    0.0,
+                ])
+                .min(sends),
+            None => on_dc.min(sends),
+        };
+        (on_dc - dup).max(0.0) + self.weighed_units([0.0, 0.0, 0.0, in_f])
+    }
+
+    fn live_reading(
         &self,
         load: &WorkerLoad,
         turn: u32,
         held: (f64, f64),
         stated: &Stated,
-    ) -> ((f64, f64), f64, bool) {
-        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            let exact = !self.reads_dispatch_credits() || load.sent.read() == (0, 0, 0);
-            return (held, self.added_on(load), exact);
+        convert_epoch: u64,
+    ) -> LiveReading {
+        let Some((cred, unsent)) = self.live_units_split(load, turn, held.1) else {
+            let on = load.on.read();
+            let in_f = if self.terms.in_flight == 0.0 {
+                0.0
+            } else {
+                live_count(load.read_in_flight(ReadMode::Admit))
+            };
+            let added = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
+            let exact =
+                !self.reads_dispatch_credits() || held.1 == 0.0 || load.sent.read() == (0, 0, 0);
+            let certain = self.certain_on(load, on, in_f, held.1, convert_epoch);
+            return LiveReading {
+                held,
+                added,
+                certain,
+                exact,
+            };
         };
         let in_f = if self.terms.in_flight == 0.0 {
             0.0
         } else {
             live_count(load.in_flight())
         };
-        let added = self.weighed_units([r, t, l, in_f]);
-        ((stated.reported(), 0.0), added, true)
+        let added = self.weighed_units([
+            cred[0] + unsent[0],
+            cred[1] + unsent[1],
+            cred[2] + unsent[2],
+            in_f,
+        ]);
+        let certain = if added.is_infinite() {
+            f64::INFINITY
+        } else {
+            let conv = (load.converting.requests.load(SeqCst) != 0).then(|| load.converting.read());
+            let epoch_moved = load.convert_epoch.load(SeqCst) != convert_epoch;
+            if conv.is_none() && !epoch_moved {
+                added
+            } else {
+                let c = conv.filter(|_| !epoch_moved);
+                let dup = |i: usize, cap: Option<i64>| {
+                    let base = cred[i].min(unsent[i]);
+                    cap.map_or(base, |v| base.min(v.max(0) as f64))
+                };
+                self.weighed_units([
+                    cred[0] + unsent[0] - dup(0, c.map(|v| v.0)),
+                    cred[1] + unsent[1] - dup(1, c.map(|v| v.1)),
+                    cred[2] + unsent[2] - dup(2, c.map(|v| v.2)),
+                    in_f,
+                ])
+            }
+        };
+        LiveReading {
+            held: (stated.reported(), 0.0),
+            added,
+            certain,
+            exact: true,
+        }
     }
 
     fn live(
@@ -435,8 +532,18 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
     ) -> ((f64, f64), f64) {
-        let (held, added, _) = self.live_exact(load, turn, held, stated);
-        (held, added)
+        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
+            return (held, self.added_on(load));
+        };
+        let in_f = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            live_count(load.in_flight())
+        };
+        (
+            (stated.reported(), 0.0),
+            self.weighed_units([r, t, l, in_f]),
+        )
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -465,6 +572,30 @@ impl LoadLimitRule {
         lower(&mut most.1, tokens);
         lower(&mut most.2, left);
     }
+}
+
+#[derive(Clone, Copy)]
+struct LiveReading {
+    held: (f64, f64),
+    added: f64,
+    certain: f64,
+    exact: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CreditWindow<'a> {
+    pub(crate) before: u64,
+    pub(crate) after: u64,
+    pub(crate) wrote: &'a dyn Fn(&Arc<DispatchCredit>) -> bool,
+}
+
+#[cfg(test)]
+impl CreditWindow<'static> {
+    pub(crate) const NONE: Self = Self {
+        before: 0,
+        after: 0,
+        wrote: &|_| false,
+    };
 }
 
 #[derive(Debug, Default)]
@@ -1089,6 +1220,9 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
+    /// `Slots` restate clock captured when this member's latest restate started and finished.
+    restate_started: AtomicU64,
+    restate_published: AtomicU64,
 }
 
 impl std::ops::Deref for WorkerLoad {
@@ -1646,6 +1780,8 @@ impl Held {
             let was = load.over.load(SeqCst);
             let prov = load.provisional.load(SeqCst);
             let convert_epoch = load.convert_epoch.load(SeqCst);
+            let restate_epoch = load_limits.slots.next_restate();
+            load.restate_started.store(restate_epoch, SeqCst);
             let turn = worker::Turn::begin(&load.restating);
             let at = report
                 .filter(|(r, _)| r.source != SignalSource::None)
@@ -1674,6 +1810,7 @@ impl Held {
             #[cfg(test)]
             tests::look::run_the_look_step();
             let mut is = if ready { 0 } else { NOT_READY };
+            let mut all_dc_counted = ready;
             let mut provisional_add = 0_u64;
             let mut provisional_drop = 0_u64;
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
@@ -1696,6 +1833,9 @@ impl Held {
                     stated,
                 );
                 let Some((used, cap, sends)) = *part else {
+                    if rule.reads_dispatch_credits() {
+                        all_dc_counted = false;
+                    }
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
@@ -1728,9 +1868,6 @@ impl Held {
                 tests::run_the_set_step();
                 // Read after publication to catch picks and sends that saw the old values.
                 let on = load.on.read();
-                let conv =
-                    (load.converting.requests.load(SeqCst) != 0).then(|| load.converting.read());
-                let epoch_moved = load.convert_epoch.load(SeqCst) != convert_epoch;
                 let in_flight = if rule.terms.in_flight == 0.0 {
                     0
                 } else {
@@ -1749,21 +1886,13 @@ impl Held {
                     }
                     live
                 };
-                let added = rule.weighed_units([
-                    on.0 as f64,
-                    on.1 as f64,
-                    on.2 as f64,
-                    live_count(in_flight),
-                ]);
-                let certain = conv.filter(|_| !epoch_moved).map(|c| {
-                    rule.weighed_units([
-                        (on.0 - c.0).max(0) as f64,
-                        (on.1 - c.1).max(0) as f64,
-                        (on.2 - c.2).max(0) as f64,
-                        live_count(in_flight),
-                    ])
-                });
-                let saw_converting = conv.is_some() || epoch_moved;
+                let in_f = if rule.terms.in_flight == 0.0 {
+                    0.0
+                } else {
+                    live_count(in_flight)
+                };
+                let added = rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
+                let certain = rule.certain_on(load, on, in_f, sends, convert_epoch);
                 if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
                     let new_total = used + added;
                     let more_room = match prev_parts[at] {
@@ -1800,14 +1929,12 @@ impl Held {
                     };
                     if overloaded {
                         is |= bit;
-                        if !latched && saw_converting {
-                            if certain.is_some_and(|c| load_limits.reaches(over, held, c)) {
+                        if !latched {
+                            if load_limits.reaches(over, held, certain) {
                                 provisional_drop |= prov & bit;
                             } else {
                                 provisional_add |= bit;
                             }
-                        } else if prov & bit != 0 {
-                            provisional_drop |= bit;
                         }
                     } else if prov & bit != 0 {
                         provisional_drop |= bit;
@@ -1826,6 +1953,9 @@ impl Held {
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
                 cleared |= since.rejudged();
+            }
+            if all_dc_counted {
+                load.restate_published.store(restate_epoch, SeqCst);
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
@@ -1895,6 +2025,8 @@ impl Held {
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
+                restate_started: AtomicU64::new(0),
+                restate_published: AtomicU64::new(0),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
@@ -3237,66 +3369,141 @@ impl Admitted {
         reopened_for_waiters | self.takes_owed()
     }
 
-    /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
-    /// the [`Senders`] table through the additions.
-    pub(crate) fn sent(&self, worker: WorkerId, rank: u16, part: Part) {
-        self.sent_as(worker, rank, part, None, None);
+    #[inline(always)]
+    pub(crate) fn restate_epoch(&self) -> u64 {
+        self.active
+            .get()
+            .map_or(0, |active| active.slots.restate_epoch())
     }
 
+    #[inline(always)]
+    pub(super) fn is_superseded(&self) -> bool {
+        self.active.get().is_some_and(|active| {
+            let current = active.current_generation();
+            current != 0 && current != self.generation
+        })
+    }
+
+    /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
+    /// the [`Senders`] table through the additions.
+    #[cfg(test)]
+    pub(crate) fn sent(&self, worker: WorkerId, rank: u16, part: Part) {
+        self.sent_credited(worker, rank, part, None, CreditWindow::NONE);
+    }
+
+    #[cfg(test)]
     pub(crate) fn sent_left(&self, worker: WorkerId, rank: u16, part: Part, held: u32) {
-        self.sent_as(worker, rank, part, Some(held), None);
+        self.sent_credited(worker, rank, part, Some(held), CreditWindow::NONE);
+    }
+
+    pub(crate) fn sent_credited(
+        &self,
+        worker: WorkerId,
+        rank: u16,
+        part: Part,
+        held: Option<u32>,
+        window: CreditWindow<'_>,
+    ) {
+        if self.is_superseded() {
+            self.sent_as_superseded((worker, rank), (part, held), window);
+        } else {
+            let _ = Self::sent_in(
+                &self.senders,
+                (worker, rank),
+                (part, held),
+                None,
+                None,
+                window,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_as_superseded(
+        &self,
+        rank: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+        window: CreditWindow<'_>,
+    ) {
+        let seen = self
+            .active
+            .get()
+            .and_then(|active| active.current_senders())
+            .filter(|(generation, _)| *generation != self.generation)
+            .and_then(|(_, current)| Self::sent_in(&current, rank, sent, None, None, window));
+        let _ = Self::sent_in(&self.senders, rank, sent, None, seen.as_deref(), window);
     }
 
     #[cold]
     #[inline(never)]
     fn sent_beside(
         &self,
-        (worker, rank): (WorkerId, u16),
+        rank: (WorkerId, u16),
         part: Part,
         held: Option<u32>,
         booked: &Since,
+        window: CreditWindow<'_>,
     ) {
-        if booked.load_limits.generation == self.generation {
-            Self::sent_in(&self.senders, (worker, rank), part, held, Some(booked));
-        } else if let Some(senders) = booked.load_limits.senders.upgrade() {
-            Self::sent_in(&senders, (worker, rank), part, held, Some(booked));
+        let sent = (part, held);
+        if let Some((generation, current)) = self
+            .active
+            .get()
+            .and_then(|active| active.current_senders())
+        {
+            if generation != self.generation {
+                let seen = Self::sent_in(&current, rank, sent, Some(booked), None, window);
+                if booked.load_limits.generation != generation {
+                    if let Some(owner_senders) = booked.load_limits.senders.upgrade() {
+                        let _ = Self::sent_in(
+                            &owner_senders,
+                            rank,
+                            sent,
+                            Some(booked),
+                            seen.as_deref(),
+                            window,
+                        );
+                    }
+                }
+                return;
+            }
         }
-    }
-
-    #[inline(always)]
-    fn sent_as(
-        &self,
-        worker: WorkerId,
-        rank: u16,
-        part: Part,
-        held: Option<u32>,
-        but: Option<&Since>,
-    ) {
-        Self::sent_in(&self.senders, (worker, rank), part, held, but);
+        if booked.load_limits.generation == self.generation {
+            let _ = Self::sent_in(&self.senders, rank, sent, Some(booked), None, window);
+        } else if let Some(senders) = booked.load_limits.senders.upgrade() {
+            let _ = Self::sent_in(&senders, rank, sent, Some(booked), None, window);
+        }
     }
 
     #[inline(always)]
     fn sent_in(
         senders: &ArcSwap<Senders>,
-        (worker, rank): (WorkerId, u16),
-        part: Part,
-        held: Option<u32>,
+        rank: (WorkerId, u16),
+        (part, held): (Part, Option<u32>),
         but: Option<&Since>,
-    ) {
-        if let Some(pools) = senders.load().get(&(worker, rank)) {
-            let part = Part {
-                tokens: SendSize::stated(part.tokens).tokens(),
-                ..part
-            };
-            #[cfg(test)]
-            tests::run_the_set_step();
-            for since in &**pools {
-                if but.is_some_and(|but| Arc::ptr_eq(&but.load.slot, &since.load.slot)) {
-                    continue;
-                }
-                since.sent(part, held);
+        skip: Option<&[Arc<Since>]>,
+        window: CreditWindow<'_>,
+    ) -> Option<Arc<[Arc<Since>]>> {
+        let map = senders.load();
+        let pools = map.get(&rank)?;
+        let part = Part {
+            tokens: SendSize::stated(part.tokens).tokens(),
+            ..part
+        };
+        #[cfg(test)]
+        tests::run_the_set_step();
+        for since in &**pools {
+            if but.is_some_and(|but| Arc::ptr_eq(&but.load.slot, &since.load.slot))
+                || skip.is_some_and(|seen| {
+                    seen.iter()
+                        .any(|s| Arc::ptr_eq(&s.load.slot, &since.load.slot))
+                })
+            {
+                continue;
             }
+            since.sent_since(part, held, window);
         }
+        Some(Arc::clone(pools))
     }
 
     pub(crate) fn dispatched_untold(
@@ -3318,6 +3525,17 @@ impl Admitted {
         }
     }
 
+    pub(crate) fn untold_writes(
+        &self,
+        side: crate::tracking::Side,
+        target: &Arc<DispatchCredit>,
+    ) -> bool {
+        let pool = usize::from(side == crate::tracking::Side::Decode);
+        self.untold
+            .iter()
+            .any(|(of, count)| *of == pool && Arc::ptr_eq(count.leader(), target))
+    }
+
     pub(crate) fn untold_ended(
         &self,
         lease: &crate::tracking::Lease,
@@ -3333,7 +3551,7 @@ impl Admitted {
 
     #[inline(always)]
     pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
-        if self.owes.1.load(SeqCst) != 0 {
+        if self.owes.1.load(SeqCst) != 0 || self.is_superseded() {
             self.rejudge_ended(rank);
         }
     }
@@ -3341,27 +3559,54 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     fn rejudge_ended(&self, rank: (WorkerId, u16)) {
-        if let Some(members) = self.senders.load().get(&rank) {
-            for since in &**members {
-                let owner = (!since.owns_slot()).then(|| since.owner_slow());
-                let Some(since) = owner.as_ref().map_or(Some(&**since), Option::as_deref) else {
-                    continue;
-                };
-                if !since.load_limits.takes_ends {
-                    continue;
-                }
-                let over = since.load.over.load(SeqCst);
-                if over & OVER_MASK != 0
-                    || since.load.restating.load(SeqCst) & 1 != 0
-                    || since.load.load_panicked.load(SeqCst)
-                {
-                    since.rejudged();
-                    since.recheck_owner();
-                } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
-                    since.load_limits.resized(since.pool);
-                }
+        let mut seen = None;
+        if let Some((generation, senders, owes)) = self
+            .active
+            .get()
+            .and_then(|active| active.current_document())
+        {
+            if generation != self.generation && owes.1.load(SeqCst) != 0 {
+                seen = Self::rejudge_ended_in(&senders, rank, None);
             }
         }
+        if self.owes.1.load(SeqCst) != 0 {
+            let _ = Self::rejudge_ended_in(&self.senders, rank, seen.as_deref());
+        }
+    }
+
+    fn rejudge_ended_in(
+        senders: &ArcSwap<Senders>,
+        rank: (WorkerId, u16),
+        skip: Option<&[Arc<Since>]>,
+    ) -> Option<Arc<[Arc<Since>]>> {
+        let map = senders.load();
+        let members = map.get(&rank)?;
+        for since in &**members {
+            if skip.is_some_and(|seen| {
+                seen.iter()
+                    .any(|s| Arc::ptr_eq(&s.load.slot, &since.load.slot))
+            }) {
+                continue;
+            }
+            let owner = (!since.owns_slot()).then(|| since.owner_slow());
+            let Some(since) = owner.as_ref().map_or(Some(&**since), Option::as_deref) else {
+                continue;
+            };
+            if !since.load_limits.takes_ends {
+                continue;
+            }
+            let over = since.load.over.load(SeqCst);
+            if over & OVER_MASK != 0
+                || since.load.restating.load(SeqCst) & 1 != 0
+                || since.load.load_panicked.load(SeqCst)
+            {
+                since.rejudged();
+                since.recheck_owner();
+            } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                since.load_limits.resized(since.pool);
+            }
+        }
+        Some(Arc::clone(members))
     }
 
     pub(crate) fn membership(&self, change: &crate::tracking::Membership<'_>) {

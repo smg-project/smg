@@ -1037,6 +1037,7 @@ impl InProcess {
             Said::Released(..) => true,
             Said::Completed(_) | Said::Dispatched(..) => {
                 sends.admitted().is_some_and(|admitted| admitted.holds())
+                    || document.applied != self.applied.load(Acquire)
             }
         };
         if frees {

@@ -5,14 +5,14 @@ use std::{
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
-            AtomicI64, AtomicU32, AtomicU64,
-            Ordering::{Relaxed, SeqCst},
+            AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, OnceLock, Weak,
     },
 };
 
-use arc_swap::{ArcSwapOption, Guard};
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 use smg_worker::identity::basic::Worker;
@@ -25,8 +25,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, BookedSlot, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since,
-    WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, BookedSlot, CreditWindow, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders,
+    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -659,7 +659,7 @@ impl Booking {
     #[inline(always)]
     fn sent(
         &mut self,
-        generation: u64,
+        (generation, superseded): (u64, bool),
         pool: u8,
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
@@ -690,7 +690,7 @@ impl Booking {
             return self.sent_taken_over(
                 member,
                 (left, release_in_flight),
-                (generation, went),
+                (generation, superseded, went),
                 (part, held),
                 beside,
                 end_converting,
@@ -722,7 +722,7 @@ impl Booking {
             member.recheck_marks();
         }
         member.recheck_owner_marks();
-        if memberships > 1 {
+        if memberships > 1 || superseded {
             beside(member);
         }
         true
@@ -734,7 +734,7 @@ impl Booking {
         &self,
         member: &Since,
         (left, release_in_flight): (i64, bool),
-        (generation, went): (u64, (WorkerId, u16)),
+        (generation, superseded, went): (u64, bool, (WorkerId, u16)),
         (part, held): (Part, Option<u32>),
         beside: impl FnOnce(&Since),
         end_converting: impl FnOnce(),
@@ -760,7 +760,7 @@ impl Booking {
             end_converting();
         });
         owner.recheck_slot();
-        if memberships > 1 {
+        if memberships > 1 || superseded || owner.load_limits.generation != generation {
             beside(&owner);
         }
         true
@@ -908,13 +908,34 @@ impl Standing {
 pub(super) type SlotKey = (Arc<(Box<str>, Box<str>)>, usize, super::Key);
 type SlotMap = (FxHashMap<SlotKey, Weak<BookedSlot>>, usize);
 
-/// Lock order: `Slots.0` -> `BookedSlot.owner`.
-#[derive(Debug, Default)]
-pub(super) struct Slots(Mutex<SlotMap>);
+/// Lock order: `Slots::map` -> `BookedSlot::owner`.
+#[derive(Debug)]
+pub(super) struct Slots {
+    map: Mutex<SlotMap>,
+    restate_clock: AtomicU64,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self {
+            map: Mutex::default(),
+            restate_clock: AtomicU64::new(1),
+        }
+    }
+}
 
 pub(super) type SlotClaim<'a> = (MutexGuard<'a, SlotMap>, Arc<BookedSlot>, Option<SlotKey>);
 
 impl Slots {
+    #[inline(always)]
+    pub(super) fn restate_epoch(&self) -> u64 {
+        self.restate_clock.load(SeqCst)
+    }
+
+    pub(super) fn next_restate(&self) -> u64 {
+        self.restate_clock.fetch_add(1, SeqCst) + 1
+    }
+
     pub(super) fn claim<'a>(
         self: &'a Arc<Self>,
         limits: &LoadLimits,
@@ -922,7 +943,7 @@ impl Slots {
         worker_key: super::Key,
         worker: &Arc<dyn Worker>,
     ) -> SlotClaim<'a> {
-        let mut guard = self.0.lock();
+        let mut guard = self.map.lock();
         let key = (Arc::clone(&limits.family), pool, worker_key);
         if let Some(slot) = guard.0.get(&key).and_then(Weak::upgrade) {
             if slot.worker.ptr_eq(&Arc::downgrade(worker))
@@ -975,7 +996,7 @@ impl Slots {
     }
 
     pub(super) fn retire(&self, slot: &BookedSlot, generation: u64) {
-        let (map, _) = &mut *self.0.lock();
+        let (map, _) = &mut *self.map.lock();
         let mut owner = slot.owner.lock();
         if slot.generation.load(SeqCst) == generation {
             *owner = None;
@@ -991,12 +1012,23 @@ impl Slots {
 
 pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>, Weak<Admitted>)>;
 
+pub(super) type ActiveDocument = (u64, Arc<ArcSwap<Senders>>, Arc<(AtomicBool, AtomicI32)>);
+
+#[derive(Debug)]
+struct CurrentDocument {
+    generation: u64,
+    senders: Weak<ArcSwap<Senders>>,
+    owes: Weak<(AtomicBool, AtomicI32)>,
+}
+
 /// Retained booking tables, read without locks, and the slots every document's members share.
 /// Keeps holding documents' tables before their first booking and orphaned tables while
 /// records remain; `None` means no retained tables. Writer: `keep_bookings` under `telling`.
 #[derive(Debug, Default)]
 pub(crate) struct ActiveBookings {
     documents: ArcSwapOption<KeptBookings>,
+    current: ArcSwapOption<CurrentDocument>,
+    current_gen: AtomicU64,
     pub(super) slots: Arc<Slots>,
 }
 
@@ -1008,6 +1040,39 @@ impl ActiveBookings {
     pub(in crate::engine) fn keep(&self, next: KeptBookings) {
         self.documents
             .store((!next.is_empty()).then(|| Arc::new(next)));
+    }
+
+    pub(in crate::engine) fn set_current(&self, generation: u64, admitted: Option<&Admitted>) {
+        let next = admitted.map(|on| {
+            Arc::new(CurrentDocument {
+                generation,
+                senders: Arc::downgrade(&on.senders),
+                owes: Arc::downgrade(&on.owes),
+            })
+        });
+        self.current.store(next);
+        self.current_gen.store(generation, Release);
+    }
+
+    #[inline(always)]
+    pub(super) fn current_generation(&self) -> u64 {
+        self.current_gen.load(Acquire)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn current_senders(&self) -> Option<(u64, Arc<ArcSwap<Senders>>)> {
+        let cur = self.current.load();
+        let cur = cur.as_deref()?;
+        Some((cur.generation, cur.senders.upgrade()?))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn current_document(&self) -> Option<ActiveDocument> {
+        let cur = self.current.load();
+        let cur = cur.as_deref()?;
+        Some((cur.generation, cur.senders.upgrade()?, cur.owes.upgrade()?))
     }
 
     #[cold]
@@ -1257,14 +1322,15 @@ impl Admitted {
 
     /// Completes a booking conversion claimed by [`Self::take_booked`]; returns whether the part
     /// stood on `went`.
-    pub(crate) fn finish_booked(
+    pub(crate) fn finish_booked_credited(
         &self,
         mut pending: PendingBooking,
         pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
+        window: CreditWindow<'_>,
     ) -> bool {
-        let beside = |member: &Since| self.sent_beside(went, sent.0, sent.1, member);
+        let beside = |member: &Since| self.sent_beside(went, sent.0, sent.1, member, window);
         let converting = &mut pending.converting;
         let end_converting = || {
             if let Some((slot, part, left)) = converting.take() {
@@ -1272,9 +1338,14 @@ impl Admitted {
                 slot.converting.less(one(part, left));
             }
         };
-        pending
-            .booking
-            .sent(self.generation, pool, went, sent, beside, end_converting)
+        pending.booking.sent(
+            (self.generation, self.is_superseded()),
+            pool,
+            went,
+            sent,
+            beside,
+            end_converting,
+        )
     }
 
     /// Returns whether the part stood on `went`; where it did not, the caller counts the send on
@@ -1290,7 +1361,7 @@ impl Admitted {
         let Some(pending) = self.take_booked(key, pool) else {
             return false;
         };
-        self.finish_booked(pending, pool, went, sent)
+        self.finish_booked_credited(pending, pool, went, sent, CreditWindow::NONE)
     }
 
     /// The decodes' part of the booking under `key` books on to its

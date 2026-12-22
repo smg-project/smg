@@ -709,10 +709,12 @@ impl InProcess {
     /// Keeps `document`'s booking table while it lives or still holds a booking; drops empty
     /// tables of gone documents. Single writer: startup, then each apply under `telling`.
     fn keep_bookings(&self, document: &InForce) {
-        let admitted = document.spec.engine().admitted().filter(|on| on.holds());
         let Some(active) = self.bookings.get() else {
             return;
         };
+        let in_force = document.spec.engine().admitted();
+        active.set_current(document.spec.generation(), in_force.map(Arc::as_ref));
+        let admitted = in_force.filter(|on| on.holds());
         let kept = active.load();
         if admitted.is_none() && kept.is_none() {
             return;

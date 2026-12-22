@@ -7,7 +7,7 @@ use super::{Engine, StagePlace, Tells};
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "in-process"))]
 use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
@@ -251,6 +251,7 @@ impl Engine {
             let key = stated.booked()?;
             admitted.take_booked(key, pool_of(side))
         });
+        let before = admitted.map_or(0, super::admission::Admitted::restate_epoch);
         let told = (self.generation, held.unwrap_or(0));
         for credit in &self.sent_credits {
             if credit.ahead(lease) {
@@ -259,10 +260,23 @@ impl Engine {
                 credit.dispatched_from::<false>(told, lease, target, side, since, present);
             }
         }
+        let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
         #[cfg(test)]
         super::admission::run_the_credit_step();
         if let Some(admitted) = admitted {
-            Self::load_limits_take(admitted, lease, target, side, pending, held);
+            let wrote = |credit: &std::sync::Arc<DispatchCredit>| {
+                present()
+                    && self
+                        .sent_credits
+                        .iter()
+                        .any(|c| std::sync::Arc::ptr_eq(c.leader(), credit))
+            };
+            let window = super::admission::CreditWindow {
+                before,
+                after,
+                wrote: &wrote,
+            };
+            Self::load_limits_take(admitted, lease, target, side, (pending, held), window);
         }
     }
 
@@ -273,8 +287,11 @@ impl Engine {
         lease: &Lease,
         target: &Target,
         side: Side,
-        pending: Option<super::admission::booked::PendingBooking>,
-        held: Option<u32>,
+        (pending, held): (
+            Option<super::admission::booked::PendingBooking>,
+            Option<u32>,
+        ),
+        window: super::admission::CreditWindow<'_>,
     ) {
         let (worker, rank) = counted_on(target, side);
         // A decode worker prefills nothing, so its dispatch counts the whole prompt.
@@ -286,14 +303,17 @@ impl Engine {
         let held = held.filter(|_| admitted.sized());
         let held = held.map(|held| if whole { 0 } else { held });
         if let Some(pending) = pending {
-            if admitted.finish_booked(pending, pool_of(side), (worker, rank), (part, held)) {
+            if admitted.finish_booked_credited(
+                pending,
+                pool_of(side),
+                (worker, rank),
+                (part, held),
+                window,
+            ) {
                 return;
             }
         }
-        match held {
-            Some(held) => admitted.sent_left(worker, rank, part, held),
-            None => admitted.sent(worker, rank, part),
-        }
+        admitted.sent_credited(worker, rank, part, held, window);
     }
 
     #[cfg(feature = "in-process")]
@@ -328,10 +348,20 @@ impl Engine {
         let pending = stated
             .booked()
             .and_then(|key| admitted.take_booked(key, pool_of(side)));
+        let before = admitted.restate_epoch();
         admitted.dispatched_untold(lease, target, side, since_decision_micros, present);
+        let after = admitted.restate_epoch();
         #[cfg(test)]
         super::admission::run_the_credit_step();
-        Self::load_limits_take(admitted, lease, target, side, pending, Some(0));
+        let wrote = |credit: &std::sync::Arc<DispatchCredit>| {
+            present() && admitted.untold_writes(side, credit)
+        };
+        let window = super::admission::CreditWindow {
+            before,
+            after,
+            wrote: &wrote,
+        };
+        Self::load_limits_take(admitted, lease, target, side, (pending, Some(0)), window);
     }
 
     #[cfg(feature = "in-process")]
@@ -472,32 +502,49 @@ impl Engine {
     #[inline(never)]
     fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
         let holding = self.ends_by_holding();
+        let admitted = if self.tells_load_limits() {
+            self.admitted.as_deref()
+        } else {
+            None
+        };
+        let before = admitted.map_or(0, super::admission::Admitted::restate_epoch);
         for credit in &self.sent_credits {
             credit.sent_from(self.generation, sent, present, holding);
         }
-        if self.tells_load_limits() {
-            if holding {
-                self.lines_sent(sent, Some(sent.held()));
-            } else {
-                self.lines_sent(sent, None);
-            }
+        let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
+        if let Some(admitted) = admitted {
+            let wrote = |credit: &std::sync::Arc<DispatchCredit>| {
+                present()
+                    && self
+                        .sent_credits
+                        .iter()
+                        .any(|c| std::sync::Arc::ptr_eq(c.leader(), credit))
+            };
+            let window = super::admission::CreditWindow {
+                before,
+                after,
+                wrote: &wrote,
+            };
+            let held = holding.then(|| sent.held());
+            Self::lines_sent(admitted, sent, held, window);
         }
     }
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    fn lines_sent(&self, sent: RankSend, held: Option<u32>) {
-        if let Some(admitted) = &self.admitted {
-            let ((worker, rank), tokens) = sent.counted();
-            let part = super::admission::Part {
-                tokens,
-                uncached: 0,
-            };
-            match held {
-                Some(held) if admitted.sized() => admitted.sent_left(worker, rank, part, held),
-                _ => admitted.sent(worker, rank, part),
-            }
-        }
+    fn lines_sent(
+        admitted: &super::admission::Admitted,
+        sent: RankSend,
+        held: Option<u32>,
+        window: super::admission::CreditWindow<'_>,
+    ) {
+        let ((worker, rank), tokens) = sent.counted();
+        let part = super::admission::Part {
+            tokens,
+            uncached: 0,
+        };
+        let held = held.filter(|_| admitted.sized());
+        admitted.sent_credited(worker, rank, part, held, window);
     }
 
     #[inline(always)]
