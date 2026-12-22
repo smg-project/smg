@@ -30,26 +30,39 @@ fn is_active(status: &JobStatus) -> bool {
     matches!(status.status.as_str(), "pending" | "processing")
 }
 
-fn can_write(cur: Option<(u64, &JobStatus)>, max_ok: u64, seq: u64) -> bool {
+fn can_write(
+    cur: Option<(u64, bool, &JobStatus)>,
+    max_ok: u64,
+    seq: u64,
+    is_removal: bool,
+) -> bool {
     match cur {
-        Some((owner, _)) if owner == seq => true,
-        Some((owner, st)) => !is_active(st) && owner < seq && seq > max_ok,
+        Some((owner, _, _)) if owner == seq => true,
+        Some((owner, owner_is_removal, st)) => {
+            !is_active(st) && seq > max_ok && (owner < seq || (is_removal && !owner_is_removal))
+        }
         None => seq > max_ok,
     }
 }
 
 fn can_clear(
     owner: Option<(u64, &'static str)>,
+    owner_is_removal: bool,
     entry: &JobStatus,
     job_type: &str,
+    is_removal: bool,
     seq: u64,
     retire_only: bool,
 ) -> bool {
     match owner {
         Some((o, t)) if t == entry.job_type => {
-            (!retire_only && o == seq) || (!is_active(entry) && o < seq)
+            (!retire_only && o == seq)
+                || (!is_active(entry) && o < seq && (!owner_is_removal || is_removal))
         }
-        _ => (!retire_only && entry.job_type == job_type) || !is_active(entry),
+        _ => {
+            (!retire_only && entry.job_type == job_type)
+                || (!is_active(entry) && (!owner_is_removal || is_removal))
+        }
     }
 }
 
@@ -226,8 +239,11 @@ mod slots {
     pub struct UrlMeta {
         pub owner: Option<(u64, &'static str)>,
         pub owner_active: bool,
+        pub owner_is_removal: bool,
         pub unowned: Vec<(u64, &'static str)>,
         pub max_ok: u64,
+        pub removal_max_ok: u64,
+        pub deferred_removal_err: Option<(u64, &'static str, JobStatus)>,
     }
 
     impl UrlMeta {
@@ -241,6 +257,38 @@ mod slots {
 
         pub(super) fn owner_seq(&self) -> Option<u64> {
             self.owner.map(|(seq, _)| seq)
+        }
+
+        pub(super) fn max_ok_for(&self, is_removal: bool) -> u64 {
+            if is_removal {
+                self.removal_max_ok
+            } else {
+                self.max_ok
+            }
+        }
+
+        pub(super) fn set_owner(
+            &mut self,
+            seq: u64,
+            job_type: &'static str,
+            active: bool,
+            is_removal: bool,
+        ) {
+            self.owner = Some((seq, job_type));
+            self.owner_active = active;
+            self.owner_is_removal = is_removal;
+        }
+
+        pub(super) fn clear_owner(&mut self) {
+            self.owner = None;
+            self.owner_active = false;
+            self.owner_is_removal = false;
+        }
+
+        pub(super) fn take_deferred_removal(&mut self) -> Option<(u64, &'static str, JobStatus)> {
+            self.deferred_removal_err
+                .take()
+                .filter(|(seq, _, _)| *seq > self.removal_max_ok)
         }
 
         pub(super) fn remove_unowned(&mut self, seq: u64) {
@@ -299,9 +347,19 @@ mod slots {
             url: &str,
             guard_type: &'static str,
             job_type: &'static str,
+            is_removal: bool,
         ) -> Option<u64> {
             let seq = self.next_seq();
-            Self::claim_in(&self.status, &self.urls, url, guard_type, job_type, seq).then_some(seq)
+            Self::claim_in(
+                &self.status,
+                &self.urls,
+                url,
+                guard_type,
+                job_type,
+                is_removal,
+                seq,
+            )
+            .then_some(seq)
         }
 
         pub(super) fn claim_in(
@@ -310,6 +368,7 @@ mod slots {
             url: &str,
             guard_type: &'static str,
             job_type: &'static str,
+            is_removal: bool,
             seq: u64,
         ) -> bool {
             let entry = match status_map.entry(url.to_string()) {
@@ -330,8 +389,7 @@ mod slots {
                 }
             }
             let _status = entry.insert(JobStatus::pending(job_type, url));
-            meta.owner = Some((seq, job_type));
-            meta.owner_active = true;
+            meta.set_owner(seq, job_type, true, is_removal);
             drop(meta);
             drop(_status);
             true
@@ -341,10 +399,18 @@ mod slots {
             &self,
             url: &str,
             job_type: &'static str,
+            is_removal: bool,
         ) -> Option<u64> {
             let seq = self.next_seq();
-            Self::claim_unless_in_flight_in(&self.status, &self.urls, url, job_type, seq)
-                .then_some(seq)
+            Self::claim_unless_in_flight_in(
+                &self.status,
+                &self.urls,
+                url,
+                job_type,
+                is_removal,
+                seq,
+            )
+            .then_some(seq)
         }
 
         pub(super) fn claim_unless_in_flight_in(
@@ -352,6 +418,7 @@ mod slots {
             urls: &DashMap<String, UrlMeta>,
             url: &str,
             job_type: &'static str,
+            is_removal: bool,
             seq: u64,
         ) -> bool {
             let entry = match status_map.entry(url.to_string()) {
@@ -363,11 +430,34 @@ mod slots {
                 meta => meta.or_default(),
             };
             let _status = entry.insert(JobStatus::pending(job_type, url));
-            meta.owner = Some((seq, job_type));
-            meta.owner_active = true;
+            meta.set_owner(seq, job_type, true, is_removal);
             drop(meta);
             drop(_status);
             true
+        }
+
+        fn clear_or_restore(
+            entry: Entry<'_, String, JobStatus>,
+            meta: &mut UrlMeta,
+            restore: bool,
+        ) -> bool {
+            let restored = if restore {
+                meta.take_deferred_removal()
+            } else {
+                meta.deferred_removal_err = None;
+                None
+            };
+            if let Some((r_seq, r_type, r_status)) = restored {
+                let _status = entry.insert(r_status);
+                meta.set_owner(r_seq, r_type, false, true);
+                false
+            } else {
+                meta.clear_owner();
+                if let Entry::Occupied(e) = entry {
+                    e.remove();
+                }
+                true
+            }
         }
 
         pub(super) fn clear_claim(&self, url: &str, job_type: &'static str, seq: u64) {
@@ -380,17 +470,17 @@ mod slots {
                 }
                 return;
             };
-            if let Entry::Occupied(e) = entry {
-                if owns_claim(meta.get().owner_seq(), e.get(), job_type, seq) {
-                    e.remove();
-                    meta.get_mut().owner = None;
-                    meta.get_mut().owner_active = false;
-                }
+            let owned = match &entry {
+                Entry::Occupied(e) => owns_claim(meta.get().owner_seq(), e.get(), job_type, seq),
+                Entry::Vacant(_) => seq != 0 && meta.get().owner_seq() == Some(seq),
+            };
+            if owned {
+                Self::clear_or_restore(entry, meta.get_mut(), true);
             }
             if seq != 0 {
                 if meta.get().owner_seq() == Some(seq) {
-                    meta.get_mut().owner = None;
-                    meta.get_mut().owner_active = false;
+                    meta.get_mut().clear_owner();
+                    meta.get_mut().deferred_removal_err = None;
                 }
                 meta.get_mut().remove_unowned(seq);
             }
@@ -404,12 +494,18 @@ mod slots {
             url: &str,
             job_type: &'static str,
             reg_type: &'static str,
+            is_removal: bool,
             claimed: Option<u64>,
             target_worker_id: Option<&str>,
         ) -> InFlightSlot {
             let seq = self.next_seq();
             let status_key = target_worker_id.map(replace_key);
             if let Some(sk) = status_key.as_deref() {
+                if claimed.is_none() {
+                    let mut meta = self.urls.entry(url.to_string()).or_default();
+                    meta.unowned.push((seq, job_type));
+                    drop(meta);
+                }
                 Self::admit_key_with_index(
                     &self.status,
                     &self.urls,
@@ -418,24 +514,27 @@ mod slots {
                     url,
                     job_type,
                     reg_type,
+                    is_removal,
                     None,
                     seq,
                     true,
                 );
-                let entry = self.status.entry(url.to_string());
-                let mut meta = self.urls.entry(url.to_string()).or_default();
-                meta.unowned.push((seq, job_type));
                 if let Some(claim_seq) = claimed {
-                    if let Entry::Occupied(e) = entry {
-                        if owns_claim(meta.owner_seq(), e.get(), job_type, claim_seq) {
-                            e.remove();
-                            meta.owner = None;
-                            meta.owner_active = false;
+                    let entry = self.status.entry(url.to_string());
+                    let mut meta = self.urls.entry(url.to_string()).or_default();
+                    meta.unowned.push((seq, job_type));
+                    let owned = match &entry {
+                        Entry::Occupied(e) => {
+                            owns_claim(meta.owner_seq(), e.get(), job_type, claim_seq)
                         }
+                        Entry::Vacant(_) => meta.owner_seq() == Some(claim_seq),
+                    };
+                    if owned {
+                        Self::clear_or_restore(entry, &mut meta, true);
                     }
                     if meta.owner_seq() == Some(claim_seq) {
-                        meta.owner = None;
-                        meta.owner_active = false;
+                        meta.clear_owner();
+                        meta.deferred_removal_err = None;
                     }
                     meta.remove_unowned(claim_seq);
                 }
@@ -447,6 +546,7 @@ mod slots {
                     url,
                     job_type,
                     reg_type,
+                    is_removal,
                     claimed,
                     seq,
                     false,
@@ -457,6 +557,7 @@ mod slots {
                 key: url.to_string(),
                 seq,
                 status_key,
+                is_removal,
                 armed: true,
             }
         }
@@ -472,12 +573,14 @@ mod slots {
             url: &str,
             job_type: &'static str,
             reg_type: &'static str,
+            is_removal: bool,
             claimed: Option<u64>,
             seq: u64,
             scoped: bool,
         ) {
             Self::admit_key_with_index(
-                status_map, urls, None, target, url, job_type, reg_type, claimed, seq, scoped,
+                status_map, urls, None, target, url, job_type, reg_type, is_removal, claimed, seq,
+                scoped,
             );
         }
 
@@ -493,6 +596,7 @@ mod slots {
             url: &str,
             job_type: &'static str,
             reg_type: &'static str,
+            is_removal: bool,
             claimed: Option<u64>,
             seq: u64,
             scoped: bool,
@@ -507,8 +611,7 @@ mod slots {
                             || !is_active(e.get()) =>
                     {
                         e.insert(JobStatus::pending(job_type, url));
-                        meta.owner = Some((seq, job_type));
-                        meta.owner_active = true;
+                        meta.set_owner(seq, job_type, true, is_removal);
                         if let Some(index) = replace_keys {
                             Self::record_replace_key(index, url, target);
                         }
@@ -516,8 +619,7 @@ mod slots {
                     Entry::Occupied(_) => meta.unowned.push((seq, job_type)),
                     Entry::Vacant(e) => {
                         let _status = e.insert(JobStatus::pending(job_type, url));
-                        meta.owner = Some((seq, job_type));
-                        meta.owner_active = true;
+                        meta.set_owner(seq, job_type, true, is_removal);
                         if let Some(index) = replace_keys {
                             Self::record_replace_key(index, url, target);
                         }
@@ -536,8 +638,7 @@ mod slots {
                     }
                 }
                 let _status = entry.insert(JobStatus::pending(job_type, url));
-                meta.owner = Some((seq, job_type));
-                meta.owner_active = true;
+                meta.set_owner(seq, job_type, true, is_removal);
                 if let Some(index) = replace_keys {
                     Self::record_replace_key(index, url, target);
                 }
@@ -551,73 +652,122 @@ mod slots {
             let entry = self.status.entry(target.to_string());
             let mut meta = self.urls.entry(target.to_string()).or_default();
             let cur = match &entry {
-                Entry::Occupied(e) => Some((meta.owner_seq().unwrap_or(0), e.get())),
+                Entry::Occupied(e) => Some((
+                    meta.owner_seq().unwrap_or(0),
+                    meta.owner_is_removal,
+                    e.get(),
+                )),
                 Entry::Vacant(_) => None,
             };
-            if can_write(cur, meta.max_ok, slot.seq) {
+            if can_write(
+                cur,
+                meta.max_ok_for(slot.is_removal),
+                slot.seq,
+                slot.is_removal,
+            ) {
                 meta.remove_unowned(slot.seq);
                 let _status = entry.insert(JobStatus::processing(job_type, url));
-                meta.owner = Some((slot.seq, job_type));
-                meta.owner_active = true;
+                meta.set_owner(slot.seq, job_type, true, slot.is_removal);
                 drop(meta);
                 drop(_status);
             }
         }
 
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "finishes one status key under the status and metadata locks"
+        )]
         fn finish_key(
             &self,
             key: &str,
             url: &str,
             job_type: &'static str,
-            seq: u64,
+            reg_type: &'static str,
+            slot: &InFlightSlot,
             result: Option<&Result<String, String>>,
             retire_only: bool,
         ) {
+            let (seq, is_removal) = (slot.seq, slot.is_removal);
             let entry = self.status.entry(key.to_string());
             let mut meta = self.urls.entry(key.to_string()).or_default();
-            let max_ok = meta.max_ok;
-            let mut status_absent = false;
-            match result {
+            let status_absent = match result {
                 Some(Ok(_)) => {
-                    meta.max_ok = max_ok.max(seq);
-                    match entry {
-                        Entry::Occupied(e) => {
-                            if can_clear(meta.owner, e.get(), job_type, seq, retire_only) {
-                                e.remove();
-                                meta.owner = None;
-                                meta.owner_active = false;
-                                status_absent = true;
-                            }
+                    meta.max_ok = meta.max_ok.max(seq);
+                    if is_removal {
+                        meta.removal_max_ok = meta.removal_max_ok.max(seq);
+                        if meta
+                            .deferred_removal_err
+                            .as_ref()
+                            .is_some_and(|(r_seq, _, _)| *r_seq <= meta.removal_max_ok)
+                        {
+                            meta.deferred_removal_err = None;
                         }
-                        Entry::Vacant(_) => {
-                            if !retire_only && meta.owner_seq() == Some(seq) {
-                                meta.owner = None;
-                                meta.owner_active = false;
-                            }
-                            status_absent = true;
-                        }
+                    }
+                    let clear = match &entry {
+                        Entry::Occupied(e) => can_clear(
+                            meta.owner,
+                            meta.owner_is_removal,
+                            e.get(),
+                            job_type,
+                            is_removal,
+                            seq,
+                            retire_only,
+                        ),
+                        Entry::Vacant(_) => !retire_only && meta.owner_seq() == Some(seq),
+                    };
+                    if clear {
+                        Self::clear_or_restore(
+                            entry,
+                            &mut meta,
+                            retire_only || job_type != reg_type,
+                        )
+                    } else {
+                        matches!(entry, Entry::Vacant(_))
                     }
                 }
                 Some(Err(error)) if !retire_only => {
                     let cur = match &entry {
-                        Entry::Occupied(e) => Some((meta.owner_seq().unwrap_or(0), e.get())),
+                        Entry::Occupied(e) => Some((
+                            meta.owner_seq().unwrap_or(0),
+                            meta.owner_is_removal,
+                            e.get(),
+                        )),
                         Entry::Vacant(_) => None,
                     };
-                    if can_write(cur, max_ok, seq) {
+                    let watermark = meta.max_ok_for(is_removal);
+                    if can_write(cur, watermark, seq, is_removal) {
                         let _status = entry.insert(JobStatus::failed(job_type, url, error.clone()));
-                        meta.owner = Some((seq, job_type));
-                        meta.owner_active = false;
+                        meta.set_owner(seq, job_type, false, is_removal);
+                        meta.deferred_removal_err = None;
                         meta.remove_unowned(seq);
                         drop(meta);
                         drop(_status);
                         return;
                     }
-                    status_absent = matches!(entry, Entry::Vacant(_));
+                    if is_removal
+                        && seq > watermark
+                        && matches!(
+                            &entry,
+                            Entry::Occupied(e)
+                                if is_active(e.get())
+                                    && !meta.owner_is_removal
+                                    && e.get().job_type != reg_type
+                        )
+                        && meta
+                            .deferred_removal_err
+                            .as_ref()
+                            .is_none_or(|(r_seq, _, _)| seq > *r_seq)
+                    {
+                        meta.deferred_removal_err = Some((
+                            seq,
+                            job_type,
+                            JobStatus::failed(job_type, url, error.clone()),
+                        ));
+                    }
+                    matches!(entry, Entry::Vacant(_))
                 }
-                _ => {
-                    status_absent = matches!(entry, Entry::Vacant(_));
-                }
-            }
+                _ => matches!(entry, Entry::Vacant(_)),
+            };
             meta.remove_unowned(seq);
             let empty = meta.is_empty();
             if empty && status_absent && key.starts_with(REPLACE_PREFIX) {
@@ -644,8 +794,7 @@ mod slots {
                                     && meta.get().owner_seq().unwrap_or(0) < seq =>
                             {
                                 e.remove();
-                                meta.get_mut().owner = None;
-                                meta.get_mut().owner_active = false;
+                                meta.get_mut().clear_owner();
                                 true
                             }
                             Entry::Occupied(_) => false,
@@ -669,6 +818,7 @@ mod slots {
             &self,
             url: &str,
             job_type: &'static str,
+            reg_type: &'static str,
             result: &Result<String, String>,
             slot: &mut InFlightSlot,
         ) {
@@ -677,13 +827,14 @@ mod slots {
                     url,
                     url,
                     job_type,
-                    slot.seq,
+                    reg_type,
+                    slot,
                     result.is_ok().then_some(result),
                     true,
                 );
-                self.finish_key(sk, url, job_type, slot.seq, Some(result), false);
+                self.finish_key(sk, url, job_type, reg_type, slot, Some(result), false);
             } else {
-                self.finish_key(url, url, job_type, slot.seq, Some(result), false);
+                self.finish_key(url, url, job_type, reg_type, slot, Some(result), false);
             }
             slot.armed = false;
             if slot.status_key.is_none() && result.is_ok() {
@@ -697,6 +848,7 @@ mod slots {
         pub key: String,
         pub seq: u64,
         pub status_key: Option<String>,
+        pub is_removal: bool,
         pub armed: bool,
     }
 
@@ -771,7 +923,7 @@ mod slots {
 /// of jobs kept behind it, unless the submission was refused.
 struct Claim<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
-    url: &'a str,
+    url: String,
     job_type: &'static str,
     seq: u64,
     held: bool,
@@ -785,9 +937,9 @@ impl<H: JobHost> Drop for Claim<'_, H> {
         }
         self.queue
             .track
-            .clear_claim(self.url, self.job_type, self.seq);
+            .clear_claim(&self.url, self.job_type, self.seq);
         if !self.refused {
-            self.queue.start_kept_turn(self.job_type, self.url);
+            self.queue.start_kept_turn(self.job_type, &self.url);
         }
     }
 }
@@ -901,57 +1053,88 @@ impl<H: JobHost> JobQueue<H> {
         (queue_depth, available_permits)
     }
 
+    fn make_claim(&self, job: &H::Job, seq: u64) -> Claim<'_, H> {
+        Claim {
+            queue: self,
+            url: job.key().to_string(),
+            job_type: job.job_type(),
+            seq,
+            held: false,
+            refused: false,
+        }
+    }
+
     /// Only the caller that holds the claim can prepare the job and pass it to
     /// [`Self::submit_claimed`].
     pub fn claim_if_idle(&self, job: &H::Job) -> Option<ClaimToken> {
         self.track
-            .claim(job.key(), job.job_type(), job.job_type())
+            .claim(job.key(), job.job_type(), job.job_type(), job.is_removal())
             .map(ClaimToken)
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
     /// A submission refused or dropped before it holds a slot owns no job, so
-    /// its claim goes with it (`submit_inner`'s hold on the entry).
-    pub async fn submit_claimed(&self, job: H::Job, claim: ClaimToken) -> Result<(), String> {
-        self.submit_inner(job, Some(claim.0), None).await
+    /// its claim goes with it, even if the returned future is dropped before its first poll.
+    pub fn submit_claimed(
+        &self,
+        job: H::Job,
+        claim: ClaimToken,
+    ) -> impl std::future::Future<Output = Result<(), String>> + '_ {
+        let claim = self.make_claim(&job, claim.0);
+        async move { self.submit_inner(job, Some(claim), None).await }
     }
 
     /// `Ok(false)` when a job of any type is in flight; the caller's next occasion submits again.
     pub async fn submit_unless_in_flight(&self, job: H::Job) -> Result<bool, String> {
-        let Some(seq) = self.track.claim_unless_in_flight(job.key(), job.job_type()) else {
+        let Some(seq) =
+            self.track
+                .claim_unless_in_flight(job.key(), job.job_type(), job.is_removal())
+        else {
             return Ok(false);
         };
-        self.submit_inner(job, Some(seq), None).await.map(|()| true)
+        let claim = self.make_claim(&job, seq);
+        self.submit_inner(job, Some(claim), None)
+            .await
+            .map(|()| true)
     }
 
     /// `Ok(false)` when a registration holds the URL; any other entry (another type's, or an ended
     /// job's) is taken.
     pub async fn submit_unless_registering(&self, job: H::Job) -> Result<bool, String> {
-        let Some(seq) = self
-            .track
-            .claim(job.key(), H::Job::REGISTRATION_TYPE, job.job_type())
-        else {
+        let Some(seq) = self.track.claim(
+            job.key(),
+            H::Job::REGISTRATION_TYPE,
+            job.job_type(),
+            job.is_removal(),
+        ) else {
             return Ok(false);
         };
-        self.submit_inner(job, Some(seq), None).await.map(|()| true)
+        let claim = self.make_claim(&job, seq);
+        self.submit_inner(job, Some(claim), None)
+            .await
+            .map(|()| true)
     }
 
     /// Returns `Ok(true)` when it submits from the same group it kept; non-removals share a group
     /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
-        if let Some(seq) = self
-            .track
-            .claim_unless_in_flight(&worker_url, job.job_type())
+        if let Some(seq) =
+            self.track
+                .claim_unless_in_flight(&worker_url, job.job_type(), job.is_removal())
         {
-            return self.submit_inner(job, Some(seq), None).await.map(|()| true);
+            let claim = self.make_claim(&job, seq);
+            return self
+                .submit_inner(job, Some(claim), None)
+                .await
+                .map(|()| true);
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
         Self::keep(&self.kept, &worker_url, job);
         let mut taken_seq = 0;
         let Some(next) = Self::take_next(&self.kept, &worker_url, |next| {
             self.track
-                .claim_unless_in_flight(&worker_url, next.job_type())
+                .claim_unless_in_flight(&worker_url, next.job_type(), next.is_removal())
                 .inspect(|&seq| taken_seq = seq)
                 .is_some()
         }) else {
@@ -964,9 +1147,10 @@ impl<H: JobHost> JobQueue<H> {
         } else {
             removal_asker.is_none()
         };
+        let claim = self.make_claim(&next, taken_seq);
         // Declared before the guard, so dropped after it: the job is put back first, then the
         // submission's claim goes and starts the kept jobs' turn.
-        let submission = pin!(self.submit_inner(next.clone(), Some(taken_seq), None));
+        let submission = pin!(self.submit_inner(next.clone(), Some(claim), None));
         let mut taken = Taken {
             queue: self,
             url: &worker_url,
@@ -1037,7 +1221,7 @@ impl<H: JobHost> JobQueue<H> {
         let mut seq = 0;
         while let Some(job) = Self::take_next(kept, worker_url, |next| {
             track
-                .claim_unless_in_flight(worker_url, next.job_type())
+                .claim_unless_in_flight(worker_url, next.job_type(), next.is_removal())
                 .inspect(|&s| seq = s)
                 .is_some()
         }) {
@@ -1046,6 +1230,7 @@ impl<H: JobHost> JobQueue<H> {
                     worker_url,
                     job.job_type(),
                     H::Job::REGISTRATION_TYPE,
+                    job.is_removal(),
                     Some(seq),
                     job.target_worker_id(),
                 )
@@ -1055,6 +1240,7 @@ impl<H: JobHost> JobQueue<H> {
                     key: worker_url.to_string(),
                     seq,
                     status_key: None,
+                    is_removal: job.is_removal(),
                     armed: true,
                 }
             };
@@ -1088,7 +1274,13 @@ impl<H: JobHost> JobQueue<H> {
             if result.is_err() {
                 host.failed_with_id(&job, own_id.as_ref());
             }
-            track.finish(worker_url, job_type, &result, &mut slot);
+            track.finish(
+                worker_url,
+                job_type,
+                H::Job::REGISTRATION_TYPE,
+                &result,
+                &mut slot,
+            );
             Self::log_completion(job_type, worker_url, &result);
             drop(slot);
             if let Some(id) = own_id {
@@ -1105,21 +1297,11 @@ impl<H: JobHost> JobQueue<H> {
     async fn submit_inner(
         &self,
         job: H::Job,
-        claimed: Option<u64>,
+        mut claim: Option<Claim<'_, H>>,
         waiter: Option<u64>,
     ) -> Result<(), String> {
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
-        // A plain submission builds no guard: built eagerly, it would drop at once and take another
-        // job's same-type entry with it.
-        let mut claim = claimed.map(|seq| Claim {
-            queue: self,
-            url: &worker_url,
-            job_type,
-            seq,
-            held: false,
-            refused: false,
-        });
         let Some(host) = self.host() else {
             if let Some(claim) = claim.as_mut() {
                 claim.refused = true;
@@ -1137,6 +1319,7 @@ impl<H: JobHost> JobQueue<H> {
             return Err("Job queue closed: its dispatcher stopped".to_string());
         };
 
+        let claimed = claim.as_ref().map(|c| c.seq);
         if let Some(claim) = claim.as_mut() {
             claim.held = true;
         }
@@ -1144,6 +1327,7 @@ impl<H: JobHost> JobQueue<H> {
             &worker_url,
             job_type,
             H::Job::REGISTRATION_TYPE,
+            job.is_removal(),
             claimed,
             job.target_worker_id(),
         );
@@ -1353,7 +1537,13 @@ impl<H: JobHost> JobQueue<H> {
                 if result.is_err() {
                     host.failed_with_id(&job, own_id.as_ref());
                 }
-                track.finish(&worker_url, job_type, &result, &mut slot);
+                track.finish(
+                    &worker_url,
+                    job_type,
+                    H::Job::REGISTRATION_TYPE,
+                    &result,
+                    &mut slot,
+                );
                 Self::log_completion(job_type, &worker_url, &result);
                 drop(slot);
                 if let Some(id) = own_id {
@@ -1365,7 +1555,13 @@ impl<H: JobHost> JobQueue<H> {
             None => {
                 let error_msg = format!("{} dropped", H::NAME);
                 let failed = Err(error_msg.clone());
-                track.finish(&worker_url, job_type, &failed, &mut slot);
+                track.finish(
+                    &worker_url,
+                    job_type,
+                    H::Job::REGISTRATION_TYPE,
+                    &failed,
+                    &mut slot,
+                );
                 drop(slot);
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(
@@ -1521,8 +1717,7 @@ impl<H: JobHost> JobQueue<H> {
             track.status.retain(|key, value| {
                 if Self::status_expired(value, now, STATUS_TTL) {
                     if let Entry::Occupied(mut meta) = track.urls.entry(key.clone()) {
-                        meta.get_mut().owner = None;
-                        meta.get_mut().owner_active = false;
+                        meta.get_mut().clear_owner();
                         if meta.get().is_empty() {
                             if key.starts_with(REPLACE_PREFIX) {
                                 track.prune_replace_key(&value.worker_url, key);

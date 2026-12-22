@@ -72,7 +72,15 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        StatusTrack::claim_in(status_map, &DashMap::new(), url, job_type, job_type, 1)
+        StatusTrack::claim_in(
+            status_map,
+            &DashMap::new(),
+            url,
+            job_type,
+            job_type,
+            job_type == "RemoveWorker",
+            1,
+        )
     }
 
     pub fn claim_unless_in_flight(
@@ -80,7 +88,14 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        StatusTrack::claim_unless_in_flight_in(status_map, &DashMap::new(), url, job_type, 1)
+        StatusTrack::claim_unless_in_flight_in(
+            status_map,
+            &DashMap::new(),
+            url,
+            job_type,
+            job_type == "RemoveWorker",
+            1,
+        )
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -142,6 +157,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             url,
             job_type,
             H::Job::REGISTRATION_TYPE,
+            job_type == "RemoveWorker",
             own_only.then_some(0),
             1,
             false,
