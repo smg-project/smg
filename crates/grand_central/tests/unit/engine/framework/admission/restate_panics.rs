@@ -41,7 +41,10 @@ use super::{
 use crate::{
     engine::{
         decision::Pair,
-        framework::admission::{booked::Measure, DeferredDrops, RequestTerms, NOT_READY},
+        framework::admission::{
+            booked::{Measure, Under},
+            DeferredDrops, RequestTerms, NOT_READY,
+        },
     },
     load::signals::SignalColumn,
     stages::cost_terms::{CostTerm, LoadField},
@@ -1850,8 +1853,7 @@ fn restate_live_load_panic_payload_drops_after_kept_unlocks_and_allows_reentrant
 }
 
 #[tokio::test]
-async fn withdrawal_panic_before_expiry_preserves_unexpired_deadline_for_first_post_expiry_refresh()
-{
+async fn withdrawal_panic_before_expiry_invalidates_immediately_and_parks_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
@@ -1920,18 +1922,28 @@ async fn withdrawal_panic_before_expiry_preserves_unexpired_deadline_for_first_p
     let t_before = t0 + MAX_AGE - Duration::from_secs(1);
     mask.store(PANIC_ROUTING_STATE, SeqCst);
     assert_eq!(admitted.reported(&withdrawn, &clock, t_before), 1);
-    mask.store(0, SeqCst);
 
-    // First post-expiry refresh must fire (not be parked to u64::MAX) and clear the stale verdict.
-    let t_after = t0 + MAX_AGE + Duration::from_secs(1);
-    assert_eq!(admitted.refresh(&clock, t_after), (false, 0));
+    assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
     let mut uses = Vec::new();
     admitted.uses(|u| uses.push((u.used, u.workers)));
     assert_eq!(
         uses,
         [(0.0, 0)],
-        "failed withdrawal before expiry must preserve unexpired deadline for post-expiry refresh"
+        "panicking withdrawal before expiry must invalidate report-dependent rule immediately"
     );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false)
+    );
+
+    mask.store(0, SeqCst);
+    let t_after = t0 + MAX_AGE + Duration::from_secs(1);
+    assert_eq!(admitted.refresh(&clock, t_after), (false, 0));
+    uses.clear();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(uses, [(0.0, 0)]);
     assert_eq!(
         admitted
             .verdicts(&limits, Some(-100))
@@ -4315,4 +4327,557 @@ async fn explicit_withdrawal_during_restate_panic_invalidates_report_running_win
     mask.store(0, SeqCst);
     monitor.stop().await;
     server.abort_all();
+}
+
+#[test]
+fn targeted_restate_recovery_publishes_earlier_deadline_before_raising_free() {
+    let setup = |book_before_expiry: bool| {
+        let held = SignalColumn::new("held", "tokens", 0, Some(100));
+        let mut admitted = Admitted::new(1);
+        admitted.name_signals(std::slice::from_ref(&held));
+        let rule = LoadLimitRule {
+            signals: Box::from([(held, 1.0)]),
+            ..queued_and_sent(5.0)
+        };
+        admitted.admit(
+            "batch",
+            (i32::MIN, -1),
+            vec![rule],
+            Hold {
+                enforce: true,
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        let admitted = Arc::new(admitted);
+        let limits = admitted.load_limits(0, MODEL).expect("batch");
+        let mask = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask));
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let ids = [worker_id(&*w0)];
+        let clock = Arc::new(DecisionClock::new());
+        let t0 = Instant::now();
+        let open0 = queued_snapshot(&[(0, 0)], t0);
+        admitted.staffed(&limits, 0, (&list, &ids, None), Some(&open0), &clock, t0);
+        assert!(limits.open());
+        if book_before_expiry {
+            assert!(limits.book(Part::default(), FIRST));
+        }
+
+        let t90 = t0 + Duration::from_millis(90);
+        let fresh90 = queued_snapshot(&[(0, 0)], t90);
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+        assert_eq!(admitted.reported(&fresh90, &clock, t90), 1);
+
+        let target = Target {
+            id: ids[0],
+            dp_rank: 0,
+            ..Target::default()
+        };
+        let t101 = t0 + Duration::from_millis(101);
+        assert_eq!(admitted.restated_of(&target, &clock, t101), (false, 1));
+        assert!(!limits.open());
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+        (admitted, limits, mask, clock, t0, target)
+    };
+
+    // Case 1: Room::arrives path while latch is still closed right after Since::restated raises free.
+    {
+        let arrives = |lim: &LoadLimits| {
+            let level = lim.hold().entries.level_of(-100);
+            lim.candidate(Under {
+                part: Part::default(),
+                level,
+            }) && lim.pass_first()
+        };
+        let (admitted, limits, mask, clock, t0, target) = setup(false);
+        mask.store(0, SeqCst);
+        let t189 = t0 + Duration::from_millis(189);
+        let t191 = t0 + Duration::from_millis(191);
+        let (go_tx, go_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_arrived = Arc::new(AtomicBool::new(false));
+        let saw_deadline = Arc::new(AtomicBool::new(false));
+        let latch_still_closed = Arc::new(AtomicBool::new(false));
+
+        let reader_admitted = Arc::clone(&admitted);
+        let reader_limits = Arc::clone(&limits);
+        let reader_clock = Arc::clone(&clock);
+        let reader_flag = Arc::clone(&reader_arrived);
+        let reader = std::thread::spawn(move || {
+            go_rx.recv().expect("start signal");
+            let _ = reader_admitted.refresh(&reader_clock, t191);
+            let arrived = arrives(&reader_limits);
+            reader_flag.store(arrived, SeqCst);
+            let _ = done_tx.send(());
+        });
+
+        let hook_admitted = Arc::clone(&admitted);
+        let hook_limits = Arc::clone(&limits);
+        let hook_clock = Arc::clone(&clock);
+        let hook_deadline = Arc::clone(&saw_deadline);
+        let hook_closed = Arc::clone(&latch_still_closed);
+        super::after_restated(move || {
+            let through = hook_admitted.valid_through.load(Acquire);
+            hook_deadline.store(
+                through != u64::MAX && hook_clock.micros(t191) > through,
+                SeqCst,
+            );
+            hook_closed.store(!hook_limits.open(), SeqCst);
+            go_tx.send(()).expect("wake reader");
+            let _ = done_rx.recv_timeout(Duration::from_millis(50));
+        });
+
+        assert_eq!(admitted.restated_of(&target, &clock, t189), (false, 0));
+        reader.join().expect("reader finished");
+
+        assert!(latch_still_closed.load(SeqCst));
+        assert!(
+            !reader_arrived.load(SeqCst),
+            "concurrent 191 ms Room::arrives must not admit against raised free before 190 ms expiry is published"
+        );
+        assert!(
+            saw_deadline.load(SeqCst),
+            "190 ms deadline must be published before Since::restated raises free"
+        );
+        assert!(!limits.open());
+        assert!(!arrives(&limits));
+    }
+
+    // Case 2: unbook_quiet reopens the latch right after Since::restated raises free.
+    {
+        let (admitted, limits, mask, clock, t0, target) = setup(true);
+        mask.store(0, SeqCst);
+        let t189 = t0 + Duration::from_millis(189);
+        let t191 = t0 + Duration::from_millis(191);
+        let (go_tx, go_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_saw_open = Arc::new(AtomicBool::new(false));
+        let unbook_reopened = Arc::new(AtomicBool::new(false));
+
+        let reader_admitted = Arc::clone(&admitted);
+        let reader_limits = Arc::clone(&limits);
+        let reader_clock = Arc::clone(&clock);
+        let reader_open = Arc::clone(&reader_saw_open);
+        let reader = std::thread::spawn(move || {
+            go_rx.recv().expect("start signal");
+            let _ = reader_admitted.refresh(&reader_clock, t191);
+            reader_open.store(reader_limits.open(), SeqCst);
+            let _ = done_tx.send(());
+        });
+
+        let hook_limits = Arc::clone(&limits);
+        let hook_reopened = Arc::clone(&unbook_reopened);
+        super::after_restated(move || {
+            assert!(hook_limits.unbook_quiet(FIRST));
+            hook_reopened.store(hook_limits.open(), SeqCst);
+            go_tx.send(()).expect("wake reader");
+            let _ = done_rx.recv_timeout(Duration::from_millis(50));
+        });
+
+        assert_eq!(admitted.restated_of(&target, &clock, t189), (false, 0));
+        reader.join().expect("reader finished");
+
+        assert!(unbook_reopened.load(SeqCst));
+        assert!(
+            !reader_saw_open.load(SeqCst),
+            "concurrent 191 ms refresh must not pass latch reopened by unbook_quiet before 190 ms expiry is published"
+        );
+        assert!(!limits.open());
+    }
+
+    // Case 3: panicking targeted restate restores valid_through to u64::MAX.
+    {
+        let (admitted, _limits, _mask, clock, t0, target) = setup(false);
+        let t189 = t0 + Duration::from_millis(189);
+        assert_eq!(admitted.restated_of(&target, &clock, t189), (false, 1));
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+    }
+}
+
+#[test]
+fn failed_replacement_raising_running_window_preserves_slow_rule_until_own_deadline() {
+    let fast = SignalColumn::new("fast", "tokens", 0, Some(2_000));
+    let slow = SignalColumn::new("slow", "tokens", 1, Some(60_000));
+    let cols = [fast.clone(), slow.clone()];
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(&cols);
+
+    let rule_fast = LoadLimitRule {
+        signals: Box::from([(fast, 1.0)]),
+        ..queued_and_sent(50.0)
+    };
+    let rule_slow = LoadLimitRule {
+        signals: Box::from([(slow, 1.0)]),
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..queued_and_sent(50.0)
+    };
+    admitted.admit("fast_adm", (i32::MIN, -1), vec![rule_fast], COUNT_ONLY, [0]);
+    admitted.admit("slow_adm", (i32::MIN, -1), vec![rule_slow], COUNT_ONLY, [1]);
+    let fast_lim = admitted.load_limits(0, MODEL).expect("fast_adm");
+    let slow_lim = admitted.load_limits(1, MODEL).expect("slow_adm");
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap_at = |window: i32, fast_v: f64, slow_v: f64, at: Instant| {
+        let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].max_running_requests = window;
+        report.loads[0].values = vec![
+            NamedValue {
+                name: "fast".into(),
+                unit: "tokens".into(),
+                value: fast_v,
+                age_ms: None,
+            },
+            NamedValue {
+                name: "slow".into(),
+                unit: "tokens".into(),
+                value: slow_v,
+                age_ms: None,
+            },
+        ];
+        LoadSnapshot::from_loads_for_test(vec![(url_of(0), report)])
+    };
+    let initial = snap_at(8, 10.0, 2.0, t0);
+    admitted.staffed(
+        &fast_lim,
+        0,
+        (&list, &ids, None),
+        Some(&initial),
+        &clock,
+        t0,
+    );
+    admitted.staffed(
+        &slow_lim,
+        0,
+        (&list, &ids, None),
+        Some(&initial),
+        &clock,
+        t0,
+    );
+    let uses_of = |a: &Admitted| {
+        let mut out = Vec::new();
+        a.uses(|u| out.push((u.used, u.ceiling, u.workers)));
+        out
+    };
+    assert_eq!(uses_of(&admitted), [(11.0, 50.0, 1), (3.0, 8.0, 1)]);
+
+    let t1 = t0 + Duration::from_secs(1);
+    let wider = snap_at(16, 4.0, 5.0, t1);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&wider, &clock, t1), 1);
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(3)),
+        (false, 1)
+    );
+    assert!(!fast_lim.open());
+    assert!(
+        slow_lim.open(),
+        "raising running window 8 -> 16 in a failed replacement must not close the 60s rule at 3s"
+    );
+    assert!(slow_lim.book(Part::default(), FIRST));
+    slow_lim.unbook(FIRST);
+    assert_eq!(uses_of(&admitted), [(0.0, 0.0, 0), (3.0, 8.0, 1)]);
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(30)),
+        (false, 0)
+    );
+    assert!(slow_lim.open());
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(61)),
+        (false, 1)
+    );
+    assert!(!slow_lim.open());
+    assert!(!slow_lim.book(Part::default(), FIRST));
+    assert_eq!(uses_of(&admitted), [(0.0, 0.0, 0), (0.0, 0.0, 0)]);
+}
+
+#[tokio::test]
+async fn explicit_withdrawal_during_restate_panic_applies_registration_window_ceiling() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let uses_of = |a: &Admitted| {
+        let mut out = Vec::new();
+        a.uses(|u| out.push((u.used, u.ceiling, u.workers)));
+        out
+    };
+
+    for reg_label in [Some("2"), None] {
+        let mask = Arc::new(AtomicU8::new(0));
+        let mut builder =
+            <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL)).dp_config(1, 2);
+        if let Some(label) = reg_label {
+            builder = builder.label("max_running_requests", label);
+        }
+        let worker = panicking_reads(Arc::new(builder.build()), Arc::clone(&mask));
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Aware),
+            3600,
+            false,
+            false,
+        ));
+
+        let mut initial_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        initial_report.sampled_at = Some(t0);
+        initial_report.loads[0].dp_rank = 1;
+        initial_report.loads[0].max_running_requests = 8;
+        initial_report.loads[0].values = vec![NamedValue {
+            name: "sig".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(worker.url().to_owned(), initial_report)],
+            |_| Some(Arc::clone(&worker)),
+        );
+
+        let mut feed = monitor.subscribe();
+        monitor.start_event_loop();
+        let withdrawn = loop {
+            let snap = feed.borrow_and_update().clone();
+            if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+                break snap;
+            }
+            feed.changed().await.expect("withdrawal published");
+        };
+
+        let sig = SignalColumn::new("sig", "tokens", 0, Some(100));
+        let mut admitted = Admitted::new(2);
+        admitted.name_signals(std::slice::from_ref(&sig));
+        let rule_window = LoadLimitRule {
+            capacity: Some(OwnLimit::RunningWindow),
+            rest: 100,
+            ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+        };
+        let rule_signal = LoadLimitRule {
+            signals: Box::from([(sig, 1.0)]),
+            ..load_limit(&[], 5.0, None)
+        };
+        admitted.admit(
+            "win_adm",
+            (i32::MIN, -1),
+            vec![rule_window],
+            COUNT_ONLY,
+            [0],
+        );
+        admitted.admit(
+            "sig_adm",
+            (i32::MIN, -1),
+            vec![rule_signal],
+            COUNT_ONLY,
+            [1],
+        );
+        let win_lim = admitted.load_limits(0, MODEL).expect("win_adm");
+        let sig_lim = admitted.load_limits(1, MODEL).expect("sig_adm");
+
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let ids = [worker_id(&*worker)];
+        let _guard1 = Placed::from(Arc::clone(&worker)).guard(None);
+
+        admitted.staffed(&win_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        admitted.staffed(&sig_lim, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+        assert_eq!(uses_of(&admitted), [(1.0, 8.0, 1), (0.0, 5.0, 1)]);
+
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+        assert_eq!(
+            admitted.reported(&withdrawn, &clock, t0 + Duration::from_millis(90)),
+            1
+        );
+
+        mask.store(0, SeqCst);
+        assert_eq!(
+            admitted.refresh(&clock, t0 + Duration::from_millis(101)),
+            (false, 0)
+        );
+        assert!(
+            win_lim.open(),
+            "failed withdrawal with registration label {reg_label:?} and 1 live guard must keep booking open"
+        );
+        assert!(
+            win_lim.book(Part::default(), FIRST),
+            "1 live guard under registration label {reg_label:?} must remain bookable after 101 ms refresh"
+        );
+        win_lim.unbook(FIRST);
+        assert_eq!(
+            admitted
+                .verdicts(&win_lim, Some(-100))
+                .overloaded(Role::Single, (ids[0], 1)),
+            Some(false)
+        );
+
+        if reg_label == Some("2") {
+            assert_eq!(uses_of(&admitted), [(1.0, 2.0, 1), (0.0, 0.0, 0)]);
+            let guard2 = Placed::from(Arc::clone(&worker)).guard(None);
+            admitted.sent(ids[0], 1, Part::default());
+            assert!(
+                !win_lim.open(),
+                "2/2 live guards must trip the tightened registration ceiling before sweep"
+            );
+            assert!(!win_lim.book(Part::default(), FIRST));
+            drop(guard2);
+            let target = Target {
+                id: ids[0],
+                dp_rank: 1,
+                ..Target::default()
+            };
+            assert_eq!(
+                admitted.restated_of(&target, &clock, t0 + Duration::from_millis(102)),
+                (false, 0)
+            );
+            assert!(win_lim.open());
+        } else {
+            assert_eq!(admitted.swept(&clock, t0 + Duration::from_millis(102)).1, 0);
+            assert!(win_lim.open());
+            let mut unbounded = false;
+            admitted.uses(|u| {
+                if u.admission == "win_adm" {
+                    unbounded = u.without_window == 1;
+                }
+            });
+            assert!(unbounded);
+        }
+
+        monitor.stop().await;
+    }
+
+    server.abort_all();
+}
+
+#[test]
+fn failed_publication_tightening_running_window_without_signal_deadline_enforces_new_ceiling() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap = |window: i32, at: Instant| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].max_running_requests = window;
+        LoadSnapshot::from_loads_for_test(vec![(url_of(0), report)])
+    };
+    let uses_of = |a: &Admitted| {
+        let mut out = Vec::new();
+        a.uses(|u| out.push((u.used, u.ceiling, u.workers)));
+        out
+    };
+
+    // Case A: 8 -> 4 with no aged signal rules (valid_through == u64::MAX).
+    {
+        let mask = Arc::new(AtomicU8::new(0));
+        let worker = panicking_worker(0, None, Arc::clone(&mask));
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let ids = [worker_id(&*worker)];
+        let mut admitted = Admitted::new(1);
+        let rule = LoadLimitRule {
+            capacity: Some(OwnLimit::RunningWindow),
+            rest: 100,
+            ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+        };
+        admitted.admit("win_adm", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+        let limits = admitted.load_limits(0, MODEL).expect("win_adm");
+        let _guards: Vec<_> = (0..4)
+            .map(|_| Placed::from(Arc::clone(&worker)).guard(None))
+            .collect();
+        let p0 = snap(8, t0);
+        admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+        assert!(limits.open());
+        assert_eq!(uses_of(&admitted), [(4.0, 8.0, 1)]);
+
+        let t1 = t0 + Duration::from_secs(1);
+        let p1 = snap(4, t1);
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+        assert_eq!(admitted.reported(&p1, &clock, t1), 1);
+        assert!(
+            !limits.open(),
+            "failed publication tightening 8 -> 4 with valid_through == u64::MAX must close 4/4 worker"
+        );
+        assert!(!limits.book(Part::default(), FIRST));
+        assert_eq!(uses_of(&admitted), [(4.0, 4.0, 1)]);
+    }
+
+    // Case B: 8 -> None falling back to registration label 1 with valid_through == u64::MAX.
+    {
+        let mask = Arc::new(AtomicU8::new(0));
+        let worker = panicking_worker(0, Some(1), Arc::clone(&mask));
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let ids = [worker_id(&*worker)];
+        let mut admitted = Admitted::new(1);
+        let rule = LoadLimitRule {
+            capacity: Some(OwnLimit::RunningWindow),
+            rest: 100,
+            ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+        };
+        admitted.admit("win_adm", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+        let limits = admitted.load_limits(0, MODEL).expect("win_adm");
+        let _guard = Placed::from(Arc::clone(&worker)).guard(None);
+        let p0 = snap(8, t0);
+        admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+        assert!(limits.open());
+
+        let t1 = t0 + Duration::from_secs(1);
+        let p1 = snap(0, t1);
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+        assert_eq!(admitted.reported(&p1, &clock, t1), 1);
+        assert!(
+            !limits.open(),
+            "failed publication clearing report window to None must enforce tighter registration label 1"
+        );
+        assert!(!limits.book(Part::default(), FIRST));
+        assert_eq!(uses_of(&admitted), [(1.0, 1.0, 1)]);
+    }
+
+    // Case C: None (unbounded) -> 4 with valid_through == u64::MAX.
+    {
+        let mask = Arc::new(AtomicU8::new(0));
+        let worker = panicking_worker(0, None, Arc::clone(&mask));
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let ids = [worker_id(&*worker)];
+        let mut admitted = Admitted::new(1);
+        let rule = LoadLimitRule {
+            capacity: Some(OwnLimit::RunningWindow),
+            rest: 100,
+            ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+        };
+        admitted.admit("win_adm", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+        let limits = admitted.load_limits(0, MODEL).expect("win_adm");
+        let _guards: Vec<_> = (0..4)
+            .map(|_| Placed::from(Arc::clone(&worker)).guard(None))
+            .collect();
+        let p0 = snap(0, t0);
+        admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+        assert!(limits.open());
+
+        let t1 = t0 + Duration::from_secs(1);
+        let p1 = snap(4, t1);
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+        assert_eq!(admitted.reported(&p1, &clock, t1), 1);
+        assert!(
+            !limits.open(),
+            "failed publication tightening unbounded window to 4 must close 4/4 worker"
+        );
+        assert!(!limits.book(Part::default(), FIRST));
+        assert_eq!(uses_of(&admitted), [(4.0, 4.0, 1)]);
+    }
 }
