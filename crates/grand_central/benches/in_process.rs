@@ -2711,7 +2711,9 @@ fn measure(
         ) || matches!(
             &profile.pick,
             PickSpec::Params(PickStage::Best(best)) if best.sample > 0
-        )
+        ) || (profile.filter.is_empty()
+            && profile.score.is_empty()
+            && profile.pick.name() == "best")
     }) || spec.needs().affinity;
     let check_list =
         spec.needs().loads && !one_pick && !draws && !admitted::refuses_before_pick(run);

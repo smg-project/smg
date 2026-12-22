@@ -382,14 +382,19 @@ class InProcess(unittest.TestCase):
                 self.assertIn(f"limit_mode={mode}", words)
 
     def test_composed_drawing_pickers_with_loads_do_not_require_warmup_conversion(self):
-        for profile, converted in [
-            ('{"score":["least-load"],"pick":"random"}', 0),
-            ('{"score":["least-load"],"pick":"passthrough"}', 0),
-            ('{"score":["least-load"],"pick":"round-robin"}', 0),
-            ('{"score":["least-load"],"pick":{"best":{"sample":4}}}', 0),
-            ('{"score":["least-load"],"pick":"best"}', 1),
+        for profile, extra, converted in [
+            ('{"score":["least-load"],"pick":"random"}', (), 0),
+            ('{"score":["least-load"],"pick":"passthrough"}', (), 0),
+            ('{"score":["least-load"],"pick":"round-robin"}', (), 0),
+            ('{"score":["least-load"],"pick":{"best":{"sample":4}}}', (), 0),
+            ('{"score":["least-load"],"pick":"best"}', (), 1),
+            (
+                '{"pick":"best"}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                0,
+            ),
         ]:
-            with self.subTest(profile=profile):
+            with self.subTest(profile=profile, extra=extra):
                 run = self.bench(
                     "--cell",
                     "composed",
@@ -397,6 +402,7 @@ class InProcess(unittest.TestCase):
                     "64",
                     "--profile",
                     profile,
+                    *extra,
                 )
                 self.assertEqual(run.returncode, 0, run.stderr)
                 words = run.stdout.split()

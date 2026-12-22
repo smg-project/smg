@@ -9215,7 +9215,7 @@ impl Engine {
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "one decision's inputs, and the host's two halves of a row, as decide_drawn takes them"
+        reason = "one decision's inputs, and the host's two halves of a row, as decide_drawn_with takes them"
     )]
     pub(crate) fn decide_claimed_with(
         &self,
@@ -9407,7 +9407,7 @@ impl Engine {
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "one shadow draw's inputs, as decide_drawn takes them"
+        reason = "one shadow draw's inputs, as decide_drawn_with takes them"
     )]
     pub(crate) fn shadow_drawn(
         &self,

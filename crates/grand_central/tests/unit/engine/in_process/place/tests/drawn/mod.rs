@@ -407,7 +407,10 @@ async fn a_draw_reads_the_loads_the_engines_task_keeps_without_converting() {
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list = pool(8);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::with_summary(
+        Arc::clone(&list),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     let reports: HashMap<_, _> = (0..8)
         .map(|at| {
             let queued = if at == 5 { 90_000 } else { 0 };

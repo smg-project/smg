@@ -349,8 +349,8 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             return Decision::again();
         }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw; `Engine::decide_drawn` asks no such test
-            // of its own.
+            // A request held to places is asked no draw; `Engine::decide_drawn_with` asks no such
+            // test of its own.
             if cx.places.is_none() {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
