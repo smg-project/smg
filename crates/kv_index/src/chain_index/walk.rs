@@ -4,14 +4,19 @@ impl ChainIndex {
     /// Scores every worker by how many leading blocks of the request it holds; with `early_exit`,
     /// scores 1 for each worker holding the first block.
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
+        let Some(first) = content_hashes.first() else {
+            return OverlapScores::default();
+        };
+        let Some(entry) = self.head_entry(first.0) else {
+            return OverlapScores::default();
+        };
         let mut out = OverlapScores::default();
-        self.score_into(
+        self.walk_from(
+            entry,
             content_hashes,
             |content| content.0,
             early_exit,
-            |worker, score| {
-                out.scores.insert(worker, score);
-            },
+            &mut Scored(&mut out.scores),
         );
         out
     }
@@ -237,6 +242,14 @@ impl ChainIndex {
 trait Holders {
     fn word(&mut self, index: usize, word: u64, score: u32);
     fn one(&mut self, worker: u32, score: u32);
+    #[inline(always)]
+    fn words(&mut self, alive: &[u64], score: u32) {
+        for (index, &word) in alive.iter().enumerate() {
+            if word != 0 {
+                self.word(index, word, score);
+            }
+        }
+    }
 }
 
 struct Each<F>(F);
@@ -257,15 +270,63 @@ impl<F: FnMut(u32, u32)> Holders for Each<F> {
     }
 }
 
+/// Pre-sizes `find_matches`'s score map for multi-holder coverage words to avoid repeated rehashes.
+struct Scored<'a>(&'a mut FxHashMap<u32, u32>);
+
+#[cold]
+#[inline(never)]
+fn reserve_words(scores: &mut FxHashMap<u32, u32>, first: u64, tail: &[u64]) {
+    let mut total = first.count_ones() as usize;
+    for &word in tail {
+        if word != 0 {
+            total += word.count_ones() as usize;
+        }
+    }
+    scores.reserve(total);
+}
+
+impl Holders for Scored<'_> {
+    #[inline(never)]
+    fn word(&mut self, index: usize, word: u64, score: u32) {
+        if !word.is_power_of_two() {
+            reserve_words(self.0, word, &[]);
+        }
+        Each(|worker, s| {
+            self.0.insert(worker, s);
+        })
+        .word(index, word, score);
+    }
+
+    #[inline]
+    fn one(&mut self, worker: u32, score: u32) {
+        self.0.insert(worker, score);
+    }
+
+    #[inline]
+    fn words(&mut self, alive: &[u64], score: u32) {
+        let mut index = 0usize;
+        let mut rest = alive;
+        while let Some((&word, tail)) = rest.split_first() {
+            rest = tail;
+            if word != 0 {
+                if !word.is_power_of_two() {
+                    reserve_words(self.0, word, tail);
+                }
+                Each(|worker, s| {
+                    self.0.insert(worker, s);
+                })
+                .word(index, word, score);
+            }
+            index += 1;
+        }
+    }
+}
+
 fn emit(alive: &[u64], score: u32, holders: &mut impl Holders) {
     if score == 0 {
         return;
     }
-    for (index, &word) in alive.iter().enumerate() {
-        if word != 0 {
-            holders.word(index, word, score);
-        }
-    }
+    holders.words(alive, score);
 }
 
 struct Group {

@@ -168,3 +168,96 @@ fn a_new_index_lays_out_no_slot_for_every_chunk_it_may_make() {
         "a new index asked the heap for {made} bytes"
     );
 }
+
+/// `find_matches` allocates its score map once across dense, multi-word, early-exit, and
+/// run-boundary-drop lookups while `score_into` and pre-sized `deepest_into` allocate nothing.
+#[test]
+fn a_lookup_sizes_its_score_map_once() {
+    const EVERY: [u64; 16] = [u64::MAX; 16];
+    let chain = blocks(0, 0, 88);
+    let request: Vec<ContentHash> = chain.iter().map(|block| block.content_hash).collect();
+
+    for holders in [1usize, 4, 20, 64, 512] {
+        let index = ChainIndex::with_max_workers(1024);
+        for w in 0..holders {
+            let worker = index.intern_worker(&format!("http://w{w}:8000")).unwrap();
+            index
+                .apply_stored(worker, &chain, None, &mut ChainBlockMap::new())
+                .unwrap();
+        }
+        let mut kept = Vec::with_capacity(holders);
+        let warm = index.find_matches(&request, false);
+        assert_eq!(warm.scores.len(), holders);
+        assert!(warm.scores.values().all(|&score| score == 88));
+        let map_calls = counted(|| drop(index.find_matches(&request, false))).0;
+        let early_calls = counted(|| drop(index.find_matches(&request, true))).0;
+        let report_calls = counted(|| {
+            index.score_into(&request, |content| content.0, false, |_, _| {});
+        })
+        .0;
+        let deepest_calls = counted(|| {
+            index.deepest_into(
+                &request,
+                |content| content.0,
+                &EVERY,
+                holders,
+                |under| under - 1,
+                &mut kept,
+            );
+        })
+        .0;
+        assert_eq!(
+            (map_calls, early_calls, report_calls, deepest_calls),
+            (1, 1, 0, 0),
+            "{holders} holders asked the heap (find_matches, early_exit, score_into, deepest_into)"
+        );
+    }
+
+    let split_words = ChainIndex::with_max_workers(1024);
+    let mut ids = Vec::with_capacity(74);
+    for w in 0..74 {
+        ids.push(
+            split_words
+                .intern_worker(&format!("http://w{w}:8000"))
+                .unwrap(),
+        );
+    }
+    for &w in &(0..10).chain(64..74).collect::<Vec<_>>() {
+        split_words
+            .apply_stored(ids[w], &chain, None, &mut ChainBlockMap::new())
+            .unwrap();
+    }
+    let split_res = split_words.find_matches(&request, false);
+    assert_eq!(split_res.scores.len(), 20);
+    for w in (0..10).chain(64..74) {
+        assert_eq!(split_res.scores.get(&ids[w]), Some(&88));
+    }
+    assert_eq!(
+        counted(|| drop(split_words.find_matches(&request, false))).0,
+        1
+    );
+    assert_eq!(counted(|| drop(split_words.find_matches(&[], false))).0, 0);
+    assert_eq!(
+        counted(|| drop(split_words.find_matches(&[ContentHash(0xBAD)], false))).0,
+        0
+    );
+
+    let forked = ChainIndex::with_max_workers(1024);
+    for w in 0..20 {
+        let worker = forked.intern_worker(&format!("http://p{w}:8000")).unwrap();
+        forked
+            .apply_stored(worker, &chain[..8], None, &mut ChainBlockMap::new())
+            .unwrap();
+    }
+    let deep = forked.intern_worker("http://deep:8000").unwrap();
+    forked
+        .apply_stored(deep, &chain[..16], None, &mut ChainBlockMap::new())
+        .unwrap();
+    let forked_res = forked.find_matches(&request[..16], false);
+    assert_eq!(forked_res.scores.len(), 21);
+    assert_eq!(forked_res.scores.get(&deep), Some(&16));
+    assert_eq!(
+        counted(|| drop(forked.find_matches(&request[..16], false))).0,
+        1
+    );
+}
