@@ -3599,6 +3599,8 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     )
     .with_request_timeout(REQUEST_TIMEOUT);
     let ctx = responses_context_with_deps(Endpoint::Chat, Mode::Regular, &deps, 0).await;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let response = route_responses(
         &ctx,
         responses_request(false),
@@ -3620,6 +3622,16 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     assert!(
         body.contains("\"code\":\"call_upstream_timeout\""),
         "the event names the timeout as the 504 does: {body}"
+    );
+    let rendered = recorder.handle().render();
+    let errors: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{rendered}");
+    assert!(
+        errors[0].contains(r#"endpoint="responses""#) && errors[0].ends_with(" 1"),
+        "{rendered}"
     );
 }
 

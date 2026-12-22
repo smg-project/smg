@@ -783,18 +783,19 @@ async fn chat_under_alias(
 }
 
 async fn assert_refused_before_dispatch(response: Response, seen: &Seen, code: &str) {
+    assert_chat_error(response, code).await;
+    assert!(prompt_sent(seen).is_none(), "{code} must precede dispatch");
+}
+
+async fn assert_chat_error(response: Response, code: &str) {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
     let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(
-        (
-            status,
-            payload["error"]["code"].as_str(),
-            prompt_sent(seen).is_some()
-        ),
-        (StatusCode::BAD_REQUEST, Some(code), false),
+        (status, payload["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some(code)),
         "{payload}"
     );
 }
@@ -1469,5 +1470,183 @@ async fn responses_counts_each_success_once_and_no_internal_chat_turns() {
             !rendered.contains("smg_router_request_errors_total{"),
             "{rendered}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_direct_lora_base_checks_the_original_thinking_type() {
+    use openai_protocol::chat::ThinkingType;
+
+    for (adapter, base) in [
+        ("direct-base/kimi-k3:adapter", "direct-base/kimi-k3"),
+        ("direct-base/glm-5.3:adapter", "direct-base/glm-5.3"),
+    ] {
+        ProviderProfile::register_model_aliases([(adapter, "direct-base/deepseek-v4-pro")]);
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new(base))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        ctx.worker_registry
+            .register(Arc::new(worker))
+            .expect("register SGLang");
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        let mut chat: ChatCompletionRequest = validated(json!({
+            "model":adapter, "messages":[{"role":"user","content":"hi"}], "thinking":{"type":"adaptive"}
+        })).await;
+        assert_eq!(
+            chat.thinking.as_ref().and_then(|t| t.r#type),
+            Some(ThinkingType::Enabled)
+        );
+        let normalized = lora::normalize_model(
+            &ctx.worker_registry,
+            false,
+            None,
+            &mut chat.model,
+            &mut chat.lora_path,
+        )
+        .expect("normalize")
+        .expect("adapter");
+        assert_eq!(normalized, base);
+        assert!(ctx.worker_registry.resolve_model_alias(base).is_none());
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let refusal = router
+            .chat_request_for_pipeline(&tenant, Arc::new(chat), base)
+            .expect_err("adaptive is unsupported");
+        assert_chat_error(refusal, "thinking_type_not_supported").await;
+    }
+}
+
+#[tokio::test]
+async fn older_glm_checks_effort_and_toggle_before_deepseek_rewrites() {
+    const ALIAS: &str = "older-glm/deepseek-v4-pro";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("older-glm/glm-5.2").with_alias(ALIAS),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (fields, code) in [
+        (
+            json!({"thinking":{"type":"adaptive"}}),
+            "thinking_type_not_supported",
+        ),
+        (
+            json!({"thinking":{"effort":"ultra"}}),
+            "reasoning_effort_not_allowed",
+        ),
+        (
+            json!({"reasoning_effort":"ultra"}),
+            "reasoning_effort_not_allowed",
+        ),
+    ] {
+        assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
+            .await;
+    }
+    assert_eq!(
+        chat_under_alias(&router, ALIAS, json!({"thinking":{"type":"disabled"}}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(prompt_sent(&seen).is_some());
+}
+
+#[tokio::test]
+async fn direct_k3_shadows_a_configured_k31_target_for_medium_effort() {
+    const BASE: &str = "priority-case/kimi-k3";
+    ProviderProfile::register_model_aliases([(BASE, "priority-case/kimi-k3.1-pro")]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(BASE)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let response = chat_under_alias(&router, BASE, json!({"thinking":{"effort":"medium"}})).await;
+    assert_refused_before_dispatch(response, &seen, "thinking_effort_invalid").await;
+}
+
+#[tokio::test]
+async fn a_shadowed_glm52_registration_does_not_remove_the_active_flash_contract() {
+    const FLASH: &str = "mixed-glm/glm-5.3-flash";
+    const OLDER: &str = "mixed-glm/glm-5.2";
+    const PROD: &str = "mixed-glm/prod";
+    ProviderProfile::register_model_aliases([(FLASH, PROD), (OLDER, PROD)]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(OLDER)).await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new(PROD).with_alias(FLASH).with_alias(OLDER),
+    )
+    .await;
+    assert_eq!(
+        ctx.worker_registry.resolve_model_alias(FLASH).as_deref(),
+        Some(PROD)
+    );
+    assert!(ctx.worker_registry.resolve_model_alias(OLDER).is_none());
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let response = chat_under_alias(
+        &router,
+        FLASH,
+        json!({"temperature":0.7,"top_p":0,"top_k":42}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let params = seen
+        .lock()
+        .expect("request")
+        .take()
+        .expect("dispatch")
+        .sampling_params
+        .expect("sampling");
+    assert_eq!(
+        (params.temperature, params.top_p, params.top_k),
+        (Some(0.7), Some(1.0), Some(1))
+    );
+    assert_eq!(
+        minimal_effort_prompts(&router, &seen, FLASH).await,
+        [[EFFORT_ID, LOW_ID]; 3].map(Vec::from)
+    );
+}
+
+#[tokio::test]
+async fn generic_live_alias_recovers_the_original_effort_and_thinking_override() {
+    const FAST: &str = "original-thinking/fast";
+    const OTHER: &str = "original-thinking/other";
+    ProviderProfile::register_model_aliases([
+        (FAST, "original-thinking/glm-5.3"),
+        (OTHER, "original-thinking/deepseek-v4-pro"),
+    ]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("original-thinking/qwen3")
+            .with_alias(FAST)
+            .with_alias(OTHER),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for alias in [FAST, OTHER] {
+        let chat: ChatCompletionRequest = validated(json!({"model":alias, "messages":[{"role":"user","content":"hi"}], "reasoning_effort":"minimal"})).await;
+        assert_eq!(chat.reasoning_effort.as_deref(), Some("low"));
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let (prepared, _, profile) = router
+            .chat_request_for_pipeline(&tenant, Arc::new(chat), alias)
+            .expect("prepared");
+        assert_eq!(profile, ProviderProfile::Generic);
+        assert_eq!(prepared.reasoning_effort.as_deref(), Some("minimal"));
+        assert!(prepared.chat_template_kwargs.is_none());
+        assert_eq!(prepared.template_thinking_for(profile), Some(false));
     }
 }

@@ -157,24 +157,23 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     if is_glm53_flash(&req.model) {
         validate_flash_sampling(req)?;
     }
-    if is_glm53(&req.model) {
-        validate_glm53_thinking(req)?;
-    } else {
-        validate_thinking_type(req, false)?;
-        validate_efforts(
-            req,
-            |effort| REASONING_EFFORTS.contains(&effort),
-            "none, minimal, low, medium, high, xhigh or max",
-        )?;
-    }
+    validate_thinking(req, is_glm53(&req.model))?;
     validate_tools(req)?;
     validate_content_parts(req)
 }
 
-pub(super) fn validate_glm53_thinking(
+pub(super) fn validate_thinking(
     req: &ChatCompletionRequest,
+    glm53: bool,
 ) -> Result<(), validator::ValidationError> {
-    validate_thinking_type(req, true)?;
+    validate_thinking_type(req, glm53)?;
+    if !glm53 {
+        return validate_efforts(
+            req,
+            |effort| REASONING_EFFORTS.contains(&effort),
+            "none, minimal, low, medium, high, xhigh or max",
+        );
+    }
     validate_thinking_enabled(req)?;
     validate_efforts(
         req,

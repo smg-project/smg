@@ -218,6 +218,7 @@ impl ChatRequestBuildingStage {
             assignment,
             ctx.state.alias_wire,
         );
+        spec.from_responses = ctx.input.message_index_map.is_some();
         spec.unbilled_prompt_tokens = unbilled_prompt_tokens;
         spec.image_tokens = image_tokens;
         spec.stop_rest.clone_from(&ctx.state.response.stop_rest);

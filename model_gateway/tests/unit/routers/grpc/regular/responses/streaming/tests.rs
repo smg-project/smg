@@ -2680,8 +2680,21 @@ fn later_turn_refusal_persists_failed_record_and_emits_terminal_and_metric() {
                     );
                 }
                 expected_metric += 1.0;
+                let rendered = handle.render();
+                let errors: Vec<_> = rendered
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("smg_router_request_errors_total{")
+                            && line.contains(&format!("model=\"{model}\""))
+                    })
+                    .collect();
+                assert_eq!(errors.len(), 1, "{model}: {rendered}");
+                assert!(
+                    errors[0].contains(r#"endpoint="responses""#) && errors[0].ends_with(" 1"),
+                    "{model}: {rendered}"
+                );
                 assert_eq!(
-                    failure_metric_sum(&handle.render()),
+                    failure_metric_sum(&rendered),
                     expected_metric,
                     "{model}: stream failure metric must increment"
                 );

@@ -210,3 +210,30 @@ async fn flash_sampling_is_not_reapplied_by_either_non_flash_http_route() {
         assert_eq!(body["top_k"], 42);
     }
 }
+
+#[tokio::test]
+async fn neither_http_route_grants_medium_to_a_direct_k3_with_an_inactive_k31_alias() {
+    const BASE: &str = "direct-http/kimi-k3";
+    ProviderProfile::register_model_aliases([(BASE, "direct-http/kimi-k3.1-pro")]);
+    let (single, pair, recorded) = http_workers(BASE, "direct-http/unused").await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let routes: [&dyn RouterTrait; 2] = [&single, &pair];
+    for router in routes {
+        let response = send(
+            router,
+            &tenant,
+            BASE,
+            json!({"thinking":{"effort":"medium"}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error");
+        let body: Value = serde_json::from_slice(&bytes).expect("error");
+        assert_eq!(body["error"]["code"], "thinking_effort_invalid");
+    }
+    assert!(recorded
+        .iter()
+        .all(|log| log.lock().expect("requests").is_empty()));
+}

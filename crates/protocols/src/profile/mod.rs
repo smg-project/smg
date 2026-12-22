@@ -295,7 +295,12 @@ fn served_series(model: &str, family: fn(&str) -> bool, matches: fn(&str) -> boo
     if names.is_empty() || !names.iter().all(|name| family(name)) {
         return None;
     }
-    Some(names.iter().all(|name| matches(name)))
+    let first = matches(names.first()?);
+    names
+        .iter()
+        .skip(1)
+        .all(|name| matches(name) == first)
+        .then_some(first)
 }
 
 /// Provider dialect for a request, selected from the model id.
@@ -429,11 +434,11 @@ impl ProviderProfile {
         effort
     }
 
-    /// Recheck `tool_choice`. DeepSeek projects the thinking switch and maps efforts. Kimi and
-    /// MiniMax default to reporting usage on streams. K3 checks sampling, `n`, thinking and
-    /// strict tools on the original inputs; K3.1 also accepts `medium`. GLM-5.3 fills sampling
-    /// defaults, checks thinking and maps efforts; Flash also applies `do_sample` and zero
-    /// `top_p` overrides and checks effective sampling. Stripped tools cannot be recovered.
+    /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
+    /// sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
+    /// K3 checks sampling, `n`, thinking and strict tools. GLM checks thinking and fills
+    /// documented defaults; GLM-5.3 maps efforts and Flash applies `do_sample` and zero
+    /// `top_p` overrides. Stripped message extensions cannot be recovered.
     pub fn prepare_resolved_chat(
         self,
         req: &mut ChatCompletionRequest,
@@ -447,11 +452,12 @@ impl ProviderProfile {
             && self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
         let k3 =
             self == Self::Kimi && self.is_resolved_series(requested, canonical, kimi::is_k3_name);
+        let routed = canonical.is_some() || req.lora_path.is_some();
         if let Some(original) = req.profile_rewrites.take() {
             if !flash {
                 original.restore_sampling(req, k3)?;
             }
-            if canonical.is_some() {
+            if routed || k3 || self == Self::Zai {
                 original.restore_thinking(req);
             }
         }
@@ -459,7 +465,7 @@ impl ProviderProfile {
             default_stream_usage(req);
         }
         match self {
-            Self::DeepSeek if canonical.is_some() => {
+            Self::DeepSeek if routed => {
                 deepseek::normalize_thinking(req);
                 deepseek::validate_chat(req)
             }
@@ -476,12 +482,12 @@ impl ProviderProfile {
                 {
                     zai::apply_sampling_defaults(req);
                 }
+                if flash {
+                    zai::apply_flash_sampling(req);
+                    zai::validate_flash_sampling(req)?;
+                }
+                zai::validate_thinking(req, glm53)?;
                 if glm53 {
-                    if flash {
-                        zai::apply_flash_sampling(req);
-                        zai::validate_flash_sampling(req)?;
-                    }
-                    zai::validate_glm53_thinking(req)?;
                     zai::map_glm53_efforts(req);
                 }
                 Ok(())
@@ -502,15 +508,20 @@ impl ProviderProfile {
         canonical: Option<&str>,
         matches: fn(&str) -> bool,
     ) -> bool {
-        let Some(served) = canonical else {
-            return served_under(requested, matches);
-        };
         // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
         // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
         let family = match self {
             Self::Kimi => kimi::is_k3_name,
             Self::Zai => zai::is_versioned_glm_name,
             _ => return false,
+        };
+        let Some(served) = canonical else {
+            // A directly served checkpoint shadows a configured alias of that same name.
+            return if family(requested) {
+                matches(requested)
+            } else {
+                served_under(requested, matches)
+            };
         };
         served_series(served, family, matches)
             .unwrap_or_else(|| Self::from_model_segments(requested) == self && matches(requested))

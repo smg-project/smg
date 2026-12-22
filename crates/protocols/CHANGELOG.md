@@ -74,8 +74,11 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   restore sampling values replaced by Flash and check them before dispatch; in particular,
   `top_p: 0` is not a valid non-Flash sampling value. K3 rules also apply when an opaque
   target's registered vendor names all identify K3. DeepSeek uses the same thinking toggle
-  precedence on a card alias as on the model itself. GLM-5.3 and K3 discard DeepSeek's synthesized thinking switch
-  but keep client overrides. Kimi and MiniMax streams include usage unless the client opts out.
+  precedence on a card alias as on the model itself. Live aliases of any provider recover
+  thinking inputs replaced at ingress, including an effort mapped by a different vendor.
+  The resolved target checks these values, including after LoRA base selection. GLM-4.6,
+  GLM-4.7 and GLM-5.x apply their documented sampling defaults. Kimi and MiniMax streams
+  include usage unless the client opts out.
   The fourth formats a validation error as `ValidatedJson` does.
 - `ChatCompletionRequest.profile_rewrites` keeps values changed at ingress so a worker card
   resolving to a different contract does not validate the rewritten values as client input.

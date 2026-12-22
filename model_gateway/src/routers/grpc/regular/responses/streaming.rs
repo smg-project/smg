@@ -51,7 +51,7 @@ use super::{
 };
 use crate::{
     middleware::{ReportedRefusal, RequestStarted},
-    observability::metrics::Metrics,
+    observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::{
             mcp_utils::DEFAULT_MAX_ITERATIONS,
@@ -983,6 +983,13 @@ async fn execute_tool_loop_streaming_internal(
                     reject_before_start(startup, response, is_background).await,
                 ));
             }
+            // The outer route already returned 200. A refused follow-up has no stream
+            // source of its own to account for this error.
+            ctx.pipeline.record_error(
+                Some(metrics_labels::ENDPOINT_RESPONSES),
+                &params.model_id,
+                &response,
+            );
             if response.extensions().get::<ReportedRefusal>().is_some() {
                 debug!(
                     "Streaming tool loop error: Pipeline execution failed with status {}",
