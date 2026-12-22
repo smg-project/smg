@@ -4058,7 +4058,8 @@ mod tests {
                 let got = apply_kimi_k3_xtml(&wide, &p).unwrap();
                 let hits = take_small_scan_hits();
                 assert_eq!(got, expected, "unread={unread} prefix_first={prefix_first}");
-                // Only the inner 2-key tool_call/function maps scan; outer wide messages hash.
+                // Instrumented lookups only: the inner 2-key tool_call/function maps scan,
+                // while outer wide messages hash (`developer_messages_as_system` is uncounted).
                 assert_eq!(hits, 6, "unread={unread} prefix_first={prefix_first}");
             }
         }
