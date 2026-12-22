@@ -6,7 +6,10 @@ use minijinja::{
 };
 use serde_json::json;
 
-use super::{lower::materialize_indexed_slices, *};
+use super::{
+    lower::{materialize_indexed_slices, with_slice_lowering_disabled},
+    *,
+};
 
 fn assert_parses(name: &str, tmpl: &str) {
     assert!(
@@ -19,27 +22,19 @@ fn render_with(
     template: &str,
     messages: &[serde_json::Value],
     lower: bool,
-) -> Result<String, (ErrorKind, String)> {
-    let source = if lower {
-        materialize_indexed_slices(template).into_owned()
+) -> Result<String, String> {
+    let build = || ChatTemplateState::new(Some(template.to_owned()));
+    let state = if lower {
+        build()
     } else {
-        template.to_owned()
-    };
-    let mut env = Environment::new();
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    env.set_formatter(python_formatter);
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-    env.add_template("chat", &source)
-        .map_err(|e| (e.kind(), e.to_string()))?;
-    let msgs: Vec<Value> = messages.iter().map(json_to_value).collect();
-    env.get_template("chat")
-        .map_err(|e| (e.kind(), e.to_string()))?
-        .render(minijinja::context!(messages => msgs))
-        .map_err(|e| (e.kind(), e.to_string()))
+        with_slice_lowering_disabled(build)
+    }
+    .map_err(|e| e.to_string())?;
+    state
+        .apply(messages, ChatTemplateParams::default())
+        .map_err(|e| e.to_string())
 }
 
-/// Checks 34 slice look-alike templates against un-lowered rendering (bytes and errors).
 #[test]
 fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     let msgs = vec![
@@ -82,11 +77,16 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("28_undefined_bound", "{%- set v = messages[undef_b:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("29_single_pass_only", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", false),
         ("30_reassigned_in_macro", "{%- macro f() -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endmacro -%}{{ f() }}", false),
-        // --- Valid rewrites (31..=36) ---
-        ("31_valid_tail_slice_len_before_after", "{%- set v = messages[1:] -%}{{ v | length }}|{%- for i in range(v | length) -%}{{ v[i]['role'] }},{%- endfor -%}|{{ v | length }}", true),
-        ("32_valid_bounded_slice", "{%- set v = messages[1:4] -%}{%- for i in range(v | length) -%}{{ v[i]['content'] }}{%- endfor -%}", true),
-        ("33_valid_spaced_slice", "{%- set v = messages [ 1 : ] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
-        ("34_valid_conditional_alias", "{%- set v = messages -%}{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v[-1]['content'] }}|{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
+        ("31_debug_direct_call", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ debug() }}", false),
+        ("32_debug_aliased_call", "{%- set v = messages[1:] -%}{%- set f = debug -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ f() }}", false),
+        ("33_debug_as_macro_arg", "{%- macro m(fn) -%}{{ fn() }}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ m(debug) }}", false),
+        ("34_debug_in_for_iter", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- for x in debug -%}{{ x }}{%- endfor -%}", false),
+        ("35_debug_rebound", "{%- set debug = 1 -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        // --- Valid rewrites ---
+        ("36_valid_tail_slice_len_before_after", "{%- set v = messages[1:] -%}{{ v | length }}|{%- for i in range(v | length) -%}{{ v[i]['role'] }},{%- endfor -%}|{{ v | length }}", true),
+        ("37_valid_bounded_slice", "{%- set v = messages[1:4] -%}{%- for i in range(v | length) -%}{{ v[i]['content'] }}{%- endfor -%}", true),
+        ("38_valid_spaced_slice", "{%- set v = messages [ 1 : ] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
+        ("39_valid_conditional_alias", "{%- set v = messages -%}{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v[-1]['content'] }}|{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
     ];
 
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
@@ -107,10 +107,9 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
             untouched_ok += 1;
         }
     }
-    assert_eq!((rewritten_ok, untouched_ok), (4, 30));
+    assert_eq!((rewritten_ok, untouched_ok), (4, 35));
 }
 
-/// Differential over 10,000 generated slice-construct templates against un-lowered rendering.
 #[test]
 fn generated_slice_templates_10k_match_unlowered() {
     let msgs = vec![
@@ -159,7 +158,7 @@ fn generated_slice_templates_10k_match_unlowered() {
                 "{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}|{%- for m in v -%}{{ m }}{%- endfor -%}",
             ),
         }
-        match next() % 9 {
+        match next() % 11 {
             0 => {}
             1 => buf.push_str("|{{ v is sequence }}"),
             2 => buf.push_str("|{{ v is iterable }}"),
@@ -168,9 +167,11 @@ fn generated_slice_templates_10k_match_unlowered() {
             5 => buf.push_str("|{{ v == [] }}"),
             6 => buf.push_str("|{{ v | length }}"),
             7 => buf.push_str("|{{ v[-1] }}"),
-            _ => buf.push_str("|{{ v | tojson }}"),
+            8 => buf.push_str("|{{ v | tojson }}"),
+            9 => buf.push_str("|{{ debug() }}"),
+            _ => buf.push_str("{%- set dbg = debug -%}|{{ dbg() }}"),
         }
-        assert_parses("slice_gen", &buf);
+        assert_parses(&format!("slice_gen#{i}"), &buf);
         if matches!(materialize_indexed_slices(&buf), Cow::Owned(_)) {
             rewritten += 1;
         }
@@ -183,7 +184,6 @@ fn generated_slice_templates_10k_match_unlowered() {
     assert!(rewritten > 300, "expected slice rewrites, got {rewritten}");
 }
 
-/// Checks parse-error parity and `rendered_prefill_opens_think_block` verdicts.
 #[test]
 fn parse_errors_and_think_block_probes_match_unlowered() {
     for bad in [
@@ -191,37 +191,35 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
         "{% for i in range(messages | length) %}",
         "{{ unclosed",
     ] {
-        assert!(matches!(materialize_indexed_slices(bad), Cow::Borrowed(_)));
+        assert!(
+            matches!(materialize_indexed_slices(bad), Cow::Borrowed(_)),
+            "parse-error template must stay untouched: {bad}"
+        );
         let got = build_environment(bad.to_owned()).unwrap_err().to_string();
-        let mut raw = Environment::new();
-        raw.set_trim_blocks(true);
-        raw.set_lstrip_blocks(true);
-        let want = raw
-            .add_template_owned("chat".to_owned(), bad.to_owned())
-            .map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))
+        let want = with_slice_lowering_disabled(|| build_environment(bad.to_owned()))
             .unwrap_err()
             .to_string();
-        assert_eq!(got, want);
+        assert_eq!(got, want, "parse-error message mismatch on: {bad}");
     }
 
-    let minimax_m2 = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}\
+    let think_concat = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}\
         {%- if add_generation_prompt -%}{{ '<think>' ~ '\n' }}{%- endif -%}";
-    let ernie = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}<think>\n";
+    let think_literal = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}<think>\n";
     let plain = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
     for (name, tmpl) in [
-        ("minimax_m2", minimax_m2),
-        ("ernie", ernie),
+        ("think_concat", think_concat),
+        ("think_literal", think_literal),
         ("plain", plain),
     ] {
         assert_parses(name, tmpl);
     }
     assert!(
-        ChatTemplateState::new(Some(minimax_m2.to_owned()))
+        ChatTemplateState::new(Some(think_concat.to_owned()))
             .unwrap()
             .prefill_opens_think_block
     );
     assert!(
-        ChatTemplateState::new(Some(ernie.to_owned()))
+        ChatTemplateState::new(Some(think_literal.to_owned()))
             .unwrap()
             .prefill_opens_think_block
     );
@@ -231,21 +229,174 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
             .prefill_opens_think_block
     );
 
-    let both = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ '[' ~ v[i]['role'] ~ ']' }}{%- endfor -%}";
+    let both = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ '<ctl>' ~ '[' ~ v[i]['role'] ~ ']' }}{%- endfor -%}";
     assert_parses("emit_split_and_slice_lower", both);
-    let state = ChatTemplateState::new(Some(both.to_owned())).unwrap();
+    let mut state = ChatTemplateState::new(Some(both.to_owned())).unwrap();
+    let src_new = state
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(
+        src_new.contains("__smg_cat") && src_new.contains("(messages[1:] | list)"),
+        "ChatTemplateState::new must apply both emit_split and slice lowering: {src_new}"
+    );
+
     let msgs = vec![
         json!({"role": "system", "content": "s"}),
         json!({"role": "user", "content": "u"}),
         json!({"role": "assistant", "content": "a"}),
     ];
     let got = state.apply(&msgs, ChatTemplateParams::default()).unwrap();
-    assert_eq!(got, "[user][assistant]");
+    assert_eq!(got, "<ctl>[user]<ctl>[assistant]");
+
+    let specs = [crate::native::Added::plain("<ctl>".to_owned(), 1)];
+    let controls = AddedTokens::build(&specs).unwrap().unwrap();
+    state.mark_controls(&controls).unwrap();
+    let src_marked = state
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(
+        src_marked.contains("__smg_cat") && src_marked.contains("(messages[1:] | list)"),
+        "mark_controls must keep both emit_split and slice lowering: {src_marked}"
+    );
+    let mut unlowered_state =
+        with_slice_lowering_disabled(|| ChatTemplateState::new(Some(both.to_owned())).unwrap());
+    with_slice_lowering_disabled(|| unlowered_state.mark_controls(&controls).unwrap());
+    assert_eq!(
+        state.apply(&msgs, ChatTemplateParams::default()).unwrap(),
+        unlowered_state
+            .apply(&msgs, ChatTemplateParams::default())
+            .unwrap()
+    );
+
+    state.set(both.to_owned()).unwrap();
+    let src_set = state
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(
+        src_set.contains("__smg_cat") && src_set.contains("(messages[1:] | list)"),
+        "ChatTemplateState::set must apply both emit_split and slice lowering: {src_set}"
+    );
+
+    let proc_env = build_environment(both.to_owned()).unwrap();
+    let src_proc = proc_env.get_template("chat").unwrap().source().to_owned();
+    assert!(
+        src_proc.contains("__smg_cat") && src_proc.contains("(messages[1:] | list)"),
+        "build_environment must apply both emit_split and slice lowering: {src_proc}"
+    );
 }
 
-/// Regression pins for all four proof holes and every AST Stmt/Expr kind.
 #[test]
-fn all_four_proof_holes_and_every_ast_kind_fail_closed() {
+fn vendored_minimax_m2_and_three_loop_template_rewrite_and_match_unlowered() {
+    let minimax_tmpl = include_str!("../../../tests/fixtures/minimax_m2/chat_template.jinja");
+    assert_parses("minimax_m2_fixture", minimax_tmpl);
+
+    let state = ChatTemplateState::new(Some(minimax_tmpl.to_owned())).unwrap();
+    let compiled = state
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(
+        compiled.contains("__smg_cat") && compiled.contains("(messages[1:] | list)"),
+        "minimax_m2 fixture must apply both emit_split and slice lowering"
+    );
+
+    let tool_conv = vec![
+        json!({"role": "system", "content": "You are helpful."}),
+        json!({"role": "user", "content": "Look up two items."}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_a", "arguments": {"x": 1}}},
+                {"id": "c2", "type": "function", "function": {"name": "get_b", "arguments": {"y": 2}}}
+            ]
+        }),
+        json!({"role": "tool", "content": "res_a"}),
+        json!({"role": "tool", "content": [{"type": "text", "text": "res_b"}]}),
+        json!({"role": "assistant", "content": "Done."}),
+        json!({"role": "user", "content": "Thanks"}),
+    ];
+    let unlowered = with_slice_lowering_disabled(|| {
+        ChatTemplateState::new(Some(minimax_tmpl.to_owned())).unwrap()
+    });
+    for add_gen in [false, true] {
+        let mk = || ChatTemplateParams {
+            add_generation_prompt: add_gen,
+            ..Default::default()
+        };
+        let got = state.apply(&tool_conv, mk()).unwrap();
+        let want = unlowered.apply(&tool_conv, mk()).unwrap();
+        assert_eq!(got, want, "minimax_m2 parity mismatch add_gen={add_gen}");
+        assert!(
+            got.contains("<response>res_a") && got.contains("res_b"),
+            "minimax_m2 tool branch must execute: {got}"
+        );
+    }
+
+    // Multi-loop pattern (pre-scan + tool-scan + continuation-scan over one messages[1:] slice).
+    let three_loop = "\
+        {%- if messages[0]['role'] == 'system' -%}\
+            {%- set loop_messages = messages[1:] -%}\
+        {%- else -%}\
+            {%- set loop_messages = messages -%}\
+        {%- endif -%}\
+        {%- set ns = namespace(last_user=-1) -%}\
+        {%- for i in range(loop_messages | length) -%}\
+            {%- if loop_messages[i]['role'] == 'user' -%}{%- set ns.last_user = i -%}{%- endif -%}\
+        {%- endfor -%}\
+        {%- for k in range(loop_messages | length) -%}\
+            {%- if loop_messages[k]['role'] == 'tool' -%}T{{ k }}:{{ loop_messages[k - 1]['role'] }};{%- endif -%}\
+        {%- endfor -%}\
+        {%- for j in range(loop_messages | length) -%}\
+            [{{ j }}:{{ loop_messages[j]['role'] }}:{{ j == ns.last_user }}]\
+        {%- endfor -%}";
+    assert_parses("three_loop_gemma_shape", three_loop);
+    let st3 = ChatTemplateState::new(Some(three_loop.to_owned())).unwrap();
+    let src3 = st3
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(
+        src3.contains("(messages[1:] | list)"),
+        "three-loop template must materialize messages[1:]: {src3}"
+    );
+    let st3_off = with_slice_lowering_disabled(|| {
+        ChatTemplateState::new(Some(three_loop.to_owned())).unwrap()
+    });
+    assert_eq!(
+        st3.apply(&tool_conv, ChatTemplateParams::default())
+            .unwrap(),
+        st3_off
+            .apply(&tool_conv, ChatTemplateParams::default())
+            .unwrap()
+    );
+}
+
+#[test]
+fn ast_kinds_and_binding_targets_fail_closed() {
     let msgs = vec![
         json!({"role": "system", "content": "sys"}),
         json!({"role": "user", "content": "u1"}),
@@ -254,41 +405,46 @@ fn all_four_proof_holes_and_every_ast_kind_fail_closed() {
 
     let prefix = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
     let cases: &[(&str, String, bool)] = &[
-        // --- Second-party proof holes 1..4 (all 7 reproducers) ---
-        ("hole1_stmt_block", format!("{prefix}{{% block b %}}|{{{{ v is sequence }}}}|{{{{ v }}}}{{% endblock %}}"), false),
-        ("hole2_callblock_defaults", format!("{{%- macro m() -%}}{{{{ caller() }}}}{{%- endmacro -%}}{prefix}{{%- call(x=v) m() -%}}|{{{{ x is sequence }}}}{{%- endcall -%}}"), false),
-        ("hole3a_include_expr", format!("{prefix}{{% include ('t_' ~ (v is sequence)) %}}"), false),
-        ("hole3b_extends_expr", format!("{prefix}{{% extends ('t_' ~ (v is sequence)) %}}"), false),
-        ("hole3c_import_expr", format!("{prefix}{{% import ('t_' ~ (v is sequence)) as m %}}"), false),
-        ("hole3d_from_import_expr", format!("{prefix}{{% from ('t_' ~ (v is sequence)) import f %}}"), false),
-        ("hole4a_set_tuple_unpack", "{%- set a, messages = 1, 'abcdef' -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}".to_owned(), false),
-        ("hole4b_set_nested_tuple", "{%- set a, (b, messages) = 1, (2, 'abcdef') -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}".to_owned(), false),
-        // --- All remaining disqualifying Stmt kinds ---
+        // --- Unsupported Stmt kinds and tuple rebindings ---
+        ("stmt_block", format!("{prefix}{{% block b %}}|{{{{ v is sequence }}}}|{{{{ v }}}}{{% endblock %}}"), false),
+        ("stmt_callblock_defaults", format!("{{%- macro m() -%}}{{{{ caller() }}}}{{%- endmacro -%}}{prefix}{{%- call(x=v) m() -%}}|{{{{ x is sequence }}}}{{%- endcall -%}}"), false),
+        ("stmt_include_expr", format!("{prefix}{{% include ('t_' ~ (v is sequence)) %}}"), false),
+        ("stmt_extends_expr", format!("{prefix}{{% extends ('t_' ~ (v is sequence)) %}}"), false),
+        ("stmt_import_expr", format!("{prefix}{{% import ('t_' ~ (v is sequence)) as m %}}"), false),
+        ("stmt_from_import_expr", format!("{prefix}{{% from ('t_' ~ (v is sequence)) import f %}}"), false),
+        ("stmt_set_tuple_unpack", "{%- set a, messages = 1, 'abcdef' -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}".to_owned(), false),
+        ("stmt_set_nested_tuple", "{%- set a, (b, messages) = 1, (2, 'abcdef') -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}".to_owned(), false),
         ("stmt_with_block", format!("{prefix}{{% with a = v %}}|{{{{ a is sequence }}}}{{% endwith %}}"), false),
         ("stmt_autoescape", format!("{prefix}{{% autoescape v is sequence %}}x{{% endautoescape %}}"), false),
         ("stmt_filter_block", format!("{prefix}{{% filter upper %}}|{{{{ v is sequence }}}}{{% endfilter %}}"), false),
         ("stmt_do", format!("{prefix}{{% do [v].count(v) %}}"), false),
-        ("stmt_for_recursive", "{%- set v = messages[1:] -%}{%- for m in v recursive -%}{{ m['role'] }}{%- endfor -%}".to_owned(), false),
+        ("stmt_for_recursive", format!("{prefix}{{%- for m in [1] recursive -%}}{{{{ m }}}}{{%- endfor -%}}"), false),
         // --- Handled Stmt kinds reading/rebinding target ---
         ("stmt_setblock_body", format!("{prefix}{{%- set cap -%}}{{{{ v is sequence }}}}{{%- endset -%}}|{{{{ cap }}}}"), false),
         ("stmt_setblock_filter", format!("{prefix}{{%- set cap | default(v) -%}}x{{%- endset -%}}"), false),
+        ("stmt_for_iter_wrapped", format!("{prefix}{{%- for x in [v] -%}}{{{{ x is sequence }}}}{{%- endfor -%}}"), false),
         ("stmt_for_filter_expr", format!("{prefix}{{%- for x in [1] if v is sequence -%}}{{{{ x }}}}{{%- endfor -%}}"), false),
         ("stmt_for_else_body", format!("{prefix}{{%- for x in [] -%}}{{%- else -%}}|{{{{ v is sequence }}}}{{%- endfor -%}}"), false),
         ("stmt_for_tuple_rebind", "{%- for a, messages in [[1, 'abcdef']] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endfor -%}".to_owned(), false),
         ("stmt_if_cond_reads_v", format!("{prefix}{{%- if v is sequence -%}}Y{{%- else -%}}N{{%- endif -%}}"), false),
         ("stmt_macro_default_reads_v", format!("{prefix}{{%- macro m(x=v) -%}}{{{{ x is sequence }}}}{{%- endmacro -%}}|{{{{ m() }}}}"), false),
         ("stmt_macro_named_messages", "{%- macro messages() -%}x{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}".to_owned(), false),
+        ("bind_target_getattr", format!("{prefix}{{%- set v.x = 1 -%}}"), false),
         ("stmt_continue_break_valid", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{%- if i == 0 -%}{%- continue -%}{%- endif -%}{{ v[i]['role'] }}{%- break -%}{%- endfor -%}".to_owned(), true),
-        // --- Every Expr kind reading target ---
+        // --- Every Expr and CallArg kind reading target ---
         ("expr_unary_not", format!("{prefix}|{{{{ not v }}}}"), false),
+        ("expr_chained_compare", format!("{prefix}|{{{{ [] <= v <= [] }}}}"), false),
         ("expr_if_expr_cond", format!("{prefix}|{{{{ 1 if v is sequence else 0 }}}}"), false),
         ("expr_if_expr_indexed", format!("{prefix}|{{{{ (v if true else [])[0]['role'] }}}}"), false),
+        ("expr_if_expr_false_branch", format!("{prefix}|{{{{ ([] if false else v) is sequence }}}}"), false),
         ("expr_getattr_method", format!("{prefix}|{{{{ v.count(1) }}}}"), false),
         ("expr_getitem_as_subscript", format!("{prefix}|{{{{ {{}}[v] }}}}"), false),
         ("expr_filter_with_args", format!("{prefix}|{{{{ v | length(bad=1) }}}}"), false),
         ("expr_call_pos_splat", format!("{{%- macro f(a, b) -%}}{{{{ a['role'] }}}}{{%- endmacro -%}}{prefix}|{{{{ f(*v) }}}}"), false),
+        ("expr_call_kwarg_splat", format!("{{%- macro f(a=0) -%}}{{{{ a is sequence }}}}{{%- endmacro -%}}{prefix}|{{{{ f(**{{'a': v}}) }}}}"), false),
         ("expr_list_literal", format!("{prefix}|{{{{ [v][0] is sequence }}}}"), false),
         ("expr_map_literal", format!("{prefix}|{{{{ {{'k': v}}['k'] is sequence }}}}"), false),
+        ("expr_map_key", format!("{prefix}|{{{{ {{v: 1}} }}}}"), false),
     ];
 
     let (mut rewritten, mut untouched) = (0usize, 0usize);
@@ -311,5 +467,5 @@ fn all_four_proof_holes_and_every_ast_kind_fail_closed() {
             untouched += 1;
         }
     }
-    assert_eq!((rewritten, untouched), (1, 30));
+    assert_eq!((rewritten, untouched), (1, 36));
 }
