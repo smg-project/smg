@@ -2101,6 +2101,34 @@ mod tests {
 
     #[test]
     fn write_wire_bands_matches_reference_at_single_row_last_band_and_large_patch() {
+        fn reference_band<W: StripWriter>(
+            data: &[u8],
+            layout: &Layout,
+            params: Params,
+            writer: &W,
+        ) -> Vec<u8> {
+            let run = params.patch * CHANNELS;
+            let run_bytes = run * writer.element_size();
+            let row_bytes = layout.width * CHANNELS;
+            let total_bytes = params.max_patches() * params.patch_pixels() * writer.element_size();
+            let mut expected = vec![0_u8; total_bytes];
+            let mut written = 0;
+            for patch_y in 0..layout.grid_h {
+                for patch_x in 0..layout.grid_w {
+                    for dy in 0..params.patch {
+                        let src = (patch_y * params.patch + dy) * row_bytes + patch_x * run;
+                        writer.write_run(
+                            &mut expected[written..written + run_bytes],
+                            &data[src..src + run],
+                            0,
+                        );
+                        written += run_bytes;
+                    }
+                }
+            }
+            expected
+        }
+
         for (patch, grid_w, grid_h, extra_patches) in [(16, 4, 1, 2), (16, 3, 5, 4), (24, 2, 2, 1)]
         {
             let params = Params {
@@ -2134,25 +2162,7 @@ mod tests {
                     params.max_patches() * params.patch_pixels() * writer.element_size();
                 let mut got = vec![0xa5_u8; total_bytes];
                 write_wire_bands(&data, &layout, params, &writer, &mut got);
-
-                let run = patch * CHANNELS;
-                let run_bytes = run * writer.element_size();
-                let row_bytes = layout.width * CHANNELS;
-                let mut expected = vec![0_u8; total_bytes];
-                let mut written = 0;
-                for patch_y in 0..grid_h {
-                    for patch_x in 0..grid_w {
-                        for dy in 0..patch {
-                            let src = (patch_y * patch + dy) * row_bytes + patch_x * run;
-                            writer.write_run(
-                                &mut expected[written..written + run_bytes],
-                                &data[src..src + run],
-                                0,
-                            );
-                            written += run_bytes;
-                        }
-                    }
-                }
+                let expected = reference_band(&data, &layout, params, &writer);
                 assert_eq!(
                     got, expected,
                     "patch={patch} grid={grid_w}x{grid_h} dtype={dtype:?}"
@@ -2165,8 +2175,7 @@ mod tests {
                 write_wire_bands(&data, &layout, params, &formula, &mut got);
                 let writer = WireWriter::new(&norm, EncoderDtype::Float16)
                     .unwrap_or_else(|| panic!("f16 writer patch={patch}"));
-                let mut expected = vec![0xa5_u8; total_bytes];
-                write_wire_bands(&data, &layout, params, &writer, &mut expected);
+                let expected = reference_band(&data, &layout, params, &writer);
                 assert_eq!(
                     got, expected,
                     "F16Formula mismatch patch={patch} grid={grid_w}x{grid_h}"
@@ -2227,5 +2236,107 @@ mod tests {
             "take must transfer ownership without recycling on drop"
         );
         drop(taken);
+    }
+
+    #[test]
+    fn preprocess_into_wire_recycles_wire_and_frame_on_writer_panic() {
+        static UNWIND_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        static FRESH_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        struct PanickingWriter;
+        impl StripWriter for PanickingWriter {
+            fn element_size(&self) -> usize {
+                EncoderDtype::BFloat16.element_size()
+            }
+            fn write_run(&self, _dst: &mut [u8], _src: &[u8], _channel: usize) {
+                panic!("simulated strip writer unwind");
+            }
+        }
+
+        let processor = Gemma4Processor::from_config_for(&image_config(), Modality::Image)
+            .expect("image processor");
+        let params = processor.params_for(Modality::Image).expect("image params");
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(640, 480, gradient_rgb(640, 480, 1)).expect("640x480 rgb"),
+        );
+        let layout = Layout::new(640, 480, params, &processor.pixels).expect("640x480 layout");
+        assert_ne!(
+            (layout.width, layout.height),
+            (640, 480),
+            "640x480 must enter pooled bicubic resize"
+        );
+        let wire_len = params.max_patches() * params.patch_pixels() * 2;
+        let frame_len = layout.width * layout.height * CHANNELS;
+        let wire_cap = buffer_pool::allocation_capacity(wire_len);
+        let frame_cap = buffer_pool::allocation_capacity(frame_len);
+        assert_ne!(
+            wire_cap, frame_cap,
+            "wire and frame must occupy distinct pool classes"
+        );
+
+        let fresh_bytes = buffer_pool::with_pool(&FRESH_POOL, || {
+            let _ = FRESH_POOL.trim_if_quiet() + FRESH_POOL.trim_if_quiet();
+            let res = processor
+                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                .expect("bf16 wire road")
+                .expect("fresh preprocess_wire");
+            let bytes = res.encoder_input.write_as(EncoderDtype::BFloat16);
+            let _ = FRESH_POOL.trim_if_quiet() + FRESH_POOL.trim_if_quiet();
+            bytes
+        });
+
+        buffer_pool::with_pool(&UNWIND_POOL, || {
+            let _ = UNWIND_POOL.trim_if_quiet() + UNWIND_POOL.trim_if_quiet();
+            assert_eq!(UNWIND_POOL.held(), 0);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = processor.preprocess_into_wire(
+                    &[&img],
+                    EncoderDtype::BFloat16,
+                    &PanickingWriter,
+                );
+            }));
+            assert!(unwound.is_err(), "PanickingWriter must unwind");
+
+            let held_after_unwind = UNWIND_POOL.held();
+            assert!(
+                held_after_unwind >= wire_cap,
+                "wire buffer was not recycled on unwind: held={held_after_unwind} wire_cap={wire_cap}"
+            );
+            let took_wire = buffer_pool::try_take(wire_len).expect("take recycled wire");
+            assert_eq!(took_wire.capacity(), wire_cap);
+            assert_eq!(
+                UNWIND_POOL.held(),
+                held_after_unwind - wire_cap,
+                "wire class was not returned to UNWIND_POOL on unwind"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let held_before_frame = UNWIND_POOL.held();
+                assert!(
+                    held_before_frame >= frame_cap,
+                    "resized frame was not recycled on unwind: held={held_before_frame} frame_cap={frame_cap}"
+                );
+                let took_frame = buffer_pool::try_take(frame_len).expect("take recycled frame");
+                assert_eq!(took_frame.capacity(), frame_cap);
+                assert_eq!(
+                    UNWIND_POOL.held(),
+                    held_before_frame - frame_cap,
+                    "frame class was not returned to UNWIND_POOL on unwind"
+                );
+                buffer_pool::recycle(took_frame);
+            }
+            buffer_pool::recycle(took_wire);
+
+            let recovered = processor
+                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                .expect("bf16 wire road")
+                .expect("good request after unwind");
+            assert_eq!(
+                recovered.encoder_input.write_as(EncoderDtype::BFloat16),
+                fresh_bytes,
+                "pool must produce identical bytes after unwind"
+            );
+            let _ = UNWIND_POOL.trim_if_quiet() + UNWIND_POOL.trim_if_quiet();
+            assert_eq!(UNWIND_POOL.held(), 0);
+        });
     }
 }
