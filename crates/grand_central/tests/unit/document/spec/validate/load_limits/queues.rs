@@ -72,11 +72,11 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     assert_eq!(of(json!(8), ages), hold(1000, 8, one(aged)));
 
     let fits = json!({
-        "size": 8, "timeout_ms": 1000, "starvation_threshold_ms": 400, "order": "first-fit",
+        "size": 8, "timeout_ms": 1000, "order": "first-fit",
     });
     let first_fit = BandTerms {
         queue_order: QueueOrder::FirstFit,
-        ..aged
+        ..entry(every, 8, 1000)
     };
     assert_eq!(of(json!(8), fits), hold(1000, 8, one(first_fit)));
 }
