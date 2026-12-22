@@ -498,6 +498,9 @@ fn report_into(
     row: &mut Candidate,
 ) -> bool {
     let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
+        if let Some(window) = loads.sample_for(worker).and_then(|s| s.running_window) {
+            row.running_window = window;
+        }
         return false;
     };
     if row.role == Role::Decode {
@@ -507,6 +510,9 @@ fn report_into(
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = sample.publication;
+    if let Some(window) = sample.running_window {
+        row.running_window = window;
+    }
     true
 }
 
@@ -740,6 +746,7 @@ impl PoolRecords {
                     // caller that holds a window writes its own.
                     has_capacity: true,
                     has_room: true,
+                    running_window: worker.metadata().running_window.map_or(0, u32::from),
                     key: address.0 as u32,
                     ..Candidate::default()
                 }

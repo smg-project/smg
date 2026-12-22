@@ -31,6 +31,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "engine",
                 "decode_slot",
                 "load_publication",
+                "running_window",
             ],
             before: &[],
             beside: affinity_record(),

@@ -329,7 +329,7 @@ fn has_capacity_limits_evaluates_load_in_flight_request_window_and_signals() {
     assert_eq!(filter.name(), "has-capacity");
     assert!(!filter.soft());
     assert!(filter.row_wise());
-    assert!(!filter.refuses_by_reports());
+    assert!(filter.refuses_by_reports());
     assert!(filter.needs().loads);
     assert!(filter.needs().prompt_size);
     assert!(!filter.needs().signal_cells);
@@ -449,6 +449,7 @@ fn has_capacity_limits_evaluates_load_in_flight_request_window_and_signals() {
             rest: 90,
         },
     )]));
+    assert!(!sig_filter.refuses_by_reports());
     assert!(!sig_filter.needs().loads);
     assert!(sig_filter.needs().signal_cells);
     let now = 500_000;
@@ -476,14 +477,318 @@ fn has_capacity_limits_evaluates_load_in_flight_request_window_and_signals() {
         signal_cells: Some(&cells),
         ..RequestFacts::default()
     };
-    let sig_rows = [
-        candidate(0, 0),
-        candidate(1, 0),
-        candidate(2, 0),
-        candidate(3, 0),
-        candidate(4, 0),
-    ];
+    let sig_rows = [0, 1, 2, 3, 4].map(|i| {
+        let mut r = candidate(i, 0);
+        r.load = Some(LoadRow::default());
+        r
+    });
     let mut sig_kept = kept(sig_rows.len() as u32);
     sig_filter.retain(&sig_facts, &sig_rows, &cx, &mut sig_kept);
     assert_eq!(sig_kept, [0]);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn has_capacity_limits_max_running_uses_retained_window_and_registration_label() {
+    use std::{
+        collections::HashMap,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker},
+            builder::BasicWorkerBuilder,
+        },
+        load::state::{LoadReceiver, TestFeed},
+        model_card::ModelCard,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType},
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec, API_VERSION},
+        engine::{
+            records::{DecisionClock, Live, PoolRecords},
+            view::PoolFacts,
+            Scratch,
+        },
+    };
+
+    let yaml = format!(
+        "apiVersion: {API_VERSION}
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: load.max_running
+              metrics:
+                - name: candidate.in_flight
+          refuse_when_all_overloaded: true
+    pick: passthrough
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("valid yaml");
+    let spec = AppliedSpec::validate(&doc).expect("valid spec");
+
+    let build = |url: &str, label: Option<&str>| -> Arc<dyn Worker> {
+        let mut b = <BasicWorkerBuilder>::new(url.to_owned())
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check());
+        if let Some(v) = label {
+            b = b.label("max_num_seqs", v);
+        }
+        let w = b.build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let w0 = build("http://w0:8000", Some("2"));
+    let w1 = build("http://w1:8000", None);
+    let workers = [Arc::clone(&w0), Arc::clone(&w1)];
+    for _ in 0..2 {
+        w0.increment_load();
+    }
+    for _ in 0..4 {
+        w1.increment_load();
+    }
+
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let mut scratch = Scratch::new();
+    let cx = Constraints::default();
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    let pick_pos = |rows: &[Candidate], pf: PoolFacts<'_>, scratch: &mut Scratch| {
+        spec.engine()
+            .decide(&facts, &pf, rows, &cx, scratch)
+            .pick()
+            .map(|p| p.targets.as_slice()[0].position)
+    };
+
+    let t0 = Instant::now();
+    let live0 = Live::at(spec.engine(), &clock, t0, None, None);
+    let (written, pf) = pool.write(&workers, &live0, &mut rows);
+    assert_eq!(
+        pick_pos(written, pf, &mut scratch),
+        Some(1),
+        "before first report: w0 at max_num_seqs=2 is refused, unbounded w1 is picked"
+    );
+
+    let mut rx: Option<LoadReceiver> = None;
+    let feed = TestFeed::attached_to(|c| rx = c);
+    let rx = rx.expect("receiver");
+    let ranked = |dp: i32, windows: &[i32], at: Instant| WorkerLoadResponse {
+        dp_rank_count: dp,
+        loads: windows
+            .iter()
+            .enumerate()
+            .map(|(r, &w)| SchedulerLoadSnapshot {
+                dp_rank: r as i32,
+                max_running_requests: w,
+                sampled_at: Some(at),
+                ..Default::default()
+            })
+            .collect(),
+        sampled_at: Some(at),
+        ..Default::default()
+    };
+    let publish = |r0: WorkerLoadResponse, r1: WorkerLoadResponse| {
+        let map: HashMap<String, WorkerLoadResponse> =
+            [(w0.url().to_owned(), r0), (w1.url().to_owned(), r1)]
+                .into_iter()
+                .collect();
+        feed.publish(&map);
+        rx.borrow().clone()
+    };
+
+    let t1 = t0 + Duration::from_secs(1);
+    let snap1 = publish(ranked(1, &[3], t1), ranked(2, &[2, 2], t1));
+    let live1 = Live::at(spec.engine(), &clock, t1, Some(&snap1), None);
+    let (written, pf) = pool.write(&workers, &live1, &mut rows);
+    assert_eq!(
+        pick_pos(written, pf, &mut scratch),
+        Some(0),
+        "complete reports override w0 label to 3 and bound w1 at 4"
+    );
+
+    let t2 = t1 + Duration::from_secs(1);
+    let snap2 = publish(ranked(1, &[0], t2), ranked(2, &[2], t2));
+    assert_eq!(
+        snap2.sample_for(&w1).and_then(|s| s.running_window),
+        Some(4)
+    );
+    let live2 = Live::at(spec.engine(), &clock, t2, Some(&snap2), None);
+    let (written, pf) = pool.write(&workers, &live2, &mut rows);
+    assert_eq!(
+        pick_pos(written, pf, &mut scratch),
+        None,
+        "w0 falls back to label 2 and w1 retains snapshot window 4 across partial report"
+    );
+
+    let t3 = t2 + Duration::from_secs(1);
+    let snap3 = publish(ranked(1, &[0], t3), ranked(2, &[0, 0], t3));
+    let live3 = Live::at(spec.engine(), &clock, t3, Some(&snap3), None);
+    let (written, pf) = pool.write(&workers, &live3, &mut rows);
+    assert_eq!(
+        pick_pos(written, pf, &mut scratch),
+        Some(1),
+        "complete zero report clears w1 window while w0 keeps registration label"
+    );
+}
+
+#[test]
+fn has_capacity_limits_signal_rules_do_not_veto_or_shed_unreported_workers() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec, API_VERSION},
+        engine::{
+            decision::{Decision, LiftedVeto, ShedReason},
+            view::{PoolFacts, Role, WorkerId},
+            Scratch,
+        },
+        load::{SignalCell, SignalCells},
+    };
+
+    let yaml = format!(
+        "apiVersion: {API_VERSION}
+signals:
+  kv_free: {{ unit: tokens, max_age_ms: 1000 }}
+  kv_used: {{ unit: tokens, max_age_ms: 1000 }}
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: signal.kv_free
+              metrics:
+                - name: candidate.in_flight
+            - limit: 100
+              metrics:
+                - name: signal.kv_used
+                - name: candidate.in_flight
+                  multiplier: 50
+          refuse_when_all_overloaded: true
+    pick: passthrough
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("valid yaml");
+    let spec = AppliedSpec::validate(&doc).expect("valid spec");
+    let engine = spec.engine();
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    let mut u0 = Candidate::ready(0, WorkerId(1), Role::Single);
+    u0.in_flight = 1;
+    let mut u1 = Candidate::ready(1, WorkerId(2), Role::Single);
+    u1.in_flight = 2;
+    let unreported = [u0, u1];
+    let blank = SignalCells::new(vec![SignalCell::NONE; 4], 2);
+
+    for signal_cells in [None, Some(&blank)] {
+        let facts = RequestFacts {
+            model: "m",
+            now_micros: 500_000,
+            signal_cells,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(
+            &facts,
+            &PoolFacts::default(),
+            &unreported,
+            &cx,
+            &mut scratch,
+        );
+        let pick = decision.pick().expect("unreported worker must not be shed");
+        assert_eq!(pick.targets.as_slice()[0].position, 0);
+        assert_eq!(pick.trace.lifted, LiftedVeto::None);
+    }
+
+    let mut u1_alone = Candidate::ready(0, WorkerId(2), Role::Single);
+    u1_alone.in_flight = 2;
+    let blank_one = SignalCells::new(vec![SignalCell::NONE; 2], 2);
+    let facts_one = RequestFacts {
+        model: "m",
+        now_micros: 500_000,
+        signal_cells: Some(&blank_one),
+        ..RequestFacts::default()
+    };
+    assert!(matches!(
+        engine.decide(
+            &facts_one,
+            &PoolFacts::default(),
+            &[u1_alone],
+            &cx,
+            &mut scratch
+        ),
+        Decision::Shed(s) if s.reason == ShedReason::Saturated
+    ));
+
+    let mut r0 = Candidate::ready(0, WorkerId(1), Role::Single);
+    r0.load = Some(LoadRow::default());
+    let reported_missing = [r0];
+    assert!(matches!(
+        engine.decide(
+            &facts_one,
+            &PoolFacts::default(),
+            &reported_missing,
+            &cx,
+            &mut scratch,
+        ),
+        Decision::Shed(s) if s.reason == ShedReason::Saturated
+    ));
+}
+
+#[test]
+fn has_capacity_limits_refuses_by_reports_when_reading_in_flight() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec, API_VERSION},
+        engine::view::Phase,
+    };
+
+    let spec_for = |metric: &str| {
+        let yaml = format!(
+            "apiVersion: {API_VERSION}
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 4
+              metrics:
+                - name: {metric}
+    pick: passthrough
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+        );
+        let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("valid yaml");
+        AppliedSpec::validate(&doc).expect("valid spec")
+    };
+
+    let in_flight = spec_for("candidate.in_flight");
+    assert!(
+        in_flight.engine().refuses_by_reports("m", Phase::Single),
+        "has-capacity.limits reading candidate.in_flight must refuse_by_reports"
+    );
+    let queued = spec_for("load.queued");
+    assert!(
+        !queued.engine().refuses_by_reports("m", Phase::Single),
+        "has-capacity.limits without candidate.in_flight needs no waiting lease drain"
+    );
 }

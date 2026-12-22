@@ -1590,7 +1590,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
+pub(crate) const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.

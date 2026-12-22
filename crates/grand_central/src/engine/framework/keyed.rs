@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use super::{
-    places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Filter, Marks, Plan, Profile,
+    places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Marks, Plan, Profile,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::view::Phase;
@@ -14,7 +14,7 @@ use crate::{
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
-    stages::{filters::NotOverloaded, pickers::target_of},
+    stages::pickers::target_of,
 };
 
 const BESIDE: u32 = MAX_TARGETS as u32 - 1;
@@ -220,7 +220,9 @@ impl Engine {
             if !test.keeps(&row) {
                 return false;
             }
-            stands.set(stands.get() | NotOverloaded.keep(facts, &row, cx));
+            if kept && !stands.get() && vetoed::overload_keeps_row(test.planned, facts, &row, cx) {
+                stands.set(true);
+            }
             if behind {
                 return true;
             }

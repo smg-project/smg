@@ -242,36 +242,21 @@ fn tests_veto(stage: &str, veto: &str) -> bool {
     stage == veto || (veto == NotOverloaded.name() && stage == HasCapacity.name())
 }
 
-fn overload_keeps_row(
+fn is_limits(h: &dyn Filter) -> bool {
+    (h as &dyn Any).is::<HasCapacityLimits>()
+}
+
+pub(super) fn overload_keeps_row(
     p: Planned<'_>,
     f: &RequestFacts<'_>,
     r: &Candidate,
     cx: &Constraints<'_>,
 ) -> bool {
     p.hard_filters().all(|h| {
-        if (h as &dyn Any).is::<HasCapacityLimits>() {
+        if is_limits(h) {
             h.keep(f, r, cx)
         } else {
             !tests_veto(h.name(), NotOverloaded.name()) || NotOverloaded.keep(f, r, cx)
-        }
-    })
-}
-
-fn veto_refused(
-    p: Planned<'_>,
-    cap: bool,
-    f: &RequestFacts<'_>,
-    r: &Candidate,
-    cx: &Constraints<'_>,
-    lifted: &Constraints<'_>,
-) -> bool {
-    p.hard_filters().any(|h| {
-        if cap {
-            h.name() == HasCapacity.name() && h.keep(f, r, lifted) && !h.keep(f, r, cx)
-        } else if (h as &dyn Any).is::<HasCapacityLimits>() {
-            h.keep(f, r, lifted) && !h.keep(f, r, cx)
-        } else {
-            tests_veto(h.name(), NotOverloaded.name()) && !NotOverloaded.keep(f, r, cx)
         }
     })
 }
@@ -320,7 +305,11 @@ pub(super) fn emptied(
             for row in places::rows(set.candidates, cx) {
                 if classed(classes, row.pair_class)
                     && earlier_hard_keep(profile, emptied_by, facts, row, cx)
-                    && veto_refused(profile, true, facts, row, cx, &lifted)
+                    && profile.hard_filters().any(|h| {
+                        h.name() == HasCapacity.name()
+                            && h.keep(facts, row, &lifted)
+                            && !h.keep(facts, row, cx)
+                    })
                 {
                     return NotOverloaded.name();
                 }
@@ -332,12 +321,11 @@ pub(super) fn emptied(
     let steers = set.vetoed == AllVetoed::Steer;
     let lists = |name: &str| profile.filters.iter().any(|f| f.name() == name);
     let mut ended = emptied_by;
-    let pass = lifted_cx(cx, true, false);
     if steers
         && veto_ran(profile, NotOverloaded.name(), emptied_by)
-        && places::rows(candidates, cx)
-            .any(|row| veto_refused(profile, false, facts, row, cx, &pass))
+        && places::rows(candidates, cx).any(|row| !overload_keeps_row(profile, facts, row, cx))
     {
+        let pass = lifted_cx(cx, true, false);
         // Under a profile that lists the tried filter its kept partners pass it all or none, so
         // `all` is `any`.
         let untried = |at: u32| NotTried.keep(facts, &candidates[at as usize], &pass);
@@ -628,8 +616,7 @@ impl<'a> Half<'a> {
         let aside = self.limit_aside;
         let filters = &self.profile.filters;
         self.profile.hard_filters().filter_map(move |f| {
-            if aside && f.name() == HasCapacity.name() && !(f as &dyn Any).is::<HasCapacityLimits>()
-            {
+            if aside && f.name() == HasCapacity.name() && !is_limits(f) {
                 let listed = filters
                     .iter()
                     .any(|other| other.name() == NotOverloaded.name());
@@ -820,7 +807,7 @@ impl<'a> Half<'a> {
     fn checks_capacity(&self) -> bool {
         self.profile
             .hard_filters()
-            .any(|f| f.name() == HasCapacity.name() && !(f as &dyn Any).is::<HasCapacityLimits>())
+            .any(|f| f.name() == HasCapacity.name() && !is_limits(f))
     }
 
     fn tests_overload(&self) -> bool {

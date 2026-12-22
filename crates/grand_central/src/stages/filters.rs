@@ -1,7 +1,7 @@
 use std::{any::Any, sync::Arc};
 
 use crate::{
-    document::spec::{Needs, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
+    document::spec::{Needs, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS},
     engine::{
         framework::Filter,
         id_set::IdSets,
@@ -587,35 +587,37 @@ impl CapacityRule {
     #[inline(always)]
     fn fits(&self, asked: f64, facts: &RequestFacts<'_>, row: &Candidate) -> bool {
         let mut used = f64::from(facts.in_flight(row)) * self.terms.in_flight + asked;
-        if self.loads {
-            if let Some(report) = row.load.as_ref() {
+        if let Some(report) = row.load.as_ref() {
+            if self.loads {
                 let Some(sum) = self.terms.report_sum(report) else {
                     return false;
                 };
                 used += sum;
             }
-        }
-        if !self.signals.is_empty() {
-            let Some(cells) = facts.signal_cells.and_then(|c| c.row(row.position)) else {
-                return false;
-            };
-            for (sig, coeff) in &self.signals {
-                let Some(val) = sig.among(cells, sig.oldest(facts)) else {
+            if !self.signals.is_empty() {
+                let Some(cells) = facts.signal_cells.and_then(|c| c.row(row.position)) else {
                     return false;
                 };
-                used += val.max(0.0) * coeff;
+                for (sig, coeff) in &self.signals {
+                    let Some(val) = sig.among(cells, sig.oldest(facts)) else {
+                        return false;
+                    };
+                    used += val.max(0.0) * coeff;
+                }
             }
         }
         let bound = match &self.target {
             CapacityTarget::Fixed(b) => *b,
+            CapacityTarget::Signal { .. } if row.load.is_none() => return true,
             CapacityTarget::Signal { column, rest } => match column.read(facts, row) {
                 Some(c) if c > 0.0 => percent_of(c.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), *rest),
                 _ => return false,
             },
             CapacityTarget::RunningWindow { rest } => {
-                match row.load.as_ref().map(|r| r.max_running) {
-                    Some(w) if w > 0 => percent_of(f64::from(w), *rest),
-                    _ => return true,
+                let w = row.load.as_ref().map(|r| r.max_running).filter(|&w| w > 0);
+                match w.unwrap_or(row.running_window) {
+                    0 => return true,
+                    window => percent_of(f64::from(window), *rest),
                 }
             }
         };
@@ -631,7 +633,7 @@ impl Filter for HasCapacityLimits {
         HasCapacity.name()
     }
     fn refuses_by_reports(&self) -> bool {
-        false
+        self.0.iter().any(|r| r.terms.in_flight != 0.0)
     }
     fn row_wise(&self) -> bool {
         true
@@ -659,13 +661,17 @@ impl Filter for HasCapacityLimits {
         if cx.overload_lifted {
             return;
         }
-        for rule in &self.0 {
-            let asked = rule.asked(facts);
-            kept.retain(|&i| rule.fits(asked, facts, &rows[i as usize]));
-            if kept.is_empty() {
-                return;
-            }
+        let mut asked = [0.0; MAX_ADMISSION_LOAD_LIMITS];
+        for (slot, r) in asked.iter_mut().zip(&self.0) {
+            *slot = r.asked(facts);
         }
+        kept.retain(|&i| {
+            let row = &rows[i as usize];
+            self.0.iter().enumerate().all(|(k, r)| {
+                let a = asked.get(k).copied().unwrap_or_else(|| r.asked(facts));
+                r.fits(a, facts, row)
+            })
+        });
     }
 }
 

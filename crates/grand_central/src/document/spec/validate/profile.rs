@@ -1,22 +1,19 @@
 use std::{cmp::Ordering, sync::Arc};
 
 use super::{
+    super::HasCapacityParams,
     above_zero,
-    admission::{
-        limit_of, whole_percent, ABOVE_ZERO, CAPACITY_LEFT, LIMIT_BOUNDS, LIMIT_FORMS, NO_CAPACITY,
-        UNSET, WHOLE_HEADROOM, WINDOW_ELSEWHERE,
-    },
+    admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET, WINDOW_ELSEWHERE},
     at_least_one, at_or_above_zero, named_term,
     refusal::{check_capacity_refusals, check_refusal},
     unit_interval, At, Named, NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
-        AdmissionLoadLimit, Capacity, ConsistentHashParams, FilterSpec, FilterStage,
-        HasCapacityParams, HasRoomParams, HashDepth, HashDepths, LeastCostParams, Needs, PickSpec,
-        PickStage, ProfileSpec, ScoreSpec, ScoreStage, SpecError, Unreported, ViewSpec, Written,
-        COST_PARAMETER_LIMIT, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS,
-        MAX_SAMPLE, RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
+        AdmissionLoadLimit, Capacity, ConsistentHashParams, FilterSpec, FilterStage, HasRoomParams,
+        HashDepth, HashDepths, LeastCostParams, Needs, PickSpec, PickStage, ProfileSpec, ScoreSpec,
+        ScoreStage, SpecError, Unreported, ViewSpec, Written, COST_PARAMETER_LIMIT, MAX_SAMPLE,
+        RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
     },
     engine::framework::{Filter, Picker, Profile, Scorer, WeightedScorer},
     load::signals::{column_named, SignalColumn},
@@ -27,11 +24,8 @@ use crate::{
         least_load::LeastLoad,
     },
     stages::{
-        cost_terms::{signal_named, Coefficients, CostTerm},
-        filters::{
-            percent_of, CapacityRule, CapacityTarget, HasCapacity, HasCapacityLimits, HasRoomRule,
-            HasRoomSignals,
-        },
+        cost_terms::signal_named,
+        filters::{HasCapacity, HasRoomRule, HasRoomSignals},
         pickers::{BestWithTemperature, SampledBest},
         registry::{
             profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
@@ -650,6 +644,16 @@ fn has_capacity_of(
     signals: &[SignalColumn],
     at: &At,
 ) -> Result<Box<dyn Filter>, SpecError> {
+    use super::admission::{
+        limit_of, whole_percent, ABOVE_ZERO, LIMIT_BOUNDS, LIMIT_FORMS, WHOLE_HEADROOM,
+    };
+    use crate::{
+        document::spec::{LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS},
+        stages::{
+            cost_terms::{Coefficients, CostTerm},
+            filters::{percent_of, CapacityRule, CapacityTarget, HasCapacityLimits},
+        },
+    };
     check_refusal(&p.refusal, at)?;
     if p.limits.is_empty() {
         return Ok(Box::new(HasCapacity));
@@ -675,16 +679,16 @@ fn has_capacity_of(
                 return Err(ma.bad("name", name, "a name stated once"));
             }
             match name {
-                n if n.starts_with("sent.") => {
-                    return Err(ma.bad("name", name, "stateless metric only; no `sent.`"));
-                }
                 AdmissionLoadLimit::REQUEST_PROMPT_TOKENS => request_tokens = mult,
                 AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS => output_tokens = mult,
                 AdmissionLoadLimit::IN_FLIGHT => terms.push((CostTerm::InFlight, mult)),
-                n if n.starts_with("request.") => {
+                _ if name.starts_with("sent.") => {
+                    return Err(ma.bad("name", name, "stateless metric only; no `sent.`"));
+                }
+                _ if name.starts_with("request.") => {
                     return Err(ma.bad("name", name, "known `request.` or worker metric"));
                 }
-                n if n.starts_with("candidate.") => {
+                _ if name.starts_with("candidate.") => {
                     return Err(ma.bad("name", name, "only `candidate.in_flight` is read"));
                 }
                 _ => match named_term(signals, &ma, "name", name)? {
@@ -697,10 +701,9 @@ fn has_capacity_of(
             }
         }
         sigs.sort_unstable_by_key(|&(w, ..)| w);
-        let limit = lim
-            .limit
-            .as_ref()
-            .ok_or_else(|| la.bad("limit", UNSET, LIMIT_FORMS))?;
+        let Some(limit) = lim.limit.as_ref() else {
+            return Err(la.bad("limit", UNSET, LIMIT_FORMS));
+        };
         let resolved = limit_of(limit, signals, &la)?;
         if let Capacity::Fixed(v) = limit {
             if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(v) {
