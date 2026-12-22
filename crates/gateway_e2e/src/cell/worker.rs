@@ -146,6 +146,28 @@ impl Worker {
         matches!(self.role(), Role::Prefill | Role::Encode)
     }
 
+    pub(crate) fn mock_flag_value(&self, flag: &str) -> Option<&str> {
+        let mut found = None;
+        let mut iter = self.args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--zmq-lockstep" => {}
+                "-h" | "--help" => return None,
+                other => {
+                    let value = iter.next().map(String::as_str);
+                    if other == flag {
+                        found = value;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn is_realistic(&self) -> bool {
+        self.mock_flag_value("--engine") == Some("realistic")
+    }
+
     pub(crate) fn non_tokenspeed_wire(&self) -> bool {
         let (mut wire, mut args) = (None, self.args.iter());
         while let Some(arg) = args.next() {
