@@ -487,7 +487,7 @@ Requests that arrive together are each checked before any of them is placed, so 
 Without a `request.` metric, an arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
 Only `order: first-fit` and `order: best-fit` set a held request's size against a worker: [Which requests it holds](#which-requests-it-holds) explains them.
 
-A metric's `name` is one of three kinds listed in [Route by load](route-by-load.md#where-the-numbers-come-from):
+A metric's `name` is one of four kinds: the three worker kinds in [Route by load](route-by-load.md#where-the-numbers-come-from), or a `request.` name:
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
   It stands until the worker's next report, so it still counts work that ended since.
@@ -495,6 +495,9 @@ A metric's `name` is one of three kinds listed in [Route by load](route-by-load.
   A load limit leaves out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
   A controller counts the sends that it decided, for all its gateways.
 - A `signal.<name>` is a value that the spec declares under `signals`.
+- `request.prompt_tokens` and `request.max_output_tokens` size the request beside a worker metric or signal limit.
+  A worker short of room is overloaded for that request alone; the worker's mark stays unchanged.
+  They count no send, treat absent `max_tokens` as 0, and follow [The values and the pool](admission.md#the-values-and-the-pool).
 
 One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-requests-size) counts the sent tokens less what the worker holds of them.
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.

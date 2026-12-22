@@ -1273,3 +1273,189 @@ fn unsized_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
     assert!(!room.overloaded(0));
     assert!(room.load_limits.open());
 }
+
+#[test]
+fn follow_hosts_request_in_flight_load_panic_drops_after_locks_and_allows_reentrant_sweep() {
+    use std::num::NonZeroU32;
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            PlaceRequest, Prompt,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    struct RecoverOnDrop {
+        engine: &'static InProcess,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+        saw_kept_locked: Arc<AtomicBool>,
+        saw_turning_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            let (kept_locked, turning_locked) = self.engine.with_spec(|spec| {
+                let admitted = spec.engine().admitted().expect("admitted");
+                (admitted.kept.is_locked(), admitted.turning.is_locked())
+            });
+            self.saw_kept_locked.store(kept_locked, SeqCst);
+            self.saw_turning_locked.store(turning_locked, SeqCst);
+            self.engine
+                .set_hosts(NonZeroU32::new(3).expect("three hosts"));
+            self.engine.sweep(self.at);
+            self.reentered.fetch_add(1, SeqCst);
+        }
+    }
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "share": "auto",
+                "load_limits": {
+                    "single": [{
+                        "limit": 1000,
+                        "metrics": [
+                            { "name": "sent.in_flight", "multiplier": 100 },
+                            { "name": "request.prompt_tokens" }
+                        ]
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid policy spec");
+    let catalog = StageRegistry::builtin()
+        .stating_hosts()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("auto-share spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let start = Instant::now();
+    engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+    engine.sweep(start);
+    assert!(!engine.awaits_hosts());
+
+    let w: Arc<dyn Worker> = ready_worker("http://w0:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let members = PublishedList::new(workers);
+    let tokens_100 = vec![1_u32; 100];
+    let mut prime = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    prime.prompt = Prompt {
+        tokens: Some(&tokens_100),
+        ..Prompt::NONE
+    };
+    let placed = engine.place(&prime).expect("prime staffs worker");
+    drop(placed);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let drop_recover = Arc::new(AtomicBool::new(true));
+    let saw_kept_locked = Arc::new(AtomicBool::new(false));
+    let saw_turning_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = mpsc::channel();
+    let armed_bg = Arc::clone(&armed);
+    let drop_bg = Arc::clone(&drop_recover);
+    let kept_bg = Arc::clone(&saw_kept_locked);
+    let turning_bg = Arc::clone(&saw_turning_locked);
+    let reentered_bg = Arc::clone(&reentered);
+    let at = start + Duration::from_secs(1);
+    thread::spawn(move || {
+        let armed_cb = Arc::clone(&armed_bg);
+        let drop_cb = Arc::clone(&drop_bg);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            if drop_cb.swap(false, SeqCst) {
+                panic_any(RecoverOnDrop {
+                    engine,
+                    at,
+                    armed: Arc::clone(&armed_cb),
+                    saw_kept_locked: Arc::clone(&kept_bg),
+                    saw_turning_locked: Arc::clone(&turning_bg),
+                    reentered: Arc::clone(&reentered_bg),
+                });
+            }
+            panic_any("follow_hosts load panic");
+        });
+        let first_log = logged(|| {
+            engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+            engine.sweep(at);
+        });
+        let _ = done_tx.send(first_log);
+    });
+
+    let first_log = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("follow_hosts with RecoverOnDrop payload must not deadlock on kept or turning");
+    assert_eq!(
+        first_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1
+    );
+    assert!(
+        !saw_kept_locked.load(SeqCst),
+        "turn must unlock kept before dropping panic payload"
+    );
+    assert!(
+        !saw_turning_locked.load(SeqCst),
+        "turn must unlock turning before dropping panic payload"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "RecoverOnDrop must re-enter sweep cleanly after follow_hosts"
+    );
+    assert_eq!(
+        engine.with_spec(|spec| spec.engine().admitted().expect("admitted").hosts()),
+        3,
+        "re-entrant follow_hosts inside payload drop must apply host count change"
+    );
+
+    let mut check = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    check.prompt = Prompt {
+        tokens: Some(&tokens_100),
+        ..Prompt::NONE
+    };
+    engine
+        .place(&check)
+        .expect("recovered worker must accept fitting request after re-entrant sweep");
+
+    armed.store(true, SeqCst);
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("second follow_hosts episode panic");
+        }
+    });
+    let second_log = logged(|| {
+        engine.set_hosts(NonZeroU32::new(4).expect("four hosts"));
+        engine.sweep(start + Duration::from_secs(2));
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1,
+        "next failure episode still warns after recovery during payload drop: {second_log}"
+    );
+}
