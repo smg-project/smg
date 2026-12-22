@@ -1,6 +1,7 @@
 mod engine_connection;
 mod no_client;
 mod published_routing;
+mod readiness_observer;
 mod running_window_label;
 
 use std::{thread, time::Duration};
@@ -18,6 +19,17 @@ use crate::{
     test_support::{no_health_check, BasicWorkerBuilder, RefusedAddress},
     worker::{HealthCheckConfig, WorkerSpec},
 };
+
+std::thread_local! {
+    pub(crate) static LIVENESS_GUARD_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn fire_liveness_guard_hook() {
+    if let Some(hook) = LIVENESS_GUARD_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
 
 fn cb_state_gauge(rendered: &str) -> Option<f64> {
     rendered
@@ -139,11 +151,12 @@ fn test_worker_type_clone() {
 fn test_health_config_default() {
     use crate::worker::HealthCheckConfig;
     let config = HealthCheckConfig::default();
-    assert_eq!(config.timeout_secs, 30);
+    assert_eq!(config.timeout_secs, 5);
     assert_eq!(config.check_interval_secs, 60);
     assert_eq!(config.failure_threshold, 3);
     assert_eq!(config.success_threshold, 2);
     assert!(!config.disable_health_check);
+    assert_eq!(config.drain_settle_secs, 5);
 }
 
 #[test]

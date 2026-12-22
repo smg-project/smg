@@ -7,6 +7,7 @@ const AGE: Duration = Duration::from_millis(500);
 const LARGE: Part = Part {
     tokens: 64,
     uncached: 0,
+    output: 0,
 };
 
 const A: u64 = 0xA;
@@ -26,7 +27,7 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order,
-        reserved_share: 0.0,
+        limit_percent: 100,
     });
     let tops = entries.iter().map(|&((_, top), _)| top);
     let pool = Pool {

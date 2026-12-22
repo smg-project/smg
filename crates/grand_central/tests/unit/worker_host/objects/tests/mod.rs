@@ -728,3 +728,66 @@ fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
     assert_eq!(references(unstated), Some(true));
     assert_eq!(references(refusing), Some(false));
 }
+
+#[cfg(feature = "discovery")]
+impl<G> Objects<G> {
+    pub(crate) fn lock_staged_for_test(&self) -> impl Drop + '_ {
+        self.staged.lock()
+    }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn warm_all_collect_deduplicates_distinct_rings_sharing_a_non_fleet_subset() {
+    let replica = Replica::new();
+    let shared_models: Vec<String> = (0..20).map(|i| format!("shared-{i}")).collect();
+    for key in [A, B] {
+        let id = replica.write(WorkerFacts {
+            models: shared_models.clone(),
+            ..facts(key, 1)
+        });
+        let row = replica.objects.read_row(id).expect("registered row");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+    }
+    let other = replica.write(WorkerFacts {
+        models: vec!["other".to_owned()],
+        ..facts(C, 1)
+    });
+    let row = replica.objects.read_row(other).expect("registered row");
+    replica
+        .objects
+        .connect_row(&replica.store, other, row.revision);
+
+    let registry = replica.objects.registry();
+    for model in &shared_models {
+        let g = registry.model_generation(model).expect("model generation");
+        let _ = replica.objects.ring(&g, model);
+    }
+    let first = registry
+        .model_generation(&shared_models[0])
+        .expect("first model");
+    let second = registry
+        .model_generation(&shared_models[1])
+        .expect("second model");
+    assert!(
+        !std::ptr::eq(
+            replica.objects.ring(&first, &shared_models[0]),
+            replica.objects.ring(&second, &shared_models[1]),
+        ),
+        "independent cold builds start with distinct Arcs"
+    );
+
+    let carried = replica.objects.warm_all(true);
+    let max_bucket = carried.strong.values().map(Vec::len).max().unwrap_or(0);
+    let total_entries: usize = carried.strong.values().map(Vec::len).sum();
+    assert_eq!(
+        max_bucket, 1,
+        "distinct rings with identical worker membership must not pile up in one carry bucket"
+    );
+    assert_eq!(
+        total_entries, 3,
+        "fleet, shared subset, and other subset each occupy one carry entry"
+    );
+}

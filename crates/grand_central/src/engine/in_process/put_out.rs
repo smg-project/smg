@@ -30,7 +30,9 @@ use super::{
 use crate::engine::framework::admission::put_out::Mark;
 #[cfg(feature = "controller")]
 use crate::{
-    engine::framework::admission::put_out::OfLease, store::GatewayId, tracking::lease::Dispatch,
+    engine::framework::admission::put_out::OfLease,
+    store::GatewayId,
+    tracking::lease::{Dispatch, ReleaseReason},
 };
 use crate::{
     engine::{
@@ -44,7 +46,7 @@ use crate::{
         view::WorkerId,
     },
     tracking::{
-        lease::{Outcome, ReleaseReason, Said, Side, TransportClass},
+        lease::{Outcome, Said, Side, TransportClass},
         placement::Placement,
     },
 };
@@ -176,7 +178,7 @@ impl Listings {
         taken
     }
 
-    fn take_on_end(&self, lease: u64, end: (u8, Option<Side>, bool)) -> Option<Listing> {
+    fn take_on_end(&self, lease: u64, end: (u8, Option<Side>)) -> Option<Listing> {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -184,7 +186,7 @@ impl Listings {
         let Entry::Occupied(mut entry) = shard.entry(lease) else {
             return None;
         };
-        let (ended_pools, keep_side, keep_unqueued) = end;
+        let (ended_pools, keep_side) = end;
         let listing = entry.get_mut();
         listing.decode_owed &= ended_pools & DECODES == 0;
         listing.sides &= !ended_pools;
@@ -192,12 +194,10 @@ impl Listings {
             listing.sides &= !DECODES;
         }
         if let Some(side) = keep_side {
-            // `keep_unqueued` assumes the caller restores `DECODES` via `decode_stands_again`
-            // right after a `CommitFailed` release.
             if listing.sides != 0
                 && !listing.owes
                 && !listing.listed.was_put_out()
-                && (keep_unqueued || listing.sides & listing.room.enforced_queue_pools() != 0)
+                && listing.sides & listing.room.enforced_queue_pools() != 0
             {
                 listing.room.sent_listed(&listing.listed, side, None);
                 if !listing.listed.was_put_out() && listing.listed.stands() {
@@ -218,16 +218,6 @@ impl Listings {
                 }
             }
         }
-    }
-
-    /// Pairs with `take_on_end`'s `keep_unqueued` to restore `DECODES` after `CommitFailed`.
-    pub(super) fn decode_stands_again(&self, lease: u64) {
-        self.edit(lease, |listing| {
-            if !listing.owes && !listing.listed.was_put_out() && listing.listed.stands() {
-                listing.sides |= listing.listed.pools() & DECODES;
-                listing.listed.restore_decode();
-            }
-        });
     }
 
     /// Marks `lease`'s listing sent on `side`; call it ahead of recording the dispatch credit.
@@ -395,7 +385,7 @@ impl Loaded<'_, '_> {
         (gateway, lease): (GatewayId, u64),
         said: &Said,
         went: impl FnOnce() -> Target,
-        sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>),
+        sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>, bool),
     ) {
         let Some(admitted) = self.document.spec.engine().admitted() else {
             return;
@@ -420,7 +410,7 @@ impl Loaded<'_, '_> {
                     if let Some(ended) = ended {
                         room.sent_listed(listed, ended, None);
                     }
-                    let (side, held) = sent(*dispatch);
+                    let (side, held, _) = sent(*dispatch);
                     room.sent_listed(listed, side, held);
                 };
                 let listed = admitted.list_named(&room, (part, pools, band), &placed, waker, first);
@@ -430,8 +420,14 @@ impl Loaded<'_, '_> {
             }
             (OfLease::Offered { .. }, _) => {}
             (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
-                let (side, counted) = sent(*dispatch);
-                room.sent_listed(&listed, side, counted);
+                let (side, counted, rebind) = sent(*dispatch);
+                match (side, counted, rebind) {
+                    (Side::Decode, Some((tokens, _)), true) => {
+                        let placed = went();
+                        listed.set_decode(Some(admitted), &room, &placed, tokens);
+                    }
+                    _ => room.sent_listed(&listed, side, counted),
+                }
                 admitted.keep_out(lease, OfLease::Listed { room, listed });
             }
             (OfLease::Listed { room, listed }, _) => {
@@ -453,7 +449,8 @@ impl Loaded<'_, '_> {
                 // The request's own workers are restated first: their loads then read its
                 // ended sends no more.
                 let now = Instant::now();
-                let reopened = admitted.restated_of(&went(), &self.object.clock, now);
+                let (reopened, faults) = admitted.restated_of(&went(), &self.object.clock, now);
+                self.object.note_upkeep(faults);
                 let order = (list.model(), listed.pools());
                 let (taken, deferred, wakes) = tickets.handed(&room, order, self.document, now);
                 if !taken {
@@ -600,22 +597,19 @@ fn ends_untrued(admitted: &Admitted, held: &HeldDecision<'_>, said: Said, listed
     !listed.trues()
 }
 
-fn ended_side(pair: bool, said: Said) -> (u8, Option<Side>, bool) {
+fn ended_side(pair: bool, said: Said) -> (u8, Option<Side>) {
     if !pair {
-        return (FIRST, None, false);
+        return (FIRST, None);
     }
     match said {
-        Said::Completed(out) if out.side == Side::Prefill => (FIRST, Some(Side::Prefill), false),
-        Said::Released(Some(Side::Prefill), _) => (FIRST, Some(Side::Prefill), false),
+        Said::Completed(out) if out.side == Side::Prefill => (FIRST, Some(Side::Prefill)),
+        Said::Released(Some(Side::Prefill), _) => (FIRST, Some(Side::Prefill)),
         Said::Completed(out) if out.side == Side::Decode => {
             let keep = completed_with_no_byte(&out).then_some(Side::Decode);
-            (DECODES, keep, false)
+            (DECODES, keep)
         }
-        Said::Released(Some(Side::Decode), reason) => {
-            let retry = matches!(reason, ReleaseReason::CommitFailed);
-            (DECODES, Some(Side::Decode), retry)
-        }
-        _ => (FIRST | DECODES, None, false),
+        Said::Released(Some(Side::Decode), _) => (DECODES, Some(Side::Decode)),
+        _ => (FIRST | DECODES, None),
     }
 }
 
@@ -672,11 +666,11 @@ impl InProcess {
         wait
     }
 
-    fn count_decode(&self, lease: u64, target: &Target, tokens: Option<u32>) {
+    fn count_decode(&self, lease: u64, generation: u64, target: &Target, tokens: Option<u32>) {
         self.listings.edit(lease, |item| {
             item.decode_owed = true;
             let Some(tokens) = tokens else { return };
-            let rooms = self.in_force();
+            let rooms = self.in_force_for(generation);
             let admitted = rooms.spec.engine().admitted().map(Arc::as_ref);
             item.listed.set_decode(admitted, &item.room, target, tokens);
         });
@@ -687,7 +681,7 @@ impl InProcess {
             if let Some(target) = answer.decision.pick().and_then(|pick| pick.targets.first()) {
                 let tokens = lease_events::stages_hear(&answer.decision, Side::Decode)
                     .then(|| issued.lease.prompt_size());
-                self.count_decode(issued.lease.id.0, target, tokens);
+                self.count_decode(issued.lease.id.0, issued.lease.generation, target, tokens);
             }
         }
     }
@@ -766,7 +760,7 @@ impl InProcess {
                     && dispatch.target_index == 0;
                 let tokens = (!at_issue)
                     .then(|| lease_events::held_at_send(held, side, dispatch.target_index).0);
-                self.count_decode(lease, held.target, tokens);
+                self.count_decode(lease, held.lease.generation, held.target, tokens);
             } else {
                 self.listings.counted(lease, side, || {
                     lease_events::held_at_send(held, side, dispatch.target_index)
@@ -818,10 +812,11 @@ impl InProcess {
         let (rooms, now) = (self.in_force(), Instant::now());
         // Every guard drop and end restates the worker, whatever became of the room's one turn: its
         // stated load includes the send until restated.
-        let reopened = match (went, rooms.spec.engine().admitted()) {
+        let (reopened, faults) = match (went, rooms.spec.engine().admitted()) {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
-            _ => false,
+            _ => (false, 0),
         };
+        self.note_upkeep(faults);
         let mut wakes = None;
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
@@ -874,6 +869,8 @@ impl InProcess {
 pub(crate) trait LoadReleased: Sync {
     fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16);
 
+    fn in_flight_replica(&'static self, worker: WorkerId, rank: u16);
+
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target);
 
     fn in_flight_wake_id(&self) -> usize;
@@ -884,6 +881,10 @@ impl LoadReleased for InProcess {
         Self::in_flight_guard_dropped(self, worker, rank);
     }
 
+    fn in_flight_replica(&'static self, worker: WorkerId, rank: u16) {
+        let _ = Self::replica_guard_added(self, worker, rank, None);
+    }
+
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
         if listed.was_put_out() {
             self.hand_evicted_room(room, listed, Some(went), listed.live_guards() == 0);
@@ -891,7 +892,9 @@ impl LoadReleased for InProcess {
         }
         let (rooms, now) = (self.in_force(), Instant::now());
         if let Some(admitted) = rooms.spec.engine().admitted() {
-            if admitted.restated_of(went, &self.clock, now) {
+            let (reopened, faults) = admitted.restated_of(went, &self.clock, now);
+            self.note_upkeep(faults);
+            if reopened {
                 self.tickets.reported(&*rooms, now);
             }
         }
@@ -903,6 +906,7 @@ impl LoadReleased for InProcess {
 }
 
 /// Where the placement's end also runs, the second rejudge is an idempotent no-op.
+#[derive(Clone)]
 pub(crate) struct InFlightDrop {
     door: &'static dyn LoadReleased,
     worker: WorkerId,
@@ -916,6 +920,11 @@ impl InFlightDrop {
 
     pub(crate) fn matches(&self, door: &dyn LoadReleased, worker: WorkerId, rank: u16) -> bool {
         ptr::addr_eq(self.door, door) && self.worker == worker && self.rank == rank
+    }
+
+    pub(crate) fn replicate(&self) -> Self {
+        self.door.in_flight_replica(self.worker, self.rank);
+        self.clone()
     }
 }
 
