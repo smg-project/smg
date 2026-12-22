@@ -1369,19 +1369,18 @@ mod tests {
         let assert_turn_matches_map_get = |msg: &Value, label: &str| {
             let slice = [msg.clone()];
             SMALL_SCAN_HITS.with(|c| c.set(0));
+            crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
             let turn = Turn::read(0, &slice).unwrap();
             let total_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            let turn_linear = crate::small_map::LINEAR_LOOKUPS.with(|c| c.get());
             let tools = msg.get("tools").and_then(Value::as_array);
             let calls = msg.get("tool_calls").and_then(Value::as_array);
-            SMALL_SCAN_HITS.with(|c| c.set(0));
+            crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
             let _ = tools.map(|a| tools_from_openai_format(a));
             let _ = calls.map(|a| tool_calls_from_openai_format(a));
-            let helper_hits = SMALL_SCAN_HITS.with(|c| c.get());
-            assert_eq!(
-                total_hits,
-                usize::from(is_small(msg)) + helper_hits,
-                "{label} scan gate"
-            );
+            let helper_linear = crate::small_map::LINEAR_LOOKUPS.with(|c| c.get());
+            assert_eq!(total_hits, usize::from(is_small(msg)), "{label} scan gate");
+            assert_eq!(turn_linear, helper_linear, "{label} helper linear lookups");
             let want_tools: Option<Vec<&Value>> = tools
                 .map(|a| {
                     a.iter()
