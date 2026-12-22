@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
+    registry::Generation,
     worker::{EngineDial, WorkerStatus},
 };
 use tracing::{debug, error, info, warn};
@@ -273,9 +274,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let name = name.clone();
                 let id = id.clone();
                 async move {
-                    let (tokenizer, _) = load_tokenizer(
+                    let (tokenizer, _, mm_config) = load_tokenizer(
                         &app_context,
-                        &id,
                         &name,
                         &source,
                         chat_template.as_deref(),
@@ -283,7 +283,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                     )
                     .await?;
                     #[cfg(test)]
-                    run_step_hook(false, &source).await;
+                    tests::run_step_hook("after_load", &source).await;
+                    cache_multimodal_config(mm_config, &app_context, &id, &name);
                     Ok(tokenizer)
                 }
             })
@@ -315,28 +316,23 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 }
 
 const MAX_WORKER_REVALIDATION_ROUNDS: usize = 8;
+const MAX_SNAPSHOT_RETRIES: usize = 64;
 
 type WorkerCandidate = (String, Option<String>);
+type LoadedTokenizer = (
+    Arc<dyn Tokenizer>,
+    Option<Arc<dyn Worker>>,
+    Option<MultimodalModelConfig>,
+);
 
-#[cfg(test)]
-type StepHook = Arc<
-    dyn Fn(bool, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-        + Send
-        + Sync,
->;
-
-#[cfg(test)]
-tokio::task_local! {
-    static STEP_HOOK: StepHook;
-}
-
-#[cfg(test)]
-async fn run_step_hook(before_lock: bool, source: &str) {
-    if let Ok(hook) = STEP_HOOK.try_with(Arc::clone) {
-        hook(before_lock, source).await;
+fn step_failed(message: impl Into<String>) -> WorkflowError {
+    WorkflowError::StepFailed {
+        step_id: StepId::new("load_tokenizer"),
+        message: message.into(),
     }
 }
 
+#[derive(Default)]
 struct LiveModelCandidates {
     candidates: Vec<WorkerCandidate>,
     live_workers: Vec<Arc<dyn Worker>>,
@@ -349,19 +345,22 @@ impl LiveModelCandidates {
     }
 }
 
+/// `Ok` while a live canonical worker names `cand` and `supplier`, if any, is still registered.
+/// Otherwise records the snapshot in `stale` and returns an empty error that only aborts the
+/// loader.
 async fn ensure_worker_backed(
     ctx: &AppContext,
-    id: &str,
     model_id: &str,
     cand: &WorkerCandidate,
     supplier: Option<&Arc<dyn Worker>>,
     stale: &parking_lot::Mutex<Option<LiveModelCandidates>>,
 ) -> Result<(), String> {
-    let live = snapshot_live_candidates(ctx, model_id).await;
+    let live = snapshot_live_candidates(ctx, model_id)
+        .await
+        .map_err(|e| e.to_string())?;
     if live.is_backed(cand, supplier) {
         return Ok(());
     }
-    ctx.multimodal_config_registry.remove(id);
     *stale.lock() = Some(live);
     Err(String::new())
 }
@@ -370,19 +369,14 @@ fn finish_stale(
     model: &str,
     old_source: &str,
     live: LiveModelCandidates,
-    allow_retry: bool,
 ) -> WorkflowResult<ControlFlow<(), WorkerCandidate>> {
     if let Some(next) = live.candidates.into_iter().next() {
-        if !allow_retry {
-            return Ok(ControlFlow::Break(()));
-        }
-        debug!(model = %model, old_source = %old_source, new_source = %next.0, "Worker tokenizer source changed mid-load; re-resolving");
+        debug!(model = %model, old_source = %old_source, new_source = %next.0, "Worker tokenizer backing changed mid-load; re-resolving");
         Ok(ControlFlow::Continue(next))
     } else if !live.live_workers.is_empty() {
-        Err(WorkflowError::StepFailed {
-            step_id: StepId::new("load_tokenizer"),
-            message: format!("No live worker for model '{model}' supplies a tokenizer source"),
-        })
+        Err(step_failed(format!(
+            "No live worker for model '{model}' supplies a tokenizer source"
+        )))
     } else {
         debug!(model = %model, "Skipping worker tokenizer publication: no live worker serves the model");
         Ok(ControlFlow::Break(()))
@@ -400,7 +394,7 @@ async fn execute_worker_load(
 
     for _ in 0..MAX_WORKER_REVALIDATION_ROUNDS {
         if !app_context.tokenizer_registry.contains(&name) {
-            let live = snapshot_live_candidates(app_context, &name).await;
+            let live = snapshot_live_candidates(app_context, &name).await?;
             if !live.candidates.contains(&cand) {
                 if let Some(next) = live.candidates.into_iter().next() {
                     cand = next;
@@ -408,7 +402,7 @@ async fn execute_worker_load(
             }
         }
         #[cfg(test)]
-        run_step_hook(true, &cand.0).await;
+        tests::run_step_hook("before_lock", &cand.0).await;
 
         let stale = Arc::new(parking_lot::Mutex::new(None::<LiveModelCandidates>));
         let supplier_slot = Arc::new(parking_lot::Mutex::new(None::<Arc<dyn Worker>>));
@@ -423,22 +417,21 @@ async fn execute_worker_load(
                 let (name, id) = (name.clone(), id.clone());
                 let (stale, supplier_slot) = (Arc::clone(&stale), Arc::clone(&supplier_slot));
                 async move {
-                    ensure_worker_backed(&ctx, &id, &name, &cand, None, &stale).await?;
+                    ensure_worker_backed(&ctx, &name, &cand, None, &stale).await?;
                     let res =
-                        load_tokenizer(&ctx, &id, &name, &cand.0, cand.1.as_deref(), cache_cfg)
-                            .await;
+                        load_tokenizer(&ctx, &name, &cand.0, cand.1.as_deref(), cache_cfg).await;
                     #[cfg(test)]
-                    run_step_hook(false, &cand.0).await;
-                    let (tokenizer, supplier) = match res {
+                    tests::run_step_hook("after_load", &cand.0).await;
+                    let (tokenizer, supplier, mm_config) = match res {
                         Ok(loaded) => loaded,
                         Err(err) => {
-                            ensure_worker_backed(&ctx, &id, &name, &cand, None, &stale).await?;
+                            ensure_worker_backed(&ctx, &name, &cand, None, &stale).await?;
                             return Err(err);
                         }
                     };
-                    ensure_worker_backed(&ctx, &id, &name, &cand, supplier.as_ref(), &stale)
-                        .await?;
+                    ensure_worker_backed(&ctx, &name, &cand, supplier.as_ref(), &stale).await?;
                     *supplier_slot.lock() = supplier;
+                    cache_multimodal_config(mm_config, &ctx, &id, &name);
                     // Record ownership under the per-name lock before publication so readers
                     // can identify worker-loaded entries as soon as they appear.
                     ctx.worker_loaded_tokenizers.insert(id);
@@ -451,17 +444,22 @@ async fn execute_worker_load(
             Ok(outcome) => {
                 if let LoadOutcome::Loaded { id: ref lid } = outcome {
                     let supplier = supplier_slot.lock().take();
-                    let live = snapshot_live_candidates(app_context, &name).await;
+                    let live = snapshot_live_candidates(app_context, &name).await?;
                     if !live.is_backed(&cand, supplier.as_ref()) {
-                        let removed = app_context
+                        #[cfg(test)]
+                        tests::run_step_hook("before_rollback_remove", &cand.0).await;
+                        if app_context
                             .tokenizer_registry
                             .remove_if_id(&name, lid)
-                            .is_some();
-                        if removed {
-                            app_context.multimodal_config_registry.remove(lid);
-                            app_context.worker_loaded_tokenizers.remove(lid);
+                            .is_none()
+                        {
+                            debug!(model = %name, old_source = %cand.0, "Worker tokenizer entry left the registry before its rollback; not republishing");
+                            return Ok(StepResult::Success);
                         }
-                        match finish_stale(&name, &cand.0, live, removed)? {
+                        app_context.multimodal_config_registry.remove(lid);
+                        app_context.worker_loaded_tokenizers.remove(lid);
+                        let live = snapshot_live_candidates(app_context, &name).await?;
+                        match finish_stale(&name, &cand.0, live)? {
                             ControlFlow::Break(()) => return Ok(StepResult::Success),
                             ControlFlow::Continue(next) => {
                                 cand = next;
@@ -482,7 +480,7 @@ async fn execute_worker_load(
             }
             Err(e) => {
                 if let Some(live) = stale.lock().take() {
-                    match finish_stale(&name, &cand.0, live, true)? {
+                    match finish_stale(&name, &cand.0, live)? {
                         ControlFlow::Break(()) => return Ok(StepResult::Success),
                         ControlFlow::Continue(next) => {
                             cand = next;
@@ -491,69 +489,85 @@ async fn execute_worker_load(
                     }
                 }
                 error!("Failed to load tokenizer '{}': {}", name, e);
-                return Err(WorkflowError::StepFailed {
-                    step_id: StepId::new("load_tokenizer"),
-                    message: e.to_string(),
-                });
+                return Err(step_failed(e.to_string()));
             }
         }
     }
 
     warn!(model = %name, rounds = MAX_WORKER_REVALIDATION_ROUNDS, "Worker tokenizer source kept changing across revalidation rounds");
-    Err(WorkflowError::StepFailed {
-        step_id: StepId::new("load_tokenizer"),
-        message: format!(
-            "Tokenizer source for model '{name}' changed across {MAX_WORKER_REVALIDATION_ROUNDS} revalidation rounds"
-        ),
-    })
+    Err(step_failed(format!(
+        "Tokenizer source for model '{name}' changed across {MAX_WORKER_REVALIDATION_ROUNDS} revalidation rounds"
+    )))
 }
 
-async fn snapshot_live_candidates(ctx: &AppContext, model_id: &str) -> LiveModelCandidates {
-    let mut tiers: [Vec<(Arc<dyn Worker>, bool)>; 3] = Default::default();
-    for worker in ctx.worker_registry.get_by_model(model_id).iter() {
-        if !worker.connection_mode().uses_grpc_pipeline() {
-            continue;
-        }
-        let Some((status, imported)) = ctx.worker_registry.with_current_worker(worker, || {
-            let imported = ctx
-                .worker_registry
-                .get_id_by_url(worker.url())
-                .is_some_and(|id| registered_by_no_workflow(ctx, &id));
-            (worker.status(), imported)
-        }) else {
-            continue;
+async fn snapshot_live_candidates(
+    ctx: &AppContext,
+    model_id: &str,
+) -> WorkflowResult<LiveModelCandidates> {
+    'snapshot: for _ in 0..MAX_SNAPSHOT_RETRIES {
+        let Some(generation) = ctx.worker_registry.canonical_model_generation(model_id) else {
+            return Ok(LiveModelCandidates::default());
         };
-        match status {
-            WorkerStatus::Ready => tiers[0].push((Arc::clone(worker), imported)),
-            WorkerStatus::Pending => tiers[1].push((Arc::clone(worker), imported)),
-            WorkerStatus::NotReady | WorkerStatus::Failed => {
-                tiers[2].push((Arc::clone(worker), imported));
+        if generation.members().is_empty() {
+            return Ok(LiveModelCandidates::default());
+        }
+        let mut tiers: [Vec<(Arc<dyn Worker>, bool)>; 3] = Default::default();
+        for worker in generation.members().iter() {
+            if !worker.connection_mode().uses_grpc_pipeline() {
+                continue;
             }
-            WorkerStatus::Draining => {}
+            #[cfg(test)]
+            tests::run_step_hook("before_current_worker", worker.url()).await;
+            let Some((status, imported)) = ctx.worker_registry.with_current_worker(worker, || {
+                let imported = ctx
+                    .worker_registry
+                    .get_id_by_url(worker.url())
+                    .is_some_and(|id| registered_by_no_workflow(ctx, &id));
+                (worker.status(), imported)
+            }) else {
+                tokio::task::yield_now().await;
+                continue 'snapshot;
+            };
+            let tier = match status {
+                WorkerStatus::Ready => 0,
+                WorkerStatus::Pending => 1,
+                WorkerStatus::NotReady | WorkerStatus::Failed => 2,
+                WorkerStatus::Draining => continue,
+            };
+            tiers[tier].push((Arc::clone(worker), imported));
+        }
+        let cfg = &ctx.router_config;
+        let (mut candidates, mut live_workers) = (Vec::new(), Vec::new());
+        for (worker, imported) in tiers.into_iter().flatten() {
+            if let Some(src) = tokenizer_source(
+                &worker.metadata().spec.labels,
+                cfg.tokenizer_path.as_deref(),
+                cfg.model_path.as_deref(),
+            ) {
+                let tpl = worker_chat_template(ctx, model_id, worker.as_ref(), imported).await;
+                #[cfg(test)]
+                tests::run_step_hook("after_template", worker.url()).await;
+                let cand = (src.to_owned(), tpl);
+                if !candidates.contains(&cand) {
+                    candidates.push(cand);
+                }
+            }
+            live_workers.push(worker);
+        }
+        if ctx
+            .worker_registry
+            .canonical_model_generation(model_id)
+            .is_some_and(|now| Arc::ptr_eq(&generation, &now))
+        {
+            return Ok(LiveModelCandidates {
+                candidates,
+                live_workers,
+            });
         }
     }
-    let cfg = &ctx.router_config;
-    let (mut candidates, mut live_workers) = (Vec::new(), Vec::new());
-    for (worker, imported) in tiers.into_iter().flatten() {
-        if let Some(src) = tokenizer_source(
-            &worker.metadata().spec.labels,
-            cfg.tokenizer_path.as_deref(),
-            cfg.model_path.as_deref(),
-        ) {
-            let cand = (
-                src.to_owned(),
-                worker_chat_template(ctx, model_id, worker.as_ref(), imported).await,
-            );
-            if !candidates.contains(&cand) {
-                candidates.push(cand);
-            }
-        }
-        live_workers.push(worker);
-    }
-    LiveModelCandidates {
-        candidates,
-        live_workers,
-    }
+    Err(step_failed(format!(
+        "Worker membership for model '{model_id}' kept changing while snapshotting tokenizer candidates"
+    )))
 }
 
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
@@ -561,12 +575,11 @@ async fn snapshot_live_candidates(ctx: &AppContext, model_id: &str) -> LiveModel
 /// an untrusted registration source.
 async fn load_tokenizer(
     app_context: &AppContext,
-    tokenizer_id: &str,
     model_id: &str,
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
-) -> Result<(Arc<dyn Tokenizer>, Option<Arc<dyn Worker>>), String> {
+) -> Result<LoadedTokenizer, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
     let trust_remote_code = config.trust_remote_code.then(|| {
@@ -576,14 +589,8 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let (base_tokenizer, supplier) = match load_from_source(
-        source,
-        chat_template,
-        trust_remote_code,
-    )
-    .await
-    {
-        Ok(tok) => (tok, None),
+    let loaded = match load_from_source(source, chat_template, trust_remote_code).await {
+        Ok(tok) => (tok, None, None),
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
         }
@@ -593,23 +600,17 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-            let (tok, supplier) = fetch_tokenizer_from_worker(
-                app_context,
-                tokenizer_id,
-                model_id,
-                chat_template,
-            )
-            .await
-            .map_err(|worker_err| {
-                format!(
-                    "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                )
-            })?;
-            (tok, Some(supplier))
+            fetch_tokenizer_from_worker(app_context, model_id, chat_template)
+                    .await
+                    .map_err(|worker_err| {
+                        format!(
+                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                        )
+                    })?
         }
     };
 
-    Ok((with_optional_cache(base_tokenizer, cache_cfg), supplier))
+    Ok((with_optional_cache(loaded.0, cache_cfg), loaded.1, loaded.2))
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
@@ -813,10 +814,9 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
 
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
-    tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
-) -> Result<(Arc<dyn Tokenizer>, Arc<dyn Worker>), String> {
+) -> Result<LoadedTokenizer, String> {
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
     if workers.is_empty() {
@@ -854,16 +854,8 @@ async fn fetch_tokenizer_from_worker(
             }
         };
 
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
-            Ok(tokenizer) => return Ok((tokenizer, worker)),
+        match install_bundle(app_context, bundle, chat_template_path).await {
+            Ok((tokenizer, mm_config)) => return Ok((tokenizer, Some(worker), mm_config)),
             Err(e) => {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
                 if !load_warned {
@@ -931,21 +923,27 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
-/// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
-/// configuration under the tokenizer ID.
+/// Unpack and parse on the blocking pool, as for local sources.
 async fn install_bundle(
     app_context: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
     let (tokenizer, mm_config) = on_the_pool(move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await?;
+    Ok((tokenizer, mm_config))
+}
+
+fn cache_multimodal_config(
+    mm_config: Option<MultimodalModelConfig>,
+    app_context: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+) {
     if let Some(cfg) = mm_config {
         app_context
             .multimodal_config_registry
@@ -956,7 +954,6 @@ async fn install_bundle(
             "Preloaded multimodal config from GetTokenizer bundle"
         );
     }
-    Ok(tokenizer)
 }
 
 /// Propagate a panic to the caller so the engine ends the attempt without retrying.

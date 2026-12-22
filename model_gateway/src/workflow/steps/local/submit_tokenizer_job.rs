@@ -166,6 +166,8 @@ pub(crate) fn tokenizer_source<'a>(
         .or_else(|| label("model_id"))
 }
 
+/// An imported worker's card template is a path on its owner's node: it wins only where the
+/// file stands here too, else this node's `--chat-template` comes first.
 pub(crate) async fn worker_chat_template(
     app_context: &AppContext,
     model_id: &str,

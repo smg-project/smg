@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use openai_protocol::{
     model_card::ModelCard,
@@ -498,7 +501,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "m", None)
         .await
         .err()
         .expect("no worker serves a tokenizer");
@@ -615,9 +618,7 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
     load_tokenizer_from_bundle(&bundle, None, false).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    install_bundle(&app_context, "t", "m", bundle, None)
-        .await
-        .unwrap();
+    install_bundle(&app_context, bundle, None).await.unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -1040,7 +1041,7 @@ type PauseGate = Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>
 
 struct CountingTokenizerEngine {
     calls: Arc<AtomicUsize>,
-    bundle: Option<Arc<StreamBundle>>,
+    bundles: Arc<Mutex<VecDeque<Arc<StreamBundle>>>>,
     expected_api_key: Option<String>,
     /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
     never_answers: Option<mpsc::UnboundedSender<()>>,
@@ -1154,7 +1155,15 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
                 return Err(Status::unauthenticated("invalid api key"));
             }
         }
-        let Some(bundle) = &self.bundle else {
+        let bundle = {
+            let mut queue = self.bundles.lock().await;
+            if queue.len() > 1 {
+                queue.pop_front()
+            } else {
+                queue.front().cloned()
+            }
+        };
+        let Some(bundle) = bundle else {
             return Err(Status::unimplemented("no tokenizer bundle"));
         };
         let chunk = common::GetTokenizerChunk {
@@ -1176,7 +1185,7 @@ async fn spawn_tokenizer_engine(
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     serve(CountingTokenizerEngine {
         calls,
-        bundle,
+        bundles: Arc::new(Mutex::new(bundle.into_iter().collect())),
         expected_api_key,
         never_answers: None,
         pause: None,
@@ -1216,7 +1225,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
     for status in [Ready, Ready, Ready, Pending] {
         let (addr, server) = serve(CountingTokenizerEngine {
             calls: Arc::clone(&calls),
-            bundle: Some(Arc::clone(&bundle)),
+            bundles: Arc::new(Mutex::new(VecDeque::from([Arc::clone(&bundle)]))),
             expected_api_key: None,
             never_answers: (status == Ready).then(|| asked.clone()),
             pause: None,
@@ -1236,7 +1245,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
     let app_context = app_context(workers);
 
     let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
-    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None);
+    let fetch = fetch_tokenizer_from_worker(&app_context, "m", None);
     tokio::pin!(fetch);
     for worker in 1..=3 {
         tokio::select! {
@@ -1250,7 +1259,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
         tokio::time::advance(bound).await;
         tokio::time::resume();
     }
-    let (tokenizer, _) = fetch.await.expect("the fourth worker serves its tokenizer");
+    let (tokenizer, _, _) = fetch.await.expect("the fourth worker serves its tokenizer");
     for server in servers {
         server.abort();
     }
@@ -1342,7 +1351,7 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
         .build();
     workers.register(Arc::new(serving_worker)).unwrap();
 
-    let (tokenizer, _) = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let (tokenizer, _, _) = fetch_tokenizer_from_worker(&app_context(workers), "m", None)
         .await
         .expect("failover to second engine should succeed");
 
@@ -1427,7 +1436,7 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let (tokenizer, _) = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let (tokenizer, _, _) = fetch_tokenizer_from_worker(&app_context(workers), "m", None)
         .await
         .expect("failover to rank with valid key should succeed");
 
@@ -1481,6 +1490,22 @@ fn worker_with_source(
     )
 }
 
+type StepHook = Arc<
+    dyn Fn(&'static str, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+tokio::task_local! {
+    static STEP_HOOK: StepHook;
+}
+
+pub(super) async fn run_step_hook(phase: &'static str, detail: &str) {
+    if let Ok(hook) = STEP_HOOK.try_with(Arc::clone) {
+        hook(phase, detail).await;
+    }
+}
+
 type PhaseHook = Arc<
     dyn Fn(&str, Option<&str>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
@@ -1491,6 +1516,9 @@ type PhaseHook = Arc<
 struct TestStepHooks {
     before_lock: Option<PhaseHook>,
     after_load: Option<PhaseHook>,
+    before_current_worker: Option<PhaseHook>,
+    after_template: Option<PhaseHook>,
+    before_rollback_remove: Option<PhaseHook>,
 }
 
 fn pause_once_hook() -> (
@@ -1523,14 +1551,17 @@ async fn execute_load_step(
     context: &mut WorkflowContext<TokenizerWorkflowData>,
     hooks: TestStepHooks,
 ) -> WorkflowResult<StepResult> {
-    let combined: StepHook = Arc::new(move |before_lock, source| {
-        let selected = if before_lock {
-            hooks.before_lock.clone()
-        } else {
-            hooks.after_load.clone()
+    let combined: StepHook = Arc::new(move |phase, detail| {
+        let selected = match phase {
+            "before_lock" => hooks.before_lock.clone(),
+            "after_load" => hooks.after_load.clone(),
+            "before_current_worker" => hooks.before_current_worker.clone(),
+            "after_template" => hooks.after_template.clone(),
+            "before_rollback_remove" => hooks.before_rollback_remove.clone(),
+            _ => None,
         };
         match selected {
-            Some(hook) => hook(source, None),
+            Some(hook) => hook(detail, None),
             None => Box::pin(async {}),
         }
     });
@@ -1851,7 +1882,7 @@ async fn replacing_a_bundle_supplier_mid_fetch_publishes_the_replacement_and_dro
     let calls = Arc::new(AtomicUsize::new(0));
     let (addr, server) = serve(CountingTokenizerEngine {
         calls: Arc::clone(&calls),
-        bundle: Some(old_bundle),
+        bundles: Arc::new(Mutex::new(VecDeque::from([old_bundle]))),
         expected_api_key: None,
         never_answers: None,
         pause: Some(Arc::new(Mutex::new(Some((reached_tx, resume_rx))))),
@@ -1964,6 +1995,7 @@ async fn a_queued_obsolete_worker_job_does_not_publish_ahead_of_its_replacement(
     let hooks1 = TestStepHooks {
         before_lock: Some(before_lock),
         after_load: Some(after_load),
+        ..Default::default()
     };
     let mut ctx1 = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -2139,24 +2171,20 @@ async fn replacing_a_bundle_supplier_in_place_with_the_same_source_fetches_the_n
 
     let (reached_tx, reached_rx) = oneshot::channel();
     let (resume_tx, resume_rx) = oneshot::channel();
-    let old_calls = Arc::new(AtomicUsize::new(0));
-    let (old_addr, old_server) = serve(CountingTokenizerEngine {
-        calls: Arc::clone(&old_calls),
-        bundle: Some(old_bundle),
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = serve(CountingTokenizerEngine {
+        calls: Arc::clone(&calls),
+        bundles: Arc::new(Mutex::new(VecDeque::from([old_bundle, new_bundle]))),
         expected_api_key: None,
         never_answers: None,
         pause: Some(Arc::new(Mutex::new(Some((reached_tx, resume_rx))))),
     })
     .await;
-    let new_calls = Arc::new(AtomicUsize::new(0));
-    let (new_addr, new_server) =
-        spawn_tokenizer_engine(Arc::clone(&new_calls), Some(new_bundle), None).await;
 
     let workers = WorkerRegistry::new();
-    let old_url = format!("grpc://{old_addr}");
-    let new_url = format!("grpc://{new_addr}");
+    let url = format!("grpc://{addr}");
     let w1 = workers
-        .register(worker_with_source(&old_url, "m", "/no/such/remote", None))
+        .register(worker_with_source(&url, "m", "/no/such/remote", None))
         .expect("register worker");
     let app_context = app_context(workers);
 
@@ -2172,29 +2200,28 @@ async fn replacing_a_bundle_supplier_in_place_with_the_same_source_fetches_the_n
 
     reached_rx
         .await
-        .expect("GetTokenizer RPC reached old engine");
-    assert!(app_context.worker_registry.remove(&w1).is_some());
-    app_context
-        .worker_registry
-        .register(worker_with_source(&new_url, "m", "/no/such/remote", None))
-        .expect("register replacement engine with same source");
-    resume_tx.send(()).expect("release old GetTokenizer RPC");
+        .expect("GetTokenizer RPC reached test engine");
+    assert!(
+        app_context
+            .worker_registry
+            .replace(&w1, worker_with_source(&url, "m", "/no/such/remote", None),),
+        "in-place same-URL replacement must succeed"
+    );
+    resume_tx.send(()).expect("release first GetTokenizer RPC");
 
     assert_eq!(
         step.await.unwrap().expect("step succeeds"),
         StepResult::Success
     );
-    old_server.abort();
-    new_server.abort();
+    server.abort();
 
     let entry = app_context
         .tokenizer_registry
         .get_by_name("m")
-        .expect("new engine bundle published");
+        .expect("new incarnation bundle published");
     assert_eq!(entry.tokenizer.token_to_id("new_incarnation"), Some(0));
     assert_eq!(entry.tokenizer.token_to_id("old_incarnation"), None);
-    assert_eq!(old_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(new_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -2255,4 +2282,397 @@ async fn continuous_worker_source_churn_ends_at_the_revalidation_bound() {
     );
     assert_eq!(round.load(Ordering::SeqCst), MAX_WORKER_REVALIDATION_ROUNDS);
     assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+}
+
+#[tokio::test]
+async fn a_departed_models_queued_load_does_not_publish_an_aliasing_models_tokenizer() {
+    let dir_a = tokenizer_dir_with_token("tok_a");
+    let dir_b = tokenizer_dir_with_token("tok_b");
+    let source_a = dir_a.path().to_str().unwrap().to_string();
+    let source_b = dir_b.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let w_a = workers
+        .register(worker_with_source(
+            "grpc://wa:30000",
+            "model-a",
+            &source_a,
+            None,
+        ))
+        .expect("register model-a worker");
+    assert!(workers.remove(&w_a).is_some());
+
+    let aliasing_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wb:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("model-b").with_alias("model-a"))
+            .label("tokenizer_path", &source_b)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    workers
+        .register(aliasing_b)
+        .expect("register model-b aliasing model-a");
+    let app_context = app_context(workers);
+
+    let mut stale_ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t-a-stale", "model-a", &source_a, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        LoadTokenizerStep
+            .execute(&mut stale_ctx)
+            .await
+            .expect("stale load skips cleanly"),
+        StepResult::Success
+    );
+    assert!(
+        app_context
+            .tokenizer_registry
+            .get_by_name("model-a")
+            .is_none(),
+        "an aliasing model's tokenizer must not be published under the departed canonical model's name"
+    );
+
+    app_context
+        .worker_registry
+        .register(worker_with_source(
+            "grpc://wa2:30000",
+            "model-a",
+            &source_a,
+            None,
+        ))
+        .expect("canonical model-a returns");
+    let mut fresh_ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t-a-fresh", "model-a", &source_a, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        LoadTokenizerStep
+            .execute(&mut fresh_ctx)
+            .await
+            .expect("fresh canonical load succeeds"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("model-a")
+        .expect("canonical model-a tokenizer published");
+    assert_eq!(entry.source, source_a);
+    assert_eq!(entry.tokenizer.token_to_id("tok_a"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("tok_b"), None);
+}
+
+#[tokio::test]
+async fn same_url_replacement_during_snapshot_is_not_mistaken_for_last_worker_leaving() {
+    let dir = tokenizer_dir_with_token("kept_tok");
+    let source = dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source("grpc://w1:30000", "m", &source, None))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_ref = Arc::clone(&seen);
+    let registry_ref = Arc::clone(&app_context.worker_registry);
+    let source_ref = source.clone();
+    let before_current_worker: PhaseHook = Arc::new(move |_url, _tpl| {
+        let n = seen_ref.fetch_add(1, Ordering::SeqCst) + 1;
+        let registry = Arc::clone(&registry_ref);
+        let worker_id = worker_id.clone();
+        let source = source_ref.clone();
+        Box::pin(async move {
+            if n == 2 {
+                assert!(registry.replace(
+                    &worker_id,
+                    worker_with_source("grpc://w1:30000", "m", &source, None),
+                ));
+            }
+        })
+    });
+    let hooks = TestStepHooks {
+        before_current_worker: Some(before_current_worker),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        execute_load_step(&mut ctx, hooks)
+            .await
+            .expect("step succeeds"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("same-URL replacement during snapshot must not skip publication");
+    assert_eq!(entry.source, source);
+    assert_eq!(entry.tokenizer.token_to_id("kept_tok"), Some(0));
+}
+
+#[tokio::test]
+async fn same_url_replacement_during_template_resolution_retries_snapshot() {
+    let dir = tokenizer_dir_with_token("hello");
+    let source = dir.path().to_str().unwrap().to_string();
+    let tpl_dir = tempfile::tempdir().unwrap();
+    let old_tpl_path = tpl_dir.path().join("old.jinja");
+    let new_tpl_path = tpl_dir.path().join("new.jinja");
+    std::fs::write(&old_tpl_path, "old: {{ messages[0]['content'] }}").unwrap();
+    std::fs::write(&new_tpl_path, "new: {{ messages[0]['content'] }}").unwrap();
+    let old_tpl = old_tpl_path.to_str().unwrap().to_string();
+    let new_tpl = new_tpl_path.to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &source,
+            Some(&old_tpl),
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_ref = Arc::clone(&fired);
+    let ctx_ref = Arc::clone(&app_context);
+    let source_ref = source.clone();
+    let new_tpl_ref = new_tpl.clone();
+    let after_template: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx_ref);
+        let fired = Arc::clone(&fired_ref);
+        let worker_id = worker_id.clone();
+        let source = source_ref.clone();
+        let new_tpl = new_tpl_ref.clone();
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m") && !fired.swap(true, Ordering::SeqCst) {
+                assert!(ctx.worker_registry.replace(
+                    &worker_id,
+                    worker_with_source("grpc://w1:30000", "m", &source, Some(&new_tpl)),
+                ));
+            }
+        })
+    });
+    let hooks = TestStepHooks {
+        after_template: Some(after_template),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &source, Some(old_tpl), true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        execute_load_step(&mut ctx, hooks)
+            .await
+            .expect("step succeeds"),
+        StepResult::Success
+    );
+    assert!(fired.load(Ordering::SeqCst));
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement template published");
+    assert_eq!(rendered(&entry), "new: hi");
+}
+
+#[tokio::test]
+async fn rollback_rechecks_membership_after_removal_and_loads_racing_import() {
+    let old_dir = tokenizer_dir_with_token("old_tok");
+    let new_dir = tokenizer_dir_with_token("new_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let w1 = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register first worker");
+    let app_context = app_context(workers);
+
+    let removed_w1 = Arc::new(AtomicBool::new(false));
+    let removed_w1_ref = Arc::clone(&removed_w1);
+    let ctx_for_remove = Arc::clone(&app_context);
+    let before_current_worker: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx_for_remove);
+        let flag = Arc::clone(&removed_w1_ref);
+        let w1 = w1.clone();
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m") && !flag.swap(true, Ordering::SeqCst) {
+                assert!(ctx.worker_registry.remove(&w1).is_some());
+            }
+        })
+    });
+
+    let arrived_w2 = Arc::new(AtomicBool::new(false));
+    let arrived_w2_ref = Arc::clone(&arrived_w2);
+    let ctx_for_arrive = Arc::clone(&app_context);
+    let new_source_ref = new_source.clone();
+    let before_rollback_remove: PhaseHook = Arc::new(move |_src, _tpl| {
+        let ctx = Arc::clone(&ctx_for_arrive);
+        let flag = Arc::clone(&arrived_w2_ref);
+        let new_source = new_source_ref.clone();
+        Box::pin(async move {
+            if !flag.swap(true, Ordering::SeqCst) {
+                assert!(
+                    ctx.tokenizer_registry.contains("m"),
+                    "published entry is still visible to a racing import before rollback removal"
+                );
+                ctx.worker_registry
+                    .register(worker_with_source(
+                        "grpc://w2:30000",
+                        "m",
+                        &new_source,
+                        None,
+                    ))
+                    .expect("register racing worker");
+            }
+        })
+    });
+
+    let hooks = TestStepHooks {
+        before_current_worker: Some(before_current_worker),
+        before_rollback_remove: Some(before_rollback_remove),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        execute_load_step(&mut ctx, hooks)
+            .await
+            .expect("step succeeds"),
+        StepResult::Success
+    );
+    assert!(removed_w1.load(Ordering::SeqCst));
+    assert!(arrived_w2.load(Ordering::SeqCst));
+
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("racing worker must not be stranded without a tokenizer after rollback");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("new_tok"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_tok"), None);
+}
+
+#[tokio::test]
+async fn cancelling_during_revalidation_does_not_leak_bundle_multimodal_config_to_retry() {
+    let old_dir = tokenizer_dir_with_token("old_bundle_tok");
+    let new_dir = tokenizer_dir_with_token("new_local_tok");
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let old_bundle = Arc::new(bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(old_dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        ("config.json", r#"{"model_type": "stale_mm"}"#.to_string()),
+    ]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), Some(old_bundle), None).await;
+    let url = format!("grpc://{addr}");
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(&url, "m", "/no/such/old/source", None))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let paused_slot = Arc::new(Mutex::new(Some(paused_tx)));
+    let calls_ref = Arc::clone(&calls);
+    let before_current_worker: PhaseHook = Arc::new(move |_url, _tpl| {
+        let calls = Arc::clone(&calls_ref);
+        let paused_slot = Arc::clone(&paused_slot);
+        Box::pin(async move {
+            if calls.load(Ordering::SeqCst) == 1 {
+                if let Some(tx) = paused_slot.lock().await.take() {
+                    let _ = tx.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    });
+    let hooks = TestStepHooks {
+        before_current_worker: Some(before_current_worker),
+        ..Default::default()
+    };
+
+    let mut ctx1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", "/no/such/old/source", None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test aborts the spawned task")]
+    let attempt1 = tokio::spawn(async move { execute_load_step(&mut ctx1, hooks).await });
+
+    paused_rx
+        .await
+        .expect("attempt 1 paused during post-load revalidation");
+    attempt1.abort();
+    let _ = attempt1.await;
+    server.abort();
+
+    assert!(app_context
+        .worker_registry
+        .replace(&worker_id, worker_with_source(&url, "m", &new_source, None),));
+
+    let mut ctx2 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", "/no/such/old/source", None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    assert_eq!(
+        LoadTokenizerStep
+            .execute(&mut ctx2)
+            .await
+            .expect("retry succeeds with replacement local source"),
+        StepResult::Success
+    );
+
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement tokenizer published");
+    assert_eq!(entry.id, "t1");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("new_local_tok"), Some(0));
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "cancelled bundle fetch must not leave its multimodal config attached to a retried load"
+    );
 }
