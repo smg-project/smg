@@ -469,6 +469,7 @@ pub(super) struct PendingFree<'a> {
     deltas: [i32; BandEntries::LEVELS],
     open_deltas: [i32; BandEntries::LEVELS],
     any: bool,
+    pub(super) readiness_fault: bool,
 }
 
 impl<'a> PendingFree<'a> {
@@ -480,6 +481,7 @@ impl<'a> PendingFree<'a> {
             deltas: [0; BandEntries::LEVELS],
             open_deltas: [0; BandEntries::LEVELS],
             any: false,
+            readiness_fault: false,
         }
     }
 
@@ -579,6 +581,7 @@ struct RecheckStep {
     added: u64,
     ready: bool,
     deferred: bool,
+    readiness_fault: Option<bool>,
 }
 
 impl RecheckStep {
@@ -587,6 +590,7 @@ impl RecheckStep {
         added: 0,
         ready: false,
         deferred: false,
+        readiness_fault: None,
     };
     const DEFERRED: Self = Self {
         deferred: true,
@@ -753,15 +757,15 @@ impl Since {
         false
     }
 
-    fn routable(&self) -> bool {
+    fn routable(&self) -> Option<bool> {
         self.routable_with(None)
     }
 
     #[cold]
     #[inline(never)]
-    fn routable_with(&self, mut deferred: Option<&mut DeferredPanics>) -> bool {
+    fn routable_with(&self, mut deferred: Option<&mut DeferredPanics>) -> Option<bool> {
         let Some(worker) = self.object.upgrade() else {
-            return false;
+            return Some(false);
         };
         let check = || {
             #[cfg(test)]
@@ -773,7 +777,7 @@ impl Since {
         match catch_unwind(AssertUnwindSafe(check)) {
             Ok(ready) => {
                 self.readiness_panicked.store(false, Relaxed);
-                ready
+                Some(ready)
             }
             Err(panic) => {
                 let first = !self.readiness_panicked.swap(true, SeqCst);
@@ -797,7 +801,7 @@ impl Since {
                         defer_contained(log);
                     }
                 }
-                false
+                None
             }
         }
     }
@@ -979,11 +983,17 @@ impl Since {
         outer: Option<&mut PendingFree<'a>>,
     ) -> bool {
         let mut deferred = DeferredPanics::default();
+        let _obs_defer = self
+            .load
+            .room_lock
+            .is_some()
+            .then(super::defer_in_flight_observers);
         let mut local = PendingFree::new(&self.load_limits, self.pool);
         let own = outer.is_none();
         let pending = outer.unwrap_or(&mut local);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
+        let mut readiness_fault = None;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
             let step = self.rejudged_step(notify, check_readiness, pending, &mut deferred);
@@ -991,6 +1001,9 @@ impl Since {
             check_readiness = false;
             if step.deferred {
                 break;
+            }
+            if step.readiness_fault.is_some() {
+                readiness_fault = step.readiness_fault;
             }
             net_cleared = if step.ready {
                 (net_cleared | (step.cleared & OVER_MASK)) & !step.added
@@ -1004,15 +1017,27 @@ impl Since {
                 recrossed = self.crossed_with_pending(Some(pending));
                 net_cleared &= !recrossed;
             }
-            if (step.cleared & NOT_READY != 0 && !self.routable())
-                || (step.added & NOT_READY != 0 && self.routable())
-            {
-                check_readiness = true;
-                continue;
+            if step.cleared & NOT_READY != 0 {
+                let checked = self.routable();
+                readiness_fault = Some(checked.is_none());
+                if checked != Some(true) {
+                    check_readiness = true;
+                    continue;
+                }
+            } else if step.added & NOT_READY != 0 {
+                let checked = self.routable();
+                readiness_fault = Some(checked.is_none());
+                if checked == Some(true) {
+                    check_readiness = true;
+                    continue;
+                }
             }
             if !live || (recrossed == 0 && step.added & OVER_MASK == 0) {
                 break;
             }
+        }
+        if let Some(fault) = readiness_fault {
+            pending.readiness_fault = fault;
         }
         if !own {
             return net_cleared != 0;
@@ -1104,8 +1129,11 @@ impl Since {
                     }
                 }
             }
-            let routable = |deferred: &mut DeferredPanics| {
-                self.routable_with(room_guard.is_some().then_some(deferred))
+            let mut readiness_fault = None;
+            let mut routable = |deferred: &mut DeferredPanics| {
+                let checked = self.routable_with(room_guard.is_some().then_some(deferred));
+                readiness_fault = Some(checked.is_none());
+                checked.unwrap_or(false)
             };
             if check_readiness {
                 if routable(deferred) {
@@ -1145,6 +1173,7 @@ impl Since {
                     added: 0,
                     ready: was & NOT_READY == 0,
                     deferred: false,
+                    readiness_fault,
                 };
             }
             #[cfg(test)]
@@ -1167,6 +1196,7 @@ impl Since {
                         added,
                         ready: next & NOT_READY == 0,
                         deferred: false,
+                        readiness_fault,
                     };
                 }
                 Err(_) => continue,

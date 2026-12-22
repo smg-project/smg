@@ -100,6 +100,9 @@ pub(crate) trait Room {
     fn unbooking_closed(&self) -> bool {
         false
     }
+    fn needs_unobservable_refresh(&self) -> bool {
+        false
+    }
     fn unstaffed(&self) -> bool;
     /// Reading clears it; the next pass of the load limits sets it again while it holds.
     fn unlisted(&self) -> bool;
@@ -175,6 +178,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn unbooking_closed(&self) -> bool {
         (**self).unbooking_closed()
+    }
+
+    fn needs_unobservable_refresh(&self) -> bool {
+        (**self).needs_unobservable_refresh()
     }
 
     fn unstaffed(&self) -> bool {
@@ -282,6 +289,10 @@ impl Room for Handed<'_> {
 
     fn unbooking_closed(&self) -> bool {
         Room::unbooking_closed(self.room)
+    }
+
+    fn needs_unobservable_refresh(&self) -> bool {
+        Room::needs_unobservable_refresh(self.room)
     }
 
     fn unstaffed(&self) -> bool {
@@ -2088,14 +2099,14 @@ impl File {
 
     #[cold]
     #[inline(never)]
-    fn waits_again<'a, R: Rooms>(
+    fn waits_again<R: Rooms>(
         locked: &mut FileLock<'_>,
         (id, mut ticket): (u64, Ticket),
         asked: &Asked<'_>,
         room: &dyn Room,
-        rooms: &'a R,
+        rooms: &R,
         now: Instant,
-    ) -> Option<DeferredSeek<R::Room<'a>>> {
+    ) -> Option<(u64, u64)> {
         let (admission, model) = (Arc::clone(&ticket.admission), Arc::clone(&ticket.model));
         let (part, pools, band) = (ticket.part, ticket.pools, ticket.band);
         (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Idle);
@@ -2150,12 +2161,13 @@ impl File {
         file.tickets.insert(id, ticket);
         room.waits(true);
         let under = rooms.number();
-        let owned = rooms.room(&admission, &model, pools);
-        if let Some(owned) = owned
-            .as_ref()
+        if let Some(owned) = room
+            .needs_unobservable_refresh()
+            .then(|| rooms.room(&admission, &model, pools))
+            .flatten()
             .filter(|r| r.number() == room.number() && rooms.needs_unobservable_refresh(r))
         {
-            release_left((locked, rooms), owned, (part, pools), (true, None));
+            release_left((locked, rooms), &owned, (part, pools), (true, None));
             if rooms.number() != locked.under {
                 return None;
             }
@@ -2163,8 +2175,9 @@ impl File {
             room.unbook_quiet(part, pools);
         }
         locked.wake(&admission, &model, room, room.entries().ages(), under, now);
-        let seek_id = locked.deferred_for(&admission, &model, room, under, now)?;
-        Some(DeferredSeek(seek_id, under, owned?))
+        locked
+            .deferred_for(&admission, &model, room, under, now)
+            .map(|seek_id| (seek_id, under))
     }
 
     fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
@@ -2472,7 +2485,9 @@ impl Tickets {
                                     now,
                                 );
                                 drop(locked);
-                                self.seek_deferred(deferred, now);
+                                if let Some((seek_id, lent)) = deferred {
+                                    self.seek_deferred_on(seek_id, lent, room, now);
+                                }
                                 return (
                                     Admitted::Held {
                                         id,
@@ -2853,12 +2868,16 @@ impl Tickets {
         }
     }
 
+    fn seek_deferred_on(&self, id: u64, lent: u64, room: &dyn Room, now: Instant) {
+        let seeker = self.file.lock().claim_deferred_seek(id, lent, room, now);
+        if let Some(seeker) = seeker {
+            self.seek_with(id, lent, room, seeker, now);
+        }
+    }
+
     pub(super) fn seek_deferred<R: Room>(&self, deferred: Option<DeferredSeek<R>>, now: Instant) {
         if let Some(DeferredSeek(id, lent, room)) = deferred {
-            let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
-            if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now);
-            }
+            self.seek_deferred_on(id, lent, &room, now);
         }
     }
 

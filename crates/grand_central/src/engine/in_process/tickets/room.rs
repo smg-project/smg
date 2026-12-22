@@ -75,6 +75,10 @@ impl Room for LoadLimits {
         Self::unbooking_closed(self)
     }
 
+    fn needs_unobservable_refresh(&self) -> bool {
+        Self::needs_unobservable_recheck(self)
+    }
+
     fn unstaffed(&self) -> bool {
         Self::unstaffed(self)
     }

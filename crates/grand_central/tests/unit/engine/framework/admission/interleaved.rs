@@ -379,3 +379,86 @@ fn draining_cas_racing_ready_observer_revalidates_added_not_ready() {
     assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 1);
     assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 1);
 }
+
+#[test]
+fn stale_state_readiness_drain_under_request_metrics_does_not_self_deadlock() {
+    use std::sync::mpsc;
+
+    use smg_worker::{
+        health::circuit_breaker::CircuitBreakerConfig,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        test_support::no_health_check,
+        worker::WorkerStatus,
+    };
+
+    use crate::engine::framework::admission::NOT_READY;
+
+    let config = || CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..CircuitBreakerConfig::default()
+    };
+    let retired: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://stale-room-lock:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(config())
+            .build(),
+    );
+    retired.set_status(WorkerStatus::Ready);
+    let replacement: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://stale-room-lock:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(config())
+            .build(),
+    );
+    assert!(replacement.inherit_shared_state_from(&*retired));
+    retired.abort_background_tasks();
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+    rule.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut r = room(vec![rule], 0);
+    r.ids.push(super::worker_id(&*replacement));
+    r.workers = Arc::from([Arc::clone(&replacement)]);
+    let start = Instant::now();
+    r.staffed(&r.loads(&[(0, 0)], start), start);
+    assert_eq!(r.load_limits.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(r.load_limits.pools[0].open[0].load(SeqCst), 1);
+
+    let member = r
+        .admitted
+        .member_of(&r.load_limits, 0, (r.ids[0], 0))
+        .expect("member");
+    assert!(member.load.room_lock.is_some());
+
+    // Tripping the shared breaker through the retired worker inside swept()'s observer deferral
+    // queues a stale-state notification that drains into rejudged_step under room_lock.
+    let (tx, rx) = mpsc::channel();
+    let retired_cb = Arc::clone(&retired);
+    let member_check = Arc::clone(&member);
+    let limits_check = Arc::clone(&r.load_limits);
+    let handle = std::thread::spawn(move || {
+        let t1 = start + Duration::from_secs(1);
+        look::at_the_look(move || {
+            retired_cb.record_circuit_breaker_outcome(false);
+        });
+        let (_, faults) = r.admitted.swept(&r.clock, t1);
+        assert_eq!(faults, 0);
+        let _ = tx.send(());
+        r
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "draining stale-state readiness notification under request-metrics room_lock deadlocked"
+    );
+    let _r = handle.join().expect("swept thread");
+    assert_ne!(
+        member_check.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "tripped shared breaker must mark replacement NOT_READY"
+    );
+    assert_eq!(limits_check.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(limits_check.pools[0].open[0].load(SeqCst), 0);
+}

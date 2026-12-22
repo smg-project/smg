@@ -1084,13 +1084,15 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
     go_look.wait();
 
     // Restate has now dropped `turn` (restating is even) with room still at -inf, paused right
-    // before `rejudged()` republishes valid room. Failing placement on t1 returns its turn via
-    // `Booking::end_turn` -> `wake_one` without acquiring `Admitted::kept`.
+    // before `rejudged()` republishes valid room. Retrying t1 requeues it ahead of t2 without
+    // acquiring `Admitted::kept`.
     in_rejudge.wait();
-    assert!(
-        place_tok(&tokens100, 0, -100, Some(t1)).is_err(),
-        "turned request t1 must be rejected while published room is -inf"
-    );
+    let Err(Unplaced::Held(t1_again)) = place_tok(&tokens100, 0, -100, Some(t1)) else {
+        panic!("turned request t1 must wait again while published room is -inf");
+    };
+    assert_eq!(t1_again.id, t1.id);
+    let mut wait1 = pin!(engine.turn(t1_again));
+    let t1_while_invalidated = wait1.as_mut().poll(&mut cx);
     let turned_while_invalidated = wait2.as_mut().poll(&mut cx);
     let placed_while_invalidated = if turned_while_invalidated == Poll::Ready(Turn::Now) {
         Some(place_tok(&tokens100, 0, -100, Some(t2)).is_ok())
@@ -1102,17 +1104,34 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
     handle.join().expect("restate thread");
 
     assert_eq!(
+        t1_while_invalidated,
+        Poll::Pending,
+        "requeued first-fit ticket must not receive a turn while published room is invalidated"
+    );
+    assert_eq!(
         turned_while_invalidated,
         Poll::Pending,
         "uncapped first-fit ticket must not receive a turn while published room is invalidated (placed_while_invalidated={placed_while_invalidated:?})"
     );
     assert_eq!(
+        wait1.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "rejudged republishing valid room 300 must wake t1 ahead of t2"
+    );
+    assert!(
+        wait2.as_mut().poll(&mut cx).is_pending(),
+        "t2 must remain behind requeued t1"
+    );
+    let mut placed = place_tok(&tokens100, 0, -100, Some(t1_again))
+        .expect("t1 granted after valid room republish must place without being shed");
+    placed.sent(Side::Single);
+    assert_eq!(
         wait2.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
-        "rejudged republishing valid room 300 must wake the waiting ticket"
+        "t2 must receive its turn once t1 places with room remaining"
     );
-    let mut placed = place_tok(&tokens100, 0, -100, Some(t2))
-        .expect("ticket granted after valid room republish must place without being shed");
-    placed.sent(Side::Single);
-    drop((a, b, c, placed));
+    let mut placed2 = place_tok(&tokens100, 0, -100, Some(t2))
+        .expect("t2 granted after t1 places must place without being shed");
+    placed2.sent(Side::Single);
+    drop((a, b, c, placed, placed2));
 }

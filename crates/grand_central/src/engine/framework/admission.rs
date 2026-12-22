@@ -2170,6 +2170,7 @@ impl Held {
                     cleared |= since.stabilize_with(true, false, Some(&mut pending));
                 }
             }
+            needs_retry |= pending.readiness_fault;
             if pending.flush() {
                 load_limits.latched();
                 load_limits.owe();

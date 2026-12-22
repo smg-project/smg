@@ -1644,3 +1644,78 @@ fn requeuing_stale_turn_enforces_admission_and_band_caps_but_exempts_put_back() 
     assert_eq!(spec.pool().booked.get(), 0);
     assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
 }
+
+#[test]
+fn ordinary_requeue_reuses_cached_room_without_rooms_lookup() {
+    struct CountingRooms {
+        spec: Spec,
+        lookups: Cell<u32>,
+    }
+
+    impl Rooms for CountingRooms {
+        type Room<'a> = &'a Pool;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.lookups.set(self.lookups.get() + 1);
+            self.spec.room(admission, model, pools)
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let rooms = CountingRooms {
+        spec: Spec::of(0),
+        lookups: Cell::new(0),
+    };
+    let first = held(tickets.admit(&asked(-100, 1), rooms.spec.pool(), &rooms, now));
+    let second = held(tickets.admit(&asked(-100, 2), rooms.spec.pool(), &rooms, now));
+
+    rooms.spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, rooms.spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+
+    rooms.spec.pool().free.set(0);
+    rooms.lookups.set(0);
+    let again = Asked {
+        ticket: Some(first),
+        ..asked(-100, 1)
+    };
+    let returned = tickets.admit(
+        &again,
+        rooms.spec.pool(),
+        &rooms,
+        now + Duration::from_secs(1),
+    );
+    assert_eq!(
+        returned,
+        Admitted::Held {
+            id: first,
+            max_wait_micros: 9_000_000,
+            filed: false,
+        }
+    );
+    assert_eq!(
+        rooms.lookups.get(),
+        0,
+        "ordinary requeue must reuse the cached room without calling Rooms::room"
+    );
+    assert_eq!(rooms.spec.pool().booked.get(), 0);
+
+    rooms.spec.pool().free.set(1);
+    wake(
+        &tickets,
+        ADMISSION,
+        MODEL,
+        rooms.spec.pool(),
+        now + Duration::from_secs(2),
+    );
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, second), None);
+}
