@@ -13,6 +13,12 @@ pub(super) struct Said {
     idle: bool,
 }
 
+impl Said {
+    pub(super) fn is_stale(self) -> bool {
+        self.stale
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Edge {
     Stale,

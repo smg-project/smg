@@ -4908,55 +4908,75 @@ fn retiring_quiescent_rooms_demotes_tiers_and_preserves_active_bookings_and_read
 
 #[test]
 fn first_pass_reservation_prevents_room_retirement_until_finished() {
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let decode_rule = LoadLimitRule {
-        role: "decode",
-        pool: 1,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally))
-    };
-    let hold = Hold {
-        enforce: true,
-        share: Hold::FOLLOWS,
-        queue_timeout_ms: 1000,
-        queue_size: 4,
-        retry_after_s: (1, 2),
-        entries: BandEntries::NONE,
-    };
-    let first = super::FirstPass::default();
-    admitted.admit("auto", (i32::MIN, -1), vec![decode_rule], hold, [0]);
-    admitted.share_first(&first);
+    for finish_taken in [false, true] {
+        let mut admitted = Admitted::new(1);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            pool: 1,
+            ..load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally))
+        };
+        let hold = Hold {
+            enforce: true,
+            share: Hold::FOLLOWS,
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            retry_after_s: (1, 2),
+            entries: BandEntries::NONE,
+        };
+        let first = super::FirstPass::default();
+        admitted.admit("auto", (i32::MIN, -1), vec![decode_rule], hold, [0]);
+        admitted.share_first(&first);
 
-    let clock = DecisionClock::new();
-    let now = Instant::now();
-    let worker = ready_worker("http://firstpass-w0:8000", MODEL);
-    let id = worker_id(&*worker);
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
-    let lim = admitted.load_limits(0, MODEL).expect("room created");
-    let number = lim.number();
-    admitted.staffed(&lim, 1, (&list, &[id], None), None, &clock, now);
-    // Booking pool FIRST against a DECODES-only limit reserves FirstPass without incrementing turns_out.
-    assert!(lim.book(Part::default(), FIRST));
-    drop((list, lim));
+        let clock = DecisionClock::new();
+        let now = Instant::now();
+        let worker = ready_worker("http://firstpass-w0:8000", MODEL);
+        let id = worker_id(&*worker);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+        let lim = admitted.load_limits(0, MODEL).expect("room created");
+        let number = lim.number();
+        admitted.staffed(&lim, 1, (&list, &[id], None), None, &clock, now);
+        // Pool FIRST against a DECODES-only limit reserves FirstPass without incrementing turns_out.
+        assert!(lim.book(Part::default(), FIRST));
+        drop((list, lim));
 
-    admitted.swept(&clock, now + Duration::from_secs(1));
-    assert_eq!(
-        admitted.retained_rooms(),
-        (1, 1, 1),
-        "FirstPass reservation must prevent retirement"
-    );
-    assert_eq!(
-        admitted.published_room(0, MODEL).map(|r| r.number()),
-        Some(number)
-    );
+        admitted.swept(&clock, now + Duration::from_secs(1));
+        assert_eq!(
+            admitted.retained_rooms(),
+            (1, 1, 1),
+            "FirstPass reservation must prevent retirement (finish_taken={finish_taken})"
+        );
+        assert_eq!(
+            admitted.published_room(0, MODEL).map(|r| r.number()),
+            Some(number)
+        );
 
-    first.finish(number, false);
-    admitted.swept(&clock, now + Duration::from_secs(2));
-    assert_eq!(
-        admitted.retained_rooms(),
-        (0, 0, 0),
-        "room must retire once FirstPass reservation finishes"
-    );
+        // First host count clears BEFORE_COUNT before the turn releases or completes.
+        admitted.turn(|| 2, &clock, now + Duration::from_secs(2));
+        let lim = admitted.published_room(0, MODEL).expect("room still kept");
+        assert!(!lim.before_count());
+        drop(lim);
+        admitted.swept(&clock, now + Duration::from_secs(2));
+        assert_eq!(
+            admitted.retained_rooms(),
+            (1, 1, 1),
+            "unfinished FirstPass reservation still pins room after Admitted::turn"
+        );
+
+        let lim = admitted.published_room(0, MODEL).expect("room still kept");
+        if finish_taken {
+            lim.took_first_turn();
+        } else {
+            lim.unbook(FIRST);
+        }
+        drop(lim);
+        admitted.swept(&clock, now + Duration::from_secs(3));
+        assert_eq!(
+            admitted.retained_rooms(),
+            (0, 0, 0),
+            "room must retire after normal release following Admitted::turn (finish_taken={finish_taken})"
+        );
+    }
 }
 
 #[test]
@@ -5048,7 +5068,7 @@ fn put_out_live_and_owed_entries_prevent_retirement_until_swept() {
 }
 
 #[test]
-fn retiring_a_stale_room_writes_a_closing_info_line_and_a_healthy_room_stays_quiet() {
+fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reappearance() {
     let mut admitted = Admitted::new(1);
     let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
     admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
@@ -5093,7 +5113,7 @@ fn retiring_a_stale_room_writes_a_closing_info_line_and_a_healthy_room_stays_qui
         assert!(retire_text.contains(word), "{word}: {retire_text}");
     }
 
-    // Returning with a counted worker and retiring later emits neither warning nor closing line.
+    // Reappearing with a counted worker stays quiet because retirement closed the prior warning.
     let worker2 = ready_worker(url, MODEL);
     let id2 = worker_id(&*worker2);
     let list2: Arc<[Arc<dyn Worker>]> = Arc::from([worker2]);
@@ -5107,12 +5127,68 @@ fn retiring_a_stale_room_writes_a_closing_info_line_and_a_healthy_room_stays_qui
     });
     assert!(healthy_text.is_empty(), "{healthy_text}");
 
+    // Dropping a healthy room emits the final last-worker warning and closes it with retirement.
     drop((list2, lim2));
-    let quiet_retire = super::edges::tests::logged(|| {
+    let healthy_retire = super::edges::tests::logged(|| {
         admitted.swept(&clock, now + Duration::from_secs(3));
     });
     assert_eq!(admitted.retained_rooms(), (0, 0, 0));
-    assert!(quiet_retire.is_empty(), "{quiet_retire}");
+    let lines: Vec<_> = healthy_retire.lines().collect();
+    assert_eq!(lines.len(), 2, "{healthy_retire}");
+    for word in [
+        "WARN",
+        "an admission's load limit counts no worker: no worker has capacity under it",
+        "admission=batch",
+        "model=model-a",
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(lines[0].contains(word), "{word}: {}", lines[0]);
+    }
+    for word in [
+        "INFO",
+        "an admission's load limit is retired: no list names the model",
+        "admission=batch",
+        "model=model-a",
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(lines[1].contains(word), "{word}: {}", lines[1]);
+    }
+
+    // Reappearing healthy again stays quiet; reappearing uncounted warns cleanly.
+    let worker3 = ready_worker(url, MODEL);
+    let id3 = worker_id(&*worker3);
+    let list3: Arc<[Arc<dyn Worker>]> = Arc::from([worker3]);
+    let lim3 = admitted.load_limits(0, MODEL).expect("second fresh room");
+    let at3 = now + Duration::from_secs(4);
+    let mut report3 = one_rank_load_reqs_only(1, 0.0, 0.0);
+    report3.sampled_at = Some(at3);
+    let loads3 = LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), report3)]);
+    let healthy_again = super::edges::tests::logged(|| {
+        admitted.staffed(&lim3, 0, (&list3, &[id3], None), Some(&loads3), &clock, at3);
+    });
+    assert!(healthy_again.is_empty(), "{healthy_again}");
+    drop((list3, lim3));
+    admitted.swept(&clock, now + Duration::from_secs(5));
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+
+    let worker4 = ready_worker(url, MODEL);
+    let id4 = worker_id(&*worker4);
+    let list4: Arc<[Arc<dyn Worker>]> = Arc::from([worker4]);
+    let lim4 = admitted.load_limits(0, MODEL).expect("third fresh room");
+    let warn_again = super::edges::tests::logged(|| {
+        admitted.staffed(
+            &lim4,
+            0,
+            (&list4, &[id4], None),
+            None,
+            &clock,
+            now + Duration::from_secs(6),
+        );
+    });
+    assert_eq!(warn_again.lines().count(), 1, "{warn_again}");
+    assert!(warn_again.contains("WARN") && warn_again.contains("counts no worker"));
 }
 
 #[test]
@@ -5235,4 +5311,262 @@ fn retiring_rooms_across_multiple_admissions_preserves_each_admissions_published
         &**admitted.admissions[1].rooms.load(),
         super::KnownRooms::Empty
     ));
+}
+
+#[test]
+fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::{Context, Wake, Waker},
+    };
+
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::framework::admission::{put_out::Carried, BandTerms},
+    };
+
+    struct CheckUnlockedOnDrop {
+        admitted: Arc<Admitted>,
+        dropped: Arc<AtomicBool>,
+        saw_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop observes kept lock state on waker drop"
+    )]
+    impl Wake for CheckUnlockedOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for CheckUnlockedOnDrop {
+        fn drop(&mut self) {
+            self.dropped.store(true, SeqCst);
+            let locked = self.admitted.kept.is_locked();
+            self.saw_locked.store(locked, SeqCst);
+            if !locked {
+                let _guard = self.admitted.kept.lock();
+                self.reentered.store(true, SeqCst);
+            }
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (100, i32::MAX),
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -1),
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
+    let admitted = Arc::new(admitted);
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker_a = ready_worker("http://waker-retire-a:8000", "retire-waker-a");
+    let id_a = worker_id(&*worker_a);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+    let lim_a = admitted
+        .load_limits(0, "retire-waker-a")
+        .expect("room a created");
+    admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), None, &clock, now);
+    let listed = admitted
+        .list_placed(
+            &lim_a,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id: id_a,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("preemptible entry listed");
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(CheckUnlockedOnDrop {
+        admitted: Arc::clone(&admitted),
+        dropped: Arc::clone(&dropped),
+        saw_locked: Arc::clone(&saw_locked),
+        reentered: Arc::clone(&reentered),
+    }));
+    assert!(listed
+        .poll_put_out(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(waker);
+    assert!(!lim_a.put_out_list().expect("put_out list").ended(&listed));
+    drop((listed, list_a, lim_a));
+    assert!(!dropped.load(SeqCst));
+
+    let worker_b = ready_worker("http://waker-join-b:8000", "join-waker-b");
+    let id_b = worker_id(&*worker_b);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([worker_b]);
+    let lim_b = admitted
+        .load_limits(0, "join-waker-b")
+        .expect("room b created");
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim_b,
+        0,
+        (&list_b, &[id_b], None),
+        None,
+        (&clock, now + Duration::from_secs(1)),
+        &mut deferred,
+    );
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    assert!(admitted.published_room(0, "retire-waker-a").is_none());
+    assert!(
+        !dropped.load(SeqCst),
+        "retired room host waker must wait for DeferredDrops outside kept"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "retired room host waker must never drop under kept"
+    );
+
+    drop(deferred);
+    assert!(
+        dropped.load(SeqCst),
+        "dropping DeferredDrops must drop the retired room and its waker"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "retired room host waker drop must observe kept unlocked"
+    );
+    assert!(
+        reentered.load(SeqCst),
+        "retired room host waker drop must re-enter kept without deadlocking"
+    );
+    drop((list_b, lim_b));
+}
+
+#[test]
+fn panicking_subscriber_during_retirement_logging_preserves_surviving_room_index() {
+    use std::{
+        io,
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    struct PanicOnRetired {
+        armed: Arc<AtomicBool>,
+        buf: String,
+    }
+
+    impl io::Write for PanicOnRetired {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("is retired") {
+                    self.armed.store(false, SeqCst);
+                    panic_any("tracing subscriber unwind on say_retired");
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    // Slot 0: stale room that will swap_remove on sweep and trigger say_retired.
+    let w0 = ready_worker("http://panic-retire-0:8000", "stale-slot-0");
+    let id0 = worker_id(&*w0);
+    let list0: Arc<[Arc<dyn Worker>]> = Arc::from([w0]);
+    let lim0 = admitted.load_limits(0, "stale-slot-0").expect("room 0");
+    let num0 = lim0.number();
+    admitted.staffed(&lim0, 0, (&list0, &[id0], None), None, &clock, now);
+
+    // Slot 1: live healthy room that swap_remove(0) moves into slot 0.
+    let url1 = "http://panic-survive-1:8000";
+    let w1 = ready_worker(url1, "live-slot-1");
+    let id1 = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([w1]);
+    let lim1 = admitted.load_limits(0, "live-slot-1").expect("room 1");
+    let num1 = lim1.number();
+    let mut rep1 = one_rank_load_reqs_only(1, 0.0, 0.0);
+    rep1.sampled_at = Some(now);
+    let loads1 = LoadSnapshot::from_loads_for_test(vec![(url1.to_owned(), rep1)]);
+    admitted.staffed(&lim1, 0, (&list1, &[id1], None), Some(&loads1), &clock, now);
+
+    drop((list0, lim0));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let writer_armed = Arc::clone(&armed);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnRetired {
+            armed: Arc::clone(&writer_armed),
+            buf: String::new(),
+        })
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = admitted.swept(&clock, now + Duration::from_secs(1));
+        });
+    }));
+    assert!(
+        unwound.is_err(),
+        "panicking tracing subscriber must unwind during say_retired"
+    );
+    assert!(!armed.load(SeqCst));
+
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    {
+        let kept = admitted.kept.lock();
+        assert!(!kept.known_by_number.contains_key(&num0));
+        assert_eq!(kept.known_by_number.get(&num1), Some(&0));
+        assert!(Arc::ptr_eq(&kept.known[0].load_limits, &lim1));
+    }
+
+    let url1b = "http://panic-survive-1b:8000";
+    let w1b = ready_worker(url1b, "live-slot-1");
+    let id1b = worker_id(&*w1b);
+    let list1b: Arc<[Arc<dyn Worker>]> = Arc::from([w1b]);
+    let at2 = now + Duration::from_secs(2);
+    let mut rep1b = one_rank_load_reqs_only(1, 0.0, 0.0);
+    rep1b.sampled_at = Some(at2);
+    let loads1b = LoadSnapshot::from_loads_for_test(vec![(url1b.to_owned(), rep1b)]);
+    admitted.staffed(
+        &lim1,
+        0,
+        (&list1b, &[id1b], None),
+        Some(&loads1b),
+        &clock,
+        at2,
+    );
+    assert!(
+        admitted.member_of(&lim1, 0, (id1b, 0)).is_some(),
+        "surviving room must remain indexable in staffed_into after subscriber unwind"
+    );
+    drop((list1, list1b, lim1));
 }

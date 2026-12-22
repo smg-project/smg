@@ -8,8 +8,8 @@ use smg_worker::{
 use super::*;
 use crate::{
     engine::{
-        decision_engine::DecisionEngine, framework::admission::BandTerms, FixedFacts,
-        PublishedList, Unplaced,
+        decision::ShedReason, decision_engine::DecisionEngine, framework::admission::BandTerms,
+        FixedFacts, LentList, ListCell, PublishedList, Unplaced,
     },
     stages::StageRegistry,
     tracking::{Outcome, Side, TransportClass},
@@ -936,4 +936,81 @@ async fn retired_model_rearrival_creates_fresh_room_and_enforces_limits_without_
         ),
         "recreated room ticket end must accumulate on shared admission counts:\n{rendered}"
     );
+}
+
+#[test]
+fn unserved_model_churn_with_shared_empty_list_retires_quiescent_rooms() {
+    let engine = leaked_engine(adm_spec(1, "wildcard_empty"));
+    let admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    let shared_empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+
+    for m in 0..200_u64 {
+        let cell = ListCell::default();
+        let model = format!("unserved_model_{m}");
+        let req = PlaceRequest::of(
+            &model,
+            WorkerLists::Single(LentList::of(&shared_empty, &cell)),
+        );
+        let miss = engine.place(&req).expect_err("empty pool must not place");
+        assert!(
+            matches!(
+                miss,
+                Unplaced::Shed {
+                    reason: ShedReason::NoEndpoints,
+                    ..
+                }
+            ),
+            "expected Shed(NoEndpoints) for unserved {model}, got {miss:?}"
+        );
+    }
+
+    assert!(
+        admitted.retained_rooms().0 <= 1,
+        "shared empty-list churn must bound retained LoadLimits rooms: {:?}",
+        admitted.retained_rooms()
+    );
+    engine.sweep(Instant::now());
+    assert_eq!(
+        admitted.retained_rooms(),
+        (0, 0, 0),
+        "sweep must retire quiescent rooms while shared empty Arc stays alive"
+    );
+    assert_eq!(Arc::strong_count(&shared_empty), 1);
+
+    let held_empty = PublishedList::new(Arc::clone(&shared_empty));
+    let req = PlaceRequest::of("unserved_held", WorkerLists::Single(held_empty.lent()));
+    assert!(matches!(
+        engine.place(&req),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+    let room = admitted
+        .published_room(0, "unserved_held")
+        .expect("room created while cell lives");
+    assert!(room.unstaffed());
+    assert!(!room.unlisted());
+    drop(room);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "live empty PublishedList cell must keep its room until dropped"
+    );
+    drop(held_empty);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        admitted.retained_rooms(),
+        (0, 0, 0),
+        "dropping empty cell must retire room while shared empty Arc lives"
+    );
+    assert_eq!(Arc::strong_count(&shared_empty), 1);
 }

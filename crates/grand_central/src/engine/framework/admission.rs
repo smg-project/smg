@@ -2454,10 +2454,13 @@ fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
     }
 }
 
-/// Registrations a whole pass replaced or retired, plus caught panic payloads. Declare it before
-/// the `kept` guard and drop it after ticket wakes so destructors run unlocked and cannot skip wakes.
+/// Registrations and retired rooms a whole pass replaced or removed, plus caught panic payloads.
+/// Declare it before the `kept` guard and drop it after ticket wakes so destructors run unlocked
+/// and cannot skip wakes.
 #[derive(Default)]
-pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>, DeferredPayloads);
+pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>, DeferredPayloads, Vec<Arc<LoadLimits>>);
+
+type WholeDrops<'a> = (&'a mut Vec<Arc<dyn Worker>>, &'a mut Vec<Arc<LoadLimits>>);
 
 impl DeferredDrops {
     #[cold]
@@ -2474,6 +2477,13 @@ impl DeferredDrops {
                 first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
             }
         }
+        for room in self.2.drain(..) {
+            if thread::panicking() || first.is_some() {
+                contained(|| drop(room));
+            } else {
+                first = catch_unwind(AssertUnwindSafe(|| drop(room))).err();
+            }
+        }
         if let Some(panic) = first {
             resume_unwind(panic);
         }
@@ -2483,7 +2493,7 @@ impl DeferredDrops {
 impl Drop for DeferredDrops {
     #[inline]
     fn drop(&mut self) {
-        if !self.0.is_empty() {
+        if !self.0.is_empty() || !self.2.is_empty() {
             self.drain_drop();
         }
     }
@@ -3219,7 +3229,7 @@ impl Admitted {
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
     ) -> (bool, u64) {
-        let (w, p) = (&mut deferred.0, &mut deferred.1);
+        let (w, p, r) = (&mut deferred.0, &mut deferred.1, &mut deferred.2);
         let mut defer = LoadDefer::enter(p);
         let mut kept = self.kept.lock();
         let Kept {
@@ -3285,7 +3295,7 @@ impl Admitted {
         let ok = self.restated(
             &mut kept,
             Update::Join(loads),
-            Some(w),
+            Some((w, r)),
             defer.sink(),
             clock,
             now,
@@ -3352,10 +3362,17 @@ impl Admitted {
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
-            let (w, p) = (&mut deferred.0, &mut deferred.1);
+            let (w, p, r) = (&mut deferred.0, &mut deferred.1, &mut deferred.2);
             let mut defer = LoadDefer::enter(p);
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep, Some(w), defer.sink(), clock, now);
+            let _ = self.restated(
+                &mut kept,
+                Update::Sweep,
+                Some((w, r)),
+                defer.sink(),
+                clock,
+                now,
+            );
         }
         let faults = deferred.1.faults;
         let now_micros = clock.micros(now);
@@ -3469,7 +3486,7 @@ impl Admitted {
         &self,
         kept: &mut Kept,
         update: Update<'_>,
-        deferred: Option<&mut Vec<Arc<dyn Worker>>>,
+        deferred: Option<WholeDrops<'_>>,
         payloads: &mut DeferredPayloads,
         clock: &DecisionClock,
         now: Instant,
@@ -3496,9 +3513,13 @@ impl Admitted {
             Update::Refresh => (None, None, false),
             Update::Sweep => (None, None, true),
         };
-        let whole = deferred.is_some();
+        let (deferred_workers, deferred_rooms) = match deferred {
+            Some((w, r)) => (Some(w), Some(r)),
+            None => (None, None),
+        };
+        let whole = deferred_workers.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(_) | Update::Sweep));
-        if let Some(deferred) = deferred {
+        if let Some(deferred) = deferred_workers {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
@@ -3689,10 +3710,10 @@ impl Admitted {
                 entry.load_limits.sweep_put_out();
             }
         }
-        if whole {
-            self.retire_quiescent(known, known_by_number);
-        }
         self.latched(known);
+        if let Some(deferred_rooms) = deferred_rooms {
+            self.retire_quiescent(known, known_by_number, deferred_rooms);
+        }
         self.valid_through.store(through, Release);
         for key in cleared {
             retry.remove(&key);
@@ -3707,6 +3728,7 @@ impl Admitted {
         &self,
         known: &mut Vec<Known>,
         known_by_number: &mut FxHashMap<u64, usize>,
+        deferred_rooms: &mut Vec<Arc<LoadLimits>>,
     ) {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
@@ -3773,16 +3795,17 @@ impl Admitted {
             return;
         }
         retired.sort_unstable();
+        let mut to_log = Vec::new();
         for idx in retired.into_iter().rev() {
-            let mut removed = known.swap_remove(idx);
-            if let Some(admission) = self.admissions.get(removed.admission) {
-                removed
-                    .load_limits
-                    .say_retired(&mut removed.said, &admission.name, &removed.model);
-            }
+            let removed = known.swap_remove(idx);
             known_by_number.remove(&removed.load_limits.number());
             if let Some(moved) = known.get(idx) {
                 known_by_number.insert(moved.load_limits.number(), idx);
+            }
+            let slot = deferred_rooms.len();
+            deferred_rooms.push(removed.load_limits);
+            if removed.said.iter().copied().any(edges::Said::is_stale) {
+                to_log.push((removed.admission, removed.model, removed.said, slot));
             }
         }
         if known.capacity() > KNOWN_SHRINK_CAP && known.len() * 4 < known.capacity() {
@@ -3792,6 +3815,11 @@ impl Admitted {
             && known_by_number.len() * 4 < known_by_number.capacity()
         {
             known_by_number.shrink_to_fit();
+        }
+        for (adm, model, mut said, slot) in to_log {
+            if let Some(admission) = self.admissions.get(adm) {
+                deferred_rooms[slot].say_retired(&mut said, &admission.name, &model);
+            }
         }
     }
 

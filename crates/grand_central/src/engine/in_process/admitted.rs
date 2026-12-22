@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::load::state::LoadSnapshot;
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 #[cfg(feature = "follower")]
 use super::overlap::ToldBlockSizes;
@@ -41,8 +41,11 @@ use crate::{
     tracking::lease::Said,
 };
 
-/// `None` where no binding of the model names an admission that is on.
-pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
+type EmptyList = Arc<[Arc<dyn Worker>]>;
+
+/// `None` where no binding of the model names an admission that is on; the optional empty slice
+/// ties empty-pool membership to this cell rather than a shared empty registry generation.
+pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool, Option<EmptyList>)>;
 
 #[cold]
 #[inline(never)]
@@ -118,7 +121,7 @@ impl PoolMembers {
             Some(found) => found,
             None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
         };
-        let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
+        let (load_limits, every, _) = word.as_ref().filter(|_| str_eq(named, model))?;
         Some((load_limits, *every))
     }
 
@@ -181,11 +184,13 @@ impl PoolMembers {
         };
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
-        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
+        let own_empty = self.workers.is_empty().then(|| Arc::from([]));
+        let workers = own_empty.as_ref().unwrap_or(&self.workers);
+        let list = (workers, records.ids(), (labels != 0).then_some(cut));
         let (woke, faults) =
             admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
         own.note_upkeep(faults);
-        (Some((load_limits, every && catches)), woke)
+        (Some((load_limits, every && catches, own_empty)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -198,7 +203,7 @@ impl PoolMembers {
             return true;
         };
         word.as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.sized())
+            .is_some_and(|(load_limits, _, _)| load_limits.sized())
     }
 
     /// A yes stands for good, since one list may stand in two pools and be asked first in each.
@@ -207,7 +212,7 @@ impl PoolMembers {
     fn keep_encoders_load_limit(&self, found: &LoadLimitsWord) {
         let load_limited = found
             .as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.reads_encoders());
+            .is_some_and(|(load_limits, _, _)| load_limits.reads_encoders());
         if load_limited {
             self.encoders_load_limit.store(LOAD_LIMITED, Relaxed);
         } else {

@@ -52,8 +52,10 @@ impl FirstPass {
     }
 
     pub(crate) fn finish(&self, by: u64, taken: bool) {
-        let next = if taken { Self::USED } else { 0 };
-        let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        if self.0.load(SeqCst) == by {
+            let next = if taken { Self::USED } else { 0 };
+            let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        }
     }
 
     pub(super) fn reserved_by(&self, number: u64) -> bool {
@@ -97,7 +99,7 @@ impl LoadLimits {
     }
 
     pub(crate) fn took_first_turn(&self) {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, true);
         }
     }
@@ -231,7 +233,7 @@ impl LoadLimits {
 
     /// [`Self::unbook`] without setting the shared `owes` flag. Returns whether a turn was released.
     pub(crate) fn unbook_quiet(&self, pools: u8) -> bool {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, false);
         }
         let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
