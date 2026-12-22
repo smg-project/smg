@@ -2961,7 +2961,7 @@ struct Twin {
 }
 
 impl Twin {
-    const NEWEST: u64 = (RUN_CHUNK - ROOT_SHARDS as usize + 7) as u64;
+    const NEWEST: u64 = (RUN_CHUNK - 1 + 7) as u64;
 
     fn with_a_second_chunk_made_at(workers: usize) -> Self {
         let mut twin = Self {
@@ -4198,4 +4198,212 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(index.debug_blocks(), reference.blocks());
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
+}
+
+#[test]
+fn dedicated_root_shards_pad_lines_and_track_all_nonempty_stripes() {
+    assert_eq!(size_of::<RootRun>(), 64);
+    assert_eq!(size_of::<RootSlot>(), 128);
+    assert_eq!(size_of::<CachePadded<RootSlot>>(), 128);
+    assert!(align_of::<CachePadded<RootSlot>>() >= 64);
+
+    let index = ChainIndex::with_max_workers(8);
+    assert!(index.is_empty());
+    let initial = index.stats();
+    assert_eq!(initial.runs_allocated, 1);
+    assert_eq!(initial.runs_live, 0);
+    assert_eq!(initial.slab_bytes, slab_chunk_bytes(1));
+
+    assert!(!is_root(ROOT_TAG - 1));
+    for idx in 0..ROOT_SHARDS {
+        let tagged = root_id(idx);
+        assert_eq!(tagged, ROOT_TAG + idx);
+        assert!(is_root(tagged));
+        assert!(!is_root(idx));
+        assert_eq!(root_index(tagged), idx as usize);
+        let slot = &index.roots[idx as usize];
+        assert_eq!(slot.writer.0.parent.load(Ordering::Relaxed), tagged);
+        let run_addr = std::ptr::from_ref(&slot.run) as usize;
+        let writer_addr = std::ptr::from_ref(&slot.writer) as usize;
+        assert_eq!(writer_addr - run_addr, 64);
+    }
+
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let mut by_stripe: [Option<(usize, ContentHash, SequenceHash)>; ROOT_NONEMPTY_WORDS] =
+        [None; ROOT_NONEMPTY_WORDS];
+    let mut stream = 10_000u64;
+    while by_stripe.iter().any(Option::is_none) {
+        let h = content(stream, 0);
+        stream += 1;
+        let shard = index.root_for(h.0) as usize;
+        let stripe = shard / 64;
+        if !shard.is_multiple_of(64) && by_stripe[stripe].is_none() {
+            let b = blocks_of(&[h]);
+            index.apply_stored(w, &b, None, &mut map).expect("store");
+            by_stripe[stripe] = Some((shard, h, b[0].seq_hash));
+            assert!(!index.is_empty());
+            assert_eq!(
+                index.root_nonempty[stripe].load(Ordering::Acquire),
+                1u64 << (shard % 64)
+            );
+        }
+    }
+    assert_eq!(index.debug_blocks().len(), ROOT_NONEMPTY_WORDS);
+
+    let entries: Vec<_> = by_stripe.into_iter().flatten().collect();
+    for (i, &(shard, h, seq)) in entries.iter().enumerate() {
+        assert_eq!(scores(&index, &[h]), vec![(w, 1)]);
+        index.apply_removed(w, &[seq], &mut map);
+        assert_eq!(index.root_nonempty[shard / 64].load(Ordering::Acquire), 0);
+        if i + 1 < entries.len() {
+            assert!(!index.is_empty());
+        }
+    }
+    assert!(index.is_empty());
+    assert!(index.debug_blocks().is_empty());
+
+    let w2 = index.intern_worker("w2").expect("id");
+    let mut map2 = ChainBlockMap::default();
+    let merged: Vec<ContentHash> = (0..6).map(|p| content(99_001, p)).collect();
+    let merged_blocks = blocks_of(&merged);
+    index
+        .apply_stored(w, &merged_blocks[..3], None, &mut map)
+        .expect("head");
+    index
+        .apply_stored(w2, &merged_blocks[..3], None, &mut map2)
+        .expect("shared head");
+    index
+        .apply_stored(
+            w,
+            &merged_blocks[3..],
+            Some(merged_blocks[2].seq_hash),
+            &mut map,
+        )
+        .expect("tail");
+    index.apply_removed(
+        w2,
+        &merged_blocks[..3]
+            .iter()
+            .map(|b| b.seq_hash)
+            .collect::<Vec<_>>(),
+        &mut map2,
+    );
+    assert_eq!(index.debug_mergeable(), (1, 3));
+}
+
+#[test]
+fn inline_root_slot_promotes_and_preserves_recycled_generation() {
+    let index = ChainIndex::with_max_workers(8);
+    let empty_arena = index.stats().arena_bytes;
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+
+    let seed_blocks = blocks_of(&[content(20_000, 0)]);
+    index
+        .apply_stored(w, &seed_blocks, None, &mut map)
+        .expect("seed");
+    index.apply_removed(w, &[seed_blocks[0].seq_hash], &mut map);
+    assert!(index.is_empty());
+
+    let h1 = content(20_001, 0);
+    let shard = index.root_for(h1.0);
+    let root_id = ROOT_TAG | shard;
+    let mut h2 = content(20_002, 0);
+    let mut probe = 20_003u64;
+    while index.root_for(h2.0) != shard {
+        h2 = content(probe, 0);
+        probe += 1;
+    }
+
+    let b1 = blocks_of(&[h1, content(20_001, 1)]);
+    index.apply_stored(w, &b1, None, &mut map).expect("store 1");
+    let run1 = map.get(b1[0].seq_hash).expect("placed").run;
+    assert_eq!(run1, 1);
+    assert_eq!(index.slab.run(run1).generation(), 1);
+    let slot = &index.roots[shard as usize];
+    assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
+    assert_ne!(slot.run.single_key.load(Ordering::Relaxed), 0);
+    assert_eq!(index.head_entry(h1.0), Some((run1, 1)));
+    assert_eq!(index.head_entry(h2.0), None);
+
+    let (root_window, _) = slot.run.run.snapshot_full(&slot.writer.0);
+    assert!(matches!(
+        index.plan_root_or_child(root_id, &root_window, 0, h1.0),
+        Plan::Descend(r, 1) if r == run1
+    ));
+    assert!(matches!(
+        index.plan_root_or_child(root_id, &root_window, 0, h2.0),
+        Plan::Lock
+    ));
+    let (child_run, child_writer) = index.slab.run_and_writer(run1);
+    let (child_window, _) = child_run.snapshot_full(child_writer);
+    assert!(matches!(
+        index.plan_root_or_child(run1, &child_window, 2, h1.0),
+        Plan::Lock
+    ));
+
+    {
+        let meta = slot.writer.0.meta.lock();
+        let mut pending = PendingRuns::Empty;
+        let before_alloc = index.stats().runs_allocated;
+        let Ok(found) = index.store_at(w, root_id, &meta, 0, &b1, 0, &mut pending) else {
+            panic!("existing inline child");
+        };
+        assert_eq!(found, Some((run1, 1)));
+        assert_eq!(index.stats().runs_allocated, before_alloc);
+        assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
+        index.unlink_child(root_id, &slot.run.run, &slot.writer.0, 999);
+        assert_eq!(index.head_entry(h1.0), Some((run1, 1)));
+    }
+
+    let b2 = blocks_of(&[h2, content(probe, 1)]);
+    let saved_next = index.arena.next.load(Ordering::Relaxed);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    assert!(matches!(
+        index.apply_stored(w, &b2, None, &mut map),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    index.arena.next.store(saved_next, Ordering::Relaxed);
+    assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
+    assert_eq!(index.head_entry(h1.0), Some((run1, 1)));
+
+    index.apply_stored(w, &b2, None, &mut map).expect("promote");
+    let run2 = map.get(b2[0].seq_hash).expect("placed 2").run;
+    assert_ne!(slot.run.run.children.load(Ordering::Relaxed), NONE);
+    assert_eq!(slot.run.single_key.load(Ordering::Relaxed), 0);
+    assert_eq!(slot.run.single_val.load(Ordering::Relaxed), 0);
+    assert_eq!(index.head_entry(h1.0), Some((run1, 1)));
+    assert_eq!(
+        index.head_entry(h2.0),
+        Some((run2, index.slab.run(run2).generation()))
+    );
+    let (promoted_window, _) = slot.run.run.snapshot_full(&slot.writer.0);
+    assert!(matches!(
+        index.plan_root_or_child(root_id, &promoted_window, 0, h1.0),
+        Plan::Descend(r, 1) if r == run1
+    ));
+    assert!(matches!(
+        index.plan_root_or_child(root_id, &promoted_window, 0, content(probe + 1, 0).0),
+        Plan::InsertAt(0)
+    ));
+    assert_eq!(scores(&index, &[h1, b1[1].content_hash]), vec![(w, 2)]);
+    assert_eq!(scores(&index, &[h2, b2[1].content_hash]), vec![(w, 2)]);
+    assert_eq!(index.debug_blocks().len(), 4);
+
+    index.apply_removed(w, &[b1[0].seq_hash, b1[1].seq_hash], &mut map);
+    assert!(!index.is_empty());
+    assert_eq!(index.head_entry(h1.0), None);
+    assert_eq!(
+        index.head_entry(h2.0),
+        Some((run2, index.slab.run(run2).generation()))
+    );
+    index.apply_removed(w, &[b2[0].seq_hash, b2[1].seq_hash], &mut map);
+    assert!(index.is_empty());
+    assert_eq!(slot.run.run.children.load(Ordering::Relaxed), NONE);
+    let after = index.stats();
+    assert_eq!(after.arena_bytes - after.arena_free_bytes, empty_arena);
 }
