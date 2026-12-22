@@ -1,10 +1,10 @@
 //! The holder of a replica's worker objects: every writer of a row writes through it, and it writes
 //! the registry.
 
-#[cfg(feature = "controller")]
-use std::any::Any;
 #[cfg(feature = "in-process")]
 use std::any::TypeId;
+#[cfg(feature = "controller")]
+use std::{any::Any, sync::atomic::Ordering::SeqCst};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -325,6 +325,9 @@ pub struct Objects<G> {
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
     leaving: AtomicU32,
+    /// Even when quiescent, odd during a registry membership write (`put_beside`, `end`).
+    #[cfg(feature = "controller")]
+    list_revision: AtomicU64,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
     /// Held across the registry's write (`StagedGuard`): take it with no `held` or registry lock
@@ -400,6 +403,8 @@ impl<G: Generation> Objects<G> {
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
             leaving: AtomicU32::new(0),
+            #[cfg(feature = "controller")]
+            list_revision: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -762,11 +767,25 @@ impl<G: Generation> Objects<G> {
     }
 
     #[cfg_attr(
-        not(any(test, feature = "follower", feature = "controller")),
+        not(any(test, feature = "follower")),
         expect(dead_code, reason = "a host under a controller reads it")
     )]
     pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {
         self.held.read().by_object.get(&place_of(object)).copied()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn row_standing_revision(&self, object: &Arc<dyn Worker>) -> Option<RowRevision> {
+        let held = self.held.read();
+        let row = *held.by_object.get(&place_of(object))?;
+        let (_, laid) = held.objects.get(&row)?;
+        Arc::ptr_eq(&laid.object, object).then_some(laid.remainder.standing)
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn list_revision(&self) -> u64 {
+        self.list_revision.load(Acquire)
     }
 
     #[cfg(feature = "in-process")]
@@ -948,6 +967,11 @@ impl<G: Generation> Objects<G> {
         let Some(held) = self.object(id) else {
             return;
         };
+        #[cfg(feature = "controller")]
+        let _bump = self
+            .registry
+            .get(&held)
+            .map(|_| ListBump::enter(&self.list_revision));
         // The registry first: the entry stands while its event is sent.
         if self.remove_staged(&held).is_none() {
             // The URL is copied out: nothing is taken under the entries' lock.
@@ -1138,6 +1162,8 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
+        #[cfg(feature = "controller")]
+        let _bump = ListBump::enter(&self.list_revision);
         let standing = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
@@ -1222,6 +1248,24 @@ impl<G: Generation> Objects<G> {
             stated,
         };
         self.held.write().replace(row.id, Some((id, laid)));
+    }
+}
+
+#[cfg(feature = "controller")]
+struct ListBump<'a>(&'a AtomicU64);
+
+#[cfg(feature = "controller")]
+impl<'a> ListBump<'a> {
+    fn enter(rev: &'a AtomicU64) -> Self {
+        rev.fetch_add(1, SeqCst);
+        Self(rev)
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Drop for ListBump<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Release);
     }
 }
 

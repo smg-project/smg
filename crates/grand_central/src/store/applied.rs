@@ -6,9 +6,13 @@ use std::{ops::Deref, time::Instant};
 
 #[cfg(feature = "in-process")]
 use smg_worker::load::state::LoadSnapshot;
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
+#[cfg(feature = "controller")]
+use crate::engine::{in_process::RevisionChange, view::WorkerId};
 #[cfg(any(not(feature = "in-process"), feature = "controller"))]
 use crate::stages::Lifecycle;
 use crate::{document::spec::AppliedSpec, store::StaleGeneration, tracking::lease::Membership};
@@ -81,11 +85,29 @@ impl Applied {
         Ok(next)
     }
 
+    #[cfg(not(feature = "controller"))]
     pub(crate) fn tell_built_new(&self, word: &Membership<'_>) {
         #[cfg(feature = "in-process")]
         self.engine.on_membership_built_new(word);
         #[cfg(not(feature = "in-process"))]
         self.spec.engine().on_membership(word);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn tell_built_new_controller(
+        &self,
+        word: &Membership<'_>,
+        revisions: Vec<(WorkerId, u64)>,
+        generation: u64,
+        notify: Arc<watch::Sender<u64>>,
+    ) {
+        self.engine
+            .on_membership_built_new_controller(word, revisions, generation, notify);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drain_keepers(&self) {
+        self.engine.drain_keepers();
     }
 
     #[cfg(feature = "in-process")]
@@ -117,11 +139,18 @@ impl Applied {
     }
 
     /// Call under the workers lock.
+    #[cfg(not(feature = "controller"))]
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         #[cfg(feature = "in-process")]
         self.engine.on_membership(word);
         #[cfg(not(feature = "in-process"))]
         self.spec.engine().on_membership(word);
+    }
+
+    /// Call under the workers lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_membership_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
+        self.engine.on_membership_revised(word, rev);
     }
 
     #[cfg(feature = "in-process")]

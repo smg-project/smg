@@ -833,3 +833,19 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
     };
     assert_eq!(answers(stated), answers(DemandFacts::default()));
 }
+
+thread_local! {
+    static PINNED_GENERATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::service::controller) fn on_pinned_generation(hook: impl FnOnce() + 'static) {
+    PINNED_GENERATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(super) fn after_pinned_generation() {
+    let hook = PINNED_GENERATION.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}

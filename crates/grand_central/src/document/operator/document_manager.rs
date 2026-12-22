@@ -372,7 +372,14 @@ pub(crate) fn pushed_against(
 }
 
 fn publish_local(store: &MemoryStore, spec: AppliedSpec) -> Result<bool, StaleGeneration> {
-    store.apply(spec).map(|()| true)
+    #[cfg(feature = "controller")]
+    {
+        store.apply_deferred(spec).map(|()| true)
+    }
+    #[cfg(not(feature = "controller"))]
+    {
+        store.apply(spec).map(|()| true)
+    }
 }
 
 fn no_spec_store() -> SpecRejected {
@@ -581,6 +588,8 @@ impl DocumentManager {
         if !published {
             return Ok(false);
         }
+        #[cfg(feature = "controller")]
+        self.store.drain_keepers();
         #[cfg(feature = "controller")]
         {
             if let Some(previous) = previous {
@@ -1083,7 +1092,7 @@ impl DocumentManager {
             applied: SystemTime::now(),
             audit,
         };
-        let publish = |store: &MemoryStore, spec| store.apply_admitted(spec, leads);
+        let publish = |store: &MemoryStore, spec| store.apply_admitted_deferred(spec, leads);
         let entered = self.enter(next, kept, publish, |generation, digest| {
             on_standing(generation, digest, audit);
         })?;
@@ -1336,11 +1345,17 @@ impl FollowerTurn<'_> {
         on_standing: impl FnOnce(u64, Digest),
     ) -> Result<(), StaleGeneration> {
         let publish = |store: &MemoryStore, spec| {
-            match at {
+            #[cfg(feature = "controller")]
+            let applied = match at {
+                Some(at) => store.follow_generation_deferred(at, spec),
+                None => store.apply_deferred(spec),
+            };
+            #[cfg(not(feature = "controller"))]
+            let applied = match at {
                 Some(at) => store.follow_generation(at, spec),
                 None => store.apply(spec),
-            }
-            .map(|()| true)
+            };
+            applied.map(|()| true)
         };
         self.door.enter(next, kept, publish, on_standing).map(drop)
     }

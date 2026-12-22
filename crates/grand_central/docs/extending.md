@@ -863,6 +863,9 @@ stages.scorer_with("least-pending", |build| {
 
 - A standalone controller delivers each worker's new report from its load task, across worker updates and spec reloads, before keeping that snapshot for decisions.
 
+- On a controller, `keeps_loads` callbacks run serially outside the holder's turn and store locks.
+  Reading worker rows from `on_signal` does not deadlock concurrent writes, though blocking delays later callbacks.
+
 - At each load snapshot it takes, `InProcess` tells the reports whose sample instant is new, before it keeps the snapshot for its decisions.
   It tells them for the workers its task follows in the host's registry.
 

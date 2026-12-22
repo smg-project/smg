@@ -1,6 +1,9 @@
 use std::{
     future::pending,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{fence, Ordering},
+        Arc, Weak,
+    },
     time::Instant,
 };
 
@@ -19,7 +22,10 @@ use tokio::sync::{
 };
 
 use crate::{
-    engine::records::{stated_rank, stated_ranks},
+    engine::{
+        records::{stated_rank, stated_ranks},
+        view::WorkerId,
+    },
     load::{load_report::ReportSample, SignalCells},
     stages::Lifecycle,
     store::{LeaseState, MemoryStore, Sides, StoreSnapshot},
@@ -99,8 +105,8 @@ pub(crate) async fn tell_engine(
             },
             ev = next_event(told.events.as_mut()) => {
                 let mut pending = Vec::new();
-                let full = told.apply_event(ev, &objects, &mut pending);
-                if full || !pending.is_empty() {
+                let (full, changed) = told.apply_event(ev, &objects, &mut pending);
+                if full || changed || !pending.is_empty() {
                     let newest = Arc::clone(&channel.borrow());
                     told.tell_keepers((&store, &objects, &gens), &newest, pending, full);
                 } else {
@@ -147,29 +153,37 @@ impl ToldLoads {
         }
     }
 
+    /// Returns `(full_scan, membership_changed)`.
     fn apply_event(
         &mut self,
         ev: Result<WorkerEvent, RecvError>,
         objects: &Objects<Members>,
         pending: &mut Vec<Arc<dyn Worker>>,
-    ) -> bool {
+    ) -> (bool, bool) {
         match ev {
-            Ok(WorkerEvent::Registered { worker, .. }) => pending.push(worker),
+            Ok(WorkerEvent::Registered { worker, .. }) => {
+                pending.push(worker);
+                (false, true)
+            }
             Ok(WorkerEvent::Replaced { old, new, .. }) => {
                 self.delivered.remove(&place_of(&old));
                 pending.push(new);
+                (false, true)
             }
             Ok(WorkerEvent::Removed { worker, .. }) => {
                 self.delivered.remove(&place_of(&worker));
+                (false, true)
             }
-            Ok(WorkerEvent::StatusChanged { .. }) => {}
+            Ok(WorkerEvent::StatusChanged { .. }) => (false, false),
             Err(RecvError::Lagged(_)) => {
                 self.events = Some(objects.registry().subscribe_events());
-                return true;
+                (true, true)
             }
-            Err(RecvError::Closed) => self.events = None,
+            Err(RecvError::Closed) => {
+                self.events = None;
+                (false, false)
+            }
         }
-        false
     }
 
     fn drain_events(
@@ -184,7 +198,7 @@ impl ToldLoads {
                 Some(Err(TryRecvError::Lagged(n))) => Err(RecvError::Lagged(n)),
                 Some(Err(TryRecvError::Closed)) => Err(RecvError::Closed),
             };
-            if self.apply_event(ev, objects, pending) {
+            if self.apply_event(ev, objects, pending).0 {
                 return true;
             }
         }
@@ -198,17 +212,22 @@ impl ToldLoads {
         newest: &LoadSnapshot,
         seen: Option<u64>,
     ) -> bool {
-        let Some(id) = objects.row_standing(worker) else {
+        let Some(standing) = objects.row_standing_revision(worker) else {
             return true;
         };
+        let (id, revision) = (standing.row, standing.revision);
+        #[cfg(test)]
+        tests::before_tell_load(id);
         let (generation, place, mut stale_gen) =
             (world.spec().generation(), place_of(worker), false);
-        let still_live = || {
-            store.with_snapshot(|cur| {
+        let still_live = |revisions: &FxHashMap<WorkerId, u64>| {
+            let live = store.with_snapshot(|cur| {
                 stale_gen =
                     !world.front().still_in_force() || cur.spec().generation() != generation;
                 !stale_gen && cur.lists(id)
-            })
+            });
+            live && revisions.get(&id).copied() == Some(revision)
+                && objects.row_standing_revision(worker) == Some(standing)
         };
         let mut fresh = Vec::new();
         let samples = match self.delivered.get_mut(&place) {
@@ -254,6 +273,8 @@ impl ToldLoads {
             let generation = world.spec().generation();
             // Wait until `MemoryStore::apply_at` finishes `tell_built_new` and publishes `generation`.
             if *gens.borrow() < generation {
+                #[cfg(test)]
+                tests::deferred_for_gen(store);
                 return;
             }
             if self.generation != generation {
@@ -265,31 +286,44 @@ impl ToldLoads {
                 };
                 full_scan = true;
             }
-            full_scan |= self.drain_events(objects, &mut pending);
             let (ctx, cursor) = ((store, world, objects), newest.cursor());
-            if let Some(changed) = (!full_scan)
-                .then(|| newest.changed_since(self.cursor))
-                .flatten()
-            {
-                let changed = changed.filter_map(|url| objects.registry().get_by_url(url));
-                for worker in pending.into_iter().chain(changed) {
-                    if !self.deliver_worker(ctx, &worker, newest, None) {
-                        return;
-                    }
+            for _ in 0..8 {
+                let mut rev_before = objects.list_revision();
+                while rev_before & 1 != 0 {
+                    std::thread::yield_now();
+                    rev_before = objects.list_revision();
                 }
-            } else {
-                self.scan = self.scan.wrapping_add(1);
-                let stamp = self.scan;
-                for worker in objects.registry().get_all() {
-                    if !self.deliver_worker(ctx, &worker, newest, Some(stamp)) {
-                        return;
+                full_scan |= self.drain_events(objects, &mut pending);
+                if let Some(changed) = (!full_scan)
+                    .then(|| newest.changed_since(self.cursor))
+                    .flatten()
+                {
+                    let changed = changed.filter_map(|url| objects.registry().get_by_url(url));
+                    for worker in pending.drain(..).chain(changed) {
+                        if !self.deliver_worker(ctx, &worker, newest, None) {
+                            return;
+                        }
                     }
+                } else {
+                    self.scan = self.scan.wrapping_add(1);
+                    let stamp = self.scan;
+                    for worker in objects.registry().get_all() {
+                        if !self.deliver_worker(ctx, &worker, newest, Some(stamp)) {
+                            return;
+                        }
+                    }
+                    self.delivered.retain(|_, d| d.seen == stamp);
+                    pending.clear();
                 }
-                self.delivered.retain(|_, d| d.seen == stamp);
+                fence(Ordering::SeqCst);
+                if objects.list_revision() == rev_before {
+                    self.maybe_shrink();
+                    self.cursor = cursor;
+                    world.front().keep_loads_if_reads(newest, rev_before);
+                    return;
+                }
+                full_scan = true;
             }
-            self.maybe_shrink();
-            self.cursor = cursor;
-            world.front().keep_loads_if_reads(newest);
         });
     }
 }

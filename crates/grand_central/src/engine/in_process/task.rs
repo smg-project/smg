@@ -32,15 +32,23 @@ use crate::{
 
 const UPKEEP: Duration = Duration::from_secs(1);
 
-/// `Some(gen)` when kept for one generation's keepers; `None` when shared across generations.
-pub(super) struct KeptLoad(pub(super) Option<u64>, pub(super) Arc<LoadSnapshot>);
+/// `Some((gen, list_rev))` when kept for one controller generation and worker-list revision;
+/// `None` when shared across generations by the gateway's own task.
+pub(super) struct KeptLoad(pub(super) Option<(u64, u64)>, pub(super) Arc<LoadSnapshot>);
 
 impl KeptLoad {
     #[inline]
-    pub(super) fn snapshot_for(&self, generation: u64) -> Option<&Arc<LoadSnapshot>> {
-        self.0
-            .is_none_or(|kept| kept == generation)
-            .then_some(&self.1)
+    pub(super) fn snapshot_for(
+        &self,
+        generation: u64,
+        list_revision: Option<u64>,
+    ) -> Option<&Arc<LoadSnapshot>> {
+        match self.0 {
+            None => Some(&self.1),
+            Some((kept_gen, kept_rev)) => {
+                (kept_gen == generation && list_revision == Some(kept_rev)).then_some(&self.1)
+            }
+        }
     }
 }
 
@@ -106,6 +114,7 @@ impl Loads {
     pub(super) fn keep_for(
         &self,
         generation: u64,
+        list_revision: u64,
         is_current: impl FnOnce() -> bool,
         newest: &Arc<LoadSnapshot>,
     ) {
@@ -113,7 +122,7 @@ impl Loads {
         if is_current() {
             self.has_loads.store(true, Ordering::Release);
             self.newest.store(Some(Arc::new(KeptLoad(
-                Some(generation),
+                Some((generation, list_revision)),
                 Arc::clone(newest),
             ))));
         }
@@ -130,7 +139,7 @@ impl Loads {
 
 pub(super) enum LoadsRead<'a> {
     Given(&'a Arc<LoadSnapshot>),
-    Kept(Option<Guard<Option<Arc<KeptLoad>>>>, u64),
+    Kept(Option<Guard<Option<Arc<KeptLoad>>>>, u64, Option<u64>),
 }
 
 impl LoadsRead<'_> {
@@ -138,10 +147,10 @@ impl LoadsRead<'_> {
     pub(super) fn snapshot(&self) -> Option<&Arc<LoadSnapshot>> {
         match self {
             Self::Given(given) => Some(given),
-            Self::Kept(kept, generation) => kept
+            Self::Kept(kept, generation, list_revision) => kept
                 .as_ref()
                 .and_then(|newest| newest.as_deref())
-                .and_then(|kept| kept.snapshot_for(*generation)),
+                .and_then(|kept| kept.snapshot_for(*generation, *list_revision)),
         }
     }
 }
@@ -285,10 +294,17 @@ impl Loaded<'_, '_> {
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {
             Some(given) => LoadsRead::Given(given),
-            None => LoadsRead::Kept(
-                self.document.reads_loads.then(|| self.loads.newest()),
-                self.document.spec.generation(),
-            ),
+            None => {
+                #[cfg(feature = "controller")]
+                let list_revision = self.list_revision;
+                #[cfg(not(feature = "controller"))]
+                let list_revision = None;
+                LoadsRead::Kept(
+                    self.document.reads_loads.then(|| self.loads.newest()),
+                    self.document.spec.generation(),
+                    list_revision,
+                )
+            }
         }
     }
 }
