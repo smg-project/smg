@@ -1140,7 +1140,8 @@ impl PreparedTools {
     /// Converts `tools` into prepared sequence and map values. One lazily sized
     /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list,
     /// shallow (depth <= 2) map, and native tool-schema texts plus all owned
-    /// option keys, reserving `8 B` per tool slot for top-level tool texts.
+    /// option keys, reserving `8 B` per tool slot so top-level tool texts
+    /// (outside the cap) keep standard keys.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
@@ -1208,10 +1209,10 @@ impl PreparedTools {
         }
     }
 
-    /// Renders and lazily caches `format`'s native tool-schema text when `tools`
-    /// is the non-empty slice owned immutably by `TojsonBudget` for `&self`'s
-    /// lifetime. Outputs past [`MAX_NATIVE_TOOLS_TEXT_BYTES`] stay uncached;
-    /// smaller outputs charge `TojsonBudget` before retaining. Misses and
+    /// Renders and lazily caches `format`'s native tool-schema text for `self`'s
+    /// non-empty `TojsonBudget` slice. Outputs past [`MAX_NATIVE_TOOLS_TEXT_BYTES`]
+    /// stay uncached; smaller ones charge `TojsonBudget` first. A kept text is
+    /// returned borrowed from its first fill on; other non-empty slices and
     /// uncached renders return `Cow::Owned`; errors leave the slot unset.
     pub(crate) fn native_tools_text(
         &self,
@@ -1347,7 +1348,7 @@ impl PreparedTools {
 }
 
 /// Per-slot byte headroom reserved inside [`TojsonBudget`] for top-level tool
-/// option keys so added list/nested texts cannot starve standard tool indents.
+/// option keys so added list/nested/native texts cannot starve standard tool indents.
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
 /// High bit of [`TojsonBudget::limit`] marking exact `compact_json_len` sizing.
