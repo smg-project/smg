@@ -6,8 +6,8 @@ use std::{borrow::Cow, collections::HashSet};
 use minijinja::{
     machinery::{
         ast::{
-            CallArg, Compare, CompareOp, EmitExpr, Expr, Filter, ForLoop, GetItem, IfCond, IfExpr,
-            Macro, Set, SetBlock, Slice, Stmt, Template,
+            CallArg, Compare, CompareOp, EmitExpr, Expr, Filter, ForLoop, IfCond, IfExpr, Macro,
+            Set, SetBlock, Slice, Stmt, Template,
         },
         parse, WhitespaceConfig,
     },
@@ -191,18 +191,14 @@ impl<'a> TemplateFacts<'a> {
             }
             Expr::Const(_) => {}
             Expr::GetAttr(g) => self.visit_expr(&g.expr, in_loop, false),
-            Expr::GetItem(n) => {
-                let GetItem {
-                    expr,
-                    subscript_expr,
-                } = &**n;
-                if in_loop && !matches!(subscript_expr, Expr::Const(_)) {
-                    if let Expr::Var(var) = expr {
+            Expr::GetItem(g) => {
+                if in_loop && !matches!(g.subscript_expr, Expr::Const(_)) {
+                    if let Expr::Var(var) = &g.expr {
                         self.loop_indexed_vars.insert(var.id);
                     }
                 }
-                self.visit_expr(expr, in_loop, true);
-                self.visit_expr(subscript_expr, in_loop, false);
+                self.visit_expr(&g.expr, in_loop, true);
+                self.visit_expr(&g.subscript_expr, in_loop, false);
             }
             Expr::Filter(n) => {
                 let Filter { name, expr, args } = &**n;
