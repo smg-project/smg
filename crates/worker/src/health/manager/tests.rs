@@ -9545,7 +9545,10 @@ async fn an_unreachable_veto_on_a_ready_worker_brings_forward_its_probes_to_demo
     );
 
     // Once NotReady, failure probing reverts to the normal 60 s interval so NotReady -> Failed
-    // keeps its full grace window.
+    // keeps its full grace window, even when the veto moves again.
+    assert!(worker.set_stall(None));
+    tokio::task::yield_now().await;
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(
         probes.load(Ordering::SeqCst),
@@ -9775,6 +9778,670 @@ async fn an_unreachable_workers_brought_forward_probe_never_lands_after_its_sche
         worker.status(),
         WorkerStatus::NotReady,
         "brought-forward failure deadline must not delay past the shorter check_interval_secs"
+    );
+
+    manager.shutdown().await;
+}
+
+#[derive(Debug)]
+struct ProbeBarrier {
+    active: AtomicBool,
+    entered: AtomicUsize,
+    release: tokio::sync::Semaphore,
+}
+
+impl ProbeBarrier {
+    fn armed() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            entered: AtomicUsize::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    fn open() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            entered: AtomicUsize::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    fn arm(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    fn disarm(&self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    fn release(&self, count: usize) {
+        self.release.add_permits(count);
+    }
+
+    async fn wait(&self) {
+        if self.active.load(Ordering::SeqCst) {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let permit = self.release.acquire().await.expect("barrier stays open");
+            permit.forget();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GatedProbeState {
+    healthy: AtomicBool,
+    health_calls: AtomicUsize,
+    health_gate: Option<Arc<ProbeBarrier>>,
+    kv_id_gate: Option<Arc<ProbeBarrier>>,
+}
+
+#[derive(Clone, Debug)]
+struct GatedProbeConnection(Arc<GatedProbeState>);
+
+impl GatedProbeConnection {
+    fn new(
+        healthy: bool,
+        health_gate: Option<Arc<ProbeBarrier>>,
+        kv_id_gate: Option<Arc<ProbeBarrier>>,
+    ) -> Self {
+        Self(Arc::new(GatedProbeState {
+            healthy: AtomicBool::new(healthy),
+            health_calls: AtomicUsize::new(0),
+            health_gate,
+            kv_id_gate,
+        }))
+    }
+
+    fn set_healthy(&self, healthy: bool) {
+        self.0.healthy.store(healthy, Ordering::SeqCst);
+    }
+
+    fn health_calls(&self) -> usize {
+        self.0.health_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl EngineConnection for GatedProbeConnection {
+    #[cfg(feature = "workflow")]
+    fn routable_zmq_ranks(&self) -> Option<usize> {
+        None
+    }
+
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        self.0.health_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.0.health_gate {
+            gate.wait().await;
+        }
+        Ok(HealthAnswer {
+            healthy: self.0.healthy.load(Ordering::SeqCst),
+            message: String::new(),
+        })
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {
+        if let Some(gate) = &self.0.kv_id_gate {
+            gate.wait().await;
+        }
+        Ok(Some("kv-engine-1".to_string()))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+}
+
+#[derive(Debug)]
+struct GatedProbeConnector(GatedProbeConnection);
+
+#[async_trait::async_trait]
+impl EngineConnector for GatedProbeConnector {
+    async fn connect_grpc(
+        &self,
+        _base_url: &str,
+        _runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        Ok(Arc::new(self.0.clone()))
+    }
+
+    async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Err("unused".to_string())
+    }
+
+    async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn overflow_event_channel(registry: &WorkerRegistry, noise_id: &WorkerId) {
+    for i in 0..1100 {
+        let next = if i % 2 == 0 {
+            WorkerStatus::NotReady
+        } else {
+            WorkerStatus::Ready
+        };
+        registry.transition_status(noise_id, next);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_during_recovery_probe_promotion_rechecks_unreachable_veto() {
+    use crate::{runtime::StallReason, worker::WorkerSpec};
+
+    let stall = liveness::budgets().stall;
+    let elapsed = Duration::from_millis(liveness::now_ms());
+    std::thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+
+    let kv_gate = Arc::new(ProbeBarrier::armed());
+    let conn = GatedProbeConnection::new(true, None, Some(Arc::clone(&kv_gate)));
+    let mut spec = WorkerSpec::new("grpc://recovery-disconnect:1");
+    spec.worker_type = WorkerType::Prefill;
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.kv_connector = Some("nixl".to_string());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(spec)
+            .engine_connection(conn.clone())
+            .engine_connector(Arc::new(GatedProbeConnector(conn.clone())))
+            .health_config(HealthCheckConfig {
+                check_interval_secs: 60,
+                timeout_secs: 5,
+                failure_threshold: 1,
+                success_threshold: 1,
+                ..HealthCheckConfig::default()
+            })
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::NotReady);
+    registry.register(Arc::clone(&worker)).unwrap();
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "recovery probe did not enter KV-ID refresh",
+        || kv_gate.entered() == 1,
+    )
+    .await;
+
+    // Disconnect arrives while the worker is still NotReady and its recovery probe is in flight.
+    let rt = worker.runtime_state().expect("worker runtime");
+    rt.set_last_contact_for_test(1);
+    liveness::on_contact_failed(&worker, "primary transport");
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    conn.set_healthy(false);
+    kv_gate.disarm();
+    kv_gate.release(1);
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "recovery probe did not promote worker to Ready",
+        || worker.status() == WorkerStatus::Ready && probes.load(Ordering::SeqCst) == 1,
+    )
+    .await;
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "failure-sequence guard must preserve the newer disconnect veto across recovery promotion"
+    );
+
+    // Next probe must land one timeout (5 s) behind launch rather than waiting the full 60 s.
+    tokio::time::sleep(Duration::from_secs(5) + Duration::from_millis(50)).await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        2,
+        "promotion to Ready while Unreachable must bring the next probe forward"
+    );
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "accelerated failure probe after promotion must demote the dead worker before the interval"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_liveness_probe_starts_cooldown_at_actual_dispatch() {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let target_conn = GatedProbeConnection::new(true, None, None);
+    let target: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://saturated-target:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(target_conn.clone())
+            .health_config(HealthCheckConfig {
+                check_interval_secs: 60,
+                timeout_secs: 5,
+                failure_threshold: 3,
+                success_threshold: 1,
+                ..HealthCheckConfig::default()
+            })
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    );
+    registry.register(Arc::clone(&target)).unwrap();
+
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        Arc::clone(&registry) as Arc<dyn HealthSink>,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready target",
+        || target.status() == WorkerStatus::Ready && target_conn.health_calls() == 1,
+    )
+    .await;
+
+    // Occupy all MAX_CONCURRENT_HEALTH_PROBES slots with held filler probes.
+    let filler_gate = Arc::new(ProbeBarrier::armed());
+    for idx in 0..MAX_CONCURRENT_HEALTH_PROBES {
+        let filler_conn = GatedProbeConnection::new(true, Some(Arc::clone(&filler_gate)), None);
+        let filler: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://saturated-filler-{idx}:1"))
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(filler_conn)
+                .health_config(HealthCheckConfig {
+                    check_interval_secs: 60,
+                    timeout_secs: 60,
+                    failure_threshold: 3,
+                    success_threshold: 1,
+                    ..HealthCheckConfig::default()
+                })
+                .build(),
+        );
+        registry.register(filler).unwrap();
+    }
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "filler probes did not saturate all concurrent health probe slots",
+        || filler_gate.entered() == MAX_CONCURRENT_HEALTH_PROBES,
+    )
+    .await;
+
+    // t=0: veto target while all 128 slots are occupied.
+    assert!(target.set_stall(Some(StallReason::Unreachable)));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        target_conn.health_calls(),
+        1,
+        "target probe cannot launch while all slots are occupied"
+    );
+
+    // t=4: free one slot so target's queued liveness probe actually dispatches at t=4.
+    filler_gate.release(1);
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        "queued liveness probe did not dispatch once a slot opened",
+        || target_conn.health_calls() == 2 && target.stall_reason().is_none(),
+    )
+    .await;
+
+    // t=6: another veto arrives 2 s after dispatch (past t=0 + 5 s, before t=4 + 5 s).
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(target.set_stall(Some(StallReason::Unreachable)));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        target_conn.health_calls(),
+        2,
+        "cooldown must run one timeout from actual dispatch (t=4 s), not request time (t=0 s)"
+    );
+
+    // t=9+: once a full 5 s timeout has passed since dispatch at t=4, one probe runs.
+    tokio::time::sleep(Duration::from_secs(1) + Duration::from_millis(100)).await;
+    assert_eq!(target_conn.health_calls(), 3);
+    assert_eq!(target.stall_reason(), None);
+
+    filler_gate.disarm();
+    filler_gate.release(MAX_CONCURRENT_HEALTH_PROBES);
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagged_replace_while_predecessor_probe_in_flight_rechecks_unreachable_replacement_on_stale(
+) {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_gate = Arc::new(ProbeBarrier::open());
+    let old_conn = GatedProbeConnection::new(true, Some(Arc::clone(&old_gate)), None);
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://lag-stale-replace:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(old_conn.clone())
+            .health_config(HealthCheckConfig {
+                check_interval_secs: 60,
+                timeout_secs: 5,
+                failure_threshold: 1,
+                success_threshold: 1,
+                ..HealthCheckConfig::default()
+            })
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    );
+    let worker_id = registry.register(Arc::clone(&old_worker)).unwrap();
+
+    let noise: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://lag-stale-noise:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    noise.set_status(WorkerStatus::Ready);
+    let noise_id = registry.register(noise).unwrap();
+
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        Arc::clone(&registry) as Arc<dyn HealthSink>,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready predecessor",
+        || old_worker.status() == WorkerStatus::Ready && old_conn.health_calls() == 1,
+    )
+    .await;
+
+    // Hold predecessor's liveness-triggered probe in flight.
+    old_conn.set_healthy(false);
+    old_gate.arm();
+    assert!(old_worker.set_stall(Some(StallReason::Unreachable)));
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        "predecessor liveness probe did not start",
+        || old_gate.entered() == 1,
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Replace while predecessor's probe is in flight and drop Replaced via event-channel lag.
+    let new_conn = GatedProbeConnection::new(false, None, None);
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://lag-stale-replace:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(new_conn.clone())
+            .health_config(HealthCheckConfig {
+                check_interval_secs: 60,
+                timeout_secs: 5,
+                failure_threshold: 1,
+                success_threshold: 1,
+                ..HealthCheckConfig::default()
+            })
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    );
+    assert!(registry.replace(&worker_id, Arc::clone(&new_worker)));
+    assert_eq!(new_worker.status(), WorkerStatus::Ready);
+    assert_eq!(new_worker.stall_reason(), Some(StallReason::Unreachable));
+    overflow_event_channel(&registry, &noise_id);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(new_conn.health_calls(), 0);
+
+    // Releasing the stale predecessor probe must recheck and immediately probe the replacement.
+    old_gate.disarm();
+    old_gate.release(1);
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(200),
+        "stale predecessor completion did not probe the unreachable replacement",
+        || new_conn.health_calls() == 1 && new_worker.status() == WorkerStatus::NotReady,
+    )
+    .await;
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagged_replace_drops_predecessor_liveness_gate_cooldown() {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_conn = GatedProbeConnection::new(true, None, None);
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://lag-replace-gate:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(old_conn.clone())
+            .health_config(HealthCheckConfig {
+                check_interval_secs: 60,
+                timeout_secs: 5,
+                failure_threshold: 3,
+                success_threshold: 1,
+                ..HealthCheckConfig::default()
+            })
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    );
+    let worker_id = registry.register(Arc::clone(&old_worker)).unwrap();
+
+    let noise: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://lag-replace-noise:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    noise.set_status(WorkerStatus::Ready);
+    let noise_id = registry.register(noise).unwrap();
+
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        Arc::clone(&registry) as Arc<dyn HealthSink>,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready predecessor",
+        || old_worker.status() == WorkerStatus::Ready && old_conn.health_calls() == 1,
+    )
+    .await;
+
+    // Predecessor runs one accelerated failing probe, arming its 5 s cooldown gate.
+    old_conn.set_healthy(false);
+    assert!(old_worker.set_stall(Some(StallReason::Unreachable)));
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        "predecessor liveness probe did not run",
+        || old_conn.health_calls() == 2,
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Replace while predecessor's 5 s cooldown is active and skip Replaced via event lag.
+    let new_conn = GatedProbeConnection::new(false, None, None);
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://lag-replace-gate:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(new_conn.clone())
+            .health_config(HealthCheckConfig {
+                check_interval_secs: 60,
+                timeout_secs: 5,
+                failure_threshold: 1,
+                success_threshold: 1,
+                ..HealthCheckConfig::default()
+            })
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    );
+    assert!(registry.replace(&worker_id, Arc::clone(&new_worker)));
+    assert_eq!(new_worker.status(), WorkerStatus::Ready);
+    assert_eq!(new_worker.stall_reason(), Some(StallReason::Unreachable));
+    overflow_event_channel(&registry, &noise_id);
+
+    // Lag recovery must drop the old revision's gate and probe the replacement immediately.
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(200),
+        "lagged replacement inherited predecessor cooldown instead of probing immediately",
+        || new_conn.health_calls() == 1 && new_worker.status() == WorkerStatus::NotReady,
+    )
+    .await;
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_channel_lag_rearms_unreachable_ready_worker_one_timeout_behind_last_launch() {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let worker = scripted_signalled_worker(
+        &registry,
+        "grpc://lag-rearm:1",
+        Arc::clone(&engine),
+        HealthCheckConfig {
+            check_interval_secs: 60,
+            timeout_secs: 5,
+            failure_threshold: 3,
+            success_threshold: 2,
+            ..HealthCheckConfig::default()
+        },
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+
+    let noise: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://lag-rearm-noise:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    noise.set_status(WorkerStatus::Ready);
+    let noise_id = registry.register(noise).unwrap();
+
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready worker",
+        || worker.status() == WorkerStatus::Ready && probes.load(Ordering::SeqCst) == 1,
+    )
+    .await;
+
+    engine.set_health(Ok(HealthAnswer {
+        healthy: false,
+        message: String::new(),
+    }));
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        "first accelerated failure probe did not run",
+        || probes.load(Ordering::SeqCst) == 2,
+    )
+    .await;
+
+    // Lag the event channel at t=2 s without yielding.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    overflow_event_channel(&registry, &noise_id);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        2,
+        "lag recovery must retain the same-revision cooldown until one timeout after launch"
+    );
+
+    // At t=5 s (one timeout behind the t=0 launch), the next failure probe still lands on time.
+    tokio::time::sleep(Duration::from_secs(1) + Duration::from_millis(50)).await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        3,
+        "lag recovery must re-arm the unreachable Ready worker one timeout behind last launch"
     );
 
     manager.shutdown().await;

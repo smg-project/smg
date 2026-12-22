@@ -952,7 +952,10 @@ async fn a_new_leader_probes_an_already_unreachable_ready_row_at_once() {
     replica.heard.applied(at(39));
     replica.heard.forget();
     let (_, worker) = replica.object(row).expect("the restored worker object");
-    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    assert!(worker
+        .runtime_state()
+        .expect("restored worker runtime")
+        .set_stall(Some(StallReason::Unreachable)));
 
     replica.lead().expect("a term");
     assert!(

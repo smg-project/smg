@@ -32,11 +32,11 @@ script:
   - kill: lead
   - send: { as: fallback, count: 4 }
   - restart: lead
-  - restart: b
   # Wait until the restarted controller counts its gateway again.
   - until:
       metric: { of: lead, name: smg_policy_hosts, is: 1 }
       within_ms: 40000
+  - restart: b
   - send: { as: after, count: 4 }
 
 expect:
