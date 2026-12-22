@@ -119,6 +119,56 @@ pub(super) fn successor_snapshot() -> Vec<proto::ReplicationBatch> {
     std::iter::from_fn(|| parts.next(leader.at).map(|(batch, _)| batch)).collect()
 }
 
+pub(super) fn reused_term_snapshot(
+    copies: bool,
+    policies: &[&str],
+    charge: Option<(u64, u32)>,
+) -> (Vec<proto::ReplicationBatch>, Position) {
+    use crate::service::controller::policy::generations::Format;
+
+    let leader = Leader::leading();
+    leader.writes(0);
+    let documents = rate_limits::policies(&leader.store);
+    for policy in policies {
+        documents
+            .apply((*policy).into(), Format::Yaml)
+            .expect("a valid policy");
+    }
+    if let Some((tenant, tokens)) = charge {
+        assert!(rate_limits::passes(
+            &leader.store,
+            tenant,
+            tokens,
+            leader.at
+        ));
+    }
+    let source = leader.replication().telling(documents);
+    let (mut parts, _) = source
+        .restore(leader.term, || leader.at, copies)
+        .expect("the leader stands")
+        .expect("room for its cut");
+    let sent: Vec<_> =
+        std::iter::from_fn(|| parts.next(leader.at).map(|(batch, _)| batch)).collect();
+    let at = Position {
+        seq: sent[0].first_seq - 1,
+        term: sent[0].term,
+    };
+    (sent, at)
+}
+
+pub(super) fn rate_limit_policy() -> &'static str {
+    rate_limits::POLICY
+}
+
+pub(super) fn rate_limit_passes(
+    store: &MemoryStore,
+    tenant: u64,
+    tokens: u32,
+    at: Instant,
+) -> bool {
+    rate_limits::passes(store, tenant, tokens, at)
+}
+
 pub(super) fn standby_policies(
     store: &Arc<MemoryStore>,
     policy: Option<&proto::GenerationEvent>,

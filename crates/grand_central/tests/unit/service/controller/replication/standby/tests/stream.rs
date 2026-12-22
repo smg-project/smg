@@ -270,7 +270,7 @@ impl Bed {
         let names = Arc::new(Mutex::new(Vec::new()));
         let mute = Arc::new(AtomicBool::new(false));
         let copies = Arc::new(AtomicBool::new(false));
-        let verified = Arc::new(AtomicBool::new(true));
+        let verified = Arc::new(AtomicBool::new(false));
         let leader = Scripted {
             streams,
             names: Arc::clone(&names),
@@ -299,8 +299,8 @@ impl Bed {
         self.copies.store(true, Relaxed);
     }
 
-    pub(super) fn set_verified(&self, verified: bool) {
-        self.verified.store(verified, Relaxed);
+    pub(super) fn confirm_verified(&self) {
+        self.verified.store(true, Relaxed);
     }
 
     pub(super) async fn opened(&mut self) -> Opened {
@@ -417,6 +417,7 @@ async fn a_tls_standby_dials_the_replication_port_without_stating_a_principal() 
 #[tokio::test]
 async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowledged_there() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
@@ -461,6 +462,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
 async fn a_standby_reads_synced_at_the_frame_that_leaves_it_at_its_leaders_head() {
     for stated in [true, false] {
         let mut bed = Bed::new().await;
+        bed.confirm_verified();
         let (_elector, standing, standby) = standing_by(&bed, FIVE);
         let leader = led();
         let now = Instant::now();
@@ -499,6 +501,7 @@ async fn a_standby_reads_synced_at_the_frame_that_leaves_it_at_its_leaders_head(
 #[tokio::test]
 async fn a_head_stated_at_the_number_of_the_standbys_own_row_moves_no_sync() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     // A row of the store's own takes the next number after every place its log drew, and this
     // leader's places start above the standby's own.
@@ -541,6 +544,7 @@ async fn a_head_stated_at_the_number_of_the_standbys_own_row_moves_no_sync() {
 async fn a_restored_standby_reads_synced_once_it_applied_what_was_written_during_the_send() {
     for tail in [false, true] {
         let mut bed = Bed::new().await;
+        bed.confirm_verified();
         let (_elector, standing, standby) = standing_by(&bed, FIVE);
         let leader = led();
         let now = Instant::now();
@@ -835,6 +839,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
 #[tokio::test]
 async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let leader = led();
     let now = Instant::now();
     let place = leader.1.head();
@@ -931,6 +936,7 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
 #[tokio::test]
 async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_streak_apart() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
@@ -1058,6 +1064,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
 #[tokio::test]
 async fn a_first_batch_that_lands_in_part_ends_its_stream_as_one_that_applied() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
@@ -1266,6 +1273,7 @@ pub(super) fn nobody(term: u64) -> ElectionObservation {
 #[tokio::test]
 async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_its_leaders_end() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let (door, said) = Said::door();
     standby.shared.told_through(door);
@@ -1371,6 +1379,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     };
     let far = Duration::from_secs(60);
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let lag = Arc::clone(standby.lag.lag());
     let lease = MemoryLease::new();
@@ -1593,6 +1602,7 @@ async fn a_later_take_that_matches_a_live_stream_keeps_it() {
 #[tokio::test]
 async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let lag = Arc::clone(standby.lag.lag());
@@ -1642,6 +1652,7 @@ async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame
 #[tokio::test]
 async fn a_replica_that_led_is_not_synced_before_a_frame_of_its_present_leader() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (mut elector, standing, standby) = standing_by(&bed, FIVE);
     let shared = Arc::clone(&standby.shared);
     let held = || shared.sync(Instant::now()).is_some();

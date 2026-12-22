@@ -234,6 +234,34 @@ fn a_former_leader_can_finish_only_its_own_old_term() {
     assert!(!log.finish_before_take(3, || panic!("the new term has its own leases")));
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_retired_lead_permits_finish_before_take_while_an_active_lead_refuses_it() {
+    let log = Log::new(16);
+    log.term_rose(3);
+    assert!(!log.retired_lead(3));
+    assert!(!log.finish_before_take(3, || panic!("active lead must not finish")));
+
+    assert!(!log.retire_lead(3, || false));
+    assert!(!log.retired_lead(3));
+    assert!(!log.finish_before_take(3, || panic!("unclosed fence must not retire")));
+
+    assert!(log.retire_lead(3, || true));
+    assert!(log.retired_lead(3));
+    assert!(!log.retire_lead(3, || true));
+    let mut ran = false;
+    assert!(log.finish_before_take(3, || {
+        ran = true;
+        true
+    }));
+    assert!(ran);
+
+    log.term_rose(4);
+    assert!(!log.retired_lead(4));
+    assert!(!log.finish_before_take(3, || panic!("promoted term changed led")));
+    assert!(!log.finish_before_take(4, || panic!("new active lead must not finish")));
+}
+
 #[test]
 fn a_term_never_falls_and_only_a_rise_takes_a_position() {
     let log = Log::new(16);

@@ -150,6 +150,65 @@ async fn a_same_position_restore_invalidates_cached_cuts_and_tells_live_watches_
 }
 
 #[tokio::test]
+async fn a_resumed_watch_misses_no_same_position_restore_between_open_caught_up_and_first_poll() {
+    let leader_a = leader();
+    leader_a.register(0, 1, "model-a");
+    let standby = standby();
+    standby.follows(&leader_a);
+    let at = leader_a.head();
+
+    // Case 1: admitted as caught_up, then a same-position restore lands before the first poll.
+    let mut resumed = standby.watch(Start::After(at), &[]);
+    assert!(resumed.caught_up(), "caught up before restore");
+
+    let leader_b = leader();
+    leader_b.register(99, 1, "model-a");
+    assert_eq!(leader_b.head(), at);
+    let cut_b = leader_b.objects.checkpoint(&leader_b.store);
+    assert!(matches!(
+        standby.follower.restore(cut_b, None, Default::default()),
+        Ok(true)
+    ));
+
+    let word = time::timeout(BRIEF, resumed.next())
+        .await
+        .expect("resumed watch must not park after same-position restore before first poll")
+        .expect("resumed watch must yield SnapshotRequired")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(resumed.next().await.is_none());
+
+    // Case 2: opened, then a same-position restore lands before caught_up() is checked.
+    let mut opened = standby.watch(Start::After(at), &[]);
+    let leader_c = leader();
+    leader_c.register(100, 1, "model-a");
+    assert_eq!(leader_c.head(), at);
+    let cut_c = leader_c.objects.checkpoint(&leader_c.store);
+    assert!(matches!(
+        standby.follower.restore(cut_c, None, Default::default()),
+        Ok(true)
+    ));
+
+    assert!(
+        !opened.caught_up(),
+        "watch opened before a same-position restore must not report caught_up"
+    );
+    let word = time::timeout(BRIEF, opened.next())
+        .await
+        .expect("watch opened before restore must emit SnapshotRequired")
+        .expect("word")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(opened.next().await.is_none());
+}
+
+#[tokio::test]
 async fn a_standbys_watch_stands_through_its_replicas_take_and_ends_with_that_lead() {
     let leader = leader();
     leader.register(0, 1, "model-a");

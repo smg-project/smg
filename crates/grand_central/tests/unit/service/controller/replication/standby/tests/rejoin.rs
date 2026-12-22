@@ -190,18 +190,49 @@ async fn a_standby_omits_take_after_an_earlier_term_batch_and_sends_it_once_caug
         assert_eq!(hello.last_applied_term, 1);
         assert_eq!(hello.last_applied_acquired_at_micros, 0);
         assert!(hello.last_applied_acquired_by.is_empty());
-        for entry in entries(&leader.1, after_term_1) {
-            opened.says(stamped(batch(&entry), &holder, 99, 2)).await;
-            let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
-            assert_eq!(opened.frame().await, Some(ack));
+        // Without x-smg-take-verified (a real leader returns Unvouched for a missing writer), an
+        // incremental continuation must be rejected so the standby asks for a snapshot.
+        let next_entry = entries(&leader.1, after_term_1).remove(0);
+        opened
+            .says(stamped(batch(&next_entry), &holder, 99, 2))
+            .await;
+        if timeout(Duration::from_millis(500), opened.frame())
+            .await
+            .is_err()
+        {
+            opened.refuses(Status::unavailable("end")).await;
         }
-        opened.refuses(Status::unavailable("caught-up")).await;
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied_2), stream_2);
+    assert_eq!(ended.next, Next::Join);
+    assert!(!applied_2.load(Relaxed));
+    assert_eq!(standby.follower.place_with_take(), (after_term_1, None));
+
+    // Recover via snapshot, matching a real leader's Unvouched response for the missing writer.
+    let head = leader.1.head();
+    let snap = parts(Arc::new(leader.0.checkpoint()), lag.origin);
+    let applied_3 = AtomicBool::new(false);
+    let stream_3 = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(hello)) = opened.frame().await else {
+            panic!("snapshot hello");
+        };
+        assert_eq!(hello.last_applied_term, 0);
+        assert_eq!(hello.last_applied_acquired_at_micros, 0);
+        assert!(hello.last_applied_acquired_by.is_empty());
+        opened.says(stamped(resync(), &holder, 99, 2)).await;
+        for part in &snap {
+            opened.says(stamped(part.clone(), &holder, 99, 2)).await;
+        }
+        let ack = Frame::Ack(proto::ReplicationAck { seq: head.seq });
+        assert_eq!(opened.frame().await, Some(ack));
+        opened.refuses(Status::unavailable("caught-up")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named, &applied_3), stream_3);
     assert_eq!(ended.next, Next::Wait);
     assert_eq!(
         standby.follower.place_with_take(),
-        (leader.1.head(), Some(take(&holder, 99)))
+        (head, Some(take(&holder, 99)))
     );
 }
 
@@ -256,8 +287,7 @@ async fn a_first_batch_from_an_unverified_cross_term_leader_asks_for_a_snapshot_
         let named_c = standby.shared.leader_elsewhere();
         lag.tell(Some((&take(&holder_c, 33), 2)));
 
-        // Simulate a pre-change leader in term 2 that ignores ReplicaHello take fields.
-        bed.set_verified(false);
+        // Simulate a pre-change leader in term 2 that omits x-smg-take-verified (Bed's default).
         let first_c = if with_event {
             stamped(batch(&term_start), &holder_c, 33, 2)
         } else {
@@ -327,6 +357,7 @@ async fn a_first_batch_from_an_unverified_cross_term_leader_asks_for_a_snapshot_
 
     // Converse: a verified cross-term leader resumes incrementally without a snapshot.
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     let lag = standby.lag.lag();
     let now = lag.origin;
@@ -534,4 +565,296 @@ async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snaps
     assert_eq!(standby.follower.place_with_take(), (head, Some(take_b)));
     assert!(log_a.leads(1).is_err());
     assert!(lag.synced(now));
+}
+
+#[tokio::test]
+async fn a_deposed_leader_with_rate_limit_copies_restores_a_reused_term_snapshot_once_old_leases_drain(
+) {
+    use crate::{
+        service::{
+            controller::{
+                gateways::tests::lease,
+                policy::generations::Format,
+                replication::{
+                    election,
+                    tests::{rate_limit_passes, rate_limit_policy, reused_term_snapshot},
+                },
+                Controller,
+            },
+            elector::{ConditionalWriteOutcome, LeaseBackend, LeaseRecord, MemoryLease},
+        },
+        store::{GatewayId, LookOutcome},
+    };
+
+    let mut bed = Bed::new().await;
+    bed.confirm_copies();
+    let mut lease_store = MemoryLease::new();
+    let mut elector = Elector::new(
+        Box::new(lease_store.clone()),
+        "leader-a@127.0.0.1:1",
+        ElectionSettings::default(),
+    )
+    .expect("valid settings");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let place = LeasePlace::File("shared".into());
+    let journal = journaled_from(&place, 0);
+    let (store_a, log_a) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
+    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
+    let (side, writer) = written(stood);
+    let shared = Shared::new(
+        "leader-a".to_owned(),
+        "127.0.0.1:1".to_owned(),
+        &elector,
+        side,
+        followed(journal),
+        (Arc::new(catalog), &place),
+        1,
+    )
+    .expect("deciders start");
+    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
+    standby.quiet = FIVE;
+
+    let now = standby.lag.lag().origin;
+    let Ok(TickOutcome::Acquired { term }) =
+        elector.tick_with_readiness(now, true, |term, take, synced| {
+            let started = election::taken(&store_a, term, synced);
+            if started {
+                log_a.note_take(term, None, false, take.clone());
+            }
+            started
+        })
+    else {
+        panic!("leader-a acquires term 1");
+    };
+    assert_eq!(term, 1);
+    let policy = rate_limit_policy();
+    standby
+        .shared
+        .generations
+        .apply_under(
+            standby.shared.generations.lead(),
+            policy.into(),
+            Format::Yaml,
+        )
+        .expect("leader-a applies rate-limit policy");
+    let mine = elector.observed().expect("held record").clone();
+
+    let (parts, cut_b) = reused_term_snapshot(true, &[policy], Some((17, 10)));
+    assert_eq!(cut_b.term, 1);
+
+    // Depose leader-a while leader-b reuses term 1, and hold an active old-term lease on file.
+    let holds_b = bed.holds("leader-b", 1);
+    let holder_b = holds_b.holder.clone();
+    let replacement = LeaseRecord {
+        holder: holder_b.clone(),
+        term: 1,
+        acquired_at_micros: mine.acquired_at_micros + 1,
+        renewed_at_micros: mine.renewed_at_micros + 1,
+        duration_ms: mine.duration_ms,
+        released_by: None,
+    };
+    assert_eq!(
+        lease_store.write(Some(&mine), &replacement).expect("write"),
+        ConditionalWriteOutcome::Done
+    );
+    assert!(matches!(
+        elector.tick(now + Duration::from_millis(10)),
+        Ok(TickOutcome::Lost { term: 1, .. })
+    ));
+
+    let mut record = lease(GatewayId(1), 1, now);
+    record.term = 1;
+    store_a.issue_decided(record, |_| ()).expect("old lease");
+    let mut busy = store_a.at_work();
+    assert_eq!(busy.look(), LookOutcome::Quiet);
+
+    standing.send_replace(holds_b);
+    let lag = standby.lag.lag();
+    let take_b = take(&holder_b, replacement.acquired_at_micros);
+    lag.tell(Some((&take_b, 1)));
+    let named_b = standby.shared.leader_elsewhere();
+
+    // While an old-term lease is still on file, the snapshot must not be acknowledged.
+    let applied_busy = AtomicBool::new(false);
+    let parts_busy = parts.clone();
+    let holder_b_busy = holder_b.clone();
+    let stream_busy = async move {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened
+            .says(stamped(resync(), &holder_b_busy, take_b.stamp, 1))
+            .await;
+        for part in &parts_busy {
+            opened
+                .says(stamped(part.clone(), &holder_b_busy, take_b.stamp, 1))
+                .await;
+        }
+        assert_eq!(
+            opened.frame().await,
+            None,
+            "snapshot must not ack while old leases remain on file"
+        );
+        bed
+    };
+    let (ended_busy, mut bed) = tokio::join!(standby.stream(&named_b, &applied_busy), stream_busy);
+    assert_eq!(ended_busy.next, Next::Join);
+    assert!(store_a.longest_on_file(0, None).1);
+
+    // Once the old decider finishes and drains the old lease, the same-term snapshot finishes.
+    busy.apply();
+    drop(busy);
+    assert!(!store_a.longest_on_file(0, None).1);
+
+    let applied_ok = AtomicBool::new(false);
+    let stream_ok = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(hello)) = opened.frame().await else {
+            panic!("snapshot retry hello");
+        };
+        assert_eq!(hello.last_applied_term, 0);
+        opened
+            .says(stamped(resync(), &holder_b, take_b.stamp, 1))
+            .await;
+        for part in &parts {
+            opened
+                .says(stamped(part.clone(), &holder_b, take_b.stamp, 1))
+                .await;
+        }
+        let ack = Frame::Ack(proto::ReplicationAck { seq: cut_b.seq });
+        assert_eq!(
+            opened.frame().await,
+            Some(ack),
+            "deposed leader must finish same-term rate-limit snapshot once old leases drain"
+        );
+        opened.refuses(Status::unavailable("done")).await;
+    };
+    let (ended_ok, ()) = tokio::join!(standby.stream(&named_b, &applied_ok), stream_ok);
+    assert_eq!(
+        ended_ok.next,
+        Next::Wait,
+        "deposed leader must not loop after old leases drain: {:?}",
+        ended_ok.why
+    );
+    assert!(applied_ok.load(Relaxed));
+    assert!(lag.synced(now));
+    assert_eq!(standby.follower.place_with_take(), (cut_b, Some(take_b)));
+    assert!(
+        !rate_limit_passes(&store_a, 17, 0, Instant::now()),
+        "replacement leader's tenant rate-limit spending must be installed"
+    );
+}
+
+#[tokio::test]
+async fn a_deposed_leader_reports_spec_file_drift_after_a_same_term_replacement_supplies_a_newer_policy(
+) {
+    use crate::{
+        document::operator::test_support::{LEAST_LOAD, RANDOM},
+        service::{
+            controller::{
+                policy::generations::Format,
+                replication::{election, tests::reused_term_snapshot},
+                Controller,
+            },
+            elector::{ConditionalWriteOutcome, LeaseBackend, LeaseRecord, MemoryLease},
+        },
+    };
+
+    let mut bed = Bed::new().await;
+    bed.confirm_copies();
+    let mut lease_store = MemoryLease::new();
+    let mut elector = Elector::new(
+        Box::new(lease_store.clone()),
+        "leader-a@127.0.0.1:1",
+        ElectionSettings::default(),
+    )
+    .expect("valid settings");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let place = LeasePlace::File("shared".into());
+    let journal = journaled_from(&place, 0);
+    let (store_a, log_a) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
+    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
+    let (side, writer) = written(stood);
+    let shared = Shared::new(
+        "leader-a".to_owned(),
+        "127.0.0.1:1".to_owned(),
+        &elector,
+        side,
+        followed(journal),
+        (Arc::new(catalog), &place),
+        1,
+    )
+    .expect("deciders start");
+    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
+    standby.quiet = FIVE;
+
+    let now = standby.lag.lag().origin;
+    let Ok(TickOutcome::Acquired { term }) =
+        elector.tick_with_readiness(now, true, |term, take, synced| {
+            let started = election::taken(&store_a, term, synced);
+            if started {
+                log_a.note_take(term, None, false, take.clone());
+            }
+            started
+        })
+    else {
+        panic!("leader-a acquires term 1");
+    };
+    assert_eq!(term, 1);
+    standby
+        .shared
+        .generations
+        .shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    let mine = elector.observed().expect("held record").clone();
+
+    let (parts, cut_b) = reused_term_snapshot(true, &[LEAST_LOAD, RANDOM], None);
+    assert_eq!(cut_b.term, 1);
+
+    let holds_b = bed.holds("leader-b", 1);
+    let holder_b = holds_b.holder.clone();
+    let replacement = LeaseRecord {
+        holder: holder_b.clone(),
+        term: 1,
+        acquired_at_micros: mine.acquired_at_micros + 1,
+        renewed_at_micros: mine.renewed_at_micros + 1,
+        duration_ms: mine.duration_ms,
+        released_by: None,
+    };
+    assert_eq!(
+        lease_store.write(Some(&mine), &replacement).expect("write"),
+        ConditionalWriteOutcome::Done
+    );
+    assert!(matches!(
+        elector.tick(now + Duration::from_millis(10)),
+        Ok(TickOutcome::Lost { term: 1, .. })
+    ));
+
+    standing.send_replace(holds_b);
+    let lag = standby.lag.lag();
+    let take_b = take(&holder_b, replacement.acquired_at_micros);
+    lag.tell(Some((&take_b, 1)));
+    let named_b = standby.shared.leader_elsewhere();
+    let applied = AtomicBool::new(false);
+    let stream_b = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened
+            .says(stamped(resync(), &holder_b, take_b.stamp, 1))
+            .await;
+        for part in &parts {
+            opened
+                .says(stamped(part.clone(), &holder_b, take_b.stamp, 1))
+                .await;
+        }
+        let ack = Frame::Ack(proto::ReplicationAck { seq: cut_b.seq });
+        assert_eq!(opened.frame().await, Some(ack));
+        opened.refuses(Status::unavailable("done")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named_b, &applied), stream_b);
+    assert_eq!(ended.next, Next::Wait);
+    assert!(lag.synced(now));
+    assert_eq!(standby.shared.generations.standing().0, 2);
+    assert!(
+        standby.shared.generations.file_differs(true),
+        "synced former leader must report spec file drift after same-term replacement supplies newer policy"
+    );
 }

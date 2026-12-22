@@ -125,6 +125,7 @@ pub(crate) struct Generations {
     /// The cut's term of a restore that stated no generation, `0` once a leader's document lands.
     lost: AtomicU64,
     synced_term: AtomicU64,
+    replaced: AtomicU64,
     entered: watch::Sender<u64>,
 }
 
@@ -244,6 +245,7 @@ impl Generations {
             lag,
             lost: AtomicU64::new(0),
             synced_term: AtomicU64::new(0),
+            replaced: AtomicU64::new(0),
             entered: watch::Sender::new(0),
         }
     }
@@ -638,7 +640,9 @@ impl Generations {
         let standing = standing?;
         // A cut under the term this replica led is no successor's either: silent.
         let lost = self.lost.load(Ordering::Relaxed);
-        let leaders = (lost == 0 || lost < led) && led < self.synced_term.load(Ordering::Relaxed);
+        let synced = self.synced_term.load(Ordering::Relaxed);
+        let replaced = led != 0 && self.replaced.load(Ordering::Relaxed) == led;
+        let leaders = (lost == 0 || lost < led) && (led < synced || (replaced && led == synced));
         (leaders && !stood(file, (number, standing), base)).then_some(file)
     }
 
@@ -668,6 +672,10 @@ impl Generations {
 
     pub(crate) fn streams_under(&self, term: u64) {
         self.synced_term.fetch_max(term, Ordering::Relaxed);
+    }
+
+    pub(crate) fn lead_replaced(&self, term: u64) {
+        self.replaced.fetch_max(term, Ordering::Relaxed);
     }
 
     #[cfg(test)]

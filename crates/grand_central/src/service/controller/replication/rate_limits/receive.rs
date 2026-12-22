@@ -106,7 +106,8 @@ impl Progress {
         if led <= self.drained_term {
             return true;
         }
-        if store.term() <= led
+        if store.term() < led
+            || (store.term() == led && !log.retired_lead(led))
             || store.longest_on_file(0, None).1
             || !log.finish_before_take(led, || store.finish_term(|| false))
         {

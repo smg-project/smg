@@ -568,6 +568,40 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
 }
 
 #[test]
+fn a_same_term_replacement_reports_file_drift_while_stale_frames_stay_silent() {
+    let (journal, door, lag) = synced_door();
+    lag.of_one_take();
+    let (said, _kept) = warnings();
+    let warned = |compare: &dyn Fn()| {
+        let before = said();
+        compare();
+        said() - before
+    };
+    journal.led.store(4, Ordering::Relaxed);
+    lag.applied(Instant::now());
+
+    // Without a confirmed replacement, a stale same-term sync stays silent.
+    assert_eq!(warned(&|| synced(&door, 4)), 0);
+    assert!(!door.file_differs(true));
+
+    // A same-term replacement restore without a generation also stays silent until a policy lands.
+    door.lead_replaced(4);
+    door.restored_without_generation(4);
+    assert_eq!(warned(&|| synced(&door, 4)), 0);
+    assert!(!door.file_differs(true));
+
+    // Once the replacement supplies a policy, both the warning and file_differs fire under term 4.
+    door.restored_without_generation(0);
+    assert_eq!(warned(&|| synced(&door, 4)), 1);
+    assert!(door.file_differs(true));
+
+    // Taking a higher term silences term 4's sync again.
+    journal.led.store(5, Ordering::Relaxed);
+    assert!(!door.file_differs(true));
+    assert_eq!(warned(&|| door.compare_now()), 0);
+}
+
+#[test]
 fn a_sync_the_leases_take_starts_compares_the_file() {
     for polled_before in [true, false] {
         let (_journal, door, lag) = synced_door();

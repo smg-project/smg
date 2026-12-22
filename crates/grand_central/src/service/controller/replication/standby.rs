@@ -203,13 +203,16 @@ impl Follower {
         {
             return Err(without_policy);
         }
-        if let Some(fence) = &self.fence {
+        let retired = self.fence.as_ref().is_some_and(|fence| {
             self.log.retire_lead(at.term, || {
                 fence.state(Instant::now()) == (None, at.term, true)
-            });
-        }
+            })
+        });
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
+        }
+        if let Some(generations) = self.generations.as_deref().filter(|_| retired) {
+            generations.lead_replaced(at.term);
         }
         match (following, &self.generations) {
             (Some(following), _) => following.land(None)?,
@@ -352,11 +355,8 @@ impl Follower {
         }
         drop(spending);
         if !batch.events.is_empty() && batch.acquired_term == batch.term {
-            if let Some((take, _)) = Take::stated(
-                batch.acquired_by.clone(),
-                batch.acquired_at_micros,
-                batch.acquired_term,
-            ) {
+            let by = batch.acquired_by.clone();
+            if let Some((take, _)) = Take::stated(by, batch.acquired_at_micros, batch.term) {
                 self.log.note_take(batch.term, None, true, take);
             }
         }
@@ -700,13 +700,9 @@ impl StreamSync<'_> {
     }
 
     fn matches_position(&self, place: Position, writer: Option<&Take>, verified: bool) -> bool {
-        if place.seq == 0 {
-            return true;
-        }
-        match (self.stated.as_ref(), writer) {
-            (Some((stream_take, stream_term)), Some(writer)) if *stream_term == place.term => {
-                stream_take.stamp != 0 && stream_take == writer
-            }
+        match (place.seq, self.stated.as_ref(), writer) {
+            (0, _, _) => true,
+            (_, Some((take, term)), Some(w)) if *term == place.term => take.stamp != 0 && take == w,
             _ => verified,
         }
     }
@@ -1213,8 +1209,8 @@ impl Standby {
         let (mut batches, take_verified) = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
                 let has = |key| opened.metadata().get(key).is_some_and(|v| v == "1");
-                self.follower.expect_copies(has(RATE_LIMIT_COPIES));
-                let verified = has(TAKE_VERIFIED);
+                let (copies, verified) = (has(RATE_LIMIT_COPIES), has(TAKE_VERIFIED));
+                self.follower.expect_copies(copies);
                 (opened.into_inner(), verified)
             }
             Ok(Err(status)) => return Ended::refused(&status, false),
@@ -1267,11 +1263,9 @@ impl Standby {
                 match self.follower.restore(cut, generation.as_ref(), spending) {
                     Ok(true) => {
                         self.shared.feed.keep_none();
-                        if let Some((take, _)) = sync.stated.as_ref().filter(|(_, t)| *t == at.term)
-                        {
-                            self.follower
-                                .log
-                                .note_take(at.term, Some(at), true, take.clone());
+                        if let Some((t, _)) = sync.stated.as_ref().filter(|(_, t)| *t == at.term) {
+                            let log = &self.follower.log;
+                            log.note_take(at.term, Some(at), true, t.clone());
                         }
                     }
                     // The rows landed alone. A redial must not vouch for the cut's spending.
@@ -1305,11 +1299,9 @@ impl Standby {
                     self.lag.asked();
                     self.lag.forget();
                     warn!(
-                        controller_id = %self.shared.controller_id,
-                        leader = %leader.controller_id,
-                        seq = place.seq,
-                        term = place.term,
-                        "this standby cannot verify the leader's take for its position; asking for a snapshot"
+                        controller_id = %self.shared.controller_id, leader = %leader.controller_id,
+                        seq = place.seq, term = place.term,
+                        "cannot verify leader take; asking for snapshot"
                     );
                     return Ended {
                         next: Next::Join,

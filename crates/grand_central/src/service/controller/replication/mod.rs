@@ -274,9 +274,8 @@ impl Replication {
                 .insert(RATE_LIMIT_COPIES, AsciiMetadataValue::from_static("1"));
         }
         if take_verified {
-            response
-                .metadata_mut()
-                .insert(TAKE_VERIFIED, AsciiMetadataValue::from_static("1"));
+            let one = AsciiMetadataValue::from_static("1");
+            response.metadata_mut().insert(TAKE_VERIFIED, one);
         }
         Ok(response)
     }
@@ -795,15 +794,15 @@ impl fmt::Display for Why {
                 "position {} is not held under term {}",
                 place.seq, place.term
             ),
-            Self::Take(place) => write!(
+            Self::Take(at) => write!(
                 f,
                 "position {} under term {} was written by another take",
-                place.seq, place.term
+                at.seq, at.term
             ),
-            Self::NoTake(place) => write!(
+            Self::NoTake(at) => write!(
                 f,
                 "position {} under term {} names no take this leader can match",
-                place.seq, place.term
+                at.seq, at.term
             ),
             Self::Backlog(events) => write!(
                 f,
@@ -879,12 +878,9 @@ impl Feed {
             0 => ring,
             most => u64::from(most).min(ring),
         };
-        let stated = (!hello.last_applied_acquired_by.is_empty()
-            && hello.last_applied_acquired_at_micros != 0)
-            .then(|| Take {
-                holder: hello.last_applied_acquired_by.clone(),
-                stamp: hello.last_applied_acquired_at_micros,
-            });
+        let by = hello.last_applied_acquired_by.clone();
+        let stated =
+            Take::stated(by, hello.last_applied_acquired_at_micros, place.term).map(|(t, _)| t);
         let (place, restore) = match source.log.join_at(place, term, &take, stated.as_ref()) {
             JoinPlace::Held(place) => (place, Restore::No),
             JoinPlace::Missing => (place, Restore::Word(Why::Place(place))),

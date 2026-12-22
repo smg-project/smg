@@ -76,7 +76,8 @@ pub enum NotLeading {
 }
 
 /// What one reader of the watched kinds keeps between its reads ([`Log::read_if_moved`]): the state
-/// its last read reached the end of, or none.
+/// its last read reached the end of, or none, and the restart its first read saw. A read after a
+/// restart is [`LogPositionLost`], even from a place the new history holds.
 #[derive(Debug, Default)]
 pub struct ReadStamp(Option<u64>, Option<u64>);
 
@@ -157,18 +158,13 @@ impl Kept {
 
     #[cfg(feature = "controller")]
     fn take_for(&self, term: u64) -> Option<&Take> {
-        self.takes
-            .iter()
-            .rev()
-            .find(|(t, _)| *t == term)
-            .map(|(_, t)| t)
+        self.takes.iter().rfind(|(t, _)| *t == term).map(|(_, k)| k)
     }
 
     #[cfg(feature = "controller")]
     fn note_take(&mut self, term: u64, take: Take) {
-        let valid =
-            term != 0 && term >= self.floor.term && !take.holder.is_empty() && take.stamp != 0;
-        if valid && self.take_for(term).is_none() {
+        let ok = term != 0 && term >= self.floor.term && !take.holder.is_empty() && take.stamp != 0;
+        if ok && self.take_for(term).is_none() {
             self.takes.push((term, take));
         }
     }
@@ -242,6 +238,8 @@ struct Ring {
     adoptions: u32,
     landed: Option<u32>,
     restarts: u64,
+    #[cfg(feature = "controller")]
+    retired: u64,
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -343,6 +341,8 @@ impl Log {
                 adoptions: 0,
                 landed: None,
                 restarts: 0,
+                #[cfg(feature = "controller")]
+                retired: 0,
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -493,6 +493,7 @@ impl Log {
     }
 
     /// [`Log::read`] for a reader that comes back whether or not the log moved (a watch's stream).
+    /// The first read pins the restart on `stamp`; a later restart yields [`LogPositionLost`].
     pub fn read_if_moved(
         &self,
         stamp: &mut ReadStamp,
@@ -685,7 +686,7 @@ impl Log {
     #[cfg(feature = "controller")]
     pub(crate) fn finish_before_take(&self, led: u64, finish: impl FnOnce() -> bool) -> bool {
         let _guard = self.promotion.read();
-        self.led.load(Ordering::Relaxed) == led && finish()
+        self.led.load(Ordering::Relaxed) == led && self.leads(led).is_err() && finish()
     }
 
     /// A take between restoring the rows and installing the counters wins.
@@ -773,11 +774,18 @@ impl Log {
         }
     }
 
-    pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) {
+    pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {
         let mut ring = self.ring.lock();
-        if self.leads_in(&ring, term).is_ok() && closed() {
-            ring.leads = false;
+        let retired = self.leads_in(&ring, term).is_ok() && closed();
+        if retired {
+            (ring.leads, ring.retired) = (false, term);
         }
+        retired
+    }
+
+    pub(crate) fn retired_lead(&self, term: u64) -> bool {
+        let ring = self.ring.lock();
+        term != 0 && ring.retired == term && self.leads_in(&ring, term).is_err()
     }
 
     pub(crate) fn same_restarts(&self, stamp: &ReadStamp) -> bool {
@@ -804,31 +812,28 @@ impl Log {
         if ring.watched.floor == ring.first && ring.head == ring.first {
             return (Position::default(), None);
         }
-        let take = (ring.head.term != 0).then(|| ring.watched.take_for(ring.head.term).cloned());
-        (ring.head, take.flatten())
+        (ring.head, ring.watched.take_for(ring.head.term).cloned())
     }
 
     pub(crate) fn join_at(
         &self,
         at: Position,
         term: u64,
-        led_take: &Take,
+        led: &Take,
         stated: Option<&Take>,
     ) -> JoinPlace {
         let ring = self.ring.lock();
         if at == Position::default() {
-            return if ring.watched.floor == ring.first {
-                JoinPlace::Held(ring.first)
-            } else {
-                JoinPlace::Missing
-            };
+            if ring.watched.floor == ring.first {
+                return JoinPlace::Held(ring.first);
+            }
+            return JoinPlace::Missing;
         }
         if at.term == 0 || !ring.continues(at) {
             return JoinPlace::Missing;
         }
-        let written = ring.watched.take_for(at.term).or_else(|| {
-            (at.term == term && self.leads_in(&ring, term).is_ok()).then_some(led_take)
-        });
+        let own = || (at.term == term && self.leads_in(&ring, term).is_ok()).then_some(led);
+        let written = ring.watched.take_for(at.term).or_else(own);
         match (written, stated) {
             (Some(written), Some(stated)) if written == stated => JoinPlace::Held(at),
             (Some(_), Some(_)) => JoinPlace::OtherTake,
