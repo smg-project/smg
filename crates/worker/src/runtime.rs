@@ -875,6 +875,7 @@ pub struct WorkerRuntime {
     last_waiting_reqs: AtomicI64,
     transport_failed: AtomicBool,
     pushed_loads: AtomicBool,
+    load_record_seq: AtomicU64,
     engine_stalled: AtomicBool,
     last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
@@ -1235,6 +1236,7 @@ impl WorkerRuntime {
             last_waiting_reqs: AtomicI64::new(0),
             transport_failed: AtomicBool::new(false),
             pushed_loads: AtomicBool::new(false),
+            load_record_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
             last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
@@ -1672,6 +1674,11 @@ impl WorkerRuntime {
 
     pub fn note_load_record(&self) {
         self.pushed_loads.store(true, Ordering::Relaxed);
+        self.load_record_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn load_record_seq(&self) -> u64 {
+        self.load_record_seq.load(Ordering::Acquire)
     }
 
     /// The monitor that took this worker's load records stopped: the worker

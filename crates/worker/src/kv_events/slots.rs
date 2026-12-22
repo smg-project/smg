@@ -26,7 +26,8 @@ pub(super) struct Member {
 
 /// Whether a stream may reach a worker object: the registry holds it.
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
-pub(super) type DrainedSlot<T> = (String, T, Vec<Arc<dyn Worker>>);
+pub(super) type DrainedSlot<T> = (String, T, Vec<Arc<dyn Worker>>, bool);
+type DrainingMember = (usize, Weak<dyn Worker>);
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
 
 struct EngineSlot<T> {
@@ -106,6 +107,8 @@ pub(super) struct Slots<T> {
     /// slot lock and compared by `retire_if_unjoined` under that lock; the inner mutex lets
     /// `arm_retire` snapshot a handle's generation before awaiting the slot lock.
     pub(super) join_gens: Arc<parking_lot::Mutex<JoinGens>>,
+    draining_by_task: HashMap<u64, Vec<DrainingMember>>,
+    draining_workers: HashMap<usize, usize>,
     waiting_count: usize,
 }
 
@@ -117,6 +120,8 @@ impl<T> Default for Slots<T> {
             leaving: HashMap::new(),
             retire_cancels: HashMap::new(),
             join_gens: Arc::default(),
+            draining_by_task: HashMap::new(),
+            draining_workers: HashMap::new(),
             waiting_count: 0,
         }
     }
@@ -163,15 +168,65 @@ impl<T> Slots<T> {
                 .into_values()
                 .filter_map(|m| m.worker.upgrade())
                 .collect();
-            if active(&task) {
+            let was_active = active(&task);
+            if was_active {
                 for worker in &members {
                     gens.bump(worker);
                 }
             }
-            out.push((key, task, members));
+            out.push((key, task, members, was_active));
         }
         gens.prune_dead();
         out
+    }
+
+    pub(super) fn mark_draining(&mut self, id: u64, members: &[Arc<dyn Worker>]) {
+        if members.is_empty() {
+            return;
+        }
+        let mut tracked = Vec::with_capacity(members.len());
+        for worker in members {
+            let addr = Arc::as_ptr(worker).addr();
+            *self.draining_workers.entry(addr).or_insert(0) += 1;
+            tracked.push((addr, Arc::downgrade(worker)));
+        }
+        if let Some(prev) = self.draining_by_task.insert(id, tracked) {
+            for (addr, _) in prev {
+                self.decrement_draining(addr);
+            }
+        }
+    }
+
+    pub(super) fn finish_draining(&mut self, id: u64, bump_gens: bool) {
+        let Some(tracked) = self.draining_by_task.remove(&id) else {
+            return;
+        };
+        for &(addr, _) in &tracked {
+            self.decrement_draining(addr);
+        }
+        if bump_gens {
+            let mut gens = self.join_gens.lock();
+            for (_, weak) in tracked {
+                if let Some(worker) = weak.upgrade() {
+                    gens.bump(&worker);
+                }
+            }
+        }
+    }
+
+    fn decrement_draining(&mut self, addr: usize) {
+        if let Some(count) = self.draining_workers.get_mut(&addr) {
+            if *count <= 1 {
+                self.draining_workers.remove(&addr);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn is_draining(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.draining_workers
+            .contains_key(&Arc::as_ptr(worker).addr())
     }
 
     pub(super) fn join_gen(&self, worker: &Arc<dyn Worker>) -> u64 {

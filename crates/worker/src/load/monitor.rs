@@ -3714,12 +3714,8 @@ async fn poll_group<G: Generation>(
             })
             .collect()
     };
+    let mut started = monitor.polls.lock().retired;
     let mut workers = listed();
-    let mut started = if workers.is_empty() {
-        0
-    } else {
-        monitor.polls.lock().retired
-    };
 
     let mut asks = if workers.is_empty() {
         debug!("No Ready workers in group {group_key}, skipping");
@@ -3807,11 +3803,9 @@ async fn poll_group<G: Generation>(
         told = true;
 
         if !late.is_empty() && ends.is_some_and(|ends| tokio::time::Instant::now() < ends) {
+            started = monitor.polls.lock().retired;
             workers = listed();
-            asks = !workers.is_empty() && {
-                started = monitor.polls.lock().retired;
-                monitor.loads_wanted(&workers)
-            };
+            asks = !workers.is_empty() && monitor.loads_wanted(&workers);
             if asks {
                 let again = of_engines(&workers, &late, true);
                 open.ask(
@@ -13116,6 +13110,203 @@ mod native_loads_tests {
         assert!(
             successor_rt.engine_stalled(),
             "stale handle retirement must not clear successor engine_stalled"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retire_pushed_loads_mid_listed_fences_disabled_worker_while_publishing_peer() {
+        use std::sync::OnceLock;
+
+        #[derive(Debug)]
+        struct DisableFirstDuringListed {
+            monitor: OnceLock<Arc<WorkerMonitor>>,
+            workers: Mutex<Vec<Arc<dyn Worker>>>,
+            armed: AtomicBool,
+            first_seen: Mutex<Option<String>>,
+            disabled: Mutex<Option<String>>,
+        }
+
+        impl DisableFirstDuringListed {
+            fn arm(&self) {
+                *self.first_seen.lock() = None;
+                *self.disabled.lock() = None;
+                self.armed.store(true, Ordering::SeqCst);
+            }
+
+            fn disabled_url(&self) -> Option<String> {
+                self.disabled.lock().clone()
+            }
+        }
+
+        impl LoadConsumer for DisableFirstDuringListed {
+            fn needs_loads(&self) -> bool {
+                true
+            }
+
+            fn polls(&self, worker: &dyn Worker) -> bool {
+                if self.disabled.lock().as_deref() == Some(worker.url()) {
+                    return false;
+                }
+                if self.armed.load(Ordering::SeqCst) {
+                    let mut first = self.first_seen.lock();
+                    match first.as_deref() {
+                        None => {
+                            *first = Some(worker.url().to_string());
+                        }
+                        Some(first_url) if first_url != worker.url() => {
+                            let target_url = first_url.to_string();
+                            drop(first);
+                            self.armed.store(false, Ordering::SeqCst);
+                            *self.disabled.lock() = Some(target_url.clone());
+                            let target = self
+                                .workers
+                                .lock()
+                                .iter()
+                                .find(|w| w.url() == target_url)
+                                .cloned()
+                                .expect("first worker registered");
+                            if let Some(monitor) = self.monitor.get() {
+                                monitor.retire_pushed_loads(&target);
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                true
+            }
+
+            fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
+        }
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let consumer = Arc::new(DisableFirstDuringListed {
+            monitor: OnceLock::new(),
+            workers: Mutex::new(Vec::new()),
+            armed: AtomicBool::new(false),
+            first_seen: Mutex::new(None),
+            disabled: Mutex::new(None),
+        });
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::clone(&consumer),
+            60,
+            false,
+            false,
+        ));
+        consumer.monitor.set(Arc::clone(&monitor)).unwrap();
+
+        let (worker_a, started_a, release_a) = gated_worker(
+            "grpc://mid-listed-a.invalid:50051",
+            ConnectionMode::Grpc,
+            OverloadUpdate::default(),
+            waiting_answer(3),
+        );
+        let (worker_b, started_b, release_b) = gated_worker(
+            "grpc://mid-listed-b.invalid:50051",
+            ConnectionMode::Grpc,
+            OverloadUpdate::default(),
+            waiting_answer(5),
+        );
+        registry.register(Arc::clone(&worker_a)).unwrap();
+        registry.register(Arc::clone(&worker_b)).unwrap();
+        *consumer.workers.lock() = vec![Arc::clone(&worker_a), Arc::clone(&worker_b)];
+
+        let group_key = WorkerGroupKey {
+            model_id: "m".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        let interval = Duration::from_secs(60);
+
+        // 1. Initial poll_group: A accepted by listed(), then disabled & retired while B is checked.
+        consumer.arm();
+        let poll_fut = poll_group_once(&monitor, &group_key, interval, Instant::now());
+        let drive_fut = async {
+            let _ = tokio::join!(started_a.notified(), started_b.notified());
+            release_a.notify_one();
+            release_b.notify_one();
+        };
+        tokio::join!(poll_fut, drive_fut);
+
+        let disabled_url = consumer
+            .disabled_url()
+            .expect("second worker check must disable and retire first worker");
+        let peer_url = if disabled_url == worker_a.url() {
+            worker_b.url().to_string()
+        } else {
+            worker_a.url().to_string()
+        };
+        assert!(
+            monitor.load_snapshot().get(&disabled_url).is_none(),
+            "disabled worker retired mid-listed must not republish its load"
+        );
+        assert!(
+            monitor.load_snapshot().get(&peer_url).is_some(),
+            "enabled peer in the same group must still publish its load"
+        );
+
+        // 2. Late re-ask path inside poll_group: same mid-listed disable & retire ordering.
+        *consumer.disabled.lock() = None;
+        monitor.load_state.clear();
+        let mut open = OpenFetches::new(&monitor);
+        let earlier = Instant::now() - Duration::from_secs(1);
+        let second_tick = Arc::new(Notify::new());
+        let late_fut = async {
+            // Start initial fetches that stay open past the first poll_group deadline.
+            poll_group(
+                &monitor,
+                &group_key,
+                interval,
+                earlier,
+                &mut open,
+                Some(tokio::time::Instant::now() + Duration::from_millis(20)),
+                None,
+            )
+            .await;
+            second_tick.notify_one();
+            // Second poll_group receives the late answers (asked < now) and re-asks via listed().
+            poll_group(
+                &monitor,
+                &group_key,
+                interval,
+                Instant::now(),
+                &mut open,
+                Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+                None,
+            )
+            .await;
+        };
+        let drive_late = async {
+            let _ = tokio::join!(started_a.notified(), started_b.notified());
+            tokio::time::advance(Duration::from_millis(30)).await;
+            second_tick.notified().await;
+            // Second poll_group reaches open.answers.next().await with no intermediate awaits.
+            tokio::task::yield_now().await;
+            // Arm before releasing the late answers so the re-ask's listed() triggers retirement.
+            consumer.arm();
+            release_a.notify_one();
+            release_b.notify_one();
+            let _ = tokio::join!(started_a.notified(), started_b.notified());
+            release_a.notify_one();
+            release_b.notify_one();
+        };
+        tokio::join!(late_fut, drive_late);
+
+        let late_disabled_url = consumer
+            .disabled_url()
+            .expect("late re-ask listed() must disable and retire first worker");
+        let late_peer_url = if late_disabled_url == worker_a.url() {
+            worker_b.url().to_string()
+        } else {
+            worker_a.url().to_string()
+        };
+        assert!(
+            monitor.load_snapshot().get(&late_disabled_url).is_none(),
+            "disabled worker retired mid-listed during late re-ask must not republish its load"
+        );
+        assert!(
+            monitor.load_snapshot().get(&late_peer_url).is_some(),
+            "enabled peer must still publish during late re-ask"
         );
     }
 }
