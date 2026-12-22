@@ -3093,10 +3093,20 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
     }
     assert_eq!(take_probes(), 0);
 
-    let t2 = t1 + RETIRED_WORKER_TTL / 2;
+    let t2 = t1 + RETIRED_WORKER_TTL / 4;
     fence.edit(true, |w| {
         w.retire(WorkerId(999_999), t2);
     });
+    let still_bits = fence
+        .load_live_with(|| {}, || t2)
+        .expect("all 12 pool retirements stay live at t2");
+    count = 0;
+    let _ = take_probes();
+    assert!(matches!(
+        still_bits.resolve_into(&places, &rows, &mut hits, &mut count),
+        ResolveOutcome::Bits(_)
+    ));
+    assert_eq!(take_probes(), 0);
     let pool_expired = fence
         .load_live_with(|| {}, || t1 + RETIRED_WORKER_TTL)
         .expect("unrelated t2 retirement keeps fence live");

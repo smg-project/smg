@@ -130,7 +130,7 @@ enum PoolMask {
     Few(Arc<[(u32, WorkerId, Instant)]>),
     Bits {
         words: Arc<[u64]>,
-        times: Arc<[Instant]>,
+        times: Option<Arc<[Instant]>>,
         oldest: Instant,
         newest: Instant,
     },
@@ -154,19 +154,26 @@ impl PoolMask {
         }
         let (&_, &(_, first_at)) = hits.iter().next()?;
         let mut words = vec![0u64; (len as usize).div_ceil(64)];
-        let mut times = vec![first_at; len as usize];
         let (mut oldest, mut newest) = (first_at, first_at);
         for (&pos, &(_, at)) in hits {
             oldest = oldest.min(at);
             newest = newest.max(at);
-            if let Some(slot) = times.get_mut(pos as usize) {
-                *slot = at;
+            if pos < len {
                 words[(pos >> 6) as usize] |= 1u64 << (pos & 63);
             }
         }
+        let times = (oldest < newest).then(|| {
+            let mut times = vec![oldest; len as usize];
+            for (&pos, &(_, at)) in hits {
+                if let Some(slot) = times.get_mut(pos as usize) {
+                    *slot = at;
+                }
+            }
+            times.into()
+        });
         Some(Self::Bits {
             words: words.into(),
-            times: times.into(),
+            times,
             oldest,
             newest,
         })
@@ -468,7 +475,10 @@ impl LiveFence {
                     newest,
                 } => {
                     if live_at(*newest) {
-                        let aged = (!live_at(*oldest)).then_some((times.as_ref(), self.1));
+                        let aged = times
+                            .as_deref()
+                            .filter(|_| !live_at(*oldest))
+                            .map(|t| (t, self.1));
                         ResolveOutcome::Bits(BitsMask { words, aged })
                     } else {
                         ResolveOutcome::Hits
