@@ -203,10 +203,13 @@ impl SendOwed {
         let sent = self.sent_at(now);
         self.at = Err(sent.at_micros);
         let door = self.door;
-        let _ = door.sent(|ends| {
-            self.ends = ends;
-            sent
-        });
+        let _ = door.sent(
+            |ends| {
+                self.ends = ends;
+                sent
+            },
+            |_| {},
+        );
     }
 
     /// A send never said is said first, at the end's instant: a request whose send failed was sent.
@@ -216,6 +219,27 @@ impl SendOwed {
         }
         self.owes = Owes::Nothing;
         self.let_go();
+    }
+
+    #[inline]
+    fn ended_credit(&mut self, w: &dyn Worker, o: &Outcome, at: impl FnOnce() -> Instant) {
+        let Err(sent) = self.at else {
+            return;
+        };
+        self.at = Err(0);
+        if o.class == TransportClass::Ok
+            && (o.served == WorkerId(0) || o.served == self.worker)
+            && self.door.may_count_ended(sent)
+        {
+            self.door.record_ended(
+                Some(w),
+                (
+                    (self.worker, self.dp_rank),
+                    sent,
+                    self.door.clock_micros(at()),
+                ),
+            );
+        }
     }
 
     #[inline]
@@ -430,7 +454,13 @@ impl Encoders {
     }
 
     #[inline(never)]
-    fn riders_end(&mut self, side: Side, told: Option<&Outcome>, at: impl FnOnce() -> Instant) {
+    fn riders_end(
+        &mut self,
+        side: Side,
+        told: Option<&Outcome>,
+        credit: Option<(&dyn Worker, &Outcome)>,
+        at: impl FnOnce() -> Instant + Copy,
+    ) {
         let Some(named) = self.0.as_deref_mut() else {
             return;
         };
@@ -445,35 +475,11 @@ impl Encoders {
         }
         if let Some(Owed::Counts(send)) = named.send.as_mut() {
             send.ended(at);
+            if let Some((w, o)) = credit {
+                send.ended_credit(w, o, at);
+            }
         } else if let Some(Owed::Table(pin)) = named.send.as_mut() {
             pin.ended();
-        }
-    }
-
-    fn ended_credit(
-        &mut self,
-        (side, w): (Side, &dyn Worker),
-        o: &Outcome,
-        at: impl FnOnce() -> Instant,
-    ) {
-        if side == Side::Encode {
-            return;
-        }
-        let Some(Owed::Counts(s)) = self.0.as_deref_mut().and_then(|n| n.send.as_mut()) else {
-            return;
-        };
-        let Err(sent) = s.at else {
-            return;
-        };
-        s.at = Err(0);
-        if o.class == TransportClass::Ok
-            && (o.served == WorkerId(0) || o.served == s.worker)
-            && s.door.may_count_ended(sent)
-        {
-            s.door.record_ended(
-                Some(w),
-                ((s.worker, s.dp_rank), sent, s.door.clock_micros(at())),
-            );
         }
     }
 
@@ -1193,9 +1199,12 @@ impl Placement<'_> {
 
     pub(super) fn reported(&mut self, side: Side, outcome: Outcome, at: Instant) {
         let Some(held) = self.held.guard() else {
-            self.encoders.riders_end(side, Some(&outcome), || at);
-            self.encoders
-                .ended_credit((side, self.worker.as_ref()), &outcome, || at);
+            self.encoders.riders_end(
+                side,
+                Some(&outcome),
+                Some((self.worker.as_ref(), &outcome)),
+                || at,
+            );
             return;
         };
         let outcome = Outcome {
@@ -1206,6 +1215,23 @@ impl Placement<'_> {
     }
 
     fn end(&mut self, side: Side, outcome: Outcome, at: impl FnOnce() -> Instant + Copy) {
+        let Some(held) = self.held.guard_mut() else {
+            #[cfg(feature = "follower")]
+            let told = self.encoders.rides().then_some(Outcome {
+                side,
+                served: WorkerId(0),
+                ..outcome
+            });
+            #[cfg(not(feature = "follower"))]
+            let told: Option<Outcome> = None;
+            self.encoders.riders_end(
+                side,
+                told.as_ref(),
+                Some((self.worker.as_ref(), &outcome)),
+                at,
+            );
+            return;
+        };
         // The tell reads a copy with no served worker: it names the controller's row.
         #[cfg(feature = "follower")]
         if self.encoders.rides() {
@@ -1214,15 +1240,8 @@ impl Placement<'_> {
                 served: WorkerId(0),
                 ..outcome
             };
-            self.encoders.riders_end(side, Some(&told), at);
+            self.encoders.riders_end(side, Some(&told), None, at);
         }
-        let Some(held) = self.held.guard_mut() else {
-            #[cfg(not(feature = "follower"))]
-            self.encoders.riders_end(side, None, at);
-            self.encoders
-                .ended_credit((side, self.worker.as_ref()), &outcome, at);
-            return;
-        };
         let target = *held.target();
         let served = match (side, target.pair) {
             (Side::Encode, _) => return,

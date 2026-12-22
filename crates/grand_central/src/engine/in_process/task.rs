@@ -96,15 +96,13 @@ impl Loads {
     }
 
     #[inline(always)]
-    pub(super) fn may_count_ended(&self, sent: u64, tracked: bool) -> bool {
+    pub(super) fn may_count_ended(&self, sent: u64) -> bool {
         if sent == 0 {
             return false;
         }
         let seen = self.seen_published.load(Ordering::Acquire);
         let latest = self.latest_sample.load(Ordering::Acquire);
-        sent <= latest
-            || seen != published_loads()
-            || (!tracked && self.has_loads.load(Ordering::Acquire))
+        sent <= latest || seen != published_loads()
     }
 
     pub(super) fn with_latest<R>(&self, f: impl FnOnce(&LoadSnapshot) -> Option<R>) -> Option<R> {

@@ -623,3 +623,126 @@ async fn an_unleased_send_still_drains_owed_wake_after_a_later_admission_panics(
     );
     drop((plain, other_members));
 }
+
+#[test]
+fn reentrant_admission_waker_does_not_deadlock_first_unleased_guard() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use crate::tracking::RequestEnd;
+
+    struct ReentrantWaker {
+        placed: Arc<Placed>,
+        woke: AtomicUsize,
+        end_non_empty: AtomicBool,
+    }
+
+    impl Wake for ReentrantWaker {
+        fn wake(self: Arc<Self>) {
+            self.woke.fetch_add(1, SeqCst);
+            let extra = self.placed.guard(None);
+            let end = self.placed.end_of(|| RequestEnd::of(&extra));
+            self.end_non_empty.store(!end.is_empty(), SeqCst);
+            drop((end, extra));
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            Arc::clone(self).wake();
+        }
+    }
+
+    for keeping_end in [false, true] {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            rt.block_on(async move {
+                let load_limits = json!({
+                    "single": [
+                        { "limit": 1000, "metrics": [{ "name": "sent.uncached_tokens" }] },
+                        { "limit": 100, "metrics": [{ "name": "sent.requests" }] },
+                    ],
+                });
+                let mut document = holding(stock("power_of_two"), 1, load_limits, 8);
+                let mut plain = document.bindings[0].clone();
+                plain.admission = None;
+                "plain".clone_into(&mut plain.matcher.model);
+                document.bindings.insert(0, plain);
+                let members: &'static PublishedList =
+                    Box::leak(Box::new(PublishedList::new(pool(1))));
+                let engine = hosted(&document);
+                assert!(!engine.reads_in_flight());
+                assert!(engine.counts_ended());
+
+                const TOKENS_600: [u32; 600] = [7_u32; 600];
+                let tokens_500 = [5_u32; 500];
+                let first = engine
+                    .place(&admitted_request(members, None, Some(&TOKENS_600)))
+                    .expect("first admitted booking");
+                let plain = engine
+                    .place(&plain_request(members, Some(&TOKENS_600)))
+                    .expect("plain unleased placement");
+                let plain_placed = Arc::new(Placed::try_from(plain).expect("unleased single"));
+
+                let reentrant = Arc::new(ReentrantWaker {
+                    placed: Arc::clone(&plain_placed),
+                    woke: AtomicUsize::new(0),
+                    end_non_empty: AtomicBool::new(false),
+                });
+                let parked: Rc<Cell<Option<(Ticket, TurnFut)>>> = Rc::new(Cell::new(None));
+                let slot = Rc::clone(&parked);
+                let waker_for_rejudge = Arc::clone(&reentrant);
+                drop_on_second_crossing(first);
+                at_the_rejudge(move || {
+                    let Err(Unplaced::Held(ticket)) =
+                        engine.place(&admitted_request(members, None, Some(&tokens_500)))
+                    else {
+                        panic!("late uncached-token overload mark must hold the arrival");
+                    };
+                    let waker = Waker::from(waker_for_rejudge);
+                    let mut cx = Context::from_waker(&waker);
+                    let mut turn: TurnFut = Box::pin(engine.turn(ticket));
+                    assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+                    slot.set(Some((ticket, turn)));
+                });
+
+                let primary = if keeping_end {
+                    plain_placed.guard_keeping_end(None)
+                } else {
+                    plain_placed.guard(None)
+                };
+
+                assert_eq!(
+                    reentrant.woke.load(SeqCst),
+                    1,
+                    "keeping_end={keeping_end}: reentrant waker must run synchronously"
+                );
+                assert!(
+                    reentrant.end_non_empty.load(SeqCst),
+                    "keeping_end={keeping_end}: reentrant end_of must observe published SENT"
+                );
+                assert_eq!(
+                    plain_placed.worker().load(),
+                    1,
+                    "keeping_end={keeping_end}: extra guard dropped cleanly inside waker"
+                );
+                if keeping_end {
+                    assert!(
+                        !RequestEnd::of(&primary).is_empty(),
+                        "primary guard_keeping_end must retain its shared credit handle"
+                    );
+                }
+                drop((primary, parked.take(), plain_placed));
+                let _ = tx.send(());
+            });
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "keeping_end={keeping_end}: first unleased guard deadlocked on reentrant admission waker"
+                )
+            });
+        handle.join().expect("reentrant waker thread finished");
+    }
+}

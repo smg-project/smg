@@ -1144,6 +1144,12 @@ async fn manual_membership_without_registry_still_credits_completions() {
         a.url(),
         "manual-membership host without set_registry must still credit completions"
     );
+    // Steady-state sends after the kept publication must skip record_ended once no newer report exists.
+    let after_t1 = wait_next_micro(engine, engine.clock.micros(t1));
+    assert!(
+        !engine.may_count_ended(engine.clock.micros(after_t1)),
+        "manual-membership host must skip record_ended for sends newer than the latest complete report"
+    );
     task.abort();
 }
 
@@ -1378,4 +1384,82 @@ async fn partially_indexed_reload_retains_delta_reports_for_unindexed_worker() {
         .get(&rank_a)
         .map_or(0, |row| row.release_counting(0, pub_a2, delay));
     assert_eq!(done_a2, 1, "indexed a-only delta must credit completion");
+}
+
+#[tokio::test]
+async fn direct_decision_guard_credits_after_reused_list_and_forget() {
+    use crate::{engine::in_process::task::tests::asks, store::GatewayId, tracking::DecisionGuard};
+
+    let a = ready_worker("http://ended-forget-a:8000", MODEL);
+    let b = ready_worker("http://ended-forget-b:8000", MODEL);
+    let workers = vec![Arc::clone(&a), Arc::clone(&b)];
+    let list = PublishedList::new(Arc::from(workers.clone()));
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|loads| rx = loads);
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+    engine.joined(a.url());
+    engine.joined(b.url());
+    engine.set_loads(rx.expect("feed rx"));
+    let t0 = Instant::now();
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), rank_load(0, 0, 0, t0)),
+        (b.url().to_owned(), rank_load(0, 1, 128, t0)),
+    ]));
+    let task = run_static(engine).await;
+
+    // Warm the reused ListCell past its first two decisions so PoolMembers::remembered reaches 2.
+    let maker = asks(11, &list, None);
+    for _ in 0..3 {
+        let now = Instant::now();
+        let mut g = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &maker, now)
+            .expect("warmup decision");
+        let picked = g.take(0).expect("picked");
+        g.dispatched(now);
+        g.completed(
+            &Outcome {
+                served: picked.id,
+                ..Outcome::reported(200, TransportClass::Ok)
+            },
+            now,
+        );
+    }
+
+    // Forget `a`, re-join it, and verify a subsequent direct guard completion still credits it.
+    engine.forget(a.url());
+    engine.joined(a.url());
+    let d_at = Instant::now();
+    let mut guard = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &maker, d_at)
+        .expect("post-forget decision");
+    let picked = guard.take(0).expect("picked a");
+    assert_eq!(picked.id, worker_id(a.as_ref()));
+    guard.dispatched(d_at);
+
+    let t1 = wait_next_micro(engine, engine.clock.micros(d_at));
+    feed.publish(&HashMap::from([
+        (a.url().to_owned(), rank_load(1, 0, 0, t1)),
+        (b.url().to_owned(), rank_load(0, 1, 128, t1)),
+    ]));
+    let t2 = wait_next_micro(engine, engine.clock.micros(t1));
+    guard.completed(
+        &Outcome {
+            served: picked.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        t2,
+    );
+    drop(guard);
+
+    settle().await;
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    assert_eq!(
+        engine
+            .place(&req)
+            .expect("after post-forget completion")
+            .worker
+            .url(),
+        a.url(),
+        "direct guard completion after forget must still re-remember and credit the picked worker"
+    );
+    task.abort();
 }

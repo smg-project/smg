@@ -146,12 +146,16 @@ impl InProcess {
         })
     }
 
+    fn advance_latest_sample(&self, s: u64) {
+        if s > self.loads.latest_sample.load(Ordering::Relaxed) {
+            self.loads.latest_sample.fetch_max(s, Ordering::Release);
+        }
+    }
+
     fn sample_at(&self, min: usize, c: Option<(usize, Instant)>) -> u64 {
         c.filter(|&(n, _)| n >= min).map_or(0, |(_, t)| {
             let s = self.clock.micros(t);
-            if s > self.loads.latest_sample.load(Ordering::Relaxed) {
-                self.loads.latest_sample.fetch_max(s, Ordering::Release);
-            }
+            self.advance_latest_sample(s);
             s
         })
     }
@@ -174,11 +178,14 @@ impl InProcess {
                 let id = reg.facts_of(&w).id_or(worker_id(w.as_ref()));
                 self.tell_ended_one(doc, id, w.as_ref(), snap);
             }
+        } else if let Some(at) = snap.latest_complete_at() {
+            self.advance_latest_sample(self.clock.micros(at));
         }
     }
 
     pub(super) fn leased_completed(
         &self,
+        doc: &InForce,
         worker: Option<&dyn Worker>,
         h: &HeldDecision<'_>,
         o: &Outcome,
@@ -196,13 +203,23 @@ impl InProcess {
         if (o.served == WorkerId(0) || o.served == rank.0)
             && lease_events::stages_hear(h.decision, side)
         {
-            self.record_ended(worker, (rank, t.0, self.clock.micros(t.1)));
+            self.record_ended_under(doc, worker, (rank, t.0, self.clock.micros(t.1)));
         }
     }
 
     #[cold]
-    pub(crate) fn record_ended(&self, w: Option<&dyn Worker>, (rank, sent, ended): RankEnd) {
+    pub(crate) fn record_ended(&self, w: Option<&dyn Worker>, end: RankEnd) {
         let doc = self.in_force();
+        self.record_ended_under(&doc, w, end);
+    }
+
+    #[cold]
+    fn record_ended_under(
+        &self,
+        doc: &InForce,
+        w: Option<&dyn Worker>,
+        (rank, sent, ended): RankEnd,
+    ) {
         if !doc.counts_ended {
             return;
         }

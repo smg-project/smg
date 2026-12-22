@@ -97,7 +97,7 @@ use super::{
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
-    records::{DecisionClock, PoolRecords},
+    records::{worker_id, DecisionClock, PoolRecords},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -301,6 +301,7 @@ pub(crate) struct PoolMembers {
         [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS],
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
+    remembered: AtomicU8,
     listed: AtomicU64,
 }
 
@@ -859,30 +860,40 @@ impl InProcess {
     }
 
     /// `send` must keep the `ends` it is given for [`Self::sent_ended`]. Zero means no end.
-    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> (bool, bool) {
+    /// `before_wake` runs after telling the engine and before waking queued waiters.
+    pub(crate) fn sent(
+        &self,
+        send: impl FnOnce(u32) -> RankSend,
+        before_wake: impl FnOnce(bool),
+    ) -> bool {
         let document = self.in_force();
-        let (sent, counts) = (send(document.ends_unleased), document.counts_ended);
-        self.tell_and_wake(&document, || {
+        let sent = send(document.ends_unleased);
+        let _ = self.word_caught(|| {
             lease_events::sent_of_host(document.spec.engine(), sent);
         });
-        (self.reads_in_flight.load(Ordering::Acquire), counts)
+        before_wake(document.counts_ended);
+        if document.admits {
+            self.wake_owed_in_word(&document);
+        }
+        self.reads_in_flight.load(Ordering::Acquire)
     }
 
     pub(crate) fn say_completed_on(
         &self,
         w: Option<&dyn Worker>,
-        g: GatewayId,
+        _: GatewayId,
         h: &HeldDecision<'_>,
         o: Outcome,
         (sent, now): (Instant, Instant),
     ) {
-        if o.class == TransportClass::Ok {
+        let document = self.in_force();
+        if document.counts_ended && o.class == TransportClass::Ok {
             let sent = self.clock.micros(sent);
             if self.may_count_ended(sent) {
-                self.leased_completed(w, h, &o, (sent, now));
+                self.leased_completed(&document, w, h, &o, (sent, now));
             }
         }
-        self.say(g, h, Said::Completed(o), now);
+        self.say_under(&document, h, Said::Completed(o));
     }
 
     #[inline(always)]
@@ -897,8 +908,7 @@ impl InProcess {
 
     #[inline(always)]
     pub(crate) fn may_count_ended(&self, sent: u64) -> bool {
-        self.loads
-            .may_count_ended(sent, self.members.get().is_some())
+        self.loads.may_count_ended(sent)
     }
 
     #[inline]
@@ -1363,6 +1373,7 @@ impl InProcess {
             load_limits: Default::default(),
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
+            remembered: AtomicU8::new(0),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
         }
     }
@@ -1783,7 +1794,7 @@ impl InProcess {
         let maker = &Handed(maker);
         let mut whole = None;
         let document = self.in_force();
-        let counts_ended = document.counts_ended;
+        let (counts_ended, applied) = (document.counts_ended, document.applied);
         let alone =
             self.under(&document)
                 .decide_into(maker, None, || maker.plain(), clock, &mut whole);
@@ -1800,7 +1811,7 @@ impl InProcess {
                 match whole {
                     Some((decided, later)) => {
                         if counts_ended && decided.lease.is_some() {
-                            self.remember_picked(maker, &decided);
+                            self.remember_picked(applied, maker, &decided);
                         }
                         Ok(Decided::Whole(decided, later))
                     }
@@ -1810,28 +1821,84 @@ impl InProcess {
         }
     }
 
-    fn remember_picked(&self, maker: &impl LendsLists, decided: &DecideOutcome) {
+    #[inline]
+    fn remember_picked(&self, applied: u64, maker: &impl LendsLists, decided: &DecideOutcome) {
         let Some(pick) = decided.decision.pick() else {
             return;
         };
-        self.word_caught(|| match maker.workers() {
+        match maker.workers() {
             WorkerLists::Single(lent) => {
-                for target in pick.targets.as_slice() {
-                    if let Some(w) = lent.workers.get(target.position as usize) {
-                        self.members.remember(target.id, w);
-                    }
+                let cached = lent.cell.first_under(applied);
+                if cached.is_some_and(|m| {
+                    m.remembered.load(Ordering::Acquire) == 2 && !self.members.forgot()
+                }) {
+                    return;
                 }
+                self.remember_list_pick(
+                    lent,
+                    cached,
+                    pick.targets.as_slice().iter().map(|t| (t.position, t.id)),
+                );
             }
             WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
-                for target in pick.targets.as_slice() {
-                    if let Some(pair) = target.pair {
-                        if let Some(w) = lists.decode.workers.get(pair.decode_position as usize) {
-                            self.members.remember(pair.decode_id, w);
-                        }
-                    }
+                let cached = lists.decode.cell.first_under(applied);
+                if cached.is_some_and(|m| {
+                    m.remembered.load(Ordering::Acquire) == 2 && !self.members.forgot()
+                }) {
+                    return;
                 }
+                self.remember_list_pick(
+                    lists.decode,
+                    cached,
+                    pick.targets
+                        .as_slice()
+                        .iter()
+                        .filter_map(|t| t.pair.map(|p| (p.decode_position, p.decode_id))),
+                );
             }
             WorkerLists::None => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remember_list_pick(
+        &self,
+        lent: LentList<'_>,
+        cached: Option<&PoolMembers>,
+        picked: impl Iterator<Item = (u32, WorkerId)>,
+    ) {
+        self.word_caught(|| {
+            if let Some(m) = cached.filter(|_| !self.members.forgot()) {
+                if m.remembered.load(Ordering::Acquire) == 1 {
+                    let entries = lent.workers.iter().enumerate().map(|(i, w)| {
+                        let id = lent.facts.and_then(|f| f.get(i)).map_or_else(
+                            || worker_id(w.as_ref()),
+                            |f| f.id_or(worker_id(w.as_ref())),
+                        );
+                        (id, Arc::downgrade(w))
+                    });
+                    if self.members.remember_all(entries) {
+                        m.remembered.store(2, Ordering::Release);
+                        return;
+                    }
+                } else {
+                    for (pos, id) in picked {
+                        if let Some(w) = lent.workers.get(pos as usize) {
+                            self.members.remember(id, w);
+                        }
+                    }
+                    let _ =
+                        m.remembered
+                            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed);
+                    return;
+                }
+            }
+            for (pos, id) in picked {
+                if let Some(w) = lent.workers.get(pos as usize) {
+                    self.members.remember(id, w);
+                }
+            }
         });
     }
 }
@@ -2758,14 +2825,13 @@ impl InProcess {
             })
         })?;
         if !DEFER && document.counts_ended && answer.lease.is_some() {
-            self.remember_picked(maker, &answer);
+            self.remember_picked(document.applied, maker, &answer);
         }
         Ok(answer)
     }
-}
 
-impl DecisionEngine for InProcess {
-    fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
+    #[inline(always)]
+    fn say_under(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         // Pair dispatch may carry decode issue, so pass every pair event to lease handling if any
         // lease event is heard.
         let kind = match said {
@@ -2773,21 +2839,27 @@ impl DecisionEngine for InProcess {
             Said::Completed(_) => EventKind::Completed,
             Said::Released(..) => EventKind::Released,
         };
-        let document = self.in_force();
         if held.lease.generation != document.tells_own() {
-            self.told_older(&document, held, said);
+            self.told_older(document, held, said);
         } else if match held.lease.side {
             Side::Single => document.takes(kind),
             _ => document.hears_leases(),
         } {
-            self.told_in_line(&document, held, said);
+            self.told_in_line(document, held, said);
         }
         if matches!(held.lease.side, Side::Single | Side::Prefill)
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {
-            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
+            self.in_flight_released_at(document, held.target.id, held.target.dp_rank);
         }
+    }
+}
+
+impl DecisionEngine for InProcess {
+    fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
+        let document = self.in_force();
+        self.say_under(&document, held, said);
     }
 
     fn say_completed(

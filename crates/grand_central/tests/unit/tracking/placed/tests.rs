@@ -1570,5 +1570,43 @@ mod kept_send {
         assert!(!keyed_end.is_empty());
         assert!(!keyed_end.takes_tokens());
         drop((keyed_end, guard, placed));
+
+        // Sibling admission reading `candidate.in_flight` also sends unleased singles through `Told`.
+        let mut in_flight_doc = serde_json::to_value(power_of_two_spec()).expect("spec serializes");
+        in_flight_doc["admissions"] = json!({
+            "gated": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 4,
+                        "metrics": [{ "name": "candidate.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        });
+        in_flight_doc["bindings"] = json!([
+            { "match": { "model": MODEL }, "profile": "power_of_two" },
+            { "match": { "model": "gated" }, "profile": "power_of_two", "admission": "gated" }
+        ]);
+        let in_flight_spec: PolicySpec =
+            serde_json::from_value(in_flight_doc).expect("candidate.in_flight sibling spec");
+        let in_flight_engine = hosted(&in_flight_spec);
+        assert!(in_flight_engine.reads_in_flight());
+        let placed = Placed::try_from(
+            in_flight_engine
+                .place(&req(MODEL, &members, None))
+                .expect("places"),
+        )
+        .expect("single");
+        assert!(matches!(placed.engine.as_deref(), Some(Kept::Engine(_))));
+        let guard = placed.guard_keeping_end(None);
+        let in_flight_end = RequestEnd::of(&guard);
+        assert!(!in_flight_end.is_empty());
+        assert!(!in_flight_end.takes_tokens());
+        drop((in_flight_end, guard, placed));
     }
 }

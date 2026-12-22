@@ -68,11 +68,17 @@ pub(super) struct Handed(
     OnceLock<Arc<dyn Members>>,
     AtomicBool,
     RwLock<FxHashMap<WorkerId, Option<Weak<dyn Worker>>>>,
+    AtomicBool,
 );
 
 impl Handed {
     pub(super) fn get(&self) -> Option<&Arc<dyn Members>> {
         self.0.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn forgot(&self) -> bool {
+        self.3.load(Ordering::Acquire)
     }
 
     pub(super) fn object_of(&self, id: WorkerId) -> Option<Arc<dyn Worker>> {
@@ -103,8 +109,26 @@ impl Handed {
         map.insert(id, Some(Arc::downgrade(worker)));
     }
 
+    pub(super) fn remember_all(
+        &self,
+        entries: impl Iterator<Item = (WorkerId, Weak<dyn Worker>)>,
+    ) -> bool {
+        let mut map = self.2.write();
+        if self.3.load(Ordering::Acquire) {
+            return false;
+        }
+        for (id, w) in entries {
+            if !map.get(&id).is_some_and(Option::is_none) {
+                map.insert(id, Some(w));
+            }
+        }
+        true
+    }
+
     pub(super) fn remove_object(&self, id: WorkerId) {
-        self.2.write().remove(&id);
+        let mut map = self.2.write();
+        self.3.store(true, Ordering::Release);
+        map.remove(&id);
     }
 
     pub(super) fn standing_ids(&self) -> Option<Vec<WorkerId>> {

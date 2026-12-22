@@ -413,11 +413,12 @@ impl OwedSend {
     }
 
     #[inline(never)]
-    fn attach_end(&self, guard: WorkerLoadGuard, end: (u64, u32, bool)) -> WorkerLoadGuard {
-        let (sent, ends, counts) = end;
-        let credit = counts
-            .then(|| self.credit_for_guard(guard.worker(), sent))
-            .flatten();
+    fn attach_end(
+        &self,
+        guard: WorkerLoadGuard,
+        ends: u32,
+        credit: Option<Arc<UnleasedCredit>>,
+    ) -> WorkerLoadGuard {
         guard.keeping_with_release(Box::new(UnleasedEnd {
             door: self.send.door(),
             sent: self.send.end_record(),
@@ -510,17 +511,24 @@ impl OwedSend {
         let sent = self.send.sent_at(Instant::now());
         self.sent_at.store(sent.at_micros, Ordering::Relaxed);
         let mut ends = 0;
-        let (reads_in_flight, counts_ended) = self.send.door().sent(|e| {
-            ends = e;
-            sent
-        });
-        let counts = keeping_end && counts_ended;
-        let guard = if ends != 0 || counts {
-            self.attach_end(guard, (sent.at_micros, ends, counts))
+        let mut credit = None;
+        let reads_in_flight = self.send.door().sent(
+            |e| {
+                ends = e;
+                sent
+            },
+            |counts_ended| {
+                if keeping_end && counts_ended {
+                    credit = self.credit_for_guard(guard.worker(), sent.at_micros);
+                }
+                self.sent.store(Self::SENT, Ordering::Release);
+            },
+        );
+        let guard = if ends != 0 || credit.is_some() {
+            self.attach_end(guard, ends, credit)
         } else {
             guard
         };
-        self.sent.store(Self::SENT, Ordering::Release);
         if ends == 0 && (reads_in_flight || self.unobservable) {
             return self.attach_in_flight_drop(guard);
         }
