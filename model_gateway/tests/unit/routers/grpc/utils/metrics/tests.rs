@@ -340,3 +340,187 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
         );
     }
 }
+
+#[test]
+fn route_to_endpoint_maps_embeddings_and_classify_routes() {
+    for (route, expected) in [
+        ("/v1/chat/completions", metrics_labels::ENDPOINT_CHAT),
+        ("/generate", metrics_labels::ENDPOINT_GENERATE),
+        ("/v1/completions", metrics_labels::ENDPOINT_COMPLETIONS),
+        ("/v1/rerank", metrics_labels::ENDPOINT_RERANK),
+        ("/v1/embeddings", metrics_labels::ENDPOINT_EMBEDDINGS),
+        ("/v1/classify", metrics_labels::ENDPOINT_CLASSIFY),
+        ("/v1/responses", metrics_labels::ENDPOINT_RESPONSES),
+        ("/v1/decisions", metrics_labels::ENDPOINT_DECISIONS),
+        ("/v1/systemone", metrics_labels::ENDPOINT_SYSTEMONE),
+        ("/v1/messages", metrics_labels::ENDPOINT_MESSAGES),
+        ("/v1/interactions", metrics_labels::ENDPOINT_INTERACTIONS),
+        (
+            "/v1/audio/transcriptions",
+            metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
+        ),
+        ("/v1/unknown", "other"),
+    ] {
+        assert_eq!(route_to_endpoint(route), expected, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn http_router_records_embeddings_and_classify_endpoint_labels() {
+    use std::{future::Future, sync::Arc};
+
+    use openai_protocol::{classify::ClassifyRequest, embedding::EmbeddingRequest};
+    use smg_external_router::metrics::handles::force_on_this_thread;
+    use smg_worker::settings::RetryConfig;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::types::{PolicyConfig, RouterConfig},
+        routers::{
+            common::placement::tests::{http_registry, MODEL},
+            router::Router,
+            RouterTrait, TenantRequestMeta,
+        },
+        tenant::TenantKey,
+    };
+
+    struct RestoreHandles;
+    impl Drop for RestoreHandles {
+        fn drop(&mut self) {
+            force_on_this_thread(None);
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the loopback stub serves for the length of the test"
+    )]
+    async fn stub_worker(status: StatusCode) -> String {
+        let app = axum::Router::new().fallback(move || async move { (status, "{}") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let address = listener.local_addr().expect("the port's address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}")
+    }
+
+    async fn record_metrics<T>(work: impl Future<Output = T>) -> (T, String) {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let mut work = std::pin::pin!(work);
+        let polled = std::future::poll_fn(|cx| {
+            let _restore = RestoreHandles;
+            force_on_this_thread(Some(false));
+            ::metrics::with_local_recorder(&recorder, || Future::poll(work.as_mut(), cx))
+        });
+        let output = polled.await;
+        (output, handle.render())
+    }
+
+    fn has_series(rendered: &str, family: &str, labels: &[&str], value: &str) -> bool {
+        let prefix = format!("{family}{{");
+        let suffix = format!(" {value}");
+        rendered.lines().any(|line| {
+            line.starts_with(&prefix)
+                && labels.iter().all(|label| line.contains(label))
+                && line.ends_with(&suffix)
+        })
+    }
+
+    let ok_url = stub_worker(StatusCode::OK).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        retry: RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            backoff_multiplier: 1.0,
+            jitter_factor: 0.0,
+        },
+        ..RouterConfig::default()
+    };
+    let ok_app = app_context_for_tests(config.clone(), Arc::new(http_registry(&[ok_url.as_str()])));
+    let ok_router = Router::new(&ok_app).await.expect("the HTTP router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("metrics-test"));
+    let embed_req = || -> EmbeddingRequest {
+        serde_json::from_value(serde_json::json!({"model": MODEL, "input": "hello"}))
+            .expect("an embedding request")
+    };
+    let classify_req = || -> ClassifyRequest {
+        serde_json::from_value(serde_json::json!({"model": MODEL, "input": "hello"}))
+            .expect("a classify request")
+    };
+
+    let ((embed_res, classify_res), ok_rendered) = record_metrics(async {
+        let embed = ok_router
+            .route_embeddings(None, &tenant, embed_req(), MODEL)
+            .await;
+        let classify = ok_router
+            .route_classify(None, &tenant, classify_req(), MODEL)
+            .await;
+        (embed, classify)
+    })
+    .await;
+    assert_eq!(embed_res.status(), StatusCode::OK);
+    assert_eq!(classify_res.status(), StatusCode::OK);
+
+    for endpoint in ["embeddings", "classify"] {
+        let label = format!("endpoint=\"{endpoint}\"");
+        assert!(
+            has_series(&ok_rendered, "smg_router_requests_total", &[&label], "1"),
+            "missing smg_router_requests_total with {label}:\n{ok_rendered}"
+        );
+        assert!(
+            has_series(
+                &ok_rendered,
+                "smg_router_request_duration_seconds_count",
+                &[&label],
+                "1"
+            ),
+            "missing smg_router_request_duration_seconds_count with {label}:\n{ok_rendered}"
+        );
+    }
+    assert!(
+        !ok_rendered.contains("endpoint=\"other\""),
+        "unexpected endpoint=\"other\" on success:\n{ok_rendered}"
+    );
+
+    let fail_url = stub_worker(StatusCode::SERVICE_UNAVAILABLE).await;
+    let fail_app = app_context_for_tests(config, Arc::new(http_registry(&[fail_url.as_str()])));
+    let fail_router = Router::new(&fail_app).await.expect("the HTTP router");
+
+    let ((embed_err, classify_err), fail_rendered) = record_metrics(async {
+        let embed = fail_router
+            .route_embeddings(None, &tenant, embed_req(), MODEL)
+            .await;
+        let classify = fail_router
+            .route_classify(None, &tenant, classify_req(), MODEL)
+            .await;
+        (embed, classify)
+    })
+    .await;
+    assert_eq!(embed_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(classify_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    for endpoint in ["embeddings", "classify"] {
+        let label = format!("endpoint=\"{endpoint}\"");
+        for family in [
+            "smg_router_requests_total",
+            "smg_router_request_errors_total",
+            "smg_worker_retries_total",
+            "smg_worker_retries_exhausted_total",
+        ] {
+            assert!(
+                has_series(&fail_rendered, family, &[&label], "1"),
+                "missing {family} with {label}:\n{fail_rendered}"
+            );
+        }
+    }
+    assert!(
+        !fail_rendered.contains("endpoint=\"other\""),
+        "unexpected endpoint=\"other\" on retryable failure:\n{fail_rendered}"
+    );
+}
