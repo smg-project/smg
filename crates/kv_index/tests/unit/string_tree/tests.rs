@@ -5809,7 +5809,7 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
     for _ in 0..2 {
         let mut last = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
         let mut updates = 0usize;
-        for _ in 0..128 {
+        for _ in 0..256 {
             tree.match_prefix_with_counts("alpha");
             let now = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
             if now != last {
@@ -5817,19 +5817,53 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
                 last = now;
             }
         }
-        assert_eq!(
-            updates, 16,
-            "expected exact 1-in-8 per-thread sampled touches in 128 calls, got {updates}"
+        assert!(
+            (10..=72).contains(&updates),
+            "expected ~1-in-8 sampled touches in 256 calls, got {updates}"
         );
     }
 
-    let before_ext = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
-    for k in 0..16u32 {
-        let suffix = char::from_u32(0x0100 + k).expect("valid scalar");
-        tree.match_and_insert(&format!("alpha{suffix}"), "w1");
+    let prefill = Tree::new();
+    let decode = Tree::new();
+    prefill.insert_text("prefill", "w1");
+    decode.insert_text("decode", "w1");
+    let prefill_leaf = path_nodes(&prefill, "prefill").pop().expect("leaf");
+    let decode_leaf = path_nodes(&decode, "decode").pop().expect("leaf");
+    let mut prefill_last = *prefill_leaf.tenant_last_access_time.get(&w1).expect("w1");
+    let mut decode_last = *decode_leaf.tenant_last_access_time.get(&w1).expect("w1");
+    let mut prefill_updates = 0usize;
+    let mut decode_updates = 0usize;
+    for _ in 0..128 {
+        prefill.match_and_insert("prefill", "w2");
+        decode.match_and_insert("decode", "w2");
+        let p_now = *prefill_leaf.tenant_last_access_time.get(&w1).expect("w1");
+        if p_now != prefill_last {
+            prefill_updates += 1;
+            prefill_last = p_now;
+        }
+        let d_now = *decode_leaf.tenant_last_access_time.get(&w1).expect("w1");
+        if d_now != decode_last {
+            decode_updates += 1;
+            decode_last = d_now;
+        }
     }
     assert!(
-        *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_ext,
+        prefill_updates > 0 && decode_updates > 0,
+        "alternating pair must sample both sides without parity lockstep: prefill={prefill_updates}, decode={decode_updates}"
+    );
+
+    let before_ext = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
+    let mut ext_updated = false;
+    for k in 0..256u32 {
+        let suffix = char::from_u32(0x0100 + k).expect("valid scalar");
+        tree.match_and_insert(&format!("alpha{suffix}"), "w1");
+        if *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_ext {
+            ext_updated = true;
+            break;
+        }
+    }
+    assert!(
+        ext_updated,
         "same-tenant non-empty remainder must still sample-touch the matched node"
     );
 
@@ -5837,11 +5871,16 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
     other_tree.insert_text("bravo", "w1");
     let bravo = path_nodes(&other_tree, "bravo").pop().expect("leaf");
     let before_other = *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp");
-    for _ in 0..16 {
+    let mut other_updated = false;
+    for _ in 0..256 {
         other_tree.match_and_insert("bravo", "w2");
+        if *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_other {
+            other_updated = true;
+            break;
+        }
     }
     assert!(
-        *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_other,
+        other_updated,
         "hit_other must still sample-touch the matched tenant"
     );
 
@@ -5850,9 +5889,21 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
         evict_tree.match_and_insert("alpha", "w1");
         let one_leaf = evict_tree.total_char_size();
         evict_tree.match_and_insert("bravo", "w1");
-        for _ in 0..8 {
+        let alpha_leaf = path_nodes(&evict_tree, "alpha").pop().expect("alpha");
+        let bravo_leaf = path_nodes(&evict_tree, "bravo").pop().expect("bravo");
+        let bravo_ts = *bravo_leaf.tenant_last_access_time.get(&w1).expect("w1");
+        let mut promoted = false;
+        for _ in 0..256 {
             evict_tree.match_and_insert("alpha", "w2");
+            if *alpha_leaf.tenant_last_access_time.get(&w1).expect("w1") > bravo_ts {
+                promoted = true;
+                break;
+            }
         }
+        assert!(
+            promoted,
+            "hit_other must promote matched leaf past newer sibling"
+        );
         evict_tree.evict_by_tenant(&w1, one_leaf);
         assert_eq!(evict_tree.prefix_match_tenant("alpha", "w1"), "alpha");
         assert_eq!(evict_tree.prefix_match_tenant("bravo", "w1"), "");
@@ -5860,7 +5911,7 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
 
     other_tree.evict_tenant_by_size(0);
     assert!(bravo.tenant_last_access_time.is_empty());
-    for _ in 0..32 {
+    for _ in 0..256 {
         Tree::maybe_touch_match(&bravo, &w1);
     }
     assert!(bravo.tenant_last_access_time.is_empty());
@@ -5906,25 +5957,14 @@ fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf(
     );
     assert_eq!(tree.tenant_char_size(&w2), expected);
 
-    *leaf.tenant_last_access_time.get_mut(&w2).expect("w2") = u64::MAX;
+    let future = get_epoch() + 1_000_000;
+    *leaf.tenant_last_access_time.get_mut(&w2).expect("w2") = future;
     tree.attach_counted_at(&leaf, &w2, expected, true);
-    assert_eq!(
-        *leaf.tenant_last_access_time.get(&w2).expect("w2"),
-        u64::MAX
+    assert!(
+        *leaf.tenant_last_access_time.get(&w2).expect("w2") < future,
+        "attach_counted_at must overwrite foreign epoch above local clock"
     );
     assert_eq!(tree.tenant_char_size(&w2), expected);
-    tree.match_and_insert("hello", "w2");
-    assert_eq!(
-        *leaf.tenant_last_access_time.get(&w2).expect("w2"),
-        u64::MAX
-    );
-    for _ in 0..8 {
-        Tree::maybe_touch_match(&leaf, &w2);
-    }
-    assert_eq!(
-        *leaf.tenant_last_access_time.get(&w2).expect("w2"),
-        u64::MAX
-    );
 
     assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w3, false));
     assert_eq!(*leaf.tenant_last_access_time.get(&w3).expect("w3"), 0);
@@ -5935,6 +5975,70 @@ fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf(
     assert!(!tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, true));
     assert!(leaf.tenant_last_access_time.is_empty());
     assert_eq!(tree.tenant_char_size(&w2), 0);
+}
+
+#[test]
+fn restored_leaves_above_local_clock_refresh_into_local_lru_order() {
+    let future = get_epoch() + 1_000_000;
+    let snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("w1".to_string(), future)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "alpha".to_string(),
+                tenants: vec![("w1".to_string(), future)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "bravo".to_string(),
+                tenants: vec![("w1".to_string(), future + 1)],
+                child_count: 0,
+            },
+        ],
+    };
+    let w1 = intern_tenant("w1");
+    let one_leaf = "alpha".len() + NODE_WEIGHT;
+
+    let sampled = Tree::from_snapshot(&snap);
+    let alpha = path_nodes(&sampled, "alpha").pop().expect("alpha");
+    let bravo = path_nodes(&sampled, "bravo").pop().expect("bravo");
+    let mut refreshed_b = false;
+    for _ in 0..256 {
+        sampled.match_prefix_with_counts("bravo");
+        if *bravo.tenant_last_access_time.get(&w1).expect("w1") < future {
+            refreshed_b = true;
+            break;
+        }
+    }
+    assert!(refreshed_b, "bravo must refresh to local epoch");
+    let mut refreshed_a = false;
+    for _ in 0..256 {
+        sampled.match_prefix_with_counts("alpha");
+        if *alpha.tenant_last_access_time.get(&w1).expect("w1") < future {
+            refreshed_a = true;
+            break;
+        }
+    }
+    assert!(refreshed_a, "alpha must refresh to local epoch");
+    sampled.evict_tenant_by_size(one_leaf);
+    assert_eq!(sampled.prefix_match_tenant("alpha", "w1"), "alpha");
+    assert_eq!(sampled.prefix_match_tenant("bravo", "w1"), "");
+
+    let exact = Tree::from_snapshot(&snap);
+    exact.match_and_insert("bravo", "w1");
+    exact.match_and_insert("alpha", "w1");
+    exact.evict_tenant_by_size(one_leaf);
+    assert_eq!(exact.prefix_match_tenant("alpha", "w1"), "alpha");
+    assert_eq!(exact.prefix_match_tenant("bravo", "w1"), "");
+
+    exact.match_and_insert("", "w1");
+    assert!(
+        *exact.root.tenant_last_access_time.get(&w1).expect("w1") < future,
+        "empty-text hit must overwrite foreign root epoch with local epoch"
+    );
 }
 
 #[test]

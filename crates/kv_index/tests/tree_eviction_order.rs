@@ -18,8 +18,8 @@ use kv_index::{
 static TOKEN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 static STRING_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 
-// `Tree::match_prefix_with_counts` refreshes the leaf epoch once every 8 matched touches.
-const STRING_MATCH_SAMPLE_PERIOD: usize = 8;
+// `Tree::match_prefix_with_counts` refreshes the leaf epoch with ~1-in-8 per-thread sampling.
+const STRING_MATCH_SAMPLE_CAP: usize = 256;
 const STRING_NODE_WEIGHT: usize = 1024;
 
 fn tenant(name: &str) -> TenantId {
@@ -51,6 +51,34 @@ fn live_string_paths(tree: &Tree, tenant: &str) -> Vec<String> {
         })
         .map(|(path, _)| path)
         .collect()
+}
+
+fn string_leaf_epoch(tree: &Tree, path: &str, tenant: &str) -> Option<u64> {
+    tree.iter_entries()
+        .find(|(entry_path, _)| entry_path == path)
+        .and_then(|(_, tenants)| {
+            tenants
+                .into_iter()
+                .find(|(id, _)| id.as_ref() == tenant)
+                .map(|(_, epoch)| epoch)
+        })
+}
+
+fn match_until_epoch_advances(tree: &Tree, path: &str, tenant: &str, mut step: impl FnMut()) {
+    let before = string_leaf_epoch(tree, path, tenant);
+    assert!(before.is_some(), "leaf {path:?} must exist before matching");
+    let mut advanced = false;
+    for _ in 0..STRING_MATCH_SAMPLE_CAP {
+        step();
+        if string_leaf_epoch(tree, path, tenant) > before {
+            advanced = true;
+            break;
+        }
+    }
+    assert!(
+        advanced,
+        "leaf {path:?} epoch did not advance within {STRING_MATCH_SAMPLE_CAP} sampled matches"
+    );
 }
 
 #[test]
@@ -520,11 +548,11 @@ fn string_tree_match_prefix_with_counts_promotes_older_leaf_past_eviction() {
     let one_leaf = tree.total_char_size();
     tree.insert_text("bravo_leaf", "tenant1");
 
-    for _ in 0..STRING_MATCH_SAMPLE_PERIOD {
+    match_until_epoch_advances(&tree, "alpha_leaf", "tenant1", || {
         let hit = tree.match_prefix_with_counts("alpha_leaf");
         assert_eq!(hit.matched_char_count, "alpha_leaf".chars().count());
         assert_eq!(hit.tenant.as_ref(), "tenant1");
-    }
+    });
 
     tree.evict_tenant_by_size(one_leaf);
 
@@ -549,12 +577,12 @@ fn string_tree_radix_trait_and_legacy_match_promote_older_leaf_past_eviction() {
     tree.insert_text("alpha_leaf", "tenant1");
     let one_leaf = tree.total_char_size();
     tree.insert_text("bravo_leaf", "tenant1");
-    for _ in 0..STRING_MATCH_SAMPLE_PERIOD {
+    match_until_epoch_advances(&tree, "alpha_leaf", "tenant1", || {
         assert_eq!(
             RadixTree::prefix_match(&tree, "alpha_leaf").as_deref(),
             Some("tenant1")
         );
-    }
+    });
     tree.evict_tenant_by_size(one_leaf);
     assert_eq!(tree.tenant_char_size(&tenant), one_leaf);
     assert_eq!(
@@ -571,11 +599,11 @@ fn string_tree_radix_trait_and_legacy_match_promote_older_leaf_past_eviction() {
     let tree = Tree::new();
     tree.insert_text("alpha_leaf", "tenant1");
     tree.insert_text("bravo_leaf", "tenant1");
-    for _ in 0..STRING_MATCH_SAMPLE_PERIOD {
+    match_until_epoch_advances(&tree, "alpha_leaf", "tenant1", || {
         let (matched, matched_tenant) = tree.prefix_match_legacy("alpha_leaf");
         assert_eq!(matched, "alpha_leaf");
         assert_eq!(matched_tenant, "tenant1");
-    }
+    });
     tree.evict_tenant_by_size(one_leaf);
     assert_eq!(tree.tenant_char_size(&tenant), one_leaf);
     assert_eq!(
@@ -600,11 +628,11 @@ fn string_tree_match_and_insert_apis_promote_older_leaf_past_eviction() {
     tree.insert_text("alpha_leaf", "tenant1");
     let one_leaf = tree.total_char_size();
     tree.insert_text("bravo_leaf", "tenant1");
-    for _ in 0..STRING_MATCH_SAMPLE_PERIOD {
+    match_until_epoch_advances(&tree, "alpha_leaf", "tenant1", || {
         let hit = tree.match_and_insert_with("alpha_leaf", |_| None);
         assert_eq!(hit.matched_char_count, "alpha_leaf".chars().count());
         assert_eq!(hit.tenant.as_ref(), "tenant1");
-    }
+    });
     tree.evict_tenant_by_size(one_leaf);
     assert_eq!(tree.total_char_size(), one_leaf);
     assert_eq!(tree.tenant_char_size(&tenant), one_leaf);

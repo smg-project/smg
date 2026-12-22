@@ -243,7 +243,7 @@ impl Clone for NodeText {
 static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static MATCH_SAMPLE_COUNTER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static MATCH_SAMPLE_STATE: std::cell::Cell<u32> = const { std::cell::Cell::new(0x9E37_79B9) };
 }
 
 /// Get the next epoch value for LRU timestamp ordering.
@@ -1105,15 +1105,13 @@ impl Tree {
             if remaining.is_empty() {
                 let Some((leaf, ancestors)) = path.split_last() else {
                     if let Some(mut ts) = self.root.tenant_last_access_time.get_mut(&tenant_id) {
-                        let epoch = get_epoch();
-                        *ts = (*ts).max(epoch);
+                        *ts = get_epoch();
                     }
                     return result;
                 };
                 let stamped = if let Some(mut ts) = leaf.tenant_last_access_time.get_mut(&tenant_id)
                 {
-                    let epoch = get_epoch();
-                    *ts = (*ts).max(epoch);
+                    *ts = get_epoch();
                     true
                 } else {
                     let parent = ancestors.last().unwrap_or(&self.root);
@@ -1153,21 +1151,22 @@ impl Tree {
         result
     }
 
-    /// Touches 1 in 8 matches via a per-thread counter decoupled from insert epochs to keep map
-    /// contention low, skipping "empty"; `get_mut` never re-adds an evicted tenant uncounted.
+    /// Samples ~1 in 8 matches via a per-thread LCG; `get_mut` never resurrects evicted tenants.
     fn maybe_touch_match(match_node: &NodeRef, tenant: &TenantKey) {
         if tenant.as_ref() == "empty" {
             return;
         }
-        let sample = MATCH_SAMPLE_COUNTER.with(|counter| {
-            let next = counter.get().wrapping_add(1);
-            counter.set(next);
+        let sample = MATCH_SAMPLE_STATE.with(|state| {
+            let next = state
+                .get()
+                .wrapping_mul(747_796_405)
+                .wrapping_add(2_891_336_453);
+            state.set(next);
             next
         });
-        if sample & 0x7 == 0 {
+        if sample >> 29 == 0 {
             if let Some(mut ts) = match_node.tenant_last_access_time.get_mut(tenant) {
-                let epoch = get_epoch();
-                *ts = (*ts).max(epoch);
+                *ts = get_epoch();
             }
         }
     }
@@ -1677,9 +1676,7 @@ impl Tree {
             }
             Entry::Occupied(mut entry) => {
                 if stamp_leaf {
-                    let ts = entry.get_mut();
-                    let epoch = get_epoch();
-                    *ts = (*ts).max(epoch);
+                    *entry.get_mut() = get_epoch();
                 }
                 false
             }
