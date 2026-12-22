@@ -181,6 +181,7 @@ fn scheme_start_before(bytes: &[u8], limit: usize, sep: usize) -> Option<usize> 
 
 fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
     let bytes = text.as_bytes();
+    let prev = scheme_start.checked_sub(1).map(|i| bytes[i]);
     let (mut end, mut in_query) = (text.len(), false);
     for (offset, ch) in text[after_sep..].char_indices() {
         let at = after_sep + offset;
@@ -188,7 +189,8 @@ fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
         let hard_end = ch.is_whitespace()
             || ch.is_control()
             || matches!(ch, '"' | '<' | '>')
-            || (!in_query && matches!(ch, '{' | '}' | '`'));
+            || (ch == '`' && (!in_query || prev == Some(b'`')))
+            || (!in_query && matches!(ch, '{' | '}'));
         if hard_end {
             end = at;
             break;
@@ -201,17 +203,20 @@ fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
         }
     }
 
+    if prev == Some(b'`') && bytes.get(end) == Some(&b'`') {
+        return end;
+    }
+
     while end > after_sep && matches!(bytes[end - 1], b',' | b'.' | b';' | b':') {
         end -= 1;
     }
     if end > after_sep {
         let last = bytes[end - 1];
-        let drop_close = match scheme_start.checked_sub(1).map(|i| bytes[i]) {
+        let drop_close = match prev {
             Some(b'(') => last == b')',
             Some(b'\'') => last == b'\'',
             Some(b'[') => last == b']',
             Some(b'{') => last == b'}',
-            Some(b'`') => last == b'`',
             _ => {
                 matches!(last, b')' | b']' | b'}') && {
                     let open = match last {

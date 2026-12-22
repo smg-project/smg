@@ -1429,6 +1429,15 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
+            label:
+                "https://nesteduser:p{nested}w@host/nested-sse?next=https://other/mcp?k=nestedtok"
+                    .to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
             label: "triple-slash-sse".to_string(),
             url: Some("https:///tripleslashuser:tripleslashs3cr3t@host/sse".to_string()),
             authorization: None,
@@ -1465,6 +1474,13 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         },
         McpServerInput {
             label: "https:\\bsuser:bss3cr3t@host/bs-sse".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/skipannuser:skipanns3cr3t@host/ann-sse (prod)".to_string(),
             url: Some(live_backslash_url),
             authorization: None,
             headers: HashMap::new(),
@@ -1510,6 +1526,9 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "sselabels3cr3t",
             "braceuser",
             "br{ace}s3cr3t",
+            "nesteduser",
+            "p{nested}w",
+            "nestedtok",
             "filter",
             "tripleslashuser",
             "tripleslashs3cr3t",
@@ -1527,6 +1546,8 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "https3cr3t",
             "bsuser",
             "bss3cr3t",
+            "skipannuser",
+            "skipanns3cr3t",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1585,6 +1606,7 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         for expected_server in [
             "server 'https://***@host/sse':",
             "server 'https://***@host/brace-sse':",
+            "server 'https://***@host/nested-sse':",
         ] {
             if !lines.iter().any(|line| {
                 line.contains("Failed to connect MCP server http://127.0.0.1:1/sse:")
@@ -1609,9 +1631,9 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             .iter()
             .filter(|line| line.contains("WARN") && line.contains(skip_msg))
             .collect();
-        if skip_lines.len() != 5 {
+        if skip_lines.len() != 6 {
             return Err(format!(
-                "expected 5 backslash-authority skip warnings '{skip_msg}', found {} in {lines:?}",
+                "expected 6 backslash-authority skip warnings '{skip_msg}', found {} in {lines:?}",
                 skip_lines.len()
             ));
         }
@@ -1621,6 +1643,7 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "label=https://***@host/sse",
             "label=http://***@host/mcp",
             "label=https://***@host/bs-sse",
+            "label=https://***@host/ann-sse (prod)",
         ] {
             if !skip_lines.iter().any(|line| line.contains(expected_label)) {
                 return Err(format!(
@@ -1656,7 +1679,10 @@ fn connect_error_summary_matches_earliest_marker_not_nested_server_text() {
             "Connection failed: streamable: Send message error: unexpected server response: HTTP 401 Unauthorized",
         ),
     ] {
-        let shown = format_connect_error(&McpError::ConnectionFailed(detail.to_string()));
+        let shown = format_connect_error(
+            &McpError::ConnectionFailed(detail.to_string()),
+            "rpc-tools",
+        );
         assert_eq!(shown, expected, "{detail}");
         for secret in ["rpcsecret", "initsecret", "ctsecret", "httpsecret", "api_key"] {
             assert!(!shown.contains(secret), "{detail} -> {shown}");
@@ -1746,6 +1772,20 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "https:/annuser:anns3cr3t@host/sse (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://annbraceuser:ann{brace}s3cr3t@host/brace (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
@@ -1771,6 +1811,10 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "alice",
             "domsecret",
             "token",
+            "annuser",
+            "anns3cr3t",
+            "annbraceuser",
+            "ann{brace}s3cr3t",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1788,6 +1832,8 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "Ignoring MCP tool 'https://***@host/upper': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool '<redacted-url>': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'https://***@tools.example:8443 (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/sse (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/brace (prod)': no server_url and no connected MCP server of that name",
         ] {
             if !lines.iter().any(|line| line.contains(expected)) {
                 return Err(format!("missing expected warning '{expected}' in {lines:?}"));

@@ -165,6 +165,15 @@ fn embedded_urls_in_error_text_are_redacted_while_delimiters_stay() {
         ),
         ("`http://host/a?b=1`", "`http://host/a`"),
         ("`http://user:secret@host/a`", "`http://***@host/a`"),
+        (
+            "`https://one/mcp?k=1`,`https://two/mcp?k=2`",
+            "`https://one/mcp`,`https://two/mcp`",
+        ),
+        (
+            "`https://user:secret@one/mcp?k=1`,`https://tok@two/mcp?api_key=topsecret`",
+            "`https://***@one/mcp`,`https://***@two/mcp`",
+        ),
+        ("`http://host/a?k=secret,)`", "`http://host/a`"),
     ] {
         let shown = redact_urls_in_text(raw);
         assert_eq!(shown, expected, "{raw}");
