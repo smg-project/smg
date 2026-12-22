@@ -1060,7 +1060,9 @@ impl Router {
     fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
         let (outcome, preemptible, paid) = carried.take_all();
-        let outcome = outcome?;
+        let Some(outcome) = outcome else {
+            return paid.map(Carried::Paid);
+        };
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
                 HandedBackOutcome::Placed(placed) => {

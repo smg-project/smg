@@ -1522,3 +1522,211 @@ fn paid_admission_settles_tokens_across_charge_at_charge_looking_and_turned_tick
         "turned ticket must recover Again::Sized refund ahead of already_paid, got {spent}"
     );
 }
+
+#[test]
+fn queued_paid_handback_does_not_refund_unreserved_tokens_after_policy_update() {
+    use crate::{
+        engine::{decision::LimitAmount, view::fingerprint},
+        tracking::lease::{Outcome, TransportClass},
+    };
+
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
+    let validate = |spec: &PolicySpec| {
+        AppliedSpec::validate_in(spec, &catalog, &[]).expect("a valid policy spec")
+    };
+    let list_of = |model: &str, url: &str| {
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new(model)])
+                .build(),
+        );
+        PublishedList::new(Arc::new([worker]))
+    };
+    let good = |tokens_in: u32, tokens_out: u32| Outcome {
+        tokens_in,
+        tokens_out,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    let queued_spec = |generation: u64, preset: &str, rate_limits: Value| -> PolicySpec {
+        let mut document = stock(preset);
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+            "rate_limits": rate_limits,
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 1 },
+                "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }],
+            },
+        }))
+        .expect("queued admission");
+        document.generation = generation;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document
+    };
+
+    let list_a = list_of(MODEL, "http://127.0.0.1:40301");
+    let list_b = list_of("other", "http://127.0.0.1:40302");
+
+    // 1. `charge_at` path: A pays RPM-only, reload adds tokens_per_minute, B queues and wakes.
+    let rpm_only = queued_spec(
+        1,
+        "round_robin",
+        json!([{ "by": "tenant", "requests_per_minute": 10, "mode": "enforce" }]),
+    );
+    let engine = hosted_as(validate(&rpm_only));
+    let paid = Cell::new(None);
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.tenant = Some("t-queued");
+    req_a.paid_admission = Some(&paid);
+    drop(engine.place(&req_a).expect("A pays RPM-only admission"));
+    let kept = paid.take();
+    assert_eq!(kept.as_deref(), Some("batch"));
+    paid.set(kept);
+
+    let with_tokens = queued_spec(
+        2,
+        "round_robin",
+        json!([{
+            "by": "tenant",
+            "requests_per_minute": 10,
+            "tokens_per_minute": 100,
+            "mode": "enforce"
+        }]),
+    );
+    engine
+        .apply(validate(&with_tokens))
+        .expect("reload adds token limit");
+
+    let mut unrelated = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    unrelated.tenant = Some("t-queued");
+    unrelated.body_tokens = 50;
+    let mut pu = engine.place(&unrelated).expect("unrelated spend places");
+    pu.sent(Side::Single);
+    pu.ended(Side::Single, good(50, 0));
+    drop(pu);
+
+    let spent_of = |engine: &InProcess, tenant: &[u8], amount: LimitAmount| {
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admission active");
+        admitted.limits_of(0)[0]
+            .spent_of(fingerprint(tenant), amount)
+            .expect("tenant spend recorded")
+    };
+    let spent_before = spent_of(engine, b"t-queued", LimitAmount::Tokens);
+    assert!(
+        (45.0..=50.5).contains(&spent_before),
+        "expected unrelated spend around 50, got {spent_before}"
+    );
+
+    let mut ahead_req = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    ahead_req.tenant = Some("t-ahead");
+    let ahead = engine.place(&ahead_req).expect("ahead holds slot");
+
+    let mut req_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b.tenant = Some("t-queued");
+    req_b.body_tokens = 40;
+    req_b.paid_admission = Some(&paid);
+    let ticket = match engine.place(&req_b) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected queued ticket for B, got {other:?}"),
+    };
+    drop(ahead);
+    assert!(engine.tickets.turned_for(ticket.id, "other", 1));
+
+    req_b.ticket = Some(ticket);
+    let mut placed_b = engine.place(&req_b).expect("queued paid handback wakes");
+    placed_b.sent(Side::Single);
+    placed_b.ended(Side::Single, good(10, 5));
+    drop(placed_b);
+
+    let spent_after = spent_of(engine, b"t-queued", LimitAmount::Tokens);
+    assert!(
+        spent_after >= spent_before - 1.0,
+        "queued paid handback must not refund unreserved tokens: before={spent_before}, after={spent_after}"
+    );
+
+    // 2. `charge_looking` (estimated prefix-affinity + token-by-kind) path.
+    let est_rpm_only = queued_spec(
+        1,
+        "cache_aware",
+        json!([{ "by": "tenant", "requests_per_minute": 10, "mode": "enforce" }]),
+    );
+    let est_engine = hosted_as(validate(&est_rpm_only));
+    let paid_est = Cell::new(None);
+    let mut est_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    est_a.tenant = Some("t-est-queued");
+    est_a.paid_admission = Some(&paid_est);
+    drop(est_engine.place(&est_a).expect("estimated A pays RPM-only"));
+
+    let est_with_tokens = queued_spec(
+        2,
+        "cache_aware",
+        json!([{
+            "by": "tenant",
+            "requests_per_minute": 10,
+            "uncached_tokens_per_minute": 100,
+            "cached_tokens_per_minute": 1000,
+            "output_tokens_per_minute": 100,
+            "mode": "enforce"
+        }]),
+    );
+    est_engine
+        .apply(validate(&est_with_tokens))
+        .expect("reload adds by-kind token limits");
+
+    let mut est_unrelated = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    est_unrelated.tenant = Some("t-est-queued");
+    est_unrelated.body_tokens = 50;
+    let mut peu = est_engine
+        .place(&est_unrelated)
+        .expect("estimated unrelated spend places");
+    peu.sent(Side::Single);
+    peu.ended(Side::Single, good(50, 0));
+    drop(peu);
+
+    let uncached_before = spent_of(est_engine, b"t-est-queued", LimitAmount::UncachedTokens);
+    assert!(
+        (45.0..=50.5).contains(&uncached_before),
+        "expected uncached spend around 50, got {uncached_before}"
+    );
+
+    let mut est_ahead_req = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    est_ahead_req.tenant = Some("t-ahead");
+    let est_ahead = est_engine.place(&est_ahead_req).expect("ahead holds slot");
+
+    let mut est_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    est_b.tenant = Some("t-est-queued");
+    est_b.body_tokens = 40;
+    est_b.paid_admission = Some(&paid_est);
+    let est_ticket = match est_engine.place(&est_b) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected queued ticket for estimated B, got {other:?}"),
+    };
+    drop(est_ahead);
+    assert!(est_engine.tickets.turned_for(est_ticket.id, "other", 1));
+
+    est_b.ticket = Some(est_ticket);
+    let mut placed_est_b = est_engine
+        .place(&est_b)
+        .expect("queued estimated paid handback wakes");
+    placed_est_b.sent(Side::Single);
+    placed_est_b.ended(Side::Single, good(10, 5));
+    drop(placed_est_b);
+
+    let uncached_after = spent_of(est_engine, b"t-est-queued", LimitAmount::UncachedTokens);
+    let output_after = spent_of(est_engine, b"t-est-queued", LimitAmount::OutputTokens);
+    assert!(
+        uncached_after >= uncached_before - 1.0,
+        "charge_looking queued paid handback must not refund unreserved tokens: before={uncached_before}, after={uncached_after}"
+    );
+    assert!(
+        output_after >= 4.0,
+        "charge_looking queued paid handback must still settle output tokens, got {output_after}"
+    );
+}

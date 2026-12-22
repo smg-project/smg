@@ -47,6 +47,7 @@ pub(super) struct Call<'l> {
     pub(super) past_encoder: bool,
     pub(super) named_decode: Option<u32>,
     pub(super) began: Option<Instant>,
+    pub(super) uncharged: Cell<bool>,
 }
 
 impl Call<'_> {

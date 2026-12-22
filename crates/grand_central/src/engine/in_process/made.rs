@@ -71,6 +71,7 @@ pub(super) struct Made<'r, 'a> {
     pub(super) side_trees: bool,
     pub(super) turnless: [bool; 2],
     pub(super) key_from: Cell<KeyRead>,
+    pub(super) uncharged: Cell<bool>,
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
@@ -221,6 +222,7 @@ impl<'r, 'a> Made<'r, 'a> {
             side_trees: false,
             turnless: [false; 2],
             key_from: Cell::new(KeyRead::NONE),
+            uncharged: Cell::new(false),
             named_decode: None,
             #[cfg(feature = "follower")]
             asking: None,
@@ -933,7 +935,18 @@ impl Made<'_, '_> {
     }
 
     pub(super) fn arrived(&self) -> bool {
-        self.request.ticket.is_none() && !self.request.asked_again
+        self.request.ticket.is_none() && !self.request.asked_again && !self.is_uncharged()
+    }
+
+    pub(super) fn mark_uncharged(&self) {
+        self.uncharged.set(true);
+        if let Some(call) = self.of_call {
+            call.uncharged.set(true);
+        }
+    }
+
+    pub(super) fn is_uncharged(&self) -> bool {
+        self.uncharged.get() || self.of_call.is_some_and(|call| call.uncharged.get())
     }
 
     pub(super) fn passed(&self) -> bool {

@@ -1466,6 +1466,57 @@ async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback
 }
 
 #[tokio::test]
+async fn carried_handback_preserves_paid_admission_after_outcome_taken() {
+    let (worker_url, seen) = capturing_worker(StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&worker_url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&asking("hello", false)),
+        "/v1/chat/completions",
+        "auth:taken-outcome",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        },
+    )
+    .await;
+
+    assert!(take_handback(
+        &router.worker_registry,
+        None,
+        &caller,
+        "m",
+        "/v1/messages",
+        false,
+    )
+    .is_none());
+
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let _ = answer.into_body().collect().await.expect("answer body");
+    assert_eq!(seen.lock().len(), 1);
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:taken-outcome"));
+    let second = router
+        .route_chat(None, &second_caller, Arc::new(asking("second", false)), "m")
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+}
+
+#[tokio::test]
 async fn a_carried_placement_is_consumed_once_and_does_not_repeat_on_retry() {
     let (fail_url, seen_fail) = capturing_worker(StatusCode::BAD_GATEWAY).await;
     let (ok_url, seen_ok) = capturing_worker(StatusCode::OK).await;
