@@ -1143,7 +1143,7 @@ pub(crate) mod fast_json {
                                 $(SamplingField::$u => p.$fu = self.read_opt_num(false)?.map(|(v, _)| v as u32),)*
                                 $(SamplingField::$b => p.$fb = self.read_opt_bool()?,)*
                                 $(SamplingField::$s => write_fresh_field(&mut p.$fs, self.res()?),)*
-                                SamplingField::CustomParams => write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Null => None, Value::Object(m) => Some(m), _ => return None }),
+                                SamplingField::CustomParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Null => None, Value::Object(m) => Some(m), _ => return None }); }
                             }
                         } else {
                             let _: de::IgnoredAny = self.res()?;
@@ -1176,7 +1176,7 @@ pub(crate) mod fast_json {
                         $(F::$b => r.$fb = self.read_opt_bool()??,)*
                         $(F::$ob => r.$fob = self.read_opt_bool()?,)*
                         $(F::$v => write_fresh_field(&mut r.$fv, match self.res::<Val<127>>()?.0 { Value::Null => None, v => Some(v) }),)*
-                        F::SessionParams => write_fresh_field(&mut r.session_params, match self.res::<Val<127>>()?.0 { Value::Null => None, Value::Object(m) => Some(m.into_iter().collect()), _ => return None }),
+                        F::SessionParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut r.session_params, match self.res::<Val<127>>()?.0 { Value::Null => None, Value::Object(m) => Some(m.into_iter().collect()), _ => return None }); }
                         $(F::$s => write_fresh_field(&mut r.$fs, self.res()?),)*
                         F::Model | F::Text | F::SamplingParams => return None,
                     }
