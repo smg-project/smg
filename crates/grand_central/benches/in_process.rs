@@ -104,7 +104,7 @@ use smg_grand_central::{
     engine::{
         Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
         PlaceRequest, Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker,
-        SessionExpiry, TokenKey, WorkerId, WorkerLists,
+        SessionExpiry, TokenKey, WorkerId, WorkerLists, DRAW_FROM,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -2711,7 +2711,8 @@ fn measure(
         ) || matches!(
             &profile.pick,
             PickSpec::Params(PickStage::Best(best)) if best.sample > 0
-        ) || (profile.filter.is_empty()
+        ) || (run.workers >= DRAW_FROM
+            && profile.filter.is_empty()
             && profile.score.is_empty()
             && profile.pick.name() == "best")
     }) || spec.needs().affinity;

@@ -156,6 +156,13 @@ class Workloads(unittest.TestCase):
         seed_spec = source.split("fn session_affinity_seed(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("ttl_s = u32::MAX", seed_spec)
 
+    def test_bare_best_draw_exception_requires_draw_from_workers(self):
+        measure = BENCH.with_suffix(".rs").read_text().split("fn measure(", 1)[1]
+        draws = measure.split("let draws =", 1)[1].split("let check_list =", 1)[0]
+        bare_best = draws.rsplit("||", 2)[1]
+        self.assertIn("run.workers >= DRAW_FROM", bare_best)
+        self.assertIn('profile.pick.name() == "best"', bare_best)
+
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
 class InProcess(unittest.TestCase):
@@ -382,24 +389,37 @@ class InProcess(unittest.TestCase):
                 self.assertIn(f"limit_mode={mode}", words)
 
     def test_composed_drawing_pickers_with_loads_do_not_require_warmup_conversion(self):
-        for profile, extra, converted in [
-            ('{"score":["least-load"],"pick":"random"}', (), 0),
-            ('{"score":["least-load"],"pick":"passthrough"}', (), 0),
-            ('{"score":["least-load"],"pick":"round-robin"}', (), 0),
-            ('{"score":["least-load"],"pick":{"best":{"sample":4}}}', (), 0),
-            ('{"score":["least-load"],"pick":"best"}', (), 1),
+        for workers, profile, extra, converted in [
+            ("64", '{"score":["least-load"],"pick":"random"}', (), 0),
+            ("64", '{"score":["least-load"],"pick":"passthrough"}', (), 0),
+            ("64", '{"score":["least-load"],"pick":"round-robin"}', (), 0),
+            ("64", '{"score":["least-load"],"pick":{"best":{"sample":4}}}', (), 0),
+            ("64", '{"score":["least-load"],"pick":"best"}', (), 1),
             (
+                "15",
+                '{"pick":"best"}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                1,
+            ),
+            (
+                "16",
+                '{"pick":"best"}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                0,
+            ),
+            (
+                "64",
                 '{"pick":"best"}',
                 ("--other-models", "1", "--other-profile", "least_load"),
                 0,
             ),
         ]:
-            with self.subTest(profile=profile, extra=extra):
+            with self.subTest(workers=workers, profile=profile, extra=extra):
                 run = self.bench(
                     "--cell",
                     "composed",
                     "--workers",
-                    "64",
+                    workers,
                     "--profile",
                     profile,
                     *extra,
