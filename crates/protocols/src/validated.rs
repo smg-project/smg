@@ -8230,8 +8230,42 @@ mod pool_tests {
             check_typed_err::<SystemOneRequest>(body, 1).await;
         }
 
-        for offset in 8..=24usize {
+        for body in [
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":{"k":[1,"x\n",null]},"criteria":null}}}"#.as_slice(),
+            br#"{"model":"m","state":"s","questions":{"q":{"instructions":["a",{"b":true}],"type":"noul"}}}"#,
+        ] {
+            check_typed_ok::<SystemOneRequest>(body);
+        }
+        check_typed_err::<SystemOneRequest>(
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":5}}}"#,
+            1,
+        )
+        .await;
+
+        for offset in 0..=24usize {
             let prefix = "a".repeat(offset);
+            let dec_plain = format!(
+                r#"{{"model":"m","input":"{prefix}","questions":[{{"type":"predicate","instructions":"{prefix}"}}],"safety_identifier":"{prefix}"}}"#
+            );
+            check_typed_ok::<DecisionsRequest>(dec_plain.as_bytes());
+            let dec_esc = format!(
+                r#"{{"model":"m","input":"{prefix}\n","questions":[{{"type":"predicate","instructions":"{prefix}\n"}}]}}"#
+            );
+            check_typed_ok::<DecisionsRequest>(dec_esc.as_bytes());
+            let sys_plain = format!(
+                r#"{{"model":"m","state":"{prefix}","questions":{{"q":{{"type":"noul","instructions":"{prefix}"}}}}}}"#
+            );
+            check_typed_ok::<SystemOneRequest>(sys_plain.as_bytes());
+            let sys_esc = format!(
+                r#"{{"model":"m","state":"{prefix}\n","questions":{{"q":{{"type":"noul","instructions":"{prefix}\n"}}}}}}"#
+            );
+            check_typed_ok::<SystemOneRequest>(sys_esc.as_bytes());
+
+            let sys_q_ok = format!(
+                r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"{prefix}Xtail"}}}}}}"#
+            );
+            check_typed_ok::<SystemOneRequest>(sys_q_ok.as_bytes());
+
             for ctrl in [0x01u8, 0x1fu8] {
                 let mut dec = format!(r#"{{"model":"m","input":"{prefix}"#).into_bytes();
                 dec.push(ctrl);
@@ -8260,7 +8294,7 @@ mod pool_tests {
                 )
                 .into_bytes();
                 sys_q.push(ctrl);
-                sys_q.extend_from_slice(br#"tail"}}}}"#);
+                sys_q.extend_from_slice(br#"tail"}}}"#);
                 check_typed_err::<SystemOneRequest>(&sys_q, 1).await;
             }
         }

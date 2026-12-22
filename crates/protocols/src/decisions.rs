@@ -818,23 +818,22 @@ pub(crate) mod fast_json {
         (*seen & bit == 0).then(|| *seen |= bit)
     }
 
-    #[cold]
-    #[inline(never)]
     fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
         let (mut d, mut s, mut e) = (0usize, false, false);
-        slice.iter().any(|&b| {
-            match (s, e, b) {
-                (true, true, _) => e = false,
-                (true, false, b'\\') => e = true,
-                (true, false, b'"') => s = false,
-                (false, _, b'"') => s = true,
-                (false, _, b'{' | b'[') if d + 1 >= limit => return true,
-                (false, _, b'{' | b'[') => d += 1,
-                (false, _, b'}' | b']') => d = d.saturating_sub(1),
-                _ => {}
-            }
-            false
-        })
+        slice.iter().filter(|&&b| (b | 0x20) == b'{').count() >= limit
+            && slice.iter().any(|&b| {
+                match (s, e, b) {
+                    (true, true, _) => e = false,
+                    (true, false, b'\\') => e = true,
+                    (true, false, b'"') => s = false,
+                    (false, _, b'"') => s = true,
+                    (false, _, b'{' | b'[') if d + 1 >= limit => return true,
+                    (false, _, b'{' | b'[') => d += 1,
+                    (false, _, b'}' | b']') => d = d.saturating_sub(1),
+                    _ => {}
+                }
+                false
+            })
     }
 
     fn next_special(b: &[u8]) -> Option<usize> {
