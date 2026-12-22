@@ -1305,12 +1305,22 @@ mod tests {
             }
             for key in &probes {
                 SMALL_SCAN_HITS.with(|c| c.set(0));
+                crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
+                crate::small_map::HASHED_LOOKUPS.with(|c| c.set(0));
                 assert_eq!(field(&val, key), val.get(key), "len={len} key={key}");
                 let hits = SMALL_SCAN_HITS.with(|c| c.get());
                 assert_eq!(
                     hits,
                     usize::from(len <= 6),
                     "len={len} key={key} fast-path gate"
+                );
+                assert_eq!(
+                    (
+                        crate::small_map::LINEAR_LOOKUPS.with(|c| c.get()),
+                        crate::small_map::HASHED_LOOKUPS.with(|c| c.get()),
+                    ),
+                    if len <= 6 { (1, 0) } else { (0, 1) },
+                    "len={len} key={key} small_map dispatch"
                 );
             }
         }

@@ -536,11 +536,13 @@ fn small_map_get_matches_whole_keys_only() {
 
 #[test]
 fn small_map_lookup_threshold_pins_linear_and_hashed_paths() {
+    assert_eq!(MESSAGE_PRESCAN_LINEAR_MAX, 16);
+
     for (width, expect_linear) in [
         (0usize, true),
-        (MESSAGE_PRESCAN_LINEAR_MAX - 1, true),
-        (MESSAGE_PRESCAN_LINEAR_MAX, true),
-        (MESSAGE_PRESCAN_LINEAR_MAX + 1, false),
+        (15usize, true),
+        (16usize, true),
+        (17usize, false),
     ] {
         if width == 0 {
             let mut empty = serde_json::Map::new();
