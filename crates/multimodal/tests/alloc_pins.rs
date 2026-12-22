@@ -5436,6 +5436,45 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
     std::fs::write(&completed, b"ok").expect("record child completion");
 }
 
+#[test]
+fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
+    use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
+
+    let _window = window();
+    let processor = MuseSparkAudioProcessor::default();
+    for sample_rate in [48_000_usize, 16_000] {
+        // Warm the exact polyphase kernel cache before counting allocations.
+        let warm = DecodedAudio {
+            samples: vec![0.1_f32; 64],
+            sample_rate,
+        };
+        let _ = processor
+            .preprocess_decoded(std::slice::from_ref(&warm))
+            .expect("warm muse_spark");
+
+        let make = |n: usize| DecodedAudio {
+            samples: (0..n).map(|i| (i as f32 * 0.013).sin() * 0.5).collect(),
+            sample_rate,
+        };
+        let clip_3 = make(32_768 * 3);
+        let clip_8 = make(32_768 * 8);
+        let (out_3, count_3) =
+            counted(|| processor.preprocess_decoded(std::slice::from_ref(&clip_3)));
+        let (out_8, count_8) =
+            counted(|| processor.preprocess_decoded(std::slice::from_ref(&clip_8)));
+        assert!(!out_3.expect("3-strip").encoder_input.as_f32().is_empty());
+        assert!(!out_8.expect("8-strip").encoder_input.as_f32().is_empty());
+        assert_eq!(
+            count_8.calls, count_3.calls,
+            "rate={sample_rate}: multi-strip clip added per-strip allocations (3-strip={count_3:?}, 8-strip={count_8:?})"
+        );
+        assert!(
+            count_8.large <= 5,
+            "rate={sample_rate}: expected <= 5 large allocations on 8-strip clip, got {count_8:?}"
+        );
+    }
+}
+
 /// Uncompressed baseline RGB8 TIFF decodes straight into the warm byte pool with zero large
 /// allocations inside `TiffDecoder`.
 #[test]
