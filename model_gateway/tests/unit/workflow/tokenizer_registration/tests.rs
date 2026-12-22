@@ -397,6 +397,129 @@ fn a_removed_tokenizer_is_recorded_only_for_a_served_model() {
     assert_eq!(failures.get("other"), None);
 }
 
+/// `recheck_on_end` stays armed until the last in-flight load fails, fires once, and resets.
+#[test]
+fn recheck_on_end_waits_for_last_in_flight_load_and_fires_once() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", false, true, true));
+
+    assert!(!failures.finish_load(&registry, &workers, "m", &Err("first".to_string())));
+    assert_eq!(failures.get("m"), None, "second load still in flight");
+
+    assert!(
+        failures.finish_load(&registry, &workers, "m", &Err("second".to_string())),
+        "last failed load consumes the armed recheck"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("second".to_string()))
+    );
+
+    failures.load_started("m");
+    assert!(
+        !failures.finish_load(&registry, &workers, "m", &Err("third".to_string())),
+        "no second recheck without a new promotion"
+    );
+}
+
+/// `clear_unserved` drops idle failures for unserved models and preserves in-flight loads.
+#[test]
+fn clear_unserved_drops_idle_unserved_failures_and_keeps_in_flight_ones() {
+    let failures = TokenizerLoadFailures::new();
+    let workers = serving("served");
+
+    assert!(failures.record("served", TokenizerLoadFailure::Failed("x".to_string())));
+    assert!(failures.record("gone", TokenizerLoadFailure::Failed("y".to_string())));
+    failures.load_started("in_flight_gone");
+
+    failures.clear_unserved(&workers);
+
+    assert_eq!(
+        failures.get("served"),
+        Some(TokenizerLoadFailure::Failed("x".to_string()))
+    );
+    assert_eq!(failures.get("gone"), None);
+    assert!(!failures.record("in_flight_gone", TokenizerLoadFailure::NoSource));
+    assert!(failures.load_ended("in_flight_gone"));
+}
+
+/// Starting another load while one is already in flight must not clear an armed recheck.
+#[test]
+fn load_started_preserves_armed_recheck_while_another_load_is_in_flight() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", true, true, true));
+    failures.load_started("m");
+
+    assert!(!failures.finish_load(&registry, &workers, "m", &Err("first".to_string())));
+    assert!(
+        failures.finish_load(&registry, &workers, "m", &Err("second".to_string())),
+        "a second load_started while in_flight > 0 must preserve recheck_on_end"
+    );
+}
+
+/// Auto-release on final Ok completion must still reconcile a deferred import,
+/// while an explicit DELETE before completion must keep Removed and skip recheck.
+#[test]
+fn finish_load_ok_rechecks_deferred_import_after_auto_release_but_preserves_delete() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", true, true, true));
+    assert!(
+        failures.finish_load(&registry, &workers, "m", &Ok("released".to_string())),
+        "final Ok completion with no registered tokenizer and an armed recheck must reconcile"
+    );
+
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", false, true, true));
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(
+        !failures.finish_load(&registry, &workers, "m", &Ok("deleted".to_string())),
+        "explicit DELETE before final Ok completion must suppress recheck"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Removed),
+        "explicit DELETE before final Ok completion must stay Removed"
+    );
+}
+
+/// Explicit DELETE during an in-flight load survives a final Err completion.
+#[test]
+fn finish_load_err_preserves_explicit_delete_and_skips_recheck() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", false, true, true));
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(
+        !failures.finish_load(&registry, &workers, "m", &Err("boom".to_string())),
+        "explicit DELETE before final Err completion must suppress recheck"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Removed),
+        "explicit DELETE before final Err completion must stay Removed"
+    );
+    assert!(
+        !failures.begin_reconcile("m", true, true, true),
+        "subsequent imports or promotions must still skip Removed"
+    );
+}
+
 /// The application context the step runs on, its worker registry given.
 fn app_context(workers: WorkerRegistry) -> Arc<AppContext> {
     app_context_for_tests(
@@ -438,7 +561,19 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
 async fn the_record_follows_a_workers_fresh_load_alone() {
     let dir = test_support::tokenizer_dir();
     let source = dir.path().to_str().unwrap();
-    let app_context = app_context(serving("m"));
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://worker:30000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", source)
+                .health_config(no_health_check())
+                .build(),
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
     load(&app_context, "t1", "m", source, true).await;
     assert!(app_context.worker_loaded_tokenizers.contains("t1"));
 
@@ -1031,6 +1166,85 @@ fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remo
     assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
 }
 
+/// An already-running worker autoload attempt skips under the per-name loading lock
+/// and stops retrying after an explicit DELETE, while an operator load still runs.
+#[tokio::test]
+async fn in_flight_worker_retry_skips_after_explicit_delete() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://worker:30000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", source)
+                .health_config(no_health_check())
+                .build(),
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+    note_tokenizer_removed(
+        &app_context.tokenizer_load_failures,
+        &app_context.worker_registry,
+        "m",
+    );
+
+    let worker_req = TokenizerConfigRequest {
+        id: "t-worker-retry".to_string(),
+        name: "m".to_string(),
+        source: source.to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(worker_req.clone(), Arc::clone(&app_context)),
+    );
+    let err = LoadTokenizerStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("worker retry must skip after explicit DELETE");
+    assert!(
+        !LoadTokenizerStep.is_retryable(&err),
+        "removed worker autoload must not keep retrying"
+    );
+    assert!(!app_context.tokenizer_registry.contains("m"));
+
+    let engines = crate::workflow::WorkflowEngines::new(&app_context.router_config);
+    let id = engines
+        .tokenizer
+        .start_workflow(
+            wfaas::WorkflowId::new("tokenizer_registration"),
+            create_tokenizer_workflow_data(worker_req, Arc::clone(&app_context)),
+        )
+        .await
+        .expect("workflow starts");
+    let state = engines
+        .tokenizer
+        .wait_for_terminal_state(id, "t-worker-retry", Duration::from_secs(5))
+        .await
+        .expect("workflow ends");
+    assert_eq!(state.status, wfaas::WorkflowStatus::Failed);
+    assert_eq!(
+        state
+            .step_states
+            .get(&StepId::new("load_tokenizer"))
+            .expect("step state")
+            .attempt,
+        1,
+        "removed worker autoload must fail on attempt 1 without backoff retries"
+    );
+    assert!(!app_context.tokenizer_registry.contains("m"));
+
+    // An operator registration (`for_worker: false`) still loads after DELETE.
+    load(&app_context, "t-op", "m", source, false).await;
+    assert!(app_context.tokenizer_registry.contains("m"));
+}
+
 type TokenizerStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
 
 struct CountingTokenizerEngine {
@@ -1419,4 +1633,591 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
 
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+fn worker_request(
+    name: &str,
+    source: &str,
+    chat_template_path: Option<String>,
+) -> TokenizerConfigRequest {
+    TokenizerConfigRequest {
+        id: TokenizerRegistry::generate_id(),
+        name: name.to_string(),
+        source: source.to_string(),
+        chat_template_path,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+    }
+}
+
+/// #13192: when the registered worker's source fails while a live peer has a
+/// working source, worker autoload loads from the peer and publishes the
+/// winning source atomically under the per-name lock.
+#[tokio::test]
+async fn worker_autoload_falls_back_to_live_peer_source_and_records_winning_source() {
+    let peer_dir = test_support::tokenizer_dir();
+    let peer_source = peer_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31030")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", "/no/such/primary")
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31031")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", &peer_source)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+
+    let app_context = app_context(workers);
+    let entry = registered(&app_context, worker_request("m", "/no/such/primary", None)).await;
+    assert_eq!(entry.source, peer_source);
+    assert_eq!(entry.tokenizer.token_to_id("hello"), Some(0));
+    assert!(app_context.worker_loaded_tokenizers.contains(&entry.id));
+}
+
+/// A stalled first live source consumes only its share of the step budget,
+/// cancels its in-flight download, and lets a working second live source win
+/// within the attempt's time budget.
+#[tokio::test]
+async fn stalled_first_source_does_not_starve_working_second_source_within_budget() {
+    use tokio::io::AsyncReadExt;
+
+    const STALLED_REPO: &str = "cell/stalled-first-source";
+    let home = tempfile::tempdir().unwrap();
+    let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", hub.local_addr().unwrap());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let working_dir = test_support::tokenizer_dir();
+    let working_source = working_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31040")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", STALLED_REPO)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31041")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", &working_source)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+
+    let app_context = app_context(workers);
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("m", STALLED_REPO, None),
+            Arc::clone(&app_context),
+        ),
+    );
+    let mut step = Box::pin(LoadTokenizerStep.execute(&mut context));
+
+    let request_for_repo = async {
+        loop {
+            let (mut socket, _) = hub.accept().await.unwrap();
+            let mut head = [0; 1024];
+            let read = socket.read(&mut head).await.unwrap_or(0);
+            if String::from_utf8_lossy(&head[..read]).contains(STALLED_REPO) {
+                break socket;
+            }
+        }
+    };
+    let mut asked = tokio::select! {
+        socket = request_for_repo => socket,
+        ended = &mut step => panic!("the step ended before the Hub was asked: {ended:?}"),
+    };
+
+    // Advance virtual time past candidate 1's half-share of the 300s budget.
+    tokio::time::pause();
+    let early = tokio::select! {
+        res = &mut step => Some(res),
+        () = tokio::time::sleep(Duration::from_secs(151)) => None,
+    };
+    tokio::time::resume();
+
+    let outcome = match early {
+        Some(res) => res,
+        None => tokio::time::timeout(Duration::from_secs(2), &mut step)
+            .await
+            .expect("stalled first source must not starve working second source"),
+    };
+    assert_eq!(
+        outcome.expect("working second source should load"),
+        StepResult::Success
+    );
+
+    let mut rest = Vec::new();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), asked.read_to_end(&mut rest))
+            .await
+            .is_ok(),
+        "timed-out first source download must close its Hub request"
+    );
+    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.source, working_source);
+}
+
+/// #13192: during worker autoload, each GetTokenizer bundle is installed with
+/// that supplier's own resolved chat template rather than a failed peer's
+/// job-level template.
+#[tokio::test]
+async fn worker_autoload_bundle_uses_each_suppliers_own_chat_template() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = Arc::new(bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "bundle_default"}).to_string(),
+        ),
+    ]));
+
+    let templates = tempfile::tempdir().unwrap();
+    let peer_b_template = templates.path().join("peer_b.jinja");
+    std::fs::write(&peer_b_template, "peer_b: {{ messages[0]['content'] }}").unwrap();
+    let peer_b_template = peer_b_template.to_str().unwrap().to_string();
+
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let (addr_a, server_a) =
+        spawn_tokenizer_engine(Arc::clone(&calls_a), Some(Arc::clone(&bundle)), None).await;
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let (addr_b, server_b) =
+        spawn_tokenizer_engine(Arc::clone(&calls_b), Some(Arc::clone(&bundle)), None).await;
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{addr_a}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m").with_chat_template("/peer-only/missing.jinja"))
+                .label("tokenizer_path", "/no/such/peer-a")
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{addr_b}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m").with_chat_template(peer_b_template))
+                .label("tokenizer_path", "/no/such/peer-b")
+                .health_config(no_health_check())
+                .status(WorkerStatus::Pending)
+                .build(),
+        ))
+        .unwrap();
+
+    let app_context = app_context(workers);
+    let entry = registered(
+        &app_context,
+        worker_request(
+            "m",
+            "/no/such/peer-a",
+            Some("/peer-only/missing.jinja".to_string()),
+        ),
+    )
+    .await;
+
+    server_a.abort();
+    server_b.abort();
+
+    assert_eq!(rendered(&entry), "peer_b: hi");
+    assert_eq!(entry.source, "/no/such/peer-b");
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+}
+
+/// Removing the model's live workers during an in-flight worker load cancels
+/// the attempt immediately without moving to later candidates or publishing.
+#[tokio::test]
+async fn removing_the_last_worker_during_a_load_stops_the_attempt() {
+    use tokio::io::AsyncReadExt;
+
+    const REMOVED_REPO: &str = "cell/removed-during-load";
+    let home = tempfile::tempdir().unwrap();
+    let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", hub.local_addr().unwrap());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let working_dir = test_support::tokenizer_dir();
+    let workers = WorkerRegistry::new();
+    let id_a = workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31050")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", REMOVED_REPO)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let id_b = workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", working_dir.path().to_str().unwrap())
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+
+    let app_context = app_context(workers);
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("m", REMOVED_REPO, None),
+            Arc::clone(&app_context),
+        ),
+    );
+    let mut step = Box::pin(LoadTokenizerStep.execute(&mut context));
+
+    let request_for_repo = async {
+        loop {
+            let (mut socket, _) = hub.accept().await.unwrap();
+            let mut head = [0; 1024];
+            let read = socket.read(&mut head).await.unwrap_or(0);
+            if String::from_utf8_lossy(&head[..read]).contains(REMOVED_REPO) {
+                break socket;
+            }
+        }
+    };
+    let mut asked = tokio::select! {
+        socket = request_for_repo => socket,
+        ended = &mut step => panic!("the step ended before the Hub was asked: {ended:?}"),
+    };
+
+    app_context.worker_registry.remove(&id_a);
+    app_context.worker_registry.remove(&id_b);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), &mut step)
+        .await
+        .expect("removing the last worker must stop the load attempt immediately")
+        .expect("unserved worker load finishes without failing");
+    assert_eq!(outcome, StepResult::Success);
+
+    let mut rest = Vec::new();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), asked.read_to_end(&mut rest))
+            .await
+            .is_ok(),
+        "stopped load must close its Hub request"
+    );
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+    assert!(app_context.worker_loaded_tokenizers.is_empty());
+}
+
+/// With `--trust-remote-code`, a `ChatTemplateLoadError` on any live candidate
+/// source stays terminal instead of falling back to another source or bundle.
+#[tokio::test]
+async fn worker_autoload_keeps_chat_template_load_error_terminal_with_trust_remote_code() {
+    let broken_dir = test_support::tokenizer_dir();
+    std::fs::write(
+        broken_dir.path().join("chat_template.jinja"),
+        [0xff_u8, 0xfe],
+    )
+    .unwrap();
+    let working_dir = test_support::tokenizer_dir();
+
+    let bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(working_dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), Some(bundle), None).await;
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31059")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", "/no/such/first")
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31060")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", broken_dir.path().to_str().unwrap())
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", working_dir.path().to_str().unwrap())
+                .health_config(no_health_check())
+                .status(WorkerStatus::Pending)
+                .build(),
+        ))
+        .unwrap();
+
+    let mut cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    cfg.trust_remote_code = true;
+    let app_context = app_context_for_tests(cfg, Arc::new(workers));
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("m", broken_dir.path().to_str().unwrap(), None),
+            Arc::clone(&app_context),
+        ),
+    );
+
+    let err = LoadTokenizerStep
+        .execute(&mut context)
+        .await
+        .expect_err("broken template under --trust-remote-code must stay terminal")
+        .to_string();
+    server.abort();
+
+    assert!(!err.contains("remotely from worker"), "{err}");
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// #13232: a queued worker autoload job resolves live workers after acquiring
+/// the per-name loading lock, publishing the in-place replacement's source
+/// instead of the superseded registration's snapshot.
+#[tokio::test]
+async fn queued_worker_autoload_uses_live_replacement_source_under_lock() {
+    let old_dir = test_support::tokenizer_dir();
+    let new_dir = test_support::tokenizer_dir();
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31070")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", &old_source)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+
+    use tokio::sync::oneshot;
+
+    let app_context = app_context(workers);
+    let (held_tx, held_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let holder = {
+        let registry = Arc::clone(&app_context.tokenizer_registry);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test awaits the task it spawns"
+        )]
+        tokio::spawn(async move {
+            registry
+                .load("holder", "m", "/holder", || async move {
+                    held_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    Err::<Arc<dyn Tokenizer>, String>("earlier load failed".to_string())
+                })
+                .await
+        })
+    };
+    held_rx.await.unwrap();
+
+    let queued = {
+        let app_context = Arc::clone(&app_context);
+        let old_source = old_source.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test awaits the task it spawns"
+        )]
+        tokio::spawn(async move {
+            registered(&app_context, worker_request("m", &old_source, None)).await
+        })
+    };
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(app_context.worker_registry.replace(
+        &worker_id,
+        Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31070")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", &new_source)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ),
+    ));
+
+    release_tx.send(()).unwrap();
+    assert!(holder.await.unwrap().is_err());
+    let entry = queued.await.unwrap();
+    assert_eq!(entry.source, new_source);
+}
+
+/// Imported workers fall back to `router_config.chat_template` when their card
+/// names a peer-only path absent locally, while local workers preserve their
+/// card template even when absent.
+#[tokio::test]
+async fn worker_autoload_respects_imported_vs_local_chat_template_precedence() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap().to_string();
+    let templates = tempfile::tempdir().unwrap();
+    let router_tpl = templates.path().join("router.jinja");
+    std::fs::write(&router_tpl, "router: {{ messages[0]['content'] }}").unwrap();
+    let router_tpl = router_tpl.to_str().unwrap().to_string();
+
+    // Imported (mesh) worker with a peer-only missing card template falls back
+    // to router_config.chat_template; one whose card template exists locally
+    // keeps its card template over router_config.
+    let imported_workers = WorkerRegistry::new();
+    let mut spec = smg_worker::worker::WorkerSpec::new("grpc://peer-host:31080");
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.models = smg_worker::worker::WorkerModels::Single(Box::new(
+        ModelCard::new("m").with_chat_template("/peer-only/missing.jinja"),
+    ));
+    spec.labels
+        .insert("tokenizer_path".to_string(), source.clone());
+    imported_workers.on_remote_worker_state(&smg_worker::registry::RemoteWorkerState {
+        worker_id: "peer-m".to_string(),
+        model_id: "m".to_string(),
+        url: spec.url.clone(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&spec).unwrap(),
+    });
+    let mut imported_cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    imported_cfg.chat_template = Some(router_tpl.clone());
+    let imported_ctx = app_context_for_tests(imported_cfg, Arc::new(imported_workers));
+    let entry = registered(
+        &imported_ctx,
+        worker_request("m", &source, Some("/peer-only/missing.jinja".to_string())),
+    )
+    .await;
+    assert_eq!(rendered(&entry), "router: hi");
+
+    let shared_tpl = templates.path().join("shared.jinja");
+    std::fs::write(&shared_tpl, "shared: {{ messages[0]['content'] }}").unwrap();
+    let shared_tpl = shared_tpl.to_str().unwrap().to_string();
+    let imported_existing_workers = WorkerRegistry::new();
+    let mut existing_spec = smg_worker::worker::WorkerSpec::new("grpc://peer-host:31082");
+    existing_spec.connection_mode = ConnectionMode::Grpc;
+    existing_spec.models = smg_worker::worker::WorkerModels::Single(Box::new(
+        ModelCard::new("m").with_chat_template(&shared_tpl),
+    ));
+    existing_spec
+        .labels
+        .insert("tokenizer_path".to_string(), source.clone());
+    imported_existing_workers.on_remote_worker_state(&smg_worker::registry::RemoteWorkerState {
+        worker_id: "peer-m-shared".to_string(),
+        model_id: "m".to_string(),
+        url: existing_spec.url.clone(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&existing_spec).unwrap(),
+    });
+    let mut existing_cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    existing_cfg.chat_template = Some(router_tpl.clone());
+    let existing_ctx = app_context_for_tests(existing_cfg, Arc::new(imported_existing_workers));
+    let entry = registered(
+        &existing_ctx,
+        worker_request("m", &source, Some(shared_tpl)),
+    )
+    .await;
+    assert_eq!(rendered(&entry), "shared: hi");
+
+    // Local worker with a missing card template does NOT silently fall back to router_config.
+    let local_workers = WorkerRegistry::new();
+    local_workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:31081")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m").with_chat_template("/local-missing.jinja"))
+                .label("tokenizer_path", &source)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let mut local_cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    local_cfg.chat_template = Some(router_tpl);
+    let local_ctx = app_context_for_tests(local_cfg, Arc::new(local_workers));
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("m", &source, Some("/local-missing.jinja".to_string())),
+            Arc::clone(&local_ctx),
+        ),
+    );
+    assert!(
+        LoadTokenizerStep.execute(&mut context).await.is_err(),
+        "local worker card template must not silently fall back to router_config"
+    );
 }

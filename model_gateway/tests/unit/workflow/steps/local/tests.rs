@@ -25,24 +25,25 @@ async fn removing_a_models_last_worker_releases_its_tokenizer() {
             .build_unchecked(),
         Arc::new(WorkerRegistry::new()),
     );
+    let dir = tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
     for url in ["http://w1:8000", "http://w2:8000"] {
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new(url)
                 .model(ModelCard::new("m"))
-                .label("tokenizer_path", "/tok/m")
+                .label("tokenizer_path", source)
                 .connection_mode(ConnectionMode::Grpc)
                 .build(),
         );
         app_context.worker_registry.register(worker);
     }
-    let dir = tokenizer_dir();
     let mut registration = WorkflowContext::new(
         WorkflowInstanceId::new(),
         create_tokenizer_workflow_data(
             TokenizerConfigRequest {
                 id: TokenizerRegistry::generate_id(),
                 name: "m".to_string(),
-                source: dir.path().to_str().unwrap().to_string(),
+                source: source.to_string(),
                 chat_template_path: None,
                 cache_config: None,
                 fail_on_duplicate: false,
@@ -165,24 +166,25 @@ async fn a_failed_policy_cleanup_does_not_keep_the_departed_models_tokenizer() {
             .build_unchecked(),
         Arc::new(WorkerRegistry::new()),
     );
+    let dir = tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
     for url in ["http://w1:8000", "http://w2:8000"] {
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new(url)
                 .model(ModelCard::new("m"))
-                .label("tokenizer_path", "/tok/m")
+                .label("tokenizer_path", source)
                 .connection_mode(ConnectionMode::Grpc)
                 .build(),
         );
         app_context.worker_registry.register(worker);
     }
-    let dir = tokenizer_dir();
     let mut registration = WorkflowContext::new(
         WorkflowInstanceId::new(),
         create_tokenizer_workflow_data(
             TokenizerConfigRequest {
                 id: TokenizerRegistry::generate_id(),
                 name: "m".to_string(),
-                source: dir.path().to_str().unwrap().to_string(),
+                source: source.to_string(),
                 chat_template_path: None,
                 cache_config: None,
                 fail_on_duplicate: false,

@@ -601,7 +601,7 @@ fn hello_tokenizer_dir() -> tempfile::TempDir {
 
 #[tokio::test]
 async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
-    let (ctx, worker, router, tenant_meta) = router_with_a_job_queue().await;
+    let (ctx, _worker, router, tenant_meta) = router_with_a_job_queue().await;
     assert!(ctx.tokenizer_load_failures.record(
         "m",
         TokenizerLoadFailure::Failed("Workflow failed at step load_tokenizer: boom".to_string())
@@ -620,6 +620,23 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
     // The worker registers again, this time with a tokenizer to load.
     let tokenizer_dir = hello_tokenizer_dir();
     let path = tokenizer_dir.path().to_str().expect("utf-8 path");
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://worker:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .label("tokenizer_path", path)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let worker_id = ctx
+        .worker_registry
+        .get_id_by_url("grpc://worker:30000")
+        .expect("registered worker id");
+    assert!(ctx.worker_registry.replace(&worker_id, worker.clone()));
     let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", path)]);
     SubmitTokenizerJobStep
         .execute(&mut step)

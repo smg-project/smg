@@ -1296,7 +1296,9 @@ impl<G: Generation> WorkerRegistry<G> {
         self.model_has_workers(model_id)
     }
 
-    fn model_has_workers(&self, canonical_id: &str) -> bool {
+    /// Whether at least one registered worker serves `canonical_id` directly,
+    /// without resolving model aliases.
+    pub fn model_has_workers(&self, canonical_id: &str) -> bool {
         self.model_index
             .get(canonical_id)
             .is_some_and(|workers| !workers.members().is_empty())

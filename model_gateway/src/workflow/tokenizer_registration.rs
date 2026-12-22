@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
+    registry::{event::WorkerEvent, WorkerOrigin},
     worker::{EngineDial, WorkerStatus},
 };
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info, warn};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
@@ -41,8 +43,10 @@ use crate::{
             },
         },
     },
-    workflow::steps::local::ReleaseTokenizerStep,
+    workflow::steps::local::{submit_tokenizer_job::tokenizer_source, ReleaseTokenizerStep},
 };
+
+const TOKENIZER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenizerConfigRequest {
@@ -99,10 +103,13 @@ impl TokenizerLoadFailure {
     }
 }
 
+const REMOVED_SKIP_MSG: &str = "Tokenizer was removed; skipping worker autoload";
+
 #[derive(Debug, Default)]
 struct ModelLoadState {
     in_flight: u32,
     failure: Option<TokenizerLoadFailure>,
+    recheck_on_end: bool,
 }
 
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
@@ -121,9 +128,16 @@ impl TokenizerLoadFailures {
     /// Count the load and clear any failure while holding the queue slot, just before handoff.
     /// Even a job that finishes immediately must find its count.
     pub fn load_started(&self, model: &str) {
+        self.start_load(model, false);
+    }
+
+    pub(crate) fn start_load(&self, model: &str, keep_removed: bool) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
+        state.recheck_on_end &= state.in_flight > 0;
         state.in_flight += 1;
-        state.failure = None;
+        if !keep_removed || state.failure != Some(TokenizerLoadFailure::Removed) {
+            state.failure = None;
+        }
     }
 
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
@@ -134,6 +148,9 @@ impl TokenizerLoadFailures {
         };
         state.in_flight = state.in_flight.saturating_sub(1);
         let last = state.in_flight == 0;
+        if last {
+            state.recheck_on_end = false;
+        }
         drop(state);
         self.forget_if_blank(model);
         last
@@ -162,6 +179,89 @@ impl TokenizerLoadFailures {
         had
     }
 
+    pub(crate) fn clear_unserved(&self, workers: &WorkerRegistry) {
+        self.by_model
+            .retain(|model, state| state.in_flight > 0 || workers.model_has_workers(model));
+    }
+
+    pub(crate) fn mark_removed(&self, model: &str) -> bool {
+        let mut state = self.by_model.entry(model.to_string()).or_default();
+        state.recheck_on_end = false;
+        state.failure.replace(TokenizerLoadFailure::Removed) != Some(TokenizerLoadFailure::Removed)
+    }
+
+    pub(crate) fn is_removed(&self, model: &str) -> bool {
+        self.by_model
+            .get(model)
+            .is_some_and(|state| state.failure == Some(TokenizerLoadFailure::Removed))
+    }
+
+    pub(crate) fn begin_reconcile(
+        &self,
+        model: &str,
+        allow_initial: bool,
+        arm_recheck: bool,
+        has_source: bool,
+    ) -> bool {
+        let Some(mut state) = self.by_model.get_mut(model) else {
+            return allow_initial;
+        };
+        if state.in_flight > 0 {
+            if arm_recheck && state.failure != Some(TokenizerLoadFailure::Removed) {
+                state.recheck_on_end = true;
+            }
+            return false;
+        }
+        match state.failure {
+            Some(TokenizerLoadFailure::Removed) => false,
+            Some(TokenizerLoadFailure::Failed(_)) => true,
+            Some(TokenizerLoadFailure::NoSource) => has_source,
+            None => allow_initial,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn finish_load(
+        &self,
+        registry: &TokenizerRegistry,
+        workers: &WorkerRegistry,
+        model: &str,
+        result: &Result<String, String>,
+    ) -> bool {
+        let mut state = self.by_model.entry(model.to_string()).or_default();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight > 0 {
+            return false;
+        }
+        let recheck = std::mem::take(&mut state.recheck_on_end);
+        let (loaded, served) = (registry.contains(model), workers.model_has_workers(model));
+        if !loaded && served && state.failure == Some(TokenizerLoadFailure::Removed) {
+            return false;
+        }
+        let newly_failed = match result {
+            Err(error) if !loaded && served => {
+                let prev = state
+                    .failure
+                    .replace(TokenizerLoadFailure::Failed(error.clone()));
+                prev != state.failure
+            }
+            _ => {
+                state.failure = None;
+                false
+            }
+        };
+        drop(state);
+        self.forget_if_blank(model);
+        if let (false, Err(error)) = (loaded, result) {
+            if !served {
+                debug!(name = %model, error = %error, "Tokenizer load failed for a name no served model carries; nothing to record");
+            } else if newly_failed {
+                warn!(model = %model, error = %error, "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered");
+            }
+        }
+        recheck && !loaded && served
+    }
+
     /// The model's recorded failure, unless a load is in flight.
     pub fn get(&self, model: &str) -> Option<TokenizerLoadFailure> {
         self.by_model
@@ -172,7 +272,7 @@ impl TokenizerLoadFailures {
 
     fn forget_if_blank(&self, model: &str) {
         self.by_model.remove_if(model, |_, state| {
-            state.in_flight == 0 && state.failure.is_none()
+            state.in_flight == 0 && state.failure.is_none() && !state.recheck_on_end
         });
     }
 }
@@ -180,6 +280,7 @@ impl TokenizerLoadFailures {
 /// Call when a worker, operator or startup registration job ends. Success clears the failure.
 /// Record a failure only for the last load in flight of a served model without a tokenizer.
 /// A failed duplicate leaves the existing registration intact.
+/// Discards any armed recheck; internal callers use `TokenizerLoadFailures::finish_load`.
 pub fn note_tokenizer_load_outcome(
     failures: &TokenizerLoadFailures,
     registry: &TokenizerRegistry,
@@ -187,38 +288,16 @@ pub fn note_tokenizer_load_outcome(
     model: &str,
     result: &Result<String, String>,
 ) {
-    let last = failures.load_ended(model);
-    match result {
-        Ok(_) => {
-            failures.clear(model);
-        }
-        Err(_) if !last || registry.contains(model) => {}
-        Err(error) if !workers.contains_model(model) => {
-            debug!(
-                name = %model,
-                error = %error,
-                "Tokenizer load failed for a name no served model carries; nothing to record"
-            );
-        }
-        Err(error) => {
-            if failures.record(model, TokenizerLoadFailure::Failed(error.clone())) {
-                warn!(
-                    model = %model,
-                    error = %error,
-                    "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
-                );
-            }
-        }
-    }
+    let _ = failures.finish_load(registry, workers, model, result);
 }
 
-/// Record [`TokenizerLoadFailure::Removed`] for a still-served model unless a load is in flight.
+/// Record [`TokenizerLoadFailure::Removed`] for a still-served model and disarm pending rechecks.
 pub fn note_tokenizer_removed(
     failures: &TokenizerLoadFailures,
     workers: &WorkerRegistry,
     name: &str,
 ) {
-    if workers.contains_model(name) && failures.record(name, TokenizerLoadFailure::Removed) {
+    if workers.model_has_workers(name) && failures.mark_removed(name) {
         warn!(
             model = %name,
             "Tokenizer removed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
@@ -236,6 +315,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     ) -> WorkflowResult<StepResult> {
         let config = &context.data.config;
         let app_context = require_app_context(context.data.app_context.as_ref())?.clone();
+        let deadline = tokio::time::Instant::now() + TOKENIZER_LOAD_TIMEOUT;
 
         info!(
             "Loading tokenizer '{}' (id: {}) from source: {}{}",
@@ -256,41 +336,46 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
 
-        let result = app_context
-            .tokenizer_registry
-            .load(&id, &name, &source, || {
-                let source = source.clone();
-                let chat_template = chat_template.clone();
-                let cache_cfg = cache_config.clone();
-                let app_context = app_context.clone();
-                let name = name.clone();
-                let id = id.clone();
-                async move {
-                    let tokenizer = load_tokenizer(
+        let result = if for_worker {
+            match load_worker_tokenizer(&app_context, &id, &name, cache_config, deadline).await {
+                Ok(Some(outcome)) => Ok(outcome),
+                Ok(None) => return Ok(StepResult::Success),
+                Err(e) => Err(e),
+            }
+        } else {
+            app_context
+                .tokenizer_registry
+                .load(&id, &name, &source, || {
+                    load_tokenizer(
                         &app_context,
                         &id,
                         &name,
                         &source,
                         chat_template.as_deref(),
-                        cache_cfg,
+                        cache_config,
                     )
-                    .await?;
-                    // Record ownership under the per-name lock before publication so readers
-                    // can identify worker-loaded entries as soon as they appear.
-                    if for_worker {
-                        app_context.worker_loaded_tokenizers.insert(id);
-                    }
-                    Ok(tokenizer)
-                }
-            })
-            .await;
+                })
+                .await
+        };
 
         match result {
             Ok(outcome) => {
+                let loaded = for_worker && matches!(outcome, LoadOutcome::Loaded { .. });
+                if loaded && app_context.tokenizer_load_failures.is_removed(&name) {
+                    let removed = app_context.tokenizer_registry.remove_if_id(&name, &id);
+                    if removed.is_some() {
+                        app_context.multimodal_config_registry.remove(&id);
+                        app_context.worker_loaded_tokenizers.remove(&id);
+                    }
+                    return Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("load_tokenizer"),
+                        message: REMOVED_SKIP_MSG.to_string(),
+                    });
+                }
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
                 // could not release the unpublished entry.
-                if for_worker && matches!(outcome, LoadOutcome::Loaded { .. }) {
+                if loaded {
                     ReleaseTokenizerStep::release_if_unserved(&app_context, &name);
                 }
 
@@ -301,17 +386,251 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 Ok(StepResult::Success)
             }
             Err(e) => {
-                error!("Failed to load tokenizer '{}': {}", name, e);
+                let message = e.to_string();
+                if message != REMOVED_SKIP_MSG {
+                    error!("Failed to load tokenizer '{}': {}", name, message);
+                }
                 Err(WorkflowError::StepFailed {
                     step_id: StepId::new("load_tokenizer"),
-                    message: e.to_string(),
+                    message,
                 })
             }
         }
     }
 
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !matches!(
+            error,
+            WorkflowError::StepFailed { message, .. } if message == REMOVED_SKIP_MSG
+        )
+    }
+}
+
+fn trust_remote_code_for_source(app_context: &AppContext, source: &str) -> Option<bool> {
+    let config = &app_context.router_config;
+    // Only the source selected at startup may execute checkpoint code.
+    config.trust_remote_code.then(|| {
+        config
+            .tokenizer_path
+            .as_deref()
+            .or(config.model_path.as_deref())
+            == Some(source)
+    })
+}
+
+async fn load_worker_tokenizer(
+    ctx: &AppContext,
+    id: &str,
+    name: &str,
+    cache_cfg: Option<TokenizerCacheConfig>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<LoadOutcome>, llm_tokenizer::LoadError> {
+    let mut unserved = false;
+    let outcome = ctx
+        .tokenizer_registry
+        .load_with_source(id, name, || async {
+            if ctx.tokenizer_load_failures.is_removed(name) {
+                return Err(REMOVED_SKIP_MSG.to_string());
+            }
+            let mut events = ctx.worker_registry.subscribe_events();
+            let loaded = if live_grpc_workers(ctx, name).is_empty() {
+                unserved = true;
+                Err(String::new())
+            } else {
+                let stop_when_unserved = async {
+                    loop {
+                        match events.recv().await {
+                            Ok(WorkerEvent::Removed { .. } | WorkerEvent::Replaced { .. })
+                            | Err(RecvError::Lagged(_))
+                                if live_grpc_workers(ctx, name).is_empty() =>
+                            {
+                                return;
+                            }
+                            Err(RecvError::Closed) => std::future::pending::<()>().await,
+                            _ => {}
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = stop_when_unserved => { unserved = true; Err(String::new()) }
+                    res = load_for_worker(ctx, id, name, deadline) => res,
+                }
+            };
+            if ctx.tokenizer_load_failures.is_removed(name) {
+                ctx.multimodal_config_registry.remove(id);
+                return Err(REMOVED_SKIP_MSG.to_string());
+            }
+            match loaded {
+                Ok((tok, src)) if !live_grpc_workers(ctx, name).is_empty() => {
+                    ctx.worker_loaded_tokenizers.insert(id.to_owned());
+                    Ok((with_optional_cache(tok, cache_cfg), src))
+                }
+                res => {
+                    ctx.multimodal_config_registry.remove(id);
+                    unserved |= res.is_ok() || live_grpc_workers(ctx, name).is_empty();
+                    Err(res.err().unwrap_or_default())
+                }
+            }
+        })
+        .await;
+    if unserved {
+        debug!("Skipped worker tokenizer load for '{name}': no live gRPC workers remain");
+        return Ok(None);
+    }
+    outcome.map(Some)
+}
+
+pub(crate) fn live_grpc_workers(ctx: &AppContext, model_id: &str) -> Vec<(Arc<dyn Worker>, bool)> {
+    let (reg, follows) = (&ctx.worker_registry, ctx.follows_controller());
+    let mut out: Vec<_> = reg
+        .get_by_model(model_id)
+        .iter()
+        .filter_map(|entry| {
+            let id = reg.get_id_by_url(entry.url())?;
+            let w = reg.get(&id)?;
+            let canonical = w.model_id() == model_id || w.any_model(&mut |c| c.id == model_id);
+            let imported = follows || reg.origin_of(&id)? == WorkerOrigin::Mesh;
+            (canonical && w.connection_mode().uses_grpc_pipeline()).then_some((w, imported))
+        })
+        .collect();
+    out.sort_by_key(|(w, imported)| {
+        let rank = match w.status() {
+            WorkerStatus::Ready => 0u8,
+            WorkerStatus::Pending => 1,
+            WorkerStatus::NotReady => 2,
+            WorkerStatus::Draining => 3,
+            WorkerStatus::Failed => 4,
+        };
+        (rank, *imported)
+    });
+    out
+}
+
+pub(crate) fn worker_source<'a>(ctx: &'a AppContext, worker: &'a dyn Worker) -> Option<&'a str> {
+    let cfg = &ctx.router_config;
+    tokenizer_source(
+        &worker.metadata().spec.labels,
+        cfg.tokenizer_path.as_deref(),
+        cfg.model_path.as_deref(),
+    )
+}
+
+pub(crate) async fn resolve_chat_template(
+    ctx: &AppContext,
+    worker: &dyn Worker,
+    model_id: &str,
+    imported: bool,
+) -> Option<String> {
+    let card = worker
+        .models()
+        .into_iter()
+        .find(|card| card.id == model_id)
+        .and_then(|card| card.chat_template);
+    match card {
+        Some(p) if !imported || tokio::fs::try_exists(&p).await.unwrap_or(false) => Some(p),
+        card => ctx.router_config.chat_template.clone().or(card),
+    }
+}
+
+fn candidate_share(deadline: tokio::time::Instant, slots: usize) -> Option<Duration> {
+    let remaining = deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|d| !d.is_zero())?;
+    let share = remaining / u32::try_from(slots.max(1)).unwrap_or(u32::MAX);
+    Some(if share.is_zero() { remaining } else { share })
+}
+
+async fn load_for_worker(
+    ctx: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(Arc<dyn Tokenizer>, String), String> {
+    let (mut tried, mut first_err) = (HashSet::new(), None::<String>);
+    loop {
+        let live = live_grpc_workers(ctx, model_id);
+        let has_bundles = live.iter().any(|(w, _)| {
+            *w.connection_mode() == ConnectionMode::Grpc
+                && matches!(w.status(), WorkerStatus::Ready | WorkerStatus::Pending)
+        });
+        let (mut seen, mut remaining) = (HashSet::new(), Vec::new());
+        for (w, imported) in &live {
+            if let Some(src) = worker_source(ctx, w.as_ref()) {
+                let key = (
+                    src.to_owned(),
+                    resolve_chat_template(ctx, w.as_ref(), model_id, *imported).await,
+                );
+                if !tried.contains(&key) && seen.insert(key.clone()) {
+                    remaining.push(key);
+                }
+            }
+        }
+        let Some((source, tpl)) = remaining.first().cloned() else {
+            break;
+        };
+        tried.insert((source.clone(), tpl.clone()));
+
+        let Some(share) = candidate_share(deadline, remaining.len() + usize::from(has_bundles))
+        else {
+            let msg = format!("source '{source}': load budget exhausted");
+            debug!("Local tokenizer load failed for model '{model_id}' ({msg})");
+            first_err.get_or_insert(msg);
+            break;
+        };
+        let trust = trust_remote_code_for_source(ctx, &source);
+        let failure =
+            match tokio::time::timeout(share, load_from_source(&source, tpl.as_deref(), trust))
+                .await
+            {
+                Ok(Ok(tok)) => return Ok((tok, source)),
+                Ok(Err(e)) if trust.is_some() && e.is::<ChatTemplateLoadError>() => {
+                    return Err(e.to_string());
+                }
+                Ok(Err(e)) => format!("source '{source}': {e}"),
+                Err(_) => format!("source '{source}': timed out after {share:?}"),
+            };
+        debug!("Local tokenizer load failed for model '{model_id}' ({failure})");
+        first_err.get_or_insert(failure);
+    }
+
+    let (mut seen, mut suppliers) = (HashSet::new(), Vec::new());
+    for (w, imported) in live_grpc_workers(ctx, model_id) {
+        if *w.connection_mode() != ConnectionMode::Grpc
+            || !matches!(w.status(), WorkerStatus::Ready | WorkerStatus::Pending)
+        {
+            continue;
+        }
+        let tpl = resolve_chat_template(ctx, w.as_ref(), model_id, imported).await;
+        if seen.insert((tokenizer_worker_key(w.as_ref()), tpl.clone())) {
+            suppliers.push((w, tpl));
+        }
+    }
+    let local_err = match tried.len() {
+        0 => None,
+        1 => first_err,
+        n => Some(format!(
+            "{n} source(s), first failure: {}",
+            first_err.unwrap_or_default()
+        )),
+    };
+    match fetch_tokenizer_from_suppliers(ctx, tokenizer_id, model_id, suppliers, Some(deadline))
+        .await
+    {
+        Ok((tok, supplier)) => Ok((
+            tok,
+            worker_source(ctx, supplier.as_ref())
+                .unwrap_or(model_id)
+                .to_owned(),
+        )),
+        Err(worker_err) => Err(match local_err {
+            Some(err) => format!(
+                "Failed to load tokenizer locally ({err}) and remotely from worker ({worker_err})"
+            ),
+            None => format!(
+                "Failed to load tokenizer for model '{model_id}' from worker ({worker_err})"
+            ),
+        }),
     }
 }
 
@@ -326,15 +645,7 @@ async fn load_tokenizer(
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let config = &app_context.router_config;
-    // Only the source selected at startup may execute checkpoint code.
-    let trust_remote_code = config.trust_remote_code.then(|| {
-        config
-            .tokenizer_path
-            .as_deref()
-            .or(config.model_path.as_deref())
-            == Some(source)
-    });
+    let trust_remote_code = trust_remote_code_for_source(app_context, source);
     let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
         Ok(tok) => tok,
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
@@ -564,8 +875,22 @@ async fn fetch_tokenizer_from_worker(
     model_id: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id)
+        .into_iter()
+        .map(|worker| (worker, chat_template_path.map(str::to_owned)))
+        .collect();
+    fetch_tokenizer_from_suppliers(app_context, tokenizer_id, model_id, workers, None)
+        .await
+        .map(|(tok, _)| tok)
+}
 
+async fn fetch_tokenizer_from_suppliers(
+    app_context: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+    workers: Vec<(Arc<dyn Worker>, Option<String>)>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(Arc<dyn Tokenizer>, Arc<dyn Worker>), String> {
     if workers.is_empty() {
         return Err(format!(
             "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
@@ -585,7 +910,7 @@ async fn fetch_tokenizer_from_worker(
     };
     let worker_count = workers.len();
 
-    for worker in workers {
+    for (idx, (worker, chat_template_path)) in workers.into_iter().enumerate() {
         let runtime = worker.metadata().spec.runtime_type;
         info!(
             "Fetching tokenizer from worker: {} (runtime: {})",
@@ -593,7 +918,27 @@ async fn fetch_tokenizer_from_worker(
             runtime
         );
 
-        let bundle = match fetch_bundle(worker.as_ref()).await {
+        let bundle = match deadline {
+            Some(d) => match candidate_share(d, worker_count - idx) {
+                Some(s) => tokio::time::timeout(s, fetch_bundle(worker.as_ref()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(format!(
+                            "worker {} (runtime: {runtime}) timed out after {s:?}",
+                            worker.redacted_url()
+                        ))
+                    }),
+                None => {
+                    keep_first(format!(
+                        "worker {} (runtime: {runtime}) skipped: load budget exhausted",
+                        worker.redacted_url()
+                    ));
+                    break;
+                }
+            },
+            None => fetch_bundle(worker.as_ref()).await,
+        };
+        let bundle = match bundle {
             Ok(bundle) => bundle,
             Err(failure) => {
                 keep_first(failure);
@@ -606,11 +951,11 @@ async fn fetch_tokenizer_from_worker(
             tokenizer_id,
             model_id,
             bundle,
-            chat_template_path,
+            chat_template_path.as_deref(),
         )
         .await
         {
-            Ok(tokenizer) => return Ok(tokenizer),
+            Ok(tokenizer) => return Ok((tokenizer, worker)),
             Err(e) => {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
                 if !load_warned {
@@ -748,7 +1093,7 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
             max_attempts: 3,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(2)),
         })
-        .with_timeout(Duration::from_secs(300)) // 5 min for HuggingFace downloads
+        .with_timeout(TOKENIZER_LOAD_TIMEOUT) // 5 min for HuggingFace downloads
         .with_failure_action(FailureAction::FailWorkflow),
     )
 }

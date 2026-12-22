@@ -149,7 +149,7 @@ pub(crate) async fn submit_tokenizer_job(
 /// `--tokenizer-path` and `--model-path`, ignoring empty values. If loading that ID fails,
 /// the gateway may fetch a gRPC worker's bundle. For ZMQ, the gateway must be able to load
 /// the fallback ID itself as a path or Hub ID.
-fn tokenizer_source<'a>(
+pub(crate) fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,

@@ -110,15 +110,41 @@ impl TokenizerRegistry {
             return Err(LoadError::EmptySource);
         }
 
+        self.load_with_source(id, name, || async move {
+            info!("Loading tokenizer '{name}' from source: {source}");
+            let tokenizer = loader().await?;
+            Ok((tokenizer, source.to_string()))
+        })
+        .await
+    }
+
+    /// Load and register a tokenizer whose winning source is determined under the per-name lock.
+    ///
+    /// Deduplicates by `name` behind the same per-name loading lock as [`Self::load`] and publishes
+    /// the tokenizer alongside the non-empty source returned by `loader`.
+    pub async fn load_with_source<F, Fut>(
+        &self,
+        id: &str,
+        name: &str,
+        loader: F,
+    ) -> Result<LoadOutcome, LoadError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(Arc<dyn Tokenizer>, String), String>>,
+    {
+        if name.is_empty() {
+            return Err(LoadError::EmptyName);
+        }
+
         // Fast path: already loaded by name
         if let Some(existing_id) = self.name_to_id.get(name) {
-            debug!("Tokenizer already registered for name: {}", name);
+            debug!("Tokenizer already registered for name: {name}");
             return Ok(LoadOutcome::AlreadyExists {
                 id: existing_id.clone(),
             });
         }
 
-        debug!("Tokenizer cache miss for name: {}", name);
+        debug!("Tokenizer cache miss for name: {name}");
 
         let lock = self
             .loading_locks
@@ -135,21 +161,21 @@ impl TokenizerRegistry {
 
         // Re-check under the lock: another load may have published the name meanwhile
         if let Some(existing_id) = self.name_to_id.get(name) {
-            debug!("Tokenizer loaded by another thread for name: {}", name);
+            debug!("Tokenizer loaded by another thread for name: {name}");
             return Ok(LoadOutcome::AlreadyExists {
                 id: existing_id.clone(),
             });
         }
 
-        info!("Loading tokenizer '{}' from source: {}", name, source);
-        let result = loader().await;
-
-        let tokenizer = result.map_err(LoadError::LoadFailed)?;
+        let (tokenizer, source) = loader().await.map_err(LoadError::LoadFailed)?;
+        if source.is_empty() {
+            return Err(LoadError::EmptySource);
+        }
 
         let entry = TokenizerEntry {
             id: id.to_string(),
             name: name.to_string(),
-            source: source.to_string(),
+            source: source.clone(),
             tokenizer,
         };
 
@@ -157,10 +183,7 @@ impl TokenizerRegistry {
         self.tokenizers.insert(id.to_string(), entry);
         self.name_to_id.insert(name.to_string(), id.to_string());
 
-        info!(
-            "Successfully registered tokenizer '{}' with id: {}",
-            name, id
-        );
+        info!("Successfully registered tokenizer '{name}' with id: {id} from source: {source}");
 
         Ok(LoadOutcome::Loaded { id: id.to_string() })
     }
@@ -895,5 +918,80 @@ mod tests {
             "the cancelled waiter removes the entry"
         );
         assert_eq!(registry.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_load_with_source_publishes_winning_source_atomically() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let (started_tx, started_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let id1 = TokenizerRegistry::generate_id();
+        let first = {
+            let registry = registry.clone();
+            let id1 = id1.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_source(&id1, "model1", || async move {
+                        started_tx.send(()).unwrap();
+                        finish_rx.await.unwrap();
+                        Ok((
+                            Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                            "peer/winning-source".to_string(),
+                        ))
+                    })
+                    .await
+            })
+        };
+        started_rx.await.unwrap();
+
+        let id2 = TokenizerRegistry::generate_id();
+        let second = {
+            let registry = registry.clone();
+            let id2 = id2.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_source(&id2, "model1", || async {
+                        panic!("waiter should see the entry published by the first load");
+                    })
+                    .await
+            })
+        };
+        wait_for_lock_clones(&registry, "model1", 3).await;
+
+        finish_tx.send(()).unwrap();
+        assert!(first.await.unwrap().unwrap().is_newly_loaded());
+        let outcome2 = second.await.unwrap().unwrap();
+        assert!(!outcome2.is_newly_loaded());
+        assert_eq!(outcome2.id(), id1);
+
+        let entry = registry.get_by_name("model1").unwrap();
+        assert_eq!(entry.id, id1);
+        assert_eq!(entry.source, "peer/winning-source");
+        assert!(registry.loading_locks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_load_with_source_validation() {
+        let registry = TokenizerRegistry::new();
+        let id = TokenizerRegistry::generate_id();
+
+        let result = registry
+            .load_with_source(&id, "", || async {
+                panic!("loader must not run for an empty name");
+            })
+            .await;
+        assert!(matches!(result, Err(LoadError::EmptyName)));
+
+        let result = registry
+            .load_with_source(&id, "model1", || async {
+                Ok((
+                    Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                    String::new(),
+                ))
+            })
+            .await;
+        assert!(matches!(result, Err(LoadError::EmptySource)));
+        assert!(registry.is_empty());
+        assert!(registry.loading_locks.is_empty());
     }
 }
