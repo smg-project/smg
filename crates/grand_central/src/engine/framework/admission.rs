@@ -1125,6 +1125,10 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
+    /// Serializes stores of request rooms; callers hold the lock and bump the counter on every
+    /// `store_rooms` / `invalidate_rooms`. Publishers read load unlocked and store only when
+    /// `restating` and the counter are unchanged under the lock. Never call into the worker
+    /// while holding the lock: a synchronous load or readiness observer can re-enter via `judged`.
     room_lock: Option<Box<(Mutex<()>, AtomicU64)>>,
 }
 

@@ -4,7 +4,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     task::{Context, Poll, Waker},
     thread,
@@ -26,15 +26,15 @@ use smg_worker::{
 use tokio::sync::Notify;
 
 use super::{
-    load_limit, load_panics::on_worker_load, room_holding, Admitted, BandEntries, CostTerm,
-    DispatchCredit, Hold, LoadLimitRule, Part, Room, SentSettings, WorkerId, COUNT_ONLY, MODEL,
-    QUEUED,
+    at_the_panicked_sample, load_limit, load_panics::on_worker_load, room_holding, Admitted,
+    BandEntries, CostTerm, DispatchCredit, Hold, LoadLimitRule, OwnLimit, Part, Room, SentSettings,
+    WorkerId, COUNT_ONLY, MODEL, QUEUED,
 };
 use crate::{
     document::spec::QueueOrder,
     engine::{
         decision::Target,
-        framework::admission::{over_bit, BandTerms, RequestTerms, FIRST},
+        framework::admission::{at_the_in_flight_read, over_bit, BandTerms, RequestTerms, FIRST},
         records::{worker_id, DecisionClock, WorkerVerdict},
         view::Role,
     },
@@ -974,4 +974,379 @@ fn readiness_recovery_room_publish_load_panic_blocks_fifo_booking() {
         "FIFO booking succeeds after restate clears load_panicked"
     );
     load_limits.unbook(FIRST);
+}
+
+#[test]
+fn rejudged_panicked_before_sampled_after_even_turn_catches_fresh_panic_after_sweep() {
+    let run_case = |with_request_terms: bool| {
+        let url = if with_request_terms {
+            "http://panic-gap-room:8000"
+        } else {
+            "http://panic-gap-plain:8000"
+        };
+        let worker = ready_worker(url, MODEL);
+        let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let id = worker_id(&*worker);
+        let mut finite = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+        if with_request_terms {
+            finite.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+        }
+        let unbound = LoadLimitRule {
+            index: 1,
+            capacity: Some(OwnLimit::RunningWindow),
+            rest: 100,
+            ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+        };
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "batch",
+            (i32::MIN, -1),
+            vec![finite, unbound],
+            enforced_hold(),
+            [0],
+        );
+        let admitted = Arc::new(admitted);
+        let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+        let clock = Arc::new(DecisionClock::new());
+        let start = Instant::now();
+        admitted.staffed(
+            &load_limits,
+            0,
+            (&workers, &[id], None),
+            None,
+            &clock,
+            start,
+        );
+        assert!(load_limits.open());
+        let member = admitted
+            .member_of(&load_limits, 0, (id, 0))
+            .expect("member");
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_load = Arc::clone(&phase);
+        let hook = on_worker_load(move |_| match phase_load.load(SeqCst) {
+            0 => {
+                phase_load.store(1, SeqCst);
+                panic_any("initial load panic");
+            }
+            2 => {
+                phase_load.store(3, SeqCst);
+            }
+            3 => {
+                phase_load.store(4, SeqCst);
+                panic_any("fresh running-window panic after sweep cleared latch");
+            }
+            _ => {}
+        });
+
+        if !with_request_terms {
+            let _ = member.load.in_flight();
+            assert!(member.load.load_panicked.load(SeqCst));
+            assert_eq!(member.load.over.load(SeqCst), 0);
+        }
+
+        let admitted_cb = Arc::clone(&admitted);
+        let clock_cb = Arc::clone(&clock);
+        let member_cb = Arc::clone(&member);
+        let phase_cb = Arc::clone(&phase);
+        at_the_panicked_sample(move || {
+            let _ = admitted_cb.swept(&clock_cb, start + Duration::from_secs(1));
+            assert!(
+                !member_cb.load.load_panicked.load(SeqCst),
+                "sweep must clear load_panicked before rule reads"
+            );
+            phase_cb.store(2, SeqCst);
+        });
+
+        if with_request_terms {
+            let _ = member.publish_request_room();
+        } else {
+            let _ = member.rejudged();
+        }
+        drop(hook);
+
+        assert_eq!(
+            phase.load(SeqCst),
+            4,
+            "finite rule must succeed and unbound rule panic after sweep cleared latch"
+        );
+        assert!(
+            member.load.load_panicked.load(SeqCst),
+            "fresh running-window panic must latch load_panicked"
+        );
+        assert_ne!(
+            member.load.over.load(SeqCst) & over_bit(0, 0),
+            0,
+            "finite candidate.in_flight rule must be marked overloaded after fresh panic"
+        );
+        assert!(
+            !load_limits.open(),
+            "LoadLimits must close after fresh panic following sweep clear"
+        );
+        assert!(
+            !load_limits.book(Part::default(), FIRST),
+            "FIFO booking must not grant a turn after fresh panic following sweep clear"
+        );
+
+        let _ = admitted.swept(&clock, start + Duration::from_secs(2));
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!(load_limits.open());
+    };
+
+    run_case(true);
+    run_case(false);
+}
+
+#[test]
+fn rejudged_room_only_retry_preserves_observed_reopen_below_ceiling() {
+    let worker = ready_worker("http://reopen-retry-0:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let id = worker_id(&*worker);
+    let mut rule = LoadLimitRule {
+        reopen: 50,
+        ..load_limit(&[(CostTerm::InFlight, 100.0)], 300.0, None)
+    };
+    rule.request_terms = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&workers, &[id], None),
+        None,
+        &clock,
+        start,
+    );
+    assert!(load_limits.open());
+    let member = admitted
+        .member_of(&load_limits, 0, (id, 0))
+        .expect("member");
+
+    let g1 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    let g2 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    let g3 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    assert!(!load_limits.open());
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+
+    drop(g3);
+    assert!(
+        !load_limits.open(),
+        "load 2 stays above 50% reopen mark 1.5"
+    );
+
+    let raced = Arc::new(Mutex::new(None));
+    let raced_cb = Arc::clone(&raced);
+    let worker_cb = Arc::clone(&worker);
+    at_the_in_flight_read(move || {
+        *raced_cb.lock().expect("raced slot") = Some(WorkerLoadGuard::with_key(worker_cb, None));
+    });
+    drop(g2);
+
+    assert!(
+        raced.lock().expect("raced slot").is_some(),
+        "in-flight read hook must race an increment from 1 to 2"
+    );
+    assert!(
+        load_limits.open(),
+        "room-only retry must preserve observed reopen while live load stays below ceiling"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "standing overload mark must clear when live load 2 stays below ceiling 3"
+    );
+    assert!(
+        load_limits.book(Part::default(), FIRST),
+        "FIFO booking must succeed after room-only retry below ceiling"
+    );
+    load_limits.unbook(FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(150, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "published request room must reflect raced load 2 (100-token room)"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(50, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "50-token prompt fits remaining 100-token room at load 2"
+    );
+
+    *raced.lock().expect("raced slot") = None;
+    drop(g1);
+    assert!(load_limits.open());
+
+    let g1 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    let g2 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    let g3 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    assert!(!load_limits.open());
+    drop(g3);
+    assert!(!load_limits.open());
+
+    let raced_pair = Arc::new(Mutex::new(Vec::new()));
+    let raced_pair_cb = Arc::clone(&raced_pair);
+    let worker_cb = Arc::clone(&worker);
+    at_the_in_flight_read(move || {
+        let mut guards = raced_pair_cb.lock().expect("raced pair");
+        guards.push(WorkerLoadGuard::with_key(Arc::clone(&worker_cb), None));
+        guards.push(WorkerLoadGuard::with_key(worker_cb, None));
+    });
+    drop(g2);
+
+    assert_eq!(raced_pair.lock().expect("raced pair").len(), 2);
+    assert!(
+        !load_limits.open(),
+        "room-only retry must not reopen when live load re-reached ceiling"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "standing overload mark must remain set at ceiling"
+    );
+    assert!(
+        !load_limits.book(Part::default(), FIRST),
+        "FIFO booking must remain blocked when live load re-reached ceiling"
+    );
+
+    raced_pair.lock().expect("raced pair").clear();
+    drop(g1);
+    assert!(load_limits.open());
+}
+
+#[test]
+fn publish_request_room_seq_check_prevents_stale_room_overwrite() {
+    let worker = ready_worker("http://room-seq-publish:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let id = worker_id(&*worker);
+    let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+    rule.request_terms = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&workers, &[id], None),
+        None,
+        &clock,
+        start,
+    );
+    let since = admitted
+        .member_of(&load_limits, 0, (id, 0))
+        .expect("member");
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "load 0 initially publishes 1000-token room"
+    );
+
+    let held = Arc::new(Mutex::new(None));
+    let held_cb = Arc::clone(&held);
+    let worker_cb = Arc::clone(&worker);
+    at_the_in_flight_read(move || {
+        *held_cb.lock().expect("held guard") = Some(WorkerLoadGuard::with_key(worker_cb, None));
+    });
+    let _ = since.publish_request_room();
+    assert!(held.lock().expect("held guard").is_some());
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "publish_request_room must not overwrite newer 900-token room with stale 1000-token room"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(850, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "850-token prompt fits published 900-token room after publish_request_room retry"
+    );
+    *held.lock().expect("held guard") = None;
+}
+
+#[test]
+fn rejudged_step_seq_check_prevents_stale_room_overwrite() {
+    let worker = ready_worker("http://room-seq-rejudged:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let id = worker_id(&*worker);
+    let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+    rule.request_terms = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&workers, &[id], None),
+        None,
+        &clock,
+        start,
+    );
+    let since = admitted
+        .member_of(&load_limits, 0, (id, 0))
+        .expect("member");
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "load 0 initially publishes 1000-token room"
+    );
+
+    let held = Arc::new(Mutex::new(None));
+    let held_cb = Arc::clone(&held);
+    let worker_cb = Arc::clone(&worker);
+    at_the_in_flight_read(move || {
+        *held_cb.lock().expect("held guard") = Some(WorkerLoadGuard::with_key(worker_cb, None));
+    });
+    let _ = since.rejudged();
+    assert!(held.lock().expect("held guard").is_some());
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "rejudged_step must not overwrite newer 900-token room with stale 1000-token room"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(850, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "850-token prompt fits published 900-token room after rejudged_step retry"
+    );
+    *held.lock().expect("held guard") = None;
 }

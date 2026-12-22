@@ -731,6 +731,7 @@ impl Since {
         false
     }
 
+    /// Callers must hold `room_lock` and bump its sequence counter after storing.
     pub(super) fn store_rooms(&self, rooms: &Rooms) -> bool {
         let mut up = false;
         for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
@@ -1018,10 +1019,10 @@ impl Since {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let room_lock = self.load.room_lock.as_deref();
+        let mut observed_cleared = 0u64;
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
-            let panicked_before = self.load.load_panicked.load(SeqCst);
             let room_gen = room_lock.map(|(_, seq)| seq.load(SeqCst));
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
@@ -1040,8 +1041,12 @@ impl Since {
                         deferred: true,
                     };
                 }
+                observed_cleared = 0;
                 continue;
             }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
+            #[cfg(test)]
+            super::tests::run_the_panicked_sample_step();
             let was = self.load.over.load(SeqCst);
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
@@ -1073,7 +1078,7 @@ impl Since {
                         continue;
                     }
                     let bit = over_bit(at, level);
-                    let overloaded = if was & bit != 0 {
+                    let overloaded = if (was & !observed_cleared) & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
                         load_limits.reaches(over, held, added)
@@ -1086,14 +1091,21 @@ impl Since {
                 }
             }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                observed_cleared = 0;
                 continue;
             }
             let room_guard = room_lock.map(|(l, _)| l.lock());
-            if self.load.restating.load(SeqCst) != turn
-                || room_lock.is_some_and(|(_, seq)| Some(seq.load(SeqCst)) != room_gen)
-            {
-                // A restate or concurrent room publication ran inside the reads: judge again.
+            if self.load.restating.load(SeqCst) != turn {
+                // A restate ran inside the reads: judge again from scratch.
                 drop(room_guard);
+                observed_cleared = 0;
+                continue;
+            }
+            if room_lock.is_some_and(|(_, seq)| Some(seq.load(SeqCst)) != room_gen) {
+                // A concurrent or synchronous readiness callback (via `judged`) published rooms
+                // during the reads: preserve clears observed in this turn and recheck ceiling.
+                drop(room_guard);
+                observed_cleared = was & !next;
                 continue;
             }
             if let Some((_, seq)) = room_lock {
@@ -1109,6 +1121,7 @@ impl Since {
                 if self.load.load_panicked.load(SeqCst) {
                     let now = self.load.over.load(SeqCst);
                     if now != was {
+                        observed_cleared = 0;
                         continue;
                     }
                 }
@@ -1150,7 +1163,10 @@ impl Since {
                         deferred: false,
                     };
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    observed_cleared = 0;
+                    continue;
+                }
             }
         }
     }
