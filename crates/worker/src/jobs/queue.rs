@@ -204,26 +204,33 @@ impl LiveGuard {
         self.claims.live_removals.insert(self.url.clone(), Some(id));
     }
 
-    fn remove_locked(claims: &Claims, url: &str, kind: LiveKind) {
+    fn remove_locked(claims: &Claims, url: &str, kind: LiveKind) -> bool {
         match kind {
-            LiveKind::Removal(val) => {
-                claims.live_removals.remove_if(url, |_, v| *v == val);
-            }
+            LiveKind::Removal(val) => claims
+                .live_removals
+                .remove_if(url, |_, v| *v == val)
+                .is_some(),
             LiveKind::Reg(id) => {
+                let mut removed = false;
                 if let Entry::Occupied(mut regs) = claims.live_regs.entry(url.to_string()) {
+                    let before = regs.get().len();
                     regs.get_mut().retain(|(p, _)| *p != id);
+                    removed = regs.get().len() < before;
                     if regs.get().is_empty() {
                         regs.remove();
                     }
                 }
+                removed
             }
         }
     }
 
-    fn release_locked(&mut self) {
+    fn release_locked(&mut self) -> bool {
         if self.active {
             self.active = false;
-            Self::remove_locked(&self.claims, &self.url, self.kind);
+            Self::remove_locked(&self.claims, &self.url, self.kind)
+        } else {
+            false
         }
     }
 }
@@ -407,43 +414,46 @@ impl<H: JobHost> Drop for StatusClaim<H> {
         if self.held {
             return;
         }
-        let entry = self.status_map.entry(self.url.clone());
-        if let Some(mut live) = self.live.take() {
-            live.release_locked();
-        }
-        if let Entry::Occupied(mut entry) = entry {
-            if let Entry::Occupied(mut slot) = self.status_claims.slots.entry(self.url.clone()) {
-                if slot.get().id == self.claim_id && entry.get().job_type == self.job_type {
-                    if let Some((prev_id, prev)) = slot.get_mut().displaced.pop() {
-                        slot.get_mut().id = prev_id;
-                        entry.insert(prev);
-                        return;
+        {
+            let entry = self.status_map.entry(self.url.clone());
+            if let Some(mut live) = self.live.take() {
+                live.release_locked();
+            }
+            if let Entry::Occupied(mut entry) = entry {
+                if let Entry::Occupied(mut slot) = self.status_claims.slots.entry(self.url.clone())
+                {
+                    if slot.get().id == self.claim_id && entry.get().job_type == self.job_type {
+                        if let Some((prev_id, prev)) = slot.get_mut().displaced.pop() {
+                            slot.get_mut().id = prev_id;
+                            entry.insert(prev);
+                            return;
+                        }
+                        slot.remove();
+                        if let Some((reg_id, reg_status)) =
+                            self.status_claims.latest_restorable_reg(&self.url)
+                        {
+                            self.status_claims.slots.insert(
+                                self.url.clone(),
+                                ClaimSlot {
+                                    id: reg_id,
+                                    displaced: Vec::new(),
+                                },
+                            );
+                            entry.insert(reg_status);
+                            return;
+                        }
+                        entry.remove();
+                    } else {
+                        slot.get_mut()
+                            .displaced
+                            .retain(|(id, _)| *id != self.claim_id);
+                        if is_in_flight(entry.get()) {
+                            return;
+                        }
                     }
-                    slot.remove();
-                    if let Some((reg_id, reg_status)) =
-                        self.status_claims.latest_restorable_reg(&self.url)
-                    {
-                        self.status_claims.slots.insert(
-                            self.url.clone(),
-                            ClaimSlot {
-                                id: reg_id,
-                                displaced: Vec::new(),
-                            },
-                        );
-                        entry.insert(reg_status);
-                        return;
-                    }
-                    entry.remove();
-                } else {
-                    slot.get_mut()
-                        .displaced
-                        .retain(|(id, _)| *id != self.claim_id);
-                    if is_in_flight(entry.get()) {
-                        return;
-                    }
+                } else if is_in_flight(entry.get()) {
+                    return;
                 }
-            } else if is_in_flight(entry.get()) {
-                return;
             }
         }
         if !self.refused {
@@ -1090,6 +1100,16 @@ impl<H: JobHost> JobQueue<H> {
             || self.status_claims.has_live_reg(url)
     }
 
+    /// Returns whether a registration for the key is pending or executing.
+    pub fn has_registration_in_flight(&self, url: &str) -> bool {
+        let entry = self.status_map.entry(url.to_string());
+        matches!(
+            &entry,
+            Entry::Occupied(e)
+                if e.get().job_type == H::Job::REGISTRATION_TYPE && is_in_flight(e.get())
+        ) || self.status_claims.has_live_reg(url)
+    }
+
     /// Gets the host if it is still alive.
     pub fn host(&self) -> Option<Arc<H>> {
         self.host.upgrade()
@@ -1395,13 +1415,15 @@ impl<H: JobHost> JobQueue<H> {
             }
         }
         let is_removal = live.as_ref().is_some_and(LiveGuard::is_removal);
+        let mut superseded = false;
         if let Some(mut g) = live.take() {
-            g.release_locked();
+            let released = g.release_locked();
             if let Some((c, id)) = claim {
                 if is_removal {
                     c.retire_regs_through(url, id);
-                } else {
+                } else if released {
                     c.supersede_older_regs(url, id);
+                    superseded = true;
                 }
             }
         }
@@ -1421,6 +1443,12 @@ impl<H: JobHost> JobQueue<H> {
                             }
                             _ if is_removal => {
                                 s.displaced.retain(|(p, _)| *p > id);
+                            }
+                            _ if superseded => {
+                                s.displaced.retain(|(p, st)| {
+                                    *p != id
+                                        && (*p > id || st.job_type != H::Job::REGISTRATION_TYPE)
+                                });
                             }
                             _ => {
                                 s.displaced.retain(|(p, _)| *p != id);

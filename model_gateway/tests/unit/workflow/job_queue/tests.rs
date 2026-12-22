@@ -3815,3 +3815,104 @@ async fn a_registration_cleanup_reports_behind_when_a_health_removal_wins_the_sl
         &HashMap::from([("worker-id".to_string(), Some(1u64))])
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn delete_stops_pending_data_parallel_post_hidden_by_failed_startup_upsert() {
+    use smg_worker::workflow::{find_workers_by_url, single_attempt};
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepResult, WorkflowContext,
+        WorkflowDefinition,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::data::WorkerWorkflowData,
+    };
+
+    let context = create_test_app_context();
+    let url = "http://dp-post-hidden:8000";
+
+    let reg_registry = Arc::clone(&context.worker_registry);
+    let register_step = FunctionStep::new(move |_: &mut WorkflowContext<WorkerWorkflowData>| {
+        let registry = Arc::clone(&reg_registry);
+        Box::pin(async move {
+            for rank in 0..2 {
+                let worker = Arc::new(BasicWorkerBuilder::new(url).dp_config(rank, 2).build());
+                registry.register(worker).expect("dp rank worker registers");
+            }
+            Ok(StepResult::Success)
+        })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test dp post registration").add_step(
+                StepDefinition::new("register", "Register DP ranks", Arc::new(register_step))
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow),
+            ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    // Pause accepted jobs before workflow state is saved so we can record a failed startup upsert
+    // status over the live POST before DELETE arrives.
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 0,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let post = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("data-parallel POST accepted");
+
+    QueueTest::record_job_completion(
+        Job::REGISTRATION_TYPE,
+        url,
+        Duration::ZERO,
+        &Err("startup upsert failed".to_string()),
+        QueueTest::state(&queue).status_map,
+    );
+    assert_eq!(
+        queue.get_status(url).as_ref().map(|s| s.status.as_str()),
+        Some("failed")
+    );
+    assert!(
+        add_worker_in_flight(&queue, url),
+        "live POST hidden behind failed startup upsert must still be detected by add_worker_in_flight"
+    );
+
+    context
+        .worker_service
+        .delete_worker(post.worker_id.as_str())
+        .await
+        .expect("DELETE succeeds");
+
+    QueueTest::state(&queue).concurrency_limit.add_permits(4);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.job_in_flight(url) || QueueTest::kept_for(&queue, url) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("queued POST and any deferred removal finish");
+
+    assert!(
+        find_workers_by_url(&context.worker_registry, url).is_empty(),
+        "DELETE must stop pending data-parallel POST hidden by a failed startup upsert"
+    );
+    assert!(
+        context
+            .worker_registry
+            .get_id_by_url_or_reservation(url)
+            .is_none(),
+        "cancelled POST must release its base ID reservation"
+    );
+}

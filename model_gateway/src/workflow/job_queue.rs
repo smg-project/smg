@@ -295,10 +295,7 @@ pub(crate) async fn cancel_registration(
 }
 
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
-    queue.get_status(url).is_some_and(|status| {
-        status.job_type == Job::REGISTRATION_TYPE
-            && matches!(status.status.as_str(), "pending" | "processing")
-    })
+    queue.has_registration_in_flight(url)
 }
 
 fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
