@@ -2247,7 +2247,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
-                    has_pushed = file.is_some();
+                    let before_count = load.dp_rank_count;
+                    let before_unverified = load.dp_rank_count_unverified;
                     match file.as_deref_mut() {
                         Some(file) => {
                             merged = self.lay_polled(
@@ -2284,6 +2285,10 @@ impl<G: Generation> WorkerMonitor<G> {
                                 file.exclude_superseded_remap_ranks(load, Some((version, asked)));
                             }
                         }
+                        has_pushed = file.is_some()
+                            && (merged.pushed > 0
+                                || load.dp_rank_count != before_count
+                                || load.dp_rank_count_unverified != before_unverified);
                     }
                 }
             }
@@ -13886,6 +13891,11 @@ mod native_loads_tests {
             t1,
             None,
         );
+        let mixed_pub = mon
+            .load_snapshot()
+            .sample_for(&w_inherit)
+            .expect("mixed report published")
+            .publication;
         w_inherit.set_status(WorkerStatus::NotReady);
         mon.evict_worker_loads(&w_inherit);
         w_inherit.set_status(WorkerStatus::Ready);
@@ -13898,17 +13908,31 @@ mod native_loads_tests {
             t3,
             None,
         );
-        assert_eq!(
-            mon.load_snapshot()
+        let inherited_pub = {
+            let snap = mon.load_snapshot();
+            let inherited = snap
                 .sample_for(&w_inherit)
-                .and_then(|s| s.running_window),
-            Some(256)
-        );
+                .expect("first 3/4 poll must publish");
+            assert!(
+                inherited.publication > mixed_pub,
+                "first 3/4 poll must produce a new publication"
+            );
+            assert_eq!(inherited.load.loads.len(), 3);
+            assert_eq!(inherited.running_window, Some(256));
+            inherited.publication
+        };
         mon.retire_pushed_loads(&w_inherit);
-        assert!(
-            mon.load_snapshot().sample_for(&w_inherit).is_none(),
-            "retirement must also withdraw a partial poll that inherited a mixed report's window"
-        );
+        let retired_pub = {
+            let snap = mon.load_snapshot();
+            assert!(
+                snap.sample_for(&w_inherit).is_none(),
+                "retirement must also withdraw a partial poll that inherited a mixed report's window"
+            );
+            snap.update_for(&w_inherit)
+                .expect("retirement must publish a withdrawal")
+                .publication()
+        };
+        assert!(retired_pub > inherited_pub);
         let _ = publish_poll_under(
             &mon,
             &w_inherit,
@@ -13916,12 +13940,198 @@ mod native_loads_tests {
             t4,
             None,
         );
-        assert_eq!(
-            mon.load_snapshot()
+        {
+            let snap = mon.load_snapshot();
+            let fresh = snap
                 .sample_for(&w_inherit)
-                .and_then(|s| s.running_window),
+                .expect("post-retirement 3/4 poll must publish");
+            assert!(
+                fresh.publication > retired_pub,
+                "post-retirement 3/4 poll must produce a new publication"
+            );
+            assert_eq!(fresh.load.loads.len(), 3);
+            assert_eq!(
+                fresh.running_window, None,
+                "fresh 3/4 poll after retiring an inherited partial poll must not carry 256"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retire_pushed_loads_after_eviction_keeps_complete_poll_with_no_pushed_data() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(3);
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+
+        let w = reg_worker(&reg, "grpc://retire-empty-file-poll.invalid:50051", vllm);
+        mon.apply_pushed_load(&w, 0, &masked_record(10, 64, Some(1), Some(0b0001)), t0);
+        mon.flush_pushed();
+
+        let _ = publish_poll_under(&mon, &w, dp_poll(0, &[], 0), t1, None);
+        assert!(!mon.has_receipt(w.url(), 0));
+        assert!(mon.pushed_reports.lock().contains_key(w.url()));
+
+        let _ = publish_poll_under(&mon, &w, polled_with_load(1, &[1], 10, 64, 1000), t2, None);
+        let poll_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap
+                .sample_for(&w)
+                .expect("complete poll after empty answer must publish");
+            assert_eq!(rank_ids_of(sample.load), [1]);
+            assert_eq!(sample.load.source, LoadReportSource::Poll);
+            assert_eq!(sample.running_window, Some(64));
+            sample.publication
+        };
+
+        w.set_status(WorkerStatus::NotReady);
+        mon.evict_worker_loads(&w);
+        w.set_status(WorkerStatus::Ready);
+        mon.flush_pending_evictions();
+        mon.retire_pushed_loads(&w);
+
+        let snap = mon.load_snapshot();
+        let kept = snap
+            .sample_for(&w)
+            .expect("retiring after eviction must keep a complete poll with no pushed data");
+        assert_eq!(kept.publication, poll_pub);
+        assert_eq!(rank_ids_of(kept.load), [1]);
+        assert_eq!(kept.running_window, Some(64));
+
+        let w_meta = reg_worker(&reg, "grpc://retire-pushed-meta-poll.invalid:50051", vllm);
+        mon.apply_pushed_load(&w_meta, 0, &masked_record(10, 64, Some(4), None), t0);
+        mon.flush_pushed();
+
+        let _ = publish_poll_under(
+            &mon,
+            &w_meta,
+            polled_with_load(2, &[0, 1], 10, 48, 0),
+            t1,
             None,
-            "fresh 3/4 poll after retiring an inherited partial poll must not carry 256"
+        );
+        {
+            let snap = mon.load_snapshot();
+            let floored = snap
+                .sample_for(&w_meta)
+                .expect("floored incomplete poll must publish");
+            assert_eq!(floored.load.source, LoadReportSource::Poll);
+            assert_eq!(floored.load.loads.len(), 2);
+            assert_eq!(floored.load.dp_rank_count, 4);
+            assert!(floored.load.dp_rank_count_unverified);
+            assert_eq!(floored.running_window, None);
+        }
+
+        w_meta.set_status(WorkerStatus::NotReady);
+        mon.evict_worker_loads(&w_meta);
+        w_meta.set_status(WorkerStatus::Ready);
+        mon.flush_pending_evictions();
+        mon.retire_pushed_loads(&w_meta);
+
+        assert!(
+            mon.load_snapshot().sample_for(&w_meta).is_none(),
+            "retiring after eviction must still withdraw a poll whose rank-count metadata came from pushed state"
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_pushed_loads_after_eviction_keeps_polled_window_inherited_through_partial_push()
+    {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let make_poll = |count, ranks: &[i32], running, window, unverified| {
+            let mut poll = polled_with_load(count, ranks, running, window, 1000);
+            poll.dp_rank_count_unverified = unverified;
+            poll
+        };
+
+        let w = reg_worker(&reg, "grpc://retire-polled-window.invalid:50051", vllm);
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            make_poll(4, &[0, 1, 2, 3], 10, 48, false),
+            t0,
+            None,
+        );
+        let polled_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap.sample_for(&w).expect("complete 4/4 poll must publish");
+            assert_eq!(sample.load.source, LoadReportSource::Poll);
+            assert_eq!(sample.load.loads.len(), 4);
+            assert_eq!(sample.running_window, Some(192));
+            sample.publication
+        };
+
+        mon.apply_pushed_load(&w, 0, &masked_record(10, 48, None, None), t1);
+        mon.flush_pushed();
+        let push_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap.sample_for(&w).expect("1/4 push must publish");
+            assert!(sample.publication > polled_pub);
+            assert_eq!(sample.load.source, LoadReportSource::Events);
+            assert_eq!(sample.load.loads.len(), 1);
+            assert_eq!(sample.load.dp_rank_count, 4);
+            assert_eq!(sample.running_window, Some(192));
+            sample.publication
+        };
+
+        w.set_status(WorkerStatus::NotReady);
+        mon.evict_worker_loads(&w);
+        w.set_status(WorkerStatus::Ready);
+        mon.flush_pending_evictions();
+
+        let _ = publish_poll_under(&mon, &w, make_poll(4, &[0, 1, 2], 10, 48, true), t2, None);
+        let partial_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap.sample_for(&w).expect("fresh 3/4 poll must publish");
+            assert!(sample.publication > push_pub);
+            assert_eq!(sample.load.source, LoadReportSource::Poll);
+            assert_eq!(sample.load.loads.len(), 3);
+            assert_eq!(sample.running_window, Some(192));
+            sample.publication
+        };
+
+        mon.retire_pushed_loads(&w);
+        let snap = mon.load_snapshot();
+        let kept = snap.sample_for(&w).expect(
+            "retiring after eviction must keep a 3/4 poll that inherited only a pure-polled window",
+        );
+        assert_eq!(kept.publication, partial_pub);
+        assert_eq!(kept.load.loads.len(), 3);
+        assert_eq!(kept.running_window, Some(192));
+
+        let w_push = reg_worker(
+            &reg,
+            "grpc://retire-partial-push-itself.invalid:50051",
+            vllm,
+        );
+        let _ = publish_poll_under(
+            &mon,
+            &w_push,
+            make_poll(4, &[0, 1, 2, 3], 10, 48, false),
+            t0,
+            None,
+        );
+        mon.apply_pushed_load(&w_push, 0, &masked_record(10, 48, None, None), t1);
+        mon.flush_pushed();
+        w_push.set_status(WorkerStatus::NotReady);
+        mon.evict_worker_loads(&w_push);
+        w_push.set_status(WorkerStatus::Ready);
+        mon.flush_pending_evictions();
+
+        mon.retire_pushed_loads(&w_push);
+        assert!(
+            mon.load_snapshot().sample_for(&w_push).is_none(),
+            "retiring after eviction must still withdraw the 1/4 push itself even when its retained window came from polling"
         );
     }
 }

@@ -87,6 +87,7 @@ impl LoadOutcome {
             }
             sample.window_transient = true;
             sample.retained_window = None;
+            sample.retained_window_pushed = false;
         }
         self
     }
@@ -94,6 +95,7 @@ impl LoadOutcome {
     pub(super) fn with_pushed(mut self) -> Self {
         if let Self::Report(sample) = &mut self {
             sample.has_pushed = true;
+            sample.retained_window_pushed = sample.retained_window.is_some();
         }
         self
     }
@@ -227,8 +229,14 @@ pub(super) struct Reading {
     running_window: Option<u32>,
     /// The window later reports inherit; a remap union keeps the one from before it.
     retained_window: Option<u32>,
+    /// True when `retained_window` came from a pushed report or pushed-affected poll; only this
+    /// flag propagates through `inherit_window` (`false` when `retained_window` is `None`).
+    retained_window_pushed: bool,
     window_incomplete: bool,
     window_transient: bool,
+    /// True when this sample carries pushed stream data: an `Events` report, a poll affected by
+    /// its pushed file's rows or metadata, or a report that inherited a pushed `retained_window`.
+    /// `retire_pushed_loads_if` withdraws such a sample even after eviction removes the file.
     has_pushed: bool,
     state: SampleState,
     busy: bool,
@@ -271,6 +279,7 @@ impl Reading {
             local_at_sample: None,
             running_window,
             retained_window: running_window,
+            retained_window_pushed: running_window.is_some() && has_pushed,
             window_incomplete,
             window_transient: false,
             has_pushed,
@@ -357,16 +366,22 @@ impl Reading {
         self.measure_decode_with_models(worker, counts, Arc::from(models));
     }
 
-    fn inherit_window(&mut self, earlier: Option<u32>) -> bool {
+    fn retained_window_origin(&self) -> Option<(u32, bool)> {
+        self.retained_window
+            .map(|window| (window, self.retained_window_pushed))
+    }
+
+    fn inherit_window(&mut self, earlier: Option<(u32, bool)>) {
+        let (window, pushed) = earlier.map_or((None, false), |(w, p)| (Some(w), p));
         if self.window_incomplete {
-            self.running_window = earlier;
-            self.retained_window = earlier;
-            earlier.is_some()
+            self.running_window = window;
+            self.retained_window = window;
+            self.retained_window_pushed = pushed;
+            self.has_pushed |= pushed;
         } else if self.window_transient {
-            self.retained_window = earlier;
-            earlier.is_some()
-        } else {
-            false
+            self.retained_window = window;
+            self.retained_window_pushed = pushed;
+            self.has_pushed |= pushed;
         }
     }
 
@@ -1112,11 +1127,11 @@ impl LoadSnapshot {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    fn prior_window(&self, url: &str) -> Option<u32> {
+    fn prior_window(&self, url: &str) -> Option<(u32, bool)> {
         self.entries
             .get(url)
             .and_then(|entry| entry.sample.as_ref())
-            .and_then(|sample| sample.retained_window)
+            .and_then(Reading::retained_window_origin)
     }
 
     /// A test snapshot of `loads` with no worker behind any report, so `sample_for` matches by URL.
@@ -1500,9 +1515,7 @@ impl<G: Generation> LoadState<G> {
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
-                        if report.inherit_window(earlier.retained_window) {
-                            report.has_pushed |= earlier.has_pushed;
-                        }
+                        report.inherit_window(earlier.retained_window_origin());
                     }
                     if let Some(models) = registered_models {
                         report.measure_decode_with_models(
