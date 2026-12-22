@@ -3716,7 +3716,7 @@ mod layout_tests {
 
     #[test]
     fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
-        use crate::pixel_convert::twin14_probe;
+        use crate::pixel_convert::{patch_grid_probe, twin14_probe};
 
         let p14 = QwenVLProcessorBase::new(QwenVLConfig {
             patch_size: 14,
@@ -3760,34 +3760,13 @@ mod layout_tests {
             assert_eq!(want.len(), len);
             let (calls, band_calls_delta, dirty) = on_caller(|| {
                 let before = twin14_probe::count();
-                let before_band = {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        use crate::pixel_convert::avx2::patch_grid_calls;
-                        patch_grid_calls()
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        0
-                    }
-                };
+                let before_band = patch_grid_probe::count();
                 let mut dirty = vec![0xA5u8; len];
                 p14.patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut dirty, &writer)
                     .unwrap();
-                let after_band = {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        use crate::pixel_convert::avx2::patch_grid_calls;
-                        patch_grid_calls()
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        0
-                    }
-                };
                 (
                     twin14_probe::count() - before,
-                    after_band - before_band,
+                    patch_grid_probe::count() - before_band,
                     dirty,
                 )
             });
@@ -3809,6 +3788,8 @@ mod layout_tests {
 
     #[test]
     fn bf16_qwen_band_writer_dispatches_for_patch_14_and_16_and_falls_back_otherwise() {
+        use crate::pixel_convert::patch_grid_probe;
+
         let can_dispatch = {
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
             {
@@ -3817,17 +3798,6 @@ mod layout_tests {
             #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
             {
                 false
-            }
-        };
-        let band_calls = || -> usize {
-            #[cfg(target_arch = "x86_64")]
-            {
-                use crate::pixel_convert::avx2::patch_grid_calls;
-                patch_grid_calls()
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                0
             }
         };
 
@@ -3932,7 +3902,7 @@ mod layout_tests {
                 .encoder_input
                 .write_as(dtype);
             let (calls, got) = on_caller(|| {
-                let before = band_calls();
+                let before = patch_grid_probe::count();
                 let res = proc.preprocess_wire(&[&img], dtype);
                 assert!(res.is_some(), "{label}: preprocess_wire returned None");
                 let inputs = res.unwrap().unwrap();
@@ -3941,7 +3911,7 @@ mod layout_tests {
                     "{label}: expected EncoderInput::Wire"
                 );
                 let out = inputs.encoder_input.into_bytes_as(dtype).unwrap();
-                (band_calls() - before, out)
+                (patch_grid_probe::count() - before, out)
             });
             assert_eq!(got, want, "{label}: wire bytes mismatch");
             assert_eq!(
@@ -3955,9 +3925,9 @@ mod layout_tests {
         let u8_proc = make_proc(16, 2, clip_mean, clip_std);
         let u8_img = hashed(64, 32);
         let (u8_calls, u8_wire) = on_caller(|| {
-            let before = band_calls();
+            let before = patch_grid_probe::count();
             let res = u8_proc.preprocess_wire(&[&u8_img], EncoderDtype::Uint8);
-            (band_calls() - before, res)
+            (patch_grid_probe::count() - before, res)
         });
         assert!(u8_wire.is_none(), "Uint8 preprocess_wire must return None");
         assert_eq!(u8_calls, 0, "Uint8 must not enter band writer");

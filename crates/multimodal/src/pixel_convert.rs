@@ -143,6 +143,33 @@ pub(crate) mod twin14_probe {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod patch_grid_probe {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    use std::cell::Cell;
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum WireWriter {
     Half {
@@ -1868,23 +1895,6 @@ pub(crate) mod avx2 {
         }};
     }
 
-    #[cfg(all(test, not(target_feature = "avx2")))]
-    thread_local! {
-        static PATCH_GRID_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    #[cfg(test)]
-    pub(crate) fn patch_grid_calls() -> usize {
-        #[cfg(not(target_feature = "avx2"))]
-        {
-            PATCH_GRID_CALLS.with(std::cell::Cell::get)
-        }
-        #[cfg(target_feature = "avx2")]
-        {
-            0
-        }
-    }
-
     #[cfg(not(target_feature = "avx2"))]
     macro_rules! write_bf16_patch_grid_body {
         (
@@ -2061,7 +2071,7 @@ pub(crate) mod avx2 {
         multiversion::target::match_target! {
             "x86_64+avx2+fma" => {
                 #[cfg(test)]
-                PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
+                super::patch_grid_probe::record();
                 write_bf16_patch_grid_fma::<PATCH, TEMPORAL, TWIN>(
                     raw, width, merge_size, pc_blocks, block_start, band, params,
                 );
@@ -2069,7 +2079,7 @@ pub(crate) mod avx2 {
             }
             "x86_64+avx2" => {
                 #[cfg(test)]
-                PATCH_GRID_CALLS.with(|c| c.set(c.get() + 1));
+                super::patch_grid_probe::record();
                 write_bf16_patch_grid_avx2::<PATCH, TEMPORAL, TWIN>(
                     raw, width, merge_size, pc_blocks, block_start, band, params,
                 );
