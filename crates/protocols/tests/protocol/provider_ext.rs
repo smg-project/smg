@@ -1483,6 +1483,20 @@ fn k3_ids_in_paths_and_prefixes_get_the_sampling_pins() {
 }
 
 #[test]
+fn medium_thinking_effort_belongs_to_k31_and_not_k3_or_k310() {
+    for (model, accepts) in [
+        ("moonshotai/Kimi-K3.1-Pro", true),
+        ("nvidia/Kimi-K3.1-Pro-NVFP4", true),
+        ("kimi_k3.1", true),
+        ("kimi-k3", false),
+        ("kimi-k3.10", false),
+    ] {
+        let req = sampling_request(model, json!({"thinking":{"effort":"medium"}}));
+        assert_eq!(req.validate().is_ok(), accepts, "{model}");
+    }
+}
+
+#[test]
 fn k3_rejects_invalid_thinking_effort_and_adaptive_type() {
     for (thinking, code) in [
         (

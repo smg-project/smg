@@ -47,15 +47,18 @@ pub(super) fn apply_k3_defaults(req: &mut ChatCompletionRequest) {
     req.n.get_or_insert(1);
 }
 
-pub(super) fn validate_k3(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+pub(super) fn validate_k3(
+    req: &ChatCompletionRequest,
+    is_k31: impl FnOnce() -> bool,
+) -> Result<(), validator::ValidationError> {
     validate_sampling(req)?;
-    validate_thinking(req)?;
+    validate_thinking(req, is_k31)?;
     endless::validate_strict_tools(req)
 }
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if is_k3(&req.model) {
-        validate_k3(req)?;
+        validate_k3(req, || super::served_under(&req.model, is_k31_name))?;
     }
     validate_message_tools(req)
 }
@@ -184,6 +187,15 @@ pub(super) fn is_k3_name(model: &str) -> bool {
     })
 }
 
+pub(super) fn is_k31_name(model: &str) -> bool {
+    model.split('/').any(|segment| {
+        ["kimi-k3.1", "kimi_k3.1"].iter().any(|prefix| {
+            super::starts_with_ignore_ascii_case(segment, prefix)
+                && !segment[prefix.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
 /// An opaque alias of a K3 served model is K3.
 fn is_k3(model: &str) -> bool {
     super::served_under(model, is_k3_name)
@@ -191,7 +203,10 @@ fn is_k3(model: &str) -> bool {
 
 fn validate_sampling(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if let Some(t) = req.temperature {
-        if !TEMPERATURES.iter().any(|allowed| approx_eq(t, *allowed)) {
+        // The tolerance around zero must not admit negative values restored after Flash.
+        if !crate::chat::is_valid_temperature(t)
+            || !TEMPERATURES.iter().any(|allowed| approx_eq(t, *allowed))
+        {
             return Err(pinned(
                 "temperature_not_allowed",
                 "temperature",
@@ -222,7 +237,10 @@ fn validate_sampling(req: &ChatCompletionRequest) -> Result<(), validator::Valid
     Ok(())
 }
 
-fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+fn validate_thinking(
+    req: &ChatCompletionRequest,
+    is_k31: impl FnOnce() -> bool,
+) -> Result<(), validator::ValidationError> {
     let Some(thinking) = &req.thinking else {
         return Ok(());
     };
@@ -233,16 +251,22 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
             "enabled or disabled",
         ));
     }
-    if thinking
-        .effort
-        .as_deref()
-        .is_some_and(|effort| !THINKING_EFFORTS.contains(&effort))
-    {
-        return Err(pinned(
-            "thinking_effort_invalid",
-            "thinking.effort",
-            "low, high or max",
-        ));
+    if let Some(effort) = thinking.effort.as_deref() {
+        if !THINKING_EFFORTS.contains(&effort) {
+            let k31 = is_k31();
+            if k31 && effort == "medium" {
+                return Ok(());
+            }
+            return Err(pinned(
+                "thinking_effort_invalid",
+                "thinking.effort",
+                if k31 {
+                    "low, medium, high or max"
+                } else {
+                    "low, high or max"
+                },
+            ));
+        }
     }
     Ok(())
 }

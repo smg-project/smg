@@ -50,6 +50,13 @@ impl EffortAlias {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ThinkingBeforeProjection {
+    NoKwargs,
+    Missing,
+    Null,
+}
+
 /// Values a profile overwrote before a worker card could resolve the model. Only destructive
 /// rewrites need storage: GLM and K3 agree on the defaults for omitted sampling fields.
 #[derive(Clone, Copy, Debug, Default)]
@@ -58,10 +65,28 @@ pub struct ChatProfileRewrites {
     reasoning_effort: Option<EffortAlias>,
     thinking_effort: Option<EffortAlias>,
     adaptive: bool,
+    projected_thinking: Option<ThinkingBeforeProjection>,
 }
 
 impl ChatProfileRewrites {
     fn restore_thinking(self, req: &mut ChatCompletionRequest) {
+        if let (Some(before), Some(kwargs)) =
+            (self.projected_thinking, &mut req.chat_template_kwargs)
+        {
+            match before {
+                ThinkingBeforeProjection::Null => {
+                    if let Some(value) = kwargs.get_mut("thinking") {
+                        *value = serde_json::Value::Null;
+                    }
+                }
+                ThinkingBeforeProjection::NoKwargs | ThinkingBeforeProjection::Missing => {
+                    kwargs.remove("thinking");
+                    if matches!(before, ThinkingBeforeProjection::NoKwargs) && kwargs.is_empty() {
+                        req.chat_template_kwargs = None;
+                    }
+                }
+            }
+        }
         if let (Some(alias), Some(effort)) = (self.reasoning_effort, &mut req.reasoning_effort) {
             alias.restore(effort);
         }
@@ -83,11 +108,12 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
             return None;
         }
         let original = match effort.as_str() {
-            "ultra" => EffortAlias::Ultra,
-            name => EffortAlias::OpenAi(crate::responses::ReasoningEffort::parse(name)?),
+            "ultra" => Some(EffortAlias::Ultra),
+            name => crate::responses::ReasoningEffort::parse(name).map(EffortAlias::OpenAi),
         };
+        debug_assert!(original.is_some(), "unrecorded effort alias: {effort}");
         mapped.clone_into(effort);
-        Some(original)
+        original
     };
     if let Some(original) = req.reasoning_effort.as_mut().and_then(rewrite) {
         req.profile_rewrites
@@ -384,8 +410,8 @@ impl ProviderProfile {
     /// Recheck `tool_choice` before Chat dispatch. GLM-5.3 fills sampling defaults, checks
     /// thinking and maps efforts; Flash also applies `do_sample` and zero `top_p` overrides
     /// and checks the effective sampling values. Kimi K3 fills defaults and checks sampling,
-    /// `n`, thinking and strict tools against the client's inputs, not Flash's overrides.
-    /// This does not repeat general ingress validation or restore stripped message extensions.
+    /// `n`, thinking and strict tools on the original inputs. K3.1 also accepts `medium`.
+    /// Neither series inherits a synthesized DeepSeek thinking override or recovers stripped tools.
     pub fn prepare_resolved_chat(
         self,
         req: &mut ChatCompletionRequest,
@@ -424,7 +450,9 @@ impl ProviderProfile {
                     original.restore_thinking(req);
                 }
                 kimi::apply_k3_defaults(req);
-                kimi::validate_k3(req)
+                kimi::validate_k3(req, || {
+                    self.is_resolved_series(requested, canonical, kimi::is_k31_name)
+                })
             }
             _ => Ok(()),
         }

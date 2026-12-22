@@ -2948,6 +2948,11 @@ fn is_valid_non_trivial_tool_choice(
 }
 
 #[inline]
+pub(crate) fn is_valid_temperature(value: f32) -> bool {
+    value.validate_range(Some(0.0), Some(2.0), None, None)
+}
+
+#[inline]
 fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
     if req.messages.is_empty() {
         return false;
@@ -2989,7 +2994,7 @@ fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
         }
     }
     if let Some(v) = req.temperature {
-        if !v.validate_range(Some(0.0), Some(2.0), None, None) {
+        if !is_valid_temperature(v) {
             return false;
         }
     }

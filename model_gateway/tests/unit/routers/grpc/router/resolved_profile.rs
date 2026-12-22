@@ -1,6 +1,7 @@
 //! gRPC Chat and Responses profile routing through `ValidatedJson`.
 
 use axum::extract::FromRequest;
+use llm_tokenizer::encoders::kimi_k3_xtml;
 use openai_protocol::{profile::ProviderProfile, validated::ValidatedJson};
 
 use super::*;
@@ -925,6 +926,10 @@ async fn resolved_k3_checks_the_values_flash_replaced() {
         (json!({"top_p":0.0}), "top_p_not_allowed"),
         (json!({"do_sample":false,"top_k":0}), "invalid_value"),
         (
+            json!({"do_sample":false,"temperature":-5e-7}),
+            "temperature_not_allowed",
+        ),
+        (
             json!({"thinking":{"effort":"medium"}}),
             "thinking_effort_invalid",
         ),
@@ -950,4 +955,92 @@ async fn resolved_k3_checks_the_values_flash_replaced() {
         (sp.temperature, sp.top_p, sp.top_k),
         (Some(0.6), Some(0.95), Some(8))
     );
+}
+
+#[tokio::test]
+async fn a_k3_card_discards_only_the_thinking_switch_deepseek_supplied() {
+    const ALIAS: &str = "projected-thinking/deepseek-v4-pro";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("projected-thinking/kimi-k3").with_alias(ALIAS),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (kwargs, enabled) in [
+        (json!(null), false),
+        (json!({"unrelated": 1}), false),
+        (json!({"thinking": null}), false),
+        (json!({"thinking": true}), true),
+        (json!({"thinking": false}), false),
+        (json!({"enable_thinking": true}), true),
+        (json!({"enable_thinking": false}), false),
+    ] {
+        let req: ChatCompletionRequest = validated(json!({
+            "model": ALIAS, "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort":"minimal", "chat_template_kwargs":kwargs,
+        }))
+        .await;
+        assert_eq!(req.reasoning_effort.as_deref(), Some("low"));
+        let (chat, _, provider) = router
+            .chat_request_for_pipeline(Arc::new(req), ALIAS)
+            .expect("K3 chat");
+        assert_eq!(provider, ProviderProfile::Kimi);
+        assert_eq!(chat.reasoning_effort.as_deref(), Some("minimal"));
+        assert_eq!(
+            serde_json::to_value(&chat.chat_template_kwargs).expect("kwargs"),
+            kwargs
+        );
+        assert_eq!(
+            kimi_k3_xtml::resolve_thinking(
+                chat.chat_template_kwargs.as_ref(),
+                chat.template_thinking_for(provider)
+            ),
+            enabled
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_k31_accepts_medium_through_an_opaque_card_alias() {
+    const K3: &str = "medium-level/plain";
+    const K31: &str = "medium-level/pro";
+    const LIVE: &str = "medium-level/moonshotai/Kimi-K3.1-Pro";
+    const CONFIGURED: &str = "medium-level/configured";
+    ProviderProfile::register_model_aliases([(CONFIGURED, LIVE)]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("medium-level/kimi-k3").with_alias(K3),
+    )
+    .await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new(LIVE).with_alias(K31).with_alias(CONFIGURED),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let medium = json!({"thinking":{"effort":"medium"}});
+    assert_refused_before_dispatch(
+        chat_under_alias(&router, K3, medium.clone()).await,
+        &seen,
+        "thinking_effort_invalid",
+    )
+    .await;
+    for model in [K31, LIVE, CONFIGURED] {
+        let response = chat_under_alias(&router, model, medium.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{model}");
+        assert_eq!(prompt_sent(&seen), Some(vec![EFFORT_ID, 205]));
+    }
+    assert_refused_before_dispatch(
+        chat_under_alias(&router, K31, json!({"thinking":{"effort":"bogus"}})).await,
+        &seen,
+        "thinking_effort_invalid",
+    )
+    .await;
 }

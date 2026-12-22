@@ -125,10 +125,20 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     // precedence. Resolve the provider contract once and pass the same
     // highest-priority toggle to rendering, parser arming and validation.
     let enabled = thinking_enabled(req);
-    let kwargs = req.chat_template_kwargs.get_or_insert_default();
-    if kwargs.get("thinking").is_none_or(Value::is_null) {
-        kwargs.insert("thinking".into(), Value::Bool(enabled));
-    }
+    let before = match &req.chat_template_kwargs {
+        None => super::ThinkingBeforeProjection::NoKwargs,
+        Some(kwargs) => match kwargs.get("thinking") {
+            None => super::ThinkingBeforeProjection::Missing,
+            Some(Value::Null) => super::ThinkingBeforeProjection::Null,
+            Some(_) => return,
+        },
+    };
+    req.profile_rewrites
+        .get_or_insert_default()
+        .projected_thinking = Some(before);
+    req.chat_template_kwargs
+        .get_or_insert_default()
+        .insert("thinking".into(), Value::Bool(enabled));
 }
 
 /// DeepSeek's API reads a forced tool choice as `auto` on a request without

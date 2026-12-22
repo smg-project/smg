@@ -55,7 +55,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   third rechecks `tool_choice` before Chat dispatch. GLM-5.3 fills sampling defaults, checks
   thinking and maps efforts. Flash also applies `do_sample` and zero `top_p` overrides and checks
   effective sampling. Kimi K3 fills defaults and checks sampling, `n`, thinking and strict tools
-  against the original inputs. The fourth formats a validation error as `ValidatedJson` does.
+  against the original inputs, including the temperature bounds before rounding tolerance.
+  Only K3.1 accepts `thinking.effort: "medium"` in the K3 family, at ingress and after resolution.
+  GLM-5.3 and K3 discard DeepSeek's synthesized thinking switch but keep client overrides.
+  The fourth formats a validation error as `ValidatedJson` does.
 - `ChatCompletionRequest.profile_rewrites` keeps values changed at ingress so a worker card
   resolving to a different contract does not validate the rewritten values as client input.
   This field is not on the wire. Full Rust struct literals must set `profile_rewrites: None`.
