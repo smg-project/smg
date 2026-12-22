@@ -415,8 +415,6 @@ struct TransitionTestHooks {
     before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
-    #[cfg(all(test, feature = "workflow"))]
-    after_removal_publish: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
@@ -2391,8 +2389,6 @@ impl<G: Generation> WorkerRegistry<G> {
             self.membership_changed(update, false);
             #[cfg(test)]
             self.pause_at_hook(|h| &mut h.before_secondary_deindex);
-            #[cfg(all(test, feature = "workflow"))]
-            self.pause_at_hook(|h| &mut h.after_removal_publish);
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
                 type_workers.remove(worker_id);
             }
