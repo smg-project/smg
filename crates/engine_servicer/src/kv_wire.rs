@@ -587,12 +587,14 @@ pub enum DropReason {
     UnsupportedOwnership,
     NonLocalLocality,
     UnknownMedium,
+    NonMainAttentionGroup,
     UnalignedBlocks,
     SelfReferencingHashes,
     /// An empty store hash list or, on a lane expecting tokens, a tokenless offload chunk key.
     Placeholder,
     Malformed,
     DroppedParent,
+    SuppressedCopy,
 }
 
 impl DropReason {
@@ -602,11 +604,13 @@ impl DropReason {
             Self::UnsupportedOwnership => "unsupported_ownership",
             Self::NonLocalLocality => "non_local_locality",
             Self::UnknownMedium => "unknown_medium",
+            Self::NonMainAttentionGroup => "non_main_attention_group",
             Self::UnalignedBlocks => "unaligned_blocks",
             Self::SelfReferencingHashes => "self_referencing_hashes",
             Self::Placeholder => "placeholder",
             Self::Malformed => "malformed",
             Self::DroppedParent => "dropped_parent",
+            Self::SuppressedCopy => "suppressed_copy",
         }
     }
 }
@@ -683,7 +687,14 @@ struct OmittedBlocks {
 }
 
 impl OmittedBlocks {
-    fn upsert(&mut self, hash: i64, cap: usize, mark_omitted: bool, add_suppressed: bool) {
+    fn upsert(
+        &mut self,
+        hash: i64,
+        cap: usize,
+        mark_omitted: bool,
+        add_suppressed: bool,
+        max_suppressed: u8,
+    ) {
         if cap == 0 {
             return;
         }
@@ -692,17 +703,28 @@ impl OmittedBlocks {
         let existed = if let Some(entry) = self.entries.get_mut(&hash) {
             entry.generation = generation;
             entry.omitted |= mark_omitted;
-            if add_suppressed {
-                entry.suppressed = entry.suppressed.saturating_add(1).min(COPIES_CAP_U8);
+            entry.suppressed = if add_suppressed {
+                entry.suppressed.saturating_add(1)
+            } else {
+                entry.suppressed
+            }
+            .min(max_suppressed);
+            if !entry.omitted && entry.suppressed == 0 {
+                self.prune(hash, true);
+                return;
             }
             true
         } else {
+            let suppressed = u8::from(add_suppressed).min(max_suppressed);
+            if !mark_omitted && suppressed == 0 {
+                return;
+            }
             self.entries.insert(
                 hash,
                 OmittedEntry {
                     generation,
                     omitted: mark_omitted,
-                    suppressed: u8::from(add_suppressed),
+                    suppressed,
                 },
             );
             false
@@ -732,7 +754,7 @@ impl OmittedBlocks {
     }
 
     fn insert(&mut self, hash: i64, cap: usize) {
-        self.upsert(hash, cap, true, false);
+        self.upsert(hash, cap, true, false, COPIES_CAP_U8);
     }
 
     fn prune(&mut self, hash: i64, drop_entry: bool) {
@@ -741,12 +763,18 @@ impl OmittedBlocks {
         }
     }
 
-    fn remove(&mut self, hash: i64) {
+    fn clear_omitted(&mut self, hash: i64, max_suppressed: u8) {
         let drop_entry = self.entries.get_mut(&hash).is_some_and(|entry| {
             entry.omitted = false;
+            entry.suppressed = entry.suppressed.min(max_suppressed);
             entry.suppressed == 0
         });
         self.prune(hash, drop_entry);
+    }
+
+    #[cfg(test)]
+    fn remove(&mut self, hash: i64) {
+        self.clear_omitted(hash, COPIES_CAP_U8);
     }
 
     fn take_suppressed(&mut self, hash: i64) -> bool {
@@ -773,29 +801,207 @@ struct TierState {
 const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
 const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
+struct GroupInfo {
+    main: bool,
+    kind: String,
+    sliding_window: Option<u32>,
+    announced: bool,
+}
+
 #[derive(Default)]
 struct RankState {
     tiers: HashMap<i32, TierState>,
-    groups: HashMap<u32, bool>,
+    window_tiers: HashMap<i32, TierState>,
+    groups: HashMap<u32, GroupInfo>,
+    unknown_group_copies: HashMap<(u32, i32), HashMap<i64, u8>>,
     main_seen: bool,
-    /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
-    /// reach the record once the rank has a main group.
-    window_forwarded: HashSet<i64>,
+    window_signal_seen: bool,
 }
 
 impl RankState {
     fn main_seen(&self) -> bool {
-        self.main_seen || self.groups.values().any(|&main| main)
+        self.main_seen || self.groups.values().any(|info| info.main)
     }
 
-    fn has_live_indexed_copy(&self, hash: i64) -> bool {
+    fn on_main_seen(&mut self) {
+        self.window_tiers.clear();
+        if self.window_signal_seen {
+            self.tiers.clear();
+            self.unknown_group_copies.clear();
+            self.window_signal_seen = false;
+        }
+    }
+
+    fn tiers_for(&self, lane: Lane) -> &HashMap<i32, TierState> {
+        if lane == Lane::WindowOnly {
+            &self.window_tiers
+        } else {
+            &self.tiers
+        }
+    }
+
+    fn tiers_mut(&mut self, lane: Lane) -> &mut HashMap<i32, TierState> {
+        if lane == Lane::WindowOnly {
+            &mut self.window_tiers
+        } else {
+            &mut self.tiers
+        }
+    }
+
+    fn has_live_indexed_copy(&self, lane: Lane, hash: i64) -> bool {
+        let tiers = self.tiers_for(lane);
         [KvCacheTier::Device as i32, KvCacheTier::Host as i32]
             .iter()
-            .any(|t| {
-                self.tiers
-                    .get(t)
-                    .is_some_and(|b| b.copies.contains_key(&hash))
-            })
+            .any(|t| tiers.get(t).is_some_and(|b| b.copies.contains_key(&hash)))
+    }
+
+    fn parent_namespace(
+        &self,
+        lane: Lane,
+        tier: KvCacheTier,
+        parent: i64,
+    ) -> Option<&Arc<Namespace>> {
+        let tiers = self.tiers_for(lane);
+        if let Some(same) = tiers.get(&(tier as i32)) {
+            if same.copies.contains_key(&parent) {
+                return same.namespaces.get(&parent);
+            }
+        }
+        let other = match tier {
+            KvCacheTier::Device => KvCacheTier::Host,
+            KvCacheTier::Host => KvCacheTier::Device,
+            _ => return None,
+        };
+        tiers
+            .get(&(other as i32))
+            .and_then(|b| b.namespaces.get(&parent))
+    }
+
+    fn propagate_group_kind(&mut self, tail: &mut EventTail) {
+        let Some(group) = tail.group_idx else {
+            return;
+        };
+        if let Some(info) = self.groups.get_mut(&group) {
+            if tail.kv_cache_spec_kind.is_none() {
+                tail.kv_cache_spec_kind = Some(info.kind.clone());
+            }
+            if tail.kv_cache_spec_sliding_window.is_none() {
+                tail.kv_cache_spec_sliding_window = info.sliding_window;
+            }
+            info.announced = true;
+        }
+    }
+    fn drop_tier_hash(&mut self, lane: Lane, tier: i32, hash: i64) -> bool {
+        let Some(blocks_state) = self.tiers_mut(lane).get_mut(&tier) else {
+            return true;
+        };
+        if blocks_state.omitted.take_suppressed(hash) && blocks_state.copies.contains_key(&hash) {
+            return false;
+        }
+        if let Some(copies) = blocks_state.copies.get_mut(&hash) {
+            *copies = copies.saturating_sub(1);
+            if *copies == 0 {
+                blocks_state.copies.remove(&hash);
+                if !blocks_state.namespaces.is_empty() {
+                    blocks_state.namespaces.remove(&hash);
+                }
+                if !blocks_state.digests.is_empty() {
+                    blocks_state.digests.remove(&hash);
+                }
+                if lane == Lane::Main && !self.unknown_group_copies.is_empty() {
+                    self.unknown_group_copies.retain(|&(_, t), copies| {
+                        if t == tier {
+                            copies.remove(&hash);
+                        }
+                        !copies.is_empty()
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    fn reconcile_removed(
+        &mut self,
+        lane: Lane,
+        tier: i32,
+        group: Option<u32>,
+        block_hashes: &mut Vec<i64>,
+    ) -> Result<bool, DropReason> {
+        let had = !block_hashes.is_empty();
+        let announced = lane == Lane::Main
+            || group.is_some_and(|g| self.groups.get(&g).is_some_and(|i| i.announced));
+        let has_unknown = group.is_some_and(|g| {
+            self.unknown_group_copies
+                .get(&(g, tier))
+                .is_some_and(|m| block_hashes.iter().any(|h| m.contains_key(h)))
+        });
+        if lane == Lane::Group && !has_unknown {
+            return if announced {
+                Ok(false)
+            } else {
+                Err(DropReason::NonMainAttentionGroup)
+            };
+        }
+        if !announced && !has_unknown {
+            return Err(DropReason::NonMainAttentionGroup);
+        }
+        let mut swallowed = false;
+        let mut all_unknown = had && lane != Lane::Main;
+        block_hashes.retain(|&hash| {
+            let is_unknown = group.is_some_and(|g| {
+                self.unknown_group_copies
+                    .get(&(g, tier))
+                    .is_some_and(|m| m.contains_key(&hash))
+            });
+            if lane == Lane::Group && !is_unknown {
+                return false;
+            }
+            if !is_unknown {
+                all_unknown = false;
+                if !announced {
+                    return false;
+                }
+            }
+            let target = if is_unknown { Lane::Main } else { lane };
+            if !self.drop_tier_hash(target, tier, hash) {
+                swallowed = true;
+                return false;
+            }
+            if let Some(g) = group.filter(|_| is_unknown) {
+                dec_unknown_copy(&mut self.unknown_group_copies, g, tier, hash);
+            }
+            true
+        });
+        if block_hashes.is_empty() && (had || lane == Lane::Group) {
+            return Err(if swallowed {
+                DropReason::SuppressedCopy
+            } else {
+                DropReason::NonMainAttentionGroup
+            });
+        }
+        Ok(lane != Lane::Main && (all_unknown || lane == Lane::Group))
+    }
+}
+
+fn dec_unknown_copy(
+    unknown: &mut HashMap<(u32, i32), HashMap<i64, u8>>,
+    group: u32,
+    tier: i32,
+    hash: i64,
+) {
+    let Some(copies) = unknown.get_mut(&(group, tier)) else {
+        return;
+    };
+    if let Some(count) = copies.get_mut(&hash) {
+        if *count <= 1 {
+            copies.remove(&hash);
+            if copies.is_empty() {
+                unknown.remove(&(group, tier));
+            }
+        } else {
+            *count -= 1;
+        }
     }
 }
 
@@ -1004,7 +1210,9 @@ impl Normalizer {
         let rank = dp_rank.unwrap_or(-1);
         if let Some(state) = self.ranks.get_mut(&rank) {
             state.tiers.clear();
-            state.window_forwarded.clear();
+            state.window_tiers.clear();
+            state.unknown_group_copies.clear();
+            state.window_signal_seen = false;
         }
     }
 
@@ -1012,27 +1220,32 @@ impl Normalizer {
         &mut self,
         rank: i32,
         tier: KvCacheTier,
+        lane: Lane,
         hashes: &[BlockHash],
         add_suppressed: bool,
-        suppress_live: bool,
     ) {
         let cap = self.omitted_cap();
-        if hashes.is_empty() || cap == 0 {
+        if hashes.is_empty() || cap == 0 || lane == Lane::Group {
             return;
         }
         let blocks = self
             .ranks
             .entry(rank)
             .or_default()
-            .tiers
+            .tiers_mut(lane)
             .entry(tier as i32)
             .or_default();
         for hash in hashes {
-            let live = blocks.copies.contains_key(&hash.0);
-            if !live {
-                blocks.omitted.upsert(hash.0, cap, true, add_suppressed);
-            } else if suppress_live {
-                blocks.omitted.upsert(hash.0, cap, false, true);
+            let live_copies = blocks.copies.get(&hash.0).copied().unwrap_or(0);
+            let max_suppressed = COPIES_CAP_U8.saturating_sub(live_copies);
+            if live_copies == 0 {
+                blocks
+                    .omitted
+                    .upsert(hash.0, cap, true, add_suppressed, max_suppressed);
+            } else if add_suppressed && max_suppressed > 0 {
+                blocks
+                    .omitted
+                    .upsert(hash.0, cap, false, true, max_suppressed);
             }
         }
     }
@@ -1041,9 +1254,7 @@ impl Normalizer {
         let Ok(Admitted { tier, lane, .. }) = self.classify(tail, rank, true) else {
             return;
         };
-        if lane != Lane::Group {
-            self.record_omitted(rank, tier, hashes, true, false);
-        }
+        self.record_omitted(rank, tier, lane, hashes, true);
     }
 
     pub fn normalize(
@@ -1102,12 +1313,33 @@ impl Normalizer {
                 Some(kind) => {
                     let main = MAIN_ATTENTION_KINDS.contains(&kind);
                     if learn_group {
-                        state.groups.insert(group, main);
+                        let was_main = state.main_seen();
+                        let prev = state.groups.get(&group);
+                        let sliding_window = tail.kv_cache_spec_sliding_window.or_else(|| {
+                            prev.filter(|p| p.kind == kind)
+                                .and_then(|p| p.sliding_window)
+                        });
+                        let announced = prev.is_some_and(|p| p.announced && p.main == main);
+                        state.groups.insert(
+                            group,
+                            GroupInfo {
+                                main,
+                                kind: kind.to_owned(),
+                                sliding_window,
+                                announced,
+                            },
+                        );
+                        if main {
+                            state.unknown_group_copies.retain(|&(g, _), _| g != group);
+                            if !was_main {
+                                state.on_main_seen();
+                            }
+                        }
                     }
                     main
                 }
                 // Unknown groups default to main for compatibility with single-group publishers.
-                None => state.groups.get(&group).copied().unwrap_or(true),
+                None => state.groups.get(&group).is_none_or(|info| info.main),
             };
             if !main {
                 lane = if state.main_seen() {
@@ -1119,10 +1351,15 @@ impl Normalizer {
         } else if let Some(kind) = tail.kv_cache_spec_kind.as_deref() {
             if MAIN_ATTENTION_KINDS.contains(&kind) {
                 if learn_group {
-                    self.ranks.entry(rank).or_default().main_seen = true;
+                    let state = self.ranks.entry(rank).or_default();
+                    let was_main = state.main_seen();
+                    state.main_seen = true;
+                    if !was_main {
+                        state.on_main_seen();
+                    }
                 }
             } else {
-                lane = Lane::Group;
+                return Err(DropReason::NonMainAttentionGroup);
             }
         }
         Ok(Admitted {
@@ -1182,7 +1419,8 @@ impl Normalizer {
 
     fn forward_group_stored(
         &mut self,
-        stored: WireStored,
+        mut stored: WireStored,
+        rank: i32,
         tier: KvCacheTier,
         locality: KvCacheLocality,
         event_id: u64,
@@ -1198,6 +1436,9 @@ impl Normalizer {
             if stored.block_hashes.iter().any(|hash| !seen.insert(hash.0)) {
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
+        }
+        if let Some(state) = self.ranks.get_mut(&rank) {
+            state.propagate_group_kind(&mut stored.tail);
         }
         let cache_level = cache_level_of(tier);
         let block_size = i32::try_from(stored.block_size).unwrap_or(i32::MAX).max(0);
@@ -1230,7 +1471,7 @@ impl Normalizer {
 
     fn normalize_stored(
         &mut self,
-        stored: WireStored,
+        mut stored: WireStored,
         rank: i32,
         event_id: u64,
     ) -> Result<kv_cache_event::Data, DropReason> {
@@ -1240,7 +1481,7 @@ impl Normalizer {
             lane,
         } = self.admit(&stored.tail, rank, event_id, true)?;
         if lane == Lane::Group {
-            return self.forward_group_stored(stored, tier, locality, event_id);
+            return self.forward_group_stored(stored, rank, tier, locality, event_id);
         }
         let window_only = lane == Lane::WindowOnly;
         let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
@@ -1259,7 +1500,7 @@ impl Normalizer {
         let bigrams = bigram_words.is_some();
         if stored.block_hashes.is_empty() || token_ids.is_empty() {
             if !(stored.block_size == 0 && stored.parent_block_hash.is_none()) {
-                self.record_omitted(rank, tier, &stored.block_hashes, false, false);
+                self.record_omitted(rank, tier, lane, &stored.block_hashes, false);
             }
             return Err(self.drop(DropReason::Placeholder, event_id));
         }
@@ -1269,7 +1510,7 @@ impl Normalizer {
             .ok()
             .filter(|&width| width > 0 && i32::try_from(width).is_ok());
         let Some(width) = width else {
-            self.record_omitted(rank, tier, &stored.block_hashes, true, false);
+            self.record_omitted(rank, tier, lane, &stored.block_hashes, true);
             return Err(self.drop(DropReason::UnalignedBlocks, event_id));
         };
         let span = token_ids.len();
@@ -1282,7 +1523,7 @@ impl Normalizer {
                 true
             }
             _ => {
-                self.record_omitted(rank, tier, &stored.block_hashes, true, false);
+                self.record_omitted(rank, tier, lane, &stored.block_hashes, true);
                 return Err(self.drop(DropReason::UnalignedBlocks, event_id));
             }
         };
@@ -1292,7 +1533,7 @@ impl Normalizer {
                 seen.insert(parent.0);
             }
             if stored.block_hashes.iter().any(|hash| !seen.insert(hash.0)) {
-                self.record_omitted(rank, tier, &stored.block_hashes, false, false);
+                self.record_omitted(rank, tier, lane, &stored.block_hashes, false);
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
@@ -1300,14 +1541,14 @@ impl Normalizer {
         if let Some(parent) = stored.parent_block_hash {
             if let Some(state) = self.ranks.get_mut(&rank) {
                 let live_indexed = matches!(tier, KvCacheTier::Device | KvCacheTier::Host)
-                    && state.has_live_indexed_copy(parent.0);
+                    && state.has_live_indexed_copy(lane, parent.0);
                 if !live_indexed
                     && state
-                        .tiers
+                        .tiers_mut(lane)
                         .get_mut(&(tier as i32))
                         .is_some_and(|b| b.omitted.contains_and_touch(parent.0, omitted_cap))
                 {
-                    self.record_omitted(rank, tier, &stored.block_hashes, true, true);
+                    self.record_omitted(rank, tier, lane, &stored.block_hashes, true);
                     return Err(self.drop(DropReason::DroppedParent, event_id));
                 }
             }
@@ -1322,21 +1563,13 @@ impl Normalizer {
             lora_name,
             cache_salt,
         };
-        let blocks_state = self
-            .ranks
-            .entry(rank)
-            .or_default()
-            .tiers
-            .entry(tier as i32)
-            .or_default();
+        let state = self.ranks.entry(rank).or_default();
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
-        if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
-            && !blocks_state.namespaces.is_empty()
-        {
+        if namespace.lora_name.is_none() || namespace.cache_salt.is_none() {
             if let Some(parent) = stored
                 .parent_block_hash
-                .and_then(|parent| blocks_state.namespaces.get(&parent.0))
+                .and_then(|parent| state.parent_namespace(lane, tier, parent.0))
             {
                 if namespace.lora_name.is_none() {
                     namespace.lora_name.clone_from(&parent.lora_name);
@@ -1346,18 +1579,29 @@ impl Normalizer {
                 }
             }
         }
+        let unknown_group = if lane == Lane::Main {
+            stored
+                .tail
+                .group_idx
+                .filter(|group| !state.groups.contains_key(group))
+        } else {
+            None
+        };
+        let blocks_state = state.tiers_mut(lane).entry(tier as i32).or_default();
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
         let mut all_seen = true;
+        let mut added_unknown = Vec::new();
         for hash in &stored.block_hashes {
-            blocks_state.omitted.remove(hash.0);
-            match blocks_state.copies.get_mut(&hash.0) {
+            let (old_copies, new_copies) = match blocks_state.copies.get_mut(&hash.0) {
                 Some(copies) => {
+                    let old = *copies;
                     *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
                     if let Some(ns) = &stored_namespace {
                         blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
                     } else if !blocks_state.namespaces.is_empty() {
                         blocks_state.namespaces.remove(&hash.0);
                     }
+                    (old, *copies)
                 }
                 None => {
                     all_seen = false;
@@ -1365,7 +1609,14 @@ impl Normalizer {
                     if let Some(ns) = &stored_namespace {
                         blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
                     }
+                    (0, 1)
                 }
+            };
+            blocks_state
+                .omitted
+                .clear_omitted(hash.0, COPIES_CAP_U8.saturating_sub(new_copies));
+            if unknown_group.is_some() && new_copies > old_copies {
+                added_unknown.push(hash.0);
             }
         }
         if all_seen {
@@ -1394,14 +1645,22 @@ impl Normalizer {
                 },
             );
         }
-
+        if let Some(group) = unknown_group {
+            if !added_unknown.is_empty() {
+                let group_copies = state
+                    .unknown_group_copies
+                    .entry((group, tier as i32))
+                    .or_default();
+                for hash in added_unknown {
+                    let entry = group_copies.entry(hash).or_insert(0);
+                    *entry = entry.saturating_add(1).min(COPIES_CAP_U8);
+                }
+            }
+        }
         if window_only {
             self.counts.window_only_stores += 1;
-            self.ranks
-                .entry(rank)
-                .or_default()
-                .window_forwarded
-                .extend(stored.block_hashes.iter().map(|hash| hash.0));
+            state.window_signal_seen = true;
+            state.propagate_group_kind(&mut stored.tail);
         }
 
         let cache_level = cache_level_of(tier);
@@ -1445,81 +1704,26 @@ impl Normalizer {
             lane,
         } = self.admit(&removed.tail, rank, event_id, false)?;
         let mut block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
-        if lane != Lane::Group {
-            if let Some(blocks_state) = self
-                .ranks
-                .get_mut(&rank)
-                .and_then(|state| state.tiers.get_mut(&(tier as i32)))
-            {
-                block_hashes.retain(|&hash| {
-                    !(blocks_state.omitted.take_suppressed(hash)
-                        && blocks_state.copies.contains_key(&hash))
-                });
-                if block_hashes.is_empty() && !removed.block_hashes.is_empty() {
-                    return Err(self.drop(DropReason::DroppedParent, event_id));
-                }
-            }
-        }
-        if let Some(state) = self.ranks.get_mut(&rank) {
-            let drop_copy = |blocks_state: &mut TierState, hash: i64| {
-                if let Some(copies) = blocks_state.copies.get_mut(&hash) {
-                    *copies = copies.saturating_sub(1);
-                    if *copies == 0 {
-                        blocks_state.copies.remove(&hash);
-                        if !blocks_state.namespaces.is_empty() {
-                            blocks_state.namespaces.remove(&hash);
-                        }
-                        if !blocks_state.digests.is_empty() {
-                            blocks_state.digests.remove(&hash);
-                        }
-                    }
-                }
-            };
-            match lane {
-                Lane::Main => {
-                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
-                        for &hash in &block_hashes {
-                            drop_copy(blocks_state, hash);
-                        }
-                    }
-                }
-                Lane::WindowOnly => {
-                    for &hash in &block_hashes {
-                        state.window_forwarded.remove(&hash);
-                    }
-                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
-                        for &hash in &block_hashes {
-                            drop_copy(blocks_state, hash);
-                        }
-                    }
-                }
-                Lane::Group => {
-                    let blocks_state = state.tiers.get_mut(&(tier as i32));
-                    if let Some(blocks_state) = blocks_state {
-                        for &hash in &block_hashes {
-                            if state.window_forwarded.remove(&hash) {
-                                drop_copy(blocks_state, hash);
-                            }
-                        }
-                    } else {
-                        for &hash in &block_hashes {
-                            state.window_forwarded.remove(&hash);
-                        }
-                    }
-                }
-            }
-        }
-        if lane == Lane::Group {
+        let reconciled_unknown = match self.ranks.get_mut(&rank) {
+            Some(state) => state
+                .reconcile_removed(lane, tier as i32, removed.tail.group_idx, &mut block_hashes)
+                .map_err(|reason| self.drop(reason, event_id))?,
+            None => false,
+        };
+        if lane == Lane::Group && !reconciled_unknown {
             self.counts.group_removals += 1;
         }
         self.counts.forwarded_removed += 1;
         let EventTail {
             medium,
-            group_idx,
+            mut group_idx,
             ownership,
             group_mask,
             ..
         } = removed.tail;
+        if reconciled_unknown {
+            group_idx = None;
+        }
         Ok(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
             block_hashes,
             cache_level: cache_level_of(tier),
