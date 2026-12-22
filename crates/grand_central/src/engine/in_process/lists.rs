@@ -14,8 +14,8 @@ use tracing::warn;
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
 
-/// After [`InProcess::apply`], a host must publish each worker list again with a fresh cell;
-/// otherwise each apply appends a value that stays allocated and walked past.
+/// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
+/// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 maps worker addresses.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
@@ -50,8 +50,7 @@ impl Drop for ListCell {
 }
 
 impl ListCell {
-    /// The engine reads `summary` in place of asking each worker of the list, so it must be the
-    /// summary of that list's workers.
+    /// `summary` must cover every worker of the list and no other; with `None`, nonempty lists never stand.
     #[must_use]
     pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
         Self(
@@ -274,14 +273,13 @@ pub struct PublishedList {
 }
 
 impl PublishedList {
-    /// `workers` published with nothing stated of them: each states the default.
+    /// Default facts and no summary; nonempty lists without a summary never stand.
     #[must_use]
     pub fn new(workers: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::with_summary(workers, None)
     }
 
-    /// The engine reads `summary` in place of asking each worker, so it must be the summary of
-    /// these workers; with `None` it asks the workers.
+    /// `summary` must cover exactly `workers` ([`PoolRoutingSummary::from_workers`]); with `None`, nonempty lists never stand.
     #[must_use]
     pub fn with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -300,8 +298,7 @@ impl PublishedList {
         }
     }
 
-    /// `workers` published with what `facts_of` states of each: asked once a worker, in the list's
-    /// order.
+    /// Facts from `facts_of` and no summary; nonempty lists without a summary never stand.
     #[must_use]
     pub fn with_facts(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -311,14 +308,13 @@ impl PublishedList {
         Self::stating(workers, facts)
     }
 
-    /// `workers` published with `facts`, one per worker in the list's order; panics if the counts
-    /// differ.
+    /// Workers with `facts` and no summary (nonempty lists never stand); panics if counts differ.
     #[must_use]
     pub fn stating(workers: Arc<[Arc<dyn Worker>]>, facts: Box<[FixedFacts]>) -> Self {
         Self::stating_with_summary(workers, facts, None)
     }
 
-    /// [`Self::stating`] with `summary`, which must be the pre-built routing summary of `workers`.
+    /// [`Self::stating`] with `summary`, which must cover exactly `workers`.
     #[must_use]
     pub fn stating_with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
