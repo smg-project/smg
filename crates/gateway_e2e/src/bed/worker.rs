@@ -69,6 +69,19 @@ impl Worker {
         }
     }
 
+    pub(crate) fn expected_engines(&self) -> Vec<String> {
+        if flag_value(&self.place.spec.args, "--engine") != Some("realistic") {
+            return Vec::new();
+        }
+        let dp_size = flag_value(&self.place.spec.args, "--grpc-dp-size")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 1 && self.place.spec.speaks_grpc());
+        match dp_size {
+            Some(n) => (0..n).map(|r| format!("{}:r{r}", self.listener)).collect(),
+            None => vec![self.listener.clone()],
+        }
+    }
+
     pub(crate) fn prior_before_registration(&self) -> u64 {
         self.prior_received_at_replace
     }
@@ -141,7 +154,14 @@ impl Bed {
         // A mock worker lists a listener only once it has bound the worker's port.
         let ops = format!("{}/admin/ops/all", worker.admin);
         let own = |ops: &str| lists(ops, &worker.listener);
-        self.until_ready(&client, &ops, deadline, own).await
+        self.until_ready(&client, &ops, deadline, own).await?;
+        let engines = worker.expected_engines();
+        if !engines.is_empty() {
+            let fault = format!("{}/admin/fault/{}", worker.admin, worker.listener);
+            self.until_ready(&client, &fault, deadline, |body| lists_all(body, &engines))
+                .await?;
+        }
+        Ok(())
     }
 
     pub fn worker(&self, name: &str) -> Result<&Worker> {
@@ -330,6 +350,14 @@ pub(crate) async fn post_load(
 pub(crate) fn lists(ops: &str, listener: &str) -> bool {
     serde_json::from_str::<Value>(ops)
         .is_ok_and(|ops| rows(&ops).any(|row| row["worker"] == listener))
+}
+
+pub(crate) fn lists_all(body: &str, expected: &[String]) -> bool {
+    serde_json::from_str::<Value>(body).is_ok_and(|body| {
+        expected
+            .iter()
+            .all(|name| rows(&body).any(|row| row["worker"] == name.as_str()))
+    })
 }
 
 fn scheme(worker: &cell::Worker) -> &'static str {
