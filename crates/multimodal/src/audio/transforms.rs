@@ -2995,7 +2995,7 @@ mod tests {
             let mut neg_plain = [0x5A5A_5A5A_5A5A_5A5A_i64; 8];
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
             let before = quant_road_counts();
-            super::quantize_exact_strip_bounded(&src, scale, bound, &mut neg_plain[..4]);
+            super::quantize_exact_strip_bounded(&src, scale, bound, &mut neg_plain);
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
             if quant_avx2_active() {
                 assert_eq!(
@@ -3020,7 +3020,7 @@ mod tests {
                 let mut neg_limbs = [0x5A5A_5A5A_5A5A_5A5A_i64; 8];
                 #[cfg(not(target_feature = "avx2"))]
                 let before_l = quant_road_counts();
-                super::quantize_exact_strip_limbs_bounded(&src, scale, bound, &mut neg_limbs[..4]);
+                super::quantize_exact_strip_limbs_bounded(&src, scale, bound, &mut neg_limbs);
                 #[cfg(not(target_feature = "avx2"))]
                 if quant_avx2_active() {
                     assert_eq!(
