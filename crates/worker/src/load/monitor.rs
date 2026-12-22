@@ -2272,12 +2272,20 @@ impl<G: Generation> WorkerMonitor<G> {
                                         load.sampled_at = Some(at);
                                     }
                                 } else {
-                                    let cutoff = NewestSample::of(
-                                        load.current_ranks()
-                                            .filter(|r| merged.pushed_ranks.contains(&r.dp_rank)),
-                                    );
-                                    load.sampled_at =
-                                        Some(cutoff.map_or(sampled_at, |at| at.min(sampled_at)));
+                                    let mut cutoff = NewestSample::default();
+                                    let mut polled = false;
+                                    for row in load.current_ranks() {
+                                        if merged.pushed_ranks.contains(&row.dp_rank) {
+                                            cutoff.note(row);
+                                        } else {
+                                            polled = true;
+                                        }
+                                    }
+                                    load.sampled_at = Some(match cutoff.get() {
+                                        Some(at) if polled => at.min(sampled_at),
+                                        Some(at) => at,
+                                        None => sampled_at,
+                                    });
                                 }
                             }
                         }

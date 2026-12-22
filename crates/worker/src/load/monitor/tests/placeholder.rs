@@ -1033,7 +1033,7 @@ async fn remap_poll_merge_recomputes_sampled_at_after_final_exclusions() {
             &[1][..],
             poll_early,
             LoadReportSource::Poll,
-            poll_early,
+            expected_ph,
         ),
         (
             "grpc://remap-poll-pure-pushed.invalid:50051",
@@ -1059,6 +1059,39 @@ async fn remap_poll_merge_recomputes_sampled_at_after_final_exclusions() {
         assert_eq!(report.sampled_at, Some(expected_at), "{url}");
         assert_eq!(at, expected_at, "{url}");
     }
+
+    let lower = worker_with_mode(
+        "grpc://remap-poll-mixed-lower.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&lower)).expect("register");
+    let t_old_late = t0 + Duration::from_millis(200);
+    let aged_rep = common::EngineLoad {
+        running_requests: 40,
+        max_running_requests: 64,
+        dp_rank_count: Some(2),
+        age_ms: 150,
+        ..Default::default()
+    };
+    let expected_aged = t_old_late - Duration::from_millis(150) - PUSHED_ONE_WAY_MARGIN;
+    monitor.apply_pushed_load(&lower, 2, &old_rep, t_old);
+    monitor.apply_pushed_load(&lower, 3, &aged_rep, t_old_late);
+    monitor.apply_pushed_load(&lower, 0, &ph, t_ph);
+    publish_poll_at(&monitor, &lower, poll_asked, poll_with(&[1], poll_late, 0));
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap
+        .report(lower.url())
+        .expect("late-poll lowering remap published");
+    let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
+    assert_eq!(current, [0, 3]);
+    assert_eq!(report.source, LoadReportSource::Poll);
+    assert_eq!(
+        report.sampled_at,
+        Some(expected_aged),
+        "recomputation must lower cutoff below excluded rank 2's timestamp"
+    );
+    assert_eq!(at, expected_aged);
 
     let known = worker_with_mode(
         "grpc://remap-poll-known-window.invalid:50051",
