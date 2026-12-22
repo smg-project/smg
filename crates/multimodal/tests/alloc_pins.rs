@@ -5525,12 +5525,19 @@ fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
     let recording = record();
     let out_96k = processor.preprocess_decoded(std::slice::from_ref(&clip_96k));
     drop(recording);
-    let (sizes, _) = recorded();
+    let (sizes, seen) = recorded();
     assert!(!out_96k.expect("96 kHz").encoder_input.as_f32().is_empty());
-    // Strip alone is < 2 * LARGE; strip + deinterleave scratch would exceed 2 * LARGE.
-    assert!(
-        sizes.iter().all(|&s| s < 2 * LARGE),
-        "96 -> 24 kHz (orig_freq=4) grew the strip allocation: {sizes:?}"
+    // 96 -> 24 kHz (orig_freq=4, width=25, kernel_len=54): only the quantized strip
+    // ((32_768 / 4 - 1) * 4 + 54 + limb_pad) * 8 B is >= LARGE; 0 B of stride-2 scratch.
+    #[cfg(target_arch = "x86_64")]
+    let limb_pad = usize::from(std::arch::is_x86_feature_detected!("avx2")) * 3;
+    #[cfg(not(target_arch = "x86_64"))]
+    let limb_pad = 0;
+    let want_strip_bytes = ((32_768 / 4 - 1) * 4 + 54 + limb_pad) * size_of::<i64>();
+    assert_eq!(
+        (seen, sizes.as_slice()),
+        (1, &[want_strip_bytes][..]),
+        "96 -> 24 kHz (orig_freq=4) must allocate only the {want_strip_bytes}-byte strip (limb_pad={limb_pad}), got seen={seen} sizes={sizes:?}"
     );
     std::fs::write(&completed, b"ok").expect("record child completion");
 }
