@@ -8,8 +8,9 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
-        Arc,
+        mpsc, Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -25,7 +26,8 @@ use super::{
 };
 use crate::{
     engine::framework::admission::{
-        at_the_in_flight_read, edges::tests::logged, over_bit, BandTerms, Since,
+        at_the_in_flight_read, edges::tests::logged, over_bit, sizing::tests as sizing_tests,
+        BandTerms, OwnLimit, Since,
     },
     stages::cost_terms::CostTerm,
     tracking::Placed,
@@ -53,7 +55,10 @@ pub(crate) fn on_worker_load(step: impl Fn(&dyn Worker) + 'static) -> WorkerLoad
 }
 
 pub(in crate::engine::framework::admission) fn run_the_worker_load_step(worker: &dyn Worker) {
-    let step = WORKER_LOAD_STEP.with(|slot| slot.borrow().clone());
+    let step = WORKER_LOAD_STEP
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
     if let Some(step) = step {
         step(worker);
     }
@@ -81,8 +86,7 @@ fn room_with(
     workers: Arc<[Arc<dyn Worker>]>,
     queued: &[(usize, i32)],
 ) -> (Room, Instant) {
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
+    let mut admitted = Admitted::new(1);
     admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
     let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
@@ -175,6 +179,7 @@ fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     assert!(room.pick(1, 0, of(4)));
     assert!(!room.overloaded(0), "four tokens of ten");
@@ -192,7 +197,7 @@ fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
     };
     tally.dispatched(&lease, &target, Side::Single, 0, || true);
     room.admitted
-        .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (of(10), None));
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(10), None));
     let word = member.load.over.load(SeqCst);
     assert_ne!(word & over_bit(0, 0), 0, "ten tokens of ten stands");
     assert_ne!(word & over_bit(1, 0), 0, "live limit reads as full");
@@ -244,25 +249,60 @@ fn a_first_live_read_panic_in_judged_marks_the_worker_full() {
 }
 
 #[test]
-fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() {
+fn a_load_read_that_panics_during_a_restate_publishes_clear_and_signal_expiry() {
+    use smg_worker::worker::NamedValue;
+
+    use crate::load::signals::SignalColumn;
+
     let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.2,
+        bands: (-100, -11),
+        limit_percent: 80,
         ..BandTerms::default()
     };
     let hold = Hold {
         entries: BandEntries::of([entry]),
         ..COUNT_ONLY
     };
-    let rules = vec![queued_and_sent(10.0), live(1, 100.0)];
-    let (room, member, start) = single(hold, rules, 9);
+    let room = room_holding(
+        hold,
+        |admitted| {
+            let held =
+                SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+            admitted.name_signals(std::slice::from_ref(&held));
+            let rule0 = LoadLimitRule {
+                signals: [(held, 1.0)].into_iter().collect(),
+                ..queued_and_sent(10.0)
+            };
+            vec![rule0, live(1, 100.0)]
+        },
+        1,
+    );
+    let snapshot = |queued: i32, at: Instant| {
+        let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(
+            once((room.workers[0].url().to_owned(), report)).collect(),
+        )
+    };
+    let start = Instant::now();
+    room.staffed(&snapshot(9, start), start);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("a load limit counts the worker");
     assert!(room.pick(1, 0, Part::default()));
     let both = over_bit(0, 0) | over_bit(0, 1);
     assert_eq!(member.load.over.load(SeqCst) & both, both);
     let armed = Arc::new(AtomicBool::new(true));
     let _hook = panic_load_while(&armed);
     let report_at = start + Duration::from_secs(1);
-    let loads = room.loads(&[(0, 4)], report_at);
+    let loads = snapshot(4, report_at);
     room.admitted.reported(&loads, &room.clock, report_at);
     room.admitted.unbook(Key::Seed(1), FIRST);
     assert_eq!(
@@ -273,7 +313,7 @@ fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() 
     assert_ne!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
     assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
     assert!(!room.load_limits.open_at(0) && !room.load_limits.open_at(1));
-    // Report expiry was published despite the load panic: after MAX_AGE, refresh expires it.
+    // Signal expiry was published despite the load panic: after MAX_AGE, refresh expires it.
     let expired_at = report_at + MAX_AGE + Duration::from_secs(1);
     let _ = room.admitted.refresh(&room.clock, expired_at);
     let mut told = Vec::new();
@@ -282,11 +322,11 @@ fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() 
     assert_eq!(
         told[0],
         (0.0, 0.0, 0),
-        "expired report uncounts rule 0 on refresh"
+        "expired signal uncounts rule 0 on refresh"
     );
     armed.store(false, SeqCst);
     let heal_at = expired_at + Duration::from_secs(1);
-    let loads = room.loads(&[(0, 6)], heal_at);
+    let loads = snapshot(6, heal_at);
     room.admitted.reported(&loads, &room.clock, heal_at);
     assert_eq!(member.load.over.load(SeqCst), 0);
     assert!(room.load_limits.open_at(0) && room.load_limits.open_at(1));
@@ -707,13 +747,76 @@ fn a_concurrent_recovery_during_payload_drop_does_not_suppress_the_next_warning(
 }
 
 #[test]
+fn sized_measure_and_fits_recover_without_deadlock_on_payload_drop() {
+    struct RecoverOnDrop {
+        room: Arc<Room>,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            self.room.admitted.swept(&self.room.clock, self.at);
+        }
+    }
+
+    let room = Arc::new(room_holding(
+        measure::sizing(COUNT_ONLY),
+        |_| vec![live(0, 10.0)],
+        1,
+    ));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let room_for_thread = Arc::clone(&room);
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let armed = Arc::new(AtomicBool::new(true));
+        let step_at = Arc::new(AtomicUsize::new(1));
+        let armed_cb = Arc::clone(&armed);
+        let step_cb = Arc::clone(&step_at);
+        let room_cb = Arc::clone(&room_for_thread);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            let secs = u64::try_from(step_cb.fetch_add(1, SeqCst)).unwrap_or(1);
+            panic_any(RecoverOnDrop {
+                room: Arc::clone(&room_cb),
+                at: start + Duration::from_secs(secs),
+                armed: Arc::clone(&armed_cb),
+            });
+        });
+
+        let _ = room_for_thread.load_limits.measure(0);
+        assert!(
+            !room_for_thread.overloaded(0),
+            "reentrant sweep during sized measure() must recover"
+        );
+        assert_eq!(room_for_thread.load_limits.measure(0).room, 10.0);
+
+        armed.store(true, SeqCst);
+        let _ = room_for_thread.load_limits.fits(Part::default(), FIRST);
+        assert!(
+            !room_for_thread.overloaded(0),
+            "reentrant sweep during sized fits() must recover"
+        );
+        assert!(room_for_thread.load_limits.fits(Part::default(), FIRST));
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "sized measure()/fits() deadlocked on reentrant sweep during panic payload drop"
+    );
+    handle.join().expect("recovery thread completed");
+}
+
+#[test]
 fn a_worker_shared_by_two_admissions_warns_once_per_failed_scrape_and_resets_on_recovery() {
     let w = ready_worker("http://user:secret@10.0.0.1:8000/v1?token=topsecret", MODEL);
     let redacted = w.redacted_url().to_owned();
     let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
     let ids = vec![worker_id(&*w)];
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit(
         "alpha",
         (i32::MIN, -1),
@@ -781,8 +884,7 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
     let w = ready_worker("http://user:secret@10.0.0.1:8000/v1?token=topsecret", MODEL);
     let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
     let ids = vec![worker_id(&*w)];
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit(
         "alpha",
         (i32::MIN, -1),
@@ -850,5 +952,510 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
             .count(),
         1,
         "new episode warns once after a fully healthy scrape: {after_recovery_log}"
+    );
+}
+
+#[test]
+fn unbooking_request_in_flight_load_panic_recovers_on_drop_without_deadlocking_room_lock() {
+    use std::sync::mpsc;
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    struct RecoverOnDrop {
+        room: &'static Room,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            self.room.admitted.swept(&self.room.clock, self.at);
+        }
+    }
+
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        COUNT_ONLY,
+        |_| {
+            let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+            rule.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![rule]
+        },
+        1,
+    )));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert!(room.pick(1, 0, Part::default()));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let drop_recover = Arc::new(AtomicBool::new(true));
+    let (done_tx, done_rx) = mpsc::channel();
+    let armed_bg = Arc::clone(&armed);
+    let drop_bg = Arc::clone(&drop_recover);
+    thread::spawn(move || {
+        let armed_cb = Arc::clone(&armed_bg);
+        let drop_cb = Arc::clone(&drop_bg);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            if drop_cb.swap(false, SeqCst) {
+                panic_any(RecoverOnDrop {
+                    room,
+                    at: start + Duration::from_secs(1),
+                    armed: Arc::clone(&armed_cb),
+                });
+            }
+            panic_any("second episode panic");
+        });
+        let first_log = logged(|| {
+            room.admitted.unbook(Key::Seed(1), FIRST);
+        });
+        let _ = done_tx.send(first_log);
+    });
+
+    let first_log = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("unbooking with RecoverOnDrop payload must not deadlock on room_lock");
+    assert_eq!(
+        first_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1
+    );
+    assert!(!room.overloaded(0), "sweep during payload drop recovered");
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(100, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false),
+        "recovered request room must accept fitting request"
+    );
+    armed.store(true, SeqCst);
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("second episode panic");
+        }
+    });
+    let second_log = logged(|| {
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(2));
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1,
+        "next failure episode still warns after recovery during payload drop: {second_log}"
+    );
+}
+
+#[test]
+fn thread_teardown_dropping_worker_load_guard_with_request_in_flight_rule_does_not_abort() {
+    use std::cell::RefCell;
+
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let room = room_holding(
+        COUNT_ONLY,
+        |_| {
+            let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+            rule.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![rule]
+        },
+        1,
+    );
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert!(
+        room.workers[0].runtime_state().is_some(),
+        "test requires an observable worker whose guard drop invokes rejudged"
+    );
+
+    thread::scope(|s| {
+        let room_ref = &room;
+        s.spawn(move || {
+            thread_local! {
+                static HOST_GUARD: RefCell<Option<WorkerLoadGuard>> = const { RefCell::new(None) };
+            }
+            // Register HOST_GUARD's TLS destructor before acquiring the guard (whose increment
+            // runs `judged` -> `publish_request_room`) so LIFO TLS teardown drops HOST_GUARD after
+            // any TLS slot initialized during increment.
+            HOST_GUARD.with(|slot| assert!(slot.borrow().is_none()));
+            let guard = WorkerLoadGuard::with_key(Arc::clone(&room_ref.workers[0]), None);
+            assert_eq!(
+                room_ref
+                    .admitted
+                    .verdicts(&room_ref.load_limits, None)
+                    .for_request(950, 0)
+                    .overloaded(Role::Single, (room_ref.ids[0], 0)),
+                Some(true),
+                "increment must publish reduced room 900 before thread teardown"
+            );
+            HOST_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
+        })
+        .join()
+        .expect("thread exit dropping WorkerLoadGuard must not panic or abort");
+    });
+
+    assert_eq!(room.workers[0].load(), 0);
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false),
+        "published request room must reopen to 1000 after thread-exit guard drop"
+    );
+}
+
+#[test]
+fn dirty_slot_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
+    let finite = live(0, 10.0);
+    let unbound = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..live(1, 10.0)
+    };
+    let (room, member, start) = single(measure::sizing(COUNT_ONLY), vec![finite, unbound], 0);
+    assert!(room.pick(1, 0, Part::default()));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(!room.overloaded(0));
+    assert_eq!(sizing_tests::dirty_slots(&room.load_limits, 0), vec![0]);
+
+    let limits = Arc::clone(&room.load_limits);
+    let member_look = Arc::clone(&member);
+    let member_load = Arc::clone(&member);
+    let saw_odd_lookup = Arc::new(AtomicBool::new(false));
+    let odd_fit = Arc::new(AtomicBool::new(false));
+    let rejudge_requested = Arc::new(AtomicBool::new(false));
+    let retry_reads = Arc::new(AtomicUsize::new(0));
+    let saw_look = Arc::clone(&saw_odd_lookup);
+    let fit_look = Arc::clone(&odd_fit);
+    let rejudge_look = Arc::clone(&rejudge_requested);
+    look::at_the_look(move || {
+        fit_look.store(limits.fits(Part::default(), FIRST), SeqCst);
+        rejudge_look.store(member_look.load.rejudge.load(SeqCst), SeqCst);
+        saw_look.store(true, SeqCst);
+    });
+
+    let saw_cb = Arc::clone(&saw_odd_lookup);
+    let reads_cb = Arc::clone(&retry_reads);
+    let _hook = on_worker_load(move |_| {
+        if saw_cb.load(SeqCst)
+            && member_load.load.restating.load(SeqCst) & 1 == 0
+            && reads_cb.fetch_add(1, SeqCst) == 1
+        {
+            panic_any("dirty-slot retry running-window panic");
+        }
+    });
+
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert!(
+        saw_odd_lookup.load(SeqCst),
+        "look hook must run during restate"
+    );
+    assert!(
+        !odd_fit.load(SeqCst),
+        "odd-turn fit defers until post-restate"
+    );
+    assert!(
+        rejudge_requested.load(SeqCst),
+        "odd-turn lookup must request dirty-slot retry"
+    );
+    assert_eq!(
+        retry_reads.load(SeqCst),
+        2,
+        "finite rule must succeed and unbound rule panic during dirty-slot retry"
+    );
+    assert!(
+        member.load.load_panicked.load(SeqCst),
+        "retry panic must latch load_panicked"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "finite candidate.in_flight rule must be marked overloaded after dirty-slot retry panic"
+    );
+    assert!(
+        room.overloaded(0),
+        "worker must not remain available after dirty-slot retry panic"
+    );
+    assert!(!room.load_limits.open());
+    assert!(!room.load_limits.fits(Part::default(), FIRST));
+    assert!(
+        sizing_tests::dirty_slots(&room.load_limits, 0).is_empty(),
+        "post-rejudge refresh_slot must clear dirty slot"
+    );
+
+    saw_odd_lookup.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+    assert!(room.load_limits.fits(Part::default(), FIRST));
+}
+
+#[test]
+fn unsized_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
+    let finite = live(0, 10.0);
+    let unbound = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..live(1, 10.0)
+    };
+    let (room, member, start) = single(COUNT_ONLY, vec![finite, unbound], 0);
+    assert!(!room.overloaded(0));
+    assert!(room.load_limits.open());
+
+    let member_look = Arc::clone(&member);
+    let member_load = Arc::clone(&member);
+    let saw_look = Arc::new(AtomicBool::new(false));
+    let retry_reads = Arc::new(AtomicUsize::new(0));
+    let saw_hook = Arc::clone(&saw_look);
+    look::at_the_look(move || {
+        member_look.load.rejudge.store(true, SeqCst);
+        saw_hook.store(true, SeqCst);
+    });
+
+    let saw_cb = Arc::clone(&saw_look);
+    let reads_cb = Arc::clone(&retry_reads);
+    let _hook = on_worker_load(move |_| {
+        if saw_cb.load(SeqCst)
+            && member_load.load.restating.load(SeqCst) & 1 == 0
+            && reads_cb.fetch_add(1, SeqCst) == 1
+        {
+            panic_any("unsized retry running-window panic");
+        }
+    });
+
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert!(saw_look.load(SeqCst), "look hook must run during restate");
+    assert_eq!(
+        retry_reads.load(SeqCst),
+        2,
+        "finite rule must succeed and unbound rule panic during post-turn retry"
+    );
+    assert!(
+        member.load.load_panicked.load(SeqCst),
+        "retry panic must latch load_panicked"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "finite candidate.in_flight rule must be marked overloaded after unsized retry panic"
+    );
+    assert!(
+        room.overloaded(0),
+        "worker must not remain available after unsized retry panic"
+    );
+    assert!(!room.load_limits.open());
+
+    saw_look.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!room.overloaded(0));
+    assert!(room.load_limits.open());
+}
+
+#[test]
+fn follow_hosts_request_in_flight_load_panic_drops_after_locks_and_allows_reentrant_sweep() {
+    use std::num::NonZeroU32;
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            PlaceRequest, Prompt,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    struct RecoverOnDrop {
+        engine: &'static InProcess,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+        saw_kept_locked: Arc<AtomicBool>,
+        saw_turning_locked: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            let (kept_locked, turning_locked) = self.engine.with_spec(|spec| {
+                let admitted = spec.engine().admitted().expect("admitted");
+                (admitted.kept.is_locked(), admitted.turning.is_locked())
+            });
+            self.saw_kept_locked.store(kept_locked, SeqCst);
+            self.saw_turning_locked.store(turning_locked, SeqCst);
+            self.engine
+                .set_hosts(NonZeroU32::new(3).expect("three hosts"));
+            self.engine.sweep(self.at);
+            self.reentered.fetch_add(1, SeqCst);
+        }
+    }
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "share": "auto",
+                "load_limits": {
+                    "single": [{
+                        "limit": 1000,
+                        "metrics": [
+                            { "name": "candidate.in_flight", "multiplier": 100 },
+                            { "name": "request.prompt_tokens" }
+                        ]
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid policy spec");
+    let catalog = StageRegistry::builtin()
+        .stating_hosts()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("auto-share spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let start = Instant::now();
+    engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+    engine.sweep(start);
+    assert!(!engine.awaits_hosts());
+
+    let w: Arc<dyn Worker> = ready_worker("http://w0:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let members = PublishedList::new(workers);
+    let tokens_100 = vec![1_u32; 100];
+    let mut prime = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    prime.prompt = Prompt {
+        tokens: Some(&tokens_100),
+        ..Prompt::NONE
+    };
+    let placed = engine.place(&prime).expect("prime staffs worker");
+    drop(placed);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let drop_recover = Arc::new(AtomicBool::new(true));
+    let saw_kept_locked = Arc::new(AtomicBool::new(false));
+    let saw_turning_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = mpsc::channel();
+    let armed_bg = Arc::clone(&armed);
+    let drop_bg = Arc::clone(&drop_recover);
+    let kept_bg = Arc::clone(&saw_kept_locked);
+    let turning_bg = Arc::clone(&saw_turning_locked);
+    let reentered_bg = Arc::clone(&reentered);
+    let at = start + Duration::from_secs(1);
+    thread::spawn(move || {
+        let armed_cb = Arc::clone(&armed_bg);
+        let drop_cb = Arc::clone(&drop_bg);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            if drop_cb.swap(false, SeqCst) {
+                panic_any(RecoverOnDrop {
+                    engine,
+                    at,
+                    armed: Arc::clone(&armed_cb),
+                    saw_kept_locked: Arc::clone(&kept_bg),
+                    saw_turning_locked: Arc::clone(&turning_bg),
+                    reentered: Arc::clone(&reentered_bg),
+                });
+            }
+            panic_any("follow_hosts load panic");
+        });
+        let first_log = logged(|| {
+            engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+            engine.sweep(at);
+        });
+        let _ = done_tx.send(first_log);
+    });
+
+    let first_log = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("follow_hosts with RecoverOnDrop payload must not deadlock on kept or turning");
+    assert_eq!(
+        first_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1
+    );
+    assert!(
+        !saw_kept_locked.load(SeqCst),
+        "turn must unlock kept before dropping panic payload"
+    );
+    assert!(
+        !saw_turning_locked.load(SeqCst),
+        "turn must unlock turning before dropping panic payload"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "RecoverOnDrop must re-enter sweep cleanly after follow_hosts"
+    );
+    assert_eq!(
+        engine.with_spec(|spec| spec.engine().admitted().expect("admitted").hosts()),
+        3,
+        "re-entrant follow_hosts inside payload drop must apply host count change"
+    );
+
+    let mut check = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    check.prompt = Prompt {
+        tokens: Some(&tokens_100),
+        ..Prompt::NONE
+    };
+    engine
+        .place(&check)
+        .expect("recovered worker must accept fitting request after re-entrant sweep");
+
+    armed.store(true, SeqCst);
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) {
+            panic_any("second follow_hosts episode panic");
+        }
+    });
+    let second_log = logged(|| {
+        engine.set_hosts(NonZeroU32::new(4).expect("four hosts"));
+        engine.sweep(start + Duration::from_secs(2));
+    });
+    assert_eq!(
+        second_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1,
+        "next failure episode still warns after recovery during payload drop: {second_log}"
     );
 }

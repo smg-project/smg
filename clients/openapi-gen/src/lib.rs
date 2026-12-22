@@ -440,14 +440,17 @@ fn profile_responses(
 ) -> BTreeMap<String, Response> {
     let successful = serde_json::json!({
         "type": "array",
-        "description": "Addresses of workers on which the profiling operation succeeded",
+        "description": "Worker addresses on which the profiling operation succeeded, with credentials and query parameters masked",
         "items": {"type": "string"}
     });
     let failed = serde_json::json!({
         "type": "array",
         "description": "Workers on which the profiling operation failed",
         "minItems": 1,
-        "items": failed_worker_item("Worker address", "Error reported for this worker")
+        "items": failed_worker_item(
+            "Worker address with credentials and query parameters masked",
+            "Error reported for this worker",
+        )
     });
     BTreeMap::from([
         (

@@ -1,9 +1,11 @@
 //! What the handles of one link share, and the session the link runs on it.
 
 use std::{
+    any::Any,
     collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -27,14 +29,19 @@ use tonic::Status;
 use tracing::warn;
 
 use super::{
+    catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, DECIDE_ENDED, ENTRY_MAX,
-    LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued, State,
+    Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
+    TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
-        framework::admission::put_out::Mark,
-        in_process::{DigestInForce, Waiter},
+        framework::{admission::put_out::Mark, contained, release},
+        in_process::{
+            overlap::{ModelBlockSizes, ToldBlockSizes},
+            DigestInForce, Waiter,
+        },
         view::WorkerId,
     },
     service::{
@@ -44,8 +51,8 @@ use crate::{
         proto::{
             busy, completed, controller_frame, decide_answer, decision, gateway_frame,
             gateway_veto, released, ControllerFrame, DecideAnswer, DecideRequest, Decision,
-            GatewayFrame, GatewayVeto, HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion,
-            Welcome,
+            GatewayFrame, GatewayVeto, HashKind, HelloPage, ModelHashing, Released, Side, SpecAck,
+            SpecPush, VetoAssertion, Welcome,
         },
         protocol::{
             frame_ranges::{MAX_FRAME, VETOES_MAX},
@@ -60,11 +67,10 @@ use crate::{
 pub(super) struct Shared {
     state: Mutex<State>,
     dialing: AsyncMutex<()>,
-    spec: watch::Sender<Option<Arc<SpecPush>>>,
-    // The count of gateways a frame of the controller stated last (`ControllerFrame.gateways`):
-    // 0 until one states a count, and 1 where no controller is to state one. Written under
-    // the state's lock (`Self::count`).
+    spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
+    // Mirrors `State::gateways` outside the state lock (`Self::publish_gateways`).
     gateways: watch::Sender<u32>,
+    hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
     says_breaker: AtomicBool,
@@ -124,11 +130,19 @@ impl Drop for Unread {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        let mut retired = Marks::default();
         let mut state = shared.state.lock();
         let mut unread = state
             .current(self.session)
             .and_then(|open| open.unread.take());
-        state.hand_back(unread.as_mut());
+        state.hand_back(unread.as_mut(), &mut retired);
+        drop(state);
+        let mut first = None;
+        retired.drop_into(&mut first);
+        catching(&mut first, move || drop(unread));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
     }
 }
 
@@ -163,6 +177,25 @@ fn waited(frame: gateway_frame::Frame, late: bool) -> gateway_frame::Frame {
     }
 }
 
+fn hashing_of(hashing: &[ModelHashing]) -> Option<Arc<ModelBlockSizes>> {
+    #[cfg(test)]
+    super::tests::run_at_the_making();
+    let mut map = FxHashMap::default();
+    for entry in hashing {
+        if entry.model.is_empty() || entry.block_size == 0 {
+            continue;
+        }
+        if !matches!(
+            HashKind::try_from(entry.kind),
+            Ok(HashKind::Unspecified | HashKind::Token)
+        ) {
+            continue;
+        }
+        map.insert(Box::<str>::from(entry.model.as_str()), entry.block_size);
+    }
+    (!map.is_empty()).then(|| Arc::new(map))
+}
+
 impl Shared {
     /// A link's state ahead of its first session.
     pub(super) fn new() -> Arc<Self> {
@@ -177,6 +210,8 @@ impl Shared {
                 cut: 0,
                 session: 0,
                 welcome: Arc::default(),
+                gateways: 0,
+                spec: None,
                 stopped,
                 line: VecDeque::new(),
                 dropped: 0,
@@ -188,6 +223,7 @@ impl Shared {
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
                 decodes: FxHashMap::default(),
+                decode_calls: 0,
                 pins: Pins::default(),
                 paged: false,
                 unpaged: false,
@@ -201,6 +237,7 @@ impl Shared {
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             gateways: watch::Sender::new(0),
+            hashing: Arc::default(),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
         })
@@ -227,7 +264,7 @@ impl Shared {
         self.dialing.lock().await
     }
 
-    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<Arc<SpecPush>>> {
+    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<(u64, Arc<SpecPush>)>> {
         self.spec.subscribe()
     }
 
@@ -235,33 +272,103 @@ impl Shared {
         self.gateways.subscribe()
     }
 
-    /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
-    /// that moved the count the link holds. A 0, or no count at all, leaves the count before
-    /// standing, and the same count wakes no reader. The caller holds the state's lock and read
-    /// the frame's term at or above the floor: counts are kept in frame order, none of a session
-    /// let go. [`Self::welcomed`] and [`Self::alone`] keep 1 where no controller is to state one.
-    fn count(&self, gateways: Option<u32>) -> bool {
-        gateways
-            .filter(|&gateways| gateways != 0)
-            .is_some_and(|gateways| {
-                self.gateways
-                    .send_if_modified(|last| mem::replace(last, gateways) != gateways)
-            })
+    #[inline]
+    pub(super) fn hashing_block_size(&self, model: &str) -> Option<u32> {
+        self.hashing.get(model)
+    }
+
+    pub(super) fn hashing(&self) -> Arc<ToldBlockSizes> {
+        Arc::clone(&self.hashing)
+    }
+
+    /// Mirrors `State::gateways` to watchers once `Shared::state` is released. `State` is read
+    /// under the watch's write lock, so the last publisher stores the latest count. Lock order:
+    /// watch, then `Shared::state`; never borrow `gateways` or `spec` while holding
+    /// `Shared::state`.
+    fn publish_gateways(&self) {
+        self.gateways.send_if_modified(|last| {
+            let current = self.state.lock().gateways;
+            mem::replace(last, current) != current
+        });
+    }
+
+    /// Mirrors `origin` to `self.spec` watchers once `Shared::state` is released, skipping if a
+    /// newer push has already superseded `origin` in `State::spec`. Callers publish `gateways`
+    /// first so readers never observe `origin` with a stale count. Lock order: watch, then
+    /// `Shared::state`; never borrow `gateways` or `spec` while holding `Shared::state`.
+    fn publish_spec(&self, origin: &Arc<SpecPush>) {
+        let mut before = None;
+        self.spec.send_if_modified(|last| {
+            if last.as_ref().is_some_and(|(_, p)| Arc::ptr_eq(p, origin)) {
+                return false;
+            }
+            let state = self.state.lock();
+            let Some((session, current)) = state
+                .spec
+                .as_ref()
+                .filter(|(_, current)| Arc::ptr_eq(current, origin))
+            else {
+                return false;
+            };
+            let current = (*session, Arc::clone(current));
+            drop(state);
+            before = last.replace(current);
+            true
+        });
+        drop(before);
     }
 
     fn alone(&self, welcome: &Arc<Welcome>) {
-        let state = self.state.lock();
-        // Read in a statement of its own: the count's writer takes the lock that this read holds.
-        let none = *self.gateways.borrow() == 0;
-        let alone = none && Arc::ptr_eq(&state.welcome, welcome) && self.count(Some(1));
+        let mut state = self.state.lock();
+        let alone = state.gateways == 0 && Arc::ptr_eq(&state.welcome, welcome);
+        if alone {
+            state.gateways = 1;
+        }
         drop(state);
         if alone {
+            self.publish_gateways();
             warn!(
                 "no controller stated a count of gateways, and none has held a session with \
                  this gateway for a grace period: it takes the whole of each limit, as one \
                  host alone"
             );
         }
+    }
+
+    fn awaits_alone(&self, welcome: &Arc<Welcome>) -> bool {
+        let state = self.state.lock();
+        Arc::ptr_eq(&state.welcome, welcome) && state.gateways == 0
+    }
+
+    async fn sleep_alone(shared: Weak<Self>, welcome: Arc<Welcome>) {
+        sleep(Duration::from_millis(u64::from(welcome.grace_period_ms))).await;
+        if let Some(shared) = shared.upgrade() {
+            shared.alone(&welcome);
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the grace timer holds only a weak link and exits after grace_period_ms"
+    )]
+    fn schedule_alone(self: &Arc<Self>, welcome: Arc<Welcome>) {
+        if self.awaits_alone(&welcome) {
+            let shared = Arc::downgrade(self);
+            drop(tokio::spawn(Self::sleep_alone(shared, welcome)));
+        }
+    }
+
+    fn fail_on_panic(
+        self: &Arc<Self>,
+        session: u64,
+        welcome: Option<Arc<Welcome>>,
+        panic: Box<dyn Any + Send>,
+    ) -> ! {
+        contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
+        if let Some(welcome) = welcome {
+            contained(|| self.schedule_alone(welcome));
+        }
+        resume_unwind(panic);
     }
 
     pub(super) fn say_breaker(&self) {
@@ -307,14 +414,21 @@ impl Shared {
             credit: 0,
             pending: FxHashMap::default(),
             _stop: stop,
+            retired: Marks::default(),
         });
         let (session, floor) = (state.session, state.floor);
         drop(state);
-        drop(before);
         let seat = SessionPlace {
             shared: self,
             session,
         };
+        let mut first = None;
+        for open in before.0.into_iter().chain(before.1) {
+            catching(&mut first, move || open.drop_contained());
+        }
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
         (seat, floor)
     }
 
@@ -358,16 +472,32 @@ impl Shared {
         })
     }
 
-    /// The count is kept ahead of the decide stream's open: a controller that welcomes and then
-    /// refuses that stream stated its count all the same.
-    pub(super) fn welcomed(&self, session: u64, term: u64, gateways: Option<u32>) {
+    /// The count and told block sizes are kept ahead of the decide stream's open: a controller
+    /// that welcomes and then refuses that stream stated both all the same.
+    pub(super) fn welcomed(
+        &self,
+        session: u64,
+        term: u64,
+        gateways: Option<u32>,
+        hashing: &[ModelHashing],
+    ) {
+        let told = hashing_of(hashing);
         let mut state = self.state.lock();
         if state.session != session || term < state.floor {
+            drop(state);
+            drop(told);
             return;
         }
         state.floor = term;
-        let alone = self.count(gateways.or(Some(1))) && gateways.is_none();
+        let moved = state.count(gateways.or(Some(1)));
+        let alone = moved && gateways.is_none();
+        let old_hashing = self.hashing.set(told);
         drop(state);
+        // The replaced block sizes are freed outside the lock.
+        drop(old_hashing);
+        if moved {
+            self.publish_gateways();
+        }
         if alone {
             warn!(
                 "the controller states no count of gateways: this gateway takes the whole of \
@@ -384,6 +514,8 @@ impl Shared {
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
     ) -> Option<[JoinHandle<()>; 2]> {
+        let mut wakes = Wakes::default();
+        let mut retired = Marks::default();
         let (stopped, line, welcome) = {
             let mut state = self.state.lock();
             if state.session != session {
@@ -403,7 +535,7 @@ impl Shared {
                     state.line = mem::take(&mut line);
                     break;
                 }
-                state.left(lease);
+                state.left(lease, &mut retired);
             }
             if term >= state.floor {
                 state.floor = term;
@@ -414,11 +546,24 @@ impl Shared {
             state.welcome = Arc::clone(&welcome);
             state.open = Some(open);
             state.ended = None;
-            state.asks_again();
+            state.asks_again(&mut wakes);
             (state.stopped.clone(), line, welcome)
         };
         // The line's buffer is freed outside the lock.
         drop(line);
+        let mut first = None;
+        retired.drop_into(&mut first);
+        // Notify before spawning readers; close and arm grace fallback if a waker panics.
+        if let Some(panic) = wakes.flush() {
+            if first.is_some() {
+                release(panic);
+            } else {
+                first = Some(panic);
+            }
+        }
+        if let Some(panic) = first {
+            self.fail_on_panic(session, Some(welcome), panic);
+        }
         Some([
             self.reader(
                 session,
@@ -499,11 +644,14 @@ impl Shared {
             None
         };
         drop(state);
-        drop(open);
+        if let Some(open) = open {
+            open.drop_contained();
+        }
     }
 
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
+        let mut retired = Marks::default();
         let (generation, settings, vetoes, (held, mut pins, states_all)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
@@ -534,9 +682,10 @@ impl Shared {
                 state.generation,
                 settings,
                 vetoes,
-                state.listed(offered, now),
+                state.listed(offered, now, &mut retired),
             )
         };
+        drop(retired);
         let mut first = hello(gateway_id, floor, generation, vetoes);
         if let Some(gateway_frame::Frame::Hello(hello_body)) = &mut first.frame {
             if let Some(settings) = settings {
@@ -676,12 +825,20 @@ impl Shared {
         }
     }
 
-    pub(super) fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
+    pub(super) fn spec_ack(
+        &self,
+        session: Option<u64>,
+        generation: u64,
+        taken: Result<(), String>,
+    ) {
         let mut state = self.state.lock();
         if taken.is_ok() {
             state.generation = generation;
         }
         state.refused = taken.is_err();
+        if session.is_some_and(|origin| state.session != origin) {
+            return;
+        }
         let frame = gateway_frame::Frame::SpecAck(SpecAck {
             generation,
             accepted: taken.is_ok(),
@@ -699,13 +856,15 @@ impl Shared {
     }
 
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
-        Self::report_locked(self.state.lock(), frame, single);
+        let mut retired = Marks::default();
+        Self::report_locked(self.state.lock(), frame, single, &mut retired);
     }
 
     fn report_locked(
         mut state: MutexGuard<'_, State>,
         mut frame: gateway_frame::Frame,
         single: bool,
+        retired: &mut Marks,
     ) {
         if let gateway_frame::Frame::Completed(ended) = &mut frame {
             let cancelled = ended.class() == completed::Class::Cancelled;
@@ -736,19 +895,19 @@ impl Shared {
                 .and_then(|(lease, _)| state.leases.get(&lease))
                 .is_some_and(Held::single);
         let Some(open) = state.open.as_ref() else {
-            state.wait(frame, single);
+            state.wait(frame, single, retired);
             return;
         };
         match open.reports.try_send((frame, single.then(Instant::now))) {
-            Ok(()) => state.left(lease),
+            Ok(()) => state.left(lease, retired),
             Err(mpsc::error::TrySendError::Full((frame, _))) => {
                 let full = state.close(Error::FrameQueueFull);
-                state.wait(frame, single);
+                state.wait(frame, single, retired);
                 drop(state);
                 drop(full);
             }
             Err(mpsc::error::TrySendError::Closed((frame, _))) => {
-                state.wait(frame, single);
+                state.wait(frame, single, retired);
             }
         }
     }
@@ -772,11 +931,13 @@ impl Shared {
         deadline: Option<Instant>,
         cut: usize,
     ) -> Result<Pending<&Self>, DecisionUnavailable> {
+        let decode_of = request.decode_of;
         let (session, id, answer) = self.queued(request, deadline, cut)?;
         Ok(Pending {
             shared: self,
             session,
             id,
+            decode_of,
             deadline,
             answer,
         })
@@ -789,11 +950,13 @@ impl Shared {
         deadline: Option<Instant>,
         cut: usize,
     ) -> Result<Pending<Arc<Self>>, DecisionUnavailable> {
+        let decode_of = request.decode_of;
         let (session, id, answer) = self.queued(request, deadline, cut)?;
         Ok(Pending {
             shared: Arc::clone(self),
             session,
             id,
+            decode_of,
             deadline,
             answer,
         })
@@ -804,7 +967,7 @@ impl Shared {
         mut request: DecideRequest,
         deadline: Option<Instant>,
         mut cut: usize,
-    ) -> Result<(u64, Id, oneshot::Receiver<Answer>), DecisionUnavailable> {
+    ) -> Result<(u64, Id, oneshot::Receiver<Delivered>), DecisionUnavailable> {
         let mut state = self.state.lock();
         let state = &mut *state;
         let protocol = state.welcome.protocol;
@@ -895,34 +1058,53 @@ impl Shared {
                     };
                     let status = match next {
                         Some(Ok(frame)) => {
-                            read(&shared, session, frame);
+                            if let Err(panic) =
+                                catch_unwind(AssertUnwindSafe(|| read(&shared, session, frame)))
+                            {
+                                shared.fail_on_panic(session, welcome, panic);
+                            }
                             continue;
                         }
                         Some(Err(status)) => status,
                         None => Status::ok(clean_end),
                     };
-                    Self::end(shared.state.lock(), session, status.into());
+                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                        Self::end(shared.state.lock(), session, status.into());
+                    })) {
+                        shared.fail_on_panic(session, welcome, panic);
+                    }
                     break;
                 }
             }
             let Some(welcome) = welcome else {
                 return;
             };
-            let left = |shared: Arc<Self>| {
-                let state = shared.state.lock();
-                Arc::ptr_eq(&state.welcome, &welcome) && *shared.gateways.borrow() == 0
-            };
-            if !shared.upgrade().is_some_and(left) {
+            if !shared
+                .upgrade()
+                .is_some_and(|shared| shared.awaits_alone(&welcome))
+            {
                 return;
             }
-            sleep(Duration::from_millis(u64::from(welcome.grace_period_ms))).await;
-            if let Some(shared) = shared.upgrade() {
-                shared.alone(&welcome);
-            }
+            Self::sleep_alone(shared, welcome).await;
         })
     }
 
     pub(super) fn read_session(&self, session: u64, frame: ControllerFrame) {
+        enum Effect {
+            None,
+            Spec {
+                push: Arc<SpecPush>,
+                before: Option<(u64, Arc<SpecPush>)>,
+            },
+            Hashing(Option<Arc<ModelBlockSizes>>),
+            Preempt(Arc<Mark>),
+        }
+
+        let told = match &frame.frame {
+            Some(controller_frame::Frame::Hashing(push)) => hashing_of(&push.models),
+            _ => None,
+        };
+        let mut wakes = Wakes::default();
         let mut state = self.state.lock();
         // A frame its reader held across its session's end.
         if state.session != session {
@@ -935,34 +1117,64 @@ impl Shared {
         }
         // A controller tells a moved count in any frame; a build that knows no count states none,
         // and a replica that does not lead states 0.
-        self.count(frame.gateways);
-        match frame.frame {
+        let moved = state.count(frame.gateways);
+        let mut closed = None;
+        let effect = match frame.frame {
             Some(controller_frame::Frame::NotLeader(not_leader)) => {
-                Self::end(state, session, Error::NotLeader(not_leader.leader_address));
+                closed = state.close(Error::NotLeader(not_leader.leader_address));
+                Effect::None
             }
             Some(controller_frame::Frame::Spec(push)) => {
-                let before = self.spec.send_replace(Some(Arc::new(push)));
-                drop(state);
-                drop(before);
+                let push = Arc::new(push);
+                let before = state.spec.replace((session, Arc::clone(&push)));
+                Effect::Spec { push, before }
             }
+            Some(controller_frame::Frame::Hashing(_)) => Effect::Hashing(self.hashing.set(told)),
             // A turn of a ticket the link has no room to keep ends the session, as a full report
             // queue does. The next session is told every turn that stands again, so the turns
             // kept here go with this one.
             Some(controller_frame::Frame::Turns(turns)) => {
                 let now = Instant::now();
-                if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
+                let mut turn = |id| state.turn(id, now, &mut wakes);
+                if !turns.tickets.into_iter().all(&mut turn) {
                     state.turned.clear();
-                    Self::end(state, session, Error::FrameQueueFull);
+                    closed = state.close(Error::FrameQueueFull);
                 }
+                Effect::None
             }
-            Some(controller_frame::Frame::Preempt(named)) => {
-                let wait = state.wait_of(named.lease_id);
-                drop(state);
-                if let Some(wait) = wait {
-                    wait.put_out();
-                }
+            Some(controller_frame::Frame::Preempt(named)) => state
+                .wait_of(named.lease_id)
+                .map_or(Effect::None, Effect::Preempt),
+            _ => Effect::None,
+        };
+        drop(state);
+        let mut first = None;
+        if moved || matches!(effect, Effect::Spec { .. }) {
+            catching(&mut first, || self.publish_gateways());
+        }
+        match effect {
+            Effect::None => {}
+            Effect::Spec { push, before } => {
+                drop(before);
+                catching(&mut first, || self.publish_spec(&push));
             }
-            _ => {}
+            Effect::Hashing(before) => drop(before),
+            Effect::Preempt(wait) => catching(&mut first, || {
+                wait.put_out();
+            }),
+        }
+        if let Some(open) = closed {
+            catching(&mut first, move || open.drop_contained());
+        }
+        if let Some(panic) = wakes.flush() {
+            if first.is_some() {
+                release(panic);
+            } else {
+                first = Some(panic);
+            }
+        }
+        if let Some(panic) = first {
+            resume_unwind(panic);
         }
     }
 
@@ -971,6 +1183,8 @@ impl Shared {
     }
 
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
+        let mut wakes = Wakes::default();
+        let mut retired = Marks::default();
         let mut state = self.state.lock();
         if state.session != session {
             return;
@@ -983,7 +1197,7 @@ impl Shared {
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
                 open.credit = open.credit.saturating_add(credit.window);
-                state.has_room();
+                state.has_room(&mut wakes);
                 return;
             }
             Some(decide_answer::Answer::Decision(decision)) => {
@@ -1016,27 +1230,46 @@ impl Shared {
         };
         let waiting = open.pending.get_mut(id);
         let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
-        let undelivered = match waiting.and_then(Waiting::take) {
-            Some(sender) => sender.send(answer).err(),
-            None => Some(answer),
-        };
+        let sender = waiting.and_then(Waiting::take);
+        let deliver = sender.as_ref().is_some_and(|sender| !sender.is_closed());
         if left {
             open.pending.remove(id);
         }
-        if let (Some((lease, own, decode)), None) = (held, &undelivered) {
-            state.enter(lease, own, decode);
-        }
-        if let (Some((ticket, wait)), None) = (queued, &undelivered) {
-            let now = Instant::now();
-            state.answered(ticket, now + wait + TICKET_KEPT, now);
+        let mut provisional = Provisional::default();
+        if deliver {
+            if let Some((lease, own, decode)) = held {
+                provisional = state.enter(lease, own, decode, &mut retired);
+            }
+            if let Some((ticket, wait)) = queued {
+                let now = Instant::now();
+                state.answered(ticket, now + wait + TICKET_KEPT, now);
+            }
         }
         drop(state);
-        if let Some(Answer::Decision(decision, _)) = undelivered {
-            self.release(decision);
+        drop(retired);
+        #[cfg(test)]
+        test_hook::before_decide_send();
+        let delivered = match (sender, provisional.decode_gate()) {
+            (Some(sender), Some(gate)) if !gate.is_open() => Err((Some(sender), answer)),
+            (Some(sender), gate) if deliver => match sender.send((answer, gate)) {
+                Ok(()) => Ok(()),
+                Err((answer, _)) => Err((None, answer)),
+            },
+            (sender, _) => Err((sender, answer)),
+        };
+        if let Err((unsent, answer)) = delivered {
+            if let Answer::Decision(decision, _) = answer {
+                self.release_decision(decision, provisional);
+            }
+            drop(unsent);
         }
     }
 
     pub(super) fn release(&self, decision: Decision) {
+        self.release_decision(decision, Provisional::default());
+    }
+
+    fn release_decision(&self, decision: Decision, mut provisional: Provisional) {
         let mut leases = decision.leases.iter().peekable();
         while let Some(lease) = leases.next() {
             // A pair's two sides come under one id; one frame that names no side gives back both
@@ -1053,7 +1286,18 @@ impl Shared {
                 // An unknown side gives back the whole lease.
                 side: side.into(),
             });
-            self.report(frame, side == Side::Single);
+            if provisional.is_for(lease.id) {
+                let mut retired = Marks::default();
+                let mut state = self.state.lock();
+                // Undo `read_decide`'s provisional entry; a new lease leaves the Hello even while
+                // its release waits in `line`, as it was never dispatched. A decode call's release
+                // is skipped once session close, `again`, a dispatch, or decode end retired it.
+                if state.rollback(mem::take(&mut provisional), ended(&frame), &mut retired) {
+                    Self::report_locked(state, frame, side == Side::Single, &mut retired);
+                }
+            } else {
+                self.report(frame, side == Side::Single);
+            }
         }
         // Letting the ticket go first keeps a turn that crosses the release out of the turns kept.
         if let Some(decision::Outcome::Queue(queue)) = &decision.outcome {
@@ -1075,19 +1319,23 @@ impl Shared {
     pub(super) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
         state.unfiled.retain(|(read, _)| *read != id);
-        state.files(id, waiter);
+        let turned = state.files(id, waiter);
         state.roomless.remove(&id);
+        drop(state);
+        Wakes::notify_if(turned, waiter);
     }
 
     pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
-        state.files(id, waiter);
+        let mut turned = state.files(id, waiter);
         if state.open.as_ref().is_some_and(|open| open.credit > 0) {
             state.roomless.remove(&id);
-            waiter.turned();
+            turned = turned || waiter.mark_turned();
         } else {
             state.roomless.insert(id);
         }
+        drop(state);
+        Wakes::notify_if(turned, waiter);
     }
 
     pub(super) fn forgets(&self, id: u64) {
@@ -1106,6 +1354,7 @@ impl Shared {
 
     /// [`Self::lets_go`] and queues `frame` under one lock, ahead of any late answer for `id`.
     pub(super) fn lets_go_with(&self, id: u64, frame: Option<gateway_frame::Frame>) {
+        let mut retired = Marks::default();
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
@@ -1113,10 +1362,11 @@ impl Shared {
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
         if let Some(frame) = frame {
-            Self::report_locked(state, frame, false);
+            Self::report_locked(state, frame, false, &mut retired);
         } else {
             drop(state);
         }
+        drop(retired);
         #[cfg(test)]
         test_hook::after_lets_go(id);
     }
@@ -1125,13 +1375,26 @@ impl Shared {
 #[derive(Debug)]
 pub(super) struct Pending<S: Deref<Target = Shared>> {
     shared: S,
-    session: u64,
+    pub(super) session: u64,
     id: Id,
+    decode_of: Option<u64>,
     deadline: Option<Instant>,
-    pub(super) answer: oneshot::Receiver<Answer>,
+    pub(super) answer: oneshot::Receiver<Delivered>,
 }
 
 impl<S: Deref<Target = Shared>> Pending<S> {
+    fn accept(
+        delivered: Result<Delivered, oneshot::error::RecvError>,
+    ) -> Result<Answer, DecisionUnavailable> {
+        match delivered {
+            // Only a session close fails the gate: it already restored the chosen decode (or queued
+            // a whole-pair release if prefill left) and kept the id, so this answer drops unreleased.
+            Ok((_, Some(gate))) if !gate.accept() => Err(DecisionUnavailable::Ended),
+            Ok((answer, _)) => Ok(answer),
+            Err(_) => Err(DecisionUnavailable::Ended),
+        }
+    }
+
     pub(super) async fn wait(mut self) -> Result<Answer, DecisionUnavailable> {
         let answer = match self.deadline {
             Some(at) => timeout_at(at, &mut self.answer)
@@ -1139,19 +1402,20 @@ impl<S: Deref<Target = Shared>> Pending<S> {
                 .map_err(|_| DecisionUnavailable::Late)?,
             None => (&mut self.answer).await,
         };
-        answer.map_err(|_| DecisionUnavailable::Ended)
+        Self::accept(answer)
     }
 
     #[inline]
     pub(super) async fn answered_by(
         &mut self,
         at: Option<Instant>,
-    ) -> Result<Result<Answer, oneshot::error::RecvError>, Elapsed> {
+    ) -> Result<Result<Answer, DecisionUnavailable>, Elapsed> {
         let end = &mut self.answer;
-        match at {
-            Some(at) => timeout_at(at, end).await,
-            None => Ok(end.await),
-        }
+        let received = match at {
+            Some(at) => timeout_at(at, end).await?,
+            None => end.await,
+        };
+        Ok(Self::accept(received))
     }
 
     #[inline]
@@ -1173,7 +1437,9 @@ impl<S: Deref<Target = Shared>> Pending<S> {
 
 impl<S: Deref<Target = Shared>> Drop for Pending<S> {
     fn drop(&mut self) {
+        let cancelled = !self.answer.is_terminated();
         self.answer.close();
+        let delivered = self.answer.try_recv().ok();
         let mut state = self.shared.state.lock();
         let own = state.session == self.session;
         if let Some(open) = state.open.as_mut().filter(|_| own) {
@@ -1186,10 +1452,35 @@ impl<S: Deref<Target = Shared>> Drop for Pending<S> {
                 }
             }
         }
+        let release = match delivered {
+            Some((Answer::Decision(decision, _), Some(gate))) if gate.cancel_by_caller() => {
+                self.decode_of.and_then(|lease| {
+                    let prefill = state.leases.contains_key(&lease);
+                    let (call, gate) = state.decodes.get_mut(&lease)?.cancel_provisional(
+                        self.session,
+                        self.id.as_slice(),
+                        prefill,
+                    )?;
+                    Some((decision, Provisional::decode(lease, call, gate)))
+                })
+            }
+            Some((Answer::Decision(decision, _), None)) => Some((decision, Provisional::default())),
+            None => {
+                if let Some(lease) = self.decode_of.filter(|_| cancelled) {
+                    let prefill = state.leases.contains_key(&lease);
+                    if let Some(decode) = state.decodes.get_mut(&lease) {
+                        let _ =
+                            decode.cancel_provisional(self.session, self.id.as_slice(), prefill);
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
         drop(state);
         // A send that won the race with close may still be in the channel.
-        if let Ok(Answer::Decision(decision, _)) = self.answer.try_recv() {
-            self.shared.release(decision);
+        if let Some((decision, provisional)) = release {
+            self.shared.release_decision(decision, provisional);
         }
     }
 }

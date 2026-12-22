@@ -14,7 +14,7 @@ use engine_zmq_client::{
     codec::{decode_msgpack, tensor::WireTensor, OpaqueValue},
     mock_engine::{
         connect_to_frontend, default_ready_response, hello, EngineInbound, MockEngineInput,
-        MockEngineOutput, MOCK_DEADLINE,
+        MockEngineOutput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -51,8 +51,8 @@ use super::*;
 use crate::{
     kv_events::{self, KvEventRelay},
     testing::{
-        assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
-        next_batch, reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, bound_port, captured_logs, grpc_channel,
+        handshake_address, http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     tokenizer_bundle, ServicerError,
 };
@@ -245,15 +245,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {
@@ -634,15 +625,8 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     let handshake = handshake_address(dir.path());
     let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let address = format!("http://{}", server.address());
-    let mut client = VllmEngineClient::connect(address.clone()).await.unwrap();
-    let mut health = HealthClient::new(
-        Channel::from_shared(address)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap(),
-    );
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
 
     let before = client
         .health_check(vllm::HealthCheckRequest::default())
@@ -3148,9 +3132,7 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(tokenizer_dir.to_string_lossy().into_owned());
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
 
     let mut stream = client
         .get_tokenizer(common::GetTokenizerRequest::default())
@@ -3217,9 +3199,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
         model_info(),
     ))
     .expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3237,9 +3217,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(missing.to_string_lossy().into_owned());
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3314,6 +3292,7 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
             break;
         }
     }
+    drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -3381,6 +3360,7 @@ async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
         .expect("a batch");
     assert!(batch.events.is_empty());
     assert!(batch.load.as_ref().is_some_and(|load| load.load_only));
+    drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -3452,29 +3432,34 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
 
     let state = &h.server.state;
     let source = kv_events::LoadFromState(Arc::downgrade(state));
+    let rank0 = kv_events::LoadSource::load(&source, Some(0)).expect("rank 0 placeholder");
     assert_eq!(
-        kv_events::LoadSource::load(&source, Some(0))
-            .expect("rank 0 placeholder")
-            .dp_rank_count,
+        rank0.dp_rank_count,
         Some(0),
         "unreported placeholder marks dp_rank_count = 0 on the push path"
     );
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(1))
-            .expect("rank 1 reported")
-            .dp_rank_count,
-        Some(2)
-    );
+    assert_eq!(rank0.dp_rank_mask, Some(0b11));
+    let rank1 = kv_events::LoadSource::load(&source, Some(1)).expect("rank 1 reported");
+    assert_eq!(rank1.dp_rank_count, Some(2));
+    assert_eq!(rank1.dp_rank_mask, Some(0b11));
     for load in &answer.loads {
         let mut expected = common::EngineLoad::from(load);
         expected.waiting_uncached_tokens =
             Some(u32::try_from(load.num_waiting_uncached_tokens).unwrap_or(0));
-        assert_eq!(
-            state.rank_load(Some(load.dp_rank)),
-            Some(expected),
-            "rank {}",
-            load.dp_rank
-        );
+        let actual = state
+            .rank_load(Some(load.dp_rank))
+            .expect("relay rank record");
+        if load.is_placeholder {
+            assert_eq!(actual.age_ms, 0, "rank {}", load.dp_rank);
+        } else {
+            assert!(
+                actual.age_ms > 0,
+                "rank {} must report sample age",
+                load.dp_rank
+            );
+            expected.age_ms = actual.age_ms;
+        }
+        assert_eq!(actual, expected, "rank {}", load.dp_rank);
     }
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(2)).is_none());
@@ -3553,6 +3538,7 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
                 start_sequence_number: 0,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
             }),
     )
     .await
@@ -6892,6 +6878,7 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
     );
 
+    drop(kv_stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7158,6 +7145,462 @@ async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_hands
         "expected timeout detail, got: {}",
         err.message()
     );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn loads_only_subscription_for_lone_nonzero_rank_streams_and_masks_that_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 1;
+    cfg.model.data_parallel_size = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    let (_engine_in, mut engine_out) = engine.split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let polled_before = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("polled before snapshot")
+        .into_inner();
+    let polled_ranks_before: Vec<i32> = polled_before.loads.iter().map(|l| l.dp_rank).collect();
+    assert_eq!(polled_ranks_before, [1]);
+    assert_eq!(polled_before.dp_rank_count, 1);
+    assert!(!polled_before.dp_rank_count_verified);
+
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let placeholder = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("placeholder in time")
+        .expect("stream ok")
+        .expect("placeholder batch");
+    assert_eq!(placeholder.dp_rank, Some(1));
+    let load = placeholder.load.expect("placeholder EngineLoad");
+    assert_eq!(load.dp_rank_count, Some(0));
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+
+    engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 3,
+                num_waiting_reqs: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batch = tokio::time::timeout_at(deadline, stream.message())
+            .await
+            .expect("reported rank 1 in time")
+            .expect("stream ok")
+            .expect("reported batch");
+        assert_eq!(batch.dp_rank, Some(1));
+        let load = batch.load.expect("reported EngineLoad");
+        assert_eq!(load.dp_rank_mask, Some(0b10));
+        if load.dp_rank_count == Some(1) && load.running_requests == 3 {
+            break;
+        }
+    }
+    let polled_after = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("polled after snapshot")
+        .into_inner();
+    let polled_ranks_after: Vec<i32> = polled_after.loads.iter().map(|l| l.dp_rank).collect();
+    assert_eq!(polled_ranks_after, [1]);
+    assert_eq!(polled_after.dp_rank_count, 1);
+    assert!(polled_after.dp_rank_count_verified);
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn same_host_kv_subscription_emits_heartbeats_for_lone_nonzero_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    model.kv_events_endpoint = format!("ipc://{}/kv.sock", dir.path().display());
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            load_records_before_first_batch: true,
+            ..Default::default()
+        })
+        .await
+        .expect("kv stream subscribes")
+        .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("heartbeat arrives for lone nonzero rank")
+        .expect("stream ok")
+        .expect("batch item");
+    assert_eq!(batch.dp_rank, Some(1));
+    let load = batch.load.expect("EngineLoad");
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn lone_opaque_vllm_rank_keeps_queued_tokens_on_pending_unpinned_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 1;
+    cfg.model.data_parallel_size = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from(b"opaque-r1"),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            kv_cache_size_tokens: Some(64_000),
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("opaque rank 1 handshake");
+    let (mut engine_in, _engine_out) = engine.split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let stream = client
+        .generate(generate_request("r1", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    let added = recv_add(&mut engine_in).await;
+    assert_eq!(added.request_id, "r1");
+
+    let loads = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    assert_eq!(loads.loads.len(), 1);
+    assert_eq!(loads.loads[0].dp_rank, 1);
+    assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 3);
+    assert_eq!(loads.loads[0].max_total_num_tokens, 64_000);
+
+    let mut load_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let pushed = tokio::time::timeout(Duration::from_secs(5), load_stream.message())
+        .await
+        .expect("placeholder in time")
+        .expect("stream ok")
+        .expect("placeholder batch");
+    assert_eq!(pushed.dp_rank, Some(1));
+    let pushed_load = pushed.load.expect("EngineLoad");
+    assert_eq!(pushed_load.max_total_num_tokens, Some(64_000));
+    assert_eq!(pushed_load.dp_rank_mask, Some(0b10));
+    drop(load_stream);
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 2;
+    cfg.model.data_parallel_size = 2;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let (eng1, eng2) = tokio::join!(
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(1),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 1,
+                kv_cache_size_tokens: Some(32_000),
+                ..ready_response()
+            },
+        ),
+        connect_to_frontend(
+            &handshake,
+            EngineId::from(b"opaque-r2"),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 2,
+                kv_cache_size_tokens: Some(64_000),
+                ..ready_response()
+            },
+        ),
+    );
+    let (mut eng1_in, _eng1_out) = eng1.expect("indexed rank 1").split();
+    let (mut eng2_in, mut eng2_out) = eng2.expect("opaque rank 2").split();
+    wait_until(|| server.engine_ready()).await;
+
+    async fn next_add(rx: &mut MockEngineInput) -> String {
+        loop {
+            match rx.recv().bounded().await.unwrap() {
+                EngineInbound::Add(req) => return req.request_id,
+                EngineInbound::StartDpWave { .. } => continue,
+                other => panic!("expected Add, got {other:?}"),
+            }
+        }
+    }
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut pinned = generate_request("r1", true, Vec::new());
+    pinned.data_parallel_rank = Some(1);
+    let s1 = client
+        .generate(pinned)
+        .await
+        .expect("pinned rank 1")
+        .into_inner();
+    assert_eq!(next_add(&mut eng1_in).await, "r1");
+
+    let mut unpinned = generate_request("r2", true, Vec::new());
+    if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = unpinned.input.as_mut() {
+        tokenized.input_ids.push(42);
+    }
+    let mut s2 = client
+        .generate(unpinned)
+        .await
+        .expect("unpinned opaque rank 2")
+        .into_inner();
+    assert_eq!(next_add(&mut eng2_in).await, "r2");
+
+    let loads = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let by_rank: Vec<(i32, i32)> = loads
+        .loads
+        .iter()
+        .map(|l| (l.dp_rank, l.num_waiting_uncached_tokens))
+        .collect();
+    assert_eq!(by_rank, vec![(1, 3), (2, 4)]);
+
+    // Stream tokens with prefill_stats on r2 to verify per-choice ChoiceLoad credits rank 2.
+    eng2_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "r2".into(),
+                new_token_ids: vec![10, 11],
+                prefill_stats: Some(PrefillStats {
+                    num_prompt_tokens: 4,
+                    num_cached_tokens: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            scheduler_stats: None,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_tokens(s2.message().bounded().await.unwrap().unwrap()),
+        vec![10, 11]
+    );
+    let after = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads after choice output")
+        .into_inner();
+    let r1 = after.loads.iter().find(|l| l.dp_rank == 1).unwrap();
+    let r2 = after.loads.iter().find(|l| l.dp_rank == 2).unwrap();
+    assert_eq!(r1.max_total_num_tokens, 32_000);
+    assert_eq!(r2.max_total_num_tokens, 64_000);
+    assert_eq!(r1.cache_hit_rate, 0.0);
+    assert_eq!(r1.gen_throughput, 0.0);
+    assert!((r2.cache_hit_rate - 0.5).abs() < 1e-9, "{r2:?}");
+    assert!(r2.gen_throughput > 0.0, "{r2:?}");
+    drop(s1);
+    drop(s2);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info(), None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let cold = kv_events::LoadSource::load(&source, Some(0)).expect("cold placeholder");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+
+    let mut wave1 = h
+        .client
+        .generate(generate_request("w1", true, Vec::new()))
+        .await
+        .expect("wave 1")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cold_pending = kv_events::LoadSource::load(&source, Some(0)).expect("cold pending");
+    assert_eq!(
+        (cold_pending.age_ms, cold_pending.dp_rank_count),
+        (0, Some(0))
+    );
+    assert!(cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0);
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![10],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let busy_stale = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert_eq!(busy_stale.running_requests, 1);
+    assert!(
+        busy_stale.age_ms >= 100,
+        "cached busy vLLM snapshot must age between batches: {busy_stale:?}"
+    );
+
+    let before_refresh = Instant::now();
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![11],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    let refreshed = kv_events::LoadSource::load(&source, Some(0)).expect("refreshed busy");
+    let refresh_ceiling = u32::try_from(before_refresh.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        refreshed.age_ms <= refresh_ceiling,
+        "fresh batch must reset age: got {} > {refresh_ceiling}",
+        refreshed.age_ms
+    );
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![12],
+            Some(EngineCoreFinishReason::Stop),
+            Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    while wave1.message().bounded().await.unwrap().is_some() {}
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = kv_events::LoadSource::load(&source, Some(0)).expect("confirmed idle");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle vLLM rank must stay fresh: {idle:?}"
+    );
+
+    let _wave2 = h
+        .client
+        .generate(generate_request("w2", true, Vec::new()))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let post_idle = kv_events::LoadSource::load(&source, Some(0)).expect("wave 2 cached idle");
+    assert_eq!(post_idle.running_requests, 0);
+    assert!(
+        post_idle.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {post_idle:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn unindexed_engine_pushed_placeholder_stays_untouched_from_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
+        .expect("servicer starts");
+    let engine = connect_to_frontend(&handshake, EngineId::from(b"unindexed"), ready_response())
+        .await
+        .expect("unindexed mock engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let (mut engine_in, _engine_out) = engine.split();
+    let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
+
+    let _pending = client
+        .generate(generate_request("u1", true, Vec::new()))
+        .await
+        .expect("generate on unindexed engine")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("unindexed placeholder");
+    assert_eq!(pushed.age_ms, 0);
+    assert_eq!(pushed.dp_rank_count, Some(0));
+    assert_eq!(pushed.waiting_uncached_tokens, Some(3));
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }

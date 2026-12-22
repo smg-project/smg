@@ -674,7 +674,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
 
     let document = |bindings: &str| -> PolicySpec {
         let text = format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"],"routing_key":{{"sources":[{{"header":"x-session-id"}}]}}}},
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"random"}}}},
                 "bindings":[{bindings}]}}"#
         );
@@ -684,13 +684,19 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
         r#""sessions":"sticky"},{"profile":"p"}"#
     ));
-    let rule =
-        serde_json::from_str(r#"{"sticky_header":"x-session-id"}"#).expect("a sessions rule");
+    let rule = serde_json::from_str(r#"{"issue_session_id":true}"#).expect("a sessions rule");
     ruled.set_rule(0, Some(rule));
-    assert!(ruled.validate_in(&sum, &[]).is_ok());
-    assert!(ruled.validate_in(&words, &[]).is_ok());
+    let issuing = StageRegistry::builtin().issuing_session_ids();
+    let issuing_sum = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .issuing_session_ids();
+    let issuing_words = StageRegistry::builtin()
+        .keying_by_binding()
+        .issuing_session_ids();
+    assert!(ruled.validate_in(&issuing_sum, &[]).is_ok());
+    assert!(ruled.validate_in(&issuing_words, &[]).is_ok());
     assert_eq!(
-        ruled.validate().err(),
+        ruled.validate_in(&issuing, &[]).err(),
         Some(SpecError::NotAlikeInBuild {
             path: "bindings[1].sessions".to_owned(),
             what: "a sessions key chosen by a fact of the request",

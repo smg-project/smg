@@ -9,7 +9,7 @@ use engine_zmq_client::{
     codec::{decode_msgpack, decode_value, encode_msgpack, OpaqueValue},
     mock_engine::{
         connect_to_frontend, default_ready_response, hello, MockEngine, MockEngineInput,
-        MockEngineOutput, MOCK_DEADLINE,
+        MockEngineOutput,
     },
     protocol::{
         control::ControlReplySlim,
@@ -38,8 +38,8 @@ use super::*;
 use crate::{
     kv_events,
     testing::{
-        assert_bucket_edges, assert_golden, captured_logs, handshake_address, http_get, next_batch,
-        reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, captured_logs, grpc_channel, handshake_address,
+        http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     ServicerError,
 };
@@ -97,15 +97,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {
@@ -439,17 +430,8 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     let handshake = handshake_address(dir.path());
     let server = TokenSpeedServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let address = format!("http://{}", server.address());
-    let mut client = TokenSpeedSchedulerClient::connect(address.clone())
-        .await
-        .unwrap();
-    let mut health = HealthClient::new(
-        Channel::from_shared(address)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap(),
-    );
+    let mut client = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
 
     let before = client
         .health_check(ts::HealthCheckRequest::default())
@@ -2790,18 +2772,12 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
     assert!(!all.dp_rank_count_verified);
     assert!(all.loads[0].is_placeholder && !all.loads[1].is_placeholder);
     let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(1))
-            .expect("rank 1 record")
-            .dp_rank_count,
-        Some(2)
-    );
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(0))
-            .expect("rank 0 placeholder")
-            .dp_rank_count,
-        Some(0)
-    );
+    let rank1 = kv_events::LoadSource::load(&source, Some(1)).expect("rank 1 record");
+    assert_eq!(rank1.dp_rank_count, Some(2));
+    assert_eq!(rank1.dp_rank_mask, Some(0b11));
+    let rank0 = kv_events::LoadSource::load(&source, Some(0)).expect("rank 0 placeholder");
+    assert_eq!(rank0.dp_rank_count, Some(0));
+    assert_eq!(rank0.dp_rank_mask, Some(0b11));
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
@@ -4139,12 +4115,20 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         "the tail reached the report: {busy:?}"
     );
     let state = &h.server.state;
-    assert_eq!(
-        state.rank_load(Some(0)),
-        Some(record_of(&busy.loads[0])),
-        "after the load tail"
+    let busy_record = state.rank_load(Some(0)).expect("busy relay rank");
+    assert!(
+        busy_record.age_ms > 0,
+        "busy TokenSpeed rank record must report sample age: {busy_record:?}"
     );
-    assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
+    let mut expected_busy = record_of(&busy.loads[0]);
+    expected_busy.age_ms = busy_record.age_ms;
+    assert_eq!(busy_record, expected_busy, "after the load tail");
+    let mut unpinned = state.rank_load(None).expect("default rank");
+    let mut pinned = state.rank_load(Some(0)).expect("rank 0");
+    assert!(unpinned.age_ms <= pinned.age_ms);
+    unpinned.age_ms = 0;
+    pinned.age_ms = 0;
+    assert_eq!(unpinned, pinned);
     assert!(state.rank_load(Some(1)).is_none());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
@@ -4243,4 +4227,644 @@ async fn engine_token_work_reaches_direct_loads_and_grpc_reports() {
     assert_eq!(idle.loads[0].num_resident_tokens, Some(0));
     assert_eq!(idle.loads[0].num_waiting_uncached_tokens, 0);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn tokenspeed_load_mask_uses_logical_dp_ranks_not_zmq_engine_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 2;
+    cfg.model.data_parallel_size = 2;
+    let server = TokenSpeedServicerServer::start(cfg).expect("servicer starts");
+    let ready = |rank: u32| EngineCoreReadyResponse {
+        data_parallel_rank: rank,
+        ..default_ready_response()
+    };
+    let (_first, _second) = tokio::join!(
+        connect_to_frontend(&handshake, EngineId::from_engine_index(4), ready(0)),
+        connect_to_frontend(&handshake, EngineId::from_engine_index(3), ready(1)),
+    );
+    let _first = _first.expect("identity 4 handshake");
+    let _second = _second.expect("identity 3 handshake");
+    wait_until(|| server.engine_ready()).await;
+    let engine = server.state.shared.engine().expect("connected client");
+    assert_eq!(
+        (engine.rank_of_engine(4), engine.rank_of_engine(3)),
+        (Some(0), Some(1))
+    );
+
+    let mut client = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("batch in time")
+            .expect("stream ok")
+            .expect("batch item");
+        let load = batch.load.expect("EngineLoad");
+        assert_eq!(load.dp_rank_mask, Some(0b11));
+        seen.push(batch.dp_rank.expect("dp_rank"));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1]);
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_time_since_last_engine_batch() {
+    let mut h = harness(model_info(), None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let mut stream = h
+        .client
+        .generate(generate_request("ts-age", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+
+    send(
+        &mut h.engine_out,
+        &batch("ts-age", vec![10], 1, None, Some((1, 0, 10, 100))),
+    )
+    .await;
+    stream.message().bounded().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stale_busy = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert_eq!(stale_busy.running_requests, 1);
+    assert!(
+        stale_busy.age_ms >= 100,
+        "TokenSpeed pushed load must age between engine batches: {stale_busy:?}"
+    );
+
+    let before_finish = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("ts-age", vec![11], 2, Some("stop"), Some((0, 0, 10, 100))),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    let fresh_idle = kv_events::LoadSource::load(&source, Some(0)).expect("fresh idle");
+    let ceiling = u32::try_from(before_finish.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        fresh_idle.age_ms <= ceiling,
+        "fresh finish batch must reset age: got {} > {ceiling}",
+        fresh_idle.age_ms
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stale_idle = kv_events::LoadSource::load(&source, Some(0)).expect("stale idle");
+    assert!(
+        stale_idle.age_ms >= 100,
+        "TokenSpeed has idle heartbeats so idle snapshot ages from last receipt: {stale_idle:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_preserves_prefill_work_while_get_loads_rebases() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+                "estimated_running_prefill_tokens",
+                "estimated_prefill_token_rate",
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let mut stream = h
+        .client
+        .generate(generate_request("ts-prefill", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+
+    let mut step = batch("ts-prefill", vec![10], 1, None, Some((1, 0, 10, 100)));
+    step.estimated_running_prefill_tokens = Some(10_000.0);
+    step.estimated_prefill_token_rate = Some(10_000.0);
+    send(&mut h.engine_out, &step).await;
+    stream.message().bounded().await.unwrap().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed load");
+    assert!(pushed.age_ms >= 100, "pushed load must age: {pushed:?}");
+    assert_eq!(
+        pushed.estimated_running_prefill_tokens,
+        Some(10_000.0),
+        "age-bearing pushed load must not pre-decay prefill work: {pushed:?}"
+    );
+    assert_eq!(pushed.estimated_prefill_token_rate, Some(10_000.0));
+
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let rebased = polled.loads[0]
+        .estimated_running_prefill_tokens
+        .expect("polled prefill work");
+    assert!(
+        rebased < 9_500.0,
+        "undated GetLoads must still rebase prefill work to now: {rebased}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn identical_positive_prefill_work_reemits_on_new_engine_sample() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+                "estimated_running_prefill_tokens",
+                "estimated_prefill_token_rate",
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let mut loads_stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only stream")
+        .into_inner();
+    let initial = loads_stream.message().bounded().await.unwrap().unwrap();
+    assert_eq!(initial.dp_rank, Some(0));
+
+    let prefill_batch = |work: f64| BatchTokenIDOutSlim {
+        engine_index: 0,
+        num_running: 1,
+        num_waiting: 0,
+        kv_active_pages: 10,
+        kv_total_pages: 100,
+        estimated_running_prefill_tokens: Some(work),
+        estimated_prefill_token_rate: Some(2_000.0),
+        ..Default::default()
+    };
+
+    send(&mut h.engine_out, &prefill_batch(1_000.0)).await;
+    let first = loads_stream
+        .message()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("first positive work");
+    assert_eq!(first.estimated_running_prefill_tokens, Some(1_000.0));
+
+    h.server.state.shared.engine.load_signal.bump();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), loads_stream.message())
+            .await
+            .is_err(),
+        "unchanged sample instant must not re-emit before the heartbeat"
+    );
+
+    let before_refresh = Instant::now();
+    send(&mut h.engine_out, &prefill_batch(1_000.0)).await;
+    let refreshed = tokio::time::timeout(Duration::from_millis(600), loads_stream.message())
+        .await
+        .expect("fresh sample with identical positive prefill work must re-emit before heartbeat")
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("refreshed load");
+    assert_eq!(refreshed.estimated_running_prefill_tokens, Some(1_000.0));
+    let refresh_ceiling = u32::try_from(before_refresh.elapsed().as_millis()).unwrap() + 10;
+    assert!(
+        refreshed.age_ms <= refresh_ceiling,
+        "refreshed positive-work sample must carry fresh age_ms (bound {refresh_ceiling}): {refreshed:?}"
+    );
+
+    send(&mut h.engine_out, &prefill_batch(0.0)).await;
+    let zero = loads_stream
+        .message()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("zero prefill work");
+    assert_eq!(zero.estimated_running_prefill_tokens, Some(0.0));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&mut h.engine_out, &prefill_batch(0.0)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), loads_stream.message())
+            .await
+            .is_err(),
+        "identical zero-work sample must stay deduplicated until heartbeat"
+    );
+
+    drop(loads_stream);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_uses_queued_tokens_from_same_sample() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let mut running = h
+        .client
+        .generate(generate_request("running", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let _waiting = h
+        .client
+        .generate(generate_request("waiting", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let client = h.server.state.shared.engine().unwrap();
+
+    let mut step_zero = batch("running", vec![10], 1, None, Some((1, 1, 10, 100)));
+    step_zero.num_waiting_uncached_tokens = Some(0);
+    send(&mut h.engine_out, &step_zero).await;
+    running.message().bounded().await.unwrap().unwrap();
+    let sample_zero = crate::load_report::client_sample(client, 0).expect("sample_zero");
+
+    let mut step_omitted = batch("running", vec![11], 2, None, Some((1, 1, 10, 100)));
+    step_omitted.num_waiting_uncached_tokens = None;
+    send(&mut h.engine_out, &step_omitted).await;
+    running.message().bounded().await.unwrap().unwrap();
+    let sample_omitted = crate::load_report::client_sample(client, 0).expect("sample_omitted");
+
+    let mut step_newer = batch("running", vec![12], 3, None, Some((1, 1, 10, 100)));
+    step_newer.num_waiting_uncached_tokens = Some(777);
+    send(&mut h.engine_out, &step_newer).await;
+    running.message().bounded().await.unwrap().unwrap();
+
+    let max_running = h
+        .server
+        .state
+        .shared
+        .running_window(h.server.state.model.max_running_requests);
+    let capacity = h.server.state.shared.kv_capacity_tokens_for_rank(0);
+    assert_eq!(sample_zero.waiting_uncached_tokens, Some(0));
+    let from_zero = info::reported_entry(
+        &h.server.state,
+        &sample_zero.snapshot,
+        &crate::load_report::RankFigures::of(&sample_zero.snapshot, capacity),
+        max_running,
+        sample_zero.waiting_uncached_tokens,
+    );
+    assert_eq!(
+        from_zero.num_waiting_uncached_tokens, 0,
+        "explicit zero queue from older sample must not read newer cache value"
+    );
+
+    assert_eq!(sample_omitted.waiting_uncached_tokens, None);
+    let from_omitted = info::reported_entry(
+        &h.server.state,
+        &sample_omitted.snapshot,
+        &crate::load_report::RankFigures::of(&sample_omitted.snapshot, capacity),
+        max_running,
+        sample_omitted.waiting_uncached_tokens,
+    );
+    assert_eq!(
+        from_omitted.num_waiting_uncached_tokens, 3,
+        "omitted queue from older sample must use servicer estimate, not newer cache value"
+    );
+
+    let (from_live, _) = info::rank_load_with_status(&h.server.state, Some(0)).expect("from_live");
+    assert_eq!(from_live.num_waiting_uncached_tokens, 777);
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batches() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let _running = h
+        .client
+        .generate(generate_request("running", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let _waiting = h
+        .client
+        .generate(generate_request("waiting", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+
+    let states: [(u64, u64, Option<u64>, i32); 4] = [
+        (1, 0, Some(0), 0),
+        (2, 1, Some(777), 777),
+        (3, 1, Some(0), 0),
+        (4, 1, None, 3),
+    ];
+    let stats_batch = |running: u64, waiting: u64, uncached: Option<u64>| BatchTokenIDOutSlim {
+        engine_index: 0,
+        num_running: running,
+        num_waiting: waiting,
+        kv_active_pages: 10,
+        kv_total_pages: 100,
+        num_waiting_uncached_tokens: uncached,
+        ..Default::default()
+    };
+
+    let client = h.server.state.shared.engine().unwrap();
+    send(&mut h.engine_out, &stats_batch(1, 0, Some(0))).await;
+    wait_until(|| client.engine_load(0).is_some()).await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_mask = Arc::new(AtomicU8::new(0));
+    let poller_stop = Arc::clone(&stop);
+    let poller_seen = Arc::clone(&seen_mask);
+    let poller_state = Arc::clone(&h.server.state);
+    let poller = std::thread::spawn(move || -> Result<(usize, u8), String> {
+        let mut polls = 0usize;
+        let mut seen = 0u8;
+        while !poller_stop.load(Ordering::Relaxed) {
+            let resp = info::loads(&poller_state, None).map_err(|e| e.to_string())?;
+            let row = &resp.loads[0];
+            let actual = (
+                row.num_running_reqs,
+                row.num_waiting_reqs,
+                row.num_waiting_uncached_tokens,
+            );
+            let expected = match row.num_running_reqs {
+                1 => (1, 0, 0),
+                2 => (2, 1, 777),
+                3 => (3, 1, 0),
+                4 => (4, 1, 3),
+                other => return Err(format!("unexpected num_running_reqs={other}: {row:?}")),
+            };
+            if actual != expected {
+                poller_stop.store(true, Ordering::Relaxed);
+                return Err(format!(
+                    "GetLoads mixed fields across batches: got (running={}, waiting={}, uncached={}), expected {:?}",
+                    actual.0, actual.1, actual.2, expected
+                ));
+            }
+            let bit = 1u8 << (row.num_running_reqs - 1);
+            seen |= bit;
+            poller_seen.fetch_or(bit, Ordering::Release);
+            polls += 1;
+        }
+        Ok((polls, seen))
+    });
+
+    let mut updates = client.load_updates();
+    for (idx, &(running, waiting, uncached, _)) in states.iter().enumerate() {
+        if poller.is_finished() || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if idx > 0 {
+            updates.borrow_and_update();
+            send(&mut h.engine_out, &stats_batch(running, waiting, uncached)).await;
+            updates.changed().await.expect("dispatcher applied batch");
+        }
+        let bit = 1u8 << idx;
+        wait_until(|| {
+            poller.is_finished()
+                || stop.load(Ordering::Relaxed)
+                || (seen_mask.load(Ordering::Acquire) & bit) != 0
+        })
+        .await;
+    }
+    for round in 0..2_000usize {
+        if poller.is_finished() || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let (running, waiting, uncached, _) = states[round % states.len()];
+        updates.borrow_and_update();
+        send(&mut h.engine_out, &stats_batch(running, waiting, uncached)).await;
+        updates.changed().await.expect("dispatcher applied batch");
+    }
+    stop.store(true, Ordering::Relaxed);
+    let outcome = poller.join().expect("poller thread joined");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let (polls, seen) = outcome.expect("GetLoads must read counts and queued tokens atomically");
+    assert!(polls > 0, "poller must execute GetLoads");
+    assert_eq!(seen, 0b1111, "poller must observe all four states");
+}
+
+#[tokio::test]
+async fn get_loads_preserves_optional_queued_tokens_across_permuted_ranks() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 2;
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 2;
+    let server = TokenSpeedServicerServer::start(cfg).expect("servicer starts");
+
+    let mut base_ready = default_ready_response();
+    base_ready.data_parallel_size = 2;
+    base_ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let ready_for = |rank: u32| EngineCoreReadyResponse {
+        data_parallel_rank: rank,
+        ..base_ready.clone()
+    };
+    let (e0, e1) = tokio::join!(
+        connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_for(1)),
+        connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready_for(0)),
+    );
+    let (mut in0, mut out0) = e0.expect("index 0").split();
+    let (mut in1, mut out1) = e1.expect("index 1").split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut grpc = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+    let pinned = |id: &str, rank: i32| {
+        let mut req = generate_request(id, true, Vec::new());
+        req.data_parallel_rank = Some(rank);
+        req
+    };
+    let _r0 = grpc.generate(pinned("r0", 0)).await.unwrap().into_inner();
+    recv_add(&mut in1).await;
+    let _r1 = grpc.generate(pinned("r1", 1)).await.unwrap().into_inner();
+    recv_add(&mut in0).await;
+
+    let adapter = server.state.shared.engine().unwrap();
+    let report = |index: u32, waiting: u64, uncached: Option<u64>| BatchTokenIDOutSlim {
+        engine_index: index,
+        num_running: 1,
+        num_waiting: waiting,
+        kv_active_pages: 10,
+        kv_total_pages: 100,
+        num_waiting_uncached_tokens: uncached,
+        ..Default::default()
+    };
+    let mut updates = adapter.load_updates();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 1, Some(512))).await;
+    updates.changed().await.unwrap();
+    let partial = grpc
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!partial.dp_rank_count_verified);
+    assert!(partial.loads[0].is_placeholder);
+    assert!(!partial.loads[1].is_placeholder);
+    assert_eq!(
+        partial
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 3), (1, 1, 512)]
+    );
+
+    updates.borrow_and_update();
+    send(&mut out1, &report(1, 1, Some(0))).await;
+    updates.changed().await.unwrap();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 1, None)).await;
+    updates.changed().await.unwrap();
+
+    let polled = grpc
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(polled.dp_rank_count_verified);
+    assert_eq!(
+        polled
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        vec![(0, 1, 0), (1, 1, 3)]
+    );
+
+    updates.borrow_and_update();
+    send(&mut out1, &report(1, 1, Some(777))).await;
+    updates.changed().await.unwrap();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 0, Some(0))).await;
+    updates.changed().await.unwrap();
+
+    let updated = grpc
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        updated
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        vec![(0, 1, 777), (1, 0, 0)]
+    );
+    let pinned0 = grpc
+        .get_loads(ts::GetLoadsRequest {
+            dp_rank: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pinned0.loads.len(), 1);
+    assert_eq!(pinned0.loads[0].num_waiting_uncached_tokens, 777);
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
 }

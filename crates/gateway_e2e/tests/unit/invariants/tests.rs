@@ -31,7 +31,7 @@ fn series(gauge: &'static str, label: &'static str, value: &str) -> Series {
 fn gated(limit: u64, mode: &str) -> Value {
     json!({
         "admissions": { "gate": {
-            "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }] },
+            "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }] },
             "scheduler": {
                 "mode": mode,
                 "retry_after_s": { "min": 1, "max": 5 },
@@ -56,6 +56,21 @@ fn a_hold_gauge_of_one_at_rest_is_one_finding() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].starts_with("nothing held at rest: `smg_policy_admission_held`"));
     assert!(findings[0].contains("reads 1"), "{findings:?}");
+}
+
+#[test]
+fn series_matches_dp_rank_suffix_on_worker_label_only() {
+    let page = [
+        sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001@2")], 0.0),
+        sample(HELD, &[("admission", "gate@2")], 0.0),
+    ];
+    let shown = [
+        series(BOOKED, "worker", "grpc://127.0.0.1:7001"),
+        series(HELD, "admission", "gate"),
+    ];
+    let findings = nothing_held(&page, &shown);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("admission `gate`"), "{findings:?}");
 }
 
 #[test]
@@ -405,7 +420,7 @@ fn pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale() {
                 "load_limits": {
                     "single": [
                         { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                     ]
                 },
             },
@@ -451,7 +466,7 @@ fn pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale() {
     ];
     assert!(credits_at_rest(&credits, &zero_page).is_empty());
 
-    // Zero counted workers (stale reports) intentionally renders use_ratio = 1.
+    // Zero counted workers intentionally renders use_ratio = 1.
     let stale_page = [
         sample(LOAD_LIMIT_USE, &labels, 1.0),
         sample(LOAD_LIMIT_WORKERS, &labels, 0.0),
@@ -1524,7 +1539,7 @@ fn ttl_backed_sent_credit_is_excluded_while_in_flight_remains() {
                 "load_limits": {
                     "single": [
                         { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                     ]
                 },
             },
@@ -3491,6 +3506,884 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
     );
 }
 
+#[test]
+fn a_restarted_or_replaced_gateway_counts_only_sends_after_its_last_start() {
+    let cell: Cell = serde_yaml::from_str(
+        "shows: Gateway restart resets metrics_add_up count.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1, g2]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: before, via: g1, count: 2 }\n\
+           - send: { as: other, via: g2, count: 3 }\n\
+           - restart: g1\n\
+           - send: { as: mid, via: g1, count: 4 }\n\
+           - replace: g1\n\
+           - send: { as: after, via: g1, count: 1 }\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n\
+           - answers: { of: other, status: 200 }\n\
+           - answers: { of: mid, status: 200 }\n\
+           - answers: { of: after, status: 200 }\n",
+    )
+    .unwrap();
+    let counts = sent_by_gateway(&cell);
+    assert_eq!(counts.get("g1"), Some(&1));
+    assert_eq!(counts.get("g2"), Some(&3));
+}
+
+#[tokio::test]
+async fn killing_one_gateway_keeps_surviving_gateways_worker_booking_required() {
+    use crate::bed::tests::{add_gateway, idle_admin, with_admin, with_standing_gateway};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    add_gateway(
+        &mut bed,
+        "g2",
+        "http://127.0.0.1:3",
+        "http://127.0.0.1:4/metrics",
+    );
+    let admin = idle_admin("http:7001", 1);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    bed.kill_gateway("gateway").await.unwrap();
+    let seen = Seen::default();
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "killing gateway must not erase g2's booking requirement on worker a"
+    );
+
+    // If the stopped gateway delivered a receipt to worker a (and showed its active gauge), its share is credited.
+    let mut receipts = crate::receipts::Receipts::default();
+    let id = receipts.issue("before", 0, None, false, None, None);
+    receipts.set_via("before", 0, Some("gateway"));
+    receipts.ingest([crate::receipts::Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: id,
+        x_request_id: None,
+    }]);
+    let booked_by_stopped = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "gateway".to_string(),
+            step: 1,
+            sent_end: 1,
+            page: vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(!placed_since_registration(
+        &booked_by_stopped,
+        bed.worker("a").unwrap(),
+        1
+    ));
+    // A second request placed by g2 (total = 2) must still be required on a surviving gateway.
+    assert!(placed_since_registration(
+        &booked_by_stopped,
+        bed.worker("a").unwrap(),
+        2
+    ));
+    bed.stop().await;
+}
+
+#[test]
+fn a_restarted_gateway_partitions_gateway_rate_limit_windows_and_counters() {
+    let cell = cell::parse(
+        "shows: Gateway rate-limit windows split across restart.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: before, via: g1 }\n\
+           - restart: g1\n\
+           - send: { as: after, via: g1 }\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n\
+           - answers: { of: after, status: 200 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "before".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "after".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(50),
+            ended_at: Duration::from_millis(60),
+            ..script::Answer::default()
+        }],
+    );
+    let page = [sample(
+        "smg_http_rate_limit_total",
+        &[("result", "allowed")],
+        1.0,
+    )];
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &page)],
+        Duration::from_secs(1),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let no_after = cell::parse(
+        "shows: Restarted gateway with no post-restart traffic needs no allowed row.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: before, via: g1 }\n\
+           - restart: g1\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n",
+    )
+    .unwrap();
+    let mut seen_before_only = Seen::default();
+    seen_before_only.received.insert("a".to_string(), 1);
+    seen_before_only
+        .answers
+        .insert("before".to_string(), seen.answers["before"].clone());
+    let findings = rate_limit::check(
+        &no_after,
+        &spec,
+        &seen_before_only,
+        &[("g1", &[])],
+        Duration::from_secs(1),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn all_pre_dispatch_open_send_does_not_require_legacy_rate_limit_allowed_row() {
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let cell = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 0)]),
+        open_admitted: BTreeMap::from([("oversize".to_string(), 0)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let multi = rate_cell(
+        "gateways: [g1, g2]\ngateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, via: g1, open: true, count: 2, ends: [{ status: 413 }] }\n\
+         \x20 - send: { as: mixed, via: g2, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, of: g1, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let multi_seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 1)]),
+        open_admitted: BTreeMap::from([("oversize".to_string(), 0), ("mixed".to_string(), 1)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &multi,
+        &spec,
+        &multi_seen,
+        &[("g1", &[]), ("g2", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].starts_with("`g2`: rate limit:")
+            && findings[0].contains("shows no `smg_http_rate_limit_total`"),
+        "{findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn post_admission_pre_dispatch_open_send_still_requires_legacy_rate_limit_allowed_row() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let client = http::client().unwrap();
+    let fill = |text: &str, _: u32| text.to_string();
+
+    let run_open = |cell: &Cell, reply_text: String| {
+        let client = client.clone();
+        let cell = cell.clone();
+        async move {
+            let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+            let admin = serving(|_| {
+                json!({
+                    "workers": [{ "worker": "http:7001", "requests": 0 }],
+                    "records": [],
+                    "next": 0
+                })
+            });
+            with_admin(&mut bed, "a", &admin, "http:7001");
+            *gateway_of(&mut bed) = writing(move |_| reply_text.clone());
+            *metrics_of(&mut bed) = writing(|_| {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            });
+            script::run(&cell, &mut bed, &client).await.unwrap()
+        }
+    };
+
+    let admitted_refusal = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: bad_profile, open: true, count: 2, ends: [{ status: 400, code: unknown_policy_profile }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"400\" }, is: 2 }",
+    );
+    let body_400 = r#"{"error":{"code":"unknown_policy_profile"}}"#;
+    let reply_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: unknown_policy_profile\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_400}",
+        body_400.len()
+    );
+    let seen_400 = run_open(&admitted_refusal, reply_400).await;
+    let findings = rate_limit::check(
+        &admitted_refusal,
+        &spec,
+        &seen_400,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("shows no `smg_http_rate_limit_total` allowed row"),
+        "{findings:?}"
+    );
+
+    let pre_admission_refusal = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let body_413 = r#"{"error":{"code":"request_body_too_large"}}"#;
+    let reply_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_413}",
+        body_413.len()
+    );
+    let seen_413 = run_open(&pre_admission_refusal, reply_413).await;
+    let findings = rate_limit::check(
+        &pre_admission_refusal,
+        &spec,
+        &seen_413,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn failed_stopped_gateway_dispatch_does_not_mask_surviving_gateway_booking() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    let _g1_failed_id = receipts.issue("g1-fail", 0, None, false, None, None);
+    receipts.set_via("g1-fail", 0, Some("g1"));
+    let g2_ok_id = receipts.issue("g2-ok", 0, None, false, None, None);
+    receipts.set_via("g2-ok", 0, Some("g2"));
+    receipts.ingest([Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: g2_ok_id,
+        x_request_id: None,
+    }]);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page: vec![
+                sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0),
+                sample(
+                    "smg_worker_requests_total",
+                    &[("worker", "http://127.0.0.1:7001")],
+                    1.0,
+                ),
+            ],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "failed g1 dispatch must not mask g2's actual receipt on worker a"
+    );
+}
+
+#[test]
+fn a_restarted_gateway_partitions_policy_rate_limit_fallback_windows() {
+    let cell = cell::parse(
+        "shows: Policy fallback rate-limit windows split across gateway restart.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - kill: lead\n\
+           - send: { as: before, via: g1 }\n\
+           - restart: lead\n\
+           - restart: g1\n\
+           - kill: lead\n\
+           - send: { as: after, via: g1 }\n\
+           - restart: lead\n\
+         expect:\n\
+           - answers: { of: before, status: 200 }\n\
+           - answers: { of: after, status: 200 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "shared": true,
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "before".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "after".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(50),
+            ended_at: Duration::from_millis(60),
+            ..script::Answer::default()
+        }],
+    );
+    let gw_page = rl_rows("ten", "0", 1.0);
+    let ctl_page = rl_rows("ten", "0", 0.0);
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &gw_page)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_page)),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn stopped_gateway_grpc_receipts_with_repeated_request_id_are_credited() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.issue("s1", 0, None, false, Some("dup-id"), Some("rid-1"));
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, false, Some("dup-id"), Some("rid-2"));
+    receipts.set_via("s2", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: "rid-1".to_string(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: "rid-2".to_string(),
+            x_request_id: None,
+        },
+    ]);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 2,
+            sent_end: 2,
+            page: vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "both gRPC receipts with repeated x-request-id must be credited to stopped g1"
+    );
+    assert!(placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        3
+    ));
+}
+
+#[test]
+fn controller_burst_is_checked_for_gateway_lifetimes_with_zero_local_admissions() {
+    let cell = cell::parse(
+        "shows: Controller burst check still runs for replacement lifetime with zero local admissions.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: early, via: g1 }\n\
+           - restart: g1\n\
+           - send: { as: burst, via: g1, count: 2 }\n\
+         expect:\n\
+           - answers: { of: early, status: 200 }\n\
+           - answers: { of: burst, status: 200 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "shared": true,
+                    "requests_per_minute": 60,
+                    "burst_s": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "early".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "burst".to_string(),
+        vec![
+            script::Answer {
+                status: 200,
+                worker: Some("a".to_string()),
+                sent_at: Duration::from_millis(5000),
+                ended_at: Duration::from_millis(5050),
+                ..script::Answer::default()
+            },
+            script::Answer {
+                status: 200,
+                worker: Some("a".to_string()),
+                sent_at: Duration::from_millis(5050),
+                ended_at: Duration::from_millis(5100),
+                ..script::Answer::default()
+            },
+        ],
+    );
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        scraped_at: Duration::from_secs(1),
+        page: rl_rows("ten", "0", 1.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    seen.gateway_started_at
+        .insert("g1".to_string(), vec![(1, Duration::from_secs(2))]);
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &rl_rows("ten", "0", 0.0))],
+        Duration::from_secs(10),
+        Some(("lead", &rl_rows("ten", "0", 2.0))),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("routed 2 requests")),
+        "expected controller burst violation for zero-local replacement lifetime, got: {findings:?}"
+    );
+}
+
+#[test]
+fn restarted_gateway_and_stopped_policy_lifetimes_use_own_windows() {
+    let fill = |text: &str, _: u32| text.to_string();
+    let plain_spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+
+    // 1. Consecutive restarts: middle empty lifetime `2..2` must use step 1's start (5.0 s), not step 2's (9.9 s).
+    let back_to_back = cell::parse(
+        "shows: Consecutive restarts keep prior start time for middle lifetime.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: first, via: g1 }\n\
+           - restart: g1\n\
+           - restart: g1\n\
+           - send: { as: last, via: g1 }\n\
+         expect:\n\
+           - answers: { of: first, status: 200 }\n\
+           - answers: { of: last, status: 200 }\n",
+    )
+    .unwrap();
+    let mut seen_bb = Seen::default();
+    seen_bb.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        scraped_at: Duration::from_secs(1),
+        page: vec![sample(
+            "smg_http_rate_limit_total",
+            &[("result", "allowed")],
+            1.0,
+        )],
+        ..script::StoppedGateway::default()
+    });
+    seen_bb.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 2,
+        scraped_at: Duration::from_millis(9500),
+        page: vec![sample(
+            "smg_http_rate_limit_total",
+            &[("result", "allowed")],
+            4.0,
+        )],
+        ..script::StoppedGateway::default()
+    });
+    seen_bb.gateway_started_at.insert(
+        "g1".to_string(),
+        vec![
+            (1, Duration::from_secs(5)),
+            (2, Duration::from_millis(9900)),
+        ],
+    );
+    let final_ok = [sample(
+        "smg_http_rate_limit_total",
+        &[("result", "allowed")],
+        1.0,
+    )];
+    let findings = rate_limit::check(
+        &back_to_back,
+        &plain_spec,
+        &seen_bb,
+        &[("g1", &final_ok)],
+        Duration::from_secs(10),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings.is_empty(),
+        "middle lifetime born at 5.0 s and stopped at 9.5 s allows 4, got: {findings:?}"
+    );
+
+    // 2. Surviving lifetime born at 9.9 s of a 10 s run has only 0.1 s of refill (cap 1), so allowed=2 fails.
+    let final_over = [sample(
+        "smg_http_rate_limit_total",
+        &[("result", "allowed")],
+        2.0,
+    )];
+    let findings = rate_limit::check(
+        &back_to_back,
+        &plain_spec,
+        &seen_bb,
+        &[("g1", &final_over)],
+        Duration::from_secs(10),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("allowed 2")),
+        "expected surviving lifetime cap violation with born=9.9s, got: {findings:?}"
+    );
+
+    // 3. Stopped gateway policy metric must use its own 0.1 s life_window (cap 1), not the full 120 s run (cap 3).
+    let policy_cell = cell::parse(
+        "shows: Stopped gateway policy metric uses its own lifetime window.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - kill: lead\n\
+           - send: { as: early, via: g1 }\n\
+           - restart: lead\n\
+           - restart: g1\n\
+         expect:\n\
+           - answers: { of: early, status: 200 }\n",
+    )
+    .unwrap();
+    let policy_spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "shared": true,
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let mut seen_pol = Seen::default();
+    seen_pol.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 3,
+        scraped_at: Duration::from_millis(100),
+        page: rl_rows("ten", "0", 2.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    let findings = rate_limit::check(
+        &policy_cell,
+        &policy_spec,
+        &seen_pol,
+        &[("g1", &rl_rows("ten", "0", 0.0))],
+        Duration::from_secs(120),
+        Some(("lead", &rl_rows("ten", "0", 0.0))),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("passed 2")),
+        "expected stopped-lifetime policy metric violation over 0.1 s, got: {findings:?}"
+    );
+}
+
+#[test]
+fn implicit_host_tenant_splits_across_replace_and_keeps_same_across_restart() {
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "by": "tenant",
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let make_cell = |step: &str| {
+        cell::parse(&format!(
+            "shows: Host tenant splits on replace and stays same on restart.\n\
+             controller: {{ replicas: [lead] }}\n\
+             gateways: [g1, g2]\n\
+             gateway: {{ args: [--trust-tenant-header, --tenant-header-name, host] }}\n\
+             workers: [{{ name: a }}]\n\
+             script:\n\
+               - send: {{ as: before, via: g1 }}\n\
+               - send: {{ as: local-g2, via: g2 }}\n\
+               - {step}: g1\n\
+               - send: {{ as: after, via: g1 }}\n\
+             expect:\n\
+               - answers: {{ of: before, status: 200 }}\n\
+               - answers: {{ of: local-g2, status: 200 }}\n\
+               - answers: {{ of: after, status: 200 }}\n"
+        ))
+        .unwrap()
+    };
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "before".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "local-g2".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(25),
+            ended_at: Duration::from_millis(30),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "after".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(50),
+            ended_at: Duration::from_millis(60),
+            ..script::Answer::default()
+        }],
+    );
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 2,
+        scraped_at: Duration::from_millis(35),
+        page: rl_rows("ten", "0", 0.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    seen.gateway_started_at
+        .insert("g1".to_string(), vec![(2, Duration::from_millis(40))]);
+    let fill = |text: &str, _: u32| text.to_string();
+    let g1_zero = rl_rows("ten", "0", 0.0);
+    let g2_local = rl_rows("ten", "0", 1.0);
+    let ctl_two = rl_rows("ten", "0", 2.0);
+
+    // Replace picks fresh ports -> distinct Host tenants -> 1 each is valid.
+    let replace_findings = rate_limit::check(
+        &make_cell("replace"),
+        &spec,
+        &seen,
+        &[("g1", &g1_zero), ("g2", &g2_local)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_two)),
+        &fill,
+    );
+    assert!(
+        replace_findings.is_empty(),
+        "replace assigns new Host port, so two 1-RPM admissions must pass: {replace_findings:?}"
+    );
+
+    // Same-port restart keeps the same Host tenant -> 2 in 50 ms must fail.
+    let restart_findings = rate_limit::check(
+        &make_cell("restart"),
+        &spec,
+        &seen,
+        &[("g1", &g1_zero), ("g2", &g2_local)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_two)),
+        &fill,
+    );
+    assert!(
+        restart_findings
+            .iter()
+            .any(|f| f.contains("for tenant `default-host:g1`")),
+        "same-port restart must keep default-host:g1 merged: {restart_findings:?}"
+    );
+}
+
+#[test]
+fn restarted_controller_tenant_count_excludes_pre_restart_host_generations() {
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "by": "tenant",
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let cell = cell::parse(
+        "shows: Restarted controller ignores pre-restart Host tenant generations.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--trust-tenant-header, --tenant-header-name, host] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: early, via: g1 }\n\
+           - replace: g1\n\
+           - restart: lead\n\
+           - send: { as: open-burst, via: g1, count: 2, open: true }\n\
+         expect:\n\
+           - answers: { of: early, status: 200 }\n",
+    )
+    .unwrap();
+    let mut seen = Seen::default();
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        scraped_at: Duration::from_millis(100),
+        page: rl_rows("ten", "0", 0.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    seen.gateway_started_at
+        .insert("g1".to_string(), vec![(1, Duration::from_millis(200))]);
+    let fill = |text: &str, _: u32| text.to_string();
+    let g1_zero = rl_rows("ten", "0", 0.0);
+    let ctl_two = rl_rows("ten", "0", 2.0);
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &g1_zero)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_two)),
+        &fill,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("passed 2") && f.contains("at most 1 tenant(s)")),
+        "expected restarted controller to bound passed=2 to 1 post-restart tenant, got: {findings:?}"
+    );
+}
+
 #[tokio::test]
 async fn malformed_at_rest_metrics_page_fails_gateway_and_controller_checks() {
     use std::path::PathBuf;
@@ -3566,5 +4459,937 @@ async fn malformed_at_rest_metrics_page_fails_gateway_and_controller_checks() {
             .iter()
             .any(|f| f.contains("malformed metrics sample") && f.contains("GET http://")),
         "{ctl_findings:?}"
+    );
+}
+
+#[test]
+fn ambiguous_grpc_receipt_owned_solely_by_one_stopped_gateway_is_credited() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    receipts.issue("served", 0, None, false, Some("id-1"), Some("-p0"));
+    receipts.set_via("served", 0, Some("g1"));
+    receipts.issue("rejected", 0, None, false, Some("id-2"), Some(""));
+    receipts.set_via("rejected", 0, Some("g1"));
+    receipts.ingest([Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: "-p0".to_string(),
+        x_request_id: None,
+    }]);
+    assert_eq!(receipts.unmatched.len(), 1);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 2,
+            sent_end: 2,
+            page: vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "ambiguous gRPC receipt owned solely by stopped g1 must be credited once"
+    );
+    assert!(placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        2
+    ));
+
+    // If the overlapping empty-rid send went through surviving g2, do not credit the receipt to stopped g1.
+    let mut mixed = Receipts::default();
+    mixed.grpc = true;
+    mixed.issue("served", 0, None, false, Some("id-1"), Some("-p0"));
+    mixed.set_via("served", 0, Some("g1"));
+    mixed.issue("other", 0, None, false, Some("id-2"), Some(""));
+    mixed.set_via("other", 0, Some("g2"));
+    mixed.ingest([Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: "-p0".to_string(),
+        x_request_id: None,
+    }]);
+    let seen_mixed = Seen {
+        receipts: mixed,
+        stopped_gateways: seen.stopped_gateways,
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_mixed, bed.worker("a").unwrap(), 1),
+        "ambiguous receipt shared with surviving g2 must not be credited to stopped g1"
+    );
+}
+
+#[test]
+fn http_echoed_id_for_unacceptable_raw_id_blocks_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.issue("s1", 0, None, false, Some("dup"), None);
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, false, Some(" dup"), None);
+    receipts.set_via("s2", 0, Some("g2"));
+    receipts.rebind("s2", 0, "dup");
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+    ]);
+    assert_eq!(receipts.unmatched.len(), 2);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page: vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "g2's unacceptable raw ID echoed as `dup` must prevent crediting both receipts to stopped g1"
+    );
+}
+
+#[test]
+fn ambiguous_grpc_receipts_across_distinct_stopped_processes_are_credited() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    receipts.issue("s1", 0, None, false, Some("id-1"), Some("r"));
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, false, Some("id-2"), Some("r"));
+    receipts.set_via("s2", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: "r".to_string(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: "r".to_string(),
+            x_request_id: None,
+        },
+    ]);
+    assert_eq!(receipts.unmatched.len(), 2);
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 1,
+                sent_end: 1,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 3,
+                sent_end: 2,
+                page,
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "both unmatched receipts across two stopped g1 processes must be credited"
+    );
+    assert!(placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        3
+    ));
+}
+
+#[test]
+fn shared_request_id_booking_credit_scales_linearly() {
+    use std::time::Instant;
+
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let n = 4096_u32;
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    let mut recs = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        receipts.issue(
+            "burst",
+            i,
+            None,
+            false,
+            Some("shared-id"),
+            Some("shared-rid"),
+        );
+        receipts.set_via("burst", i, Some("g1"));
+        recs.push(Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: u64::from(i) + 1,
+            arrived_unix_ns: u64::from(i) + 1,
+            request_id: "shared-rid".to_string(),
+            x_request_id: None,
+        });
+    }
+    receipts.ingest(recs);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: n as usize,
+            page: vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    let start = Instant::now();
+    assert!(!placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        u64::from(n)
+    ));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "shared-key credit took {elapsed:?} for {n} receipts (quadratic scan/allocation)"
+    );
+    let no_stops = Seen {
+        receipts: seen.receipts,
+        ..Seen::default()
+    };
+    assert!(placed_since_registration(
+        &no_stops,
+        bed.worker("a").unwrap(),
+        1
+    ));
+}
+
+#[test]
+fn open_untrimmed_http_request_id_blocks_cross_process_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
+    let mk_receipt = |seq: u64, ts: u64| Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq,
+        arrived_unix_ns: ts,
+        request_id: String::new(),
+        x_request_id: Some("dup".to_string()),
+    };
+
+    // Two stopped processes each sent `dup`, then surviving gateway sent open `" dup"` (no rebind).
+    let mut receipts = Receipts::default();
+    receipts.issue("s1", 0, None, false, Some("dup"), None);
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, false, Some("dup"), None);
+    receipts.set_via("s2", 0, Some("g1"));
+    receipts.issue("s3", 0, None, true, Some(" dup"), None);
+    receipts.set_via("s3", 0, Some("g1"));
+    receipts.ingest([mk_receipt(1, 100), mk_receipt(2, 200), mk_receipt(3, 300)]);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 1,
+                sent_end: 1,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 3,
+                sent_end: 2,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 3),
+        "live open `\" dup\"` trims to `dup` on HTTP/1 and must block crediting all 3 receipts"
+    );
+
+    // Also verify a single restart + live open `" dup"` cannot match both receipts to sent[0].
+    let mut one_restart = Receipts::default();
+    one_restart.issue("s1", 0, None, false, Some("dup"), None);
+    one_restart.set_via("s1", 0, Some("g1"));
+    one_restart.issue("s2", 0, None, true, Some(" dup"), None);
+    one_restart.set_via("s2", 0, Some("g1"));
+    one_restart.ingest([mk_receipt(1, 100), mk_receipt(2, 200)]);
+    let seen_one = Seen {
+        receipts: one_restart,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_one, bed.worker("a").unwrap(), 2),
+        "single restart + live open `\" dup\"` must still require surviving gateway booking"
+    );
+}
+
+#[test]
+fn trimmed_forwarded_http_header_blocks_stopped_credit_when_custom_header_rebound() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
+    let mk_receipt = |seq: u64, ts: u64| Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq,
+        arrived_unix_ns: ts,
+        request_id: String::new(),
+        x_request_id: Some("dup".to_string()),
+    };
+
+    // With `--request-id-headers x-correlation-id x-request-id`, s2's selected custom header
+    // rebinds echoed_id to `other`, while HTTP/1 still forwards the OWS-trimmed `x-request-id: dup`.
+    let mut receipts = Receipts::default();
+    receipts.issue("s1", 0, None, false, Some("dup"), None);
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, true, Some(" dup"), None);
+    receipts.set_via("s2", 0, Some("g1"));
+    receipts.rebind("s2", 0, "other");
+    receipts.ingest([mk_receipt(1, 100), mk_receipt(2, 200)]);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "trimmed forwarded `x-request-id: \" dup\"` must block stopped credit even when custom header rebound `other`"
+    );
+
+    // Guard against self-collision when echoed_id equals the trimmed x-request-id (`" dup"` -> `"dup"`).
+    let mut single = Receipts::default();
+    let id = single.issue("only", 0, None, true, Some(" dup"), None);
+    single.rebind("only", 0, "dup");
+    single.ingest([mk_receipt(1, 100)]);
+    assert_eq!(single.ambiguity(&id), None);
+    assert_eq!(single.attempts(&id), 1);
+}
+
+#[test]
+fn open_untrimmed_grpc_request_id_blocks_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    let mk_receipt = |seq: u64, ts: u64, suffix: &str| Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq,
+        arrived_unix_ns: ts,
+        request_id: format!("dup-{suffix}"),
+        x_request_id: None,
+    };
+
+    // Single restart: s1 sent `dup` (stopped), s2 sent open `" dup"` (surviving).
+    let mut one_restart = Receipts::default();
+    one_restart.grpc = true;
+    one_restart.issue("s1", 0, None, false, Some("dup"), None);
+    one_restart.set_via("s1", 0, Some("g1"));
+    one_restart.issue("s2", 0, None, true, Some(" dup"), None);
+    one_restart.set_via("s2", 0, Some("g1"));
+    one_restart.rebind("s2", 0, "dup");
+    one_restart.ingest([
+        mk_receipt(1, 100, "11111111-2222-3333-4444-555555555555"),
+        mk_receipt(2, 200, "66666666-7777-8888-9999-aaaaaaaaaaaa"),
+    ]);
+    let seen_one = Seen {
+        receipts: one_restart,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page: page.clone(),
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_one, bed.worker("a").unwrap(), 2),
+        "gRPC open `\" dup\"` trims to `dup` on the wire and must keep surviving gateway booking required"
+    );
+
+    // Two restarts: s1 and s2 sent `dup` (stopped), s3 sent open `" dup"` (surviving).
+    let mut two_restarts = Receipts::default();
+    two_restarts.grpc = true;
+    two_restarts.issue("s1", 0, None, false, Some("dup"), None);
+    two_restarts.set_via("s1", 0, Some("g1"));
+    two_restarts.issue("s2", 0, None, false, Some("dup"), None);
+    two_restarts.set_via("s2", 0, Some("g1"));
+    two_restarts.issue("s3", 0, None, true, Some(" dup"), None);
+    two_restarts.set_via("s3", 0, Some("g1"));
+    two_restarts.rebind("s3", 0, "dup");
+    two_restarts.ingest([
+        mk_receipt(1, 100, "11111111-2222-3333-4444-555555555555"),
+        mk_receipt(2, 200, "66666666-7777-8888-9999-aaaaaaaaaaaa"),
+        mk_receipt(3, 300, "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"),
+    ]);
+    let seen_two = Seen {
+        receipts: two_restarts,
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 1,
+                sent_end: 1,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 3,
+                sent_end: 2,
+                page,
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_two, bed.worker("a").unwrap(), 3),
+        "gRPC open `\" dup\"` must block cross-process stopped credit through wire_ok too"
+    );
+}
+
+#[test]
+fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
+    use crate::{
+        bed::tests::set_prior_receipts,
+        receipts::{Receipt, Receipts},
+    };
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let r0 = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: String::new(),
+        x_request_id: Some("dup".to_string()),
+    };
+    let r1 = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 200,
+        request_id: String::new(),
+        x_request_id: Some("dup".to_string()),
+    };
+    set_prior_receipts(&mut bed, 0, vec![r0.clone()]);
+
+    let mut receipts = Receipts::default();
+    receipts.issue("before", 0, None, false, Some(" dup"), None);
+    receipts.set_via("before", 0, Some("gateway"));
+    receipts.rebind("before", 0, "dup");
+    receipts.issue("after", 0, None, false, Some("dup"), None);
+    receipts.set_via("after", 0, Some("gateway"));
+    receipts.ingest([r0.clone(), r1.clone()]);
+    assert_eq!(receipts.unmatched.len(), 2);
+
+    let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
+    let seen = Seen {
+        receipts,
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "gateway".to_string(),
+            step: 3,
+            sent_end: 2,
+            page: page.clone(),
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "pre-replace rebound send must not block crediting the post-replace stopped gateway receipt"
+    );
+
+    // Converse: if the surviving gateway also places a request on the new registration,
+    // the pre-replace receipt must NOT double-credit `stopped` and mask the survivor's booking.
+    let mut with_survivor = Receipts::default();
+    with_survivor.issue("before", 0, None, false, Some(" dup"), None);
+    with_survivor.set_via("before", 0, Some("gateway"));
+    with_survivor.rebind("before", 0, "dup");
+    with_survivor.issue("after", 0, None, false, Some("dup"), None);
+    with_survivor.set_via("after", 0, Some("gateway"));
+    with_survivor.issue("live", 0, None, false, Some("other"), None);
+    with_survivor.set_via("live", 0, Some("gateway"));
+    with_survivor.ingest([
+        r0,
+        r1,
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 300,
+            request_id: String::new(),
+            x_request_id: Some("other".to_string()),
+        },
+    ]);
+    let seen_live = Seen {
+        receipts: with_survivor,
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "gateway".to_string(),
+            step: 3,
+            sent_end: 2,
+            page,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_live, bed.worker("a").unwrap(), 3),
+        "pre-replace receipt must not be credited toward the new registration's count"
+    );
+}
+
+#[test]
+fn terminated_open_send_before_worker_replace_does_not_block_credit() {
+    use crate::{
+        bed::tests::set_prior_receipts,
+        receipts::{Receipt, Receipts},
+    };
+
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let r0 = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: "dup-11111111-2222-3333-4444-555555555555".to_string(),
+        x_request_id: None,
+    };
+    let r1 = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 200,
+        request_id: "dup-66666666-7777-8888-9999-aaaaaaaaaaaa".to_string(),
+        x_request_id: None,
+    };
+    set_prior_receipts(&mut bed, 0, vec![r0.clone()]);
+
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    receipts.issue("before", 0, None, true, Some(" dup"), None);
+    receipts.set_via("before", 0, Some("g1"));
+    receipts.rebind("before", 0, "dup");
+    receipts.issue("after", 0, None, false, Some("dup"), None);
+    receipts.set_via("after", 0, Some("g1"));
+    receipts.ingest([r0, r1]);
+    assert_eq!(receipts.unmatched.len(), 2);
+
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    let ended_before = [("before".to_string(), vec![Some(Duration::from_millis(10))])];
+    let seen = Seen {
+        receipts: receipts.clone(),
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: ended_before.clone().into(),
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 1,
+                sent_end: 1,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 4,
+                sent_end: 2,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "open send terminated by gateway restart before worker replace must not block post-replace credit"
+    );
+
+    // Open pre-replace send that completed before `replace: a` (even if its gateway stopped later)
+    // is recorded in `open_ended` at or before `replace_at` and must also be excluded.
+    let seen_after = Seen {
+        receipts,
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: ended_before.into(),
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 2,
+                sent_end: 1,
+                page: Vec::new(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 4,
+                sent_end: 2,
+                page,
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen_after, bed.worker("a").unwrap(), 2),
+        "open send completed at or before worker replace must be excluded from post-replace credit candidates"
+    );
+}
+
+#[test]
+fn in_flight_pre_replace_open_send_still_blocks_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    receipts.issue("before", 0, None, true, Some("dup"), None);
+    receipts.set_via("before", 0, Some("g1"));
+    receipts.issue("after", 0, None, false, Some("dup"), None);
+    receipts.set_via("after", 0, Some("g2"));
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: "dup-11111111-2222-3333-4444-555555555555".to_string(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 300,
+            request_id: "dup-66666666-7777-8888-9999-aaaaaaaaaaaa".to_string(),
+            x_request_id: None,
+        },
+    ]);
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    for open_end in [None, Some(Duration::from_millis(30))] {
+        let seen = Seen {
+            receipts: receipts.clone(),
+            replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+            open_ended: [("before".to_string(), vec![open_end])].into(),
+            stopped_gateways: vec![script::StoppedGateway {
+                name: "g2".to_string(),
+                step: 3,
+                sent_end: 2,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            }],
+            ..Seen::default()
+        };
+        assert!(
+            placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+            "in-flight pre-replace open send (ended {open_end:?}) must stay a candidate so g2 cannot absorb both receipts"
+        );
+    }
+}
+
+#[test]
+fn retained_pre_replace_open_send_on_same_stopped_gateway_gets_booking_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+    ]);
+    let mut receipts = Receipts::default();
+    receipts.issue("before", 0, None, true, Some("dup"), None);
+    receipts.set_via("before", 0, Some("g1"));
+    receipts.issue("after", 0, None, false, Some("dup"), None);
+    receipts.set_via("after", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+    ]);
+    assert_eq!(receipts.unmatched.len(), 2);
+
+    let both_booked = vec![
+        sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0),
+        sample(BOOKED, &[("worker", "http://127.0.0.1:7002")], 0.0),
+    ];
+    for open_end in [None, Some(Duration::from_millis(30))] {
+        let seen = Seen {
+            receipts: receipts.clone(),
+            replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+            open_ended: [("before".to_string(), vec![open_end])].into(),
+            stopped_gateways: vec![script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 3,
+                sent_end: 2,
+                page: both_booked.clone(),
+                ..script::StoppedGateway::default()
+            }],
+            ..Seen::default()
+        };
+        assert!(
+            !placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+            "retained pre-replace open send on the same stopped gateway (ended {open_end:?}) must not block booking credit"
+        );
+    }
+
+    let only_b_booked = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7002")], 0.0)];
+    let without_a_gauge = Seen {
+        receipts,
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: [("before".to_string(), vec![None])].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 3,
+            sent_end: 2,
+            page: only_b_booked,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&without_a_gauge, bed.worker("a").unwrap(), 1),
+        "stopped gateway lacking worker a's booking gauge must not receive credit"
+    );
+}
+
+#[test]
+fn direct_open_send_to_other_worker_does_not_block_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+    ]);
+    let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
+    let receipt_a = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 200,
+        request_id: String::new(),
+        x_request_id: Some("dup".to_string()),
+    };
+
+    // Pending direct open send to worker `b` across `replace: a` cannot reach `a`.
+    let mut receipts = Receipts::default();
+    receipts.issue("direct-b", 0, Some("b"), true, Some("dup"), None);
+    receipts.issue("via-g1", 0, None, false, Some("dup"), None);
+    receipts.set_via("via-g1", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        receipt_a.clone(),
+    ]);
+    let seen = Seen {
+        receipts,
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: [("direct-b".to_string(), vec![None])].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 3,
+            sent_end: 2,
+            page: page.clone(),
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "direct open request to worker b must not veto stopped-gateway credit on worker a"
+    );
+
+    // Converse: a direct send to worker `a` itself must stay a candidate so g1 cannot
+    // double-credit the direct receipt on top of `own` and hide a surviving gateway's booking.
+    let mut same_worker = Receipts::default();
+    same_worker.issue("direct-a", 0, Some("a"), false, Some("dup"), None);
+    same_worker.issue("via-g1", 0, None, false, Some("dup"), None);
+    same_worker.set_via("via-g1", 0, Some("g1"));
+    same_worker.issue("via-g2", 0, None, false, Some("other"), None);
+    same_worker.set_via("via-g2", 0, Some("g2"));
+    same_worker.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 3,
+            arrived_unix_ns: 300,
+            request_id: String::new(),
+            x_request_id: Some("other".to_string()),
+        },
+    ]);
+    let seen_same = Seen {
+        receipts: same_worker,
+        own: [("a".to_string(), 1)].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 3,
+            sent_end: 2,
+            page,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_same, bed.worker("a").unwrap(), 3),
+        "direct send to worker a itself must remain a candidate to avoid double-crediting own"
+    );
+}
+
+#[test]
+fn stopped_gateway_rate_limit_uses_scrape_timestamp_without_post_scrape_refill() {
+    let cell = cell::parse(
+        "shows: Stopped gateway refill window stops at metrics scrape time.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"10\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: open-empty, via: g1, count: 2, open: true, headers: { x-request-id: \"\" } }\n\
+           - kill: g1\n\
+           - restart: g1\n\
+         expect:\n\
+           - received: { a: 2 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    let mut seen = Seen::default();
+    seen.open_admitted.insert("open-empty".to_string(), 2);
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        scraped_at: Duration::from_millis(90),
+        page: vec![sample(
+            "smg_http_rate_limit_total",
+            &[("result", "allowed")],
+            2.0,
+        )],
+        ..script::StoppedGateway::default()
+    });
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &[])],
+        Duration::from_millis(120),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("allowed 2") && f.contains("above the gateway limit's 1")),
+        "expected allowed=2 at scraped_at=90 ms to exceed capacity 1 + 10/s refill, got: {findings:?}"
+    );
+
+    seen.stopped_gateways[0].scraped_at = Duration::from_millis(120);
+    let post_refill = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &[])],
+        Duration::from_millis(120),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        post_refill.is_empty(),
+        "expected 120 ms window at capacity 1 + 10/s refill to allow 2, got: {post_refill:?}"
     );
 }

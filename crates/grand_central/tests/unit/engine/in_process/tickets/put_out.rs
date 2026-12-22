@@ -96,7 +96,7 @@ fn a_request_asked_again_after_a_take_of_the_lead_tells_its_room_of_its_turn() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let entries = BandEntries::of([entry]).putting_out([(true, QueuePreemptible::Never)]);
     let spec = full(entries);
@@ -136,7 +136,7 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -182,7 +182,7 @@ fn a_starved_turn_tells_the_room_nothing() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -543,6 +543,10 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
             self.spec.room(admission, model, pools)
         }
 
+        fn needs_unobservable_refresh(&self, _room: &Self::Room<'_>) -> bool {
+            true
+        }
+
         fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
             let call = self.calls.get() + 1;
             self.calls.set(call);
@@ -591,8 +595,8 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
 
     let wrapped = PanicOnSecondRefresh {
         spec,
-        // Each order refreshes in hand_owed, then in wake_all: call 4 is wake_all's second order.
-        panic_on_call: Cell::new(4),
+        // Each order refreshes once in wake_all: call 2 is wake_all's second order.
+        panic_on_call: Cell::new(2),
         calls: Cell::new(0),
     };
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

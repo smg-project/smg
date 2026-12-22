@@ -60,6 +60,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     if let Some(at) = found.filed_again_by(said) {
         return tell_again(world, found, said, at, listed);
     }
+    let booked = found.record.picked.booked();
+    let replayed = found.decode.and_then(DecodeSide::replayed_at);
     let hearers = Hearers {
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
@@ -74,10 +76,9 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         // A single's record says whether the counts took its send at its issue: its dispatch
         // to the pick's first target then counts nothing. A pair's record never says so.
         single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
+        booked_by_lease: booked,
+        decode_at: replayed.map(|at| world.micros(at)),
     };
-    // A request that booked its part on an admission's load limits: its booking
-    // ends behind the word, at the drop of the value made below.
-    let booked = found.record.picked.booked();
     let lease = (found.record.lease.generation, found.record.lease.id);
     // A release behind a dispatch ends a send: the counts hear it first.
     // A release alone reads a state, each side's own, and the end is told
@@ -88,6 +89,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
             end_released(world, found, &said);
         }
     }
+    let _wake = (booked || hearers.sends.ends_sends()).then(|| WakeOwed(world));
     if found.decode.is_none() {
         let settles = Settles::of(hearers.sends, said);
         let pools = if booked { lease_events::FIRST_POOL } else { 0 };
@@ -109,13 +111,21 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     });
 }
 
+pub(super) struct WakeOwed<'a>(pub(super) &'a StoreSnapshot);
+
+impl Drop for WakeOwed<'_> {
+    fn drop(&mut self) {
+        self.0.front().wake_owed_orders();
+    }
+}
+
 /// Ends at its drop the booking of a lease whose request booked its part on an admission's load
 /// limits ([`PickRecord::booked`](crate::store::PickRecord)), on the pools it names, then the
 /// limits' part of a single's end or release ([`Settles`]). [`tell`] makes it ahead of the word,
 /// so both end behind the word, and all the same where a stage's call unwinds the telling. A
 /// value made for the limits alone names no pool. A single's lease ends its one pool at every
-/// word; a pair's has [`PairEnds`]. The lease's own document is asked, by the generation named
-/// beside the lease's number: behind a later document the booking ends there while it lives.
+/// word; a pair's has [`PairEnds`]. The lease's own table is asked by generation: behind a later
+/// document the booking ends there while it lives or still holds bookings.
 struct Unbooks<'a>(&'a StoreSnapshot, (u64, LeaseId), u8, Option<Settles<'a>>);
 
 impl Drop for Unbooks<'_> {
@@ -127,10 +137,9 @@ impl Drop for Unbooks<'_> {
         // A value made for the limits alone names no pool: its lease
         // keeps no booking to end.
         if pools != 0 || settles.is_none() {
-            let front = world.front();
-            front.booked_under(generation, |on| on.unbook(key, pools));
-            // A part that came off a worker may give it room again.
-            front.wake_owed_orders();
+            world
+                .front()
+                .booked_under(generation, |on| on.unbook(key, pools));
         }
         if let Some(settles) = settles {
             settles.end(world, key);
@@ -149,44 +158,56 @@ impl Drop for OutWord<'_> {
         let lease = (record.gateway, record.lease.id.0);
         if let Some(side) = ended_alone(found, said) {
             if let Some(admitted) = world.spec().engine().admitted() {
-                admitted.counted_side(lease.1, side, None);
+                admitted.ended_side(lease.1, side);
             }
             return;
         }
         let sent = |dispatch| sent_on_file(found, said, dispatch);
         world
             .front()
-            .lease_said(lease, &said, || stood_on(found), sent);
+            .lease_said(lease, &said, || stood_on(found, said), sent);
     }
 }
 
-/// `None` for a send counted nowhere.
-fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<(u32, u32)>) {
+/// `None` for a send counted nowhere; the bool marks a newly counted decode send.
+fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<(u32, u32)>, bool) {
     let index = dispatch.target_index;
     let Some(decode) = found.decode else {
         let single = lease_events::SINGLE_SEND;
         let of = |held: &HeldDecision<'_>| lease_events::held_at_send(held, single, index);
-        return (single, found.with_held_single(said, of));
+        return (single, found.with_held_single(said, of), false);
     };
     let side = dispatch.side;
     if side == Side::Decode {
-        let counted =
-            (decode.state.is_issued() && !decode.untold) || decode.target_at(index).is_some();
-        return (side, counted.then_some((decode.tokens, 0)));
+        let at_issue = decode.state.is_issued() && !decode.untold;
+        let newly_counted = decode.target_at(index).is_some() && !(at_issue && index == 0);
+        let counted = at_issue || newly_counted;
+        return (side, counted.then_some((decode.tokens, 0)), newly_counted);
     }
     let mut held = None;
     found.with_held_pair(said, |lent, _| {
         held = Some(lease_events::held_at_send(lent, side, index));
     });
-    (side, held)
+    (side, held, false)
 }
 
-fn stood_on(found: &Sides) -> Target {
+fn stood_on(found: &Sides, said: Said) -> Target {
     let record = &found.record;
-    let own = record.target_at(record.lease.target_index);
+    // `found` stands as before the word: a dispatch names its worker by its own index.
+    let dispatched = match said {
+        Said::Dispatched(dispatch, _) => Some(dispatch),
+        _ => None,
+    };
+    let own = dispatched
+        .filter(|_| found.decode.is_none())
+        .and_then(|dispatch| record.target_at(dispatch.target_index))
+        .or_else(|| record.target_at(record.lease.target_index));
     let (id, dp_rank) = own.unwrap_or((record.target, 0));
     let pair = found.decode.map(|decode| {
-        let stands = decode.target_at(decode.target_index);
+        let stands = dispatched
+            .filter(|dispatch| dispatch.side == Side::Decode)
+            .and_then(|dispatch| decode.target_at(dispatch.target_index))
+            .or_else(|| decode.target_at(decode.target_index));
         let (decode_id, decode_dp_rank) = stands.unwrap_or((decode.target, 0));
         Pair {
             decode_id,
@@ -232,10 +253,10 @@ impl Drop for PairEnds<'_> {
         let engine = world.spec().engine();
         let decode = found.decode.as_ref();
         if found.record.picked.booked() {
-            let (front, pools) = (world.front(), ended_by(said, decode));
-            front.booked_under(found.record.lease.generation, |on| on.unbook(key, pools));
-            // A part that came off a worker may give it room again.
-            front.wake_owed_orders();
+            let pools = ended_by(said, decode);
+            world
+                .front()
+                .booked_under(found.record.lease.generation, |on| on.unbook(key, pools));
         }
         if let Some(settles) = Settles::of_pair(engine, said, decode) {
             settles.end_pair(world, key);
@@ -380,7 +401,7 @@ fn tell_again(
     listed: &impl Fn(WorkerId, u16) -> bool,
 ) {
     let engine = issuing(world, &found.record.lease);
-    let again = issued_again(world, engine, found, at, listed);
+    let again = issued_again(world, engine, found, said, at, listed);
     tell(world, &again, said, listed);
 }
 
@@ -388,10 +409,15 @@ fn issued_again(
     world: &StoreSnapshot,
     engine: Option<Stood<'_>>,
     found: &Sides,
+    said: Said,
     at: Instant,
     listed: &impl Fn(WorkerId, u16) -> bool,
 ) -> Sides {
     let again = found.issued_again();
+    let index_zero = matches!(
+        said,
+        Said::Dispatched(d, _) if d.side == Side::Decode && d.target_index == 0
+    );
     // The counts first, whoever hears: a stage that unwinds below leaves
     // the decode counted, and its dispatch enters no count.
     again.with_issues(|lease, decision| {
@@ -405,6 +431,12 @@ fn issued_again(
             };
             let counts = world.spec().engine();
             counts.decode_issued(&issued, &target, || listed(target.id, target.dp_rank));
+            if index_zero && again.record.picked.booked() && counts.puts_out() {
+                let first = decision.pick().and_then(|pick| pick.targets.first());
+                if let (Some(admitted), Some(first)) = (counts.admitted(), first) {
+                    admitted.counted_decode(issued.id.0, first, issued.tokens);
+                }
+            }
         }
     });
     if let Some(engine) = engine {

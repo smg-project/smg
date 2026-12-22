@@ -6180,3 +6180,265 @@ async fn retained_input_releases_on_timeout_and_peer_disconnect() {
         drop((credit, engine));
     }
 }
+
+#[tokio::test]
+async fn engine_load_sample_tracks_idle_break_rollback_and_pending_abort() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = engines_id(&client, 0);
+
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_none());
+    let _ = client.inner.select_engine(Some(0), "cold", PLAIN).unwrap();
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_none());
+    client.inner.release_one(&engine_id, "cold", None);
+
+    let mut first = client.submit(request_for("first", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "first", 7, 1, 0.4).await;
+    while first.next().await.is_some() {}
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .unwrap();
+    assert_eq!(idle.age, Duration::ZERO);
+    let hb = client
+        .engine_load_sample(0, IdleAging::FromLastBatch)
+        .unwrap();
+    assert!(hb.measured_at >= idle.measured_at);
+    assert!(hb.age >= Duration::from_millis(100), "{:?}", hb.age);
+
+    let _ = client
+        .inner
+        .select_engine(Some(0), "rolled-back", PLAIN)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    client.inner.release_one(&engine_id, "rolled-back", None);
+    assert_eq!(
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
+        Duration::ZERO
+    );
+
+    let before_break = std::time::Instant::now();
+    let (_, second_seq) = client
+        .inner
+        .select_engine(Some(0), "second", PLAIN)
+        .unwrap();
+    client
+        .inner
+        .mark_admitted(&engine_id, "second", second_seq, 0);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let after_break = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .unwrap();
+    let bound = before_break.elapsed() + Duration::from_millis(5);
+    assert!(
+        after_break.age >= Duration::from_millis(30) && after_break.age <= bound,
+        "expected age near 40ms from idle_until (bound {bound:?}), got {:?}",
+        after_break.age
+    );
+
+    client.inner.release_one(
+        &engine_id,
+        "second",
+        Some(RequestProgress {
+            started: true,
+            generated: false,
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let after_abort = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .unwrap();
+    assert!(
+        after_abort.age >= after_break.age + Duration::from_millis(30),
+        "pending abort must keep aging: before={:?} after={:?}",
+        after_break.age,
+        after_abort.age
+    );
+}
+
+#[tokio::test]
+async fn engine_load_sample_idle_until_uses_tokio_clock() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let mut first = client.submit(request_for("first", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "first", 7, 1, 0.4).await;
+    while first.next().await.is_some() {}
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
+        Duration::ZERO
+    );
+
+    let _ = client
+        .inner
+        .select_engine(Some(0), "second", PLAIN)
+        .unwrap();
+    assert_eq!(
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
+        Duration::ZERO
+    );
+
+    tokio::time::advance(Duration::from_millis(75)).await;
+    assert_eq!(
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
+        Duration::from_millis(75)
+    );
+}
+
+#[tokio::test]
+async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (client, mut engines, _ns) = connect_ranks(3, false).await;
+    let mut first = client.submit(request_for("first", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "first", 7, 1, 0.4).await;
+    while first.next().await.is_some() {}
+
+    {
+        let mut routing = client.inner.routing.lock();
+        let now = std::time::Instant::now();
+        routing.load.insert(
+            0,
+            ReceivedLoad {
+                load: EngineLoad {
+                    num_running: 0,
+                    num_waiting: 0,
+                    kv_cache_usage: 0.4,
+                    active_kv_usage: Some(0.4),
+                    num_waiting_uncached_tokens: Some(0),
+                    ..Default::default()
+                },
+                received_at: now,
+            },
+        );
+        routing.load.insert(
+            1,
+            ReceivedLoad {
+                load: EngineLoad {
+                    num_running: 2,
+                    num_waiting: 1,
+                    kv_cache_usage: 0.5,
+                    active_kv_usage: Some(0.5),
+                    num_waiting_uncached_tokens: None,
+                    ..Default::default()
+                },
+                received_at: now,
+            },
+        );
+    }
+
+    let obs = client.engine_load_observations();
+    assert_eq!(obs.len(), 2, "cold rank 2 must be omitted");
+    assert_eq!(obs[0].0, 0);
+    assert_eq!(obs[0].1.active_kv_usage, Some(0.0));
+    assert_eq!(obs[0].1.num_waiting_uncached_tokens, Some(0));
+    assert_eq!(obs[1].0, 1);
+    assert_eq!(obs[1].1.active_kv_usage, Some(0.5));
+    assert_eq!(obs[1].1.num_waiting_uncached_tokens, None);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let saw_mid = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_saw = Arc::clone(&saw_mid);
+    let inner = Arc::clone(&client.inner);
+    let writer = std::thread::spawn(move || {
+        let mut synced = false;
+        for gen in 1..=2_000u64 {
+            if writer_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let queued = match gen % 3 {
+                0 => Some(0),
+                1 => Some(gen * 10),
+                _ => None,
+            };
+            let load = EngineLoad {
+                num_running: gen,
+                num_waiting: gen % 2,
+                num_waiting_uncached_tokens: queued,
+                ..Default::default()
+            };
+            {
+                let mut routing = inner.routing.lock();
+                let now = std::time::Instant::now();
+                routing.load.insert(
+                    0,
+                    ReceivedLoad {
+                        load,
+                        received_at: now,
+                    },
+                );
+                routing.load.insert(
+                    1,
+                    ReceivedLoad {
+                        load,
+                        received_at: now,
+                    },
+                );
+            }
+            if gen == 1_000 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !writer_saw.load(Ordering::Acquire)
+                    && !writer_stop.load(Ordering::Relaxed)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                synced = writer_saw.load(Ordering::Acquire);
+            }
+        }
+        writer_stop.store(true, Ordering::Relaxed);
+        synced
+    });
+
+    let mut validated = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let rows = client.engine_load_observations();
+        assert_eq!(rows.len(), 2);
+        let r0 = rows[0].1;
+        let r1 = rows[1].1;
+        if r0.num_running > 0 {
+            assert_eq!(
+                r0.num_running, r1.num_running,
+                "both ranks must come from the same routing lock acquisition"
+            );
+            let expected_queued = match r0.num_running % 3 {
+                0 => Some(0),
+                1 => Some(r0.num_running * 10),
+                _ => None,
+            };
+            assert_eq!(r0.num_waiting, r0.num_running % 2);
+            assert_eq!(r0.num_waiting_uncached_tokens, expected_queued);
+            assert_eq!(r1.num_waiting_uncached_tokens, expected_queued);
+            validated += 1;
+            if r0.num_running >= 1_000 {
+                saw_mid.store(true, Ordering::Release);
+            }
+        }
+    }
+    assert!(
+        writer.join().expect("writer thread joined"),
+        "reader must validate the intermediate writer generation before writer finishes"
+    );
+    assert!(validated > 0);
+}

@@ -276,7 +276,7 @@ fn steps_conditions_and_expectations_require_one_kind_with_a_value() {
         (
             entry,
             "- {}",
-            "an expectation is one of `answers`, `received`, `peak` and `metric`",
+            "an expectation is one of `answers`, `received`, `calls`, `peak` and `metric`",
         ),
     ] {
         let refusal = refusal(&edited(from, to));
@@ -1570,7 +1570,7 @@ expect:
 
 #[test]
 fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
-    // A gauge can fall with no request: a budget refills, a report ages.
+    // A gauge can move with no request: a budget refills, a report comes.
     for name in [
         "smg_policy_admission_rate_limit_counters",
         "smg_policy_admission_load_limit_workers",
@@ -1901,20 +1901,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited(
-                "      count: 20\n",
-                "      count: 20\n      cancel: { after_events: 40 }\n",
-            ),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited(
-                "open: true }",
-                "open: true, ends: [{ status: 503, code: policy_preempted }] }",
-            ),
-            "step 1 of the script: `send.ends`",
-        ),
-        (
             edited("at_once: true", "at_once: 512"),
             "step 4 of the script: `send.at_once` as a number",
         ),
@@ -1980,14 +1966,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
-        ),
-        (
-            edited("      count: 20\n", "      count: 20\n      cancel: ~\n"),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited("open: true }", "open: true, ends: ~ }"),
-            "step 1 of the script: `send.ends`",
         ),
         (
             answers("stream: ~"),
@@ -2656,7 +2634,7 @@ expect:
         ),
         (
             "shows: Restart gateway.\nworkers: [{ name: a }]\nscript: [{ restart: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` of a gateway is not supported yet",
+            "step 1 of the script: `restart` of a gateway without `controller` is not supported yet",
         ),
         (
             "shows: Send to unjoined.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ send: { as: s, to: b } }, { join: b }]\nexpect: [{ answers: { of: s, status: 200 } }]",
@@ -2692,7 +2670,7 @@ expect:
         ),
         (
             "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `kill` of a gateway is not supported yet",
+            "step 1 of the script: `kill` of a gateway without `controller` is not supported yet",
         ),
         (
             "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
@@ -2700,7 +2678,7 @@ expect:
         ),
         (
             "shows: Replace gateway.\nworkers: [{ name: a }]\nscript: [{ replace: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `replace` of a gateway is not supported yet",
+            "step 1 of the script: `replace` of a gateway without `controller` is not supported yet",
         ),
         (
             "shows: Replace before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ replace: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
@@ -3428,6 +3406,110 @@ expect:
 }
 
 #[test]
+fn send_cancel_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let held_cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             \x20 - until: {{ metric: {{ name: smg_policy_admission_held, is: 0 }} }}\n\
+             expect:\n  - metric: {{ name: smg_policy_admission_requests_total, labels: {{ result: held }}, is: 1 }}\n"
+        )
+    };
+    let after_ms = parse(&cell("{ as: s, open: true, cancel: { after_ms: 250 } }")).unwrap();
+    let Step::Send(send) = &after_ms.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(250),
+            after_events: None,
+        }))
+    );
+
+    let held = parse(&held_cell(
+        "{ as: s, open: true, held: true, cancel: { after_ms: 500 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &held.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(500),
+            after_events: None,
+        }))
+    );
+
+    let after_events = parse(&cell(
+        "{ as: s, open: true, body: { model: mock-model, stream: true }, cancel: { after_events: 2 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &after_events.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: None,
+            after_events: Some(2),
+        }))
+    );
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, cancel: ~ }"),
+            "step 1 of the script: `send.cancel` is null",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: {} }"),
+            "step 1 of the script: `send.cancel` states neither `after_ms` nor `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_ms: 10, after_events: 1 } }"),
+            "step 1 of the script: `send.cancel` states both `after_ms` and `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_ms: 0 } }"),
+            "step 1 of the script: `send.cancel.after_ms` is 0",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_events: 0 } }"),
+            "step 1 of the script: `send.cancel.after_events` is 0",
+        ),
+        (
+            cell("{ as: s, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, body: { stream: true }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: false }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
 fn metric_since_until_and_rose_are_validated_at_load() {
     let valid = "
 shows: Metric marks and deltas.
@@ -3563,6 +3645,76 @@ expect:
                 "of: lead, until: paused, is: 1",
             ),
             "the controller replica is not running at mark `paused`",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn send_ends_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let parsed = parse(&cell(
+        "{ as: s, open: true, ends: [{ status: 503, code: policy_preempted }, { status: 429 }] }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &parsed.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.ends,
+        Some(Some(vec![
+            Ending {
+                status: 503,
+                code: Some("policy_preempted".to_string()),
+            },
+            Ending {
+                status: 429,
+                code: None,
+            },
+        ]))
+    );
+
+    let direct = parse(&cell(
+        "{ as: s, to: a, open: true, ends: [{ status: 503 }] }",
+    ))
+    .unwrap();
+    assert!(matches!(direct.script[0], Step::Send(_)));
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, ends: ~ }"),
+            "step 1 of the script: `send.ends` is null",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [] }"),
+            "step 1 of the script: `send.ends` names no outcome",
+        ),
+        (
+            cell("{ as: s, ends: [{ status: 503 }] }"),
+            "step 1 of the script: a send with `ends` is open",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 99 }] }"),
+            "step 1 of the script: `send.ends` names status 99",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 600 }] }"),
+            "step 1 of the script: `send.ends` names status 600",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 200 }] }"),
+            "step 1 of the script: `send.ends` names success status 200",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 503, code: \"\" }] }"),
+            "step 1 of the script: `send.ends` names an empty `code`",
         ),
     ] {
         let got = refusal(&text);
@@ -3895,4 +4047,133 @@ fn an_open_send_on_generate_over_grpc_is_refused() {
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
+}
+
+#[test]
+fn send_ends_refuses_shared_request_ids_and_empty_grpc_rid() {
+    let shared = "\
+shows: A cell.
+workers: [{ name: a }]
+script:
+  - send: { as: s, open: true, count: 2, headers: { x-request-id: same }, ends: [{ status: 413 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(shared);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("one literal `x-request-id`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
+
+    let empty_grpc_rid = "\
+shows: A cell.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: s, open: true, count: 1, body: { model: mock-model, rid: \"\", messages: [{ role: user, content: hi }] }, ends: [{ status: 400 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(empty_grpc_rid);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("empty `body.rid`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
+}
+
+#[test]
+fn remote_tokenizer_calls_expectation_and_zero_gateways_under_controller_validate() {
+    let ok = "\
+shows: Standalone controller registers a gRPC worker without fetching its tokenizer.
+controller: { replicas: [lead] }
+gateways: []
+workers: [{ name: a, wire: grpc, tokenizer: remote }]
+script:
+  - until: { metric: { of: lead, name: smg_policy_admission_load_limit_workers, is: 1 } }
+expect:
+  - calls: { method: get_tokenizer, worker: { a: 0 } }
+  - calls: { method: get_model_info, worker: { a: { min: 1 } } }
+";
+    let parsed = parse(ok).unwrap();
+    assert!(parsed.gateway_names().is_empty());
+    assert!(parsed.harness_flags().next().is_none());
+
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a, tokenizer: remote }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` requires `wire: grpc`",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "the cell has no gateway to send `one` to",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ until: { metric: { name: smg_policy_hosts, is: 0 } } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "set `metric.of` to the controller replica",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }, { calls: { method: get_tokenizer, worker: { gone: 0 } } }]\n",
+            "no worker is named `gone`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn zero_gateways_refuses_leave_replace_spec_and_report_read() {
+    for (text, want) in [
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ leave: a }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`leave` with no gateway is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ replace: a }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`replace` with no gateway is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ spec: { file: other.yaml } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`spec` under `controller` is not supported yet",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ until: { report_read: { worker: a, running: 0 } } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "`until.report_read` under `controller` is not supported yet",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn remote_tokenizer_refuses_trtllm_wire_and_advertised_flag() {
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire, trtllm] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` is not served on `--grpc-wire trtllm`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire=trtllm] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` is not served on `--grpc-wire trtllm`",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc, args: [--advertised-tokenizer-path, /tmp/t] }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`--advertised-tokenizer-path`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+
+    let ok_vllm = "\
+shows: Remote tokenizer works on vllm wire.
+workers: [{ name: a, wire: grpc, tokenizer: remote, args: [--grpc-wire, vllm] }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    parse(ok_vllm).unwrap();
 }

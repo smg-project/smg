@@ -390,16 +390,36 @@ pub async fn serve_until(
     engine_index: u32,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
+    if cfg.context_length == 0 {
+        tracing::error!("zmq engine {engine_index}: --context-length must be at least 1");
+        return;
+    }
+    let name = format!("zmq:{engine_index}");
+    let params = cfg.engine_params_for(&name);
+    if params.block_size == 0 {
+        tracing::error!("zmq engine {engine_index}: --block-size must be at least 1");
+        return;
+    }
     if let Err(e) = script::ensure_loaded(&cfg) {
         tracing::error!("zmq engine {engine_index} cannot load script: {e}");
         return;
     }
-    let name = format!("zmq:{engine_index}");
     let _stated = stated_load::register(&name, 1);
     script::register(&name);
     let mut ready = default_ready_response();
     ready.data_parallel_rank = engine_index;
     ready.instance_id = format!("mock-zmq-{engine_index}");
+    ready.max_model_len = u64::from(cfg.context_length);
+    ready.max_num_seqs = u64::try_from(params.max_running).unwrap_or(u64::MAX);
+    ready.block_size = u64::from(params.block_size);
+    ready.max_num_batched_tokens = i64::from(params.max_batched_tokens);
+    if params.kv_capacity_tokens > 0 {
+        ready.num_gpu_blocks = params.capacity_blocks();
+        ready.kv_cache_size_tokens = Some(params.kv_capacity_tokens);
+    } else {
+        ready.num_gpu_blocks = 0;
+        ready.kv_cache_size_tokens = None;
+    }
     // A lockstep group states its size in its HELLO (a frontend not told the count awaits the whole
     // group) and in the ready response (which makes the connector wake the group).
     let group_size = cfg.zmq_lockstep.then(|| usize::from(cfg.zmq_count));
@@ -1285,9 +1305,12 @@ fn map_finish(reason: &str) -> EngineCoreFinishReason {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use engine_zmq_client::{
         connect_handshake,
         protocol::{
+            handshake::EngineCoreReadyResponse,
             vllm::{
                 request::{EngineCoreRequest, EngineCoreRequestType},
                 VllmProtocol,
@@ -1940,6 +1963,296 @@ mod tests {
         assert_eq!(ready.request_types, ["add", "abort"]);
         assert_eq!(ready.disaggregation_role(), None);
         assert_eq!(ready.bootstrap_address(), None);
+    }
+
+    fn spawn_ranks(
+        cfg: Arc<Config>,
+        handshake: &str,
+        indices: &[u32],
+    ) -> (watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let tasks = indices
+            .iter()
+            .map(|&index| {
+                let mut stopped = stop_rx.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "callers signal shutdown and abort every rank before returning"
+                )]
+                tokio::spawn(serve_until(
+                    cfg.clone(),
+                    handshake.to_string(),
+                    index,
+                    async move {
+                        let _ = stopped.wait_for(|done| *done).await;
+                    },
+                ))
+            })
+            .collect();
+        (stop_tx, tasks)
+    }
+
+    async fn handshake_ready(
+        cfg: Config,
+        indices: &[u32],
+    ) -> BTreeMap<u32, EngineCoreReadyResponse> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (stop_tx, tasks) = spawn_ranks(Arc::new(cfg), &hs, indices);
+        let transport = connect_handshake(&hs, indices.len(), &inp, &out, Duration::from_secs(10))
+            .await
+            .expect("frontend handshake");
+        let ready = transport
+            .engines
+            .into_iter()
+            .map(|e| {
+                (
+                    e.engine_id.engine_index().expect("indexed rank"),
+                    e.ready_response,
+                )
+            })
+            .collect();
+        let _ = stop_tx.send(true);
+        for task in tasks {
+            task.abort();
+        }
+        ready
+    }
+
+    fn ready_limits(r: &EngineCoreReadyResponse) -> (u64, u64, i64, u64, Option<u64>) {
+        (
+            r.max_num_seqs,
+            r.block_size,
+            r.max_num_batched_tokens,
+            r.num_gpu_blocks,
+            r.kv_cache_size_tokens,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rank_with_default_flags_states_the_mocks_default_limits() {
+        let defaults = default_ready_response();
+        for (index, realistic) in [(4_220, false), (4_221, true)] {
+            let cfg = Config {
+                realistic,
+                ..Config::default()
+            };
+            let ready = &handshake_ready(cfg, &[index]).await[&index];
+            assert_eq!(
+                ready_limits(ready),
+                (256, 16, 8192, 32_768, Some(524_288)),
+                "realistic={realistic}"
+            );
+            assert_eq!(ready.max_model_len, 32_768, "realistic={realistic}");
+            assert_eq!(ready.vllm_version, defaults.vllm_version);
+            assert_eq!(ready.dtype, defaults.dtype);
+            assert_eq!(
+                ready.kv_cache_max_concurrency,
+                defaults.kv_cache_max_concurrency
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rank_with_changed_limits_states_each_in_its_ready_response() {
+        for (index, realistic) in [(4_222, false), (4_223, true)] {
+            let cfg = Config {
+                realistic,
+                context_length: 8_192,
+                engine: EngineParams {
+                    max_running: 160,
+                    block_size: 64,
+                    max_batched_tokens: 4096,
+                    kv_capacity_tokens: 64_001,
+                    ..EngineParams::default()
+                },
+                ..test_config()
+            };
+            let ready = &handshake_ready(cfg, &[index]).await[&index];
+            assert_eq!(
+                ready_limits(ready),
+                (160, 64, 4096, 1_000, Some(64_001)),
+                "realistic={realistic}"
+            );
+            assert_eq!(ready.max_model_len, 8_192, "realistic={realistic}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_per_worker_kv_override_changes_only_the_named_ranks_ready_response() {
+        let cfg = Config {
+            engine: EngineParams {
+                block_size: 64,
+                kv_capacity_tokens: 131_072,
+                ..EngineParams::default()
+            },
+            worker_kv_tokens: [("zmq:4224".to_string(), 65_536)].into(),
+            ..test_config()
+        };
+        let ready = handshake_ready(cfg, &[4_224, 4_225]).await;
+        assert_eq!(
+            ready_limits(&ready[&4_224]),
+            (256, 64, 8192, 1_024, Some(65_536))
+        );
+        assert_eq!(
+            ready_limits(&ready[&4_225]),
+            (256, 64, 8192, 2_048, Some(131_072))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_zero_or_sub_block_kv_pool_matches_the_engines_block_floor() {
+        let zero_kv = Config {
+            realistic: false,
+            engine: EngineParams {
+                max_running: 12,
+                block_size: 16,
+                kv_capacity_tokens: 0,
+                ..EngineParams::default()
+            },
+            ..test_config()
+        };
+        assert_eq!(
+            ready_limits(&handshake_ready(zero_kv, &[4_226]).await[&4_226]),
+            (12, 16, 8192, 0, None)
+        );
+        let sub_block = Config {
+            realistic: false,
+            engine: EngineParams {
+                max_running: 12,
+                block_size: 16,
+                kv_capacity_tokens: 12,
+                ..EngineParams::default()
+            },
+            ..test_config()
+        };
+        assert_eq!(
+            ready_limits(&handshake_ready(sub_block, &[4_227]).await[&4_227]),
+            (12, 16, 8192, 1, Some(12))
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_until_refuses_zero_context_length_or_block_size_before_handshake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unbound = format!("ipc://{}", dir.path().join("unbound.sock").display());
+        let zero_context = Config {
+            context_length: 0,
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            serve_until(Arc::new(zero_context), unbound.clone(), 4_230, pending()),
+        )
+        .await
+        .expect("zero context_length returns before dialing handshake");
+
+        let zero_block = Config {
+            engine: EngineParams {
+                block_size: 0,
+                kv_capacity_tokens: 65_536,
+                ..EngineParams::default()
+            },
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            serve_until(Arc::new(zero_block), unbound, 4_231, pending()),
+        )
+        .await
+        .expect("zero block_size returns before dialing handshake");
+    }
+
+    #[tokio::test]
+    async fn a_vllm_servicer_derives_running_window_block_size_and_per_rank_kv_capacity_from_mock_ranks(
+    ) {
+        use engine_servicer::{
+            ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
+        };
+        use smg_grpc_client::vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient};
+        use tonic::transport::Channel;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ipc_base = format!("ipc://{}", dir.path().join("engine").display());
+        let handshake = format!("ipc://{}", dir.path().join("hs.sock").display());
+        let mut servicer = ServicerConfig::new("127.0.0.1:0", &ipc_base, &handshake);
+        servicer.engine_count = 2;
+        let server = VllmServicerServer::start(VllmServicerConfig {
+            servicer,
+            model: VllmModelInfo {
+                model_path: "mock-model".to_string(),
+                data_parallel_size: 2,
+                ..Default::default()
+            },
+            parallel_config: Default::default(),
+            media_processor: None,
+        })
+        .expect("vllm servicer starts");
+
+        let cfg = Arc::new(Config {
+            context_length: 8_192,
+            engine: EngineParams {
+                max_running: 160,
+                block_size: 64,
+                kv_capacity_tokens: 131_072,
+                ..EngineParams::default()
+            },
+            worker_kv_tokens: [("zmq:4228".to_string(), 65_536)].into(),
+            ..test_config()
+        });
+        let (stop_tx, tasks) = spawn_ranks(cfg, &handshake, &[4_228, 4_229]);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !server.engine_ready() {
+            assert!(
+                Instant::now() < deadline,
+                "servicer did not complete handshake: {:?}",
+                server.last_error()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let channel = Channel::from_shared(format!("http://{}", server.address()))
+            .expect("grpc uri")
+            .timeout(Duration::from_secs(10))
+            .connect()
+            .await
+            .expect("grpc connect");
+        let mut client = VllmEngineClient::new(channel);
+        let model = client
+            .get_model_info(vllm::GetModelInfoRequest::default())
+            .await
+            .expect("get_model_info")
+            .into_inner();
+        assert_eq!(model.max_context_length, 8_192);
+        let info = client
+            .get_server_info(vllm::GetServerInfoRequest::default())
+            .await
+            .expect("get_server_info")
+            .into_inner();
+        assert_eq!((info.max_num_seqs, info.block_size), (160, 64));
+
+        let loads = client
+            .get_loads(vllm::GetLoadsRequest::default())
+            .await
+            .expect("get_loads")
+            .into_inner();
+        let by_rank: BTreeMap<i32, (i32, i32)> = loads
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, (r.max_running_requests, r.max_total_num_tokens)))
+            .collect();
+        assert_eq!(
+            by_rank,
+            [(4_228, (160, 65_536)), (4_229, (160, 131_072))].into()
+        );
+
+        let _ = stop_tx.send(true);
+        for task in tasks {
+            task.abort();
+        }
+        server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 
     #[tokio::test]

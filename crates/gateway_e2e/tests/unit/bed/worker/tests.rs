@@ -20,12 +20,19 @@ fn a_mock_workers_command_binds_it_to_loopback() {
         name: "only".to_string(),
         args: vec!["--engine".to_string(), "realistic".to_string()],
         wire: None,
+        tokenizer: None,
         role: None,
         ranks: None,
         provider: None,
         joins: None,
     };
-    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002), None);
+    let command = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &worker,
+        (7001, 7002),
+        None,
+    );
     let words: Vec<String> = command
         .as_std()
         .get_args()
@@ -54,12 +61,19 @@ fn a_grpc_worker_opens_its_grpc_port_alone_and_is_named_by_it() {
         name: "only".to_string(),
         args: Vec::new(),
         wire: Some(Some(cell::Wire::Grpc)),
+        tokenizer: None,
         role: None,
         ranks: None,
         provider: None,
         joins: None,
     };
-    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002), None);
+    let command = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &worker,
+        (7001, 7002),
+        None,
+    );
     let words: Vec<String> = command
         .as_std()
         .get_args()
@@ -83,6 +97,41 @@ fn a_grpc_worker_opens_its_grpc_port_alone_and_is_named_by_it() {
         ]
     );
     assert_eq!(scheme(&worker), "grpc");
+
+    let remote: cell::Worker =
+        serde_yaml::from_str("{ name: r, wire: grpc, tokenizer: remote }").unwrap();
+    let remote_words: Vec<String> = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &remote,
+        (7001, 7002),
+        None,
+    )
+    .as_std()
+    .get_args()
+    .map(|word| word.to_string_lossy().into_owned())
+    .collect();
+    assert_eq!(
+        remote_words,
+        [
+            "--host",
+            HOST,
+            "--http-count",
+            "0",
+            "--grpc-base-port",
+            "7001",
+            "--grpc-count",
+            "1",
+            "--tokenizer",
+            TOKENIZER,
+            "--advertised-tokenizer-path",
+            "/run/no-local-tokenizer",
+            "--tokenizer-bundle",
+            TOKENIZER,
+            "--admin-port",
+            "7002"
+        ]
+    );
 }
 
 #[test]
@@ -100,6 +149,7 @@ fn prefill_and_decode_workers_pass_role_and_bootstrap_port() {
     assert_eq!(
         words(mock_worker(
             Path::new("mock"),
+            Path::new("/run"),
             &prefill,
             (7001, 7002),
             Some(7003),
@@ -120,7 +170,13 @@ fn prefill_and_decode_workers_pass_role_and_bootstrap_port() {
         ]
     );
     assert_eq!(
-        words(mock_worker(Path::new("mock"), &decode, (7011, 7012), None)),
+        words(mock_worker(
+            Path::new("mock"),
+            Path::new("/run"),
+            &decode,
+            (7011, 7012),
+            None,
+        )),
         [
             "--host",
             HOST,
@@ -211,4 +267,94 @@ async fn collect_receipts_reads_every_live_worker_and_reports_the_first_failure(
     assert_eq!(receipts.workers_of(&id_a), ["a"]);
     assert_eq!(receipts.workers_of(&id_before), ["b"]);
     assert_eq!(receipts.attempts(&id_b), 0);
+}
+
+#[test]
+fn dp_grpc_worker_expands_expected_urls_and_maps_rank_headers() {
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    assert_eq!(bed.name_of("grpc://127.0.0.1:7001@0"), Some("a"));
+    assert_eq!(bed.name_of("grpc://127.0.0.1:7001@3"), Some("a"));
+    assert_eq!(bed.name_of("grpc://127.0.0.1:7001@bad"), None);
+    let mut worker = bed.worker("a").unwrap().clone();
+    worker.place.spec.wire = Some(Some(cell::Wire::Grpc));
+    worker.place.spec.args = vec!["--grpc-dp-size".into(), "2".into()];
+    assert_eq!(
+        worker.expected_urls(&[]),
+        ["grpc://127.0.0.1:7001@0", "grpc://127.0.0.1:7001@1"]
+    );
+    worker.place.spec.args = vec!["--grpc-dp-size=3".into()];
+    assert_eq!(worker.expected_urls(&[]).len(), 3);
+    worker.place.spec.args = vec!["--grpc-dp-size=1".into()];
+    assert_eq!(worker.expected_urls(&[]), ["grpc://127.0.0.1:7001"]);
+}
+
+#[test]
+fn dp_grpc_expected_urls_honors_per_role_dp_awareness() {
+    let bed = bed_of(&[
+        ("p", "grpc://127.0.0.1:7001"),
+        ("d", "grpc://127.0.0.1:7002"),
+        ("s", "grpc://127.0.0.1:7003"),
+    ]);
+    let make = |name: &str, role: Option<cell::Role>| {
+        let mut w = bed.worker(name).unwrap().clone();
+        w.place.spec.wire = Some(Some(cell::Wire::Grpc));
+        w.place.spec.role = role.map(Some);
+        w.place.spec.args = vec!["--grpc-dp-size".into(), "2".into()];
+        w
+    };
+    let prefill = make("p", Some(cell::Role::Prefill));
+    let decode = make("d", Some(cell::Role::Decode));
+    let single = make("s", None);
+
+    let decode_grouped: Vec<String> = ["--decode-dp-aware", "false"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        prefill.expected_urls(&decode_grouped),
+        ["grpc://127.0.0.1:7001@0", "grpc://127.0.0.1:7001@1"]
+    );
+    assert_eq!(
+        decode.expected_urls(&decode_grouped),
+        ["grpc://127.0.0.1:7002"]
+    );
+    assert_eq!(
+        single.expected_urls(&decode_grouped),
+        ["grpc://127.0.0.1:7003@0", "grpc://127.0.0.1:7003@1"]
+    );
+
+    let prefill_grouped: Vec<String> = ["--prefill-dp-aware=false"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        prefill.expected_urls(&prefill_grouped),
+        ["grpc://127.0.0.1:7001"]
+    );
+    assert_eq!(
+        decode.expected_urls(&prefill_grouped),
+        ["grpc://127.0.0.1:7002@0", "grpc://127.0.0.1:7002@1"]
+    );
+
+    let overridden: Vec<String> = ["--decode-dp-aware", "false", "--decode-dp-aware=true"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        decode.expected_urls(&overridden),
+        ["grpc://127.0.0.1:7002@0", "grpc://127.0.0.1:7002@1"]
+    );
+    let after_end: Vec<String> = ["--", "--decode-dp-aware", "false"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        decode.expected_urls(&after_end),
+        ["grpc://127.0.0.1:7002@0", "grpc://127.0.0.1:7002@1"]
+    );
+    let bare_override: Vec<String> = ["--decode-dp-aware=false", "--decode-dp-aware"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(flag_value(&bare_override, "--decode-dp-aware"), None);
 }

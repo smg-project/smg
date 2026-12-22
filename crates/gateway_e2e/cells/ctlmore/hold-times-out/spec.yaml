@@ -3,8 +3,6 @@
 # whose tickets wait 2 seconds at the most. Under a controller the
 # controller keeps the hold, and the wait runs on the gateway's clock.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin

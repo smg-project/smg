@@ -26,7 +26,8 @@ pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},
     expectations::{
-        Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
+        Answers, CallCounts, CallMethod, EndOrder, Entry, Expectation, HeaderRule, LooseHeader,
+        StreamRead, WorkerCounts,
     },
     mutants::Mutant,
     spec_change::SpecChange,
@@ -36,7 +37,7 @@ pub use self::{
         Wait,
     },
     topology::{Controller, Gateway},
-    worker::{Joins, Provider, Role, Wire, Worker},
+    worker::{Joins, Provider, Role, TokenizerSource, Wire, Worker},
 };
 pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
@@ -83,7 +84,7 @@ impl HarnessFlag {
     fn worker_words(self) -> &'static [&'static str] {
         match self {
             Self::OneAttempt => &[],
-            Self::Tokenizer => &["--tokenizer"],
+            Self::Tokenizer => &["--tokenizer", "--tokenizer-bundle"],
         }
     }
 }
@@ -337,10 +338,13 @@ impl Cell {
     }
 
     pub fn harness_flags(&self) -> impl Iterator<Item = HarnessFlag> {
-        let tokenizes = self.workers.iter().any(Worker::speaks_grpc);
+        let local_tokenizer = self
+            .workers
+            .iter()
+            .any(|worker| worker.speaks_grpc() && !worker.remote_tokenizer());
         [
             (self.opens_to_gateway(), HarnessFlag::OneAttempt),
-            (tokenizes, HarnessFlag::Tokenizer),
+            (local_tokenizer, HarnessFlag::Tokenizer),
         ]
         .into_iter()
         .filter_map(|(sets, flag)| sets.then_some(flag))
@@ -369,7 +373,10 @@ impl Cell {
 
     pub(crate) fn programs(&self) -> Result<Vec<String>> {
         let gateways = self.gateway_names();
-        ensure!(!gateways.is_empty(), "`gateways` names no gateway");
+        ensure!(
+            !gateways.is_empty() || self.leader().is_some(),
+            "`gateways` names no gateway"
+        );
         let workers = self
             .workers
             .iter()
@@ -520,7 +527,10 @@ impl Cell {
         let gateways = self.gateway_names();
         let leader = self.leader();
         let known_page = |of: &str| -> Result<()> {
-            if of == EACH_GATEWAY || gateways.iter().any(|name| name == of) || leader == Some(of) {
+            if (of == EACH_GATEWAY && !gateways.is_empty())
+                || gateways.iter().any(|name| name == of)
+                || leader == Some(of)
+            {
                 return Ok(());
             }
             match leader {
@@ -547,7 +557,8 @@ impl Cell {
         let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut marks: BTreeMap<&str, (usize, Option<u32>)> = BTreeMap::new();
+        type MarkState<'m> = (usize, Option<u32>, BTreeMap<&'m str, Option<u32>>);
+        let mut marks: BTreeMap<&str, MarkState<'_>> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step after it.
         let mut held_at = None;
         for (index, step) in self.script.iter().enumerate() {
@@ -557,6 +568,14 @@ impl Cell {
                     if let Some(via) = send.via.clone().flatten() {
                         let named = gateways.contains(&via);
                         ensure!(named, "{}: no gateway is named `{via}`", at());
+                    }
+                    if send.to.is_none() {
+                        ensure!(
+                            !gateways.is_empty(),
+                            "{}: the cell has no gateway to send `{}` to",
+                            at(),
+                            send.name
+                        );
                     }
                     send.check(&known, &filled).with_context(at)?;
                     // A pair worker asks a rendezvous of every request: the harness writes none.
@@ -638,10 +657,18 @@ impl Cell {
                             return Err(not_supported_yet(&format!("{word} in `until`")))
                                 .with_context(at);
                         }
+                        if gateways.is_empty() {
+                            ensure!(
+                                metric.of.is_some(),
+                                "{}: the cell has no gateway: set `metric.of` to the controller \
+                                 replica",
+                                at()
+                            );
+                        }
                         metric.check(&filled, &known_page).with_context(at)?;
                     }
                     Condition::Ready(of) => ensure!(
-                        of == EACH_GATEWAY || gateways.contains(of),
+                        (of == EACH_GATEWAY && !gateways.is_empty()) || gateways.contains(of),
                         "{}: no gateway is named `{of}`",
                         at()
                     ),
@@ -672,7 +699,14 @@ impl Cell {
                     );
                     ensure!(
                         marks
-                            .insert(name.as_str(), (index, membership.controller_generation()))
+                            .insert(
+                                name.as_str(),
+                                (
+                                    index,
+                                    membership.controller_generation(),
+                                    membership.gateway_generations(),
+                                ),
+                            )
                             .is_none(),
                         "{}: two marks are named `{name}`",
                         at()
@@ -721,7 +755,16 @@ impl Cell {
             membership.check_step(step).with_context(at)?;
         }
         membership.finish()?;
+        for (index, step) in self.script.iter().enumerate() {
+            if let Step::Send(send) = step {
+                if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
+                    let at = || format!("step {} of the script", index + 1);
+                    self.check_receipt_ids(&send.name, "send.ends", &at)?;
+                }
+            }
+        }
         let end_gen = membership.controller_generation();
+        let end_gw_gen = membership.gateway_generations();
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
@@ -890,7 +933,7 @@ impl Cell {
                                 "{}: the header `{name}` names `less_seconds_since` without `min`",
                                 at()
                             );
-                            let Some(&(mark_at, _)) = marks.get(mark.as_str()) else {
+                            let Some(&(mark_at, _, _)) = marks.get(mark.as_str()) else {
                                 bail!("{}: no mark is named `{mark}`", at());
                             };
                             ensure!(
@@ -920,36 +963,80 @@ impl Cell {
                         );
                     }
                 }
+                Expectation::Calls(calls) => {
+                    ensure!(!calls.worker.is_empty(), "{}: it names no worker", at());
+                    for (worker, count) in &calls.worker {
+                        known(worker).with_context(at)?;
+                        ensure!(
+                            !count.holds_of_all(),
+                            "{}: the count of `{worker}` holds of every number",
+                            at()
+                        );
+                    }
+                }
                 Expectation::Metric(metric) => {
+                    if gateways.is_empty() {
+                        ensure!(
+                            metric.of.is_some(),
+                            "{}: the cell has no gateway: set `metric.of` to the controller \
+                             replica",
+                            at()
+                        );
+                    }
                     metric.check(&filled, &known_page).with_context(at)?;
-                    let ctl =
-                        leader.is_some() && metric.of.as_ref().and_then(Option::as_deref) == leader;
+                    let of = metric.of.as_ref().and_then(Option::as_deref);
+                    let ctl = leader.is_some() && of == leader;
+                    let gw_targets: Vec<&str> = if ctl {
+                        Vec::new()
+                    } else if of == Some(EACH_GATEWAY) {
+                        gateways.iter().map(String::as_str).collect()
+                    } else {
+                        of.or_else(|| gateways.first().map(String::as_str))
+                            .into_iter()
+                            .collect()
+                    };
                     let u_at = (|| -> Result<Option<(usize, &str)>> {
                         let mut pos = [None, None];
                         for (i, m) in metric.marks().into_iter().enumerate() {
                             let Some(m) = m else { continue };
-                            let &(p, g) = marks
+                            let (p, g, gw_g) = marks
                                 .get(m)
                                 .with_context(|| format!("no mark is named `{m}`"))?;
                             ensure!(
                                 g.is_some() || !ctl,
                                 "the controller replica is not running at mark `{m}`"
                             );
-                            pos[i] = Some((p, m, g));
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    gw_g.get(gw).copied().flatten().is_some(),
+                                    "the gateway `{gw}` is not running at mark `{m}`"
+                                );
+                            }
+                            pos[i] = Some((*p, m, *g, gw_g));
                         }
-                        if let [Some((sa, s, _)), Some((ua, u, _))] = pos {
+                        if let [Some((sa, s, _, _)), Some((ua, u, _, _))] = pos {
                             ensure!(ua != sa, "`since` and `until` both name the mark `{s}`");
                             ensure!(ua > sa, "the mark `{u}` stands before `{s}`");
                         }
-                        if let Some((_, s, sg)) = pos[0].filter(|_| ctl) {
-                            let ug = pos[1].map_or(end_gen, |(_, _, g)| g);
-                            ensure!(
-                                sg == ug,
-                                "the controller replica restarted after mark `{s}`: `rose` cannot \
-                                 span a restart"
-                            );
+                        if let Some((_, s, sg, s_gw)) = pos[0] {
+                            if ctl {
+                                let ug = pos[1].map_or(end_gen, |(_, _, g, _)| g);
+                                ensure!(
+                                    sg == ug,
+                                    "the controller replica restarted after mark `{s}`: `rose` cannot \
+                                     span a restart"
+                                );
+                            }
+                            let u_gw = pos[1].map_or(&end_gw_gen, |(_, _, _, g)| g);
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    s_gw.get(gw) == u_gw.get(gw),
+                                    "the gateway `{gw}` restarted or was replaced after mark `{s}`: \
+                                     `rose` cannot span a restart"
+                                );
+                            }
                         }
-                        Ok(pos[1].map(|(p, u, _)| (p, u)))
+                        Ok(pos[1].map(|(p, u, _, _)| (p, u)))
                     })()
                     .with_context(at)?;
                     let name = metric.name.as_str();
@@ -1195,6 +1282,18 @@ pub(crate) fn selected_request_id_header<'a>(
         }
     }
     None
+}
+
+pub(crate) fn selects_request_id_header(send: &SendStep, id_headers: &[String]) -> bool {
+    match selected_request_id_header(send, id_headers) {
+        Some(SelectedRequestId::Known { name, .. }) => {
+            name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)
+        }
+        Some(SelectedRequestId::Transport(_)) => false,
+        None => id_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)),
+    }
 }
 
 struct IdTemplate<'a> {

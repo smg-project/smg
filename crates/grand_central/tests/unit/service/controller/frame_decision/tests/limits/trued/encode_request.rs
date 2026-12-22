@@ -167,7 +167,6 @@ fn encodes_admitting(admission: &Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
-        "view": { "max_report_age_ms": 60000 },
         "profiles": { "p": { "pick": "random" } },
         "admissions": { "batch": admission },
         "bindings": [{ "plan": "epd", "admission": "batch", "profile": sides }]
