@@ -280,6 +280,7 @@ fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
                 restate_published: AtomicU64::new(0),
             }),
             unobservable: false,
+            sizing_slot: super::super::sizing::NO_SLOT,
             last_unobservable_in_flight: AtomicI64::new(0),
         })
     };

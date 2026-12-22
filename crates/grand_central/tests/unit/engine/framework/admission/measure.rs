@@ -1,11 +1,20 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering::SeqCst, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    time::Duration,
+};
 
-use super::*;
+use super::{
+    super::{defer_in_flight_observers, suppress_in_flight_decrement},
+    *,
+};
 use crate::{
     document::spec::QueueOrder,
     engine::framework::admission::{
         at_the_in_flight_read,
         booked::{Measure, Under},
+        sizing::tests as sizing_tests,
         BandTerms,
     },
 };
@@ -327,6 +336,511 @@ fn a_part_the_measure_says_cannot_fit_is_refused_by_the_look() {
         }
     }
     assert!(spared > 100, "the measure spared {spared} looks");
+}
+
+#[test]
+fn sized_load_limits_owes_ends_across_lifecycle_and_drop() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_rule = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                1000.0,
+                Some(&tally_rule),
+            )]
+        },
+        1,
+    );
+    let owes = Arc::clone(&room.admitted.owes);
+    assert!(
+        !room.load_limits.has_waiters(),
+        "starts without waiting tickets"
+    );
+    assert_eq!(
+        owes.1.load(SeqCst),
+        1,
+        "sized LoadLimits with takes_ends must keep owes.1 > 0 even without waiters"
+    );
+    room.load_limits.waits(true);
+    assert_eq!(
+        owes.1.load(SeqCst),
+        1,
+        "toggling WAITS must not double-count owes.1"
+    );
+    drop(room);
+    assert_eq!(
+        owes.1.load(SeqCst),
+        0,
+        "dropping LoadLimits while WAITS is set must release owes.1 cleanly"
+    );
+}
+
+#[test]
+fn sizing_dirty_marks_cover_every_mutation_and_unconditional_restate() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_rule = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                1000.0,
+                Some(&tally_rule),
+            )]
+        },
+        2,
+    );
+    restated(&room);
+    let limits = &room.load_limits;
+    assert!(!limits.has_waiters());
+    assert!(
+        sizing_tests::dirty_slots(limits, 0).is_empty(),
+        "initial restate clears dirty state via refresh_slot"
+    );
+
+    assert!(room.pick(1, 0, of(400)));
+    assert_eq!(sizing_tests::dirty_slots(limits, 0), vec![0]);
+    assert_eq!(limits.measure(0).room, 1000.0);
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+
+    let start = Instant::now();
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let l1 = Lease {
+        issued_micros: room.clock.micros(start),
+        tokens: 400,
+        ..Lease::default()
+    };
+    tally.dispatched(&l1, &target, Side::Single, 0, || true);
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(400), None)));
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![0],
+        "equal-size Since::went must mark sizing slot dirty"
+    );
+    assert_eq!(limits.measure(0).room, 1000.0);
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+
+    assert!(room.pick(2, 0, of(200)));
+    let _ = limits.measure(0);
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+    let l2 = Lease {
+        issued_micros: room.clock.micros(start),
+        tokens: 250,
+        ..Lease::default()
+    };
+    tally.dispatched(&l2, &target, Side::Single, 0, || true);
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(2)), FIRST, (room.ids[0], 0), (of(250), None)));
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![0],
+        "different-size Since::went (moved_by) must mark sizing slot dirty"
+    );
+    assert!(limits.fits(of(350), FIRST));
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+
+    room.admitted.sent(room.ids[1], 0, of(50));
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![1],
+        "Since::sent must mark sizing slot dirty"
+    );
+    let _ = limits.measure(0);
+
+    assert!(room.pick(3, 1, of(950)));
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![1],
+        "Since::crossed_with_pending must mark sizing slot dirty"
+    );
+    let _ = limits.measure(0);
+
+    room.admitted.unbook(Key::Seed(3), FIRST);
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![1],
+        "Since::unpicked (rejudged clear) must mark sizing slot dirty"
+    );
+    let _ = limits.measure(0);
+
+    assert!(room.pick(4, 1, of(10)));
+    let _ = limits.measure(0);
+    room.admitted.unbook(Key::Seed(4), FIRST);
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![1],
+        "Since::unpicked (rejudged next == was) must mark sizing slot dirty"
+    );
+    let _ = limits.measure(0);
+
+    tally.send_ended(0, (room.ids[0], 0), &l1, Side::Single, 0);
+    room.admitted.ended_on((room.ids[0], 0));
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![0],
+        "waiterless ended_on must mark sizing slot dirty via LoadLimits::sized_ends"
+    );
+    assert_eq!(limits.measure(0).room, 950.0);
+
+    assert!(room.pick(5, 0, of(10)));
+    assert_eq!(sizing_tests::dirty_slots(limits, 0), vec![0]);
+    room.admitted.swept(&room.clock, start);
+    assert!(
+        sizing_tests::dirty_slots(limits, 0).is_empty(),
+        "unchanged restate sweep unconditionally clears dirty slot via refresh_slot"
+    );
+
+    {
+        let senders = room.admitted.senders.load();
+        let since = &senders.get(&(room.ids[1], 0)).expect("worker 1")[0];
+        since.unpicked_without_rejudge(of(0), 0, false);
+    }
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![1],
+        "Since::unpicked_without_rejudge must mark sizing slot dirty"
+    );
+}
+
+#[test]
+fn sizing_suppressed_observer_marks_dirty_for_direct_and_deferred_decrements() {
+    let wake_id = 0x51a0_0001;
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        |admitted| {
+            admitted.share_in_flight_wake(wake_id, Arc::new(|| {}));
+            vec![load_limit(&[(CostTerm::InFlight, 1.0)], 4.0, None)]
+        },
+        1,
+    );
+    restated(&room);
+    let limits = &room.load_limits;
+    let _ = limits.measure(0);
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+
+    room.workers[0].increment_load();
+    assert_eq!(sizing_tests::dirty_slots(limits, 0), vec![0]);
+    let _ = limits.measure(0);
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+
+    {
+        let _suppress = suppress_in_flight_decrement(wake_id);
+        room.workers[0].decrement_load();
+    }
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![0],
+        "suppressed on_load_decremented must mark sizing slot dirty"
+    );
+    let _ = limits.measure(0);
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+
+    room.workers[0].increment_load();
+    let _ = limits.measure(0);
+    assert!(sizing_tests::dirty_slots(limits, 0).is_empty());
+    {
+        let defer = defer_in_flight_observers();
+        room.workers[0].decrement_load();
+        assert!(
+            sizing_tests::dirty_slots(limits, 0).is_empty(),
+            "deferred observer has not flushed yet"
+        );
+        let _suppress = suppress_in_flight_decrement(wake_id);
+        drop(defer);
+    }
+    assert_eq!(
+        sizing_tests::dirty_slots(limits, 0),
+        vec![0],
+        "deferred suppressed run_observer_event must mark sizing slot dirty"
+    );
+}
+
+#[test]
+fn sizing_slot_teardown_via_gone_recycles_and_member_drop_unregisters() {
+    let mut room = limited(COUNT_ONLY, TOKENS, 2);
+    let limits = Arc::clone(&room.load_limits);
+    assert_eq!(
+        sizing_tests::member_slots(&limits, 0),
+        vec![(0, false), (1, false)]
+    );
+
+    let now = Instant::now();
+    let loads = room.loads(&[(0, 3), (1, 3)], now);
+    let w0 = Arc::clone(&room.workers[0]);
+    let w1 = Arc::clone(&room.workers[1]);
+    room.workers = Arc::from([Arc::clone(&w1)]);
+    room.admitted.staffed(
+        &limits,
+        0,
+        (&room.workers, &room.ids[1..], None),
+        Some(&loads),
+        &room.clock,
+        now,
+    );
+    assert_eq!(sizing_tests::member_slots(&limits, 0), vec![(1, false)]);
+    assert_eq!(sizing_tests::free_len(&limits, 0), 1);
+
+    room.workers = Arc::from([w0, w1]);
+    room.staffed(&loads, now);
+    assert_eq!(
+        sizing_tests::member_slots(&limits, 0),
+        vec![(0, false), (1, false)],
+        "rejoining worker recycles freed slot 0"
+    );
+    assert_eq!(sizing_tests::free_len(&limits, 0), 0);
+
+    drop(room);
+    assert!(
+        sizing_tests::member_slots(&limits, 0).is_empty(),
+        "dropping Admitted unregisters all slots via Member::drop"
+    );
+    assert_eq!(sizing_tests::free_len(&limits, 0), 2);
+}
+
+#[test]
+fn sizing_odd_restating_preserves_dirty_bit_until_restate_finishes() {
+    let room = limited(COUNT_ONLY, TOKENS, 1);
+    assert_eq!(room.load_limits.measure(0).room, 1000.0);
+    assert!(room.pick(1, 0, of(900)));
+
+    let limits = Arc::clone(&room.load_limits);
+    let saw_fit = Arc::new(AtomicBool::new(true));
+    let saw_dirty_after_fits = Arc::new(AtomicBool::new(false));
+    let saw_dirty_after_refresh = Arc::new(AtomicBool::new(false));
+    let ran = Arc::new(AtomicBool::new(false));
+    let saw_fit_hook = Arc::clone(&saw_fit);
+    let after_fits_hook = Arc::clone(&saw_dirty_after_fits);
+    let after_refresh_hook = Arc::clone(&saw_dirty_after_refresh);
+    let ran_hook = Arc::clone(&ran);
+    look::at_the_look(move || {
+        ran_hook.store(true, SeqCst);
+        saw_fit_hook.store(limits.fits(of(500), FIRST), SeqCst);
+        after_fits_hook.store(sizing_tests::dirty_slots(&limits, 0) == vec![0], SeqCst);
+        sizing_tests::refresh_slot(&limits, 0, 0);
+        after_refresh_hook.store(sizing_tests::dirty_slots(&limits, 0) == vec![0], SeqCst);
+    });
+
+    let now = Instant::now();
+    room.admitted.swept(&room.clock, now);
+    assert!(ran.load(SeqCst), "look hook must run during restate");
+    assert!(
+        !saw_fit.load(SeqCst),
+        "fits(500) must stay false during restate"
+    );
+    assert!(
+        saw_dirty_after_fits.load(SeqCst),
+        "drain_dirty during odd restating must preserve dirty bit"
+    );
+    assert!(
+        saw_dirty_after_refresh.load(SeqCst),
+        "refresh_slot during odd restating must preserve dirty bit"
+    );
+    assert!(
+        sizing_tests::dirty_slots(&room.load_limits, 0).is_empty(),
+        "post-turn refresh_slot clears dirty bit once restating is even"
+    );
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+    assert!(!room.load_limits.fits(of(500), FIRST));
+    assert!(room.load_limits.fits(of(100), FIRST));
+}
+
+#[test]
+fn sizing_share_round_trip_keeps_live_room_and_fit() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_rule = Arc::clone(&tally);
+    let hold = Hold {
+        enforce: true,
+        share: Hold::FOLLOWS,
+        ..sizing(COUNT_ONLY)
+    };
+    let room = room_holding(
+        hold,
+        move |_| {
+            vec![LoadLimitRule {
+                reopen: 50,
+                ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally_rule))
+            }]
+        },
+        1,
+    );
+    room.load_limits.waits(true);
+    let now = Instant::now();
+    room.admitted.turn(|| 2, &room.clock, now);
+    restated(&room);
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+
+    let send_at = Instant::now();
+    room.admitted.turn(|| 1, &room.clock, send_at);
+    let lease = Lease {
+        issued_micros: room.clock.micros(send_at),
+        tokens: 30,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, of(30)));
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(30), None)));
+    room.admitted.swept(&room.clock, send_at);
+
+    room.admitted.turn(|| 2, &room.clock, send_at);
+    assert!(
+        !room.load_limits.fits(of(101), FIRST),
+        "101 tokens must not fit after 2->1->2 share round trip with 30 tokens sent"
+    );
+    assert_eq!(room.load_limits.measure(0).room, 70.0);
+}
+
+#[test]
+fn sizing_share_change_does_not_traverse_clean_slots_on_ticket_lookup() {
+    let room = room_holding(
+        Hold {
+            enforce: true,
+            share: Hold::FOLLOWS,
+            ..sizing(COUNT_ONLY)
+        },
+        |_| vec![load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, None)],
+        2,
+    );
+    let now = Instant::now();
+    room.admitted.turn(|| 2, &room.clock, now);
+    restated(&room);
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+    assert!(sizing_tests::dirty_slots(&room.load_limits, 0).is_empty());
+
+    let member1 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[1], 0))
+        .expect("worker 1");
+    member1.load.restating.store(1, SeqCst);
+    member1.load.rejudge.store(false, SeqCst);
+
+    room.admitted.turn(|| 1, &room.clock, now);
+    assert!(
+        room.load_limits.fits(of(10), FIRST),
+        "first worker fits without scanning clean slot 1"
+    );
+    assert!(
+        !member1.load.rejudge.load(SeqCst)
+            && sizing_tests::dirty_slots(&room.load_limits, 0).is_empty(),
+        "share change must not trigger a full-pool traversal of clean slots on fits()"
+    );
+    member1.load.restating.store(2, SeqCst);
+}
+
+#[test]
+fn sizing_dense_slots_track_max_room_reserves_splits_and_concurrency() {
+    for workers in [8_usize, 64, 512] {
+        let room = limited(COUNT_ONLY, TOKENS, workers);
+        let load_limits = &room.load_limits;
+        let mut seed = 1_u64;
+        for w in 0..workers {
+            let used = 500 + u32::try_from(w % 400).unwrap_or(0);
+            assert!(room.pick(seed, w, of(used)));
+            seed += 1;
+        }
+        assert_eq!(load_limits.measure(0).room, 500.0, "w={workers}");
+        assert!(load_limits.fits(of(500), FIRST), "w={workers}");
+        assert!(!load_limits.fits(of(501), FIRST), "w={workers}");
+
+        let mut filled = Vec::new();
+        for w in (0..workers).step_by(400) {
+            assert!(room.pick(seed, w, of(400)));
+            filled.push(seed);
+            seed += 1;
+        }
+        assert_eq!(load_limits.measure(0).room, 499.0, "w={workers}");
+        room.admitted.unbook(Key::Seed(filled[0]), FIRST);
+        assert_eq!(load_limits.measure(0).room, 500.0, "w={workers}");
+    }
+
+    let limits = &[
+        (CostTerm::SentRequests, 3.5),
+        (CostTerm::SentTokens, 1000.0),
+    ];
+    let split = limited(COUNT_ONLY, limits, 64);
+    let mut seed = 1_u64;
+    for w in 0..62 {
+        for _ in 0..3 {
+            assert!(split.pick(seed, w, of(1)));
+            seed += 1;
+        }
+    }
+    assert!(split.pick(seed, 62, of(700)));
+    assert!(split.pick(seed + 1, 63, of(600)));
+    assert!(split.load_limits.fits(of(400), FIRST));
+    assert!(!split.load_limits.fits(of(401), FIRST));
+
+    let entry = BandTerms {
+        bands: (-100, -11),
+        limit_percent: 60,
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    };
+    let reserved = limited(
+        Hold {
+            entries: BandEntries::of([entry]),
+            ..COUNT_ONLY
+        },
+        TOKENS,
+        64,
+    );
+    let level = reserved.load_limits.hold().entries.level_of(-100);
+    assert_eq!(level, 1);
+    for w in 0..63 {
+        assert!(reserved.pick(w as u64 + 1, w, of(700)));
+    }
+    assert!(reserved.pick(64, 63, of(250)));
+    assert_eq!(reserved.load_limits.measure(level).room, 350.0);
+    assert!(reserved.load_limits.fits(
+        Under {
+            part: of(350),
+            level
+        },
+        FIRST
+    ));
+    assert!(!reserved.load_limits.fits(
+        Under {
+            part: of(351),
+            level
+        },
+        FIRST
+    ));
+
+    let concurrent = Arc::new(limited(COUNT_ONLY, TOKENS, 64));
+    thread::scope(|scope| {
+        for tid in 0..4_u64 {
+            let room = Arc::clone(&concurrent);
+            scope.spawn(move || {
+                for step in 0..200_u64 {
+                    let seed = tid * 1000 + step + 1;
+                    let worker = usize::try_from((tid * 13 + step) % 64).unwrap_or(0);
+                    if room.pick(seed, worker, of(150)) {
+                        let _ = room.load_limits.fits(of(500), FIRST);
+                        let _ = room.load_limits.measure(0);
+                        room.admitted.unbook(Key::Seed(seed), FIRST);
+                    }
+                    if step % 25 == 0 {
+                        room.admitted.swept(&room.clock, Instant::now());
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(concurrent.load_limits.measure(0).room, 1000.0);
+    assert!(concurrent.load_limits.fits(of(1000), FIRST));
 }
 
 #[test]
