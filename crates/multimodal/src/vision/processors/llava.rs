@@ -2805,7 +2805,8 @@ mod tests {
                     "{w}x{h}: 0xA5 classes must enter pool"
                 );
                 let got_canvas =
-                    resize_and_pad_canvas(&image, target, FilterType::CatmullRom).unwrap();
+                    on_caller(|| resize_and_pad_canvas(&image, target, FilterType::CatmullRom))
+                        .unwrap();
                 assert_eq!(
                     got_canvas.as_slice(),
                     want_canvas.as_bytes(),
@@ -2823,8 +2824,7 @@ mod tests {
                     let want = two_pass.encoder_input.write_as(dtype);
                     poison_classes(want.len());
                     let _ = take_wire_road_counts();
-                    let wire = processor
-                        .preprocess_wire(&[&image], dtype)
+                    let wire = on_caller(|| processor.preprocess_wire(&[&image], dtype))
                         .unwrap()
                         .unwrap();
                     let counts = take_wire_road_counts();
@@ -3374,10 +3374,10 @@ mod tests {
                 plans: vec![bad_plan],
                 feature_token_counts: vec![1],
             };
-            assert!(matches!(
-                processor.write_direct_wire(&[&img], batch, EncoderDtype::BFloat16, |_, _, _| {}),
-                Err(TransformError::ShapeError(_))
-            ));
+            let mid_err = on_caller(|| {
+                processor.write_direct_wire(&[&img], batch, EncoderDtype::BFloat16, |_, _, _| {})
+            });
+            assert!(matches!(mid_err, Err(TransformError::ShapeError(_))));
             let band_cap = if cfg!(target_arch = "x86_64") {
                 buffer_pool::SMALLEST
             } else {
