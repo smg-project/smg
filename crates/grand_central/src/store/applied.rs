@@ -121,6 +121,15 @@ impl Applied {
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
+        expect(dead_code, reason = "a controller replica hands its worker lists once")
+    )]
+    pub(crate) fn set_lists(&self, lists: Arc<dyn crate::engine::ModelLists>) {
+        self.engine.set_lists(lists);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
         expect(dead_code, reason = "a controller's tick asks it")
     )]
     pub(crate) fn sweep(&self, now: Instant) {

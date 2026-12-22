@@ -783,10 +783,13 @@ This section is a host's own process.
   A pool left with no worker gives every ticket its turn at once, and holds no new request: each is shed with no endpoint.
 
 - **Between two worker lists.**
-  A host may drop a pool's list before a request asks the next.
-  The pool then counts no worker.
-  One ticket's turn comes with no worker counted, each time the engine finds no list there.
-  Its request has the next list asked, and the others wait.
+  When a host hands its worker lists to the engine (`ModelLists::role_lists_of`), membership
+  changes and upkeep restaff already-staffed pools from the host's current lists off the request
+  path, so staying workers remain counted and no false no-worker warning is written across a join
+  or leave.
+  A host that hands no lists may drop a pool's list before a request asks the next; the pool then
+  counts no worker and gives one ticket a turn each pass so its request asks the next list while
+  the others wait.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
   With no list, or a list with no worker, the load limit closes nothing, and no ticket takes its turn by it.

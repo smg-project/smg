@@ -49,6 +49,7 @@ mod ended;
 mod fleet;
 mod labels;
 mod limits;
+mod membership;
 mod sent_counts;
 mod shared;
 mod told;

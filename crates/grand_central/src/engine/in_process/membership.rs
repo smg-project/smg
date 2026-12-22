@@ -477,6 +477,7 @@ impl InProcess {
         }
         if follow.waiting() == 0 {
             self.fill_owed(follow);
+            let _ = self.held(|| self.restaff_unlisted(tokio::time::Instant::now().into_std()));
         }
     }
 

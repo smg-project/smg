@@ -21,7 +21,7 @@ mod principal;
 pub(crate) mod readiness;
 mod replication;
 mod run;
-mod service;
+pub(crate) mod service;
 mod session;
 mod settings;
 mod snapshot;

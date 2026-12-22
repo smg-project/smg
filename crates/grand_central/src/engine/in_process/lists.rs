@@ -12,7 +12,7 @@ use smg_worker::{
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
-use crate::engine::view::FixedFacts;
+use crate::engine::view::{FixedFacts, Role};
 
 /// After [`InProcess::apply`], a host must publish each worker list again with a fresh cell;
 /// otherwise each apply appends a value that stays allocated and walked past.
@@ -374,7 +374,20 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// Hold no registry guard while calling `hand`, which reads each worker of a list it fills, and
     /// do not wait here: waiting blocks event handling and load snapshot updates. A filled cell
     /// keeps its facts, so pass no list whose facts wait on a membership change not yet recorded.
-    fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
+    fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
+        for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
+            self.role_lists_of(model, role, &mut |list| {
+                if !list.workers.is_empty() {
+                    hand(list);
+                }
+            });
+        }
+    }
+
+    /// Hands each current list of `model` for `role`, or an empty list when that role has no
+    /// worker. Hold no registry guard while calling `hand`; the engine calls this off the request
+    /// path to keep staffed load limits current across membership changes.
+    fn role_lists_of(&self, _model: &str, _role: Role, _hand: &mut dyn FnMut(LentList<'_>)) {}
 }
 
 #[derive(Debug, Default)]

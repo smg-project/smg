@@ -1,0 +1,33 @@
+shows: Across a worker leave and a later worker join in a quiet fleet under a load limit, the limit keeps counting staying and joined workers with use 0 even with no request sent.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+    joins: later
+
+script:
+  - send: { as: warm, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - leave: b
+  - wait: { ms: 1500 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - join: c
+  - wait: { ms: 1500 }
+
+expect:
+  - answers: { of: warm, status: 200 }
+  - metric:
+      name: smg_policy_admission_load_limit_workers
+      labels: { admission: gate }
+      is: 2
+  - metric:
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: gate }
+      is: 0

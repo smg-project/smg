@@ -99,7 +99,7 @@ impl Fixture {
     fn empty_join(&self) {
         let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
         self.admitted.staffed(
-            &self.other,
+            &self.plain,
             0,
             (&empty, &[], None),
             None,

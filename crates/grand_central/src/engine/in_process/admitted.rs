@@ -182,7 +182,14 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        let woke = admitted.staffed_into(
+            &load_limits,
+            (pool, phase),
+            list,
+            loads,
+            (&own.clock, now),
+            drops,
+        );
         (Some((load_limits, every && catches)), woke)
     }
 
@@ -942,6 +949,59 @@ impl InProcess {
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);
             self.tickets.reported(&*document, now);
+        }
+    }
+
+    pub(super) fn restaff_unlisted(&self, now: Instant) {
+        use crate::engine::view::Role;
+        let doc = self.in_force();
+        let engine = doc.spec.engine();
+        let (Some(lists), Some(admitted)) = (self.lists.get(), engine.admitted()) else {
+            return;
+        };
+        let unlisted = admitted.unlisted_pools();
+        if unlisted.is_empty() {
+            return;
+        }
+        let newest = self.loads.newest_if(doc.reads_loads);
+        let loads = newest.as_ref().and_then(|g| g.as_ref()).map(|l| &**l);
+        let loaded = self.under(&doc);
+        let all = [
+            (Role::Single, Phase::Single, 0),
+            (Role::Prefill, Phase::Prefill, 0),
+            (Role::Decode, Phase::Prefill, 1),
+            (Role::Encode, Phase::Prefill, LoadLimits::ENCODERS),
+        ];
+        for (admission, model, load_limits, pool, roles) in unlisted {
+            let mut owned = Vec::new();
+            for (role, phase, _) in all
+                .into_iter()
+                .filter(|&(r, _, p)| p == pool && roles & admission::role_bit(r) != 0)
+            {
+                let Some((_, _, _, labels)) = engine
+                    .admission_for(&model, phase)
+                    .filter(|a| a.0 == admission)
+                else {
+                    continue;
+                };
+                let mut take = |lent: super::lists::LentList<'_>| {
+                    let _ = self.held(|| {
+                        let m = loaded.members_of(lent);
+                        let r = m.records(&doc.spec, &self.clock);
+                        let cut = (labels != 0).then(|| r.carrying(labels).into());
+                        owned.push((Arc::clone(m.workers()), r.ids().into(), cut));
+                    });
+                };
+                let _ = self.held(|| lists.role_lists_of(&model, role, &mut take));
+            }
+            let mut drops = admission::DeferredDrops::default();
+            let clock = (&self.clock, now);
+            if !owned.is_empty()
+                && admitted.restaff_pool(&load_limits, pool, &owned, loads, clock, &mut drops)
+            {
+                self.tickets.reported(&*doc, now);
+            }
+            drop(drops);
         }
     }
 

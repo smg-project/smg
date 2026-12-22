@@ -74,9 +74,14 @@ impl Admitted {
         now: Instant,
     ) -> bool {
         let mut deferred = super::DeferredDrops::default();
+        let phase = if pool == 0 {
+            super::Phase::Single
+        } else {
+            super::Phase::Prefill
+        };
         self.staffed_into(
             load_limits,
-            pool,
+            (pool, phase),
             listed,
             loads,
             (clock, now),
@@ -2470,7 +2475,7 @@ async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_
     }
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t0);
     let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
     assert_eq!(
         empty_reads, 0,
@@ -2666,7 +2671,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
 
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t0);
     assert_eq!(
         admitted.valid_through.load(Relaxed),
         u64::MAX,
@@ -2807,7 +2812,7 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     }
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
-    let lim_c = admitted.load_limits(2, "model-c").expect("admission c");
+    let _lim_c = admitted.load_limits(2, "model-c").expect("admission c");
     let list_a: Arc<[Arc<dyn Worker>]> = retired.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(live.clone());
@@ -2832,7 +2837,7 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
 
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_c, 0, (&empty, &[], None), None, &clock, t2);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t2);
     assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
     assert!(admitted.valid_through.load(Relaxed) < clock.micros(t1 + MAX_AGE));
 

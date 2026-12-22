@@ -137,6 +137,20 @@ impl<S: NamedService> NamedService for ByCall<S> {
     const NAME: &'static str = S::NAME;
 }
 
+#[derive(Debug)]
+pub(crate) struct ControllerLists(pub(crate) Arc<Objects<Members>>);
+
+impl crate::engine::ModelLists for ControllerLists {
+    fn role_lists_of(
+        &self,
+        model: &str,
+        role: crate::engine::Role,
+        hand: &mut dyn FnMut(crate::engine::LentList<'_>),
+    ) {
+        hand(self.0.lent(&self.0.registry().generation(model), role));
+    }
+}
+
 pub(crate) struct Shared {
     mismatches: Mismatches,
     pub(crate) restores: RestoreCounts,
@@ -201,6 +215,11 @@ impl Shared {
             kept,
             "the store held a word to the engine before its replica's"
         );
+        store.with_snapshot(|world| {
+            world
+                .applied()
+                .set_lists(Arc::new(ControllerLists(Arc::clone(&objects))));
+        });
         let lead = Leadership::new(
             controller_id.clone(),
             address,
