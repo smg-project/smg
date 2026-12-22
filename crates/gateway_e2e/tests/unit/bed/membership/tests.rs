@@ -231,6 +231,7 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     let starts = root.path().join("starts");
     let count = Arc::new(AtomicUsize::new(3));
     let aborts = Arc::new(AtomicUsize::new(1));
+    let tokenizer_calls = Arc::new(AtomicUsize::new(1));
     let need_lines = Arc::new(AtomicUsize::new(1));
     let flip_on_read = Arc::new(AtomicBool::new(false));
 
@@ -255,6 +256,7 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     let admin_need = Arc::clone(&need_lines);
     let admin_count = Arc::clone(&count);
     let admin_aborts = Arc::clone(&aborts);
+    let admin_calls = Arc::clone(&tokenizer_calls);
     let admin_flip = Arc::clone(&flip_on_read);
     let admin_receipts = Arc::clone(&receipts_now);
     let (admin_addr, _) = mock_server(move |first, _| {
@@ -282,14 +284,23 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
         }
         let n = admin_count.load(Ordering::SeqCst);
         let a = admin_aborts.load(Ordering::SeqCst);
+        let calls = admin_calls.load(Ordering::SeqCst);
         if admin_flip.swap(false, Ordering::SeqCst) {
             admin_need.fetch_add(1, Ordering::SeqCst);
             admin_count.store(0, Ordering::SeqCst);
             admin_aborts.store(0, Ordering::SeqCst);
+            admin_calls.store(0, Ordering::SeqCst);
             admin_receipts.lock().unwrap().clear();
         }
-        ok(&json!({ "workers": [{ "worker": listener, "requests": n, "aborts": { "count": a } }] })
-            .to_string())
+        ok(&json!({
+            "workers": [{
+                "worker": listener,
+                "requests": n,
+                "aborts": { "count": a },
+                "calls": { "get_tokenizer": calls },
+            }]
+        })
+        .to_string())
     });
     let admin_port = port_of(&admin_addr);
 
@@ -321,7 +332,9 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
         .await
         .unwrap();
     let client = http::client().unwrap();
-    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    let (received, calls) = bed.ops_counts(&client, &bed.workers[0]).await.unwrap();
+    assert_eq!(received, 3);
+    assert_eq!(calls.get("get_tokenizer").copied(), Some(1));
 
     let receipt_ids = |records: Vec<crate::receipts::Receipt>| -> Vec<Option<String>> {
         records.into_iter().map(|r| r.x_request_id).collect()
@@ -329,7 +342,9 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
 
     flip_on_read.store(true, Ordering::SeqCst);
     bed.restart_worker("a").await.unwrap();
-    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    let (received, calls) = bed.ops_counts(&client, &bed.workers[0]).await.unwrap();
+    assert_eq!(received, 3);
+    assert_eq!(calls.get("get_tokenizer").copied(), Some(1));
     assert_eq!(bed.aborts(&client, &bed.workers[0]).await.unwrap(), 1);
     assert_eq!(
         receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
@@ -342,16 +357,21 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
 
     count.store(2, Ordering::SeqCst);
     aborts.store(2, Ordering::SeqCst);
+    tokenizer_calls.store(2, Ordering::SeqCst);
     receipts_now
         .lock()
         .unwrap()
         .extend(["req-4".to_string(), "req-5".to_string()]);
-    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 5);
+    let (received, calls) = bed.ops_counts(&client, &bed.workers[0]).await.unwrap();
+    assert_eq!(received, 5);
+    assert_eq!(calls.get("get_tokenizer").copied(), Some(3));
     assert_eq!(bed.aborts(&client, &bed.workers[0]).await.unwrap(), 3);
 
     flip_on_read.store(true, Ordering::SeqCst);
     bed.restart_worker("a").await.unwrap();
-    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 5);
+    let (received, calls) = bed.ops_counts(&client, &bed.workers[0]).await.unwrap();
+    assert_eq!(received, 5);
+    assert_eq!(calls.get("get_tokenizer").copied(), Some(3));
     assert_eq!(bed.aborts(&client, &bed.workers[0]).await.unwrap(), 3);
     assert_eq!(
         receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
@@ -365,13 +385,16 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     );
 
     count.store(4, Ordering::SeqCst);
+    tokenizer_calls.store(1, Ordering::SeqCst);
     receipts_now.lock().unwrap().extend([
         "req-6".to_string(),
         "req-7".to_string(),
         "req-8".to_string(),
         "req-9".to_string(),
     ]);
-    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 9);
+    let (received, calls) = bed.ops_counts(&client, &bed.workers[0]).await.unwrap();
+    assert_eq!(received, 9);
+    assert_eq!(calls.get("get_tokenizer").copied(), Some(4));
     assert_eq!(
         receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
         vec![
@@ -387,6 +410,12 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
         ]
     );
     assert_eq!(bed.workers[0].url, worker_url);
+
+    bed.kill_worker("a").await.unwrap();
+    tokenizer_calls.store(99, Ordering::SeqCst);
+    let (received, calls) = bed.ops_counts(&client, &bed.workers[0]).await.unwrap();
+    assert_eq!(received, 9);
+    assert_eq!(calls.get("get_tokenizer").copied(), Some(4));
 
     let lines: Vec<String> = fs::read_to_string(&starts)
         .unwrap()
@@ -405,6 +434,27 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
         );
     }
     bed.stop().await;
+}
+
+#[tokio::test]
+async fn wait_worker_for_http_does_not_probe_worker_health() {
+    let health_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&health_hits);
+    let worker_addr = writing(move |_| {
+        hits.fetch_add(1, Ordering::SeqCst);
+        ok("OK")
+    });
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let admin_addr = idle_admin(&listener, 0);
+
+    let mut bed = bed_of(&[("a", &worker_addr)]);
+    with_admin(&mut bed, "a", &admin_addr, &listener);
+    let worker = bed.workers[0].clone();
+    bed.wait_worker(&worker, Instant::now() + START_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(health_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -609,7 +609,7 @@ impl<'a> PairLists<'a> {
         };
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
-            .judged_by(Role::Prefill, verdicts.as_ref())
+            .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()))
             .unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
@@ -652,11 +652,10 @@ impl<'a> PairLists<'a> {
             let stands = spec.engine().pair_rows_stand(facts)
                 && self.prefill_stalled.is_empty()
                 && self.decode_stalled.is_empty();
-            let mut probed = false;
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts
@@ -666,11 +665,8 @@ impl<'a> PairLists<'a> {
                 && held.is_none()
                 && {
                     if stands {
-                        live = live.rested_where(true, |w| {
-                            probed = true;
-                            prefill_records.stands(workers, w)
-                                && decode_records.stands(decode_workers, w)
-                        });
+                        live =
+                            live.rested_where(true, || prefill_records.both_stand(decode_records));
                     }
                     true
                 }
@@ -700,7 +696,6 @@ impl<'a> PairLists<'a> {
                 && !spec.engine().needs_for_phase(Phase::Prefill).affinity
                 && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
-                probed = true;
                 let decode_live = live.for_side(Role::Decode, decode_key);
                 let (classes, admission) = (self.classes, self.admission);
                 let GatesRead {
@@ -774,14 +769,7 @@ impl<'a> PairLists<'a> {
                 Some(read) => read.stamp(p, d, self.classes, self.admission),
                 None => stamp(p, d, self.classes, self.admission),
             }
-            // A probe that failed before admission is not repeated: only an answer under the
-            // current word or the summary (`PoolRecords::stood`) can rest the lists now.
-            let failed = probed && !live.rests();
-            live = live.rested_where(stands, |w| {
-                let ok = |r: &PoolRecords, ws, p| if p { r.stood(w) } else { r.stands(ws, w) };
-                ok(prefill_records, workers, failed || held.is_some())
-                    && ok(decode_records, decode_workers, failed)
-            });
+            live = live.rested_where(stands, || prefill_records.both_stand(decode_records));
             let named;
             let d_live = if verdicts.is_some() || pk || dk {
                 named = live.for_side(Role::Decode, decode_key);
@@ -798,7 +786,7 @@ impl<'a> PairLists<'a> {
                 ),
                 Some(prep) => {
                     let (written, reported) =
-                        prefill_records.finish_kept((workers, &live), prefills, prep, probed);
+                        prefill_records.finish_kept((workers, &live), prefills, prep);
                     if turns {
                         let scratch = &mut buffers.scratch;
                         prefill_records.say_whole_side(PairSide::Prefill, written, scratch);
@@ -807,7 +795,7 @@ impl<'a> PairLists<'a> {
                 }
             };
             let (decodes, decode_reported) =
-                decode_records.finish_kept((decode_workers, d_live), decodes, decode_prep, probed);
+                decode_records.finish_kept((decode_workers, d_live), decodes, decode_prep);
             if keep && turns {
                 decode_records.say_whole_side(PairSide::Decode, decodes, &mut buffers.scratch);
             }
