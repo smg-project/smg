@@ -941,7 +941,7 @@ impl<G: Generation> Objects<G> {
         };
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
         #[cfg(feature = "in-process")]
-        let _outgoing = self.retain_outgoing();
+        let _outgoing = self.hold_outgoing();
         let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
             let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
 
@@ -1136,7 +1136,7 @@ impl<G: Generation> Objects<G> {
         old: OldLife,
     ) {
         #[cfg(feature = "in-process")]
-        let _outgoing = self.retain_outgoing();
+        let _outgoing = self.hold_outgoing();
         // The id first, then the entry, then the registry's write: its event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
@@ -1620,8 +1620,10 @@ impl<G: Generation> Objects<G> {
         let _ = ptr;
     }
 
+    /// Hold the guard across a write that ends or replaces rows, past its last fleet publication:
+    /// a decider that cuts a fleet the write superseded still finds the facts of its members.
     #[cfg(feature = "in-process")]
-    fn retain_outgoing(&self) -> Option<OutgoingGuard<'_, G>> {
+    fn hold_outgoing(&self) -> Option<OutgoingGuard<'_, G>> {
         (TypeId::of::<G>() == TypeId::of::<Members>()).then(|| {
             self.held.write().outgoing_guards += 1;
             OutgoingGuard(self)
