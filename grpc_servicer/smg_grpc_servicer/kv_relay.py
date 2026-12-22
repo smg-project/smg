@@ -14,8 +14,8 @@ one admission cursor per rank, so a numbering shared across the ranks would
 read as a gap on every rank whenever they interleave. Recovery is the
 relay's: a gap on a rank is filled from that rank's replay endpoint before
 anything later is forwarded; a replay that cannot be verified (history
-truncated, timeout, malformed) and a publisher restart (its counter starts
-over) end the stream with ``DATA_LOSS``, which the gateway answers by
+truncated, timeout, malformed), a publisher restart, or fallback-group
+saturation end the stream with ``DATA_LOSS``, which the gateway answers by
 clearing the worker and resubscribing from zero. A non-zero
 ``start_sequence_number`` is refused with ``OUT_OF_RANGE``: nothing is kept
 between calls to resume from. A zero cursor is live only: there is no
@@ -128,10 +128,10 @@ _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
 # The most physical copies of one block counted per record: the gateway's cap.
 COPIES_CAP = 8
-# Cap candidate groups tracked per (tier, block_hash) across groupless removals;
-# overflow moves the oldest ambiguous unclassified group into _OVERFLOW_GROUP
-# (dropping its later non-main removal) or raises RelayFailure if none is safe.
+# Cap candidate groups and attribution branches per (tier, block_hash); overflow
+# moves the oldest unprotected group into _OVERFLOW_GROUP or raises RelayFailure.
 KINDLESS_GROUPS_CAP = COPIES_CAP
+KINDLESS_BRANCHES_CAP = 32
 _MAIN_GROUP = object()
 _ANON_GROUP = object()
 _OVERFLOW_GROUP = object()
@@ -520,8 +520,11 @@ class _KindlessLayer:
     counts: dict[object, int]
 
 
+_Branch = list[_KindlessLayer]
+
+
 class _RankState:
-    __slots__ = ("tiers", "groups", "kindless_by_group", "kindless_layers")
+    __slots__ = ("tiers", "groups", "kindless_by_group", "kindless_layers", "anon_prior")
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -533,10 +536,20 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
-        # group_idx -> keys tracked in kindless_layers for that group
         self.kindless_by_group: dict[int, set[tuple[int, int]]] = {}
-        # (tier, block_hash) -> nested prefix-capped layers; last cap <= aggregate copies
-        self.kindless_layers: dict[tuple[int, int], list[_KindlessLayer]] = {}
+        self.kindless_layers: dict[tuple[int, int], list[_Branch]] = {}
+        self.anon_prior: dict[tuple[int, int], int] = {}
+
+    @staticmethod
+    def _branch_groups(branches: list[_Branch]) -> set[int]:
+        return {g for b in branches for x in b for g in x.counts if type(g) is int}
+
+    @staticmethod
+    def _move_member(branches: list[_Branch], src: object, dst: object) -> None:
+        for b in branches:
+            for x in b:
+                if c := x.counts.pop(src, 0):
+                    x.counts[dst] = min(x.counts.get(dst, 0) + c, x.cap)
 
     def _drop_group_key(self, group_idx: object, key: tuple[int, int]) -> None:
         if type(group_idx) is int and (bucket := self.kindless_by_group.get(group_idx)) is not None:
@@ -544,197 +557,180 @@ class _RankState:
             if not bucket:
                 del self.kindless_by_group[group_idx]
 
-    def _purge_kindless_key(self, key: tuple[int, int]) -> None:
-        for layer in self.kindless_layers.pop(key, ()):
-            for g in layer.counts:
-                self._drop_group_key(g, key)
-
-    def _normalize_layers(
-        self, key: tuple[int, int], layers: list[_KindlessLayer], removed: object | None = None
-    ) -> None:
-        out: list[_KindlessLayer] = []
-        dropped: set[object] = set() if removed is None else {removed}
+    @staticmethod
+    def _normalize_branch(layers: _Branch) -> _Branch:
+        out: _Branch = []
         prev_cap = 0
         for layer in layers:
             if layer.cap <= 0:
-                dropped.update(layer.counts, *(old.counts for old in out))
-                out.clear()
-                prev_cap = 0
-                continue
-            if not layer.counts:
-                continue
-            cap = min(layer.cap, prev_cap + sum(layer.counts.values()))
-            cur = layer
-            while out and out[-1].cap >= cap:
-                older = out.pop()
-                for g, c in cur.counts.items():
-                    older.counts[g] = min(older.counts.get(g, 0) + c, cap)
-                cur = older
-            prev_cap = out[-1].cap if out else 0
-            cap = min(cap, prev_cap + sum(cur.counts.values()))
-            for g, c in cur.counts.items():
-                if c > cap:
-                    cur.counts[g] = cap
-            cur.cap = prev_cap = cap
-            out.append(cur)
-        if out and any(type(g) is int for layer in out for g in layer.counts):
-            self.kindless_layers[key] = out
-            for layer in out:
-                dropped.difference_update(layer.counts)
-        else:
-            dropped.update(*(layer.counts for layer in out))
-            self.kindless_layers.pop(key, None)
-        for g in dropped:
-            self._drop_group_key(g, key)
+                out, prev_cap = [], 0
+            elif layer.counts:
+                cap = min(layer.cap, prev_cap + sum(layer.counts.values()))
+                cur = layer
+                while out and out[-1].cap >= cap:
+                    older = out.pop()
+                    for g, c in cur.counts.items():
+                        older.counts[g] = min(older.counts.get(g, 0) + c, cap)
+                    cur = older
+                prev_cap = out[-1].cap if out else 0
+                cap = min(cap, prev_cap + sum(cur.counts.values()))
+                cur.counts = {g: min(c, cap) for g, c in cur.counts.items()}
+                cur.cap = prev_cap = cap
+                out.append(cur)
+        return out
 
     @staticmethod
-    def _shrink_layers(layers: list[_KindlessLayer], target: int) -> None:
+    def _branch_available(layers: _Branch, member: object) -> int:
+        avail = 0
+        for x in layers:
+            avail = min(avail + x.counts.get(member, 0), x.cap)
+        return avail
+
+    def _set_branches(self, key: tuple[int, int], old: set[int], branches: list[_Branch]) -> None:
+        uniq = {tuple((x.cap, frozenset(x.counts.items())) for x in b): b for b in branches if b}
+        deduped = list(uniq.values())
+        if len(deduped) > KINDLESS_BRANCHES_CAP:
+            raise RelayFailure("KV event fallback attribution branches saturated")
+        self.anon_prior.pop(key, None)
+        new_groups = self._branch_groups(deduped)
+        for g in old - new_groups if (deduped and new_groups) else old:
+            self._drop_group_key(g, key)
+        if deduped and new_groups:
+            self.kindless_layers[key] = deduped
+            return
+        self.kindless_layers.pop(key, None)
+        if anon := max((self._branch_available(b, _ANON_GROUP) for b in deduped), default=0):
+            self.anon_prior[key] = anon
+
+    @staticmethod
+    def _shrink_layers(layers: _Branch, target: int) -> None:
         for idx, base in enumerate(layers):
             if base.cap < target:
                 continue
             if base.cap > target:
                 base.cap = target
-                for g, c in base.counts.items():
-                    if c > target:
-                        base.counts[g] = target
+                base.counts = {g: min(c, target) for g, c in base.counts.items()}
             for later in layers[idx + 1 :]:
                 for g, c in later.counts.items():
                     base.counts[g] = min(base.counts.get(g, 0) + c, target)
             del layers[idx + 1 :]
             return
 
-    def _evict_overflow_group(self, key: tuple[int, int], layers: list[_KindlessLayer]) -> None:
+    def _evict_overflow_group(self, key: tuple[int, int], branches: list[_Branch]) -> None:
         protected: set[object] = {_MAIN_GROUP, _ANON_GROUP, _OVERFLOW_GROUP}
-        prev_cap, top_cap = 0, layers[-1].cap
-        rem_sum = sum(sum(layer.counts.values()) for layer in layers)
-        for layer in layers:
-            missing = prev_cap + rem_sum - top_cap
-            for g, count in layer.counts.items():
-                if count > missing or (type(g) is int and self.groups.get(g) is False):
-                    protected.add(g)
-            rem_sum -= sum(layer.counts.values())
-            prev_cap = layer.cap
-        victim = next((g for layer in layers for g in layer.counts if g not in protected), None)
-        if victim is None:
+        for layers in branches:
+            top_cap, rem_sum, suffix = layers[-1].cap, 0, {}
+            for i in range(len(layers) - 1, -1, -1):
+                layer, prev_cap = layers[i], layers[i - 1].cap if i > 0 else 0
+                rem_sum += sum(layer.counts.values())
+                missing = prev_cap + rem_sum - top_cap
+                for g, count in layer.counts.items():
+                    suffix[g] = suffix.get(g, 0) + count
+                    if suffix[g] > missing or (type(g) is int and self.groups.get(g) is False):
+                        protected.add(g)
+        v = next((g for b in branches for x in b for g in x.counts if g not in protected), None)
+        if v is None:
             raise RelayFailure("KV event fallback candidate groups saturated by non-main holders")
-        for layer in layers:
-            if evicted := layer.counts.pop(victim, 0):
-                layer.counts[_OVERFLOW_GROUP] = min(
-                    layer.counts.get(_OVERFLOW_GROUP, 0) + evicted, layer.cap
-                )
-        self._drop_group_key(victim, key)
+        self._move_member(branches, v, _OVERFLOW_GROUP)
+        self._drop_group_key(v, key)
 
     @staticmethod
-    def _append_copy(layers: list[_KindlessLayer], member: object) -> None:
-        top = layers[-1]
-        prev_cap = layers[-2].cap if len(layers) >= 2 else 0
+    def _append_copy(layers: _Branch, member: object) -> None:
+        top, prev_cap = layers[-1], layers[-2].cap if len(layers) >= 2 else 0
         if top.cap == prev_cap + sum(top.counts.values()):
             top.counts[member] = top.counts.get(member, 0) + 1
             top.cap += 1
         else:
             layers.append(_KindlessLayer(top.cap + 1, {member: 1}))
 
-    def record_main(self, tier: int, block_hash: int, *, anonymous: bool = False) -> None:
-        if layers := self.kindless_layers.get((tier, block_hash)):
-            self._append_copy(layers, _ANON_GROUP if anonymous else _MAIN_GROUP)
-
-    def record_kindless(
-        self, group_idx: int, tier: int, block_hash: int, prior_copies: int
-    ) -> None:
-        key = (tier, block_hash)
-        if not (layers := self.kindless_layers.get(key)):
-            init: dict[object, int] = (
-                {_ANON_GROUP: prior_copies, group_idx: 1} if prior_copies > 0 else {group_idx: 1}
-            )
-            self.kindless_layers[key] = [_KindlessLayer(prior_copies + 1, init)]
+    @staticmethod
+    def _contract_member(layers: _Branch, member: object) -> _Branch | None:
+        idx = next((i for i in range(len(layers) - 1, -1, -1) if member in layers[i].counts), -1)
+        if idx < 0:
+            return None
+        cloned = [_KindlessLayer(x.cap - (i >= idx), dict(x.counts)) for i, x in enumerate(layers)]
+        counts = cloned[idx].counts
+        if counts[member] > 1:
+            counts[member] -= 1
         else:
-            if key not in self.kindless_by_group.get(group_idx, ()):
-                n_groups = (
-                    sum(type(g) is int for g in layers[0].counts)
-                    if len(layers) == 1
-                    else len({g for layer in layers for g in layer.counts if type(g) is int})
-                )
-                if n_groups >= KINDLESS_GROUPS_CAP:
-                    self._evict_overflow_group(key, layers)
-            self._append_copy(layers, group_idx)
+            del counts[member]
+        return _RankState._normalize_branch(cloned)
+
+    def record_main(self, key: tuple[int, int], *, anonymous: bool = False) -> None:
+        if branches := self.kindless_layers.get(key):
+            member = _ANON_GROUP if anonymous else _MAIN_GROUP
+            for b in branches:
+                self._append_copy(b, member)
+        elif anonymous:
+            self.anon_prior[key] = min(self.anon_prior.get(key, 0) + 1, COPIES_CAP)
+
+    def record_kindless(self, group_idx: int, key: tuple[int, int], prior: int) -> None:
+        if not (branches := self.kindless_layers.get(key)):
+            prior_anon = min(self.anon_prior.pop(key, 0), prior)
+            pairs = ((group_idx, 1), (_MAIN_GROUP, prior - prior_anon), (_ANON_GROUP, prior_anon))
+            init: dict[object, int] = {k: v for k, v in pairs if v}
+            self.kindless_layers[key] = [[_KindlessLayer(prior + 1, init)]]
+        else:
+            if (
+                key not in self.kindless_by_group.get(group_idx, ())
+                and len(self._branch_groups(branches)) >= KINDLESS_GROUPS_CAP
+            ):
+                self._evict_overflow_group(key, branches)
+            for b in branches:
+                self._append_copy(b, group_idx)
         self.kindless_by_group.setdefault(group_idx, set()).add(key)
 
     def available_kindless(self, group_idx: int, key: tuple[int, int]) -> int:
-        avail = 0
-        for layer in self.kindless_layers.get(key, ()):
-            avail = min(avail + layer.counts.get(group_idx, 0), layer.cap)
-        return avail
+        bs = self.kindless_layers.get(key, ())
+        return max((self._branch_available(b, group_idx) for b in bs), default=0)
 
     def clear_kindless_group(self, group_idx: int) -> None:
         for key in self.kindless_by_group.pop(group_idx, ()):
-            if not (layers := self.kindless_layers.get(key)):
+            if not (branches := self.kindless_layers.get(key)):
                 continue
-            for layer in layers:
-                if count := layer.counts.pop(group_idx, 0):
-                    layer.counts[_MAIN_GROUP] = min(
-                        layer.counts.get(_MAIN_GROUP, 0) + count, layer.cap
-                    )
-            self._normalize_layers(key, layers)
+            old_groups = self._branch_groups(branches)
+            self._move_member(branches, group_idx, _MAIN_GROUP)
+            self._set_branches(key, old_groups, [self._normalize_branch(b) for b in branches])
 
     def consume_kindless(
-        self, group_idx: int | None, tier: int, block_hash: int, remaining_copies: int
+        self, group_idx: int | None, key: tuple[int, int], remaining: int, kind_main: bool | None
     ) -> None:
-        key = (tier, block_hash)
-        if not (layers := self.kindless_layers.get(key)):
+        if not (branches := self.kindless_layers.get(key)):
+            if (anon := self.anon_prior.get(key)) is not None:
+                if group_idx is not None and kind_main is not True and group_idx not in self.groups:
+                    anon -= 1
+                if (anon := min(anon, remaining)) > 0:
+                    self.anon_prior[key] = anon
+                else:
+                    del self.anon_prior[key]
             return
-        if remaining_copies <= 0:
-            self._purge_kindless_key(key)
+        if remaining <= 0:
+            self._set_branches(key, self._branch_groups(branches), [])
             return
         if group_idx is not None:
-            group_kind = self.groups.get(group_idx)
-            primary: object = _MAIN_GROUP if group_kind is True else group_idx
-            allow_fallback = group_kind is not False
-            direct_idx = anon_idx = ovf_idx = ambig_idx = -1
-            suffix = direct_suffix = 0
-            for i in range(len(layers) - 1, -1, -1):
-                counts = layers[i].counts
-                layer_sum = sum(counts.values())
-                suffix += layer_sum
-                if direct_idx < 0 and primary in counts:
-                    direct_idx, direct_suffix = i, suffix
-                if allow_fallback and anon_idx < 0 and _ANON_GROUP in counts:
-                    anon_idx = i
-                if allow_fallback and ovf_idx < 0 and _OVERFLOW_GROUP in counts:
-                    ovf_idx = i
-                if (
-                    ambig_idx < 0
-                    and (layers[i - 1].cap if i > 0 else 0) + layer_sum > layers[i].cap
-                ):
-                    ambig_idx = i
-            idx, chosen = -1, None
-            if direct_idx >= 0:
-                prev_cap = layers[direct_idx - 1].cap if direct_idx > 0 else 0
-                use_anon = (
-                    anon_idx > direct_idx
-                    and layers[direct_idx].counts[primary]
-                    <= prev_cap + direct_suffix - layers[-1].cap
+            learned = self.groups.get(group_idx)
+            non_main = kind_main is False or (kind_main is None and learned is False)
+            primary: object = _MAIN_GROUP if learned is True else group_idx
+            old_groups, updated = self._branch_groups(branches), []
+            for b in branches:
+                if non_main:
+                    targets: list[object] = [group_idx]
+                else:
+                    base = primary if any(primary in x.counts for x in b) else _OVERFLOW_GROUP
+                    targets = [base, _ANON_GROUP]
+                    if kind_main is True and primary is not _MAIN_GROUP:
+                        targets.append(_MAIN_GROUP)
+                updated.extend(
+                    nxt for t in targets if (nxt := self._contract_member(b, t)) is not None
                 )
-                idx, chosen = (anon_idx, _ANON_GROUP) if use_anon else (direct_idx, primary)
-            elif anon_idx >= 0 or ovf_idx >= 0:
-                idx, chosen = (
-                    (anon_idx, _ANON_GROUP) if anon_idx >= ovf_idx else (ovf_idx, _OVERFLOW_GROUP)
-                )
-            elif group_kind is None:
-                idx = ambig_idx
-            if idx >= 0:
-                if chosen is not None:
-                    counts = layers[idx].counts
-                    if counts[chosen] > 1:
-                        counts[chosen] -= 1
-                    else:
-                        del counts[chosen]
-                for j in range(idx, len(layers)):
-                    layers[j].cap -= 1
-                self._normalize_layers(key, layers, removed=chosen)
-                if not (layers := self.kindless_layers.get(key)):
-                    return
-        if layers[-1].cap > remaining_copies:
-            self._shrink_layers(layers, remaining_copies)
+            if updated:
+                self._set_branches(key, old_groups, updated)
+                return
+        for b in branches:
+            if b[-1].cap > remaining:
+                self._shrink_layers(b, remaining)
+        if len(branches) > 1:
+            self._set_branches(key, self._branch_groups(branches), branches)
 
 
 class Normalizer:
@@ -852,28 +848,25 @@ class Normalizer:
                 matched: list[int] = []
                 if not learn_group and (bucket := state.kindless_by_group.get(event.group_idx)):
                     remaining: dict[tuple[int, int], int] = {}
-                    for block_hash in event.block_hashes:
-                        key = (tier, block_hash)
+                    for bh in event.block_hashes:
+                        if (key := (tier, bh)) not in bucket:
+                            continue
                         if (avail := remaining.get(key)) is None:
-                            avail = (
-                                state.available_kindless(event.group_idx, key)
-                                if key in bucket
-                                else 0
-                            )
+                            avail = state.available_kindless(event.group_idx, key)
                         if avail > 0:
-                            matched.append(block_hash)
+                            matched.append(bh)
                             remaining[key] = avail - 1
                 if not matched:
                     self._drop("non_main_attention_group", event_id)
                     return None
-                return tier, locality, matched
-        return tier, locality, event.block_hashes
+                return tier, locality, matched, False
+        return tier, locality, event.block_hashes, True
 
     def _stored(self, event: WireEvent, rank: int, event_id: int):
         admitted = self._admit(event, rank, event_id, learn_group=True)
         if admitted is None:
             return None
-        tier, locality, _ = admitted
+        tier, locality, _, _ = admitted
         if not event.block_hashes or not event.token_ids:
             self._drop("placeholder", event_id)
             return None
@@ -946,6 +939,7 @@ class Normalizer:
             and event.kv_cache_spec_kind is None
             and event.group_idx not in state.groups
         )
+        anon = event.group_idx is None and event.kv_cache_spec_kind is None
         namespace = (lora_name, cache_salt)
         all_seen = True
         for block_hash in event.block_hashes:
@@ -960,10 +954,11 @@ class Normalizer:
                 new_copies = min(prior_copies + 1, COPIES_CAP)
                 blocks_state[block_hash] = (namespace, record[1], new_copies)
             if new_copies > prior_copies:
+                key = (tier, block_hash)
                 if kindless_fallback and event.group_idx is not None:
-                    state.record_kindless(event.group_idx, tier, block_hash, prior_copies)
-                elif state.kindless_layers:
-                    state.record_main(tier, block_hash, anonymous=event.group_idx is None)
+                    state.record_kindless(event.group_idx, key, prior_copies)
+                elif state.kindless_layers or anon:
+                    state.record_main(key, anonymous=anon)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -977,7 +972,7 @@ class Normalizer:
         admitted = self._admit(event, rank, event_id, learn_group=False)
         if admitted is None:
             return None
-        tier, locality, block_hashes = admitted
+        tier, locality, block_hashes, main = admitted
         removed = common_pb2.KvBlocksRemoved(
             block_hashes=block_hashes, tier=tier, locality=locality
         )
@@ -1005,8 +1000,11 @@ class Normalizer:
                         else:
                             remaining_copies = record[2] - 1
                             blocks_state[block_hash] = (record[0], record[1], remaining_copies)
-                if state.kindless_layers:
-                    state.consume_kindless(event.group_idx, tier, block_hash, remaining_copies)
+                if state.kindless_layers or state.anon_prior:
+                    kind_main = None if event.kv_cache_spec_kind is None else main
+                    state.consume_kindless(
+                        event.group_idx, (tier, block_hash), remaining_copies, kind_main
+                    )
         self.counts.forwarded_removed += 1
         return removed
 
