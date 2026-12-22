@@ -36,36 +36,27 @@ async fn ask_decode_unleased(
             let before = served.page().await;
             let wait = stage.ask_decode(&asking, request, chosen);
             let asked = wait.expect("the decode is due after prefill").await;
+            assert_eq!(served.counted_on(row), 0);
+            guards.map_decode(|ahead| {
+                let (moved, guard) = stage.decode_placed(&asking, request, chosen, ahead, asked);
+                assert!(moved.is_none());
+                guard
+            });
             let after = served.page().await;
-            if decisions(&after) == decisions(&before)
-                && prefill_not_held(&after) > prefill_not_held(&before)
-            {
-                guards.map_decode(|ahead| {
-                    let (moved, guard) =
-                        stage.decode_placed(&asking, request, chosen, ahead, asked);
-                    assert!(moved.is_none());
-                    guard
-                });
+            let answered = decisions(&after) - decisions(&before);
+            // The prefill's `Dispatched` frame can reach the controller after this ask; placing
+            // the `Busy` answer above frees the decode's turn for the next ask.
+            if answered == 0 && prefill_not_held(&after) > prefill_not_held(&before) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             }
-            assert_eq!(
-                decisions(&after) - decisions(&before),
-                1,
-                "the controller answered"
-            );
-            break asked;
+            assert_eq!(answered, 1, "the controller answered");
+            break;
         }
     });
-    let asked = tokio::time::timeout(WITHIN, ask)
+    tokio::time::timeout(WITHIN, ask)
         .await
         .expect("the controller heard the prefill send and answered");
-    assert_eq!(served.counted_on(row), 0);
-    guards.map_decode(|ahead| {
-        let (moved, guard) = stage.decode_placed(&asking, request, chosen, ahead, asked);
-        assert!(moved.is_none());
-        guard
-    });
 }
 
 fn refusals(page: &str, name: &str) -> u64 {
