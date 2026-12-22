@@ -925,8 +925,8 @@ pub fn encode_messages(
 }
 
 /// Shared V4.1 renderer for both marked-string and direct-span sinks.
-/// Carrier lookup and `response_format` insertion inspect raw `messages` first
-/// (matching `main`); all request strings lose client marks before rendering.
+/// Carrier lookup and `response_format` insertion inspect raw `messages` as sent;
+/// all request strings lose client marks before rendering.
 fn render_into<S: PromptSink>(
     mut messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
@@ -940,9 +940,9 @@ fn render_into<S: PromptSink>(
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
     // Carrier lookup and `response_format` attachment inspect the raw messages
-    // before mark stripping (preserving `main`'s behavior), so a turn whose
-    // stripped keys overwrite `"role"` or `"response_format"` forfeits the
-    // carried block; otherwise the carrier keeps its rank among system turns.
+    // before mark stripping, so a turn whose stripped keys overwrite `"role"`
+    // or `"response_format"` forfeits the carried block; otherwise the carrier
+    // keeps its rank among system turns.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let request_response_format = request_response_format.filter(truthy);
     let mut carrier_rank = 0;
@@ -1239,7 +1239,7 @@ pub(crate) mod tests {
         )
         .unwrap_or_else(|e| panic!("{label}: render_messages failed: {e}"));
         assert_eq!(continued, marked_continued, "{label}: continued mismatch");
-        let stamped_ref = if want_continued {
+        let ref_marked = if want_continued {
             let mut owned = msgs.to_vec();
             if let Some(last) = owned.last_mut() {
                 if let Cow::Owned(mut stripped) = marks::without_marks(std::slice::from_ref(last)) {
@@ -1249,23 +1249,23 @@ pub(crate) mod tests {
                     obj.insert("wo_eos".into(), json!(true));
                 }
             }
-            let (ref_marked, ref_cont) =
+            let (marked_out, ref_cont) =
                 render_messages(Cow::Owned(owned), tools, response_format, mode, p, false)
                     .unwrap_or_else(|e| panic!("{label}: stamped ref failed: {e}"));
-            assert!(!ref_cont);
-            ref_marked
+            assert!(!ref_cont, "{label}: stamped ref must not set continued");
+            marked_out
         } else {
-            let (ref_marked, ref_cont) =
+            let (marked_out, ref_cont) =
                 render_messages(Cow::Borrowed(msgs), tools, response_format, mode, p, false)
                     .unwrap_or_else(|e| panic!("{label}: unstamped ref failed: {e}"));
-            assert!(!ref_cont);
-            ref_marked
+            assert!(!ref_cont, "{label}: unstamped ref must not set continued");
+            marked_out
         };
         assert_eq!(
-            &*marked, &*stamped_ref,
+            &*marked, &*ref_marked,
             "{label}: marked road disagreed with independent wo_eos reference"
         );
-        let (flat_text, flat_controls) = marks::flatten(&stamped_ref).expect(label);
+        let (flat_text, flat_controls) = marks::flatten(&ref_marked).expect(label);
         assert_eq!(spans.text(), flat_text, "{label}: text mismatch");
         assert_eq!(
             spans.controls(),
@@ -1761,8 +1761,9 @@ pub(crate) mod tests {
                 json!({"role": "user", "content": [{"type": ty, "text": "ok"}]}),
             ]);
             let mut single = [json!({"type": ty, "text": "ok"})];
-            let owned_is_text =
-                flatten_content_parts_owned(&mut single).is_ok_and(|v| v.as_str() == Some("ok"));
+            let owned_is_text = flatten_content_parts_owned(&mut single)
+                .is_ok_and(|v| v.as_str() == Some("ok"))
+                && single[0]["text"].is_null();
             let flat_is_text = flatten_content_parts(&[
                 json!({"type": ty, "text": "ok"}),
                 json!({"type": "text", "text": "tail"}),

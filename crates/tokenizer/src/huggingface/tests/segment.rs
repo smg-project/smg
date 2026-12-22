@@ -2246,26 +2246,53 @@ fn deepseek_v41_direct_and_fallback_agree_on_all_continuation_and_merge_shapes()
                 false,
             )
             .unwrap_or_else(|e| panic!("{label} ref: {e}"));
-            assert!(!ref_cont && out_b.continued_final_message && out_o.continued_final_message);
+            assert!(
+                !ref_cont && out_b.continued_final_message && out_o.continued_final_message,
+                "{label} tools={}: continuation flags mismatch",
+                tools.is_some()
+            );
             assert_eq!(
                 out_b.text.matches("<｜end▁of▁sentence｜>").count(),
                 1,
-                "{label}: earlier assistant turn must keep its EOS"
+                "{label} tools={}: earlier assistant turn must keep its EOS",
+                tools.is_some()
             );
-            assert!(!out_b.text.ends_with("<｜end▁of▁sentence｜>"));
-            assert_eq!(out_b.text, marks::strip(&ref_m), "{label} bor text");
-            assert_eq!(out_o.text, out_b.text, "{label} own text");
+            assert!(
+                !out_b.text.ends_with("<｜end▁of▁sentence｜>"),
+                "{label} tools={}: continued assistant must omit trailing EOS",
+                tools.is_some()
+            );
+            assert_eq!(
+                out_b.text,
+                marks::strip(&ref_m),
+                "{label} tools={} bor text",
+                tools.is_some()
+            );
+            assert_eq!(
+                out_o.text,
+                out_b.text,
+                "{label} tools={} own text",
+                tools.is_some()
+            );
             let ref_ids = v41
                 .core
                 .encode_segments(&marks::segments(&ref_m).expect("ref segs"))
                 .expect("ref ids");
-            assert_eq!(ids_of(&v41, out_b), ref_ids, "{label} bor ids");
-            assert_eq!(ids_of(&v41, out_o), ref_ids, "{label} own ids");
+            assert_eq!(
+                ids_of(&v41, out_b),
+                ref_ids,
+                "{label} tools={} bor ids",
+                tools.is_some()
+            );
+            assert_eq!(
+                ids_of(&v41, out_o),
+                ref_ids,
+                "{label} tools={} own ids",
+                tools.is_some()
+            );
         }
     }
 
-    // Minimal two-assistant conversation: `continue_final_message` must keep EOS after `a1`
-    // and suppress EOS only after `partial`, on both the direct and forced-fallback roads.
     let eos_id = id(&v41, "<｜end▁of▁sentence｜>");
     let two_asst_direct = vec![
         json!({"role": "user", "content": "u1"}),
@@ -2298,14 +2325,33 @@ fn deepseek_v41_direct_and_fallback_agree_on_all_continuation_and_merge_shapes()
             .apply_chat_template_with_encoding_owned(msgs.clone(), mk(), None)
             .unwrap_or_else(|e| panic!("two_asst {road} own: {e}"));
         if expect_direct {
-            assert_eq!(marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d0, 2);
-            assert_eq!(marks::FLATTEN_CALLS.with(std::cell::Cell::get), f0);
+            assert_eq!(
+                marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d0,
+                2,
+                "two_asst {road}: expected direct spans"
+            );
+            assert_eq!(
+                marks::FLATTEN_CALLS.with(std::cell::Cell::get),
+                f0,
+                "two_asst {road}: direct road must skip flatten"
+            );
         } else {
-            assert_eq!(marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get), d0);
-            assert_eq!(marks::FLATTEN_CALLS.with(std::cell::Cell::get) - f0, 2);
+            assert_eq!(
+                marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get),
+                d0,
+                "two_asst {road}: fallback must skip direct spans"
+            );
+            assert_eq!(
+                marks::FLATTEN_CALLS.with(std::cell::Cell::get) - f0,
+                2,
+                "two_asst {road}: fallback must run flatten"
+            );
         }
-        assert!(out_b.continued_final_message && out_o.continued_final_message);
-        assert_eq!(out_b.text, out_o.text);
+        assert!(
+            out_b.continued_final_message && out_o.continued_final_message,
+            "two_asst {road}: expected continued_final_message"
+        );
+        assert_eq!(out_b.text, out_o.text, "two_asst {road}: bor vs own text");
         assert!(
             out_b.text.contains("a1<｜end▁of▁sentence｜><｜User｜>u2"),
             "two_asst {road}: earlier assistant must keep EOS before u2"
@@ -2315,10 +2361,13 @@ fn deepseek_v41_direct_and_fallback_agree_on_all_continuation_and_merge_shapes()
             1,
             "two_asst {road}: exactly one EOS after a1, none after partial"
         );
-        assert!(!out_b.text.ends_with("<｜end▁of▁sentence｜>"));
+        assert!(
+            !out_b.text.ends_with("<｜end▁of▁sentence｜>"),
+            "two_asst {road}: trailing partial assistant must omit EOS"
+        );
         let ids_b = ids_of(&v41, out_b);
         let ids_o = ids_of(&v41, out_o);
-        assert_eq!(ids_b, ids_o);
+        assert_eq!(ids_b, ids_o, "two_asst {road}: bor vs own ids");
         assert_eq!(
             count(&ids_b, eos_id),
             1,
