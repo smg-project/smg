@@ -176,8 +176,8 @@ fn a_waiting_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
             })
         };
         let queues = json!([
-            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+            { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+            { "priority": -1, "size": 4, "timeout_ms": 60_000 },
         ]);
         let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
         doc.bindings[0]
@@ -325,8 +325,8 @@ fn aged_spec(sized: bool) -> PolicySpec {
         })
     };
     let queues = json!([
-        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
     ]);
     let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
     doc.bindings[0]
@@ -500,8 +500,8 @@ fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
         }]
     });
     let queues = json!([
-        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
     ]);
     let mut doc = queued(holding(stock("cache_aware"), 1, load_limits, 4), queues);
     doc.bindings[0]
@@ -614,8 +614,8 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
         }]
     });
     let queues = json!([
-        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
     ]);
     let mut doc = queued(holding(hashed_document(None), 1, load_limits, 4), queues);
     doc.bindings[0]
@@ -694,10 +694,11 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     let part = Part {
         tokens: PROMPT,
         uncached: 0,
+        output: 0,
     };
     let held_tokens = overlap.share().held_of(PROMPT);
     assert!(admitted.sent_booked(
-        Key::Seed(pick.trace.seed),
+        (doc.spec.generation(), Key::Seed(pick.trace.seed)),
         FIRST,
         (target.id, target.dp_rank),
         (part, Some(held_tokens)),

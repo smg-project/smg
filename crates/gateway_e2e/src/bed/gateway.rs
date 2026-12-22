@@ -2,10 +2,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::{
@@ -14,8 +15,8 @@ use tokio::{
 };
 
 use super::{
-    rows, tokenizer::TOKENIZER, topology::GatewayPlace, Bed, Program, Worker, HOST, POLL,
-    START_TIMEOUT,
+    rows, tokenizer::TOKENIZER, topology::GatewayPlace, try_again, Bed, Program, Worker, HOST,
+    POLL, START_TIMEOUT,
 };
 use crate::{
     cell::{self, HarnessFlag, SPEC_FILE},
@@ -31,11 +32,16 @@ const LOG_OVERRIDES: [&str; 3] = ["RUST_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"];
 
 pub(crate) const LOAD_READ_MS: &str = "100";
 
+/// `HOSTNAME` exported to gateways under a controller so same-port restarts keep `$HOSTNAME-$port`.
+pub(super) const GATEWAY_HOST: &str = "gateway-e2e";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Gateway {
     pub(super) name: String,
     pub(super) url: String,
     pub(super) metrics: String,
+    pub(super) ports: (u16, u16),
+    pub(super) alive: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,12 +65,13 @@ impl Bed {
         let urls: Vec<String> = self
             .workers
             .iter()
-            .map(|worker| worker.url.clone())
+            .flat_map(|worker| worker.expected_urls(&cell.gateway.args))
             .collect();
         ensure!(
             !urls.is_empty(),
             "the gateway starts with no worker: the bed tells its own gateway by the workers it lists"
         );
+        self.cell = Some(cell.clone());
         let (dir, client) = (self.dir.clone(), self.client.clone());
         let mut started = Vec::with_capacity(places.len());
         for place in places {
@@ -76,6 +83,8 @@ impl Bed {
                 name: place.name.clone(),
                 url: url.clone(),
                 metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+                ports: place.ports,
+                alive: true,
             });
             started.push((place.name.clone(), url));
         }
@@ -162,6 +171,108 @@ impl Bed {
             .collect()
     }
 
+    pub(crate) fn gateway_alive(&self, name: &str) -> Option<bool> {
+        self.gateways
+            .iter()
+            .find_map(|g| (g.name == name).then_some(g.alive))
+    }
+
+    pub async fn kill_gateway(&mut self, name: &str) -> Result<()> {
+        self.kill_gateway_flag(name, None).await
+    }
+
+    pub(crate) async fn kill_gateway_flag(
+        &mut self,
+        name: &str,
+        killing: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let idx = self.gateway_index(name)?;
+        let at = self
+            .programs
+            .iter()
+            .position(|program| program.name == name)
+            .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
+        let program = &mut self.programs[at];
+        if let Some(status) = program.try_wait()? {
+            bail!(
+                "the gateway `{name}` exited unexpectedly before kill ({status})\n{}",
+                program.tail()
+            );
+        }
+        if let Some(flag) = killing {
+            flag.store(true, Ordering::Release);
+        }
+        if let Err(err) = program
+            .child
+            .start_kill()
+            .with_context(|| format!("stopping `{name}`"))
+        {
+            if let Some(flag) = killing {
+                flag.store(false, Ordering::Release);
+            }
+            return Err(err);
+        }
+        self.gateways[idx].alive = false;
+        self.reap_program(at, true).await
+    }
+
+    pub(crate) async fn start_gateway(&mut self, name: &str, new_ports: bool) -> Result<()> {
+        ensure!(
+            self.controller.is_some(),
+            "gateway restart needs a controller"
+        );
+        let idx = self.gateway_index(name)?;
+        let cell = self.cell.clone().context("the bed has no saved cell")?;
+        let urls: Vec<_> = self
+            .workers
+            .iter()
+            .filter(|w| w.listed && w.alive)
+            .flat_map(|w| w.expected_urls(&cell.gateway.args))
+            .collect();
+        let grpc = urls.iter().any(|u| u.starts_with("grpc:"));
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let end = Instant::now() + START_TIMEOUT;
+        let mut tries = 1;
+        loop {
+            let ports = if new_ports {
+                let p = self.ports.pick_more(2)?;
+                (p[0], p[1])
+            } else {
+                self.gateways[idx].ports
+            };
+            let cmd = self.launch(&self.paths.gateway, &cell, &dir, ports);
+            let url = format!("http://{HOST}:{}", ports.0);
+            self.spawn(name.to_string(), cmd, &dir).await?;
+            match self
+                .until_serves(&client, &url, &urls, grpc, None, end)
+                .await
+                .and_then(|()| self.standing())
+            {
+                Ok(()) => {
+                    let g = &mut self.gateways[idx];
+                    g.ports = ports;
+                    g.url = url;
+                    g.metrics = format!("http://{HOST}:{}/metrics", ports.1);
+                    g.alive = true;
+                    return Ok(());
+                }
+                Err(err) if try_again(&err, tries, end) => {
+                    self.stop_program(name).await?;
+                    sleep(POLL).await;
+                    tries += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn gateway_index(&self, name: &str) -> Result<usize> {
+        self.gateways
+            .iter()
+            .position(|g| g.name == name)
+            .ok_or_else(|| anyhow!("the bed has no gateway `{name}`"))
+    }
+
     pub fn controller_name(&self) -> Option<&str> {
         self.controller
             .as_ref()
@@ -211,9 +322,16 @@ impl Bed {
             .iter()
             .any(|worker| worker.role() != cell::Role::Single);
         let regular: Vec<&str>;
+        let encodes: Vec<(&str, Option<u16>)>;
         let prefills: Vec<(&str, Option<u16>)>;
         let decodes: Vec<&str>;
         let bed_workers = if disaggregated {
+            encodes = self
+                .workers
+                .iter()
+                .filter(|w| w.role() == cell::Role::Encode)
+                .map(|w| (w.url.as_str(), w.place.bootstrap_port))
+                .collect();
             prefills = self
                 .workers
                 .iter()
@@ -227,6 +345,7 @@ impl Bed {
                 .map(|worker| worker.url.as_str())
                 .collect();
             BedWorkers::Pairs {
+                encodes: &encodes,
                 prefills: &prefills,
                 decodes: &decodes,
             }
@@ -240,7 +359,9 @@ impl Bed {
         };
         let mut command = Command::new(program);
         command.arg("launch");
-        if self.controller.is_none() && debug_ring_logs(&cell.gateway.args) {
+        if self.controller.is_some() {
+            command.env("HOSTNAME", GATEWAY_HOST);
+        } else if debug_ring_logs(&cell.gateway.args) {
             for name in LOG_OVERRIDES {
                 command.env_remove(name);
             }
@@ -271,6 +392,7 @@ impl Bed {
 enum BedWorkers<'a> {
     Regular(&'a [&'a str]),
     Pairs {
+        encodes: &'a [(&'a str, Option<u16>)],
         prefills: &'a [(&'a str, Option<u16>)],
         decodes: &'a [&'a str],
     },
@@ -312,14 +434,25 @@ fn each_bed_flag<'a>(
                     let urls: Vec<&OsStr> = urls.iter().map(OsStr::new).collect();
                     emit("--worker-urls", &[], &urls);
                 }
-                BedWorkers::Pairs { prefills, decodes } => {
-                    emit("--pd-disaggregation", &[], &[]);
-                    for &(url, bootstrap_port) in prefills {
-                        if let Some(port) = bootstrap_port {
-                            let port = port.to_string();
-                            emit("--prefill", &[], &[OsStr::new(url), port.as_ref()]);
-                        } else {
-                            emit("--prefill", &[], &[OsStr::new(url)]);
+                BedWorkers::Pairs {
+                    encodes,
+                    prefills,
+                    decodes,
+                } => {
+                    let mode = if encodes.is_empty() {
+                        "--pd-disaggregation"
+                    } else {
+                        "--epd-disaggregation"
+                    };
+                    emit(mode, &[], &[]);
+                    for (flag, nodes) in [("--encode", encodes), ("--prefill", prefills)] {
+                        for &(url, bootstrap_port) in nodes {
+                            if let Some(port) = bootstrap_port {
+                                let port = port.to_string();
+                                emit(flag, &[], &[OsStr::new(url), port.as_ref()]);
+                            } else {
+                                emit(flag, &[], &[OsStr::new(url)]);
+                            }
                         }
                     }
                     for &url in decodes {
@@ -339,13 +472,15 @@ fn each_bed_flag<'a>(
 
 pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
     let mut flags = Vec::new();
-    let sample_pairs = BedWorkers::Pairs {
+    let pair = |encodes| BedWorkers::Pairs {
+        encodes,
         prefills: &[("", Some(1))],
         decodes: &[""],
     };
     for (controller, workers) in [
         (None, BedWorkers::Regular(&[])),
-        (None, sample_pairs),
+        (None, pair(&[])),
+        (None, pair(&[("", Some(1))])),
         (Some(""), BedWorkers::Regular(&[])),
     ] {
         each_bed_flag(
@@ -366,9 +501,10 @@ pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
 
 pub(super) fn all_healthy(list: &str, urls: &[String]) -> bool {
     serde_json::from_str::<Value>(list).is_ok_and(|list| {
-        urls.iter().all(|url| {
-            rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
-        })
+        list["workers"].is_array()
+            && urls.iter().all(|url| {
+                rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
+            })
     })
 }
 

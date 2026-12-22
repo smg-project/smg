@@ -57,6 +57,7 @@ use super::{
     hello_pages::{holds_nothing, KeysRead, Pages},
     principal::Principal,
     service::{LeaseHand, Shared},
+    settings::Mismatch,
     wire::{millis, spec_push},
     PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
@@ -550,7 +551,7 @@ async fn session(
     // Only a session whose `Hello` says it reads counts waits on the passes, pushed a spec or
     // not: a client that reads no frame would keep each one in its stream's window.
     let mut counting = hello.reads_counts;
-    let (generation, _mismatch) = shared.compare_gateway(&hello);
+    let (generation, mut mismatch) = shared.compare_gateway(&hello);
     // The hello stands for the whole session; its digest is not read again.
     hello.settings_digest = Vec::new();
     let mut welcome = proto::Welcome {
@@ -626,6 +627,15 @@ async fn session(
                 };
                 if let Some(status) = judge(shared, &principal.subject, &mut hand, term, &seat, &frame, answers).await {
                     break Some(status);
+                }
+                if let Some(Frame::SpecAck(ack)) = &frame.frame {
+                    if ack.accepted
+                        && pushed != 0
+                        && ack.generation == pushed
+                        && shared.generations.generation() == pushed
+                    {
+                        Mismatch::clear_on_convergence(&mut mismatch);
+                    }
                 }
             }
             stepped = steps.changed(), if election => {

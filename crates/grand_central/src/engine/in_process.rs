@@ -39,6 +39,7 @@ pub(super) mod request_hold;
 mod sample;
 mod series;
 mod sheds;
+mod short_eq;
 mod signals;
 mod single;
 mod stands_alone;
@@ -62,7 +63,7 @@ use std::{
     time::Instant,
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
@@ -79,6 +80,7 @@ use self::{
     lists::{HandedLists, LentList},
     made::Made,
     overlap::{Affinity, PoolAffinity},
+    short_eq::eq as str_eq,
     with_shadow::Beside,
 };
 use super::{
@@ -171,9 +173,6 @@ impl fmt::Debug for InFlightWakeFn {
     }
 }
 
-/// A document's generation beside its booking table, which outlives it while it holds a booking.
-type KeptBookings = (u64, Arc<booked::Bookings>);
-
 /// Built once at gateway startup. The engine keeps stage state such as rotations and sent
 /// prefixes. Worker lists stay with the host. Health, vetoes and live in-flight counts stay on
 /// workers.
@@ -182,7 +181,7 @@ pub struct InProcess {
     document: Arc<ArcSwap<InForce>>,
     /// Usually published after the spec; see `number_first` in Self::apply for the lease exception.
     applied: AtomicU64,
-    /// [`Self::apply`] enables `sent.in_flight` with Release before publishing the spec. Guard
+    /// [`Self::apply`] enables `candidate.in_flight` with Release before publishing the spec. Guard
     /// paths that test this flag need just one Acquire load to see it's disabled.
     reads_in_flight: AtomicBool,
     words: AtomicU8,
@@ -199,10 +198,11 @@ pub struct InProcess {
     asks: AtomicBool,
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
+    #[cfg(feature = "follower")]
+    hosts_generation: Mutex<u64>,
     first: FirstPass,
-    /// What [`Self::keep_bookings`] keeps, published whole so readers take no lock.
-    /// Unset until a document keeps a booking, and again behind an apply that finds none.
-    bookings_under: ArcSwapOption<Vec<KeptBookings>>,
+    /// Shared booking tables across documents; set when a document with an admission is installed.
+    bookings: OnceLock<Arc<booked::ActiveBookings>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -435,7 +435,7 @@ impl PoolMembers {
             Some(kept) => kept,
             None => self.alone_keep(spec, model),
         };
-        if **named == *model {
+        if str_eq(named, model) {
             (*alone, *at, *fingerprint)
         } else {
             (self.alone_other(spec, model), None, ModelFingerprint::NONE)
@@ -448,7 +448,7 @@ impl PoolMembers {
             .alone
             .get()
             .unwrap_or_else(|| self.alone_keep(spec, model));
-        (*kept.0 == *model).then_some(kept.5.as_ref()).flatten()
+        str_eq(&kept.0, model).then_some(kept.5.as_ref()).flatten()
     }
 
     #[inline]
@@ -461,7 +461,7 @@ impl PoolMembers {
             Some(kept) => kept,
             None => self.alone_keep(spec, model),
         };
-        if *kept.0 == *model {
+        if str_eq(&kept.0, model) {
             (kept.1, Some(kept))
         } else {
             (self.alone_other(spec, model), None)
@@ -477,7 +477,7 @@ impl PoolMembers {
     #[inline]
     fn alone_kept(&self, model: &str) -> Option<Option<AloneWord>> {
         let (named, alone, ..) = self.alone.get()?;
-        (**named == *model).then_some(*alone)
+        str_eq(named, model).then_some(*alone)
     }
 
     #[inline]
@@ -530,7 +530,7 @@ impl PoolMembers {
         let (named, [free, _]) = self
             .labelled
             .get_or_init(|| self.labelled_first(spec, model));
-        if **named == *model {
+        if str_eq(named, model) {
             *free
         } else {
             find()[0]
@@ -542,7 +542,7 @@ impl PoolMembers {
         let (named, [_, charged]) = self
             .labelled
             .get_or_init(|| self.labelled_first(spec, model));
-        if **named == *model {
+        if str_eq(named, model) {
             *charged
         } else {
             find()[1]
@@ -584,7 +584,7 @@ impl PoolMembers {
             bare_stands(spec, model).then_some(profile)
         };
         let (named, drawn) = self.drawn_charged.get_or_init(|| (model.into(), find()));
-        if **named == *model {
+        if str_eq(named, model) {
             *drawn
         } else {
             find()
@@ -606,7 +606,7 @@ impl PoolMembers {
             return find();
         }
         match self.shadow.get() {
-            Some((named, shadow)) if **named == *model => Second::Shadow(*shadow),
+            Some((named, shadow)) if str_eq(named, model) => Second::Shadow(*shadow),
             Some(_) => find(),
             None => {
                 let found = find();
@@ -656,8 +656,10 @@ impl InProcess {
             }
         }));
         let wake_id = Arc::as_ptr(&tickets).addr();
+        let bookings = OnceLock::new();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
+            admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -682,8 +684,10 @@ impl InProcess {
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
+            #[cfg(feature = "follower")]
+            hosts_generation: Mutex::new(0),
             first,
-            bookings_under: ArcSwapOption::empty(),
+            bookings,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -706,7 +710,10 @@ impl InProcess {
     /// tables of gone documents. Single writer: startup, then each apply under `telling`.
     fn keep_bookings(&self, document: &InForce) {
         let admitted = document.spec.engine().admitted().filter(|on| on.holds());
-        let kept = self.bookings_under.load();
+        let Some(active) = self.bookings.get() else {
+            return;
+        };
+        let kept = active.load();
         if admitted.is_none() && kept.is_none() {
             return;
         }
@@ -727,17 +734,12 @@ impl InProcess {
         let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
-        self.bookings_under
-            .store((!next.is_empty()).then(|| Arc::new(next)));
+        active.keep(next);
     }
 
     /// The booking table of `generation` while its document lives or still holds a booking.
     fn bookings_of(&self, generation: u64) -> Option<Arc<booked::Bookings>> {
-        #[cfg(test)]
-        tests::looked_up();
-        let kept = self.bookings_under.load();
-        let found = kept.as_deref()?.iter().find(|(of, _)| *of == generation)?;
-        Some(Arc::clone(&found.1))
+        self.bookings.get()?.of(generation)
     }
 
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
@@ -759,6 +761,16 @@ impl InProcess {
     #[must_use]
     pub fn affinity(&self) -> &Affinity {
         &self.affinity
+    }
+
+    /// Clears sent-prefix records for `addresses` (keyed by [`WorkerId::from_address`]) without
+    /// altering membership; use [`Affinity::forget_prefixes`] for custom worker IDs.
+    pub fn forget_prefixes<S: AsRef<str>>(&self, addresses: &[S]) {
+        let ids: Vec<WorkerId> = addresses
+            .iter()
+            .map(|address| WorkerId::from_address(address.as_ref()))
+            .collect();
+        self.affinity.forget_prefixes(&ids);
     }
 
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
@@ -822,24 +834,36 @@ impl InProcess {
         self.word_caught(tell);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn wake_owed_caught(&self, document: &InForce) {
+        self.word_caught(|| self.wake_owed(document));
+    }
+
+    #[inline(always)]
+    fn tell_and_wake(&self, document: &InForce, tell: impl FnOnce()) {
+        if self
+            .word_caught(|| {
+                tell();
+                if document.admits {
+                    self.wake_owed(document);
+                }
+            })
+            .is_none()
+            && document.admits
+        {
+            self.wake_owed_caught(document);
+        }
+    }
+
     /// `send` must keep the `ends` it is given for [`Self::sent_ended`]. Zero means no end.
     pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
-        let mut reads_in_flight = false;
-        if self
-            .word_caught(|| {
-                lease_events::sent_of_host(document.spec.engine(), sent);
-                reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
-                if reads_in_flight {
-                    self.wake_owed(&document);
-                }
-            })
-            .is_none()
-        {
-            return self.reads_in_flight.load(Ordering::Acquire);
-        }
-        reads_in_flight
+        self.tell_and_wake(&document, || {
+            lease_events::sent_of_host(document.spec.engine(), sent);
+        });
+        self.reads_in_flight.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -850,8 +874,9 @@ impl InProcess {
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
         let document = self.in_force();
         if document.ends_unleased == ends {
-            self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
-            self.wake_owed(&document);
+            self.tell_and_wake(&document, || {
+                lease_events::sent_ended_of_host(document.spec.engine(), sent);
+            });
         }
         if self.reads_in_flight.load(Ordering::Acquire) {
             let ((worker, rank), _) = sent.counted();
@@ -892,7 +917,8 @@ impl InProcess {
         (guard, state)
     }
 
-    /// Call before dispatch notification for a single placement.
+    /// Call before dispatch notification for a single or prefill placement, or from
+    /// [`Self::replica_guard_added`] for a live replica.
     pub(crate) fn primary_guard_added(
         door: &'static Self,
         worker: WorkerId,
@@ -902,6 +928,33 @@ impl InProcess {
         let lease = lease?;
         let (room, listed) = door.listings.guard_added(lease)?;
         Some(GuardHold::new(door, room, listed, worker, rank, lease))
+    }
+
+    /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
+    /// an unleased prefill's own guard): judges the worker's `candidate.in_flight` members, then takes
+    /// the lease's guard credit.
+    pub(crate) fn replica_guard_added(
+        door: &'static Self,
+        worker: WorkerId,
+        rank: u16,
+        lease: Option<u64>,
+    ) -> Option<GuardHold> {
+        if door.reads_in_flight.load(Ordering::Acquire) {
+            let document = door.in_force();
+            if let Some(admitted) = document
+                .spec
+                .engine()
+                .admitted()
+                .filter(|admitted| admitted.reads_in_flight())
+            {
+                door.word_caught(|| {
+                    if admitted.judge_in_flight_for((worker, rank)) {
+                        door.wake_owed(&document);
+                    }
+                });
+            }
+        }
+        Self::primary_guard_added(door, worker, rank, lease)
     }
 
     pub(crate) fn in_flight_guard_added(
@@ -920,7 +973,9 @@ impl InProcess {
                 };
                 let now = Instant::now();
                 door.word_caught(|| {
-                    if admitted.restated_of_added(&target, &door.clock, now) {
+                    let (reopened, faults) = admitted.restated_of_added(&target, &door.clock, now);
+                    door.note_upkeep(faults);
+                    if reopened {
                         door.tickets.reported(&*document, now);
                     }
                 });
@@ -980,17 +1035,21 @@ impl InProcess {
                     self.listings.mark_sent(held.lease.id.0, dispatch.side);
                 }
             }
-            // The lease's own document keeps its booking: it ends there, ahead of the stages.
-            if let Some(end) = lease_events::ends_behind(held, said) {
+            let sends = document.spec.engine();
+            // Under a send-reading document the counts' `sent_booked` ends the earlier booking
+            // through `ActiveBookings`; the fallback ends it only where no count asks.
+            let converts = matches!(said, Said::Dispatched(..))
+                && sends.admitted().is_some_and(|a| a.reads_sends());
+            if let Some(end) = lease_events::ends_behind(held, said).filter(|_| !converts) {
                 if let Some(table) = self.bookings_of(held.lease.generation) {
                     self.word_caught(|| lease_events::unbooked_behind(&table, held, said, end));
                 }
             }
             let stood = document.stood_at(held.lease.generation);
-            self.told_of(stood, document.spec.engine(), held, said);
+            self.told_of(stood, sends, held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
-            self.wake_owed(document);
+            self.wake_owed_in_word(document);
             return;
         }
         if document.settles_alone {
@@ -1017,19 +1076,19 @@ impl InProcess {
         self.told_taken(document, held, said);
         if !document.settles {
             self.lease_said(held, said, None);
-            self.wake_owed(document);
+            self.wake_owed_in_word(document);
             return;
         }
         let admitted = document.spec.engine().admitted();
         let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
-        self.wake_owed(document);
+        self.wake_owed_in_word(document);
         self.settling(document, held, said, untrued);
     }
 
     #[inline(always)]
     fn told_own(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         self.told_taken(document, held, said);
-        self.wake_owed(document);
+        self.wake_owed_in_word(document);
     }
 
     #[inline(always)]
@@ -1201,6 +1260,7 @@ impl InProcess {
         }
         let _held = self.telling.lock();
         Self::hear_no_report(self.document.load().spec.engine());
+        self.affinity.set_asks_controller();
         self.asks.store(true, Ordering::Release);
     }
 
@@ -1799,6 +1859,30 @@ impl Loaded<'_, '_> {
                         own.document.pair_beside,
                         PairBeside::Judges | PairBeside::Holds
                     );
+                    if let Some(limits) = (admits && own.document.sizes)
+                        .then(|| admitted::pair_sides(own, &lists, request.constraints.wire_modes))
+                        .flatten()
+                        .and_then(|s| hold::pair_inside(own, &request.facts, s, None, loads, now))
+                    {
+                        let at = (matches!(maker.workers(), WorkerLists::Pair(_)), asker);
+                        let by = (own, limits, hold::PAIR, now);
+                        let d = hold::sized_unleased(by, &mut request, at, |o, r, f| {
+                            let l: super::records::with_shadow::Lends<'_> =
+                                &|s| maker.shadow_ring(&o.document.spec, s);
+                            let room = sides.filter(|_| o.document.any_shadow).map(|s| (s, l));
+                            let (mut d, no) = (pair::undecided(), overlap::no_list);
+                            let (send, held) = (|t: &_| maker.sends_to(t), (None, None));
+                            let tok = overlap::MakerKeys(maker);
+                            let cnt = || maker.session_counted_under();
+                            let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
+                            pair::decide_with(
+                                o, &lists, r, held, loads, now, tok, no, send, cnt, room, false,
+                                none, step, &mut d,
+                            );
+                            d
+                        });
+                        return Ok((d, None));
+                    }
                     let unfiled = if admits {
                         let (facts, wires) = (&request.facts, request.constraints.wire_modes);
                         let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
@@ -1826,7 +1910,7 @@ impl Loaded<'_, '_> {
                         None,
                         loads,
                         now,
-                        |page| maker.token_key(page),
+                        overlap::MakerKeys(maker),
                         sends_to,
                         counted,
                         room,
@@ -2137,9 +2221,7 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2
-            && !records.has_ranks()
-            && records.stands(workers, smg_worker::runtime::published_word());
+        let drawn = rows >= 2 && !records.has_ranks() && records.stands();
         if drawn {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
@@ -2189,7 +2271,7 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let pick = place::picked(&decision)?;
+        let pick = place::picked_local(self, &decision)?;
         let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
         Ok((*target, pick.trace.lifted))
     }
@@ -2424,7 +2506,7 @@ impl Loaded<'_, '_> {
                     &mut request,
                     loads,
                     now,
-                    |page| maker.token_key(page),
+                    overlap::MakerKeys(maker),
                     move || late?.hashed_whole(spec),
                     sends_to,
                     counted,
@@ -2433,6 +2515,9 @@ impl Loaded<'_, '_> {
                     late,
                     answer,
                 );
+                if let Some(made) = late {
+                    made.note_shed_over(&answer.decision, pair::shed_over);
+                }
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }
@@ -2551,13 +2636,14 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decode_decided(&self.in_force(), maker, (held, None), now)
+        let doc = self.in_force_for(held.lease.generation);
+        self.decode_decided::<false>(&doc, maker, (held, None), now)
     }
 }
 
 impl InProcess {
     #[cfg_attr(not(test), inline(always))]
-    fn decode_decided(
+    fn decode_decided<const DEFER: bool>(
         &self,
         document: &InForce,
         #[cfg(not(test))] maker: &impl LendsLists,
@@ -2587,7 +2673,7 @@ impl InProcess {
                         }
                         None => first,
                     };
-                    pair::decided_again(
+                    pair::decided_again::<DEFER>(
                         own,
                         &lists,
                         &mut request,
@@ -2626,7 +2712,7 @@ impl DecisionEngine for InProcess {
         } {
             self.told_in_line(&document, held, said);
         }
-        if held.lease.side == Side::Single
+        if matches!(held.lease.side, Side::Single | Side::Prefill)
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {
@@ -2659,8 +2745,9 @@ impl DecisionEngine for InProcess {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> PromptHashes {
-        let size = self.affinity.block_size(model);
-        PromptHashes::under_document(&self.in_force().spec, size, tokens, text, seeds)
+        let in_force = self.in_force();
+        let size = self.affinity.block_size_under(&in_force.spec, model);
+        PromptHashes::under_document(&in_force.spec, size, tokens, text, seeds)
     }
 
     fn faults(&self) -> u64 {
@@ -2718,21 +2805,13 @@ fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
     Some(rows)
 }
 
-const ASKS_ITS_LIST: usize = 3;
-
 #[inline]
-fn resting(members: &PoolMembers, places: usize) -> Option<&PoolRecords> {
-    let workers = &members.workers;
-    if places.saturating_mul(ASKS_ITS_LIST) < workers.len() {
-        return None;
-    }
+fn resting(members: &PoolMembers) -> Option<&PoolRecords> {
     let records = members.records.get()?;
-    if records.fixed().len() != workers.len() {
+    if records.fixed().len() != members.workers.len() {
         return None;
     }
-    records
-        .stands(workers, smg_worker::runtime::published_word())
-        .then_some(records)
+    records.stands().then_some(records)
 }
 
 const FOLDS_ITS_KEY: usize = 4;
@@ -2742,7 +2821,7 @@ fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
     if places.is_empty() {
         return None;
     }
-    let records = resting(members, places.len())?;
+    let records = resting(members)?;
     if places.len() > FOLDS_ITS_KEY {
         if let Some(kept) = records.key_at(places) {
             return Some(kept);

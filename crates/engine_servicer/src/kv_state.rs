@@ -3,18 +3,21 @@
 //! through, and copied in short steps.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{hash_map, BTreeMap},
+    ops::Deref,
     sync::Arc,
 };
 
 use prost::Message;
+use rustc_hash::FxHashMap;
 use smg_grpc_client::common_proto::{self as common, kv_cache_event, KvCacheTier};
 
-use crate::kv_wire::MAIN_ATTENTION_KINDS;
+use crate::kv_wire::{names_main, prefer_positive_window, MAIN_ATTENTION_KINDS};
 
 /// The gateway's `COPIES_CAP` in `crates/worker/src/kv_events/apply.rs`, mirrored so a snapshot
 /// rebuilds the counts the gateway would hold.
 pub const COPIES_CAP: u32 = 8;
+const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
 
 /// The most blocks a snapshot chunk holds, doubled while a rank would get more chunks than it has
 /// sequences to number them.
@@ -79,29 +82,36 @@ struct LiveBlockExtras {
 
 const FLAG_HAS_PARENT: u8 = 1 << 0;
 const FLAG_HAS_CACHE_LEVEL: u8 = 1 << 1;
+const TOKEN_CHUNK_MAX_U32S: usize = 64 * 1024;
+const TOKEN_CHUNK_MAX_BLOCKS: usize = 1_024;
+const MAX_SLAB_STRIDE: usize = 4_096;
+const MAX_STRIDE_POOLS: usize = 8;
+const TOKEN_POOL_EMPTY: u8 = u8::MAX;
+const TOKEN_POOL_OVERFLOW: u8 = u8::MAX - 1;
 
-#[derive(Debug)]
-pub(crate) struct LiveBlock {
+#[derive(Clone, Debug)]
+pub(crate) struct SlotBlock {
     pub hash: i64,
     parent: i64,
     pub order: u64,
-    pub tokens: Box<[u32]>,
     pub tail: Arc<StoredTail>,
-    extras: Option<Box<LiveBlockExtras>>,
+    extras: Option<Arc<LiveBlockExtras>>,
     /// The tier it is live on (a `KvCacheTier` value).
     pub tier: i32,
     /// 0 for the main-attention group and for a publisher without groups, `group_idx + 1` for a
     /// group of another kind.
     pub lane: u32,
     pub block_size: i32,
-    pub wire_len: u32,
     cache_level: i32,
+    token_slot: u32,
+    token_pool: u8,
     flags: u8,
+    copies: u8,
 }
 
-const _: () = assert!(size_of::<LiveBlock>() <= 80);
+const _: () = assert!(size_of::<Option<SlotBlock>>() <= 64);
 
-impl LiveBlock {
+impl SlotBlock {
     #[inline]
     fn parent(&self) -> Option<i64> {
         (self.flags & FLAG_HAS_PARENT != 0).then_some(self.parent)
@@ -111,10 +121,55 @@ impl LiveBlock {
     fn cache_level(&self) -> Option<i32> {
         (self.flags & FLAG_HAS_CACHE_LEVEL != 0).then_some(self.cache_level)
     }
+}
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TokenSlice(Option<Arc<Vec<u32>>>, u32, u32);
+
+impl Deref for TokenSlice {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        let s = self.1 as usize;
+        self.0
+            .as_deref()
+            .map_or(&[], |c| &c[s..s + self.2 as usize])
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LiveBlock {
+    slot: SlotBlock,
+    pub tokens: TokenSlice,
+}
+
+const _: () = assert!(size_of::<LiveBlock>() <= 80);
+
+impl Deref for LiveBlock {
+    type Target = SlotBlock;
+
+    fn deref(&self) -> &SlotBlock {
+        &self.slot
+    }
+}
+
+impl LiveBlock {
     fn entry_len(&self) -> usize {
-        let len = self.wire_len as usize;
-        1 + varint_len(len as u64) + len
+        let itag = |n: i64| 1 + varint_len(n.cast_unsigned());
+        let ltag = |n: usize| 1 + varint_len(n as u64) + n;
+        let mut len = usize::from(self.hash != 0) * itag(self.hash)
+            + usize::from(self.block_size != 0) * itag(i64::from(self.block_size))
+            + self.cache_level().map_or(0, |l| itag(i64::from(l)));
+        if !self.tokens.is_empty() {
+            len += ltag(self.tokens.iter().map(|&t| varint_len(u64::from(t))).sum());
+        }
+        if let Some(ex) = &self.extras {
+            len += ex.lora_id.map_or(0, itag);
+            for k in &ex.extra_keys {
+                len += ltag(k.encoded_len());
+            }
+        }
+        ltag(len)
     }
 }
 
@@ -122,10 +177,120 @@ fn varint_len(value: u64) -> usize {
     ((70 - u64::leading_zeros(value | 1)) / 7) as usize
 }
 
-#[derive(Clone)]
-struct Entry {
-    block: Arc<LiveBlock>,
-    copies: u32,
+fn chunk_mut(slot: &mut Arc<Vec<u32>>, cap: usize) -> &mut Vec<u32> {
+    if Arc::strong_count(slot) > 1 {
+        let mut copy = Vec::with_capacity(cap.max(slot.len()));
+        copy.extend_from_slice(slot);
+        *slot = Arc::new(copy);
+    }
+    Arc::make_mut(slot)
+}
+
+#[derive(Default)]
+struct StridePool {
+    stride: usize,
+    shift: u32,
+    chunks: Vec<Arc<Vec<u32>>>,
+    free: Vec<u32>,
+    live: usize,
+}
+
+#[derive(Default)]
+struct TokenSlab {
+    pools: Vec<StridePool>,
+    overflow: Vec<Option<Arc<Vec<u32>>>>,
+    overflow_free: Vec<u32>,
+}
+
+impl TokenSlab {
+    fn insert(&mut self, tokens: &[u32]) -> (u8, u32) {
+        let len = tokens.len();
+        if len == 0 {
+            return (TOKEN_POOL_EMPTY, 0);
+        }
+        if len <= MAX_SLAB_STRIDE {
+            let idx = self.pools.iter().position(|p| p.stride == len).or_else(|| {
+                let i = if self.pools.len() < MAX_STRIDE_POOLS {
+                    self.pools.push(StridePool::default());
+                    self.pools.len() - 1
+                } else {
+                    self.pools.iter().position(|p| p.live == 0)?
+                };
+                let cap = (TOKEN_CHUNK_MAX_U32S / len).min(TOKEN_CHUNK_MAX_BLOCKS);
+                (self.pools[i].stride, self.pools[i].shift) = (len, cap.ilog2());
+                Some(i)
+            });
+            if let Some(i) = idx {
+                let p = &mut self.pools[i];
+                let cap = (1usize << p.shift) * p.stride;
+                let slot = if let Some(slot) = p.free.pop() {
+                    let s = slot as usize;
+                    let start = (s & ((1usize << p.shift) - 1)) * p.stride;
+                    chunk_mut(&mut p.chunks[s >> p.shift], cap)[start..start + p.stride]
+                        .copy_from_slice(tokens);
+                    slot
+                } else {
+                    if p.chunks.last().is_none_or(|chunk| chunk.len() == cap) {
+                        p.chunks.push(Arc::new(Vec::with_capacity(cap)));
+                    }
+                    let c = p.chunks.len() - 1;
+                    let chunk = chunk_mut(&mut p.chunks[c], cap);
+                    let slot = (c << p.shift) + (chunk.len() / p.stride);
+                    chunk.extend_from_slice(tokens);
+                    u32::try_from(slot).unwrap_or(u32::MAX)
+                };
+                p.live += 1;
+                return (i as u8, slot);
+            }
+        }
+        let slot = self.overflow_free.pop().unwrap_or_else(|| {
+            self.overflow.push(None);
+            u32::try_from(self.overflow.len() - 1).unwrap_or(u32::MAX)
+        });
+        self.overflow[slot as usize] = Some(Arc::new(tokens.to_vec()));
+        (TOKEN_POOL_OVERFLOW, slot)
+    }
+
+    fn snap(&self, block: &SlotBlock, cache: Option<&mut ChunkCache>) -> SnapshotEntry {
+        let (pool, slot) = (block.token_pool, block.token_slot);
+        let tokens = if pool == TOKEN_POOL_OVERFLOW {
+            let c = self.overflow.get(slot as usize).and_then(Option::as_ref);
+            let len = c.map_or(0, |c| u32::try_from(c.len()).unwrap_or(u32::MAX));
+            TokenSlice(c.map(Arc::clone), 0, len)
+        } else if let Some(p) = self.pools.get(pool as usize) {
+            let ci = slot >> p.shift;
+            let start = ((slot as usize) & ((1usize << p.shift) - 1)) * p.stride;
+            let chunk = &p.chunks[ci as usize];
+            let c = cache.map_or(chunk, |m| {
+                m.entry((pool, ci)).or_insert_with(|| Arc::clone(chunk))
+            });
+            TokenSlice(Some(Arc::clone(c)), start as u32, p.stride as u32)
+        } else {
+            TokenSlice::default()
+        };
+        SnapshotEntry {
+            block: Arc::new(LiveBlock {
+                slot: block.clone(),
+                tokens,
+            }),
+            copies: u32::from(block.copies),
+        }
+    }
+
+    fn remove(&mut self, pool: u8, slot: u32) {
+        if pool == TOKEN_POOL_OVERFLOW {
+            self.overflow[slot as usize] = None;
+            self.overflow_free.push(slot);
+        } else if let Some(p) = self.pools.get_mut(pool as usize) {
+            p.live -= 1;
+            if p.live == 0 {
+                p.chunks = Vec::new();
+                p.free = Vec::new();
+            } else {
+                p.free.push(slot);
+            }
+        }
+    }
 }
 
 type BlockKey = (i32, u32, i64);
@@ -134,18 +299,38 @@ const MAIN_LANE: u32 = 0;
 
 #[derive(Default)]
 struct RankBlocks {
-    slots: Vec<Option<Entry>>,
-    index: HashMap<BlockKey, u32>,
+    slots: Vec<Option<SlotBlock>>,
+    index: FxHashMap<BlockKey, u32>,
     free: Vec<u32>,
+    tokens: TokenSlab,
     live: usize,
     copying: Vec<CopyLog>,
 }
+
+type ChunkCache = FxHashMap<(u8, u32), Arc<Vec<u32>>>;
 
 struct CopyLog {
     id: u64,
     next: usize,
     len: usize,
-    saved: HashMap<u32, Option<Entry>>,
+    saved: FxHashMap<u32, Option<SnapshotEntry>>,
+    /// The first version of each `(pool, chunk)` this copy took, reused by its later captures so a
+    /// chunk is copied on write at most once per copy. Sound because only values at the cut are
+    /// captured: their tokens are in every version taken since, and their pools are not reclaimed.
+    chunks: ChunkCache,
+}
+
+/// Call before any change to `slot`, and before the token slot its block names is freed, so a
+/// stepped copy that has not reached it reads its value at the cut.
+fn keep_slot(copying: &mut [CopyLog], slots: &[Option<SlotBlock>], tokens: &TokenSlab, slot: u32) {
+    let at = slot as usize;
+    for log in copying {
+        if (log.next..log.len).contains(&at) && !log.saved.contains_key(&slot) {
+            let b = slots[at].as_ref();
+            log.saved
+                .insert(slot, b.map(|b| tokens.snap(b, Some(&mut log.chunks))));
+        }
+    }
 }
 
 impl RankBlocks {
@@ -157,62 +342,112 @@ impl RankBlocks {
         self.live == 0
     }
 
-    fn get(&self, key: BlockKey) -> Option<&Entry> {
+    fn get(&self, key: BlockKey) -> Option<&SlotBlock> {
         let slot = *self.index.get(&key)?;
         self.slots[slot as usize].as_ref()
-    }
-
-    fn get_mut(&mut self, key: BlockKey) -> Option<&mut Entry> {
-        let slot = *self.index.get(&key)?;
-        self.keep_for_copies(slot);
-        self.slots[slot as usize].as_mut()
-    }
-
-    /// Call before any change to `slot`, so a stepped copy that has not reached it reads its value
-    /// at the cut.
-    fn keep_for_copies(&mut self, slot: u32) {
-        let at = slot as usize;
-        for log in &mut self.copying {
-            if (log.next..log.len).contains(&at) {
-                log.saved
-                    .entry(slot)
-                    .or_insert_with(|| self.slots[at].clone());
-            }
-        }
     }
 
     fn has_copy(&self, id: u64) -> bool {
         self.copying.iter().any(|log| log.id == id)
     }
 
-    fn insert(&mut self, key: BlockKey, entry: Entry) {
-        let slot = match self.free.pop() {
-            Some(slot) => {
-                self.keep_for_copies(slot);
-                self.slots[slot as usize] = Some(entry);
-                slot
+    fn store(&mut self, k: BlockKey, toks: &[u32], f: impl FnOnce() -> SlotBlock) -> Option<bool> {
+        match self.index.entry(k) {
+            hash_map::Entry::Occupied(occupied) => {
+                let slot = *occupied.get();
+                if u32::from(self.slots[slot as usize].as_ref()?.copies) >= COPIES_CAP {
+                    return None;
+                }
+                keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+                self.slots[slot as usize].as_mut()?.copies += 1;
+                Some(false)
             }
-            None => {
-                self.slots.push(Some(entry));
-                u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+            hash_map::Entry::Vacant(vacant) => {
+                let slot = if let Some(s) = self.free.pop() {
+                    keep_slot(&mut self.copying, &self.slots, &self.tokens, s);
+                    s
+                } else {
+                    self.slots.push(None);
+                    u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+                };
+                let mut block = f();
+                (block.token_pool, block.token_slot) = self.tokens.insert(toks);
+                let overflow = block.token_pool == TOKEN_POOL_OVERFLOW;
+                self.slots[slot as usize] = Some(block);
+                vacant.insert(slot);
+                self.live += 1;
+                Some(overflow)
             }
-        };
-        self.index.insert(key, slot);
-        self.live += 1;
+        }
     }
 
-    fn remove(&mut self, key: BlockKey) -> Option<Entry> {
-        let slot = self.index.remove(&key)?;
-        self.keep_for_copies(slot);
-        let entry = self.slots[slot as usize].take();
-        if entry.is_some() {
+    fn remove_copy(&mut self, key: BlockKey) -> bool {
+        let hash_map::Entry::Occupied(occupied) = self.index.entry(key) else {
+            return false;
+        };
+        let slot = *occupied.get();
+        keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+        let Some(block) = self.slots[slot as usize].as_mut() else {
+            return false;
+        };
+        if block.copies > 1 {
+            block.copies -= 1;
+        } else {
+            let (pool, tok) = (block.token_pool, block.token_slot);
+            occupied.remove();
+            self.slots[slot as usize] = None;
+            self.tokens.remove(pool, tok);
             self.free.push(slot);
             self.live -= 1;
         }
-        entry
+        true
     }
 
-    fn iter(&self) -> impl Iterator<Item = &Entry> {
+    fn remove_entry(&mut self, key: BlockKey) -> Option<SlotBlock> {
+        let slot = self.index.remove(&key)?;
+        keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+        let block = self.slots[slot as usize].take()?;
+        self.tokens.remove(block.token_pool, block.token_slot);
+        self.free.push(slot);
+        self.live -= 1;
+        Some(block)
+    }
+
+    fn merge_empty(&mut self, key: BlockKey, copies: u8, f: impl FnOnce() -> SlotBlock) -> u8 {
+        match self.index.entry(key) {
+            hash_map::Entry::Occupied(occupied) => {
+                let slot = *occupied.get();
+                let Some(existing) = self.slots[slot as usize].as_ref() else {
+                    return 0;
+                };
+                let added = (COPIES_CAP as u8)
+                    .saturating_sub(existing.copies)
+                    .min(copies);
+                if added > 0 {
+                    keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+                    if let Some(existing) = self.slots[slot as usize].as_mut() {
+                        existing.copies += added;
+                    }
+                }
+                added
+            }
+            hash_map::Entry::Vacant(vacant) => {
+                let slot = if let Some(s) = self.free.pop() {
+                    keep_slot(&mut self.copying, &self.slots, &self.tokens, s);
+                    s
+                } else {
+                    self.slots.push(None);
+                    u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+                };
+                self.slots[slot as usize] = Some(f());
+                vacant.insert(slot);
+                self.live += 1;
+                copies
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SlotBlock> {
         self.slots.iter().flatten()
     }
 }
@@ -224,7 +459,10 @@ pub(crate) struct StateCounts {
     pub removed_unknown: u64,
     pub capped: u64,
     pub cleared: u64,
+    pub token_overflow: u64,
 }
+
+type SignalGroup = (u32, String, Option<u32>);
 
 /// The engine's live blocks per rank, as the relayed stream describes them.
 #[derive(Default)]
@@ -232,7 +470,9 @@ pub struct LiveState {
     ranks: BTreeMap<Option<i32>, RankBlocks>,
     /// Learned from the stores (which name the kind) for the removals (which do not); kept when a
     /// rank is cleared because the groups describe the model.
-    groups: HashMap<(Option<i32>, u32), bool>,
+    groups: FxHashMap<(Option<i32>, u32), bool>,
+    /// `(main_shown, main_signal_groups)` per rank, mirroring the gateway's `GroupsShown`.
+    rank_signals: FxHashMap<Option<i32>, (bool, Vec<SignalGroup>)>,
     last_tail: Option<Arc<StoredTail>>,
     order: u64,
     blocks: u64,
@@ -262,6 +502,23 @@ impl LiveState {
 
     /// Fold one normalized batch into the state.
     pub fn apply(&mut self, batch: &common::KvEventBatch) {
+        let has_main = batch.events.iter().any(|event| {
+            let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
+                return false;
+            };
+            !stored.blocks.is_empty()
+                && names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
+        });
+        if has_main {
+            let (main_shown, signals) = self.rank_signals.entry(batch.dp_rank).or_default();
+            if !*main_shown {
+                *main_shown = true;
+                if !signals.is_empty() {
+                    let signals = std::mem::take(signals);
+                    self.restart_window_signal(batch.dp_rank, &signals);
+                }
+            }
+        }
         for event in &batch.events {
             match &event.data {
                 Some(kv_cache_event::Data::Stored(stored)) => self.store(batch.dp_rank, stored),
@@ -271,6 +528,58 @@ impl LiveState {
                 Some(kv_cache_event::Data::Cleared(_)) => self.clear_rank(batch.dp_rank),
                 None => {}
             }
+        }
+    }
+
+    fn restart_window_signal(&mut self, rank: Option<i32>, signals: &[SignalGroup]) {
+        for (group, _, _) in signals {
+            self.groups.insert((rank, *group), false);
+        }
+        let Some(blocks) = self.ranks.get_mut(&rank) else {
+            return;
+        };
+        let target = (signals.len() == 1).then_some(&signals[0]);
+        let main_keys: Vec<BlockKey> = blocks
+            .index
+            .keys()
+            .copied()
+            .filter(|&(_, lane, _)| lane == MAIN_LANE)
+            .collect();
+        for key in main_keys {
+            let Some(entry) = blocks.remove_entry(key) else {
+                continue;
+            };
+            self.blocks -= u64::from(entry.copies);
+            let Some((group, kind, window)) = target else {
+                continue;
+            };
+            let dst = (key.0, *group + 1, key.2);
+            let added = blocks.merge_empty(dst, entry.copies, || {
+                let mut tail = (*entry.tail).clone();
+                tail.group_idx = Some(*group);
+                if tail.kv_cache_spec_kind.is_none() {
+                    tail.kv_cache_spec_kind = Some(kind.clone());
+                    tail.kv_cache_spec_sliding_window =
+                        prefer_positive_window(*window, tail.kv_cache_spec_sliding_window);
+                }
+                self.order += 1;
+                SlotBlock {
+                    hash: entry.hash,
+                    parent: entry.parent,
+                    order: self.order,
+                    tail: Arc::new(tail),
+                    extras: None,
+                    tier: entry.tier,
+                    lane: *group + 1,
+                    block_size: entry.block_size,
+                    cache_level: entry.cache_level,
+                    token_slot: 0,
+                    token_pool: TOKEN_POOL_EMPTY,
+                    flags: entry.flags,
+                    copies: entry.copies,
+                }
+            });
+            self.blocks += u64::from(added);
         }
     }
 
@@ -307,7 +616,11 @@ impl LiveState {
     }
 
     fn store(&mut self, rank: Option<i32>, stored: &common::KvBlocksStored) {
-        if stored.blocks.is_empty() {
+        // Match worker Admission::GroupNameless (apply.rs): skip nameless non-main stores.
+        if stored.blocks.is_empty()
+            || (stored.group_idx.is_none()
+                && !names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx))
+        {
             return;
         }
         let tier = tier_key(
@@ -315,19 +628,43 @@ impl LiveState {
             stored.blocks.first().and_then(|block| block.cache_level),
         );
         let lane = self.lane_of(rank, stored.group_idx, stored.kv_cache_spec_kind.as_deref());
+        if let Some(kind) = (lane != MAIN_LANE)
+            .then_some(stored.kv_cache_spec_kind.as_deref())
+            .flatten()
+        {
+            if stored
+                .blocks
+                .iter()
+                .any(|block| !block.token_ids.is_empty())
+            {
+                let (main_shown, signals) = self.rank_signals.entry(rank).or_default();
+                if !*main_shown {
+                    let group = lane - 1;
+                    match signals.iter_mut().find(|(g, _, _)| *g == group) {
+                        Some((_, prev_kind, prev_window)) if prev_kind == kind => {
+                            if prev_window.is_none_or(|size| size == 0) {
+                                *prev_window = prefer_positive_window(
+                                    stored.kv_cache_spec_sliding_window,
+                                    *prev_window,
+                                );
+                            }
+                        }
+                        Some(_) => {}
+                        None => signals.push((
+                            group,
+                            kind.to_owned(),
+                            stored.kv_cache_spec_sliding_window,
+                        )),
+                    }
+                }
+            }
+        }
         let tail = self.tail_for(stored);
         let blocks = self.ranks.entry(rank).or_default();
         let mut parent = stored.parent_block_hash;
         for block in &stored.blocks {
             let key = (tier, lane, block.block_hash);
-            if let Some(entry) = blocks.get_mut(key) {
-                if entry.copies < COPIES_CAP {
-                    entry.copies += 1;
-                    self.blocks += 1;
-                } else {
-                    self.counts.capped += 1;
-                }
-            } else {
+            if let Some(overflow) = blocks.store(key, &block.token_ids, || {
                 self.order += 1;
                 let mut flags = 0u8;
                 if parent.is_some() {
@@ -337,34 +674,33 @@ impl LiveState {
                     flags |= FLAG_HAS_CACHE_LEVEL;
                 }
                 let extras = if block.lora_id.is_some() || !block.extra_keys.is_empty() {
-                    Some(Box::new(LiveBlockExtras {
+                    Some(Arc::new(LiveBlockExtras {
                         lora_id: block.lora_id,
                         extra_keys: block.extra_keys.clone().into_boxed_slice(),
                     }))
                 } else {
                     None
                 };
-                blocks.insert(
-                    key,
-                    Entry {
-                        block: Arc::new(LiveBlock {
-                            hash: block.block_hash,
-                            parent: parent.unwrap_or(0),
-                            order: self.order,
-                            tokens: block.token_ids.clone().into_boxed_slice(),
-                            tail: Arc::clone(&tail),
-                            extras,
-                            tier,
-                            lane,
-                            block_size: block.block_size,
-                            wire_len: u32::try_from(block.encoded_len()).unwrap_or(u32::MAX),
-                            cache_level: block.cache_level.unwrap_or(0),
-                            flags,
-                        }),
-                        copies: 1,
-                    },
-                );
+                SlotBlock {
+                    hash: block.block_hash,
+                    parent: parent.unwrap_or(0),
+                    order: self.order,
+                    tail: Arc::clone(&tail),
+                    extras,
+                    tier,
+                    lane,
+                    block_size: block.block_size,
+                    cache_level: block.cache_level.unwrap_or(0),
+                    token_slot: 0,
+                    token_pool: TOKEN_POOL_EMPTY,
+                    flags,
+                    copies: 1,
+                }
+            }) {
                 self.blocks += 1;
+                self.counts.token_overflow += u64::from(overflow);
+            } else {
+                self.counts.capped += 1;
             }
             self.counts.stored += 1;
             parent = Some(block.block_hash);
@@ -379,16 +715,11 @@ impl LiveState {
             return;
         };
         for &hash in &removed.block_hashes {
-            let key = (tier, lane, hash);
-            let Some(entry) = blocks.get_mut(key) else {
+            if blocks.remove_copy((tier, lane, hash)) {
+                self.blocks -= 1;
+                self.counts.removed += 1;
+            } else {
                 self.counts.removed_unknown += 1;
-                continue;
-            };
-            entry.copies -= 1;
-            self.blocks -= 1;
-            self.counts.removed += 1;
-            if entry.copies == 0 {
-                blocks.remove(key);
             }
         }
     }
@@ -414,6 +745,7 @@ impl LiveState {
             self.detach(rank, blocks);
         }
         self.groups.clear();
+        self.rank_signals.clear();
         self.last_tail = None;
         self.blocks = 0;
     }
@@ -442,7 +774,7 @@ impl LiveState {
         self.ranks
             .get(&rank)
             .and_then(|blocks| blocks.get((tier as i32, MAIN_LANE, hash)))
-            .map_or(0, |entry| entry.copies)
+            .map_or(0, |entry| u32::from(entry.copies))
     }
 
     /// 0 for a main-attention group, whose blocks are on the main lane.
@@ -453,10 +785,52 @@ impl LiveState {
         self.ranks
             .get(&rank)
             .and_then(|blocks| blocks.get((tier as i32, group + 1, hash)))
-            .map_or(0, |entry| entry.copies)
+            .map_or(0, |entry| u32::from(entry.copies))
     }
 
-    /// The live set as it stands: the per-block records shared, nothing copied.
+    fn hybrid_non_main(&self) -> Vec<(Option<i32>, Vec<u32>)> {
+        let mut out: Vec<(Option<i32>, Vec<u32>)> = Vec::new();
+        for (&(rank, group), &main) in &self.groups {
+            if main {
+                continue;
+            }
+            let (rank_main, has_signals) = match self.rank_signals.get(&rank) {
+                Some((main_shown, signals)) => (*main_shown, !*main_shown && !signals.is_empty()),
+                None => (false, false),
+            };
+            if has_signals {
+                continue;
+            }
+            let rank_main = rank_main || self.groups.iter().any(|(&(r, _), &m)| r == rank && m);
+            let hybrid = rank_main
+                || self.ranks.get(&rank).is_some_and(|blocks| {
+                    blocks.iter().any(|entry| {
+                        entry.lane == group + 1 && entry.token_pool == TOKEN_POOL_EMPTY
+                    })
+                });
+            if hybrid {
+                match out.iter_mut().find(|(r, _)| *r == rank) {
+                    Some((_, groups)) => {
+                        if !groups.contains(&group) {
+                            groups.push(group);
+                        }
+                    }
+                    None => out.push((rank, vec![group])),
+                }
+            }
+        }
+        out
+    }
+
+    fn window_signals(&self) -> Vec<(Option<i32>, Vec<SignalGroup>)> {
+        self.rank_signals
+            .iter()
+            .filter(|(_, (main_shown, signals))| !*main_shown && !signals.is_empty())
+            .map(|(&rank, (_, signals))| (rank, signals.clone()))
+            .collect()
+    }
+
+    /// The live set as it stands, with token chunks shared copy-on-write.
     pub fn snapshot(&self) -> Snapshot {
         let ranks = self
             .ranks
@@ -464,22 +838,23 @@ impl LiveState {
             .filter(|(_, blocks)| !blocks.is_empty())
             .map(|(rank, blocks)| {
                 let mut entries = Vec::with_capacity(blocks.len());
-                entries.extend(blocks.iter().map(|entry| SnapshotEntry {
-                    block: Arc::clone(&entry.block),
-                    copies: entry.copies,
-                }));
+                entries.extend(blocks.iter().map(|entry| blocks.tokens.snap(entry, None)));
                 (*rank, entries)
             })
             .collect();
         Snapshot {
             ranks,
             blocks: self.blocks,
+            hybrid_non_main: self.hybrid_non_main(),
+            window_signals: self.window_signals(),
         }
     }
 
     pub(crate) fn begin_snapshot(&mut self) -> SnapshotCopy {
         self.copy_id += 1;
         let id = self.copy_id;
+        let hybrid_non_main = self.hybrid_non_main();
+        let window_signals = self.window_signals();
         let mut ranks = Vec::new();
         for (rank, blocks) in &mut self.ranks {
             if blocks.is_empty() {
@@ -489,7 +864,8 @@ impl LiveState {
                 id,
                 next: 0,
                 len: blocks.slots.len(),
-                saved: HashMap::new(),
+                saved: FxHashMap::default(),
+                chunks: ChunkCache::default(),
             });
             ranks.push((*rank, Vec::with_capacity(blocks.len())));
         }
@@ -498,6 +874,8 @@ impl LiveState {
             ranks,
             at: 0,
             blocks: self.blocks,
+            hybrid_non_main,
+            window_signals,
         }
     }
 
@@ -528,10 +906,11 @@ impl LiveState {
                     .find(|(detached, blocks)| *detached == rank && blocks.has_copy(copy.id))
                     .map(|(_, blocks)| blocks)
             };
-            let Some(RankBlocks { slots, copying, .. }) = blocks else {
+            let Some(blocks) = blocks else {
                 copy.at += 1;
                 continue;
             };
+            let (slots, copying, tokens) = (&blocks.slots, &mut blocks.copying, &blocks.tokens);
             let Some(index) = copying.iter().position(|log| log.id == copy.id) else {
                 copy.at += 1;
                 continue;
@@ -546,13 +925,10 @@ impl LiveState {
                 };
                 let entry = match saved {
                     Some(at_cut) => at_cut,
-                    None => slot.clone(),
+                    None => slot.as_ref().map(|b| tokens.snap(b, Some(&mut log.chunks))),
                 };
                 if let Some(entry) = entry {
-                    out.push(SnapshotEntry {
-                        block: entry.block,
-                        copies: entry.copies,
-                    });
+                    out.push(entry);
                 }
             }
             budget -= end - log.next;
@@ -618,6 +994,8 @@ pub(crate) struct SnapshotCopy {
     ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     at: usize,
     blocks: u64,
+    hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
+    window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
 impl SnapshotCopy {
@@ -629,6 +1007,8 @@ impl SnapshotCopy {
                 .filter(|(_, entries)| !entries.is_empty())
                 .collect(),
             blocks: self.blocks,
+            hybrid_non_main: self.hybrid_non_main,
+            window_signals: self.window_signals,
         }
     }
 }
@@ -642,6 +1022,8 @@ pub(crate) struct SnapshotEntry {
 pub struct Snapshot {
     pub(crate) ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     pub(crate) blocks: u64,
+    pub(crate) hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
+    pub(crate) window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
 impl Snapshot {
@@ -663,6 +1045,8 @@ pub struct SnapshotChunks {
     ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)>,
     cuts: Vec<(usize, usize, usize)>,
     stamps: Vec<(Option<i32>, u64, u64)>,
+    hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
+    window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
     count: u32,
     next: u32,
     timestamp: f64,
@@ -670,10 +1054,12 @@ pub struct SnapshotChunks {
 }
 
 impl SnapshotChunks {
-    /// `timestamp` is read by the gateway as the publish time; an empty state is one chunk, the
-    /// clear, stamped with the first cut and carrying its rank.
+    /// `timestamp` is read by the gateway as the publish time; chunk 0 carries the clear, blockless
+    /// ranks in `cuts` get chunks, or one rankless clear at 0 if both are empty.
     pub fn new(snapshot: Snapshot, cuts: &BTreeMap<Option<i32>, RankCut>, timestamp: f64) -> Self {
         let blocks = snapshot.blocks;
+        let hybrid_non_main = snapshot.hybrid_non_main;
+        let window_signals = snapshot.window_signals;
         let mut ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)> = snapshot
             .ranks
             .into_iter()
@@ -693,15 +1079,26 @@ impl SnapshotChunks {
             .map(|(_, units)| units.len())
             .max()
             .unwrap_or(0);
-        let largest_bytes = ranks
+        let mut lens = Vec::with_capacity(ranks.len());
+        for (_, units) in &ranks {
+            let (mut row, mut last) = (Vec::with_capacity(units.len()), 0u32);
+            for (i, u) in units.iter().enumerate() {
+                if i == 0 || !Arc::ptr_eq(&units[i - 1], u) {
+                    last = u32::try_from(u.entry_len()).unwrap_or(u32::MAX);
+                }
+                row.push(last);
+            }
+            lens.push(row);
+        }
+        let largest_bytes = lens
             .iter()
-            .map(|(_, units)| units.iter().map(|unit| unit.entry_len()).sum::<usize>())
+            .map(|units| units.iter().map(|&n| n as usize).sum::<usize>())
             .max()
             .unwrap_or(0);
         // Every rank came from at least one relayed batch, so one chunk per rank always fits under
         // its `through + 1`.
         let (mut chunk_blocks, mut chunk_bytes) = (CHUNK_BLOCKS, CHUNK_BYTES);
-        let mut chunks = cut_chunks(&ranks, chunk_blocks, chunk_bytes);
+        let mut chunks = cut_chunks(&lens, chunk_blocks, chunk_bytes);
         let too_many = |chunks: &[(usize, usize, usize)]| {
             chunks_per_rank(ranks.len(), chunks)
                 .iter()
@@ -713,7 +1110,7 @@ impl SnapshotChunks {
         while too_many(&chunks) && (chunk_blocks < largest_units || chunk_bytes < largest_bytes) {
             chunk_blocks = chunk_blocks.saturating_mul(2);
             chunk_bytes = chunk_bytes.saturating_mul(2);
-            chunks = cut_chunks(&ranks, chunk_blocks, chunk_bytes);
+            chunks = cut_chunks(&lens, chunk_blocks, chunk_bytes);
         }
         let per_rank = chunks_per_rank(ranks.len(), &chunks);
         let mut seen = vec![0u64; ranks.len()];
@@ -730,18 +1127,25 @@ impl SnapshotChunks {
                 (rank, stamp, cut.unknown_before)
             })
             .collect();
+        for (&rank, &cut) in cuts {
+            if !ranks
+                .iter()
+                .enumerate()
+                .any(|(index, (present, _))| *present == rank && per_rank[index] > 0)
+            {
+                stamps.push((rank, cut.through, cut.unknown_before));
+            }
+        }
         if stamps.is_empty() {
-            let (rank, first) = match cuts.iter().next() {
-                Some((rank, cut)) => (*rank, *cut),
-                None => (None, RankCut::default()),
-            };
-            stamps.push((rank, first.through, first.unknown_before));
+            stamps.push((None, 0, 0));
         }
         let count = u32::try_from(stamps.len()).unwrap_or(u32::MAX);
         Self {
             ranks,
             cuts: chunks,
             stamps,
+            hybrid_non_main,
+            window_signals,
             count,
             next: 0,
             timestamp,
@@ -761,7 +1165,9 @@ impl SnapshotChunks {
             .iter()
             .map(|(rank, _)| (*rank, cut))
             .collect();
-        cuts.entry(None).or_insert(cut);
+        if cuts.is_empty() {
+            cuts.insert(None, cut);
+        }
         Self::new(snapshot, &cuts, timestamp)
     }
 
@@ -796,7 +1202,23 @@ impl SnapshotChunks {
             });
         }
         if let Some(&(rank_index, start, end)) = self.cuts.get(index as usize) {
-            stored_events(&self.ranks[rank_index].1[start..end], &mut events);
+            let rank = self.ranks[rank_index].0;
+            let hybrid_non_main = self
+                .hybrid_non_main
+                .iter()
+                .find(|(r, _)| *r == rank)
+                .map_or(&[][..], |(_, groups)| groups.as_slice());
+            let signals = self
+                .window_signals
+                .iter()
+                .find(|(r, _)| *r == rank)
+                .map_or(&[][..], |(_, signals)| signals.as_slice());
+            stored_events(
+                &self.ranks[rank_index].1[start..end],
+                hybrid_non_main,
+                signals,
+                &mut events,
+            );
         }
         Some(common::KvEventBatch {
             sequence_number,
@@ -831,15 +1253,15 @@ impl Iterator for SnapshotChunks {
 }
 
 fn cut_chunks(
-    ranks: &[(Option<i32>, Vec<Arc<LiveBlock>>)],
+    ranks: &[Vec<u32>],
     chunk_blocks: usize,
     chunk_bytes: usize,
 ) -> Vec<(usize, usize, usize)> {
     let mut cuts = Vec::new();
-    for (rank_index, (_, units)) in ranks.iter().enumerate() {
+    for (rank_index, units) in ranks.iter().enumerate() {
         let (mut start, mut bytes) = (0, 0usize);
         for (at, unit) in units.iter().enumerate() {
-            let entry = unit.entry_len();
+            let entry = *unit as usize;
             if at > start && (at - start >= chunk_blocks || bytes + entry > chunk_bytes) {
                 cuts.push((rank_index, start, at));
                 start = at;
@@ -865,7 +1287,7 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
     grouped.sort_unstable_by_key(|entry| entry.block.order);
     // Prepending in reverse preserves ascending `entries` order.
     assert!(entries.len() < NO_NEXT as usize);
-    let mut head: HashMap<i64, u32> = HashMap::with_capacity(entries.len());
+    let mut head = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
     let mut next: Vec<u32> = vec![NO_NEXT; entries.len()];
     for index in (0..entries.len()).rev() {
         let idx = index as u32;
@@ -953,7 +1375,12 @@ fn is_copy(units: &[Arc<LiveBlock>], at: usize) -> bool {
 }
 
 /// Each extra copy of a block is its own single-block event so the gateway counts it.
-fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent>) {
+fn stored_events(
+    units: &[Arc<LiveBlock>],
+    hybrid_non_main: &[u32],
+    window_signals: &[SignalGroup],
+    events: &mut Vec<common::KvCacheEvent>,
+) {
     let mut start = 0;
     while start < units.len() {
         let mut end = start + 1;
@@ -962,18 +1389,59 @@ fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent
                 && !is_copy(units, end)
                 && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
+                && units[end].lane == units[end - 1].lane
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
             {
                 end += 1;
             }
         }
-        events.push(stored_event(&units[start..end]));
+        events.push(stored_event(
+            &units[start..end],
+            hybrid_non_main,
+            window_signals,
+        ));
         start = end;
     }
 }
 
-fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
+fn stored_event(
+    run: &[Arc<LiveBlock>],
+    hybrid_non_main: &[u32],
+    window_signals: &[SignalGroup],
+) -> common::KvCacheEvent {
     let tail = &run[0].tail;
+    let strip_group = run[0].lane == MAIN_LANE
+        && tail.kv_cache_spec_kind.is_none()
+        && tail
+            .group_idx
+            .is_some_and(|group| hybrid_non_main.contains(&group));
+    let signal = (!strip_group
+        && run[0].lane == MAIN_LANE
+        && tail.kv_cache_spec_kind.is_none()
+        && run.iter().all(|block| !block.tokens.is_empty()))
+    .then(|| {
+        tail.group_idx
+            .and_then(|group| window_signals.iter().find(|(g, _, _)| *g == group))
+            .or(match window_signals {
+                [sole] => Some(sole),
+                _ => None,
+            })
+    })
+    .flatten();
+    let group_idx = if strip_group {
+        None
+    } else if let Some((group, _, _)) = signal {
+        Some(*group)
+    } else {
+        tail.group_idx
+    };
+    let kv_cache_spec_kind = signal
+        .map(|(_, kind, _)| kind.clone())
+        .or_else(|| tail.kv_cache_spec_kind.clone());
+    let kv_cache_spec_sliding_window = match signal {
+        Some((_, _, window)) => prefer_positive_window(*window, tail.kv_cache_spec_sliding_window),
+        None => tail.kv_cache_spec_sliding_window,
+    };
     common::KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
@@ -995,15 +1463,18 @@ fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
             parent_block_hash: run[0].parent(),
             tier: tail.tier,
             medium: tail.medium.clone(),
-            group_idx: tail.group_idx,
-            kv_cache_spec_kind: tail.kv_cache_spec_kind.clone(),
-            kv_cache_spec_sliding_window: tail.kv_cache_spec_sliding_window,
+            group_idx,
+            kv_cache_spec_kind,
+            kv_cache_spec_sliding_window,
             locality: tail.locality,
             ownership: tail.ownership.clone(),
             session_id: tail.session_id.clone(),
             lora_name: tail.lora_name.clone(),
             cache_salt: tail.cache_salt.clone(),
             group_mask: tail.group_mask,
+            block_hashes: Vec::new(),
+            content_hashes: Vec::new(),
+            block_size: 0,
         })),
     }
 }

@@ -187,6 +187,18 @@ impl PolicySpec {
             Some(rule) => {
                 let name = binding.sessions.get_or_insert_with(|| format!("rule_{at}"));
                 self.sessions.insert(name.clone(), rule);
+                if self.view.routing_key.is_none() {
+                    let header = self
+                        .view
+                        .headers
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| MANUAL_SESSION_HEADER.to_owned());
+                    self.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+                        header: Some(header),
+                        ..KeySourceSpec::default()
+                    }]));
+                }
             }
             None => {
                 if let Some(name) = binding.sessions.take() {
@@ -214,6 +226,10 @@ pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
 
 pub(super) fn spec_with_rule(binding: &str, rule: &str) -> PolicySpec {
     let mut document = spec_with_binding(&format!(r#"{{{binding},"sessions":"sticky"}}"#));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".into()),
+        ..KeySourceSpec::default()
+    }]));
     document.set_rule(
         0,
         Some(serde_json::from_str(rule).expect("a well-formed rule")),
@@ -1181,7 +1197,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
           "apiVersion": "smg.policy/v1",
           "generation": 7,
           "tenants": { "acme": {} },
-          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128 },
+          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128, "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "index": { "*": { "kind": "hash", "ttl_s": 180, "max_size": 67108864, "sweep_s": 120 } },
           "profiles": {
             "cache_aware": {
@@ -1203,7 +1219,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             "spare": { "filter": ["not-overloaded"], "pick": "random" }
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
+          "sessions": { "sticky": { "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
           "bindings": [
             { "match": { "model": "pd/*", "tenant": "acme", "priority": { "max": -1 },
                          "header": { "name": "x-tenant-tier", "values": ["gold"] },
@@ -1615,4 +1631,19 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         let (_, _, applies_first) = build(forms).reads_for("m", Phase::Single);
         assert!(!applies_first, "a stock stage says no line: {forms:?}");
     }
+}
+
+#[test]
+fn a_threshold_load_limit_uses_the_default_reopen_percent() {
+    let limit = AdmissionLoadLimit::for_threshold("load.active_kv_permille", 800.0);
+    assert_eq!(limit.reopen_at_percent.to_bits(), 90.0_f64.to_bits());
+    assert_eq!(limit.headroom_percent.to_bits(), 0.0_f64.to_bits());
+    let serialized = serde_json::to_value(&limit).expect("a load limit serializes");
+    assert_eq!(
+        serialized,
+        serde_json::json!({ "limit": 800.0, "metrics": [{ "name": "load.active_kv_permille" }] })
+    );
+    let round_tripped: AdmissionLoadLimit =
+        serde_json::from_value(serialized).expect("a load limit deserializes");
+    assert_eq!(round_tripped, limit);
 }

@@ -4,7 +4,7 @@
 use std::{
     cell::Cell,
     io::Write as _,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
         atomic::{
@@ -19,7 +19,9 @@ use std::{
 use smg_worker::{
     identity::basic::{RequestCompletionSink, Worker},
     load::state::{one_rank_load_reqs_only, LoadCursor, LoadSnapshot},
-    test_support::{counting_url_reads, ready_worker, WorkerMonitor, WorkerRegistry},
+    test_support::{
+        counting_url_reads, ready_worker, without_runtime_state, WorkerMonitor, WorkerRegistry,
+    },
     worker::WorkerStatus,
 };
 
@@ -877,7 +879,7 @@ fn a_restate_panic_leaves_the_published_deadline_in_place() {
     look::at_the_look(|| {});
     assert_eq!(
         refreshed.ok(),
-        Some(false),
+        Some((false, 0)),
         "refresh must not retry before the published deadline"
     );
 }
@@ -958,6 +960,78 @@ fn two_panicking_outgoing_workers_from_one_list_do_not_abort() {
     let kept = f.admitted.kept.lock();
     assert!(kept.workers.get(&(id1, 0)).expect("id1").holds(&new1));
     assert!(kept.workers.get(&(id2, 0)).expect("id2").holds(&new2));
+}
+
+type RebindStep = Box<dyn FnOnce(&Arc<dyn Worker>)>;
+
+thread_local! {
+    static REBIND_STEP: std::cell::RefCell<Option<RebindStep>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<dyn Worker>) {
+    if let Some(step) = REBIND_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(worker);
+    }
+}
+
+#[test]
+fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
+    let mut admitted = Admitted::new(2);
+    for (at, name) in ["plain", "other"].into_iter().enumerate() {
+        let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
+    }
+    let plain = admitted.load_limits(0, MODEL).expect("plain admission");
+    let other = admitted.load_limits(1, "model-b").expect("other admission");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let url = "http://rebind-panic:8000";
+    let w_old = without_runtime_state(ready_worker(url, MODEL));
+    let w_new = ready_worker(url, MODEL);
+    let id = worker_id(&*w_old);
+
+    let list_b_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+    admitted.staffed(&other, 0, (&list_b_new, &[id], None), None, &clock, now);
+    let list_a_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    admitted.staffed(&plain, 0, (&list_a_old, &[id], None), None, &clock, now);
+    let list_b_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    admitted.staffed(&other, 0, (&list_b_old, &[id], None), None, &clock, now);
+
+    // Drop `plain` and old `other` lists while `w_new` still stands in `other` and `w_old` stays alive.
+    drop((list_a_old, list_b_old));
+    REBIND_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
+    });
+    let (_deferred, faults) = admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        faults, 1,
+        "sweep must isolate and count a panicking restoration rebind"
+    );
+
+    // A subsequent sweep after `other` also clears cannot see the already-drained `plain` member.
+    drop(list_b_new);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = super::load_panics::on_worker_load(move |_| {
+        reads_cb.fetch_add(1, SeqCst);
+    });
+    let _ = admitted.recheck_unobservable_in_flight(&plain);
+    assert_eq!(
+        reads.load(SeqCst),
+        0,
+        "departed unobservable worker must be unindexed even when rebind_held panics"
+    );
+    assert!(
+        !admitted
+            .kept
+            .lock()
+            .unobservable
+            .contains_key(&plain.number()),
+        "departed room must not retain stale entries in Kept::unobservable"
+    );
+    drop(w_old);
 }
 
 #[test]

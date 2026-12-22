@@ -27,7 +27,7 @@ use tonic::service::Routes;
 use crate::{
     engine_link::EngineLink,
     health_probe,
-    kv_events::{self, record_with_queue, RankLoads},
+    kv_events::{self, record_with_queue, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     proto_json,
     servicer::{self, Shared, WireState},
@@ -226,10 +226,10 @@ impl RankLoads for State {
     fn rank_load_with_status(
         &self,
         dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, Sample)> {
         let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            record_with_queue(&load, load.num_waiting_uncached_tokens, reported),
             reported,
         ))
     }
@@ -247,7 +247,7 @@ pub(super) struct State {
     pub(super) prepared: std::sync::OnceLock<Arc<ManagedNativeRuntime>>,
     pub(super) managed_config: Option<ManagedConfig>,
     pub(super) model: SglangModelInfo,
-    rank_windows: std::sync::OnceLock<Vec<i32>>,
+    rank_windows: std::sync::OnceLock<std::collections::BTreeMap<i32, i32>>,
     loras: lora::PreloadedLoras,
     pub(super) shared: Shared,
     pub(super) encode: Option<Arc<dyn SglangEncodeDispatcher>>,
@@ -263,7 +263,7 @@ impl State {
     fn rank_window(&self, rank: i32) -> i32 {
         self.rank_windows
             .get()
-            .and_then(|windows| windows.get(rank as usize))
+            .and_then(|windows| windows.get(&rank))
             .copied()
             .unwrap_or(0)
     }
@@ -366,6 +366,7 @@ impl SglangServicerServer {
                 matches_string_stops: false,
                 // Native SGLang stage timing is emitted by its processor.
                 processes_media: false,
+                reports_cache_hits: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;

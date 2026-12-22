@@ -1,8 +1,6 @@
 # One worker may carry one request. Cancelling a placed stream frees the
 # worker and its gateway lease so a waiting request runs right away.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin

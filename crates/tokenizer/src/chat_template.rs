@@ -9,7 +9,7 @@ use std::{
     fs, io, iter,
     ops::Range,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, PoisonError,
     },
 };
@@ -30,7 +30,7 @@ use minijinja::{
     },
     syntax::SyntaxConfig,
     value::{Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
-    Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
+    AutoEscape, Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
 };
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -1107,24 +1107,31 @@ pub struct PreparedTools {
 
 impl PreparedTools {
     /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-    /// JSON length) capping list texts and all owned option keys (reserving `8 B`
-    /// per tool slot for tool keys); top-level tool texts sit outside the cap.
+    /// JSON length) capping list/nested texts and all owned option keys (reserving
+    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
     /// Converts `tools` into prepared sequence and map values. One lazily sized
-    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list
-    /// texts plus all owned option keys, reserving `8 B` per tool slot so top-level
-    /// tool texts (outside the cap) keep standard keys.
+    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
+    /// shallow (depth <= 2) map texts plus all owned option keys, reserving `8 B`
+    /// per tool slot so top-level tool texts (outside the cap) keep standard keys.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
-            limit: OnceLock::new(),
+            limit: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
+            sizing: Mutex::new(()),
         });
         let items = budget
             .tools
             .iter()
-            .map(|tool| prepared_json_value(tool, Some(&budget)))
+            .map(|tool| {
+                ToolValueBuilder {
+                    budget: &budget,
+                    map_slots: MAX_CACHED_MAPS_PER_TOOL,
+                }
+                .build(tool, 0)
+            })
             .collect();
         let value = Value::from_object(PreparedToolList {
             items,
@@ -1139,7 +1146,7 @@ impl PreparedTools {
 
     /// How many `tojson` texts each top-level tool map keeps.
     #[cfg(test)]
-    fn kept_tojson_texts(&self) -> Vec<usize> {
+    pub(crate) fn kept_tojson_texts(&self) -> Vec<usize> {
         self.value
             .try_iter()
             .into_iter()
@@ -1190,18 +1197,25 @@ impl PreparedTools {
 }
 
 /// Per-slot byte headroom reserved inside [`TojsonBudget`] for top-level tool
-/// option keys so whole-list texts cannot starve standard tool indents.
+/// option keys so added list/nested texts cannot starve standard tool indents.
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
+/// High bit of [`TojsonBudget::limit`] marking exact `compact_json_len` sizing.
+const EXACT_LIMIT_BIT: usize = 1usize << (usize::BITS - 1);
+const LIMIT_VALUE_MASK: usize = !EXACT_LIMIT_BIT;
+
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
-/// cold store that reserves against it so construction pays no pass.
+/// charge via `min_json_len` and upgraded to exact `compact_json_len` on overflow.
 struct TojsonBudget {
     tools: Vec<JsonValue>,
-    /// Lazy byte cap: `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len(&self.tools)`.
-    limit: OnceLock<usize>,
-    /// Capped bytes reserved by list texts and every entry's owned option keys
-    /// (never exceeds `limit`); top-level tool texts sit outside this cap.
+    /// Monotone lazy cap: `0` unsized, else `KEPT_TOJSON_TEXTS_PER_TOOL * min_json_len`
+    /// upgraded once to `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len | EXACT_LIMIT_BIT`.
+    limit: AtomicUsize,
+    /// Capped bytes reserved by list/nested texts and every entry's owned option
+    /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
     used: AtomicUsize,
+    /// Serializes one-time lower-bound and exact sizing in separate critical sections.
+    sizing: Mutex<()>,
 }
 
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
@@ -1209,12 +1223,54 @@ struct TojsonBudget {
 enum CacheKind {
     /// Whole tool list (`tools | tojson`): reserves text plus keys within unreserved budget.
     List,
-    /// Top-level tool (`tools[i]`): reserves owned option keys against full `limit`;
-    /// rendered text stays kept as on `main` (up to `KEPT_TOJSON_TEXTS_PER_TOOL` sets).
+    /// Top-level tool (`depth == 0`): reserves owned option keys against full `limit`;
+    /// rendered text stays kept up to `KEPT_TOJSON_TEXTS_PER_TOOL` argument sets.
     Tool,
+    /// Shallow nested map (`depth 1..=2`): reserves text plus keys within unreserved budget.
+    Nested,
 }
 
 impl TojsonBudget {
+    #[cold]
+    #[inline(never)]
+    fn ensure_min_limit(&self) -> (usize, bool) {
+        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.limit.load(Ordering::Acquire);
+        if cur != 0 {
+            return (cur & LIMIT_VALUE_MASK, (cur & EXACT_LIMIT_BIT) != 0);
+        }
+        #[cfg(test)]
+        MIN_SIZE_CALLS.with(|c| c.set(c.get() + 1));
+        let min_lim = min_json_len(&self.tools)
+            .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
+            .min(LIMIT_VALUE_MASK);
+        self.limit.store(min_lim, Ordering::Release);
+        (min_lim, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
+        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.limit.load(Ordering::Acquire);
+        if (cur & EXACT_LIMIT_BIT) != 0 {
+            return cur & LIMIT_VALUE_MASK;
+        }
+        let len = compact_list_len
+            .filter(|_| !self.tools.iter().any(has_float))
+            .unwrap_or_else(|| {
+                #[cfg(test)]
+                BUDGET_SIZE_CALLS.with(|c| c.set(c.get() + 1));
+                compact_json_len(&self.tools)
+            });
+        let exact = len
+            .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
+            .min(LIMIT_VALUE_MASK)
+            .max(cur & LIMIT_VALUE_MASK);
+        self.limit.store(exact | EXACT_LIMIT_BIT, Ordering::Release);
+        exact
+    }
+
     fn try_charge(
         &self,
         kind: CacheKind,
@@ -1224,42 +1280,95 @@ impl TojsonBudget {
     ) -> bool {
         let Some(charge) = (match kind {
             CacheKind::Tool => Some(key_bytes),
-            CacheKind::List => text_bytes.checked_add(key_bytes),
+            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
         }) else {
             return false;
         };
         if charge == 0 {
             return true;
         }
-        let limit = *self.limit.get_or_init(|| {
-            let len = compact_list_len
-                .filter(|_| !self.tools.iter().any(has_float))
-                .unwrap_or_else(|| {
-                    #[cfg(test)]
-                    BUDGET_SIZE_CALLS.with(|c| c.set(c.get() + 1));
-                    compact_json_len(&self.tools)
-                });
-            len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
-        });
-        let cap = match kind {
-            CacheKind::Tool => limit,
-            CacheKind::List => limit.saturating_sub(
-                self.tools
-                    .len()
-                    .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
-            ),
+        let reserve = match kind {
+            CacheKind::Tool => 0,
+            CacheKind::List | CacheKind::Nested => self
+                .tools
+                .len()
+                .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
         };
+        let raw = self.limit.load(Ordering::Acquire);
+        let mut exact_checked = (raw & EXACT_LIMIT_BIT) != 0;
+        let mut limit = if compact_list_len.is_some() && !exact_checked {
+            exact_checked = true;
+            self.ensure_exact_limit(compact_list_len)
+        } else if raw != 0 {
+            raw & LIMIT_VALUE_MASK
+        } else {
+            let (lim, exact) = self.ensure_min_limit();
+            exact_checked = exact;
+            lim
+        };
+        let mut cap = limit.saturating_sub(reserve);
         let mut cur = self.used.load(Ordering::Relaxed);
-        while let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
+        loop {
+            if let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => {
+                        cur = actual;
+                        continue;
+                    }
+                }
             }
+            if exact_checked {
+                return false;
+            }
+            limit = self.ensure_exact_limit(compact_list_len);
+            cap = limit.saturating_sub(reserve);
+            exact_checked = true;
         }
-        false
+    }
+
+    #[cfg(test)]
+    fn exact_limit_opt(&self) -> Option<usize> {
+        let raw = self.limit.load(Ordering::Acquire);
+        ((raw & EXACT_LIMIT_BIT) != 0).then_some(raw & LIMIT_VALUE_MASK)
+    }
+}
+
+/// Sound O(nodes) lower bound on compact JSON byte length (no formatting or
+/// string scanning): every container, key, and scalar contributes at most its
+/// exact compact byte count, so `min_json_len(tools) <= compact_json_len(tools)`.
+fn min_json_len(tools: &[JsonValue]) -> usize {
+    let items: usize = tools.iter().map(min_json_len_value).sum();
+    2usize
+        .saturating_add(tools.len().saturating_sub(1))
+        .saturating_add(items)
+}
+
+fn min_json_len_value(value: &JsonValue) -> usize {
+    match value {
+        JsonValue::Null | JsonValue::Bool(true) => 4,
+        JsonValue::Bool(false) => 5,
+        JsonValue::Number(_) => 1,
+        JsonValue::String(s) => s.len().saturating_add(2),
+        JsonValue::Array(items) => 2usize
+            .saturating_add(items.len().saturating_sub(1))
+            .saturating_add(items.iter().map(min_json_len_value).sum::<usize>()),
+        JsonValue::Object(map) => 2usize
+            .saturating_add(map.len().saturating_sub(1))
+            .saturating_add(
+                map.iter()
+                    .map(|(k, v)| {
+                        k.len()
+                            .saturating_add(3)
+                            .saturating_add(min_json_len_value(v))
+                    })
+                    .sum::<usize>(),
+            ),
     }
 }
 
@@ -1284,10 +1393,12 @@ fn has_float(value: &JsonValue) -> bool {
 }
 
 /// Per-node `tojson` text cache sharing one lazily sized byte budget.
+/// Nested nodes stay dormant on the first use (`seen` fits in tail padding).
 struct TojsonCache {
     texts: Mutex<Vec<(TojsonArgs, Value)>>,
     budget: Arc<TojsonBudget>,
     kind: CacheKind,
+    seen: AtomicBool,
 }
 
 /// Compact JSON byte length of `tools`, matching the gateway's `serialized_len`.
@@ -1310,7 +1421,14 @@ fn compact_json_len(tools: &[JsonValue]) -> usize {
 #[cfg(test)]
 thread_local! {
     static TOJSON_STORE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOJSON_HIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BUDGET_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MIN_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn tojson_hit_calls() -> usize {
+    TOJSON_HIT_CALLS.with(std::cell::Cell::get)
 }
 
 /// Whole prepared tool sequence, caching `tojson` texts for `tools | tojson`.
@@ -1347,6 +1465,14 @@ impl Object for PreparedToolList {
 /// `minijinja`'s hashed `IndexMap` so lookups stay O(1) on wide schemas.
 const LINEAR_MAP_MAX: usize = 24;
 
+/// Maximum depth inside a tool (`0` = tool, `1` = `function`, `2` = `parameters`)
+/// eligible for a per-map `tojson` text cache.
+const MAX_CACHED_MAP_DEPTH: u8 = 2;
+
+/// Maximum number of per-map `tojson` caches allocated for one tool so hostile
+/// schemas with many shallow sibling objects keep bounded metadata.
+const MAX_CACHED_MAPS_PER_TOOL: usize = 4;
+
 /// Storage for a [`PreparedMap`]: small schemas scan linearly without SipHash,
 /// while wider schemas keep `minijinja`'s insertion-ordered hashed map.
 enum PreparedMapInner {
@@ -1355,10 +1481,10 @@ enum PreparedMapInner {
 }
 
 /// Insertion-ordered map for prepared tool schemas with an optional per-map
-/// `tojson` text cache on top-level tool objects.
+/// `tojson` text cache on shallow tool nodes (`depth <= MAX_CACHED_MAP_DEPTH`).
 struct PreparedMap {
     inner: PreparedMapInner,
-    /// Cached `tojson` texts for top-level tool maps (`None` on nested maps).
+    /// Cached `tojson` texts for shallow tool maps (`depth <= MAX_CACHED_MAP_DEPTH`).
     cache: Option<TojsonCache>,
 }
 
@@ -1371,32 +1497,50 @@ impl Serialize for PreparedMapInner {
     }
 }
 
-fn prepared_json_value(json: &JsonValue, top_level_budget: Option<&Arc<TojsonBudget>>) -> Value {
-    match json {
-        JsonValue::Array(items) => Value::from_object(
-            items
-                .iter()
-                .map(|item| prepared_json_value(item, None))
-                .collect::<Vec<_>>(),
-        ),
-        JsonValue::Object(map) => {
-            let cache = top_level_budget.map(|budget| TojsonCache::new(budget, CacheKind::Tool));
-            let inner = if map.len() > LINEAR_MAP_MAX {
-                let hashed = Value::from_serialize(json);
-                if cache.is_none() {
-                    return hashed;
+/// Per-tool conversion state holding the shared budget and shallow cache slots.
+struct ToolValueBuilder<'a> {
+    budget: &'a Arc<TojsonBudget>,
+    map_slots: usize,
+}
+
+impl ToolValueBuilder<'_> {
+    fn build(&mut self, json: &JsonValue, depth: u8) -> Value {
+        let next_depth = depth.saturating_add(1);
+        match json {
+            JsonValue::Array(items) => Value::from_object(
+                items
+                    .iter()
+                    .map(|item| self.build(item, next_depth))
+                    .collect::<Vec<_>>(),
+            ),
+            JsonValue::Object(map) => {
+                // Wide nested maps stay unwrapped hashed maps (0 extra alloc).
+                if map.len() > LINEAR_MAP_MAX && depth > 0 {
+                    return Value::from_serialize(json);
                 }
-                PreparedMapInner::Hashed(hashed)
-            } else {
-                PreparedMapInner::Linear(
-                    map.iter()
-                        .map(|(key, val)| (key.as_str().into(), prepared_json_value(val, None)))
-                        .collect(),
-                )
-            };
-            Value::from_object(PreparedMap { inner, cache })
+                // Reserve shallow cache slot before recursing so parents precede children.
+                let cache = (depth <= MAX_CACHED_MAP_DEPTH && self.map_slots > 0).then(|| {
+                    self.map_slots -= 1;
+                    let kind = if depth == 0 {
+                        CacheKind::Tool
+                    } else {
+                        CacheKind::Nested
+                    };
+                    TojsonCache::new(self.budget, kind)
+                });
+                let inner = if map.len() > LINEAR_MAP_MAX {
+                    PreparedMapInner::Hashed(Value::from_serialize(json))
+                } else {
+                    PreparedMapInner::Linear(
+                        map.iter()
+                            .map(|(key, val)| (key.as_str().into(), self.build(val, next_depth)))
+                            .collect(),
+                    )
+                };
+                Value::from_object(PreparedMap { inner, cache })
+            }
+            other => OwnedMessage::convert(other),
         }
-        other => OwnedMessage::convert(other),
     }
 }
 
@@ -1407,6 +1551,7 @@ struct TojsonArgs {
     indent: Option<Vec<u8>>,
     separators: JsonSeparators,
     ensure_ascii: bool,
+    preserve_marks: bool,
 }
 
 impl TojsonArgs {
@@ -1415,17 +1560,24 @@ impl TojsonArgs {
         indent: Option<&[u8]>,
         separators: &JsonSeparators,
         ensure_ascii: bool,
+        preserve_marks: bool,
     ) -> bool {
-        self.ensure_ascii == ensure_ascii
-            && self.indent.as_deref() == indent
-            && self.separators.item == separators.item
-            && self.separators.key == separators.key
+        let Self {
+            indent: s_ind,
+            separators: s_sep,
+            ensure_ascii: s_asc,
+            preserve_marks: s_marks,
+        } = self;
+        *s_asc == ensure_ascii
+            && *s_marks == preserve_marks
+            && s_ind.as_deref() == indent
+            && s_sep == separators
     }
 }
 
 /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-/// JSON length) capping list texts and all owned option keys; top-level tool
-/// texts sit outside the byte cap while their owned option keys fit.
+/// JSON length) capping list/nested texts and all owned option keys; top-level
+/// tool texts sit outside the byte cap while their owned option keys fit.
 const KEPT_TOJSON_TEXTS_PER_TOOL: usize = 4;
 
 impl TojsonCache {
@@ -1434,6 +1586,7 @@ impl TojsonCache {
             texts: Mutex::new(Vec::new()),
             budget: Arc::clone(budget),
             kind,
+            seen: AtomicBool::new(false),
         }
     }
 
@@ -1441,18 +1594,31 @@ impl TojsonCache {
         &self,
         value: &T,
         indent: Option<&[u8]>,
-        separators: &JsonSeparators,
+        separators: JsonSeparators,
         ensure_ascii: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
+        if self.kind == CacheKind::Nested
+            && !self.seen.load(Ordering::Relaxed)
+            && self
+                .seen
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return serialize_with_python_json(value, indent, separators, ensure_ascii)
+                .map(Value::from_safe_string);
+        }
+        let preserve_marks = PRESERVE_MARKS.with(std::cell::Cell::get);
         let texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, text)) = texts
             .iter()
-            .find(|(args, _)| args.matches(indent, separators, ensure_ascii))
+            .find(|(args, _)| args.matches(indent, &separators, ensure_ascii, preserve_marks))
         {
+            #[cfg(test)]
+            TOJSON_HIT_CALLS.with(|c| c.set(c.get() + 1));
             return Ok(text.clone());
         }
         drop(texts);
-        self.store(value, indent, separators, ensure_ascii)
+        self.store(value, indent, separators, ensure_ascii, preserve_marks)
     }
 
     #[cold]
@@ -1461,36 +1627,43 @@ impl TojsonCache {
         &self,
         value: &T,
         indent: Option<&[u8]>,
-        separators: &JsonSeparators,
+        separators: JsonSeparators,
         ensure_ascii: bool,
+        preserve_marks: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
         #[cfg(test)]
         TOJSON_STORE_CALLS.with(|c| c.set(c.get() + 1));
-        let rendered = serialize_with_python_json(value, indent, separators.clone(), ensure_ascii)?;
+        let rendered = serialize_with_python_json_marks(
+            value,
+            indent,
+            separators.clone(),
+            ensure_ascii,
+            preserve_marks,
+        )?;
         let text_bytes = rendered.len();
-        let key_bytes = option_bytes(indent, separators);
+        let key_bytes = option_bytes(indent, &separators);
         let compact_list = (self.kind == CacheKind::List
             && indent.is_none()
             && !ensure_ascii
-            && separators.item.as_ref() == b","
-            && separators.key.as_ref() == b":")
-            .then_some(text_bytes);
+            && separators == JsonSeparators::compact())
+        .then_some(text_bytes);
         let text = Value::from_safe_string(rendered);
         let mut texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
         if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
             && !texts
                 .iter()
-                .any(|(args, _)| args.matches(indent, separators, ensure_ascii))
-            && key_bytes.is_some_and(|key_bytes| {
+                .any(|(args, _)| args.matches(indent, &separators, ensure_ascii, preserve_marks))
+            && key_bytes.is_some_and(|kb| {
                 self.budget
-                    .try_charge(self.kind, text_bytes, key_bytes, compact_list)
+                    .try_charge(self.kind, text_bytes, kb, compact_list)
             })
         {
             texts.push((
                 TojsonArgs {
                     indent: indent.map(<[u8]>::to_vec),
-                    separators: separators.clone(),
+                    separators,
                     ensure_ascii,
+                    preserve_marks,
                 },
                 text.clone(),
             ));
@@ -1645,7 +1818,7 @@ const TOJSON_BUFFER_BYTES: usize = 1024;
 
 /// JSON separator pair passed through HuggingFace's `tojson` filter. The
 /// defaults are the static bytes; only a `separators` argument owns its own.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JsonSeparators {
     item: Cow<'static, [u8]>,
     key: Cow<'static, [u8]>,
@@ -1691,14 +1864,19 @@ impl<'a> PythonJsonFormatter<'a> {
     /// filter call that owns them, `None` for compact output; an empty indent
     /// breaks the lines and indents nothing, as Python's `json.dumps(indent=0)`
     /// does.
-    fn new(indent: Option<&'a [u8]>, separators: JsonSeparators, ensure_ascii: bool) -> Self {
+    fn new(
+        indent: Option<&'a [u8]>,
+        separators: JsonSeparators,
+        ensure_ascii: bool,
+        preserve_marks: bool,
+    ) -> Self {
         Self {
             current_indent: 0,
             has_value: false,
             indent,
             separators,
             ensure_ascii,
-            preserve_marks: PRESERVE_MARKS.with(std::cell::Cell::get),
+            preserve_marks,
             in_mark: false,
         }
     }
@@ -2005,7 +2183,23 @@ pub(crate) fn serialize_with_python_json<T: Serialize>(
     separators: JsonSeparators,
     ensure_ascii: bool,
 ) -> std::result::Result<String, MinijinjaError> {
-    let formatter = PythonJsonFormatter::new(indent, separators, ensure_ascii);
+    serialize_with_python_json_marks(
+        value,
+        indent,
+        separators,
+        ensure_ascii,
+        PRESERVE_MARKS.with(std::cell::Cell::get),
+    )
+}
+
+fn serialize_with_python_json_marks<T: Serialize>(
+    value: &T,
+    indent: Option<&[u8]>,
+    separators: JsonSeparators,
+    ensure_ascii: bool,
+    preserve_marks: bool,
+) -> std::result::Result<String, MinijinjaError> {
+    let formatter = PythonJsonFormatter::new(indent, separators, ensure_ascii, preserve_marks);
     // Sized for a tool schema up front: a buffer grown from empty is
     // reallocated at every doubling on the way to the same size.
     let mut buf = Vec::with_capacity(TOJSON_BUFFER_BYTES);
@@ -2071,19 +2265,21 @@ fn tojson_filter(value: Value, kwargs: Kwargs) -> std::result::Result<Value, Min
     let indent = parse_indent(indent)?;
     let separators = parse_separators(separators, indent.is_some())?;
     let ensure_ascii = ensure_ascii.unwrap_or(false);
-    // A prepared tool list or top-level tool map keeps its rendered text per
+    // A prepared tool list or shallow tool map keeps its rendered text per
     // argument set; sorted keys fall through to the tree serializer below.
     if !sort_keys.unwrap_or(false) {
         let ind = indent.as_deref();
         if let Some(obj) = value.as_object() {
             if let Some(map) = obj.downcast_ref::<PreparedMap>() {
                 if let Some(c) = &map.cache {
-                    return c.get_or_store(&map.inner, ind, &separators, ensure_ascii);
+                    return c.get_or_store(&map.inner, ind, separators, ensure_ascii);
                 }
+                return serialize_with_python_json(&map.inner, ind, separators, ensure_ascii)
+                    .map(Value::from_safe_string);
             } else if let Some(list) = obj.downcast_ref::<PreparedToolList>() {
                 return list
                     .cache
-                    .get_or_store(&list.items, ind, &separators, ensure_ascii);
+                    .get_or_store(&list.items, ind, separators, ensure_ascii);
             }
         }
     }
@@ -2093,12 +2289,19 @@ fn tojson_filter(value: Value, kwargs: Kwargs) -> std::result::Result<Value, Min
     // the tree is built only when the keys are to be sorted, which needs
     // the value as a whole.
     let json_str = if sort_keys.unwrap_or(false) {
-        let json_value: serde_json::Value = serde_json::to_value(&value).map_err(|e| {
-            MinijinjaError::new(
-                ErrorKind::InvalidOperation,
-                format!("Failed to convert to JSON value: {e}"),
+        let json_value: serde_json::Value = value
+            .as_object()
+            .and_then(|obj| obj.downcast_ref::<PreparedMap>())
+            .map_or_else(
+                || serde_json::to_value(&value),
+                |map| serde_json::to_value(&map.inner),
             )
-        })?;
+            .map_err(|e| {
+                MinijinjaError::new(
+                    ErrorKind::InvalidOperation,
+                    format!("Failed to convert to JSON value: {e}"),
+                )
+            })?;
         serialize_with_python_json(
             &sort_json_keys(&json_value),
             indent.as_deref(),
@@ -3562,7 +3765,7 @@ fn build_environment_with_lowered(
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
     if was_lowered {
-        use minijinja::{AutoEscape, UndefinedBehavior};
+        use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
             .get_template("chat")
@@ -3662,20 +3865,7 @@ fn is_plain_string(value: &Value) -> bool {
 }
 
 fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
-    if chars.is_empty() {
-        return text;
-    }
-    let mut stack = ['\0'; 16];
-    let mut count = 0usize;
-    for ch in chars.chars() {
-        if count == stack.len() {
-            let owned: Vec<char> = chars.chars().collect();
-            return text.trim_matches(&owned[..]);
-        }
-        stack[count] = ch;
-        count += 1;
-    }
-    text.trim_matches(&stack[..count])
+    trim_method_chars(text, chars, "strip")
 }
 
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
@@ -3767,12 +3957,182 @@ fn python_join_filter(
     Ok(Value::from(text))
 }
 
+#[inline]
+fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    let apply = |pat: &[char]| match method {
+        "lstrip" => text.trim_start_matches(pat),
+        "rstrip" => text.trim_end_matches(pat),
+        _ => text.trim_matches(pat),
+    };
+    let mut stack = ['\0'; 16];
+    let mut count = 0usize;
+    for ch in chars.chars() {
+        if count == stack.len() {
+            let owned: Vec<char> = chars.chars().collect();
+            return apply(&owned);
+        }
+        stack[count] = ch;
+        count += 1;
+    }
+    apply(&stack[..count])
+}
+
+/// Splits from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
+fn split_from_first(
+    s: &str,
+    safe: bool,
+    after_first: Option<usize>,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let sep_len = finder.needle().len();
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
+    );
+    let wrap = |item: &str| {
+        if safe {
+            Value::from_safe_string(item.to_owned())
+        } else {
+            Value::from(item)
+        }
+    };
+    let mut rem = after_first;
+    let mut parts = Vec::with_capacity(rem.map_or(4, |r| r.saturating_add(2).min(16)));
+    parts.push(wrap(&s[..first]));
+    let mut pos = first + sep_len;
+    while rem != Some(0) {
+        let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+            break;
+        };
+        parts.push(wrap(&s[pos..pos + rel]));
+        pos += rel + sep_len;
+        if let Some(left) = &mut rem {
+            *left -= 1;
+        }
+    }
+    parts.push(wrap(&s[pos..]));
+    Value::from(parts)
+}
+
+/// Replaces from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
+fn replace_from_first(
+    s: &str,
+    new: &str,
+    after_first: usize,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let old_len = finder.needle().len();
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
+    );
+    let cap = if after_first == 0 {
+        s.len().saturating_sub(old_len).saturating_add(new.len())
+    } else {
+        s.len()
+    };
+    let mut out = String::with_capacity(cap);
+    out.push_str(&s[..first]);
+    out.push_str(new);
+    let mut pos = first + old_len;
+    let mut rem = after_first;
+    while rem > 0 {
+        let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+            break;
+        };
+        out.push_str(&s[pos..pos + rel]);
+        out.push_str(new);
+        pos += rel + old_len;
+        rem -= 1;
+    }
+    out.push_str(&s[pos..]);
+    Value::from(out)
+}
+
+#[inline]
+fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option<Value> {
+    let s = value.as_str()?;
+    if value.kind() != ValueKind::String {
+        return None;
+    }
+    match method {
+        "split" if matches!(args.len(), 1 | 2) => {
+            let sep = args[0].as_str().filter(|sep| !sep.is_empty())?;
+            let maxsplit = match args.get(1).filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => None,
+                Some(v) => Some(i64::try_from(v.clone()).ok()?),
+            };
+            let after_first = match maxsplit {
+                Some(0) => return Some(Value::from(vec![value.clone()])),
+                Some(n) if n > 0 => usize::try_from(n).ok().map(|n| n - 1),
+                _ => None,
+            };
+            let finder = memchr::memmem::Finder::new(sep.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(Value::from(vec![value.clone()])),
+                Some(first) => Some(split_from_first(
+                    s,
+                    value.is_safe(),
+                    after_first,
+                    first,
+                    &finder,
+                )),
+            }
+        }
+        "strip" | "lstrip" | "rstrip" if is_plain_string(value) && args.len() <= 1 => {
+            let trimmed = match args.first().filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => match method {
+                    "lstrip" => s.trim_start(),
+                    "rstrip" => s.trim_end(),
+                    _ => s.trim(),
+                },
+                Some(v) => trim_method_chars(s, v.as_str()?, method),
+            };
+            Some(if trimmed.len() == s.len() {
+                value.clone()
+            } else {
+                Value::from(trimmed)
+            })
+        }
+        "replace" if is_plain_string(value) && matches!(args.len(), 2 | 3) => {
+            let (old, new) = (args[0].as_str()?, args[1].as_str()?);
+            debug_assert!(!(PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(s)));
+            let count = match args.get(2).filter(|v| !v.is_none() && !v.is_undefined()) {
+                None => -1i32,
+                Some(v) => i32::try_from(v.clone()).ok()?,
+            };
+            if count == 0 || old == new {
+                return Some(value.clone());
+            }
+            if old.is_empty() {
+                return None;
+            }
+            let after_first = usize::try_from(count).map_or(usize::MAX, |n| n - 1);
+            let finder = memchr::memmem::Finder::new(old.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(value.clone()),
+                Some(first) => Some(replace_from_first(s, new, after_first, first, &finder)),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn python_method_callback(
     state: &State,
     value: &Value,
     method: &str,
     args: &[Value],
 ) -> std::result::Result<Value, MinijinjaError> {
+    // Must precede try_fast_string_method so marked replace hits
+    // replace_preserving_marks.
     if method == "replace"
         && value.kind() == ValueKind::String
         && PRESERVE_MARKS.with(std::cell::Cell::get)
@@ -3791,6 +4151,9 @@ fn python_method_callback(
                 count,
             );
         }
+    }
+    if let Some(result) = try_fast_string_method(value, method, args) {
+        return Ok(result);
     }
     minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
 }
@@ -4189,6 +4552,11 @@ fn python_formatter(
     state: &State,
     value: &Value,
 ) -> std::result::Result<(), MinijinjaError> {
+    if matches!(state.auto_escape(), AutoEscape::None) {
+        if let Some(s) = value.as_str() {
+            return out.write_str(s).map_err(MinijinjaError::from);
+        }
+    }
     if spelled_by_python(value) {
         write_python_repr(out, value).map_err(|_| repr_control_escape_error())
     } else {
@@ -4476,6 +4844,25 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// Linear-scan cap for pre-render message and content-part lookups; wider maps hash.
+const MESSAGE_PRESCAN_LINEAR_MAX: usize = 16;
+
+#[inline]
+fn small_map_get<'a>(
+    map: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    crate::small_map::get(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
+#[inline]
+fn small_map_get_mut<'a>(
+    map: &'a mut serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a mut JsonValue> {
+    crate::small_map::get_mut(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
 /// The role of a chat message, found by walking its entries rather than by
 /// the map's lookup, which hashes the key: a message holds a handful of
 /// entries, the role first in the messages a router hands over, and the
@@ -4572,14 +4959,17 @@ fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_js
             others.push(message);
             continue;
         }
-        let text = match message.get("content") {
+        let text = match message
+            .as_object()
+            .and_then(|fields| small_map_get(fields, "content"))
+        {
             Some(serde_json::Value::String(text)) => text.clone(),
             Some(serde_json::Value::Array(parts)) => parts
                 .iter()
                 .filter_map(|part| match part {
                     serde_json::Value::String(text) => Some(text.as_str()),
                     serde_json::Value::Object(fields) => {
-                        fields.get("text").and_then(serde_json::Value::as_str)
+                        small_map_get(fields, "text").and_then(serde_json::Value::as_str)
                     }
                     _ => None,
                 })
@@ -4897,15 +5287,15 @@ pub(crate) fn continue_final_message(
 }
 
 /// Render the chat, and say whether the prompt continues the final message
-/// (see [`render_continuing_final_message`]). A vector the caller handed
-/// over, or one a rewrite of the messages built, goes to the template as
-/// objects that own their JSON ([`OwnedMessage`]); a borrowed slice is
-/// converted whole.
+/// (see [`render_continuing_final_message`]). An owned vector goes as
+/// [`OwnedMessage`] objects (or hashed maps above [`OWNED_MAP_LINEAR_MAX`]
+/// under [`WideOwnedMessage::Hashed`]); a borrowed slice is converted whole.
 fn render_chat_template(
     env: &Environment<'_>,
     messages: Cow<'_, [serde_json::Value]>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    wide: WideOwnedMessage,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
         return render_continuing_final_message(env, &messages, params, output_len);
@@ -4916,7 +5306,10 @@ fn render_chat_template(
             let input_bytes = estimate_messages_bytes(&messages);
             render_values_sized(
                 env,
-                messages.into_iter().map(OwnedMessage::value).collect(),
+                messages
+                    .into_iter()
+                    .map(|m| OwnedMessage::value(m, wide))
+                    .collect(),
                 params,
                 output_len,
                 input_bytes,
@@ -4994,8 +5387,23 @@ fn render_messages<'a>(
     )
 }
 
-/// Maximum key count stored inline in [`OwnedMap`] before falling back to a hashed map.
+/// Maximum key count an [`OwnedMap`] keeps in a scanned slice. Wider maps,
+/// and wider owned messages under [`WideOwnedMessage::Hashed`], fall back to
+/// `Value::from_serialize` for hashed key lookup.
 const OWNED_MAP_LINEAR_MAX: usize = 16;
+
+/// How owned messages wider than [`OWNED_MAP_LINEAR_MAX`] reach the template: [`OwnedMessage`]
+/// skips unread fields but scans keys linearly, while `Value::from_serialize` hashes every field.
+/// `HuggingFaceTokenizer` and marked `TiktokenTokenizer` `_and_controls` pass `Lazy`, other
+/// Tiktoken entries `Hashed`, and `Renderer::KimiK25Tools` takes `Hashed` whatever it is passed;
+/// rewrites in `render_with_continuation` (and `TemplateInputs` on `Renderer::Jinja`) set `Lazy`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WideOwnedMessage {
+    /// Wrap the message lazily in [`OwnedMessage`].
+    Lazy,
+    /// Convert messages wider than [`OWNED_MAP_LINEAR_MAX`] with `Value::from_serialize`.
+    Hashed,
+}
 
 /// Compact JSON object preserving insertion order without hashing.
 struct OwnedMap(Box<[(Value, Value)]>);
@@ -5073,24 +5481,53 @@ fn json_to_value(json: &JsonValue) -> Value {
     }
 }
 
+/// Maximum field count of a message whose lazy value slots live inline in
+/// [`OwnedMessage`] (`[OnceLock<Value>; 2]`) rather than in its boxed slice.
+const OWNED_MESSAGE_INLINE_MAX: usize = 2;
+
 /// One chat message handed to the template as a map that owns its JSON and
 /// converts a field at its first read, so a message the caller hands over
 /// is not copied into a map of the template engine: a template reads two or
 /// three fields of a message and the rest is never converted. It reads as
 /// the converted map does: the same keys in the same order, the same values.
-struct OwnedMessage {
+struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
     fields: serde_json::Map<String, JsonValue>,
-    values: Box<[OnceLock<Value>]>,
+    values: S,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNED_MESSAGE_INLINE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_BOXED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_HASHED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl OwnedMessage {
-    fn value(message: JsonValue) -> Value {
+    fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
+            JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
+                #[cfg(test)]
+                OWNED_MESSAGE_INLINE_CALLS.with(|c| c.set(c.get() + 1));
+                Value::from_object(OwnedMessage::new(
+                    fields,
+                    [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+                ))
+            }
+            JsonValue::Object(fields)
+                if matches!(wide, WideOwnedMessage::Hashed)
+                    && fields.len() > OWNED_MAP_LINEAR_MAX =>
+            {
+                #[cfg(test)]
+                OWNED_MESSAGE_HASHED_CALLS.with(|c| c.set(c.get() + 1));
+                Value::from_serialize(&fields)
+            }
             JsonValue::Object(fields) => {
-                let values = iter::repeat_with(OnceLock::new)
+                #[cfg(test)]
+                OWNED_MESSAGE_BOXED_CALLS.with(|c| c.set(c.get() + 1));
+                let values: Box<[OnceLock<Value>]> = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
                     .collect();
-                Value::from_object(Self { fields, values })
+                Value::from_object(Self::new(fields, values))
             }
             other => json_to_value(&other),
         }
@@ -5098,6 +5535,18 @@ impl OwnedMessage {
 
     fn convert(json: &JsonValue) -> Value {
         json_to_value(json)
+    }
+}
+
+impl<S: AsRef<[OnceLock<Value>]>> OwnedMessage<S> {
+    fn new(fields: serde_json::Map<String, JsonValue>, values: S) -> Self {
+        assert!(
+            values.as_ref().len() >= fields.len(),
+            "OwnedMessage slot storage ({}) shorter than fields ({})",
+            values.as_ref().len(),
+            fields.len()
+        );
+        Self { fields, values }
     }
 
     fn field(&self, key: &str) -> Option<Value> {
@@ -5107,20 +5556,20 @@ impl OwnedMessage {
             .enumerate()
             .find(|(_, (name, _))| name.as_str() == key)?;
         Some(
-            self.values[index]
-                .get_or_init(|| Self::convert(json))
+            self.values.as_ref()[index]
+                .get_or_init(|| OwnedMessage::convert(json))
                 .clone(),
         )
     }
 }
 
-impl std::fmt::Debug for OwnedMessage {
+impl<S> std::fmt::Debug for OwnedMessage<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&Value::from_serialize(&self.fields), f)
     }
 }
 
-impl Object for OwnedMessage {
+impl<S: AsRef<[OnceLock<Value>]> + Send + Sync + 'static> Object for OwnedMessage<S> {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
@@ -5142,11 +5591,11 @@ impl Object for OwnedMessage {
             Box::new(
                 this.fields
                     .iter()
-                    .zip(this.values.iter())
+                    .zip(this.values.as_ref()[..this.fields.len()].iter())
                     .map(|((name, json), cell)| {
                         (
                             Value::from(name.as_str()),
-                            cell.get_or_init(|| Self::convert(json)).clone(),
+                            cell.get_or_init(|| OwnedMessage::convert(json)).clone(),
                         )
                     }),
             )
@@ -5431,8 +5880,11 @@ pub(crate) fn string_content_as_text_parts(
 /// engine joins a result's text parts back into one string, so a string it
 /// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
-    match message.get("content") {
+    let Some(fields) = message.as_object() else {
+        return false;
+    };
+    let tool = small_map_get(fields, "role").and_then(serde_json::Value::as_str) == Some("tool");
+    match small_map_get(fields, "content") {
         Some(serde_json::Value::String(_)) => !tool,
         Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
         _ => false,
@@ -5441,8 +5893,11 @@ fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
 
 /// Whether a content part is a text part with its text.
 fn is_text_part(part: &serde_json::Value) -> bool {
-    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
-        && part.get("text").is_some_and(serde_json::Value::is_string)
+    let Some(fields) = part.as_object() else {
+        return false;
+    };
+    small_map_get(fields, "type").and_then(serde_json::Value::as_str) == Some("text")
+        && small_map_get(fields, "text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
@@ -5454,14 +5909,19 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         if !needs_text_part_wrap(message) {
             continue;
         }
-        let Some(content) = message.get_mut("content") else {
+        let Some(content) = message
+            .as_object_mut()
+            .and_then(|fields| small_map_get_mut(fields, "content"))
+        else {
             continue;
         };
         *content = match content.take() {
             serde_json::Value::Array(parts) => serde_json::Value::String(
                 parts
                     .iter()
-                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .filter_map(|part| {
+                        small_map_get(part.as_object()?, "text").and_then(serde_json::Value::as_str)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
@@ -5501,8 +5961,14 @@ impl ChatTemplateProcessor {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
-        render_chat_template(&self.env, Cow::Borrowed(messages), params, &self.output_len)
-            .map(|(prompt, _)| prompt)
+        render_chat_template(
+            &self.env,
+            Cow::Borrowed(messages),
+            params,
+            &self.output_len,
+            WideOwnedMessage::Lazy,
+        )
+        .map(|(prompt, _)| prompt)
     }
 }
 
@@ -6065,21 +6531,22 @@ impl ChatTemplateState {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        self.apply_messages(Cow::Borrowed(messages), params)
+        self.apply_messages(Cow::Borrowed(messages), params, WideOwnedMessage::Lazy)
     }
 
-    /// [`Self::apply_with_continuation`] on messages the caller may hand
-    /// over: a vector it owns is shaped where it stands and goes to the
-    /// template as objects that own their JSON, so no message is copied; a
-    /// borrowed slice renders as [`Self::apply_with_continuation`] does.
+    /// [`Self::apply_with_continuation`] on messages the caller may hand over: an
+    /// owned vector is shaped in place and wrapped per [`WideOwnedMessage`]
+    /// (`Lazy` avoids copying unread fields; `Hashed` converts wide messages
+    /// whole); a borrowed slice renders as [`Self::apply_with_continuation`] does.
     pub(crate) fn apply_messages(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
         self.template_for(&params)
-            .render_with_continuation(messages, params, switch)
+            .render_with_continuation(messages, params, switch, wide)
     }
 
     /// The template a request renders through (see
@@ -6137,6 +6604,7 @@ impl ChatTemplateState {
         mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         switch: Option<bool>,
+        mut wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -6162,6 +6630,16 @@ impl ChatTemplateState {
             .marked
             .then(|| PreserveMarks(PRESERVE_MARKS.with(|f| f.replace(true))));
 
+        fn apply_message_rewrite(
+            messages: &mut Cow<'_, [JsonValue]>,
+            wide: &mut WideOwnedMessage,
+            rewrite: impl FnOnce(&mut Cow<'_, [JsonValue]>) -> bool,
+        ) {
+            if rewrite(messages) {
+                *wide = WideOwnedMessage::Lazy;
+            }
+        }
+
         // The serving engine hands an "openai"-format template every message's string content
         // as a one-item text part list (`_parse_chat_message_content`: a `str`
         // becomes `[{"type": "text", "text": ...}]`, and in that format the
@@ -6173,10 +6651,15 @@ impl ChatTemplateState {
         // joins a result's text parts back into one, a newline between them.
         // Messages the caller handed over are wrapped where they stand;
         // borrowed ones are copied first, and only when one needs the rewrite.
-        if self.content_format == ChatTemplateContentFormat::OpenAI
-            && messages.iter().any(needs_text_part_wrap)
-        {
-            wrap_string_content_in_place(messages.to_mut());
+        if self.content_format == ChatTemplateContentFormat::OpenAI {
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if msgs.iter().any(needs_text_part_wrap) {
+                    wrap_string_content_in_place(msgs.to_mut());
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // A template without a `root` branch (the MiniMax templates before
@@ -6188,18 +6671,28 @@ impl ChatTemplateState {
         // Before the developer step, so a developer message merged next
         // comes after the root's text.
         if !self.root_role_supported {
-            if let Some(rewritten) = root_messages_as_system(&messages) {
-                messages = Cow::Owned(rewritten);
-            }
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if let Some(rewritten) = root_messages_as_system(msgs) {
+                    *msgs = Cow::Owned(rewritten);
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // A template without a `developer` branch renders nothing for a
         // developer message; the engine's renderer hands such a template the message
         // as a system message, and so does this one (`tools` on it dropped).
         if !self.developer_role_supported {
-            if let Some(rewritten) = developer_messages_as_system(&messages) {
-                messages = Cow::Owned(rewritten);
-            }
+            apply_message_rewrite(&mut messages, &mut wide, |msgs| {
+                if let Some(rewritten) = developer_messages_as_system(msgs) {
+                    *msgs = Cow::Owned(rewritten);
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // Apply the thinking preference under the template's own toggle key
@@ -6222,11 +6715,11 @@ impl ChatTemplateState {
                     thinking: None,
                     ..params
                 };
-                return render_chat_template(env, messages, params, &self.output_len);
+                return render_chat_template(env, messages, params, &self.output_len, wide);
             }
         }
 
-        render_chat_template(env, messages, params, &self.output_len)
+        render_chat_template(env, messages, params, &self.output_len, wide)
     }
 
     /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis

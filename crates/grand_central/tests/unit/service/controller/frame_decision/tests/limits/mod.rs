@@ -456,3 +456,60 @@ fn an_encode_requests_frame_is_charged_and_refused_at_its_controller() {
     let counts = ["passed", "refused"].map(|result| counted(&page, 0, result));
     assert_eq!(counts, [1, 2], "each frame is charged the size it states");
 }
+
+#[test]
+fn a_named_tenants_own_amounts_judge_its_frames_at_the_controller() {
+    use crate::{document::TenantSpec, engine::view::fingerprint};
+
+    let limits = json!([{
+        "requests_per_minute": 2,
+        "tokens_per_minute": 1000,
+        "mode": "enforce",
+        "tenants": {
+            "team-a": { "requests_per_minute": 5, "tokens_per_minute": 2100 }
+        }
+    }]);
+    let mut document = limiting(false, 1, 1.0, &limits);
+    document
+        .tenants
+        .insert("team-a".to_owned(), TenantSpec::default());
+    let store = store_serving(&document);
+    let objects = holder(&store);
+    for name in ["w0", "w1"] {
+        ready(&store, &objects, name, MODEL, Role::Single, WireModes::HTTP);
+    }
+    let now = Instant::now();
+    let decided = |id: u8, tenant: proto::identity::Form, size: u32| {
+        let mut frame = sized(frame_for(MODEL, id, u64::from(id)), size, 0);
+        let facts = frame.facts.as_mut().expect("the frame has facts");
+        facts.tenant = Some(proto::Identity { form: Some(tenant) });
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        let _unfiled = take_unfiled();
+        decision
+    };
+    let plain = |name: &str| proto::identity::Form::Plain(name.to_owned());
+    let hashed = |name: &str| proto::identity::Form::Hash(fingerprint(name.as_bytes()));
+
+    let over_plain = decided(1, plain("team-b"), 1001);
+    assert_eq!(limited(&over_plain), Some(0));
+    assert_eq!(lacking(&over_plain), Some(LimitAmount::Tokens));
+
+    for id in 2..=4 {
+        assert!(decided(id, plain("team-a"), 400).pick().is_some());
+    }
+    for id in 5..=6 {
+        assert!(decided(id, hashed("team-a"), 400).pick().is_some());
+    }
+    let sixth = decided(7, hashed("team-a"), 100);
+    assert_eq!(lacking(&sixth), Some(LimitAmount::Requests));
+    let hint = limited(&sixth).expect("team-a spent its own five requests");
+    assert!((8..=12).contains(&hint), "{hint} seconds");
+
+    for id in 8..=9 {
+        assert!(decided(id, plain("team-b"), 400).pick().is_some());
+    }
+    let third = decided(10, plain("team-b"), 100);
+    assert_eq!(lacking(&third), Some(LimitAmount::Requests));
+    let hint = limited(&third).expect("team-b spent the limit's two requests");
+    assert!((25..=30).contains(&hint), "{hint} seconds");
+}

@@ -1,8 +1,6 @@
 # As spec.yaml, with a queue of size two: `while-held` enters the queue beside
 # `queued` instead of being refused with 429 policy_hold_full.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin

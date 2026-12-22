@@ -28,11 +28,13 @@ use crate::{
 };
 
 type WorkerStep = Rc<dyn Fn(&dyn Worker)>;
+type RestoreUpgradeStep = Rc<dyn Fn(&Weak<[Arc<dyn Worker>]>)>;
 
 thread_local! {
     static URL_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
     static METADATA_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
     static RUNTIME_STATE_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
+    static RESTORE_UPGRADE_STEP: RefCell<Option<RestoreUpgradeStep>> = const { RefCell::new(None) };
 }
 
 pub(crate) struct WorkerReadHookGuard {
@@ -42,6 +44,30 @@ pub(crate) struct WorkerReadHookGuard {
 impl Drop for WorkerReadHookGuard {
     fn drop(&mut self) {
         self.slot.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+struct RestoreUpgradeHookGuard;
+
+impl Drop for RestoreUpgradeHookGuard {
+    fn drop(&mut self) {
+        RESTORE_UPGRADE_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn on_restore_upgrade(
+    step: impl Fn(&Weak<[Arc<dyn Worker>]>) + 'static,
+) -> RestoreUpgradeHookGuard {
+    RESTORE_UPGRADE_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    RestoreUpgradeHookGuard
+}
+
+pub(in crate::engine::framework::admission) fn run_restore_upgrade_step(
+    list: &Weak<[Arc<dyn Worker>]>,
+) {
+    let step = RESTORE_UPGRADE_STEP.with(|slot| slot.borrow().clone());
+    if let Some(step) = step {
+        step(list);
     }
 }
 
@@ -136,14 +162,15 @@ fn queued_rule(capacity: f64) -> LoadLimitRule {
     load_limit(&[(QUEUED, 1.0)], capacity, None)
 }
 
-fn sizing_entry(limits: &LoadLimits, key: (WorkerId, u16)) -> Option<Weak<WorkerLoad>> {
-    limits.pools[0]
-        .sizing
-        .as_deref()
+fn sizing_entries(limits: &LoadLimits, key: (WorkerId, u16)) -> Vec<Arc<WorkerLoad>> {
+    limits
+        .sizing(0)
         .expect("sized pool")
-        .lock()
-        .get(&key)
+        .members()
+        .iter()
+        .filter(|load| (load.worker.0, load.worker.1) == key)
         .cloned()
+        .collect()
 }
 
 struct PanicFixture {
@@ -217,7 +244,7 @@ fn stand_as_runtime_state_panic_keeps_old_registration_and_memberships() {
     held.join(&f.plain, 0, key, None);
     held.join(&f.sized_a, 0, key, None);
     held.join(&f.sized_b, 0, key, None);
-    let _ = held.senders(key).count();
+    held.set_memberships(3);
     let old_sinces: Vec<_> = held.of.iter().map(|m| Arc::clone(&m.since)).collect();
     assert_eq!(f.sized_a.unobservable_in_flight.load(SeqCst), 1);
     assert_eq!(f.sized_b.unobservable_in_flight.load(SeqCst), 1);
@@ -247,14 +274,24 @@ fn stand_as_runtime_state_panic_keeps_old_registration_and_memberships() {
             "membership {idx} must not be retired when stand_as panics"
         );
     }
-    let entry_a = sizing_entry(&f.sized_a, key).expect("sized-a entry stays");
-    let entry_b = sizing_entry(&f.sized_b, key).expect("sized-b entry stays");
+    let entries_a = sizing_entries(&f.sized_a, key);
+    let entries_b = sizing_entries(&f.sized_b, key);
+    assert_eq!(
+        entries_a.len(),
+        1,
+        "sized-a must keep exactly one sizing entry"
+    );
+    assert_eq!(
+        entries_b.len(),
+        1,
+        "sized-b must keep exactly one sizing entry"
+    );
     assert!(
-        Weak::ptr_eq(&entry_a, &Arc::downgrade(&old_sinces[1].load)),
+        Arc::ptr_eq(&entries_a[0], &old_sinces[1].load),
         "sized-a sizing must still point to old WorkerLoad"
     );
     assert!(
-        Weak::ptr_eq(&entry_b, &Arc::downgrade(&old_sinces[2].load)),
+        Arc::ptr_eq(&entries_b[0], &old_sinces[2].load),
         "sized-b sizing must still point to old WorkerLoad"
     );
     assert_eq!(f.sized_a.unobservable_in_flight.load(SeqCst), 1);
@@ -280,8 +317,8 @@ fn join_runtime_state_panic_leaves_no_orphaned_size_on_or_binding() {
     assert!(direct.is_err());
     assert_eq!(held.of.len(), 1, "existing membership must stay intact");
     assert!(
-        sizing_entry(&f.sized_a, key_existing).is_none(),
-        "panicking join must not leave an orphaned size_on entry"
+        sizing_entries(&f.sized_a, key_existing).is_empty(),
+        "panicking join must not leave an orphaned sizing entry"
     );
 
     let vacant = ready_worker("http://join-vacant:8000", MODEL);
@@ -304,8 +341,8 @@ fn join_runtime_state_panic_leaves_no_orphaned_size_on_or_binding() {
 
     assert!(res.is_err());
     assert!(
-        sizing_entry(&f.sized_a, key_vacant).is_none(),
-        "vacant staffed panic must not leave an orphaned size_on entry"
+        sizing_entries(&f.sized_a, key_vacant).is_empty(),
+        "vacant staffed panic must not leave an orphaned sizing entry"
     );
     let kept = f.admitted.kept.lock();
     assert!(
@@ -353,7 +390,7 @@ fn staffed_rebind_then_join_runtime_state_panic_keeps_old_registration() {
         "old plain membership must stay active and observable"
     );
     assert!(
-        sizing_entry(&f.sized_a, key).is_none(),
+        sizing_entries(&f.sized_a, key).is_empty(),
         "failed rebind+join must leave no sizing entry"
     );
     let kept = f.admitted.kept.lock();
@@ -500,10 +537,9 @@ fn sweep_two_workers_restore_panic_keeps_both_active_retires_leaving_and_counts_
 
             let armed = Arc::new(AtomicBool::new(true));
             let _hook = arm_read_panic(panicker, kind, &armed);
-            let d1 = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+            let (d1, faults1) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
             assert_eq!(
-                d1.faults(),
-                1,
+                faults1, 1,
                 "{kind:?} panic_first={panic_first}: sweep must count one restore fault"
             );
             drop(d1);
@@ -532,17 +568,13 @@ fn sweep_two_workers_restore_panic_keeps_both_active_retires_leaving_and_counts_
             }
             assert!(index_matches_bindings(&f.admitted));
 
-            let d2 = f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
-            assert_eq!(d2.faults(), 1, "persistent restore panic keeps counting");
+            let (d2, faults2) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
+            assert_eq!(faults2, 1, "persistent restore panic keeps counting");
             drop(d2);
 
             armed.store(false, SeqCst);
-            let d3 = f.admitted.swept(&f.clock, f.now + Duration::from_secs(3));
-            assert_eq!(
-                d3.faults(),
-                0,
-                "recovered restore succeeds with zero faults"
-            );
+            let (d3, faults3) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(3));
+            assert_eq!(faults3, 0, "recovered restore succeeds with zero faults");
             drop(d3);
             {
                 let kept = f.admitted.kept.lock();
@@ -571,9 +603,9 @@ fn sweep_retires_leaving_member_when_same_key_restore_panics() {
 
     let armed = Arc::new(AtomicBool::new(true));
     let _hook = arm_read_panic(&stand, ReadKind::RuntimeState, &armed);
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     armed.store(false, SeqCst);
-    assert_eq!(deferred.faults(), 1);
+    assert_eq!(faults, 1);
     drop(deferred);
 
     assert_eq!(
@@ -582,8 +614,8 @@ fn sweep_retires_leaving_member_when_same_key_restore_panics() {
         "leaving membership must be retired even when same-key restore panics"
     );
     assert!(
-        sizing_entry(&f.sized_b, key).is_none(),
-        "leaving membership's size_on entry must be removed"
+        sizing_entries(&f.sized_b, key).is_empty(),
+        "leaving membership's sizing entry must be removed"
     );
     assert_eq!(
         f.admitted
@@ -640,8 +672,8 @@ fn restore_panic_payload_drops_after_kept_unlocks_and_allows_reentrant_sweep() {
         }
     });
 
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
-    assert_eq!(deferred.faults(), 1);
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(faults, 1);
     assert!(
         !dropped_unlocked.load(SeqCst),
         "payload must wait for DeferredDrops to drop"
@@ -714,11 +746,10 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
 
     let armed_first = Arc::new(AtomicBool::new(true));
     let _hook_first = arm_read_panic(&a_first, ReadKind::RuntimeState, &armed_first);
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     armed_first.store(false, SeqCst);
     assert_eq!(
-        deferred.faults(),
-        0,
+        faults, 0,
         "sweep must restore the winning last duplicate without reading skipped duplicates"
     );
     drop(deferred);
@@ -777,8 +808,8 @@ fn restore_panic_defers_replacement_worker_drop_after_kept_unlocks() {
         }
     });
 
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
-    assert_eq!(deferred.faults(), 1);
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(faults, 1);
     assert!(
         !dropped_unlocked.load(SeqCst),
         "replacement worker must wait for DeferredDrops to drop"
@@ -809,15 +840,15 @@ fn assert_restore_defers_sync_dropped_unbound_worker(
         }
     });
 
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     assert_eq!(
         saw_list_count.load(SeqCst),
         1,
         "restoration pass must drop its list handle before worker callbacks"
     );
-    assert_eq!(deferred.faults(), 0);
+    assert_eq!(faults, 0);
     assert_eq!(
-        deferred.workers.len(),
+        deferred.0.len(),
         2,
         "replaced worker and unbound peer should be deferred"
     );
@@ -910,8 +941,11 @@ fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
         let out = ready_worker(&format!("http://unrel-out-{i}:8000"), MODEL);
         let inc = ready_worker(&format!("http://unrel-in-{i}:8000"), MODEL);
         let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&out), Arc::clone(&inc)]);
+        // Staff on `plain` (index 0) and `sized_a` (index 1, ahead of `affected_list`) so
+        // restoration visits every unrelated list before reaching `affected_list`.
+        let limits = if i == 0 { &f.plain } else { &f.sized_a };
         f.admitted.staffed(
-            &f.sized_b,
+            limits,
             0,
             (&list, &[worker_id(&*out), worker_id(&*inc)], Some(&[1])),
             None,
@@ -980,6 +1014,11 @@ fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
     drop(temps);
 
     let weak_list = Arc::downgrade(&affected_list);
+    let upgrade_probes = Arc::new(AtomicUsize::new(0));
+    let probes = Arc::clone(&upgrade_probes);
+    let _upgrade_hook = on_restore_upgrade(move |_| {
+        probes.fetch_add(1, SeqCst);
+    });
     let saw_list_count = Arc::new(AtomicUsize::new(0));
     let saw_count = Arc::clone(&saw_list_count);
     let hold_list = RefCell::new(Some(affected_list));
@@ -994,7 +1033,7 @@ fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
     let joiner = ready_worker("http://bulk-joiner:8000", MODEL);
     let join_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&joiner)]);
     let mut deferred = DeferredDrops::default();
-    f.admitted.staffed_into(
+    let (_, faults) = f.admitted.staffed_into(
         &f.sized_b,
         0,
         (&join_list, &[worker_id(&*joiner)], None, true),
@@ -1004,13 +1043,18 @@ fn bulk_restore_behind_unrelated_lists_pins_only_affected_list_once() {
     );
 
     assert_eq!(
+        upgrade_probes.load(SeqCst),
+        1,
+        "bulk restore must upgrade only the affected list once, never preceding unrelated lists"
+    );
+    assert_eq!(
         saw_list_count.load(SeqCst),
         1,
         "affected list must be dropped before restoration callbacks run"
     );
-    assert_eq!(deferred.faults(), 0);
+    assert_eq!(faults, 0);
     assert_eq!(
-        deferred.workers.len(),
+        deferred.0.len(),
         6,
         "expected 4 replaced temps plus 2 unbound peers pinned once (none from unrelated lists)"
     );
@@ -1046,14 +1090,64 @@ fn bulk_restore_prefers_first_surviving_list_in_order() {
     );
     drop(f.staff(&f.sized_a, &[id0, id1], &[t0, t1]));
 
-    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
-    assert_eq!(deferred.faults(), 0);
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(faults, 0);
     let kept = f.admitted.kept.lock();
     assert!(
         kept.workers[&(id0, 0)].holds(&w0_first),
         "earlier surviving list must win when multiple affected lists name a key"
     );
     assert!(kept.workers[&(id1, 0)].holds(&w1_second));
+    drop(kept);
+    drop(deferred);
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn bulk_restore_concurrent_expiry_falls_through_in_order() {
+    let f = PanicFixture::new();
+    let x_a = ready_worker("http://fall-x:8000", MODEL);
+    let x_b = ready_worker("http://fall-x:8000", MODEL);
+    let x_c = ready_worker("http://fall-x:8000", MODEL);
+    let y_c = ready_worker("http://fall-y:8000", MODEL);
+    let x_temp = ready_worker("http://fall-x:8000", MODEL);
+    let y_temp = ready_worker("http://fall-y:8000", MODEL);
+    let id_x = worker_id(&*x_a);
+    let id_y = worker_id(&*y_c);
+
+    // Ordered lists: A=[X], B=[X], C=[X, Y]. If A drops right before upgrade, B must win X.
+    let list_a = f.staff(&f.sized_a, &[id_x], &[Arc::clone(&x_a)]);
+    let _list_b = f.staff(&f.sized_a, &[id_x], &[Arc::clone(&x_b)]);
+    let _list_c = f.staff(
+        &f.sized_a,
+        &[id_x, id_y],
+        &[Arc::clone(&x_c), Arc::clone(&y_c)],
+    );
+    drop(f.staff(&f.sized_a, &[id_x, id_y], &[x_temp, y_temp]));
+
+    let weak_a = Arc::downgrade(&list_a);
+    let hold_a = RefCell::new(Some(list_a));
+    let dropped_a = Arc::new(AtomicBool::new(false));
+    let dropped_a_flag = Arc::clone(&dropped_a);
+    let _upgrade_hook = on_restore_upgrade(move |list| {
+        if list.ptr_eq(&weak_a) {
+            drop(hold_a.borrow_mut().take());
+            dropped_a_flag.store(true, SeqCst);
+        }
+    });
+
+    let (deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert!(
+        dropped_a.load(SeqCst),
+        "hook must drop A right before upgrade"
+    );
+    assert_eq!(faults, 0);
+    let kept = f.admitted.kept.lock();
+    assert!(
+        kept.workers[&(id_x, 0)].holds(&x_b),
+        "when A expires before upgrade, ordered fall-through must restore X from B, not C"
+    );
+    assert!(kept.workers[&(id_y, 0)].holds(&y_c));
     drop(kept);
     drop(deferred);
     assert!(index_matches_bindings(&f.admitted));
@@ -1097,19 +1191,15 @@ fn join_and_sweep_do_not_pin_unbound_workers_from_live_lists() {
         &mut join_deferred,
     );
     assert_eq!(
-        join_deferred.workers.len(),
+        join_deferred.0.len(),
         0,
         "unrelated join must not pin unbound workers from other live lists"
     );
 
-    let mut sweep_deferred = DeferredDrops::default();
-    f.admitted.swept_into(
-        &f.clock,
-        f.now + Duration::from_secs(1),
-        &mut sweep_deferred,
-    );
+    let (sweep_deferred, faults) = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(faults, 0);
     assert_eq!(
-        sweep_deferred.workers.len(),
+        sweep_deferred.0.len(),
         0,
         "steady sweep must not pin unbound workers from live lists"
     );

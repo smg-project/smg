@@ -970,8 +970,6 @@ fn a_pair_that_names_its_worker_under_a_capped_sessions_rule_goes_there_or_nowhe
     document.generation = 1;
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
     let mut rule = stock.rule(0).cloned().expect("the stock rule");
-    rule.sticky_header.clear();
-    rule.headers.clear();
     rule.inflight_cap = 1;
     document.set_rule(0, Some(rule));
     let engine = hosted(engine_of(&document));

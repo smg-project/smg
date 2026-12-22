@@ -258,7 +258,8 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
         let (mut buffers, mut column) = (Buffers::new(), Column::default());
         let read = table.fill(
             &request(prompt, 7, NOW),
-            table.reader,
+            None,
+            (false, Eligible::All),
             &mut buffers,
             &mut column,
             table.column.len(),

@@ -581,8 +581,12 @@ pub(in crate::tracking::rank_credit) fn run_the_live_read_step(point: u8) {
     }
 }
 
-fn on_live_read_step(step: impl FnMut(u8) + 'static) {
+pub(crate) fn on_live_read_step(step: impl FnMut(u8) + 'static) {
     LIVE_READ_STEP.with(|cell| *cell.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn clear_live_read_step() {
+    drop(LIVE_READ_STEP.with(RefCell::take));
 }
 
 #[test]

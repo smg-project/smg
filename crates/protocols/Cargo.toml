@@ -39,9 +39,8 @@ validator = { version = "0.20.0", features = ["derive"] }
 [dev-dependencies]
 criterion = "0.8"
 
-# Run the entry-check benchmark on jemalloc (`stats` enabled, matching the
-# gateway's default build), without setting the gateway's `_rjem_malloc_conf`
-# options.
+# Run the benchmarks on jemalloc (`stats` enabled, matching the gateway's
+# default build), without setting the gateway's `_rjem_malloc_conf` options.
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dev-dependencies]
 tikv-jemallocator = { workspace = true, features = ["stats"] }
 
@@ -49,6 +48,10 @@ tikv-jemallocator = { workspace = true, features = ["stats"] }
 name = "entry_check"
 harness = false
 required-features = ["axum"]
+
+[[bench]]
+name = "answer_write"
+harness = false
 
 [lints]
 workspace = true

@@ -9,7 +9,7 @@ use tonic::Status;
 use super::{embed, generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -213,15 +213,18 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
 
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
     let client = state.shared.loads_engine()?;
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        ranks,
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures),
         |dp_rank, max_total_num_tokens| unreported_entry(state, dp_rank, max_total_num_tokens),
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     let aggregate = sg::AggregateMetrics {
         total_running_reqs: aggregate.running,
         total_waiting_reqs: aggregate.waiting,
@@ -242,18 +245,19 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
     })
 }
 
-/// `None` names the answer's first entry, rank 0; a rank past the connected ones has no entry.
+/// `None` names the answer's first entry, its lowest managed rank; an unmanaged rank has none.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(sg::SchedulerLoad, bool)> {
-    let client = state.shared.engine().ok()?;
+) -> Option<(sg::SchedulerLoad, Sample)> {
+    let client = state.shared.live_engine().ok()?;
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |index| client.rank_load(index),
+        |index| crate::load_report::client_sample(client, index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures),
+        |sample, figures| reported_entry(state, &sample.snapshot, figures),
         |rank, max_total_num_tokens| unreported_entry(state, rank, max_total_num_tokens),
     )
 }

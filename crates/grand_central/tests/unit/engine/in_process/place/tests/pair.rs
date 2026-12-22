@@ -1,6 +1,6 @@
 //! The cases of a request with a pair's two lists.
 
-mod asked_again;
+pub(super) mod asked_again;
 mod budget;
 mod by_estimate;
 mod by_request;

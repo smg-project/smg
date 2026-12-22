@@ -89,6 +89,19 @@
       "case_ids": ["stream_opening_chunk_shape"]
     },
     {
+      "id": "json_schema_name_bounds_unchecked",
+      "field": "response_format.json_schema.name",
+      "today": "The entry check accepts any non-empty response_format.json_schema.name string without checking character set or the 64-character maximum under every profile (JsonSchemaFormat.name is String and validate_json_schema_shape in crates/protocols/src/common.rs checks only is_empty()).",
+      "documented": "The Create chat completion page states response_format.json_schema.name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64 (the published OpenAPI schema declares it as a required string with no pattern or maxLength).",
+      "kind": "undecided",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Accepted today by the entry check while the published Create page states a character set and 64-character maximum; kept as-is until whether to enforce those bounds is decided.",
+      "case_ids": [
+        "request_json_schema_name_outside_charset_accepted",
+        "request_json_schema_name_over_64_chars_accepted"
+      ]
+    },
+    {
       "id": "store_and_web_search_options_passthrough",
       "field": "store, web_search_options",
       "today": "Both store and web_search_options are accepted into the passthrough map and read by nothing on the serving path.",
@@ -110,6 +123,16 @@
         "request_allowed_tools_invalid_mode_refused",
         "request_allowed_tools_undeclared_tool_refused"
       ]
+    },
+    {
+      "id": "json_schema_name_empty_refused",
+      "field": "response_format.json_schema.name",
+      "today": "validate_json_schema_shape refuses response_format.json_schema.name: \"\" with 400 json_schema_name_empty (error.param: response_format) across all profiles.",
+      "documented": "The Create chat completion page and published OpenAPI schema declare response_format.json_schema.name as a required string with no minLength or pattern, stating it must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64.",
+      "kind": "undecided",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Refused today by validate_json_schema_shape without a recorded rationale while the OpenAPI schema sets no minLength on response_format.json_schema.name; kept as-is until whether to keep this refusal is decided.",
+      "case_ids": ["request_cross_field_response_format_empty_schema_name_refused"]
     }
   ],
   "request_cases": [
@@ -474,6 +497,7 @@
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "response_format",
+      "departure": "json_schema_name_empty_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -1070,6 +1094,56 @@
         }
       },
       "note": "513-character metadata value exceeds the documented 512-character limit."
+    },
+    {
+      "id": "request_json_schema_name_outside_charset_accepted",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-20",
+      "field": "response_format.json_schema.name",
+      "departure": "json_schema_name_bounds_unchecked",
+      "body": {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "my schema!",
+            "schema": {"type": "object"}
+          }
+        }
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/response_format/json_schema/name": "my schema!"
+        }
+      },
+      "note": "Space and punctuation fall outside the documented a-z, A-Z, 0-9, underscore, and dash character set."
+    },
+    {
+      "id": "request_json_schema_name_over_64_chars_accepted",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-20",
+      "field": "response_format.json_schema.name",
+      "departure": "json_schema_name_bounds_unchecked",
+      "body": {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "schema": {"type": "object"}
+          }
+        }
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/response_format/json_schema/name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "note": "65-character schema name exceeds the documented 64-character maximum under ProviderProfile::OpenAi."
     },
     {
       "id": "request_reasoning_effort_arbitrary_string_accepted",

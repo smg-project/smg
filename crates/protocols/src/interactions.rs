@@ -1,37 +1,35 @@
 // Gemini Interactions API types
 // https://ai.google.dev/gemini-api/docs/interactions
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use serde_with::skip_serializing_none;
-use validator::{Validate, ValidationError};
+use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
 use super::{
     common::{
-        default_true, deserialize_null_as_false, empty_tool_name, invalid,
-        validate_stop_sequence_len, Function, GenerationRequest,
+        deserialize_null_as_false, empty_tool_name, invalid, validate_stop_sequence_len, Function,
+        GenerationRequest,
     },
     sampling_params::validate_top_p_value,
     validated::Normalizable,
 };
 
 #[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Validate)]
-#[validate(schema(function = "validate_interactions_request"))]
+#[derive(Debug, Clone, Serialize)]
+// Wire aliases and defaults live in InteractionsField::from_str, Default, and visit_map.
 pub struct InteractionsRequest {
     pub model: Option<String>,
 
     pub agent: Option<String>,
 
-    #[validate(custom(function = "validate_input"))]
     pub input: InteractionsInput,
 
     #[serde(alias = "systemInstruction")]
     pub system_instruction: Option<String>,
 
-    #[validate(custom(function = "validate_tools"))]
     pub tools: Option<Vec<InteractionsTool>>,
 
     #[serde(alias = "responseFormat")]
@@ -50,7 +48,6 @@ pub struct InteractionsRequest {
     pub background: bool,
 
     #[serde(alias = "generationConfig")]
-    #[validate(nested)]
     pub generation_config: Option<GenerationConfig>,
 
     #[serde(alias = "agentConfig")]
@@ -69,7 +66,240 @@ pub struct InteractionsRequest {
     pub other: Map<String, Value>,
 }
 
+struct NullAsFalseSeed;
+
+impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_null_as_false(deserializer)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum InteractionsField {
+    Model,
+    Input,
+    Agent,
+    SystemInstruction,
+    Tools,
+    ResponseFormat,
+    ResponseMimeType,
+    Stream,
+    Store,
+    Background,
+    GenerationConfig,
+    AgentConfig,
+    ResponseModalities,
+    PreviousInteractionId,
+}
+
+impl InteractionsField {
+    const NAMES: [&'static str; 14] = [
+        "model",
+        "input",
+        "agent",
+        "system_instruction",
+        "tools",
+        "response_format",
+        "response_mime_type",
+        "stream",
+        "store",
+        "background",
+        "generation_config",
+        "agent_config",
+        "response_modalities",
+        "previous_interaction_id",
+    ];
+
+    #[inline]
+    fn from_str(key: &str) -> Option<Self> {
+        match key {
+            "model" => Some(Self::Model),
+            "input" => Some(Self::Input),
+            "agent" => Some(Self::Agent),
+            "system_instruction" | "systemInstruction" => Some(Self::SystemInstruction),
+            "tools" => Some(Self::Tools),
+            "response_format" | "responseFormat" => Some(Self::ResponseFormat),
+            "response_mime_type" | "responseMimeType" => Some(Self::ResponseMimeType),
+            "stream" => Some(Self::Stream),
+            "store" => Some(Self::Store),
+            "background" => Some(Self::Background),
+            "generation_config" | "generationConfig" => Some(Self::GenerationConfig),
+            "agent_config" | "agentConfig" => Some(Self::AgentConfig),
+            "response_modalities" | "responseModalities" => Some(Self::ResponseModalities),
+            "previous_interaction_id" | "previousInteractionId" => {
+                Some(Self::PreviousInteractionId)
+            }
+            _ => None,
+        }
+    }
+}
+
+// Exhaustiveness guard: adding or renaming a field fails to compile here.
+const _: fn(&InteractionsRequest) = |req| {
+    let InteractionsRequest {
+        model: _,
+        agent: _,
+        input: _,
+        system_instruction: _,
+        tools: _,
+        response_format: _,
+        response_mime_type: _,
+        stream: _,
+        store: _,
+        background: _,
+        generation_config: _,
+        agent_config: _,
+        response_modalities: _,
+        previous_interaction_id: _,
+        other: _,
+    } = req;
+};
+
+#[inline(never)]
+fn read_optional_interactions_field<'de, A: de::MapAccess<'de>>(
+    field: InteractionsField,
+    map: &mut A,
+    req: &mut InteractionsRequest,
+) -> Result<(), A::Error> {
+    match field {
+        InteractionsField::Model | InteractionsField::Input => {}
+        InteractionsField::Agent => req.agent = map.next_value()?,
+        InteractionsField::SystemInstruction => req.system_instruction = map.next_value()?,
+        InteractionsField::Tools => req.tools = map.next_value()?,
+        InteractionsField::ResponseFormat => req.response_format = map.next_value()?,
+        InteractionsField::ResponseMimeType => req.response_mime_type = map.next_value()?,
+        InteractionsField::Stream => req.stream = map.next_value_seed(NullAsFalseSeed)?,
+        InteractionsField::Store => req.store = map.next_value()?,
+        InteractionsField::Background => req.background = map.next_value()?,
+        InteractionsField::GenerationConfig => req.generation_config = map.next_value()?,
+        InteractionsField::AgentConfig => req.agent_config = map.next_value()?,
+        InteractionsField::ResponseModalities => req.response_modalities = map.next_value()?,
+        InteractionsField::PreviousInteractionId => {
+            req.previous_interaction_id = map.next_value()?;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn store_unknown_interactions_key(slot: &mut Option<String>, key: &str) {
+    *slot = Some(key.to_owned());
+}
+
+struct InteractionsKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for InteractionsKeySeed<'_> {
+    type Value = Option<InteractionsField>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for InteractionsKeySeed<'_> {
+    type Value = Option<InteractionsField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if let Some(field) = InteractionsField::from_str(value) {
+            return Ok(Some(field));
+        }
+        store_unknown_interactions_key(self.0, value);
+        Ok(None)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if let Some(field) = InteractionsField::from_str(&value) {
+            return Ok(Some(field));
+        }
+        *self.0 = Some(value);
+        Ok(None)
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        let text = std::str::from_utf8(value)
+            .map_err(|_| de::Error::invalid_value(de::Unexpected::Bytes(value), &self))?;
+        self.visit_str(text)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn insert_unknown_interactions_field<'de, A: de::MapAccess<'de>>(
+    other: &mut Map<String, Value>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    let key = unknown_key.take().unwrap_or_default();
+    let value = map.next_value()?;
+    other.insert(key, value);
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for InteractionsRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InteractionsRequestVisitor;
+
+        impl<'de> de::Visitor<'de> for InteractionsRequestVisitor {
+            type Value = InteractionsRequest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("struct InteractionsRequest")
+            }
+
+            #[inline(never)]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut req = InteractionsRequest::default();
+                let mut seen: u16 = 0;
+                let mut unknown_key: Option<String> = None;
+                while let Some(field) = map.next_key_seed(InteractionsKeySeed(&mut unknown_key))? {
+                    match field {
+                        Some(known) => {
+                            let bit = 1u16 << (known as u8);
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(
+                                    InteractionsField::NAMES[known as usize],
+                                ));
+                            }
+                            seen |= bit;
+                            match known {
+                                InteractionsField::Model => req.model = map.next_value()?,
+                                InteractionsField::Input => req.input = map.next_value()?,
+                                optional => {
+                                    read_optional_interactions_field(optional, &mut map, &mut req)?;
+                                }
+                            }
+                        }
+                        None => insert_unknown_interactions_field(
+                            &mut req.other,
+                            &mut unknown_key,
+                            &mut map,
+                        )?,
+                    }
+                }
+                if seen & (1u16 << (InteractionsField::Input as u8)) == 0 {
+                    return Err(de::Error::missing_field("input"));
+                }
+                Ok(req)
+            }
+        }
+
+        deserializer.deserialize_map(InteractionsRequestVisitor)
+    }
+}
+
 impl Default for InteractionsRequest {
+    #[inline]
     fn default() -> Self {
         Self {
             model: None,
@@ -197,8 +427,7 @@ impl Interaction {
     }
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "event_type")]
 pub enum InteractionStreamEvent {
     #[serde(rename = "interaction.start")]
@@ -247,8 +476,7 @@ pub enum InteractionStreamEvent {
     },
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
     Text {
@@ -344,11 +572,396 @@ pub enum Delta {
     },
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct InteractionsError {
     pub code: Option<String>,
     pub message: Option<String>,
+}
+
+mod stream_ser {
+    use serde::{ser::SerializeStruct, Serialize, Serializer};
+
+    use super::{Delta, InteractionStreamEvent, InteractionsError};
+
+    #[repr(transparent)]
+    struct SerSlot<const SLOT: u8, T>(T);
+
+    impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0.serialize(serializer)
+        }
+    }
+
+    #[repr(transparent)]
+    struct OptSome<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+    impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for OptSome<'_, SLOT, T> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_some(self.0)
+        }
+    }
+
+    #[inline(never)]
+    fn ser_some_oob<T: Serialize + ?Sized, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(value)
+    }
+
+    #[repr(transparent)]
+    struct OptSomeOob<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+    impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for OptSomeOob<'_, SLOT, T> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            ser_some_oob(self.0, serializer)
+        }
+    }
+
+    struct PlainTextDelta<'a>(Option<&'a str>);
+
+    impl Serialize for PlainTextDelta<'_> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut s = serializer.serialize_struct("Delta", 1 + usize::from(self.0.is_some()))?;
+            s.serialize_field("type", &SerSlot::<9, _>("text"))?;
+            if let Some(v) = self.0 {
+                s.serialize_field("text", &OptSome::<10, _>(v))?;
+            } else {
+                s.skip_field("text")?;
+            }
+            s.skip_field("annotations")?;
+            s.end()
+        }
+    }
+
+    macro_rules! ser_tagged_opts {
+        ($ser:expr, $name:literal, $tag_key:literal => $tag_val:literal $(, $f:ident)* $(,)?) => {{
+            let mut s = $ser.serialize_struct(
+                $name,
+                1usize $(+ usize::from($f.is_some()))*,
+            )?;
+            s.serialize_field($tag_key, $tag_val)?;
+            $(
+                if let Some(v) = $f {
+                    s.serialize_field(stringify!($f), &OptSome::<0, _>(v))?;
+                } else {
+                    s.skip_field(stringify!($f))?;
+                }
+            )*
+            s.end()
+        }};
+    }
+
+    #[inline(never)]
+    fn serialize_other_stream_event<S: Serializer>(
+        event: &InteractionStreamEvent,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match event {
+            InteractionStreamEvent::InteractionStart {
+                interaction,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "interaction.start",
+                interaction,
+                event_id
+            ),
+            InteractionStreamEvent::InteractionComplete {
+                interaction,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "interaction.complete",
+                interaction,
+                event_id
+            ),
+            InteractionStreamEvent::InteractionStatusUpdate {
+                interaction_id,
+                status,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "interaction.status_update",
+                interaction_id,
+                status,
+                event_id
+            ),
+            InteractionStreamEvent::ContentStart {
+                index,
+                content,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "content.start",
+                index,
+                content,
+                event_id
+            ),
+            InteractionStreamEvent::ContentStop { index, event_id } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "content.stop",
+                index,
+                event_id
+            ),
+            InteractionStreamEvent::Error { error, event_id } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "error",
+                error,
+                event_id
+            ),
+            InteractionStreamEvent::ContentDelta { .. } => serializer.serialize_unit(),
+        }
+    }
+
+    impl Serialize for InteractionStreamEvent {
+        #[inline]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::ContentDelta {
+                    index,
+                    event_id,
+                    delta,
+                } => {
+                    let mut s = serializer.serialize_struct(
+                        "InteractionStreamEvent",
+                        1 + usize::from(index.is_some())
+                            + usize::from(event_id.is_some())
+                            + usize::from(delta.is_some()),
+                    )?;
+                    s.serialize_field("event_type", &SerSlot::<0, _>("content.delta"))?;
+                    if let Some(v) = index {
+                        s.serialize_field("index", &OptSome::<1, _>(v))?;
+                    } else {
+                        s.skip_field("index")?;
+                    }
+                    if let Some(v) = event_id {
+                        s.serialize_field("event_id", &OptSome::<2, _>(v.as_str()))?;
+                    } else {
+                        s.skip_field("event_id")?;
+                    }
+                    match delta {
+                        Some(Delta::Text {
+                            text,
+                            annotations: None,
+                        }) => {
+                            s.serialize_field(
+                                "delta",
+                                &OptSome::<3, _>(&PlainTextDelta(text.as_deref())),
+                            )?;
+                            s.end()
+                        }
+                        Some(v) => {
+                            s.serialize_field("delta", &OptSome::<11, _>(v))?;
+                            s.end()
+                        }
+                        None => {
+                            s.skip_field("delta")?;
+                            s.end()
+                        }
+                    }
+                }
+                other @ (Self::InteractionStart { .. }
+                | Self::InteractionComplete { .. }
+                | Self::InteractionStatusUpdate { .. }
+                | Self::ContentStart { .. }
+                | Self::ContentStop { .. }
+                | Self::Error { .. }) => serialize_other_stream_event(other, serializer),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn serialize_other_delta<S: Serializer>(
+        delta: &Delta,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match delta {
+            Delta::Image {
+                data,
+                uri,
+                mime_type,
+                resolution,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "image", data, uri, mime_type, resolution)
+            }
+            Delta::Audio {
+                data,
+                uri,
+                mime_type,
+                channels,
+                sample_rate,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "audio", data, uri, mime_type, channels, sample_rate)
+            }
+            Delta::Document {
+                data,
+                uri,
+                mime_type,
+            } => ser_tagged_opts!(serializer, "Delta", "type" => "document", data, uri, mime_type),
+            Delta::Video {
+                data,
+                uri,
+                mime_type,
+                resolution,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "video", data, uri, mime_type, resolution)
+            }
+            Delta::ThoughtSummary { content } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "thought_summary", content)
+            }
+            Delta::ThoughtSignature { signature } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "thought_signature", signature)
+            }
+            Delta::FunctionCall {
+                name,
+                arguments,
+                id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "function_call", name, arguments, id)
+            }
+            Delta::FunctionResult {
+                name,
+                is_error,
+                result,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "function_result", name, is_error, result, call_id)
+            }
+            Delta::CodeExecutionCall { arguments, id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_call", arguments, id)
+            }
+            Delta::CodeExecutionResult {
+                result,
+                is_error,
+                signature,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_result", result, is_error, signature, call_id)
+            }
+            Delta::UrlContextCall { arguments, id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "url_context_call", arguments, id)
+            }
+            Delta::UrlContextResult {
+                signature,
+                result,
+                is_error,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "url_context_result", signature, result, is_error, call_id)
+            }
+            Delta::GoogleSearchCall { arguments, id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "google_search_call", arguments, id)
+            }
+            Delta::GoogleSearchResult {
+                signature,
+                result,
+                is_error,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "google_search_result", signature, result, is_error, call_id)
+            }
+            Delta::FileSearchCall { id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "file_search_call", id)
+            }
+            Delta::FileSearchResult { result } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "file_search_result", result)
+            }
+            Delta::McpServerToolCall {
+                name,
+                server_name,
+                arguments,
+                id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_call", name, server_name, arguments, id)
+            }
+            Delta::McpServerToolResult {
+                name,
+                server_name,
+                result,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_result", name, server_name, result, call_id)
+            }
+            Delta::Text { .. } => serializer.serialize_unit(),
+        }
+    }
+
+    impl Serialize for Delta {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::Text { text, annotations } => {
+                    let mut s = serializer.serialize_struct(
+                        "Delta",
+                        1 + usize::from(text.is_some()) + usize::from(annotations.is_some()),
+                    )?;
+                    s.serialize_field("type", &SerSlot::<4, _>("text"))?;
+                    if let Some(v) = text {
+                        s.serialize_field("text", &OptSome::<5, _>(v.as_str()))?;
+                    } else {
+                        s.skip_field("text")?;
+                    }
+                    if let Some(v) = annotations {
+                        s.serialize_field("annotations", &OptSomeOob::<6, _>(v))?;
+                        return s.end();
+                    }
+                    s.skip_field("annotations")?;
+                    s.end()
+                }
+                other @ (Self::Image { .. }
+                | Self::Audio { .. }
+                | Self::Document { .. }
+                | Self::Video { .. }
+                | Self::ThoughtSummary { .. }
+                | Self::ThoughtSignature { .. }
+                | Self::FunctionCall { .. }
+                | Self::FunctionResult { .. }
+                | Self::CodeExecutionCall { .. }
+                | Self::CodeExecutionResult { .. }
+                | Self::UrlContextCall { .. }
+                | Self::UrlContextResult { .. }
+                | Self::GoogleSearchCall { .. }
+                | Self::GoogleSearchResult { .. }
+                | Self::FileSearchCall { .. }
+                | Self::FileSearchResult { .. }
+                | Self::McpServerToolCall { .. }
+                | Self::McpServerToolResult { .. }) => serialize_other_delta(other, serializer),
+            }
+        }
+    }
+
+    impl Serialize for InteractionsError {
+        #[inline]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let Self { code, message } = self;
+            let mut s = serializer.serialize_struct(
+                "InteractionsError",
+                usize::from(code.is_some()) + usize::from(message.is_some()),
+            )?;
+            if let Some(v) = code {
+                s.serialize_field("code", &OptSome::<7, _>(v.as_str()))?;
+            } else {
+                s.skip_field("code")?;
+            }
+            if let Some(v) = message {
+                s.serialize_field("message", &OptSome::<8, _>(v.as_str()))?;
+            } else {
+                s.skip_field("message")?;
+            }
+            s.end()
+        }
+    }
 }
 
 #[skip_serializing_none]
@@ -563,13 +1176,119 @@ pub enum AgentConfig {
     },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum InteractionsInput {
     Text(String),
     Content(Content),
     Contents(Vec<Content>),
     Turns(Vec<Turn>),
+}
+
+const INTERACTIONS_INPUT_MISMATCH: &str =
+    "data did not match any variant of untagged enum InteractionsInput";
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InteractionsInputNonText {
+    Content(Content),
+    Contents(Vec<Content>),
+    Turns(Vec<Turn>),
+    Other(de::IgnoredAny),
+}
+
+// Isolates ContentVisitor::visit_map monomorphization so hot callers keep it inlined.
+struct ColdMapAccess<A>(A);
+
+impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ColdMapAccess<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        self.0.next_key_seed(seed)
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.next_value_seed(seed)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn deserialize_interactions_input_non_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InteractionsInput>, D::Error> {
+    match InteractionsInputNonText::deserialize(deserializer)? {
+        InteractionsInputNonText::Content(c) => Ok(Some(InteractionsInput::Content(c))),
+        InteractionsInputNonText::Contents(c) => Ok(Some(InteractionsInput::Contents(c))),
+        InteractionsInputNonText::Turns(t) => Ok(Some(InteractionsInput::Turns(t))),
+        InteractionsInputNonText::Other(_) => Ok(None),
+    }
+}
+
+impl<'de> Deserialize<'de> for InteractionsInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InteractionsInputVisitor;
+
+        impl<'de> de::Visitor<'de> for InteractionsInputVisitor {
+            type Value = Option<InteractionsInput>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str(INTERACTIONS_INPUT_MISMATCH)
+            }
+
+            #[inline]
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Some(InteractionsInput::Text(value.to_owned())))
+            }
+
+            #[inline]
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Some(InteractionsInput::Text(value)))
+            }
+
+            #[cold]
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                deserialize_interactions_input_non_text(de::value::MapAccessDeserializer::new(
+                    ColdMapAccess(map),
+                ))
+            }
+
+            #[cold]
+            fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                deserialize_interactions_input_non_text(de::value::SeqAccessDeserializer::new(seq))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+        }
+
+        deserializer
+            .deserialize_any(InteractionsInputVisitor)?
+            .ok_or_else(|| de::Error::custom(INTERACTIONS_INPUT_MISMATCH))
+    }
 }
 
 #[skip_serializing_none]
@@ -944,8 +1663,89 @@ pub enum ResponseModality {
     Audio,
 }
 
+#[inline]
+fn is_blank(s: &str) -> bool {
+    for &byte in s.as_bytes() {
+        if !matches!(byte, b' ' | b'\t'..=b'\r') {
+            return byte >= 0x80 && s.trim().is_empty();
+        }
+    }
+    true
+}
+
+#[inline]
 fn is_option_blank(v: Option<&String>) -> bool {
-    v.map(|s| s.trim().is_empty()).unwrap_or(true)
+    v.is_none_or(|s| is_blank(s))
+}
+
+#[inline(never)]
+fn check_slow_fields(req: &InteractionsRequest) -> Result<(), ValidationErrors> {
+    let mut errors: Option<ValidationErrors> = None;
+    if let Err(mut err) = validate_input(&req.input) {
+        err.add_param(Cow::Borrowed("value"), &&req.input);
+        errors.get_or_insert_default().add("input", err);
+    }
+    if let Some(ref tools) = req.tools {
+        if let Err(mut err) = validate_tools(tools) {
+            err.add_param(Cow::Borrowed("value"), &tools);
+            errors.get_or_insert_default().add("tools", err);
+        }
+    }
+    if let Some(ref generation_config) = req.generation_config {
+        if let Err(nested) = generation_config.validate() {
+            errors
+                .get_or_insert_default()
+                .merge_self("generation_config", Err(nested));
+        }
+    }
+    errors.map_or(Ok(()), Err)
+}
+
+#[cold]
+#[inline(never)]
+fn collect_interactions_schema_error(req: &InteractionsRequest) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    if let Err(err) = validate_interactions_request(req) {
+        errors.add("__all__", err);
+    }
+    errors
+}
+
+impl Validate for InteractionsRequest {
+    #[inline]
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let needs_slow = match &self.input {
+            InteractionsInput::Text(s) => {
+                is_blank(s) || self.tools.is_some() || self.generation_config.is_some()
+            }
+            _ => true,
+        };
+        if needs_slow {
+            check_slow_fields(self)?;
+        }
+        let has_model = !is_option_blank(self.model.as_ref());
+        let has_agent = !is_option_blank(self.agent.as_ref());
+        let has_schema_err = has_model == has_agent
+            || (self.response_format.is_some()
+                && is_option_blank(self.response_mime_type.as_ref()))
+            || (has_agent && !self.background)
+            || (has_model && self.background)
+            || (self.background && self.stream);
+        debug_assert_eq!(has_schema_err, validate_interactions_request(self).is_err());
+        if has_schema_err {
+            return Err(collect_interactions_schema_error(self));
+        }
+        Ok(())
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for InteractionsRequest {
+    type Args = ();
+
+    #[inline]
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        self.validate()
+    }
 }
 
 fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), ValidationError> {
@@ -1002,7 +1802,7 @@ fn validate_tools(tools: &[InteractionsTool]) -> Result<(), ValidationError> {
 
 fn validate_input(input: &InteractionsInput) -> Result<(), ValidationError> {
     let empty_msg = match input {
-        InteractionsInput::Text(s) if s.trim().is_empty() => Some("Input text cannot be empty"),
+        InteractionsInput::Text(s) if is_blank(s) => Some("Input text cannot be empty"),
         InteractionsInput::Content(content) if is_content_empty(content) => {
             Some("Input content cannot be empty")
         }
@@ -1077,7 +1877,7 @@ fn is_content_empty(content: &Content) -> bool {
 fn is_turn_empty(turn: &Turn) -> bool {
     match &turn.content {
         None => true,
-        Some(TurnContent::Text(s)) => s.trim().is_empty(),
+        Some(TurnContent::Text(s)) => is_blank(s),
         Some(TurnContent::Contents(contents)) => {
             contents.is_empty() || contents.iter().any(is_content_empty)
         }
@@ -1091,7 +1891,7 @@ fn validate_stop_sequences(seqs: &[String]) -> Result<(), ValidationError> {
             "Maximum 5 stop sequences allowed".to_string(),
         ));
     }
-    if seqs.iter().any(|s| s.trim().is_empty()) {
+    if seqs.iter().any(|s| is_blank(s)) {
         return Err(invalid(
             "stop_sequences_cannot_be_empty",
             "Stop sequences cannot contain empty strings".to_string(),
@@ -1482,6 +2282,245 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(request.extract_text_for_routing(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn interactions_deserialize_validate_and_is_blank_preserve_full_parity() {
+        // Every ASCII byte + Unicode whitespace matches str::trim().is_empty().
+        for byte in 0u8..=127 {
+            let s = String::from(byte as char);
+            assert_eq!(is_blank(&s), s.trim().is_empty(), "ascii byte {byte:#x}");
+        }
+        for s in [
+            "",
+            " \t\n\x0B\x0C\r ",
+            "\u{00A0}\u{2003}\u{3000}",
+            " \u{00A0}x",
+            "é",
+            "中",
+        ] {
+            assert_eq!(is_blank(s), s.trim().is_empty(), "{s:?}");
+        }
+
+        // Optional keys before required input, camelCase aliases, non-alphabetical unknown order,
+        // and explicit null on stream all decode identically across from_str/from_slice/from_value.
+        let body = r#"{
+            "z_extra": 1,
+            "systemInstruction": "be brief",
+            "responseFormat": {"type": "object"},
+            "responseMimeType": "application/json",
+            "stream": null,
+            "store": false,
+            "background": false,
+            "generationConfig": {"temperature": 0.5, "topP": 0.9, "maxOutputTokens": 64},
+            "agentConfig": {"type": "dynamic"},
+            "responseModalities": ["text"],
+            "previousInteractionId": "int_1",
+            "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+            "a_extra": "second",
+            "z_extra": 2,
+            "model": "m",
+            "input": "hello"
+        }"#;
+        let from_str: InteractionsRequest = serde_json::from_str(body).expect("from_str");
+        let from_slice: InteractionsRequest =
+            serde_json::from_slice(body.as_bytes()).expect("from_slice");
+        let val: Value = serde_json::from_str(body).expect("value");
+        let from_value: InteractionsRequest = serde_json::from_value(val).expect("from_value");
+        assert_eq!(from_str.model.as_deref(), Some("m"));
+        assert_eq!(from_str.system_instruction.as_deref(), Some("be brief"));
+        assert_eq!(
+            from_str.response_mime_type.as_deref(),
+            Some("application/json")
+        );
+        assert!(!from_str.stream);
+        assert!(!from_str.store);
+        assert!(!from_str.background);
+        assert_eq!(from_str.previous_interaction_id.as_deref(), Some("int_1"));
+        assert_eq!(from_str.tools.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            from_str
+                .generation_config
+                .as_ref()
+                .and_then(|g| g.max_output_tokens),
+            Some(64)
+        );
+        assert!(from_str.agent_config.is_some());
+        assert_eq!(from_str.response_modalities.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            from_str
+                .other
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["z_extra", "a_extra"]
+        );
+        assert_eq!(from_str.other["z_extra"], serde_json::json!(2));
+        assert_eq!(
+            serde_json::to_value(&from_str).unwrap(),
+            serde_json::to_value(&from_slice).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&from_str).unwrap(),
+            serde_json::to_value(&from_value).unwrap()
+        );
+
+        // Duplicate field (including alias collision), missing input, store:null, non-map refusals.
+        for (bad, needle) in [
+            (
+                r#"{"model":"m","input":"hi","system_instruction":"a","systemInstruction":"b"}"#,
+                "duplicate field `system_instruction`",
+            ),
+            (
+                r#"{"model":"m","model":"n","input":"hi"}"#,
+                "duplicate field `model`",
+            ),
+            (r#"{"model":"m"}"#, "missing field `input`"),
+            (
+                r#"{"model":"m","input":"hi","store":null}"#,
+                "invalid type: null",
+            ),
+            ("[]", "expected struct InteractionsRequest"),
+            (r#"{"model":"m","input":123}"#, INTERACTIONS_INPUT_MISMATCH),
+            (r#"{"model":"m","input":{}}"#, INTERACTIONS_INPUT_MISMATCH),
+            (
+                r#"{"model":"m","input":{"type":"text","text":"a","text":"b"}}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+            (
+                r#"{"model":"m","input":{"type":"text","type":"image","text":"a"}}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+            (
+                r#"{"model":"m","input":[{"role":"user","role":"model","content":"hi"}]}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+            (
+                r#"{"model":"m","input":[{"role":"user","content":"a","content":"b"}]}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+        ] {
+            let err = serde_json::from_str::<InteractionsRequest>(bad)
+                .expect_err("must fail")
+                .to_string();
+            assert!(err.contains(needle), "{bad}: {err}");
+        }
+
+        // Integer Content enum tags and duplicate-key Content seq fallback match derived untagged.
+        assert!(matches!(
+            serde_json::from_str::<InteractionsRequest>(
+                r#"{"model":"m","input":{"type":0,"text":"a"}}"#
+            )
+            .unwrap()
+            .input,
+            InteractionsInput::Content(Content::Text { text: Some(ref t), .. }) if t == "a"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<InteractionsRequest>(
+                r#"{"model":"m","input":[{"type":0,"text":"a"}]}"#
+            )
+            .unwrap()
+            .input,
+            InteractionsInput::Contents(ref v) if v.len() == 1
+        ));
+        let dup_content_seq: InteractionsRequest = serde_json::from_str(
+            r#"{"model":"m","input":[{"type":"text","text":"a","text":"b"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(dup_content_seq.input, InteractionsInput::Turns(ref v) if v.len() == 1));
+        assert!(dup_content_seq.validate().is_err());
+
+        // All four InteractionsInput shapes.
+        assert!(matches!(
+            serde_json::from_str::<InteractionsInput>("[]").unwrap(),
+            InteractionsInput::Contents(v) if v.is_empty()
+        ));
+        assert!(matches!(
+            serde_json::from_str::<InteractionsInput>(r#"{"type":"text","text":"a"}"#).unwrap(),
+            InteractionsInput::Content(_)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<InteractionsInput>(r#"[{"role":"user","content":"a"}]"#).unwrap(),
+            InteractionsInput::Turns(v) if v.len() == 1
+        ));
+        // Positional single-Content sequences match the derived untagged enum.
+        let seq_content: InteractionsRequest =
+            serde_json::from_str(r#"{"model":"m","store":false,"input":["text","hello",null]}"#)
+                .unwrap();
+        assert!(matches!(
+            seq_content.input,
+            InteractionsInput::Content(Content::Text {
+                text: Some(ref s),
+                annotations: None,
+            }) if s == "hello"
+        ));
+        assert!(seq_content.validate().is_ok());
+
+        // Validate + ValidateArgs<Args = ()> multi-field collection & skip_on_field_errors.
+        fn assert_both<'v_a, T: Validate + ValidateArgs<'v_a, Args = ()>>(req: &T) {
+            assert_eq!(req.validate(), req.validate_with_args(()));
+        }
+        let multi: InteractionsRequest = serde_json::from_str(
+            r#"{"input":" ","tools":[{"type":"function","name":""}],"generation_config":{"temperature":9.0}}"#,
+        )
+        .unwrap();
+        assert_both(&multi);
+        let errs = multi.validate().expect_err("multi-field must fail");
+        let keys: Vec<&str> = errs.errors().keys().map(|k| k.as_ref()).collect();
+        for expected in ["input", "tools", "generation_config"] {
+            assert!(keys.contains(&expected), "missing {expected}: {keys:?}");
+        }
+        assert!(
+            !keys.contains(&"__all__"),
+            "schema must skip on field errors"
+        );
+
+        let schema_only: InteractionsRequest = serde_json::from_str(r#"{"input":"hi"}"#).unwrap();
+        assert_both(&schema_only);
+        assert!(schema_only
+            .validate()
+            .expect_err("schema error")
+            .field_errors()
+            .contains_key("__all__"));
+
+        // Minimal Validate regressions without slow tools/generation_config fields.
+        let blank_text: InteractionsRequest =
+            serde_json::from_str(r#"{"model":"m","input":"   "}"#).unwrap();
+        assert_both(&blank_text);
+        let blank_errs = blank_text.validate().expect_err("blank text must fail");
+        assert_eq!(
+            blank_errs.field_errors()["input"][0].code.as_ref(),
+            "input_cannot_be_empty"
+        );
+
+        for (body, expected_code) in [
+            (
+                r#"{"agent":"a","background":true,"stream":true,"input":"hi"}"#,
+                "background_conflicts_with_stream",
+            ),
+            (r#"{"agent":"a","input":"hi"}"#, "agent_requires_background"),
+            (
+                r#"{"model":"m","background":true,"input":"hi"}"#,
+                "background_requires_agent",
+            ),
+            (
+                r#"{"model":"m","response_format":{"type":"object"},"input":"hi"}"#,
+                "response_mime_type_required",
+            ),
+            (
+                r#"{"model":"m","agent":"a","background":true,"input":"hi"}"#,
+                "model_and_agent_mutually_exclusive",
+            ),
+        ] {
+            let req: InteractionsRequest = serde_json::from_str(body).unwrap();
+            assert_both(&req);
+            let errs = req.validate().expect_err(body);
+            assert_eq!(
+                errs.field_errors()["__all__"][0].code.as_ref(),
+                expected_code,
+                "{body}"
+            );
         }
     }
 }
