@@ -902,8 +902,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 ### From a spec store
 
-- `--spec-store` uses an existing directory with a lock and support for hard links.
-  It runs with a process-local lease.
+- The standalone controller CLI no longer accepts `--spec-store` and requires `--spec-file`.
+  Write RPCs (`APPLY_MODE_ENFORCE`, `APPLY_MODE_AUDIT` and `RollbackPolicySpec`) return `UNIMPLEMENTED`.
+  The library's `Controller::spec_store` still uses an existing directory with a lock and support for hard links, with a process-local lease.
 
 - Startup loads the newest file that runs, or starts with no spec in an empty store.
   An empty store can report ready.
@@ -968,37 +969,28 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 ### The three calls
 
-- `ApplyPolicySpec` requires a mode.
-  Use `yaml` or `json` for the spec's format.
+- `ApplyPolicySpec` serves `APPLY_MODE_DRY_RUN` only, with `yaml` or `json` as the format.
+  `APPLY_MODE_ENFORCE` and `APPLY_MODE_AUDIT` return `UNIMPLEMENTED`.
+  An omitted or unknown mode returns `INVALID_ARGUMENT`.
 
-- `DRY_RUN` on either source checks the candidate under that source's rules.
-  `ENFORCE` writes only under a store.
-  `AUDIT` runs under either source, and writes only under a store.
-
-- Both can take the current `expected_digest` as a guard.
+- `DRY_RUN` checks the candidate spec against the running generation and changes nothing.
+  It can take the current `expected_digest` as a guard.
 
 - A verdict can include before and after needs, or one issue with a field path when one applies.
-
-- `AUDIT` runs the spec it is handed as shadows of the standing one: see [An audit](#an-audit).
+  Every `DRY_RUN` answer carries `read_only` true.
 
 - `GetPolicySpec` returns this replica's standing spec, or a generation by number if held.
   It returns `NOT_FOUND` when none is held.
 
-- A controller with no spec source and no spec held serves none of the three calls: each returns `UNIMPLEMENTED`.
-  A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, the other two where it leads.
+- A controller with no spec source and no spec held serves neither `GetPolicySpec` nor `ApplyPolicySpec`: both return `UNIMPLEMENTED`.
+  A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, `ApplyPolicySpec` dry-run where it leads.
 
-- `RollbackPolicySpec` under a store reapplies a named retained generation using a new number.
-  A rollback to the spec that stands changes nothing.
+- `RollbackPolicySpec` returns `UNIMPLEMENTED` on every controller.
+  Edit `--spec-file` to change or roll back the policy spec.
 
-- Enforce and rollback under a file return `read_only` before the spec is validated.
-  An audit there is taken: see [An audit under a file](#an-audit-under-a-file).
+- The dry-run queue has room for up to 32 waiting.
 
-- A replica built with no source takes no audit.
-  `AUDIT` there returns `read_only` as `ENFORCE` does: it has no file whose next spec would end one.
-
-- Each dry-run and write queue has room for up to 32 waiting.
-
-- Both use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
+- Dry runs use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
 
 ### An audit
 

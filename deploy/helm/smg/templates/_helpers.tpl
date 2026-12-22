@@ -1102,16 +1102,12 @@ it off every replica is a controller of its own, and two would each lead
 alone: the render refuses them. The count is compared as a reader of the
 rendered manifest takes it: a text that reads there as a number above one
 (2e0, or a 2 after a blank) is refused as that number is. It is written as
-the values hold it: a null stays the API's default. Beside a spec store the
-refusal says one way out, not two: a store takes no election.
+the values hold it: a null stays the API's default.
 */}}
 {{- define "smg.grandCentralReplicas" -}}
 {{- $replicas := .Values.grandCentral.replicas -}}
 {{- $read := include "smg.grandCentralReplicaCount" . -}}
 {{- if and (gt (int $read) 1) (not (include "smg.grandCentralElection" .)) -}}
-{{- if include "smg.grandCentralSpecStore" . -}}
-{{- fail (printf "grandCentral.replicas is %v beside grandCentral.specStoreClaim: each replica would lead alone, and a spec store holds one controller's generations. Keep one replica" $replicas) -}}
-{{- end -}}
 {{- fail (printf "grandCentral.replicas is %v with grandCentral.election.enabled off: each replica would lead alone. Turn the election on, or keep one replica" $replicas) -}}
 {{- end -}}
 {{- $replicas -}}
@@ -1185,37 +1181,6 @@ line is the document's own.
 {{- end }}
 
 {{/*
-Grand Central spec store -- the claim named in
-grandCentral.specStoreClaim, and empty when none is named: the
-controller then runs the document of grandCentral.spec from its file. A
-store is the other source of the controller's spec. The controller is
-passed --spec-store on the claim's mount: it starts on the newest
-generation on file, and writes each generation an operator applies there.
-What the controller refuses at start beside a store is refused here, in
-its reasons: a document in grandCentral.spec, since a start names one
-source of its spec, and the election, since a standby does not follow an
-applied generation yet and the controller takes no store beside a lease
-another replica can take. More than one replica is refused where the count
-is judged. A value that is no text is refused as written, where the
-schema's check is skipped.
-*/}}
-{{- define "smg.grandCentralSpecStore" -}}
-{{- $claim := (.Values.grandCentral).specStoreClaim -}}
-{{- if not (or (kindIs "invalid" $claim) (kindIs "string" $claim)) -}}
-{{- fail (printf "grandCentral.specStoreClaim is %s: the name of a PersistentVolumeClaim, as text" (toJson $claim)) -}}
-{{- end -}}
-{{- if $claim -}}
-{{- if (.Values.grandCentral).spec -}}
-{{- fail (printf "grandCentral.specStoreClaim names %s and grandCentral.spec holds a document: the controller refuses a start that names two sources of its policy spec. Set grandCentral.spec to null and upgrade with --reset-then-reuse-values or --reset-values, which drops the release's other overrides: give them again (an empty map does not clear a reused document, and under --reuse-values a null does not either), or leave the claim unnamed" $claim) -}}
-{{- end -}}
-{{- if include "smg.grandCentralElection" . -}}
-{{- fail (printf "grandCentral.specStoreClaim names %s with grandCentral.election.enabled on: another replica can take the controller's lease, and a standby does not follow an applied generation in this build. Turn the election off, or keep the spec document" $claim) -}}
-{{- end -}}
-{{- $claim -}}
-{{- end -}}
-{{- end }}
-
-{{/*
 Grand Central CLI arguments -- every argument is a flag of
 smg-grand-central, each from a value. The controller's id is not here:
 the flag reads HOSTNAME, the pod's name. What the controller refuses at
@@ -1231,9 +1196,7 @@ rolls no pod. With the election on the Lease is named,
 and the pod's own address, which the kubelet writes in place of $(POD_IP):
 the holder of the Lease is named by an address the others can dial. The
 spec file named is the one the Deployment mounts the document as: the one
-key of the document's ConfigMap, under the mount's directory. Where a spec
-store's claim is named the store's directory is passed in the file's
-place: the claim's mount.
+key of the document's ConfigMap, under the mount's directory.
 */}}
 {{- define "smg.grandCentralArgs" -}}
 {{- $controller := .Values.grandCentral -}}
@@ -1305,13 +1268,8 @@ place: the claim's mount.
 - "--advertise-address"
 - "$(POD_IP)"
 {{- end }}
-{{- if include "smg.grandCentralSpecStore" . }}
-- "--spec-store"
-- "/var/lib/smg/spec"
-{{- else }}
 - "--spec-file"
 - "/etc/smg/policy-spec/spec.yaml"
-{{- end }}
 {{- range $controller.extraArgs }}
 - {{ . | quote }}
 {{- end }}

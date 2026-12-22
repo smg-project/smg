@@ -376,6 +376,7 @@
       "then": {
         "required": [
           "replicas",
+          "spec",
           "ports",
           "service",
           "logging",
@@ -387,16 +388,9 @@
           "shutdownGracePeriodSeconds",
           "terminationGraceMarginSeconds"
         ],
-        "if": {
-          "required": ["specStoreClaim"],
-          "properties": { "specStoreClaim": { "type": "string", "minLength": 1 } }
-        },
-        "else": {
-          "required": ["spec"],
-          "properties": { "spec": { "type": "object", "minProperties": 1 } }
-        },
         "properties": {
           "replicas": { "type": "integer" },
+          "spec": { "type": "object", "minProperties": 1 },
           "ports": {
             "type": "object",
             "required": ["gateway", "control", "replication", "admin"],
@@ -471,11 +465,6 @@
           }
         },
         "spec": { "type": ["object", "null"] },
-        "specStoreClaim": {
-          "type": ["string", "null"],
-          "maxLength": 253,
-          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
-        },
         "ports": {
           "type": ["object", "null"],
           "additionalProperties": false,
