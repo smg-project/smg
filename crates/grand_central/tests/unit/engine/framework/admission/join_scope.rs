@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{
-            AtomicBool, AtomicUsize,
+            AtomicBool, AtomicU8, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
         Arc,
@@ -24,8 +24,8 @@ use smg_worker::{
     },
     load::state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
     test_support::{
-        counting_url_reads, ready_worker, without_runtime_state, LoadReaders, WorkerMonitor,
-        WorkerRegistry,
+        counting_url_reads, panicking_reads, ready_worker, without_runtime_state, LoadReaders,
+        WorkerMonitor, WorkerRegistry, PANIC_ROUTING_STATE,
     },
     worker::WorkerStatus,
 };
@@ -2845,5 +2845,331 @@ async fn sweep_retirement_closes_admission_latch_before_rebind_or_restate_panic(
         assert!(lim_b.open());
         assert_kept_invariants(&admitted);
         drop((l_a2, l_b));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn decode_only_join_retries_pending_prefill_overload_before_waking_pd_turn() {
+    for reopen_existing in [true, false] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mask_p = Arc::new(AtomicU8::new(0));
+        let mask_other = Arc::new(AtomicU8::new(0));
+        let prefill = panicking_reads(
+            ready_worker("http://retry-pd-p:8000", MODEL),
+            Arc::clone(&mask_p),
+        );
+        let decode1 = ready_worker("http://retry-pd-d1:8000", MODEL);
+        let decode2 = ready_worker("http://retry-pd-d2:8000", MODEL);
+        let other = panicking_reads(
+            ready_worker("http://retry-other:8000", "model-other"),
+            Arc::clone(&mask_other),
+        );
+        for w in [&prefill, &decode1, &decode2, &other] {
+            assert!(registry.register(Arc::clone(w)).is_some());
+        }
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&prefill, 0, &QueuedSample(1), t0);
+        monitor.apply_pushed_load(&decode1, 0, &QueuedSample(6), t0);
+        monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
+        let prefill_rule = LoadLimitRule {
+            role: "prefill",
+            index: 0,
+            pool: 0,
+            ..load_limit(&terms, 5.0, Some(&tally))
+        };
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            index: 1,
+            pool: 1,
+            ..load_limit(&terms, 5.0, Some(&tally))
+        };
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let mut admitted = Admitted::new(2);
+        admitted.admit(
+            "pd",
+            (i32::MIN, -1),
+            vec![prefill_rule, decode_rule],
+            enforce,
+            [0],
+        );
+        admitted.admit(
+            "other",
+            (i32::MIN, -1),
+            vec![load_limit(&terms, 5.0, Some(&tally))],
+            enforce,
+            [1],
+        );
+        let lim = admitted.load_limits(0, MODEL).expect("pd");
+        let lim_other = admitted.load_limits(1, "model-other").expect("other");
+        let (id_p, id_d1, id_d2, id_o) = (
+            worker_id(&*prefill),
+            worker_id(&*decode1),
+            worker_id(&*decode2),
+            worker_id(&*other),
+        );
+
+        let list_p: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+        let list_d1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode1)]);
+        let list_o: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+        admitted.staffed(&lim, 0, (&list_p, &[id_p], None), Some(&s0), &clock, t0);
+        admitted.staffed(&lim, 1, (&list_d1, &[id_d1], None), Some(&s0), &clock, t0);
+        admitted.staffed(
+            &lim_other,
+            0,
+            (&list_o, &[id_o], None),
+            Some(&s0),
+            &clock,
+            t0,
+        );
+        assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+        assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+        lim.waits(true);
+
+        let t1 = t0 + Duration::from_millis(10);
+        mask_p.store(PANIC_ROUTING_STATE, SeqCst);
+        mask_other.store(PANIC_ROUTING_STATE, SeqCst);
+        monitor.apply_pushed_load(&prefill, 0, &QueuedSample(10), t1);
+        monitor.apply_pushed_load(&other, 0, &QueuedSample(10), t1);
+        monitor.flush_pushed_for_test();
+        let s1 = monitor.load_snapshot();
+        assert_eq!(admitted.reported(&s1, &clock, t1), 2);
+        assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+        mask_p.store(0, SeqCst);
+        let t2 = t1 + Duration::from_millis(10);
+        let (join_w, join_id) = if reopen_existing {
+            (&decode1, id_d1)
+        } else {
+            (&decode2, id_d2)
+        };
+        monitor.apply_pushed_load(join_w, 0, &QueuedSample(1), t2);
+        monitor.flush_pushed_for_test();
+        let s2 = monitor.load_snapshot();
+
+        let list_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(join_w)]);
+        let mut drops = DeferredDrops::default();
+        let (woke, faults) = admitted.staffed_into(
+            &lim,
+            1,
+            (&list_d2, &[join_id], None),
+            Some(&s2),
+            (&clock, t2),
+            &mut drops,
+        );
+        drop(drops);
+        assert_eq!(
+            faults, 0,
+            "decode-only join must not retry unrelated admission's pending key"
+        );
+        if reopen_existing {
+            assert!(woke, "reopening full decode worker returns reopened");
+        }
+
+        let part = Part {
+            tokens: 0,
+            uncached: 0,
+        };
+        assert!(
+            !lim.book(part, FIRST | DECODES),
+            "decode-only join must retry pending prefill overload before waking a PD turn (reopen_existing={reopen_existing})"
+        );
+        lim.waits(false);
+        assert!(!lim.open());
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Prefill, (id_p, 0)),
+            Some(true)
+        );
+        assert_kept_invariants(&admitted);
+        drop((list_p, list_d1, list_d2, list_o));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn join_time_restate_expired_routing_state_panic_uncounts_expired_prefill_before_pd_wake() {
+    for drop_first_list in [true, false] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mask_p = Arc::new(AtomicU8::new(0));
+        let prefill_p = panicking_reads(
+            ready_worker("http://exp-rs-p:8000", MODEL),
+            Arc::clone(&mask_p),
+        );
+        let prefill_q = ready_worker("http://exp-rs-q:8000", MODEL);
+        let decode = ready_worker("http://exp-rs-d:8000", MODEL);
+        for w in [&prefill_p, &prefill_q, &decode] {
+            assert!(registry.register(Arc::clone(w)).is_some());
+        }
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&prefill_p, 0, &QueuedSample(1), t0);
+        monitor.apply_pushed_load(&prefill_q, 0, &QueuedSample(6), t0);
+        monitor.apply_pushed_load(&decode, 0, &QueuedSample(6), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+
+        let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let mut admitted = Admitted::new(1);
+        admitted.name_signals(std::slice::from_ref(&held));
+        let prefill_rule = LoadLimitRule {
+            role: "prefill",
+            index: 0,
+            pool: 0,
+            signals: [(held, 1.0)].into_iter().collect(),
+            ..load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )
+        };
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            index: 1,
+            pool: 1,
+            ..load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )
+        };
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        admitted.admit(
+            "pd",
+            (i32::MIN, -1),
+            vec![prefill_rule, decode_rule],
+            enforce,
+            [0],
+        );
+        let lim = admitted.load_limits(0, MODEL).expect("pd");
+        let (id_p, id_q, id_d) = (
+            worker_id(&*prefill_p),
+            worker_id(&*prefill_q),
+            worker_id(&*decode),
+        );
+
+        let list_p1: Arc<[Arc<dyn Worker>]> =
+            Arc::from([Arc::clone(&prefill_p), Arc::clone(&prefill_q)]);
+        let list_p2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill_q)]);
+        let list_d1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+        admitted.staffed(
+            &lim,
+            0,
+            (&list_p1, &[id_p, id_q], None),
+            Some(&s0),
+            &clock,
+            t0,
+        );
+        admitted.staffed(&lim, 0, (&list_p2, &[id_q], None), Some(&s0), &clock, t0);
+        admitted.staffed(&lim, 1, (&list_d1, &[id_d], None), Some(&s0), &clock, t0);
+        assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+        lim.waits(true);
+
+        let t1 = t0 + Duration::from_secs(5);
+        monitor.apply_pushed_load(&prefill_q, 0, &QueuedSample(6), t1);
+        monitor.flush_pushed_for_test();
+        assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t1), 0);
+        let list_p1 = if drop_first_list {
+            drop(list_p1);
+            None
+        } else {
+            Some(list_p1)
+        };
+
+        let t_past = t0 + MAX_AGE + Duration::from_millis(10);
+        monitor.apply_pushed_load(&decode, 0, &QueuedSample(1), t_past);
+        monitor.flush_pushed_for_test();
+        let s_d = monitor.load_snapshot();
+
+        mask_p.store(PANIC_ROUTING_STATE, SeqCst);
+        let list_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+        let mut drops = DeferredDrops::default();
+        let (woke, faults) = admitted.staffed_into(
+            &lim,
+            1,
+            (&list_d2, &[id_d], None),
+            Some(&s_d),
+            (&clock, t_past),
+            &mut drops,
+        );
+        drop(drops);
+        assert!(woke, "reopening full decode worker preserves decode wake");
+        assert_eq!(
+            faults, 1,
+            "expired prefill routing_state panic counts one fault"
+        );
+
+        let part = Part {
+            tokens: 0,
+            uncached: 0,
+        };
+        assert!(
+            !lim.book(part, FIRST | DECODES),
+            "join-time expiry panic must uncount expired prefill capacity before waking a PD turn (drop_first_list={drop_first_list})"
+        );
+        lim.waits(false);
+        assert!(!lim.open());
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Prefill, (id_p, 0)),
+            Some(true)
+        );
+        assert_eq!(
+            admitted.refresh(&clock, t_past + Duration::from_millis(1)),
+            (false, 0)
+        );
+        assert_kept_invariants(&admitted);
+
+        if drop_first_list {
+            let (swept_drops, swept_faults) =
+                admitted.swept(&clock, t_past + Duration::from_secs(1));
+            drop(swept_drops);
+            assert_eq!(swept_faults, 0);
+            assert!(!lim.open());
+            assert!(!lim.book(part, FIRST | DECODES));
+        } else {
+            mask_p.store(0, SeqCst);
+            let t_heal = t_past + Duration::from_secs(1);
+            monitor.apply_pushed_load(&prefill_p, 0, &QueuedSample(1), t_heal);
+            monitor.flush_pushed_for_test();
+            assert_eq!(
+                admitted.reported(&monitor.load_snapshot(), &clock, t_heal),
+                0
+            );
+            assert!(lim.open());
+            assert!(lim.book(part, FIRST | DECODES));
+            lim.unbook(FIRST | DECODES);
+        }
+        assert_kept_invariants(&admitted);
+        drop((list_p1, list_p2, list_d1, list_d2));
     }
 }

@@ -338,6 +338,31 @@ impl LoadLimitRule {
         (capacity > 0.0).then_some((used, bound, reported))
     }
 
+    fn inputs_missing(
+        &self,
+        report: Option<&(LoadRow, u64)>,
+        cells: &[SignalCell],
+        now_micros: u64,
+    ) -> bool {
+        if self.loads
+            && report
+                .and_then(|(row, _)| self.terms.report_sum(row))
+                .is_none()
+        {
+            return true;
+        }
+        let facts = RequestFacts {
+            now_micros,
+            ..RequestFacts::default()
+        };
+        let value = |s: &SignalColumn| s.among(cells, s.oldest(&facts));
+        self.signals.iter().any(|(s, _)| value(s).is_none())
+            || matches!(
+                &self.capacity,
+                Some(OwnLimit::Signal(s)) if value(s).is_none_or(|c| c <= 0.0)
+            )
+    }
+
     fn reads_report(&self) -> bool {
         let by_signal = matches!(self.capacity, Some(OwnLimit::Signal(_)));
         self.loads || !self.signals.is_empty() || by_signal
@@ -1679,6 +1704,7 @@ fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<
 
 fn park_due(held: &mut Held, now_micros: u64) -> u64 {
     if held.valid_through == 0 || now_micros > held.valid_through {
+        held.uncount_expired(now_micros);
         held.valid_through = u64::MAX;
     }
     held.valid_through
@@ -2063,6 +2089,60 @@ impl Held {
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+            }
+        }
+    }
+
+    #[cold]
+    fn uncount_expired(&mut self, now_micros: u64) {
+        let cells = self.cells.row(0).unwrap_or_default();
+        for member in &mut self.of {
+            let (load_limits, load) = (&*member.load_limits, &member.since.load);
+            let cur = load.over.load(SeqCst);
+            let levels = load_limits.hold.entries.levels();
+            let may_open = cur & NOT_READY == 0
+                && ((0..levels).any(|l| has_room(cur, l))
+                    || member.since.has_sends()
+                    || load.on.read() != (0, 0, 0)
+                    || load.live_worker.is_some());
+            if !may_open {
+                continue;
+            }
+            let (mut bits, mut missing) = (0_u64, 0_u64);
+            for (at, (rule, _)) in load_limits.limits().enumerate() {
+                if rule.pool != member.pool
+                    || !rule.inputs_missing(self.report.as_ref(), cells, now_micros)
+                {
+                    continue;
+                }
+                missing |= 1 << at;
+                if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
+                    bits |= uncounted_bit(at);
+                }
+                if rule.reads_report() && self.report.is_none() {
+                    bits |= UNREPORTED;
+                }
+            }
+            if bits != 0 {
+                let was = load.over.fetch_or(bits, SeqCst);
+                let is = was | bits;
+                if was != is {
+                    load_limits.moved(member.pool, was, is);
+                    load_limits.close(member.pool);
+                    member.since.mark_sizing_dirty();
+                }
+            }
+            if missing != 0 {
+                for (at, ((_, stated), part)) in load_limits
+                    .readings(load)
+                    .zip(&mut member.parts)
+                    .enumerate()
+                {
+                    if missing & (1 << at) != 0 {
+                        *part = None;
+                        stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                    }
+                }
             }
         }
     }
@@ -2604,6 +2684,44 @@ fn reconcile_keys(
         }
     }
     rebound
+}
+
+fn pending_for_affected(kept: &Kept, restate_keys: &mut Vec<Key>) {
+    if kept.retry.is_empty() {
+        return;
+    }
+    let by_num = |m: &Member| kept.known_by_number.get(&m.load_limits.number()).copied();
+    let mut affected = kept.pending_latches.clone();
+    for &k in &*restate_keys {
+        if let Some(h) = kept.workers.get(&k) {
+            affected.extend(h.of.iter().filter_map(by_num));
+        }
+    }
+    let mut extra: Vec<Key> = kept
+        .retry
+        .iter()
+        .copied()
+        .filter(|k| restate_keys.binary_search(k).is_err())
+        .collect();
+    extra.sort_unstable();
+    let mut grew = true;
+    while grew && !extra.is_empty() {
+        grew = false;
+        extra.retain(|&k| {
+            let Some(h) = kept.workers.get(&k) else {
+                return false;
+            };
+            let hit =
+                h.of.iter()
+                    .any(|m| by_num(m).is_some_and(|i| affected.contains(&i)));
+            if hit {
+                affected.extend(h.of.iter().filter_map(by_num));
+                restate_keys.push(k);
+                grew = true;
+            }
+            !hit
+        });
+    }
 }
 
 fn prune_pool(
@@ -3399,6 +3517,7 @@ impl Admitted {
         }
         restate_keys.sort_unstable();
         restate_keys.dedup();
+        pending_for_affected(kept, &mut restate_keys);
         rebound |= reconcile_keys(kept, &restate_keys, wake, def);
         if !rebound && !joined_new {
             kept.last_cursor = prev_cursor;
