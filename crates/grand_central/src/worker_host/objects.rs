@@ -21,6 +21,8 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
 use smg_worker::{
     connection::{
         engine::EngineConnector,
@@ -153,6 +155,8 @@ struct Held {
     #[cfg(feature = "in-process")]
     outgoing_guards: usize,
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
+    #[cfg(feature = "discovery")]
+    by_endpoint: HashMap<EndpointKey, Vec<WorkerId>>,
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
@@ -244,6 +248,16 @@ impl Held {
         }
     }
 
+    #[cfg(feature = "discovery")]
+    fn unindex_discovery(&mut self, row: WorkerId, key: &EndpointKey) {
+        if let Some(rows) = self.by_endpoint.get_mut(key) {
+            rows.retain(|&id| id != row);
+            if rows.is_empty() {
+                self.by_endpoint.remove(key);
+            }
+        }
+    }
+
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
     /// writes one object twice keeps its entry.
     fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
@@ -252,6 +266,10 @@ impl Held {
             self.by_object.remove(&place_of(&stood.object));
             #[cfg(feature = "in-process")]
             self.retain_outgoing(&stood);
+            #[cfg(feature = "discovery")]
+            if let Some(key) = discovery_key(&stood) {
+                self.unindex_discovery(row, &key);
+            }
             return self.rows.remove(&id);
         };
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
@@ -260,6 +278,19 @@ impl Held {
             #[cfg(feature = "in-process")]
             if !Arc::ptr_eq(&stood.object, &laid.object) {
                 self.retain_outgoing(stood);
+            }
+        }
+        #[cfg(feature = "discovery")]
+        {
+            let old_key = stood.as_ref().and_then(|(_, s)| discovery_key(s));
+            let new_key = discovery_key(&laid);
+            if old_key != new_key {
+                if let Some(key) = old_key {
+                    self.unindex_discovery(row, &key);
+                }
+                if let Some(key) = new_key {
+                    self.by_endpoint.entry(key).or_default().push(row);
+                }
             }
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
@@ -281,6 +312,15 @@ impl<G> Drop for OutgoingGuard<'_, G> {
                 .then(|| std::mem::take(&mut held.outgoing))
         };
         drop(drained);
+    }
+}
+
+#[cfg(feature = "discovery")]
+fn discovery_key(laid: &Laid) -> Option<EndpointKey> {
+    if matches!(&laid.remainder.maker, Registrant::Provider(b) if b.provider() == DISCOVERY) {
+        endpoint_key(laid.object.url()).ok()
+    } else {
+        None
     }
 }
 
@@ -1757,11 +1797,6 @@ impl<G> Objects<G> {
 
     pub(super) fn staged_len(&self) -> usize {
         self.staged.lock().by_object.len()
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn lock_staged_for_test(&self) -> impl Drop + '_ {
-        self.staged.lock()
     }
 
     #[cfg(feature = "controller")]

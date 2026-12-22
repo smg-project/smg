@@ -1,5 +1,5 @@
-//! Engine upkeep, registry events and load publications share one task, so a stage that blocks on a
-//! report delays all three.
+//! Engine upkeep, deferred order wakes, registry events and load publications share one task, so a
+//! slow wake or a stage that blocks on a report delays all four.
 
 use std::{
     fmt,
@@ -15,7 +15,10 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
-use tokio::time::{self, MissedTickBehavior};
+use tokio::{
+    sync::Notify,
+    time::{self, MissedTickBehavior},
+};
 
 use super::{
     membership::{self, Follow},
@@ -124,8 +127,8 @@ impl InProcess {
         self.run_with(|now| self.sweep(now)).await;
     }
 
-    /// Counts caught panics in [`Self::run`] and in a host's own upkeep and admission
-    /// load reads when it runs no engine task.
+    /// Counts caught panics in [`Self::run`], a host's own upkeep or load reads, and worker
+    /// reads isolated during admission restates (decisions, request ends, and send events).
     ///
     /// - An incomplete sweep can leave expired session keys while requests still get answers.
     /// - If host code panics on a registry event or read, the next upkeep retries a full read.
@@ -139,6 +142,13 @@ impl InProcess {
     #[must_use]
     pub fn upkeep_faults(&self) -> u64 {
         self.held.upkeep.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn note_upkeep(&self, faults: u64) {
+        if faults != 0 {
+            self.held.upkeep.fetch_add(faults, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn held<R>(&self, step: impl FnOnce() -> R) -> Option<R> {
@@ -160,6 +170,14 @@ impl InProcess {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
+    pub(crate) fn ticket_wake(&self) -> Arc<Notify> {
+        self.tickets.orders_wake()
+    }
+
+    pub(crate) fn wake_tickets(&self, now: Instant) {
+        let _woken = self.held(|| self.tickets.wake_deferred_orders(&*self.in_force(), now));
+    }
+
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.
@@ -168,11 +186,16 @@ impl InProcess {
         let (mut taken, mut feed) = (0, None);
         let mut members = None;
         let mut told = SignalCells::default();
+        let wake_orders = self.ticket_wake();
         self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+                }
+                () = wake_orders.notified() => {
+                    let now = time::Instant::now().into_std();
+                    self.wake_tickets(now);
                 }
                 went_on = published(feed.as_mut()) => {
                     if went_on {

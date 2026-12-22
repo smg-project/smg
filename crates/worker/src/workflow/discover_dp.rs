@@ -87,9 +87,9 @@ async fn vllm_fallback_width<H: WorkflowHost>(
     count: usize,
     dial: &EngineDial,
 ) -> Result<Option<usize>, String> {
-    dial.check_grpc(url)?;
+    let connector = host.engine_connector();
+    dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let read = async {
-        let connector = host.engine_connector();
         let connection =
             connect_grpc_for_probe(connector.as_ref(), url, RuntimeType::Vllm, dial).await?;
         let loads = connection
