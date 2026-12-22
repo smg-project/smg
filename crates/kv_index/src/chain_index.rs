@@ -892,7 +892,7 @@ impl ChainIndex {
 
     fn held_len(&self, run_id: u32) -> usize {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
-        if self.is_empty_cov(coverage, run.version.load(Ordering::Relaxed)) {
+        if self.is_empty_cov(coverage, run) {
             self.arena.partial_max(run.partials.load(Ordering::Relaxed))
         } else {
             run.len()
@@ -900,8 +900,7 @@ impl ChainIndex {
     }
 
     fn has_holders(&self, run_id: u32) -> bool {
-        let (run, coverage) = self.slab.run_and_coverage(run_id);
-        !self.is_empty_cov(coverage, run.version.load(Ordering::Relaxed))
+        !self.is_empty_cov(self.slab.coverage(run_id), self.slab.run(run_id))
             || self
                 .arena
                 .table_live(self.slab.run(run_id).partials.load(Ordering::Relaxed))
@@ -1053,7 +1052,7 @@ impl ChainIndex {
         run.begin_update();
         writer.wait_inflight();
         self.drain_hot(run_id, v);
-        let suffix_held = !self.is_empty_cov(coverage, v) || !beyond.is_empty();
+        let suffix_held = !self.is_empty_cov(coverage, run) || !beyond.is_empty();
         let start = run.start();
         let mut kept: Vec<(u64, u32, u32)> = Vec::new();
         let mut moved: Vec<(u64, u32, u32)> = Vec::new();
@@ -1415,11 +1414,10 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
-                    let mut claim = self.insert_child(run_id, new_id, at, head, rev);
-                    if matches!(claim, Claim::Changed | Claim::Full) {
-                        claim = self.claim_locked(run_id, expected, at, new_id, head);
-                    }
-                    match claim {
+                    let mut c = self.insert_child(run_id, new_id, at, head, rev);
+                    let f = || self.claim_locked(worker, run_id, expected, at, new_id, head);
+                    matches!(c, Claim::Changed | Claim::Full).then(|| c = f());
+                    match c {
                         Claim::Inserted => {
                             pending.push(Placed {
                                 run: new_id,

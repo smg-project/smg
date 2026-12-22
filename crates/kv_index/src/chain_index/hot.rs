@@ -66,9 +66,8 @@ impl ChainIndex {
 
     /// Updates the worker's stripe bit and, in combined mode, flat-combines into `cov`.
     fn flip_hot(&self, h: &HotCoverage, cov: Coverage<'_>, w: u32, j: bool, v: u64) {
-        let (st, bit) = (&h.stripes[(w & 63) as usize], 1u64 << (w >> 6));
-        j.then(|| st.fetch_or(bit, SeqCst));
-        (!j).then(|| st.fetch_and(!bit, SeqCst));
+        let (s, b) = (&h.stripes[(w & 63) as usize], 1u64 << (w >> 6));
+        Option::unwrap_or_else(j.then(|| s.fetch_or(b, SeqCst)), || s.fetch_and(!b, SeqCst));
         if v & HOT_DIRECT == 0 {
             let (s, target) = (&h.stripes[64..], h.stripes[64].load(SeqCst) + 1);
             s[1].fetch_max(target, SeqCst);
@@ -88,14 +87,13 @@ impl ChainIndex {
     }
 
     pub(super) fn has_cov(&self, id: u32, w: u32) -> bool {
-        let (r, c) = self.slab.run_and_coverage(id);
-        let h = self.slab.hot_get(r.version.load(Relaxed));
-        Option::map_or_else(h, || has(c, w), |h| h.has(w))
+        let h = self.slab.hot_get(self.slab.run(id).version.load(Relaxed));
+        Option::map_or_else(h, || has(self.slab.coverage(id), w), |h| h.has(w))
     }
 
     /// Callers hold `meta`: a witness handoff in flight reads as empty.
-    pub(super) fn is_empty_cov(&self, cov: Coverage<'_>, v: u64) -> bool {
-        let h = self.slab.hot_get(v);
+    pub(super) fn is_empty_cov(&self, cov: Coverage<'_>, r: RunAt<'_>) -> bool {
+        let h = self.slab.hot_get(r.version.load(Relaxed));
         let empty = || coverage_is_empty(cov, self.coverage_words());
         h.map_or_else(empty, |h| h.witness.0.load(Acquire) == GONE)
     }
@@ -106,6 +104,7 @@ impl ChainIndex {
         let (meta, v) = (w.meta.lock(), run.version.load(Relaxed));
         if !meta.dead && !is_root(id) && v & HOT_MASK == 0 && (v >> 32) as u32 == exp {
             let m = &self.hot_misses[id as usize & 63];
+            const _: () = assert!(RUN_DIR * RUN_CHUNK <= 1 << 28);
             let (tag, cur) = ((v & !0xFFFF_FFFF) + ((id as u64) << 4), m.load(Relaxed));
             let hits = u64::from(cur & !0xF == tag) * (cur & 0xF) + 1;
             m.store(u64::from(hits < PROMOTE_MISSES) * (tag + hits), Relaxed);
@@ -165,29 +164,26 @@ impl ChainIndex {
         let Some((s, h)) = hot_slot(v).zip(self.slab.hot_get(v)) else {
             return run.end_update();
         };
-        let (cov, p) = (self.slab.coverage(id), self.slab.hot.get());
+        let (cov, w) = (self.slab.coverage(id), &*h.witness);
         h.stripes[..64].iter().for_each(|x| x.store(0, Relaxed));
         (0..self.words).for_each(|i| _ = cov.cell(i).map(|c| c.store(0, Relaxed)));
-        h.witness.0.store(GONE, Relaxed);
-        h.witness.1.store(0, Relaxed);
+        let _ = (w.0.store(GONE, Relaxed), w.1.store(0, Relaxed));
         run.end_update_flags(HOT_MASK + HOT_DIRECT, 0);
-        let _ = p.inspect(|p| _ = p.1.fetch_or(1u64 << s, Release));
+        Option::map(self.slab.hot.get(), |p| p.1.fetch_or(1u64 << s, Release));
     }
 
     /// Under `meta`, applies an optional full-run flip and drains on witness handoff or switch.
     pub(super) fn apply_hot(&self, id: u32, cov: Coverage<'_>, op: Option<(u32, bool)>, f: bool) {
-        let run = self.slab.run(id);
-        let v = run.version.load(Relaxed);
+        let (run, v) = (self.slab.run(id), self.slab.run(id).version.load(Relaxed));
         if let Some(h) = self.slab.hot_get(v) {
-            let (wit, even) = (h.witness.0.load(Relaxed), v & 1 == 0);
-            let handoff = matches!(op, Some((w, false)) if wit == w);
-            let switch = even && v & HOT_DIRECT != 0 && (f || h.hinted());
-            switch.then(|| run.begin_update());
-            handoff.then(|| h.witness.0.store(GONE, SeqCst));
-            (handoff || switch).then(|| self.drain_hot(id, v));
+            let (wit, sw) = (h.witness.0.load(Relaxed), v & 1 == 0 && (f || h.hinted()));
+            let (ho, sw) = (op == Some((wit, false)), sw && v & HOT_DIRECT != 0);
+            sw.then(|| run.begin_update());
+            ho.then(|| h.witness.0.store(GONE, SeqCst));
+            (ho || sw).then(|| self.drain_hot(id, v));
             let _ = op.inspect(|&(w, j)| self.flip_hot(h, cov, w, j, v));
-            (handoff || wit == GONE).then(|| h.witness.0.store(h.any_holder(), Release));
-            switch.then(|| (self.copy_hot(h, cov), run.end_update_flags(HOT_DIRECT, 0)));
+            (ho || wit == GONE).then(|| h.witness.0.store(h.any_holder(), Release));
+            sw.then(|| (self.copy_hot(h, cov), run.end_update_flags(HOT_DIRECT, 0)));
         } else if let Some((w, j)) = op {
             (if j { set } else { clear })(cov, w);
         }
@@ -210,22 +206,28 @@ impl ChainIndex {
     }
 
     pub(super) fn try_leave_hot(&self, w: u32, id: u32, gen: Option<u32>, off: &mut [u32]) -> bool {
-        let (run, writer) = self.slab.run_and_writer(id);
-        let (win, rev) = run.snapshot_full(writer);
+        let (win, rev) = self.slab.run(id).snapshot_full(self.slab.writer(id));
         ((win.forwards, win.partials) == (NONE, NONE) && covers_whole_run(off, win.len))
             && gen.is_none_or(|g| g == (rev.0 >> 32) as u32)
             && self.try_hot_flip(w, id, rev, win.len as usize, false)
     }
 
-    pub(super) fn claim_locked(&self, id: u32, exp: u32, off: usize, ch: u32, hd: u64) -> Claim {
-        let ((r, wr), c) = (self.slab.run_and_writer(id), self.slab.run(ch));
-        let (m, n) = (wr.meta.lock(), r.len());
-        if m.dead || r.generation() != exp || off > n || (off < n && self.hash_at(r, off) == hd) {
+    pub(super) fn claim_locked(&self, w: u32, id: u32, e: u32, o: usize, c: u32, h: u64) -> Claim {
+        let ((r, wr, cov), ch) = (self.slab.run_writer_and_coverage(id), self.slab.run(c));
+        let (m, n, v) = (wr.meta.lock(), r.len(), r.version.load(Relaxed));
+        let ok = !m.dead && (v >> 32) as u32 == e && o <= n && (o == n || self.hash_at(r, o) != h);
+        let leaf = ok && o == n && !is_root(id) && v & HOT_MASK == 0;
+        let own = leaf && (r.children.load(Relaxed), wr.forwards.load(Relaxed)) == (NONE, NONE);
+        let fits = || {
+            let (u, k) = unpack_array(self.arena.array_header(r.block.load(Relaxed)).load(Acquire));
+            u == r.base.load(Relaxed) + n as u32 && u as usize + ch.len() <= class_capacity(k)
+        };
+        if !ok || (own && covered_only_by(cov, w, self.coverage_words()) && fits()) {
             return Claim::Changed;
         }
-        c.start.store((r.start() + off) as u32, Relaxed);
+        ch.start.store((r.start() + o) as u32, Relaxed);
         let f = |x: Option<(u32, u32)>| x.map_or(Claim::Inserted, |(o, g)| Claim::Exists(o, g));
-        Result::map_or(self.link_child(id, r, wr, off, hd, ch), Claim::Full, f)
+        Result::map_or(self.link_child(id, r, wr, o, h, c), Claim::Full, f)
     }
 }
 
