@@ -8,8 +8,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 - Chat requests for a Kimi K3.1 model such as `moonshotai/Kimi-K3.1-Pro` now accept
   `thinking.effort: "medium"` on every route. Kimi K3 still takes `low`, `high` or `max`.
-  A known K3 checkpoint determines the version even when its alias says K3.1. An opaque
-  checkpoint can still take its version from the alias.
+  Between two configured K3-family names the target determines the version. A K2 name
+  configured for K3 still gets K2 validation at ingress. On gRPC, a live K3 checkpoint
+  behind that name applies K3 defaults and checks; an inactive mapping does not. An opaque
+  checkpoint can still take its version from its card alias.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted

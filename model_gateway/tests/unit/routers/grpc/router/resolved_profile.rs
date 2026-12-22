@@ -1056,3 +1056,46 @@ async fn only_k31_accepts_medium_through_an_opaque_card_alias() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_k2_alias_applies_k3_rules_only_when_the_k3_worker_is_live() {
+    const ALIAS: &str = "check-live-target/kimi-k2";
+    const K3: &str = "check-live-target/kimi-k3";
+    const K2: &str = "check-live-target/moonshotai/Kimi-K2.6";
+    ProviderProfile::register_model_aliases([(ALIAS, K3)]);
+    for live in [K2, K3] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let seen = Seen::default();
+        serve(&ctx, &seen, ModelCard::new(live).with_alias(ALIAS)).await;
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        let bare: ChatCompletionRequest = validated(json!({
+            "model": ALIAS, "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .await;
+        assert_eq!((bare.temperature, bare.top_p, bare.n), (None, None, None));
+        let (prepared, target, _) = router
+            .chat_request_for_pipeline(Arc::new(bare), ALIAS)
+            .expect("valid chat");
+        assert_eq!(target, live);
+        let expected = if live == K3 {
+            (Some(1.0), Some(0.95), Some(1))
+        } else {
+            (None, None, None)
+        };
+        assert_eq!((prepared.temperature, prepared.top_p, prepared.n), expected);
+        let response = chat_under_alias(&router, ALIAS, json!({"top_p":0.8})).await;
+        if live == K3 {
+            assert_refused_before_dispatch(response, &seen, "top_p_not_allowed").await;
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let sp = seen
+                .lock()
+                .expect("recorded request")
+                .take()
+                .expect("K2 reached engine")
+                .sampling_params
+                .expect("sampling params");
+            assert_eq!(sp.top_p, Some(0.8));
+        }
+    }
+}

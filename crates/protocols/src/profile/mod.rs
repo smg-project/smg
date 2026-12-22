@@ -144,7 +144,7 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
     /// profile for a one-step lookup and whether to use the alias itself for
-    /// version checks. A known K3 checkpoint defines its own version.
+    /// version checks. Between two K3-family names the target sets the version.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
@@ -217,7 +217,7 @@ fn for_model_registered(
 }
 
 /// Whether `model` is served under a name that satisfies `names`. An alias naming its
-/// vendor keeps its own name unless the target names a K3 checkpoint. Otherwise use
+/// vendor keeps its own name unless both names are in the K3 family. Otherwise use
 /// the target's name, or its vendor aliases for an opaque name where they agree.
 fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
     served_under_in(&REGISTRY, model, names)
@@ -589,13 +589,10 @@ impl ProviderProfile {
     /// profile, a request naming such an alias is judged as the self-hosted
     /// model it reaches, not under the public API's rules.
     ///
-    /// The record also keeps which names carry a model's contract (the
-    /// vendor-named aliases of a served model whose own name selects none),
-    /// so a profile that reads a version from the model name reads an
-    /// opaque name as the vendor names behind it (`served_under`); an
-    /// alias named for the vendor it resolves to is read as its own name,
-    /// as it always was, and one vendor's name for another vendor's model
-    /// as that model.
+    /// Version checks read an opaque model through its vendor names and a cross-vendor
+    /// alias through its target. A same-vendor alias keeps its own name at ingress unless
+    /// both names are in the K3 family, in which case the target sets the version. A K2
+    /// alias does not become K3 until the gRPC route confirms a live K3 target.
     pub fn register_model_aliases<'a>(aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
         Self::register_aliases_in(&REGISTRY, aliases);
     }
@@ -703,7 +700,8 @@ impl ProviderProfile {
                 None => (None, Vec::new()),
             };
             let own = Self::from_model_segments(alias);
-            let use_target_version = profile == Self::Kimi && kimi::is_k3_name(canonical);
+            let use_target_version =
+                profile == Self::Kimi && kimi::is_k3_name(alias) && kimi::is_k3_name(canonical);
             map.insert(
                 (*alias).to_string(),
                 Registered::Alias {
