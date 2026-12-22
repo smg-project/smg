@@ -576,7 +576,7 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A request adds to a load limit what its send adds to the load limit's `sent.` metrics: one request, and its prompt's tokens.
   [A request's size](#a-requests-size) proposes a metric on which both are the prompt left to prefill.
 
-- **An arrival checks capacity without testing the request's size.**
+- **Without a `request.` metric, an arrival checks capacity without testing the request's size.**
   A held request keeps its size.
   Until the ticket starves, `first-fit` and `best-fit` check it against one worker's remaining capacity in each pool ([the order inside a band](#the-order-inside-a-band)).
 
@@ -2563,7 +2563,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, with its rows lent to the profile's stages as they are.
     A request that is not held pays nothing new.
 
-49. A decode pool's load limit sizes a request at its whole prompt, and no load limit reads output tokens.
+49. A decode pool's load limit sizes a request at its whole prompt, and without a `request.` metric, no load limit reads output tokens.
     Recommended: yes.
     Output is counted at a request's end, by a limit.
 

@@ -53,7 +53,10 @@ pub(crate) fn on_worker_load(step: impl Fn(&dyn Worker) + 'static) -> WorkerLoad
 }
 
 pub(in crate::engine::framework::admission) fn run_the_worker_load_step(worker: &dyn Worker) {
-    let step = WORKER_LOAD_STEP.with(|slot| slot.borrow().clone());
+    let step = WORKER_LOAD_STEP
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
     if let Some(step) = step {
         step(worker);
     }
@@ -988,5 +991,69 @@ fn unbooking_request_in_flight_load_panic_recovers_on_drop_without_deadlocking_r
             .count(),
         1,
         "next failure episode still warns after recovery during payload drop: {second_log}"
+    );
+}
+
+#[test]
+fn thread_teardown_dropping_worker_load_guard_with_request_in_flight_rule_does_not_abort() {
+    use std::cell::RefCell;
+
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let room = room_holding(
+        COUNT_ONLY,
+        |_| {
+            let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+            rule.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![rule]
+        },
+        1,
+    );
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert!(
+        room.workers[0].runtime_state().is_some(),
+        "test requires an observable worker whose guard drop invokes rejudged"
+    );
+
+    std::thread::scope(|s| {
+        let room_ref = &room;
+        s.spawn(move || {
+            thread_local! {
+                static HOST_GUARD: RefCell<Option<WorkerLoadGuard>> = const { RefCell::new(None) };
+            }
+            // Register HOST_GUARD's TLS destructor before acquiring the guard (whose increment
+            // runs `judged` -> `publish_request_room`) so LIFO TLS teardown drops HOST_GUARD after
+            // any TLS slot initialized during increment.
+            HOST_GUARD.with(|slot| assert!(slot.borrow().is_none()));
+            let guard = WorkerLoadGuard::with_key(Arc::clone(&room_ref.workers[0]), None);
+            assert_eq!(
+                room_ref
+                    .admitted
+                    .verdicts(&room_ref.load_limits, None)
+                    .for_request(950, 0)
+                    .overloaded(Role::Single, (room_ref.ids[0], 0)),
+                Some(true),
+                "increment must publish reduced room 900 before thread teardown"
+            );
+            HOST_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
+        })
+        .join()
+        .expect("thread exit dropping WorkerLoadGuard must not panic or abort");
+    });
+
+    assert_eq!(room.workers[0].load(), 0);
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false),
+        "published request room must reopen to 1000 after thread-exit guard drop"
     );
 }

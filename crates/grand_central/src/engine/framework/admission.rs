@@ -439,13 +439,29 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
     ) -> ((f64, f64), f64) {
+        self.live_with(load, turn, held, stated, None)
+    }
+
+    fn live_with(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+        deferred: Option<&mut worker::DeferredPanics>,
+    ) -> ((f64, f64), f64) {
         let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            return (held, self.added_on(load));
+            let added = match deferred {
+                Some(deferred) => self.added_live(load, ReadMode::AdmitDeferred(deferred)),
+                None => self.added_on(load),
+            };
+            return (held, added);
         };
         let in_f = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            live_count(load.in_flight())
+            let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
+            live_count(load.read_in_flight(mode))
         };
         let added = self.weighed_units([r, t, l, in_f]);
         ((stated.reported(), 0.0), added)
@@ -1222,9 +1238,9 @@ const USAGE_WARNED: u8 = 1;
 const USAGE_FAILED: u8 = 2;
 const USAGE_READ: u8 = 4;
 
-#[derive(Clone, Copy)]
 enum ReadMode<'a> {
     Admit,
+    AdmitDeferred(&'a mut worker::DeferredPanics),
     Restate,
     Usage(&'a AtomicU8),
 }
@@ -1234,6 +1250,7 @@ fn read_live_load(
     worker: &dyn Worker,
     panicked: &AtomicBool,
     usage_state: Option<&AtomicU8>,
+    deferred: Option<&mut worker::DeferredPanics>,
 ) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
@@ -1244,7 +1261,7 @@ fn read_live_load(
         Err(panic) => {
             match usage_state {
                 Some(state) => worker::usage_unread(worker, state, panic),
-                None => worker::unread(worker, panicked, panic),
+                None => worker::unread(worker, panicked, panic, deferred),
             }
             None
         }
@@ -1278,9 +1295,10 @@ impl WorkerLoad {
             return self.unsent_in_flight.load(SeqCst);
         };
         let retry = matches!(mode, ReadMode::Restate);
-        let usage_state = match mode {
-            ReadMode::Usage(state) => Some(state),
-            ReadMode::Admit | ReadMode::Restate => None,
+        let (usage_state, mut deferred) = match mode {
+            ReadMode::Usage(state) => (Some(state), None),
+            ReadMode::AdmitDeferred(deferred) => (None, Some(deferred)),
+            ReadMode::Admit | ReadMode::Restate => (None, None),
         };
         let mut spins = 0_u32;
         loop {
@@ -1290,8 +1308,12 @@ impl WorkerLoad {
             }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_state)
-                else {
+                let Some(guards) = read_live_load(
+                    &*worker,
+                    &self.load_panicked,
+                    usage_state,
+                    deferred.as_deref_mut(),
+                ) else {
                     return i64::MAX;
                 };
                 #[cfg(test)]
@@ -1357,7 +1379,11 @@ pub(crate) fn at_the_in_flight_read(step: impl FnOnce() + 'static) {
 
 #[cfg(test)]
 fn run_the_in_flight_step() {
-    if let Some(step) = IN_FLIGHT_STEP.with(|slot| slot.borrow_mut().take()) {
+    if let Some(step) = IN_FLIGHT_STEP
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
         step();
     }
 }
@@ -3877,7 +3903,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::load_panics::on_worker_load;
+pub(crate) use tests::{at_the_room_step, load_panics::on_worker_load};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

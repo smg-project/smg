@@ -963,3 +963,156 @@ async fn best_fit_selects_tightest_rule_from_roomiest_member_mark_with_different
     );
     drop((p0, p1));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_between_turn_and_rejudged(
+) {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::Barrier,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{
+            framework::admission::{at_the_put_out_look, at_the_room_step},
+            Ticket, Turn,
+        },
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let doc = cap_spec(
+        json!({
+            "load_limits": {
+                "single": [{
+                    "limit": 1000,
+                    "metrics": [
+                        { "name": "sent.tokens" },
+                        { "name": "request.max_output_tokens" }
+                    ]
+                }]
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{
+                    "priority": -1,
+                    "size": 8,
+                    "timeout_ms": 5000,
+                    "starvation_threshold_ms": 4000,
+                    "order": "first-fit"
+                }]
+            }
+        }),
+        json!({}),
+    );
+    let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let url = list[0].url().to_owned();
+    let place_tok = |tokens: &[u32], max_out: u32, priority: i32, ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                priority,
+                ticket,
+                prompt: Prompt {
+                    tokens: (!tokens.is_empty()).then_some(tokens),
+                    ..Prompt::NONE
+                },
+                max_output_tokens: max_out,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let tokens700 = vec![1_u32; 700];
+    let tokens300 = vec![1_u32; 300];
+    let tokens100 = vec![1_u32; 100];
+    let tokens1 = vec![1_u32; 1];
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    let mut a = place_tok(&tokens700, 0, -100, None).expect("700 tokens fit");
+    a.sent(Side::Single);
+    let mut c = place_tok(&tokens1, 0, -100, None).expect("1 token fits");
+    c.sent(Side::Single);
+    let mut b = place_tok(&tokens300, 0, -100, None).expect("300 tokens reach ceiling 1000");
+    b.sent(Side::Single);
+
+    let Err(Unplaced::Held(t1)) = place_tok(&tokens100, 0, -100, None) else {
+        panic!("first ticket must wait while overloaded");
+    };
+    let Err(Unplaced::Held(t2)) = place_tok(&tokens100, 0, -100, None) else {
+        panic!("second uncapped ticket must wait while overloaded");
+    };
+    let mut wait1 = pin!(engine.turn(t1));
+    let mut wait2 = pin!(engine.turn(t2));
+    assert!(wait1.as_mut().poll(&mut cx).is_pending());
+    assert!(wait2.as_mut().poll(&mut cx).is_pending());
+
+    // Ending b frees 300 tokens: t1 takes the single turn while t2 waits at the head of first-fit.
+    b.ended(Side::Single, ok);
+    assert_eq!(wait1.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    assert!(wait2.as_mut().poll(&mut cx).is_pending());
+
+    let in_look = Arc::new(Barrier::new(2));
+    let go_look = Arc::new(Barrier::new(2));
+    let in_rejudge = Arc::new(Barrier::new(2));
+    let go_rejudge = Arc::new(Barrier::new(2));
+    let (in_look_bg, go_look_bg) = (Arc::clone(&in_look), Arc::clone(&go_look));
+    let (in_rejudge_bg, go_rejudge_bg) = (Arc::clone(&in_rejudge), Arc::clone(&go_rejudge));
+    let handle = std::thread::spawn(move || {
+        at_the_put_out_look(move || {
+            in_look_bg.wait();
+            go_look_bg.wait();
+        });
+        at_the_room_step(move || {
+            in_rejudge_bg.wait();
+            go_rejudge_bg.wait();
+        });
+        publish_reports(engine, &HashMap::from([(url, report_with(0, 0))]));
+    });
+
+    // Pause restate inside its odd turn and end c (lock-free w.r.t. `kept`) to set `rejudge` and
+    // invalidate published room to -inf while leaving 700 of 1000 sent tokens active.
+    in_look.wait();
+    c.ended(Side::Single, ok);
+    go_look.wait();
+
+    // Restate has now dropped `turn` (restating is even) with room still at -inf, paused right
+    // before `rejudged()` republishes valid room. Failing placement on t1 returns its turn via
+    // `Booking::end_turn` -> `wake_one` without acquiring `Admitted::kept`.
+    in_rejudge.wait();
+    assert!(
+        place_tok(&tokens100, 0, -100, Some(t1)).is_err(),
+        "turned request t1 must be rejected while published room is -inf"
+    );
+    let turned_while_invalidated = wait2.as_mut().poll(&mut cx);
+    let placed_while_invalidated = if turned_while_invalidated == Poll::Ready(Turn::Now) {
+        Some(place_tok(&tokens100, 0, -100, Some(t2)).is_ok())
+    } else {
+        None
+    };
+
+    go_rejudge.wait();
+    handle.join().expect("restate thread");
+
+    assert_eq!(
+        turned_while_invalidated,
+        Poll::Pending,
+        "uncapped first-fit ticket must not receive a turn while published room is invalidated (placed_while_invalidated={placed_while_invalidated:?})"
+    );
+    assert_eq!(
+        wait2.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "rejudged republishing valid room 300 must wake the waiting ticket"
+    );
+    let mut placed = place_tok(&tokens100, 0, -100, Some(t2))
+        .expect("ticket granted after valid room republish must place without being shed");
+    placed.sent(Side::Single);
+    drop((a, b, c, placed));
+}

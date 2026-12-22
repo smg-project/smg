@@ -2,7 +2,6 @@
 
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
@@ -717,7 +716,7 @@ impl Since {
         let Some(lock) = self.load.room_lock.as_deref() else {
             return false;
         };
-        let _defer = defer_panics();
+        let mut deferred = DeferredPanics::default();
         let _guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
@@ -743,7 +742,7 @@ impl Since {
                     continue;
                 }
                 let live = if rule.reads_sends() {
-                    rule.live(&self.load, turn, held, stated)
+                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred))
                 } else {
                     (held, 0.0)
                 };
@@ -856,13 +855,13 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
-        let _defer = self.load.room_lock.is_some().then(defer_panics);
+        let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut pending);
+            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
                 break;
@@ -888,7 +887,12 @@ impl Since {
         false
     }
 
-    fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
+    fn rejudged_step(
+        &self,
+        notify_resized: bool,
+        pending: &mut PendingFree<'_>,
+        deferred: &mut DeferredPanics,
+    ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         loop {
@@ -923,7 +927,13 @@ impl Since {
                 }
                 let (held, cap) = stated.read();
                 let (held, added) = if rule.reads_sends() {
-                    rule.live(&self.load, turn, held, stated)
+                    rule.live_with(
+                        &self.load,
+                        turn,
+                        held,
+                        stated,
+                        room_guard.is_some().then_some(&mut *deferred),
+                    )
                 } else {
                     (held, 0.0)
                 };
@@ -1067,36 +1077,33 @@ impl Drop for Turn<'_> {
     }
 }
 
-thread_local! {
-    static DEFER_PANIC: Cell<usize> = const { Cell::new(0) };
-    static PANICS: RefCell<Vec<Box<dyn Any + Send>>> = const { RefCell::new(Vec::new()) };
-}
+/// Holds [`unread`]'s panic payloads until the enclosing scope releases `room_lock`: a payload's
+/// destructor can re-enter the engine (for example via `swept()`) and reacquire `room_lock`.
+#[derive(Default)]
+pub(super) struct DeferredPanics(Vec<Box<dyn Any + Send>>);
 
-struct DeferPanic;
-
-impl Drop for DeferPanic {
+impl Drop for DeferredPanics {
     fn drop(&mut self) {
-        if DEFER_PANIC.with(|d| d.replace(d.get().saturating_sub(1)) == 1) {
-            while let Some(panic) = PANICS.with(|q| q.borrow_mut().pop()) {
-                release(panic);
-            }
+        while let Some(panic) = self.0.pop() {
+            release(panic);
         }
     }
 }
 
-fn defer_panics() -> DeferPanic {
-    DEFER_PANIC.with(|d| d.set(d.get().saturating_add(1)));
-    DeferPanic
-}
-
 /// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
-/// failure episode), releases the payload, and warns once with the worker's masked address.
+/// failure episode), releases the payload (or queues it in `deferred` while `room_lock` is held),
+/// and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]
-pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
+pub(super) fn unread(
+    worker: &dyn Worker,
+    panicked: &AtomicBool,
+    panic: Box<dyn Any + Send>,
+    deferred: Option<&mut DeferredPanics>,
+) {
     let first = !panicked.swap(true, SeqCst);
-    if DEFER_PANIC.with(Cell::get) != 0 {
-        PANICS.with(|q| q.borrow_mut().push(panic));
+    if let Some(deferred) = deferred {
+        deferred.0.push(panic);
     } else {
         release(panic);
     }

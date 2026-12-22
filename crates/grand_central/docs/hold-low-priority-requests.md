@@ -484,7 +484,7 @@ Under `limit: load.max_running`, a worker that states no running window always h
 The profile can steer requests in any band away from overloaded workers.
 Requests that arrive together are each checked before any of them is placed, so a burst can pass whole and land on one worker.
 
-An arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
+Without a `request.` metric, an arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
 Only `order: first-fit` and `order: best-fit` set a held request's size against a worker: [Which requests it holds](#which-requests-it-holds) explains them.
 
 A metric's `name` is one of three kinds listed in [Route by load](route-by-load.md#where-the-numbers-come-from):

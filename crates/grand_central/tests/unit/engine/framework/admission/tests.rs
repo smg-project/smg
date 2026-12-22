@@ -1161,7 +1161,7 @@ thread_local! {
 }
 
 pub(super) fn run_the_rejudge_step() {
-    if let Some(step) = AT_THE_REJUDGE.with(RefCell::take) {
+    if let Some(step) = AT_THE_REJUDGE.try_with(RefCell::take).ok().flatten() {
         step();
     }
 }
@@ -1171,12 +1171,12 @@ pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
 }
 
 pub(super) fn run_the_room_step() {
-    if let Some(step) = AT_THE_ROOM_STEP.with(RefCell::take) {
+    if let Some(step) = AT_THE_ROOM_STEP.try_with(RefCell::take).ok().flatten() {
         step();
     }
 }
 
-pub(super) fn at_the_room_step(step: impl FnOnce() + 'static) {
+pub(crate) fn at_the_room_step(step: impl FnOnce() + 'static) {
     AT_THE_ROOM_STEP.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 

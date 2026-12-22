@@ -309,7 +309,7 @@ impl Measure {
         } else {
             let p = Left(part).whole();
             let req = self.request_terms.load_of(part.tokens, p.output);
-            if req > 0.0 && req >= self.request_room {
+            if req >= self.request_room {
                 return None;
             }
             if req > 0.0 {
@@ -378,15 +378,19 @@ impl LoadLimits {
             if rule.pool != pool {
                 return true;
             }
+            let counts_request = rule.reads_request() && !self.counts_nothing(rule);
+            if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
+                return false;
+            }
             if !rule.reads_sends() {
-                return self.counts_nothing(rule)
-                    || rule.room_for(level, stated, (part.tokens, part.output));
+                return true;
             }
             let (held, cap) = stated.read();
             let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
-            let req = rule.request_terms.load_of(part.tokens, part.output);
-            if req > 0.0 && !self.counts_nothing(rule) && req >= self.room_of(marks.0, held, added)
+            if counts_request
+                && rule.request_terms.load_of(part.tokens, part.output)
+                    >= self.room_of(marks.0, held, added)
             {
                 return false;
             }
