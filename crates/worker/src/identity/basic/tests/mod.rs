@@ -1318,9 +1318,13 @@ async fn test_mixed_worker_types() {
 
 #[test]
 fn test_worker_metadata_empty_models_accepts_all() {
+    use crate::identity::metadata::SpecCardIndex;
+
+    let spec = Arc::new(WorkerSpec::new("http://test:8080"));
     let metadata = WorkerMetadata {
-        pd_pairing: PdPairing::derive(&WorkerSpec::new("http://test:8080")),
-        spec: Arc::new(WorkerSpec::new("http://test:8080")),
+        pd_pairing: PdPairing::derive(&spec),
+        spec_card_index: SpecCardIndex::for_spec(&spec),
+        spec,
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
@@ -1342,6 +1346,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
 #[test]
 fn test_worker_metadata_find_model() {
     use super::ModelCard;
+    use crate::identity::metadata::SpecCardIndex;
 
     let model1 = ModelCard::new("meta-llama/Llama-3.1-8B")
         .with_alias("llama-3.1-8b")
@@ -1350,9 +1355,11 @@ fn test_worker_metadata_find_model() {
 
     let mut spec = WorkerSpec::new("http://test:8080");
     spec.models = WorkerModels::from(vec![model1, model2]);
+    let spec = Arc::new(spec);
     let metadata = WorkerMetadata {
         pd_pairing: PdPairing::derive(&spec),
-        spec: Arc::new(spec),
+        spec_card_index: SpecCardIndex::for_spec(&spec),
+        spec,
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
@@ -2753,6 +2760,18 @@ fn test_basic_worker_single_card_fast_path_with_and_without_aliases() {
 fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to_spec() {
     use crate::worker::ProviderType;
 
+    let assert_effective = |w: &BasicWorker, id: &str, expected: Option<ProviderType>| {
+        let actual = w.effective_provider_for_model(id);
+        assert_eq!(actual, expected, "effective provider mismatch for {id}");
+        assert_eq!(
+            actual,
+            w.known_card_provider(id)
+                .flatten()
+                .or_else(|| w.default_provider().cloned()),
+            "effective_provider_for_model diverged from known_card_provider for {id}"
+        );
+    };
+
     let mut spec = WorkerSpec::new("http://proxy:8011");
     spec.provider = Some(ProviderType::Gemini);
     spec.models = WorkerModels::from(vec![
@@ -2764,22 +2783,10 @@ fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to
     let worker = BasicWorkerBuilder::from_spec(spec).build();
     let cloned = worker.clone();
 
-    assert_eq!(
-        worker.effective_provider_for_model("spec-oai"),
-        Some(ProviderType::OpenAI)
-    );
-    assert_eq!(
-        worker.effective_provider_for_model("spec-oai-alias"),
-        Some(ProviderType::OpenAI)
-    );
-    assert_eq!(
-        worker.effective_provider_for_model("spec-none"),
-        Some(ProviderType::Gemini)
-    );
-    assert_eq!(
-        worker.effective_provider_for_model("unseen"),
-        Some(ProviderType::Gemini)
-    );
+    assert_effective(&worker, "spec-oai", Some(ProviderType::OpenAI));
+    assert_effective(&worker, "spec-oai-alias", Some(ProviderType::OpenAI));
+    assert_effective(&worker, "spec-none", Some(ProviderType::Gemini));
+    assert_effective(&worker, "unseen", Some(ProviderType::Gemini));
 
     worker.set_models(vec![
         ModelCard::new("spec-none")
@@ -2791,86 +2798,41 @@ fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to
             .with_provider(ProviderType::OpenAI),
     ]);
 
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-none"),
-        Some(ProviderType::Anthropic)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-none-alias"),
-        Some(ProviderType::Anthropic)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-oai"),
-        Some(ProviderType::XAI)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-oai-alias"),
-        Some(ProviderType::OpenAI)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("added"),
-        Some(ProviderType::OpenAI)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("added-alias"),
-        Some(ProviderType::OpenAI)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("unseen"),
-        Some(ProviderType::Gemini)
-    );
+    assert_effective(&cloned, "spec-none", Some(ProviderType::Anthropic));
+    assert_effective(&cloned, "spec-none-alias", Some(ProviderType::Anthropic));
+    assert_effective(&cloned, "spec-oai", Some(ProviderType::XAI));
+    assert_effective(&cloned, "spec-oai-alias", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "added", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "added-alias", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "unseen", Some(ProviderType::Gemini));
     assert_eq!(
         cloned.provider_for_model("spec-none"),
         Some(&ProviderType::Gemini)
     );
 
     worker.set_models(vec![ModelCard::new("spec-oai")]);
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-oai"),
-        Some(ProviderType::OpenAI)
-    );
+    assert_effective(&cloned, "spec-oai", Some(ProviderType::OpenAI));
 
     worker.set_models(vec![
         ModelCard::new("solo").with_provider(ProviderType::Anthropic)
     ]);
-    assert_eq!(
-        cloned.effective_provider_for_model("solo"),
-        Some(ProviderType::Anthropic)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("unseen"),
-        Some(ProviderType::Gemini)
-    );
+    assert_effective(&cloned, "solo", Some(ProviderType::Anthropic));
+    assert_effective(&cloned, "unseen", Some(ProviderType::Gemini));
 
     worker.set_models(vec![]);
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-none"),
-        Some(ProviderType::Gemini)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-none-alias"),
-        Some(ProviderType::Gemini)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("spec-oai"),
-        Some(ProviderType::OpenAI)
-    );
-    assert_eq!(
-        cloned.effective_provider_for_model("added"),
-        Some(ProviderType::Gemini)
-    );
+    assert_effective(&cloned, "spec-none", Some(ProviderType::Gemini));
+    assert_effective(&cloned, "spec-none-alias", Some(ProviderType::Gemini));
+    assert_effective(&cloned, "spec-oai", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "added", Some(ProviderType::Gemini));
 
     let wildcard = BasicWorkerBuilder::new("http://proxy:8012").build();
-    assert_eq!(wildcard.effective_provider_for_model("discovered"), None);
+    assert_effective(&wildcard, "discovered", None);
 
     wildcard.set_models(vec![
         ModelCard::new("discovered").with_provider(ProviderType::Anthropic)
     ]);
-    assert_eq!(
-        wildcard.effective_provider_for_model("discovered"),
-        Some(ProviderType::Anthropic)
-    );
-    assert_eq!(wildcard.effective_provider_for_model("other"), None);
+    assert_effective(&wildcard, "discovered", Some(ProviderType::Anthropic));
+    assert_effective(&wildcard, "other", None);
 
     wildcard.set_models(vec![
         ModelCard::new("a")
@@ -2879,14 +2841,8 @@ fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to
             .with_provider(ProviderType::OpenAI),
         ModelCard::new("b").with_provider(ProviderType::Anthropic),
     ]);
-    assert_eq!(
-        wildcard.effective_provider_for_model("b"),
-        Some(ProviderType::Anthropic)
-    );
-    assert_eq!(
-        wildcard.effective_provider_for_model("shared"),
-        Some(ProviderType::OpenAI)
-    );
+    assert_effective(&wildcard, "b", Some(ProviderType::Anthropic));
+    assert_effective(&wildcard, "shared", Some(ProviderType::OpenAI));
 
     wildcard.set_models(vec![
         ModelCard::new("a")
@@ -2894,11 +2850,11 @@ fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to
             .with_provider(ProviderType::OpenAI),
         ModelCard::new("b"),
     ]);
-    assert_eq!(wildcard.effective_provider_for_model("b"), None);
+    assert_effective(&wildcard, "b", None);
 
     wildcard.set_models(vec![]);
-    assert_eq!(wildcard.effective_provider_for_model("discovered"), None);
-    assert_eq!(wildcard.effective_provider_for_model("a"), None);
+    assert_effective(&wildcard, "discovered", None);
+    assert_effective(&wildcard, "a", None);
 }
 
 #[test]
@@ -3063,5 +3019,111 @@ fn worker_trait_default_effective_provider_reads_known_card_then_default_in_one_
     assert_eq!(
         plain_wrapper.effective_provider_for_model("unknown"),
         Some(ProviderType::Gemini)
+    );
+}
+
+#[test]
+fn worker_trait_default_effective_provider_is_o1_on_aliases_and_misses() {
+    use std::cell::Cell;
+
+    use crate::{
+        test_support::without_runtime_state,
+        worker::{ProviderType, WORKER_MODELS_FIND_SCANS},
+    };
+
+    fn count_scans<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = WORKER_MODELS_FIND_SCANS.with(Cell::get);
+        let out = f();
+        let after = WORKER_MODELS_FIND_SCANS.with(Cell::get);
+        (out, after - before)
+    }
+
+    let cards: Vec<ModelCard> = (0..64)
+        .map(|i| match i {
+            0 => ModelCard::new("model-0")
+                .with_alias("model-1")
+                .with_provider(ProviderType::OpenAI),
+            1 => ModelCard::new("model-1").with_provider(ProviderType::XAI),
+            63 => ModelCard::new("model-63")
+                .with_alias("model-63-alias")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(8192),
+            _ => ModelCard::new(format!("model-{i}")).with_alias(format!("model-{i}-alias")),
+        })
+        .collect();
+
+    let mut spec = WorkerSpec::new("http://proxy:8015");
+    spec.provider = Some(ProviderType::Gemini);
+    spec.models = WorkerModels::from(cards);
+    let basic = BasicWorkerBuilder::from_spec(spec).build();
+
+    // Confirm the counter observes a direct linear scan so zero-scan assertions cannot pass vacuously.
+    let (direct, direct_scans) =
+        count_scans(|| basic.metadata().spec.models.find("model-63-alias"));
+    assert_eq!(direct.map(|c| c.id.as_str()), Some("model-63"));
+    assert_eq!(direct_scans, 64);
+
+    let wrapper = without_runtime_state(Arc::new(basic));
+
+    let (alias_provider, alias_scans) =
+        count_scans(|| wrapper.effective_provider_for_model("model-63-alias"));
+    assert_eq!(alias_provider, Some(ProviderType::Anthropic));
+    assert_eq!(
+        alias_scans, 0,
+        "default effective_provider_for_model must not linearly scan spec cards on alias"
+    );
+
+    let (miss_provider, miss_scans) =
+        count_scans(|| wrapper.effective_provider_for_model("missing-model"));
+    assert_eq!(miss_provider, Some(ProviderType::Gemini));
+    assert_eq!(
+        miss_scans, 0,
+        "default effective_provider_for_model must not linearly scan spec cards on miss"
+    );
+
+    let (canonical_provider, canonical_scans) =
+        count_scans(|| wrapper.effective_provider_for_model("model-1"));
+    assert_eq!(canonical_provider, Some(ProviderType::XAI));
+    assert_eq!(canonical_scans, 0);
+
+    let (known_alias, known_alias_scans) =
+        count_scans(|| wrapper.known_card_provider("model-63-alias"));
+    assert_eq!(known_alias, Some(Some(ProviderType::Anthropic)));
+    assert_eq!(known_alias_scans, 0);
+
+    let (known_miss, known_miss_scans) =
+        count_scans(|| wrapper.known_card_provider("missing-model"));
+    assert_eq!(known_miss, None);
+    assert_eq!(known_miss_scans, 0);
+
+    let (spec_provider, spec_scans) = count_scans(|| wrapper.provider_for_model("model-63-alias"));
+    assert_eq!(spec_provider, Some(&ProviderType::Anthropic));
+    assert_eq!(spec_scans, 0);
+
+    let (supported, support_scans) = count_scans(|| wrapper.supports_model("model-63-alias"));
+    assert!(supported);
+    assert_eq!(support_scans, 0);
+
+    let (unsupported, unsupport_scans) = count_scans(|| wrapper.supports_model("missing-model"));
+    assert!(!unsupported);
+    assert_eq!(unsupport_scans, 0);
+
+    let (ctx_len, ctx_scans) = count_scans(|| wrapper.context_length("model-63-alias"));
+    assert_eq!(ctx_len, Some(8192));
+    assert_eq!(ctx_scans, 0);
+
+    let mut replaced = wrapper.metadata().clone();
+    let mut replacement_spec = WorkerSpec::new("http://proxy:8015");
+    replacement_spec.models = WorkerModels::from(vec![
+        ModelCard::new("fresh-a").with_provider(ProviderType::XAI),
+        ModelCard::new("fresh-b")
+            .with_alias("fresh-b-alias")
+            .with_provider(ProviderType::OpenAI),
+    ]);
+    replaced.spec = Arc::new(replacement_spec);
+    assert_eq!(replaced.find_model("model-63-alias"), None);
+    assert_eq!(
+        replaced.provider_for_model("fresh-b-alias"),
+        Some(&ProviderType::OpenAI)
     );
 }

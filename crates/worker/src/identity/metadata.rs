@@ -1,8 +1,15 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+
+use rustc_hash::FxHashMap;
 
 use crate::{
     health::overload::OverloadThresholds,
     identity::{
+        basic::{card_by_name, index_card_names},
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
@@ -15,6 +22,29 @@ use crate::{
     },
     UNKNOWN_MODEL_ID,
 };
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpecCardIndex {
+    spec: Weak<WorkerSpec>,
+    index: Arc<FxHashMap<String, usize>>,
+}
+
+impl SpecCardIndex {
+    pub(crate) fn for_spec(spec: &Arc<WorkerSpec>) -> Self {
+        Self {
+            spec: Arc::downgrade(spec),
+            index: Arc::new(index_card_names(spec.models.all())),
+        }
+    }
+
+    pub(crate) fn find<'a>(&self, spec: &'a Arc<WorkerSpec>, id: &str) -> Option<&'a ModelCard> {
+        if std::ptr::eq(self.spec.as_ptr(), Arc::as_ptr(spec)) {
+            card_by_name(&spec.models, &self.index, id)
+        } else {
+            spec.models.find(id)
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerMetadata {
@@ -49,6 +79,7 @@ pub struct WorkerMetadata {
     /// `spec.bootstrap_port` stays strictly the operator-configured value and
     /// label refreshes pick up port changes automatically.
     pub bootstrap_port: Option<u16>,
+    pub(crate) spec_card_index: SpecCardIndex,
 }
 
 /// Engine/operator label carrying a worker's KV/embedding disaggregation bootstrap port
@@ -370,12 +401,12 @@ impl WorkerMetadata {
 
     /// Find a model card by ID (including aliases)
     pub fn find_model(&self, model_id: &str) -> Option<&ModelCard> {
-        self.spec.models.find(model_id)
+        self.spec_card_index.find(&self.spec, model_id)
     }
 
     /// Check if this worker can serve a given model.
     pub fn supports_model(&self, model_id: &str) -> bool {
-        self.spec.models.supports(model_id)
+        self.spec.models.is_wildcard() || self.find_model(model_id).is_some()
     }
 
     /// Falls back to LLM capabilities if the model is not found; non-LLM workers are always

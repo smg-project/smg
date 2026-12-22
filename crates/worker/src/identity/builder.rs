@@ -11,7 +11,7 @@ use super::{
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::{resolved_bootstrap_port, DecodingLabels, WorkerKeyCheck},
+    metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
     running_window::running_window,
 };
 use crate::{
@@ -444,14 +444,17 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
         let redacted_url = self.spec.redacted_url();
+        let spec = Arc::new(self.spec);
+        let spec_card_index = SpecCardIndex::for_spec(&spec);
         let metadata = WorkerMetadata {
-            overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
-            pd_pairing: PdPairing::derive(&self.spec),
-            running_window: running_window(&self.spec.labels, &redacted_url),
-            bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
+            overload: OverloadThresholds::resolve(&spec.overload, self.overload_defaults),
+            pd_pairing: PdPairing::derive(&spec),
+            running_window: running_window(&spec.labels, &redacted_url),
+            bootstrap_port: resolved_bootstrap_port(&spec, &redacted_url),
             redacted_url,
-            decoding: DecodingLabels::of(&self.spec),
-            spec: Arc::new(self.spec),
+            decoding: DecodingLabels::of(&spec),
+            spec,
+            spec_card_index,
             health_config,
             health_endpoint: self.health_endpoint,
             zmq_startup_timeout: self

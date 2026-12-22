@@ -179,6 +179,189 @@ fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
     }
 }
 
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn refreshed_qwen_omni_models_keep_passthrough_while_omni_moderation_uses_openai() {
+    use std::sync::OnceLock;
+
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use openai_protocol::model_card::ModelCard;
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_external_router::{
+        openai::OpenAIRouter, openai_bridge::FormatRegistry, realtime::RealtimeRegistry,
+    };
+    use smg_mcp::{McpConfig, McpOrchestrator};
+    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+    use tokio::net::TcpListener;
+
+    let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let received_for_route = Arc::clone(&received);
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        {"id": "Qwen/Qwen2.5-Omni-7B"},
+                        {"id": "Qwen3-Omni-30B-A3B-Instruct"},
+                        {"id": "omni-moderation-latest"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let received = Arc::clone(&received_for_route);
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_owned();
+                    received.lock().expect("received lock").push(body);
+                    Json(json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub upstream");
+    let addr = listener.local_addr().expect("stub upstream addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only stub upstream aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+
+    let client = Arc::new(
+        crate::server::worker_client_builder()
+            .no_proxy()
+            .build()
+            .expect("build loopback client"),
+    );
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("initial-model"))
+            .http_client(client)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("register proxy");
+
+    let mcp = McpOrchestrator::new(McpConfig::default())
+        .await
+        .expect("mcp orchestrator");
+    let ctx = ExternalContext {
+        request_timeout: Duration::from_secs(5),
+        retry: RetryConfig::default(),
+        workers: GatewayWorkers::source(Arc::clone(&registry)),
+        mcp: Arc::new(OnceLock::from(Arc::new(mcp))),
+        mcp_formats: FormatRegistry::new(),
+        responses: Arc::new(MemoryResponseStorage::new()),
+        conversations: Arc::new(MemoryConversationStorage::new()),
+        conversation_items: Arc::new(MemoryConversationItemStorage::new()),
+        realtime: Arc::new(RealtimeRegistry::new()),
+        webrtc_bind_addr: None,
+        webrtc_stun_server: None,
+    };
+    let router = OpenAIRouter::new(&ctx).await.expect("build OpenAIRouter");
+    let tenant_meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+
+    let send_chat = |model: &str| {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_k": 5,
+            "regex": "[a-z]+",
+            "repetition_penalty": 1.1,
+            "chat_template_kwargs": {"enable_thinking": false}
+        }))
+        .expect("chat request");
+        req
+    };
+
+    for model in [
+        "Qwen/Qwen2.5-Omni-7B",
+        "Qwen3-Omni-30B-A3B-Instruct",
+        "omni-moderation-latest",
+    ] {
+        let resp = router
+            .route_chat(None, &tenant_meta, send_chat(model), model)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK, "chat failed for {model}");
+    }
+    server.abort();
+
+    assert_eq!(
+        worker.effective_provider_for_model("Qwen/Qwen2.5-Omni-7B"),
+        None
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("Qwen3-Omni-30B-A3B-Instruct"),
+        None
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("omni-moderation-latest"),
+        Some(ProviderType::OpenAI)
+    );
+
+    let payloads = received.lock().expect("received lock");
+    assert_eq!(payloads.len(), 3);
+    for (idx, model) in [
+        (0, "Qwen/Qwen2.5-Omni-7B"),
+        (1, "Qwen3-Omni-30B-A3B-Instruct"),
+    ] {
+        let body = &payloads[idx];
+        assert_eq!(body["model"], model);
+        assert_eq!(body["top_k"], 5, "top_k stripped for {model}: {body}");
+        assert_eq!(
+            body["regex"], "[a-z]+",
+            "regex stripped for {model}: {body}"
+        );
+        assert_eq!(
+            body["repetition_penalty"], 1.1,
+            "repetition_penalty stripped for {model}: {body}"
+        );
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"], false,
+            "chat_template_kwargs stripped for {model}: {body}"
+        );
+    }
+
+    let moderation_body = &payloads[2];
+    assert_eq!(moderation_body["model"], "omni-moderation-latest");
+    assert!(moderation_body.get("top_k").is_none(), "{moderation_body}");
+    assert!(moderation_body.get("regex").is_none(), "{moderation_body}");
+    assert!(
+        moderation_body.get("repetition_penalty").is_none(),
+        "{moderation_body}"
+    );
+    assert!(
+        moderation_body.get("chat_template_kwargs").is_none(),
+        "{moderation_body}"
+    );
+}
+
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn external_router_fails_closed_when_inference_pool_scope_is_present() {

@@ -145,7 +145,6 @@ pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
         || id_lower.starts_with("text-embedding")
         || id_lower.starts_with("babbage")
         || id_lower.starts_with("davinci")
-        || id_lower.contains("omni")
     {
         return Some(ProviderType::OpenAI);
     }

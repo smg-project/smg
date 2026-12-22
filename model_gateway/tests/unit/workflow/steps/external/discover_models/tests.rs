@@ -72,6 +72,10 @@ fn group_models_into_cards_keeps_provider_prefixes_before_vendor_fallback() {
         ("codex-mini-latest", Some(ProviderType::OpenAI)),
         ("azure/gpt-4o", Some(ProviderType::OpenAI)),
         ("openai/gpt-oss-120b", None),
+        ("Qwen/Qwen2.5-Omni-7B", None),
+        ("Qwen3-Omni-30B-A3B-Instruct", None),
+        ("omni-moderation-latest", Some(ProviderType::OpenAI)),
+        ("omni-moderation-2024-09-26", Some(ProviderType::OpenAI)),
         ("custom-local-model", None),
     ];
     let cards = group_models_into_cards(

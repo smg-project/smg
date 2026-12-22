@@ -4,6 +4,8 @@
 //! enums, and core configuration. These types are shared across API
 //! request/response boundaries and internal runtime state.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -532,6 +534,11 @@ pub enum WorkerModels {
     Multi(Vec<ModelCard>),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORKER_MODELS_FIND_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl WorkerModels {
     /// Returns `true` if this is a wildcard (accepts any model).
     pub fn is_wildcard(&self) -> bool {
@@ -564,6 +571,8 @@ impl WorkerModels {
             Self::Multi(cards) => {
                 let mut alias_match = None;
                 for card in cards {
+                    #[cfg(test)]
+                    WORKER_MODELS_FIND_SCANS.with(|c| c.set(c.get() + 1));
                     if card.id == id {
                         return Some(card);
                     }
