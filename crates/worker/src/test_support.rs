@@ -789,11 +789,10 @@ impl Drop for DropPayload {
     }
 }
 
-/// Test wrapper in five modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
+/// Test wrapper in six modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
 /// `routing_state`, `published_available` false), [`counting_url_reads`] (counts `url`),
-/// [`count_worker_reads`] (counts `routing_state`, `published_available`, and `load`),
-/// [`counting_overload_reads`] (hides `runtime_state`; counts `is_overloaded` and answers `true`),
-/// and [`without_overload_setter`] (`set_overloaded` returns `false` without reaching the inner).
+/// [`count_worker_reads`] (counts `routing_state`/`published_available`/`load`),
+/// [`counting_overload_reads`], [`without_overload_setter`], and [`panicking_reads`]/`_with`.
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
@@ -994,6 +993,8 @@ impl Worker for UnobservableWorker {
             reads.fetch_add(1, Ordering::Relaxed);
             return self.inner.routing_state();
         }
+        // Answer from the inner so `PANIC_STATUS` trips only a caller's own `status()` read,
+        // not the `is_healthy()` call in the field-by-field build below.
         if self.panic_on.is_some() {
             return self.inner.routing_state();
         }
