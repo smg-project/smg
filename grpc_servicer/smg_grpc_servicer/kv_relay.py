@@ -121,6 +121,7 @@ __all__ = [
 
 _U64_MASK = 0xFFFF_FFFF_FFFF_FFFF
 _I64_SIGN = 0x8000_0000_0000_0000
+_INVALID_GROUP_IDX = 2**32 - 1
 _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are the same bytes
 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
@@ -191,6 +192,19 @@ def _unsigned32(value: object) -> int | None:
     )
 
 
+def _parse_group_idx(value: object) -> int | None:
+    if value is None:
+        return None
+    parsed = _unsigned32(value)
+    return _INVALID_GROUP_IDX if parsed is None else parsed
+
+
+def _is_valid_group_idx(value: object) -> bool:
+    return (
+        isinstance(value, int) and not isinstance(value, bool) and 0 <= value < _INVALID_GROUP_IDX
+    )
+
+
 def _signed(value: object) -> int | None:
     return (
         value
@@ -251,6 +265,7 @@ def _extra_key(value: object) -> tuple | None:
         and isinstance(value[0], str)
         and isinstance(value[1], int)
         and not isinstance(value[1], bool)
+        and -(2**63) <= value[1] < 2**63
     ):
         return ("multimodal", value[0], value[1])
     return None
@@ -262,9 +277,7 @@ def _extra_keys(value: object) -> list[list[tuple] | None] | None:
     per_block: list[list[tuple] | None] = []
     for keys in value:
         if isinstance(keys, (list, tuple)):
-            per_block.append(
-                [key for key in (_extra_key(item) for item in keys) if key is not None]
-            )
+            per_block.append([_extra_key(item) or ("opaque",) for item in keys])
         else:
             per_block.append(None)
     return per_block
@@ -339,14 +352,13 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
     tail = {key: raw.get(key) for key in _TAIL_KEYS}
     tail_parsed = {
         "medium": _text(tail["medium"]),
-        "group_idx": _unsigned32(tail["group_idx"]),
+        "group_idx": _parse_group_idx(tail["group_idx"]),
         "kv_cache_spec_kind": _text(tail["kv_cache_spec_kind"]),
         "kv_cache_spec_sliding_window": _unsigned32(tail["kv_cache_spec_sliding_window"]),
         "locality": _text(tail["locality"]),
         "ownership": _text(tail["ownership"]),
         "session_id": _text(tail["session_id"]),
     }
-    bad_group = tail["group_idx"] is not None and tail_parsed["group_idx"] is None
     if kind == "BlockStored":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
@@ -357,8 +369,6 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
             return WireEvent("malformed", "block_size", **tail_parsed)
-        if bad_group:
-            return WireEvent("malformed", "group_idx", **tail_parsed)
         raw_parent = raw.get("parent_block_hash")
         parent = fold_hash(raw_parent)
         if raw_parent is not None and parent is None:
@@ -381,8 +391,6 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
             return WireEvent("malformed", "block_hashes", ownership=tail_parsed["ownership"])
-        if bad_group:
-            return WireEvent("malformed", "group_idx", ownership=tail_parsed["ownership"])
         return WireEvent(kind, block_hashes=hashes, **tail_parsed)
     if kind == "AllBlocksCleared":
         return WireEvent(kind, ownership=tail_parsed["ownership"])
@@ -480,18 +488,18 @@ def _salts_from_extra_keys(extra_keys, lora_name: str | None) -> tuple[str | Non
     return first, None
 
 
-def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
+def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey | None:
     if key[0] == "text":
         return common_pb2.KvBlockExtraKey(text=key[1])
     if key[0] == "number":
         return common_pb2.KvBlockExtraKey(number=key[1])
     if key[0] == "blob":
         return common_pb2.KvBlockExtraKey(blob=key[1])
-    return common_pb2.KvBlockExtraKey(
-        multimodal=common_pb2.KvMultimodalKey(
-            identifier=key[1], offset=max(-(2**63), min(key[2], 2**63 - 1))
+    if key[0] == "multimodal":
+        return common_pb2.KvBlockExtraKey(
+            multimodal=common_pb2.KvMultimodalKey(identifier=key[1], offset=key[2])
         )
-    )
+    return None
 
 
 class _RankState:
@@ -727,6 +735,7 @@ class Normalizer:
             not _is_residency_agent(event.ownership)
             and _locality_of(event.locality) is not None
             and event.group_idx is not None
+            and _is_valid_group_idx(event.group_idx)
             and event.kv_cache_spec_kind is not None
             and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
         ):
@@ -798,6 +807,9 @@ class Normalizer:
             self._drop("unknown_medium", event_id)
             return None
         if event.group_idx is not None:
+            if not _is_valid_group_idx(event.group_idx):
+                self._drop("malformed", event_id)
+                return None
             state = self.ranks.setdefault(rank, _RankState())
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
@@ -967,7 +979,9 @@ class Normalizer:
                 block.cache_level = cache_level
             keys = extra_keys[index] if index < len(extra_keys) else None
             if keys:
-                block.extra_keys.extend(_extra_key_proto(key) for key in keys)
+                block.extra_keys.extend(
+                    proto for key in keys if (proto := _extra_key_proto(key)) is not None
+                )
             blocks.append(block)
         stored = common_pb2.KvBlocksStored(blocks=blocks, tier=tier, locality=locality)
         if event.parent_block_hash is not None:

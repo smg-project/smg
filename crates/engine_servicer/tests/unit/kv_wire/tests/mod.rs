@@ -1,3 +1,4 @@
+mod bounds;
 mod shapes;
 
 use serde_json::{json, Value};
@@ -1324,7 +1325,7 @@ fn boolean_values_in_integer_fields_are_rejected_as_malformed() {
     ];
     let decoded = batch_from(one(bad_events.clone()));
     assert_eq!(
-        malformed_fields(&decoded.events),
+        malformed_fields(&decoded.events[..9]),
         vec![
             ("stored", "token_ids"),
             ("stored", "token_ids"),
@@ -1335,10 +1336,16 @@ fn boolean_values_in_integer_fields_are_rejected_as_malformed() {
             ("stored", "block_size"),
             ("stored", "parent_block_hash"),
             ("stored", "parent_block_hash"),
-            ("stored", "group_idx"),
-            ("removed", "group_idx"),
         ]
     );
+    assert!(matches!(
+        &decoded.events[9],
+        WireEvent::BlockStored(s) if s.tail.group_idx == Some(u32::MAX)
+    ));
+    assert!(matches!(
+        &decoded.events[10],
+        WireEvent::BlockRemoved(r) if r.tail.group_idx == Some(u32::MAX)
+    ));
 
     let mut events = bad_events;
     events.push(with(
@@ -1469,6 +1476,7 @@ fn unreadable_parent_block_hash_is_malformed_not_root() {
 #[test]
 fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
     let overflow = u64::from(u32::MAX) + 1;
+    let max_valid = u32::MAX - 1;
     let (batches, normalizer) = normalize_all(vec![one(vec![
         with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(true)),
         with(store(&[2], None, &[1, 2, 3, 4]), "group_idx", json!(false)),
@@ -1478,6 +1486,11 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
             store(&[5], None, &[1, 2, 3, 4]),
             "group_idx",
             json!(overflow),
+        ),
+        with(
+            store(&[5], None, &[1, 2, 3, 4]),
+            "group_idx",
+            json!(u32::MAX),
         ),
         with(store(&[6], None, &[1, 2, 3, 4]), "group_idx", json!(1.5)),
         with(store(&[7], None, &[1, 2, 3, 4]), "group_idx", json!([0])),
@@ -1491,6 +1504,7 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
         with(remove(&[3]), "group_idx", json!("bad")),
         with(remove(&[4]), "group_idx", json!(-1)),
         with(remove(&[5]), "group_idx", json!(overflow)),
+        with(remove(&[5]), "group_idx", json!(u32::MAX)),
         with(remove(&[6]), "group_idx", json!(1.5)),
         with(remove(&[7]), "group_idx", json!([0])),
         with(remove(&[8]), "group_idx", json!({"a": 1})),
@@ -1532,12 +1546,12 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
         with(
             store(&[13], None, &[1, 2, 3, 4]),
             "group_idx",
-            json!(u32::MAX),
+            json!(max_valid),
         ),
         with(remove(&[10]), "group_idx", Value::Null),
         json!({"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"}),
         with(remove(&[12]), "group_idx", json!(0)),
-        with(remove(&[13]), "group_idx", json!(u32::MAX)),
+        with(remove(&[13]), "group_idx", json!(max_valid)),
         json!(["BlockStored", [14], null, [1, 2, 3, 4], 4, null, "GPU"]),
         json!(["BlockRemoved", [14], "GPU"]),
         json!(["BlockRemoved", [15], "GPU", null]),
@@ -1546,15 +1560,15 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
     assert_eq!(stored(&batches[0].events[0]).group_idx, None);
     assert_eq!(stored(&batches[0].events[1]).group_idx, None);
     assert_eq!(stored(&batches[0].events[2]).group_idx, Some(0));
-    assert_eq!(stored(&batches[0].events[3]).group_idx, Some(u32::MAX));
+    assert_eq!(stored(&batches[0].events[3]).group_idx, Some(max_valid));
     assert_eq!(removed(&batches[0].events[4]).group_idx, None);
     assert_eq!(removed(&batches[0].events[5]).group_idx, None);
     assert_eq!(removed(&batches[0].events[6]).group_idx, Some(0));
-    assert_eq!(removed(&batches[0].events[7]).group_idx, Some(u32::MAX));
+    assert_eq!(removed(&batches[0].events[7]).group_idx, Some(max_valid));
     assert_eq!(stored(&batches[0].events[8]).group_idx, None);
     assert_eq!(removed(&batches[0].events[9]).group_idx, None);
     assert_eq!(removed(&batches[0].events[10]).group_idx, None);
-    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 20);
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 22);
 
     let bin_group = rmpv_batch(vec![
         rmpv::Value::Map(vec![
@@ -1579,10 +1593,18 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
             (rmpv::Value::from("group_idx"), rmpv::Value::Binary(vec![0])),
         ]),
     ]);
-    assert_eq!(
-        malformed_fields(&bin_group.events),
-        vec![("stored", "group_idx"), ("removed", "group_idx")]
-    );
+    assert!(matches!(
+        &bin_group.events[0],
+        WireEvent::BlockStored(s) if s.tail.group_idx == Some(u32::MAX)
+    ));
+    assert!(matches!(
+        &bin_group.events[1],
+        WireEvent::BlockRemoved(r) if r.tail.group_idx == Some(u32::MAX)
+    ));
+    let mut bin_norm = Normalizer::new();
+    let bin_out = bin_norm.normalize_batch(bin_group, 0, &mut 0);
+    assert!(bin_out.events.is_empty());
+    assert_eq!(bin_norm.counts().dropped(DropReason::Malformed), 2);
 
     let precedence = batch_from(one(vec![
         with(
@@ -1621,16 +1643,19 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
         with(remove(&[25]), "group_idx", json!("bad")),
     ]));
     assert_eq!(
-        malformed_fields(&precedence.events),
+        malformed_fields(&precedence.events[..5]),
         vec![
-            ("stored", "group_idx"),
+            ("stored", "parent_block_hash"),
             ("stored", "block_hashes"),
             ("stored", "token_ids"),
             ("stored", "block_size"),
             ("removed", "block_hashes"),
-            ("removed", "group_idx"),
         ]
     );
+    assert!(matches!(
+        &precedence.events[5],
+        WireEvent::BlockRemoved(r) if r.tail.group_idx == Some(u32::MAX)
+    ));
 }
 
 #[test]
@@ -1767,39 +1792,6 @@ fn malformed_kvcr_events_keep_residency_agent_classification() {
         ),
     ]));
     assert!(!non_kvcr.events.iter().any(is_residency_agent_event));
-}
-
-#[test]
-fn multimodal_extra_key_offset_clamps_to_i64_max() {
-    let i64_overflow = (i64::MAX as u64) + 1;
-    let (batches, normalizer) = normalize_all(vec![one(vec![with(
-        store(&[1], None, &[1, 2, 3, 4]),
-        "extra_keys",
-        json!([[["img", i64_overflow], ["img2", -4], ["img3", i64::MIN]]]),
-    )])]);
-    let keys: Vec<_> = stored(&batches[0].events[0]).blocks[0]
-        .extra_keys
-        .iter()
-        .map(|key| key.key.clone().expect("key"))
-        .collect();
-    assert_eq!(
-        keys,
-        vec![
-            kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey {
-                identifier: "img".into(),
-                offset: i64::MAX,
-            }),
-            kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey {
-                identifier: "img2".into(),
-                offset: -4,
-            }),
-            kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey {
-                identifier: "img3".into(),
-                offset: i64::MIN,
-            }),
-        ]
-    );
-    assert_eq!(normalizer.counts().dropped, [0; 9]);
 }
 
 #[test]
@@ -2013,10 +2005,7 @@ fn extra_keys_preserve_opaque_multimodal_blob_and_non_seq_slots() {
                 ExtraKey::Opaque,
                 ExtraKey::Opaque,
                 ExtraKey::Opaque,
-                ExtraKey::Multimodal {
-                    identifier: "mm-a".into(),
-                    offset: i128::from(u64::MAX),
-                },
+                ExtraKey::Opaque,
                 ExtraKey::Multimodal {
                     identifier: "mm-b".into(),
                     offset: -4,
@@ -2384,113 +2373,6 @@ fn advertised_window_eviction_preserves_live_main_namespace() {
     assert_eq!(state.copies(Some(0), KvCacheTier::Device, 2), 1);
     assert_eq!(state.entries(), 3);
     assert_eq!(normalizer.counts().dropped, [0; 9]);
-}
-
-#[test]
-fn multimodal_extra_key_offset_verifies_original_and_clamps_proto() {
-    let i64_overflow = (i64::MAX as u64) + 1;
-    let parent_digest = engine_hash::vllm_block(
-        None,
-        &[1, 2, 3, 4],
-        Some(&[VllmExtraKey::Mm {
-            identifier: "img".into(),
-            offset: i128::from(i64_overflow),
-        }]),
-    );
-    let child_digest = engine_hash::vllm_block(Some(&parent_digest), &[5, 6, 7, 8], None);
-    let parent_hash = engine_hash::vllm_event_int(&parent_digest);
-    let child_hash = engine_hash::vllm_event_int(&child_digest);
-    assert_eq!(parent_hash, -3_101_812_610_507_742_924_i64);
-    assert_eq!(child_hash, -1_400_135_306_003_814_039_i64);
-
-    let mut normalizer = Normalizer::with_hash_check(EngineHash::VllmSha256Cbor);
-    let mut event_id = 0;
-    let batch = normalize(
-        &mut normalizer,
-        one(vec![
-            with(
-                store(&[parent_hash], None, &[1, 2, 3, 4]),
-                "extra_keys",
-                json!([[["img", i64_overflow]]]),
-            ),
-            store(&[child_hash], Some(parent_hash), &[5, 6, 7, 8]),
-        ]),
-        1,
-        &mut event_id,
-    );
-    assert_eq!(batch.events.len(), 2);
-    assert_eq!(
-        stored(&batch.events[0]).blocks[0].extra_keys[0].key,
-        Some(kv_block_extra_key::Key::Multimodal(
-            common::KvMultimodalKey {
-                identifier: "img".into(),
-                offset: i64::MAX,
-            }
-        ))
-    );
-    assert_eq!(
-        (
-            normalizer.counts().hash_checked,
-            normalizer.counts().hash_mismatch,
-            normalizer.counts().hash_unverifiable,
-        ),
-        (2, 0, 0)
-    );
-
-    let direct_store = |hash: i64, offset: i128| {
-        WireEvent::BlockStored(WireStored {
-            block_hashes: vec![BlockHash(hash)],
-            parent_block_hash: None,
-            token_ids: WireTokens::Ids(vec![1, 2, 3, 4]),
-            block_size: 4,
-            lora_id: None,
-            lora_name: None,
-            cache_salt: None,
-            extra_keys: Some(vec![Some(vec![ExtraKey::Multimodal {
-                identifier: "img".into(),
-                offset,
-            }])]),
-            tail: EventTail {
-                medium: Some("GPU".into()),
-                group_idx: Some(0),
-                kv_cache_spec_kind: Some("full_attention".into()),
-                ..EventTail::default()
-            },
-        })
-    };
-    let overflow = normalizer
-        .normalize(direct_store(99, 1i128 << 64), Some(0), 3)
-        .expect("forwarded");
-    assert_eq!(
-        stored(&overflow).blocks[0].extra_keys[0].key,
-        Some(kv_block_extra_key::Key::Multimodal(
-            common::KvMultimodalKey {
-                identifier: "img".into(),
-                offset: i64::MAX,
-            }
-        ))
-    );
-    assert_eq!(
-        (
-            normalizer.counts().hash_checked,
-            normalizer.counts().hash_mismatch,
-            normalizer.counts().hash_unverifiable,
-        ),
-        (2, 0, 1)
-    );
-
-    let underflow = normalizer
-        .normalize(direct_store(100, i128::from(i64::MIN) - 1), Some(0), 4)
-        .expect("forwarded");
-    assert_eq!(
-        stored(&underflow).blocks[0].extra_keys[0].key,
-        Some(kv_block_extra_key::Key::Multimodal(
-            common::KvMultimodalKey {
-                identifier: "img".into(),
-                offset: i64::MIN,
-            }
-        ))
-    );
 }
 
 #[test]

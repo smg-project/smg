@@ -726,6 +726,78 @@ def test_unknown_keys_and_bigram_cells_decode_and_a_bad_event_costs_itself():
     assert counts.dropped == {"malformed": 1, "unknown_type": 1}
 
 
+def test_out_of_range_multimodal_offsets_stay_opaque_and_unverifiable():
+    max_i64, min_i64 = (1 << 63) - 1, -(1 << 63)
+    assert kv_relay._extra_key(["mm", max_i64]) == ("multimodal", "mm", max_i64)
+    assert kv_relay._extra_key(["mm", min_i64]) == ("multimodal", "mm", min_i64)
+    assert kv_relay._extra_key(["mm", max_i64 + 1]) is None
+    assert kv_relay._extra_key(["mm", min_i64 - 1]) is None
+    assert kv_relay._extra_key(["mm", (1 << 64) - 1]) is None
+
+    max_digest = kv_relay.vllm_block(None, [1, 2, 3, 4], [("mm", "mm-max", max_i64)])
+    max_hash = kv_relay.vllm_event_int(max_digest)
+    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
+    batch = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([max_hash], [1, 2, 3, 4], extra_keys=[[["mm-max", max_i64]]]),
+                    _store([max_hash + 1], [1, 2, 3, 4], extra_keys=[[["mm-max", max_i64 + 1]]]),
+                    _store([max_hash + 2], [1, 2, 3, 4], extra_keys=[[["mm-max", (1 << 64) - 1]]]),
+                ]
+            )
+        ),
+        1,
+    )
+    assert len(batch.events) == 3
+    assert [_key_shape(k) for k in batch.events[0].stored.blocks[0].extra_keys] == [
+        {"multimodal": ["mm-max", max_i64]}
+    ]
+    assert list(batch.events[1].stored.blocks[0].extra_keys) == []
+    assert list(batch.events[2].stored.blocks[0].extra_keys) == []
+    assert _checked(normalizer) == (1, 0, 2)
+
+
+def test_invalid_group_idx_is_rejected_and_preserves_main_blocks():
+    max_valid, u32_max = (1 << 32) - 2, (1 << 32) - 1
+    bad_values = [u32_max, -1, 1 << 32, "bad", True]
+    events = [_store([100], [1, 2, 3, 4], group_idx=0, cache_salt="tenant-main")]
+    for index, bad in enumerate(bad_values, start=1):
+        events.append(_store([index], [1, 2, 3, 4], group_idx=bad))
+        events.append(
+            {"type": "BlockRemoved", "block_hashes": [100], "medium": "GPU", "group_idx": bad}
+        )
+        events.append(["BlockRemoved", [100], "GPU", bad, "LOCAL"])
+    events.extend(
+        [
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [100],
+                "medium": "GPU",
+                "group_idx": u32_max,
+                "ownership": "kvcr",
+            },
+            _store([101], [5, 6, 7, 8], parent_block_hash=100, group_idx=0),
+            _store([102], [1, 2, 3, 4], group_idx=max_valid, kv_cache_spec_kind="full_attention"),
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [102],
+                "medium": "GPU",
+                "group_idx": max_valid,
+            },
+            _store([103], [1, 2, 3, 4], group_idx=None),
+        ]
+    )
+    batches, counts = _normalize([_batch(events)])
+    forwarded = batches[0].events
+    assert len(forwarded) == 5
+    assert forwarded[1].stored.cache_salt == "tenant-main"
+    assert forwarded[2].stored.group_idx == max_valid
+    assert forwarded[3].removed.group_idx == max_valid
+    assert not forwarded[4].stored.HasField("group_idx")
+    assert counts.dropped == {"malformed": len(bad_values) * 3, "unsupported_ownership": 1}
+
+
 def test_a_parent_record_outlives_all_but_its_last_copy():
     """vLLM keeps up to two physical copies of a hash and removes them one at
     a time. The record a child inherits its namespace from, and the digest the
@@ -799,7 +871,7 @@ def test_boolean_values_in_integer_fields_are_rejected_as_malformed():
         {"type": "BlockRemoved", "block_hashes": [7], "medium": "GPU", "group_idx": False},
     ]
     decoded = kv_relay.decode_batch(_batch(bad_events))
-    assert [(event.kind, event.missing) for event in decoded.events] == [
+    assert [(event.kind, event.missing) for event in decoded.events[:9]] == [
         ("malformed", "token_ids"),
         ("malformed", "token_ids"),
         ("malformed", "token_ids"),
@@ -809,9 +881,11 @@ def test_boolean_values_in_integer_fields_are_rejected_as_malformed():
         ("malformed", "block_size"),
         ("malformed", "parent_block_hash"),
         ("malformed", "parent_block_hash"),
-        ("malformed", "group_idx"),
-        ("malformed", "group_idx"),
     ]
+    assert decoded.events[9].kind == "BlockStored"
+    assert decoded.events[9].group_idx == kv_relay._INVALID_GROUP_IDX
+    assert decoded.events[10].kind == "BlockRemoved"
+    assert decoded.events[10].group_idx == kv_relay._INVALID_GROUP_IDX
 
     events = [
         *bad_events,
@@ -878,6 +952,7 @@ def test_unreadable_parent_block_hash_is_malformed_not_root():
 
 
 def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
+    max_valid = 2**32 - 2
     payload = _batch(
         [
             _store([1], [1, 2, 3, 4], group_idx=True),
@@ -885,6 +960,7 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
             _store([3], [1, 2, 3, 4], group_idx="bad"),
             _store([4], [1, 2, 3, 4], group_idx=-1),
             _store([5], [1, 2, 3, 4], group_idx=2**32),
+            _store([5], [1, 2, 3, 4], group_idx=2**32 - 1),
             _store([6], [1, 2, 3, 4], group_idx=1.5),
             _store([7], [1, 2, 3, 4], group_idx=[0]),
             _store([8], [1, 2, 3, 4], group_idx={"a": 1}),
@@ -894,6 +970,7 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
             {"type": "BlockRemoved", "block_hashes": [3], "medium": "GPU", "group_idx": "bad"},
             {"type": "BlockRemoved", "block_hashes": [4], "medium": "GPU", "group_idx": -1},
             {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 2**32},
+            {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 2**32 - 1},
             {"type": "BlockRemoved", "block_hashes": [6], "medium": "GPU", "group_idx": 1.5},
             {"type": "BlockRemoved", "block_hashes": [7], "medium": "GPU", "group_idx": [0]},
             {"type": "BlockRemoved", "block_hashes": [8], "medium": "GPU", "group_idx": {"a": 1}},
@@ -911,7 +988,7 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
                 "medium": "GPU",
             },
             _store([12], [1, 2, 3, 4], group_idx=0),
-            _store([13], [1, 2, 3, 4], group_idx=2**32 - 1),
+            _store([13], [1, 2, 3, 4], group_idx=max_valid),
             {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": None},
             {"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"},
             {"type": "BlockRemoved", "block_hashes": [12], "medium": "GPU", "group_idx": 0},
@@ -919,7 +996,7 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
                 "type": "BlockRemoved",
                 "block_hashes": [13],
                 "medium": "GPU",
-                "group_idx": 2**32 - 1,
+                "group_idx": max_valid,
             },
             ["BlockStored", [14], None, [1, 2, 3, 4], 4, None, "GPU"],
             ["BlockRemoved", [14], "GPU"],
@@ -932,15 +1009,15 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
     assert _optional(events[0].stored, "group_idx") is None
     assert _optional(events[1].stored, "group_idx") is None
     assert _optional(events[2].stored, "group_idx") == 0
-    assert _optional(events[3].stored, "group_idx") == 2**32 - 1
+    assert _optional(events[3].stored, "group_idx") == max_valid
     assert _optional(events[4].removed, "group_idx") is None
     assert _optional(events[5].removed, "group_idx") is None
     assert _optional(events[6].removed, "group_idx") == 0
-    assert _optional(events[7].removed, "group_idx") == 2**32 - 1
+    assert _optional(events[7].removed, "group_idx") == max_valid
     assert _optional(events[8].stored, "group_idx") is None
     assert _optional(events[9].removed, "group_idx") is None
     assert _optional(events[10].removed, "group_idx") is None
-    assert counts.dropped == {"malformed": 22}
+    assert counts.dropped == {"malformed": 24}
 
     precedence = [
         _store([20], [1, 2, 3, 4], group_idx="bad", parent_block_hash="bad"),
@@ -950,14 +1027,16 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
         {"type": "BlockRemoved", "block_hashes": "bad", "medium": "GPU", "group_idx": "bad"},
         {"type": "BlockRemoved", "block_hashes": [25], "medium": "GPU", "group_idx": "bad"},
     ]
-    assert [(ev.kind, ev.missing) for ev in kv_relay.decode_batch(_batch(precedence)).events] == [
-        ("malformed", "group_idx"),
+    decoded_prec = kv_relay.decode_batch(_batch(precedence)).events
+    assert [(ev.kind, ev.missing) for ev in decoded_prec[:5]] == [
+        ("malformed", "parent_block_hash"),
         ("malformed", "block_hashes"),
         ("malformed", "token_ids"),
         ("malformed", "block_size"),
         ("malformed", "block_hashes"),
-        ("malformed", "group_idx"),
     ]
+    assert decoded_prec[5].kind == "BlockRemoved"
+    assert decoded_prec[5].group_idx == kv_relay._INVALID_GROUP_IDX
 
 
 def test_malformed_first_non_main_store_does_not_evict_main_block():
@@ -1007,34 +1086,6 @@ def test_malformed_first_non_main_store_does_not_evict_main_block():
     assert _optional(batches[0].events[1].stored, "cache_salt") == "tenant-a"
     assert list(batches[1].events) == []
     assert counts.dropped == {"malformed": 2, "non_main_attention_group": 3}
-
-
-def test_multimodal_extra_key_offset_clamps_to_i64_range():
-    payload = _batch(
-        [
-            _store(
-                [1],
-                [1, 2, 3, 4],
-                extra_keys=[[["img", 2**63], ["img2", -4], ["img3", -(2**63)]]],
-            )
-        ]
-    )
-    batches, counts = _normalize([payload])
-    keys = [_key_shape(key) for key in batches[0].events[0].stored.blocks[0].extra_keys]
-    assert keys == [
-        {"multimodal": ["img", 2**63 - 1]},
-        {"multimodal": ["img2", -4]},
-        {"multimodal": ["img3", -(2**63)]},
-    ]
-    assert counts.dropped == {}
-
-    underflow = kv_relay.parse_event(
-        _store([2], [1, 2, 3, 4], extra_keys=[[["img4", -(2**63) - 1]]])
-    )
-    assert underflow.extra_keys == [[("multimodal", "img4", -(2**63) - 1)]]
-    clamped = kv_relay.Normalizer().normalize(underflow, 0, 1)
-    assert clamped is not None
-    assert _key_shape(clamped.stored.blocks[0].extra_keys[0]) == {"multimodal": ["img4", -(2**63)]}
 
 
 def test_suppressed_group_drops_kindless_store_and_unlearned_kinded_removal():
@@ -1186,37 +1237,6 @@ def test_remote_non_main_stores_do_not_suppress_local_removals():
         assert list(batches[1].events[0].removed.block_hashes) == [1]
         assert _optional(batches[1].events[0].removed, "group_idx") == 2
         assert counts.dropped == {expected_drop: 1}
-
-
-def test_multimodal_extra_key_offset_verifies_original_and_clamps_proto():
-    parent_digest = kv_relay.vllm_block(None, [1, 2, 3, 4], [("mm", "img", 2**63)])
-    child_digest = kv_relay.vllm_block(parent_digest, [5, 6, 7, 8])
-    parent_hash = kv_relay.vllm_event_int(parent_digest)
-    child_hash = kv_relay.vllm_event_int(child_digest)
-
-    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
-    batch = normalizer.normalize_batch(
-        kv_relay.decode_batch(
-            _batch(
-                [
-                    _store([parent_hash], [1, 2, 3, 4], extra_keys=[[["img", 2**63]]]),
-                    _store([child_hash], [5, 6, 7, 8], parent_block_hash=parent_hash),
-                ]
-            )
-        ),
-        1,
-    )
-    assert len(batch.events) == 2
-    assert _key_shape(batch.events[0].stored.blocks[0].extra_keys[0]) == {
-        "multimodal": ["img", 2**63 - 1]
-    }
-    assert _checked(normalizer) == (2, 0, 0)
-
-    overflow_event = kv_relay.parse_event(_store([99], [1, 2, 3, 4], extra_keys=[[["img", 2**64]]]))
-    out = normalizer.normalize(overflow_event, 0, 3)
-    assert out is not None
-    assert _key_shape(out.stored.blocks[0].extra_keys[0]) == {"multimodal": ["img", 2**63 - 1]}
-    assert _checked(normalizer) == (2, 0, 1)
 
 
 def test_ungrouped_partial_eviction_reconciles_kindless_copy_counts():

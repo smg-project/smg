@@ -83,7 +83,7 @@ pub fn sglang_chain(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VllmExtraKey {
     Lora { name: String, path: String },
-    Mm { identifier: String, offset: i128 },
+    Mm { identifier: String, offset: i64 },
     CacheSalt(String),
     PromptEmbeds(Vec<u8>),
 }
@@ -226,23 +226,11 @@ pub(crate) mod cbor {
         head(out, 0, value);
     }
 
-    fn bignum(out: &mut impl Sink, tag: u64, value: u128) {
-        head(out, 6, tag);
-        let raw = value.to_be_bytes();
-        let first = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
-        bytes(out, &raw[first..]);
-    }
-
-    pub(crate) fn int(out: &mut impl Sink, value: impl Into<i128>) {
-        let value = value.into();
-        let (major, tag, mag) = if value >= 0 {
-            (0, 2, value.unsigned_abs())
+    pub(crate) fn int(out: &mut impl Sink, value: i64) {
+        if value >= 0 {
+            head(out, 0, value as u64);
         } else {
-            (1, 3, value.unsigned_abs() - 1)
-        };
-        match u64::try_from(mag) {
-            Ok(n) => head(out, major, n),
-            Err(_) => bignum(out, tag, mag),
+            head(out, 1, !(value as u64));
         }
     }
 

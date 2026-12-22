@@ -1044,8 +1044,8 @@ pub struct SnapshotChunks {
 }
 
 impl SnapshotChunks {
-    /// `timestamp` is read by the gateway as the publish time; an empty state is one chunk, the
-    /// clear, stamped with the first cut and carrying its rank.
+    /// `timestamp` is read by the gateway as the publish time; chunk 0 carries the clear, blockless
+    /// ranks in `cuts` get chunks, or one rankless clear at 0 if both are empty.
     pub fn new(snapshot: Snapshot, cuts: &BTreeMap<Option<i32>, RankCut>, timestamp: f64) -> Self {
         let blocks = snapshot.blocks;
         let hybrid_non_main = snapshot.hybrid_non_main;
@@ -1117,12 +1117,17 @@ impl SnapshotChunks {
                 (rank, stamp, cut.unknown_before)
             })
             .collect();
+        for (&rank, &cut) in cuts {
+            if !ranks
+                .iter()
+                .enumerate()
+                .any(|(index, (present, _))| *present == rank && per_rank[index] > 0)
+            {
+                stamps.push((rank, cut.through, cut.unknown_before));
+            }
+        }
         if stamps.is_empty() {
-            let (rank, first) = match cuts.iter().next() {
-                Some((rank, cut)) => (*rank, *cut),
-                None => (None, RankCut::default()),
-            };
-            stamps.push((rank, first.through, first.unknown_before));
+            stamps.push((None, 0, 0));
         }
         let count = u32::try_from(stamps.len()).unwrap_or(u32::MAX);
         Self {
@@ -1150,7 +1155,9 @@ impl SnapshotChunks {
             .iter()
             .map(|(rank, _)| (*rank, cut))
             .collect();
-        cuts.entry(None).or_insert(cut);
+        if cuts.is_empty() {
+            cuts.insert(None, cut);
+        }
         Self::new(snapshot, &cuts, timestamp)
     }
 

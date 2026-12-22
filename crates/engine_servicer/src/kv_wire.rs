@@ -103,7 +103,7 @@ pub enum ExtraKey {
     Blob(Vec<u8>),
     Multimodal {
         identifier: String,
-        offset: i128,
+        offset: i64,
     },
     /// Keep an unmodeled item as a marker to preserve the per-block key count.
     Opaque,
@@ -406,11 +406,7 @@ impl DecodeField for KeyElem {
     }
     fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
         Ok(read_pair(seq)?.and_then(|(a, b)| {
-            let offset = match b {
-                Loose::Unsigned(o) => i128::from(o),
-                Loose::Signed(o) => i128::from(o),
-                _ => return None,
-            };
+            let offset = b.signed()?;
             let identifier = a.text()?;
             Some(ExtraKey::Multimodal { identifier, offset })
         }))
@@ -513,20 +509,24 @@ const TAIL_KEYS: [&str; 8] = [
     "group_mask",
 ];
 
-fn tail_from(slots: [Option<Loose>; 8]) -> (bool, EventTail) {
+fn tail_from(slots: [Option<Loose>; 8]) -> EventTail {
     let [medium, group_idx, kind, sliding, locality, ownership, session_id, group_mask] = slots;
-    let has_group = group_idx.as_ref().is_some_and(|v| !matches!(v, Loose::Nil));
-    let tail = EventTail {
+    let group_idx = match group_idx {
+        None | Some(Loose::Nil) => None,
+        // `kv_state::LiveState::lane_of` maps non-main groups to `group_idx + 1` in `u32`, so
+        // `u32::MAX` is never valid and marks any unreadable/out-of-range group for `admit`.
+        Some(raw) => Some(raw.unsigned32().unwrap_or(u32::MAX)),
+    };
+    EventTail {
         medium: medium.and_then(Loose::cow_text),
-        group_idx: group_idx.and_then(Loose::unsigned32),
+        group_idx,
         kv_cache_spec_kind: kind.and_then(Loose::cow_text),
         kv_cache_spec_sliding_window: sliding.and_then(Loose::unsigned32),
         locality: locality.and_then(Loose::cow_text),
         ownership: ownership.and_then(Loose::text),
         session_id: session_id.and_then(Loose::text),
         group_mask: group_mask.and_then(Loose::unsigned64),
-    };
-    (has_group && tail.group_idx.is_none(), tail)
+    }
 }
 
 impl Fields {
@@ -538,7 +538,7 @@ impl Fields {
         let bad_remove = |field, tail| WireEvent::MalformedRemoved { field, tail };
         match event_type.as_ref() {
             "BlockStored" => {
-                let (bad_group, tail) = tail_from(self.tail);
+                let tail = tail_from(self.tail);
                 let Some(block_hashes) = self.block_hashes else {
                     return bad_store("block_hashes", tail);
                 };
@@ -548,9 +548,6 @@ impl Fields {
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
                     return bad_store("block_size", tail);
                 };
-                if bad_group {
-                    return bad_store("group_idx", tail);
-                }
                 let Some(parent_block_hash) = (match self.parent_block_hash {
                     None | Some(Loose::Nil) => Some(None),
                     Some(hash) => hash.block_hash().map(Some),
@@ -570,13 +567,10 @@ impl Fields {
                 })
             }
             "BlockRemoved" => {
-                let (bad_group, tail) = tail_from(self.tail);
+                let tail = tail_from(self.tail);
                 let Some(block_hashes) = self.block_hashes else {
                     return bad_remove("block_hashes", tail);
                 };
-                if bad_group {
-                    return bad_remove("group_idx", tail);
-                }
                 WireEvent::BlockRemoved(WireRemoved { block_hashes, tail })
             }
             "AllBlocksCleared" => {
@@ -739,6 +733,18 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::UnknownType,
+        Self::UnsupportedOwnership,
+        Self::NonLocalLocality,
+        Self::UnknownMedium,
+        Self::NonMainAttentionGroup,
+        Self::UnalignedBlocks,
+        Self::SelfReferencingHashes,
+        Self::Placeholder,
+        Self::Malformed,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UnknownType => "unknown_type",
@@ -754,8 +760,23 @@ impl DropReason {
     }
 }
 
+struct DroppedByReason<'a>(&'a [u64; DropReason::ALL.len()]);
+
+impl fmt::Debug for DroppedByReason<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for reason in DropReason::ALL {
+            let count = self.0[reason as usize];
+            if count != 0 {
+                map.entry(&reason.as_str(), &count);
+            }
+        }
+        map.finish()
+    }
+}
+
 /// What one stream has forwarded and dropped, by reason.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Counts {
     pub forwarded_stored: u64,
     pub forwarded_removed: u64,
@@ -769,7 +790,42 @@ pub struct Counts {
     pub tail_aligned_stores: u64,
     pub group_stores: u64,
     pub group_removals: u64,
-    pub dropped: [u64; 9],
+    pub dropped: [u64; DropReason::ALL.len()],
+}
+
+impl fmt::Debug for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            forwarded_stored,
+            forwarded_removed,
+            forwarded_cleared,
+            duplicate_stores,
+            bigram_stores,
+            hash_checked,
+            hash_mismatch,
+            hash_unverifiable,
+            window_only_stores,
+            tail_aligned_stores,
+            group_stores,
+            group_removals,
+            dropped,
+        } = self;
+        f.debug_struct("Counts")
+            .field("forwarded_stored", forwarded_stored)
+            .field("forwarded_removed", forwarded_removed)
+            .field("forwarded_cleared", forwarded_cleared)
+            .field("duplicate_stores", duplicate_stores)
+            .field("bigram_stores", bigram_stores)
+            .field("hash_checked", hash_checked)
+            .field("hash_mismatch", hash_mismatch)
+            .field("hash_unverifiable", hash_unverifiable)
+            .field("window_only_stores", window_only_stores)
+            .field("tail_aligned_stores", tail_aligned_stores)
+            .field("group_stores", group_stores)
+            .field("group_removals", group_removals)
+            .field("dropped", &DroppedByReason(dropped))
+            .finish()
+    }
 }
 
 impl Counts {
@@ -1335,7 +1391,6 @@ fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
         ExtraKey::Number(number) => kv_block_extra_key::Key::Number(number),
         ExtraKey::Blob(blob) => kv_block_extra_key::Key::Blob(blob),
         ExtraKey::Multimodal { identifier, offset } => {
-            let offset = offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
             kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey { identifier, offset })
         }
         ExtraKey::Opaque => return None,
@@ -1386,7 +1441,10 @@ fn local_tier(tail: &EventTail) -> Option<KvCacheTier> {
 }
 
 fn valid_store_blocks(seen: &mut FxHashSet<i64>, s: &WireStored, check_alignment: bool) -> bool {
-    if local_tier(&s.tail).is_none() || s.block_hashes.is_empty() {
+    if s.tail.group_idx == Some(u32::MAX)
+        || local_tier(&s.tail).is_none()
+        || s.block_hashes.is_empty()
+    {
         return false;
     }
     if check_alignment {
@@ -1495,7 +1553,7 @@ impl Normalizer {
         let g = r
             .tail
             .group_idx
-            .filter(|_| r.tail.kv_cache_spec_kind.is_none())?;
+            .filter(|&g| g != u32::MAX && r.tail.kv_cache_spec_kind.is_none())?;
         let state = self.ranks.get_mut(&rank)?;
         if state.groups.get(&g) != Some(&false)
             || (state.suppressed_groups.contains(&g) && !kinds.contains_key(&g))
@@ -1532,7 +1590,10 @@ impl Normalizer {
     }
 
     fn record_group(&mut self, rank: i32, tail: &EventTail, stored: Option<&WireStored>) {
-        let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_deref()) else {
+        let (Some(group), Some(kind)) = (
+            tail.group_idx.filter(|&group| group != u32::MAX),
+            tail.kv_cache_spec_kind.as_deref(),
+        ) else {
             return;
         };
         let main = MAIN_ATTENTION_KINDS.contains(&kind);
@@ -1620,10 +1681,11 @@ impl Normalizer {
         for event in &batch.events {
             match event {
                 WireEvent::BlockStored(stored) => {
-                    has_window_size |= stored
-                        .tail
-                        .kv_cache_spec_sliding_window
-                        .is_some_and(|size| size > 0);
+                    has_window_size |= stored.tail.group_idx != Some(u32::MAX)
+                        && stored
+                            .tail
+                            .kv_cache_spec_sliding_window
+                            .is_some_and(|size| size > 0);
                     self.record_group(rank, &stored.tail, Some(stored));
                 }
                 WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, None),
@@ -1651,7 +1713,7 @@ impl Normalizer {
                 let WireEvent::BlockStored(s) = event else {
                     continue;
                 };
-                let Some(g) = s.tail.group_idx else {
+                let Some(g) = s.tail.group_idx.filter(|&g| g != u32::MAX) else {
                     continue;
                 };
                 if state.suppressed_groups.contains(&g) {
@@ -1779,6 +1841,9 @@ impl Normalizer {
             .ok_or_else(|| self.drop(DropReason::UnknownMedium, event_id))?;
         let mut lane = Lane::Main;
         if let Some(group) = tail.group_idx {
+            if group == u32::MAX {
+                return Err(self.drop(DropReason::Malformed, event_id));
+            }
             let state = self.ranks.entry(rank).or_default();
             let main = match tail.kv_cache_spec_kind.as_deref() {
                 Some(kind) => {
@@ -2434,13 +2499,10 @@ fn vllm_keys(keys: Option<&[ExtraKey]>, index: usize) -> Result<Option<Vec<VllmE
     keys.iter()
         .map(|key| match key {
             ExtraKey::Text(text) if index == 0 => Ok(VllmExtraKey::CacheSalt(text.clone())),
-            ExtraKey::Multimodal { identifier, offset } => (-(1i128 << 64)..(1i128 << 64))
-                .contains(offset)
-                .then(|| VllmExtraKey::Mm {
-                    identifier: identifier.clone(),
-                    offset: *offset,
-                })
-                .ok_or(()),
+            ExtraKey::Multimodal { identifier, offset } => Ok(VllmExtraKey::Mm {
+                identifier: identifier.clone(),
+                offset: *offset,
+            }),
             ExtraKey::Blob(blob) => Ok(VllmExtraKey::PromptEmbeds(blob.clone())),
             ExtraKey::Text(_) | ExtraKey::Number(_) | ExtraKey::Opaque => Err(()),
         })
