@@ -1146,7 +1146,10 @@ fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
 
 #[test]
 fn paid_admission_skips_duplicate_charge_only_for_same_admission_across_fast_and_held_paths() {
-    use crate::{engine::decision::ShedReason, tracking::lease::ReleaseReason};
+    use crate::{
+        engine::{decision::ShedReason, view::fingerprint},
+        tracking::lease::{Outcome, ReleaseReason, TransportClass},
+    };
 
     let engine_of = |spec: &PolicySpec| {
         let catalog = StageRegistry::builtin()
@@ -1303,7 +1306,7 @@ fn paid_admission_skips_duplicate_charge_only_for_same_admission_across_fast_and
         })
     ));
 
-    // Token + request rate-limit (`charge_at`) path.
+    // Token + request rate-limit (`charge_at`) path: B skips duplicate RPM and settles output.
     let token_spec = limiting(
         stock("round_robin"),
         1,
@@ -1315,7 +1318,8 @@ fn paid_admission_skips_duplicate_charge_only_for_same_admission_across_fast_and
     tok_a.tenant = Some("t-tok");
     tok_a.body_tokens = 10;
     tok_a.paid_admission = Some(&paid_tok);
-    let _ta = token_engine.place(&tok_a).expect("token A passes");
+    let ta = token_engine.place(&tok_a).expect("token A passes");
+    drop(ta);
     assert_eq!(paid_tok.take().as_deref(), Some("batch"));
     paid_tok.set(Some(Arc::from("batch")));
 
@@ -1323,7 +1327,198 @@ fn paid_admission_skips_duplicate_charge_only_for_same_admission_across_fast_and
     tok_b.tenant = Some("t-tok");
     tok_b.body_tokens = 10;
     tok_b.paid_admission = Some(&paid_tok);
-    let _tb = token_engine
+    let mut tb = token_engine
         .place(&tok_b)
         .expect("token B skips duplicate RPM for same admission");
+    tb.sent(Side::Single);
+    tb.ended(
+        Side::Single,
+        Outcome {
+            tokens_in: 10,
+            tokens_out: 90,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+    );
+    drop(tb);
+    let doc = token_engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admission active");
+    let spent = admitted.limits_of(0)[0]
+        .spent(fingerprint(b"t-tok"))
+        .expect("tenant token spend recorded");
+    assert!(
+        (90.0..=100.0).contains(&spent),
+        "token B completion must settle output tokens, got {spent}"
+    );
+}
+
+#[test]
+fn paid_admission_settles_tokens_across_charge_at_charge_looking_and_turned_tickets() {
+    use crate::{
+        engine::{decision::LimitAmount, view::fingerprint, Refusal},
+        tracking::lease::{Outcome, TransportClass},
+    };
+
+    let engine_of = |spec: &PolicySpec| {
+        let catalog = StageRegistry::builtin()
+            .stating_tenants()
+            .holding_requests();
+        let applied = AppliedSpec::validate_in(spec, &catalog, &[]).expect("a valid policy spec");
+        hosted_as(applied)
+    };
+    let list_of = |model: &str, url: &str| {
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new(model)])
+                .build(),
+        );
+        PublishedList::new(Arc::new([worker]))
+    };
+    let good = |tokens_in: u32, tokens_out: u32| Outcome {
+        tokens_in,
+        tokens_out,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    let refusal_amount = |engine: &'static InProcess, req: &PlaceRequest<'_>| {
+        let kept = Cell::new(None);
+        let req = PlaceRequest {
+            refusal_amount_kept: Some(&kept),
+            made: Default::default(),
+            ..*req
+        };
+        let err = engine.place(&req).map(drop).expect_err("expected refusal");
+        assert!(
+            matches!(err.refusal(), Some(Refusal::Limit { .. })),
+            "{err:?}"
+        );
+        req.refusal_amount()
+    };
+
+    let list_a = list_of(MODEL, "http://127.0.0.1:40201");
+    let list_b = list_of("other", "http://127.0.0.1:40202");
+
+    // 1. `charge_at` path: output settlement exhausts tokens_per_minute for a follow-up request.
+    let tok_spec = limiting(
+        stock("round_robin"),
+        1,
+        json!([{ "by": "tenant", "requests_per_minute": 10, "tokens_per_minute": 100, "mode": "enforce" }]),
+    );
+    let tok_engine = engine_of(&tok_spec);
+    let paid = Cell::new(None);
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.tenant = Some("t-at");
+    req_a.body_tokens = 10;
+    req_a.paid_admission = Some(&paid);
+    drop(tok_engine.place(&req_a).expect("A passes"));
+    let mut req_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b.tenant = Some("t-at");
+    req_b.body_tokens = 10;
+    req_b.paid_admission = Some(&paid);
+    let mut pb = tok_engine
+        .place(&req_b)
+        .expect("B passes via paid admission");
+    pb.sent(Side::Single);
+    pb.ended(Side::Single, good(10, 95));
+    drop(pb);
+    let mut follow = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    follow.tenant = Some("t-at");
+    follow.body_tokens = 10;
+    assert_eq!(
+        refusal_amount(tok_engine, &follow),
+        Some(LimitAmount::Tokens)
+    );
+
+    // 2. `charge_looking` (estimated prefix-affinity + token-by-kind) path.
+    let est_spec = limiting(
+        stock("cache_aware"),
+        1,
+        json!([{
+            "by": "admission",
+            "requests_per_minute": 10,
+            "uncached_tokens_per_minute": 100,
+            "cached_tokens_per_minute": 1000,
+            "output_tokens_per_minute": 30,
+            "mode": "enforce"
+        }]),
+    );
+    let est_engine = engine_of(&est_spec);
+    let paid_est = Cell::new(None);
+    let mut est_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    est_a.body_tokens = 10;
+    est_a.paid_admission = Some(&paid_est);
+    drop(est_engine.place(&est_a).expect("estimated A passes"));
+    assert_eq!(paid_est.take().as_deref(), Some("batch"));
+    paid_est.set(Some(Arc::from("batch")));
+
+    let mut est_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    est_b.body_tokens = 10;
+    est_b.paid_admission = Some(&paid_est);
+    let mut peb = est_engine
+        .place(&est_b)
+        .expect("estimated B skips duplicate charge");
+    assert_eq!(limits_of(est_engine), [([1, 0, 0, 0, 0], 1)]);
+    peb.sent(Side::Single);
+    peb.ended(Side::Single, good(10, 40));
+    drop(peb);
+    let mut est_follow = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    est_follow.body_tokens = 1;
+    assert_eq!(
+        refusal_amount(est_engine, &est_follow),
+        Some(LimitAmount::OutputTokens)
+    );
+
+    // 3. Turned ticket recovers its own settlement state ahead of `already_paid`.
+    let turn_spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+                "rate_limits": [{ "by": "tenant", "tokens_per_minute": 100, "mode": "enforce" }],
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 60_000 }],
+                },
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }],
+    }))
+    .expect("turned ticket spec");
+    let turn_engine = engine_of(&turn_spec);
+    let mut ahead_req = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    ahead_req.tenant = Some("t-ahead");
+    let ahead = turn_engine.place(&ahead_req).expect("ahead holds slot");
+
+    let paid_turn = Cell::new(None);
+    let mut held_req = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    held_req.tenant = Some("t-turn");
+    held_req.body_tokens = 40;
+    held_req.paid_admission = Some(&paid_turn);
+    let ticket = match turn_engine.place(&held_req) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected held ticket, got {other:?}"),
+    };
+    assert_eq!(paid_turn.take().as_deref(), Some("batch"));
+    paid_turn.set(Some(Arc::from("batch")));
+    drop(ahead);
+    assert!(turn_engine.tickets.turned_for(ticket.id, MODEL, 1));
+
+    held_req.ticket = Some(ticket);
+    let mut placed_turn = turn_engine.place(&held_req).expect("turned ticket places");
+    placed_turn.sent(Side::Single);
+    placed_turn.ended(Side::Single, good(10, 5));
+    drop(placed_turn);
+    let doc = turn_engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admission active");
+    let spent = admitted.limits_of(0)[0]
+        .spent(fingerprint(b"t-turn"))
+        .expect("turned tenant token spend");
+    assert!(
+        (10.0..=15.0).contains(&spent),
+        "turned ticket must recover Again::Sized refund ahead of already_paid, got {spent}"
+    );
 }

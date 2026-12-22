@@ -594,10 +594,6 @@ fn charge_at(
         let gives = facts.attempt == 0 && late.is_some_and(Made::arrived);
         return Ok(if placed { again(gives) } else { Charged::NONE });
     }
-    let request = requested(late);
-    if already_paid(request, named) {
-        return Ok(Charged::NONE);
-    }
     let issued = match asker {
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
@@ -616,6 +612,10 @@ fn charge_at(
     if let Some((under, this_term)) = issued {
         let again = |gives| again(gives && this_term);
         return Ok(turned(under, Rooms::number(own.document), again));
+    }
+    let request = requested(late);
+    if already_paid(request, named) {
+        return Ok(again(false));
     }
     let now_micros = own.clock.micros(now);
     hold::would_refuse_begins(asker);
@@ -694,9 +694,6 @@ pub(super) fn charge_looking<'d>(
         return Ok(Looked::Kept(Charged::NONE));
     };
     let (admitted, at, list, enforces, place, named) = listed;
-    if already_paid(requested(late), named) {
-        return Ok(Looked::Kept(Charged::NONE));
-    }
     let estimated = place.filter(|&place| admitted.estimates_at(place));
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     let first = || facts.attempt == 0 && first_ask(late);
@@ -713,7 +710,8 @@ pub(super) fn charge_looking<'d>(
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
     }
-    let Some(place) = sized.filter(|_| reads() && first()) else {
+    let Some(place) = sized.filter(|_| reads() && first() && !already_paid(requested(late), named))
+    else {
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
         return word.map(Looked::Kept);
     };

@@ -1059,9 +1059,8 @@ impl Router {
 
     fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
-        let (outcome, preemptible) = carried.take_all();
+        let (outcome, preemptible, paid) = carried.take_all();
         let outcome = outcome?;
-        let paid = carried.paid_admission.clone();
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
                 HandedBackOutcome::Placed(placed) => {
@@ -2719,12 +2718,12 @@ enum Reask<'a> {
 struct HandedBackState {
     outcome: Option<HandedBackOutcome>,
     preemptible: Option<placement::Preemptible>,
+    paid_admission: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
 struct HandedBack {
     model: Arc<str>,
-    paid_admission: Option<Arc<str>>,
     state: Arc<parking_lot::Mutex<HandedBackState>>,
 }
 
@@ -2742,10 +2741,10 @@ impl HandedBack {
             let state = HandedBackState {
                 outcome: Some(outcome),
                 preemptible: wait,
+                paid_admission,
             };
             caller.insert_extension(Self {
                 model: model.into(),
-                paid_admission,
                 state: Arc::new(parking_lot::Mutex::new(state)),
             });
         }
@@ -2772,9 +2771,28 @@ impl HandedBack {
         Some(Arc::clone(&caller.extension::<Self>()?.state))
     }
 
-    fn take_all(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
+    fn take_all(
+        &self,
+    ) -> (
+        Option<HandedBackOutcome>,
+        Option<placement::Preemptible>,
+        Option<Arc<str>>,
+    ) {
+        let mut state = self.state.lock();
+        (
+            state.outcome.take(),
+            state.preemptible.take(),
+            state.paid_admission.take(),
+        )
+    }
+
+    fn take_outcome(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
         let mut state = self.state.lock();
         (state.outcome.take(), state.preemptible.take())
+    }
+
+    fn take_paid(&self) -> Option<Arc<str>> {
+        self.state.lock().paid_admission.take()
     }
 }
 
@@ -2785,6 +2803,10 @@ fn is_terminal_policy_refusal(answer: &Response) -> bool {
             | placement::PREEMPTED_CODE
             | placement::UNKNOWN_PROFILE_CODE
     )
+}
+
+pub(crate) fn take_paid_admission(caller: &TenantRequestMeta) -> Option<Arc<str>> {
+    caller.extension::<HandedBack>()?.take_paid()
 }
 
 pub(crate) fn take_handback(
@@ -2799,7 +2821,7 @@ pub(crate) fn take_handback(
         return None;
     }
     let carried = caller.extension::<HandedBack>()?;
-    let (outcome, wait) = carried.take_all();
+    let (outcome, wait) = carried.take_outcome();
     let canonical = registry.resolve_model_alias(model_id);
     let canonical = canonical.as_deref().unwrap_or(model_id);
     let same_model = carried.model.as_ref() == canonical;
@@ -2821,6 +2843,7 @@ pub(crate) fn take_handback(
     };
     drop(wait);
     let mut answer = answer?;
+    let _ = carried.take_paid();
     mark_non_retryable(&mut answer);
     let outcome = Router::begin_route_for(registry, route, canonical, is_stream);
     outcome.answered_typed(&answer, Instant::now());

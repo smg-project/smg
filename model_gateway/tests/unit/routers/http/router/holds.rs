@@ -1399,7 +1399,7 @@ async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback
         );
         router.retry_config.max_retries = 1;
         router.enable_igw = true;
-        holding_rpm_on(&router, 2).await;
+        holding_rpm_on(&router, 1).await;
 
         let external = BasicWorkerBuilder::new(&ext_url)
             .worker_type(WorkerType::Regular)
@@ -1449,6 +1449,17 @@ async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback
         let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
         let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
         assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("answer body");
+
+        let second_caller = TenantRequestMeta::new(TenantKey::new("auth:igw"));
+        let second = router
+            .route_chat(None, &second_caller, Arc::new(asking("second", false)), "m")
+            .await;
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            extract_error_code_from_response(&second),
+            placement::POLICY_RATE_LIMIT_CODE
+        );
     }
     assert!(seen_ext.lock().is_empty());
     assert_eq!(seen_reg.lock().len(), 2);
@@ -1989,20 +2000,38 @@ async fn a_stale_or_unready_carried_worker_is_released_and_reselected_without_do
 #[tokio::test]
 async fn igw_releases_http_handback_before_dispatching_to_another_router_family() {
     use axum::{extract::FromRequest, routing::post};
+    use llm_tokenizer::registry::TokenizerRegistry;
     use openai_protocol::validated::ValidatedJson;
     use tower::ServiceExt;
 
     use crate::{
         app_context::testing::app_context_for_tests,
         config::{RetryConfig, RouterConfig, RoutingMode},
-        routers::{factory::router_ids, gateway::Gateway, RouterTrait},
+        routers::{
+            factory::router_ids,
+            gateway::Gateway,
+            grpc::{
+                common::stages::{WorkerSelectionMode, WorkerSelectionStage},
+                context::{PreparationOutput, RequestContext, SharedComponents, WorkerSelection},
+                regular::symphony::template::Templates,
+                utils,
+            },
+            RouterTrait,
+        },
         server::ServerConfig,
     };
 
-    #[derive(Debug)]
     struct BlockingGrpcRouter {
         entered: Arc<Notify>,
         release: Arc<Notify>,
+        registry: Arc<WorkerRegistry>,
+        stage: WorkerSelectionStage,
+    }
+
+    impl std::fmt::Debug for BlockingGrpcRouter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BlockingGrpcRouter").finish_non_exhaustive()
+        }
     }
 
     #[async_trait]
@@ -2017,13 +2046,38 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
 
         async fn route_chat(
             &self,
-            _headers: Option<&HeaderMap>,
-            _tenant_meta: &TenantRequestMeta,
-            _body: Arc<ChatCompletionRequest>,
-            _model_id: &str,
+            headers: Option<&HeaderMap>,
+            tenant_meta: &TenantRequestMeta,
+            body: Arc<ChatCompletionRequest>,
+            model_id: &str,
         ) -> Response {
             self.entered.notify_one();
             self.release.notified().await;
+            let components = Arc::new(SharedComponents {
+                templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
+                tokenizer_registry: Arc::new(TokenizerRegistry::new()),
+                worker_registry: Arc::clone(&self.registry),
+                parser_resolver: utils::ParserResolver::disabled(),
+                multimodal: None,
+                tokenizer_autoload: true,
+                tokenizer_load_failures: Arc::default(),
+            });
+            let mut req_ctx =
+                RequestContext::for_chat(body, headers.cloned(), model_id.to_owned(), components);
+            req_ctx.state.preparation = Some(PreparationOutput::Generate {
+                original_text: None,
+                token_ids: vec![1, 2, 3],
+            });
+            req_ctx.input.tenant_request_meta = Some(tenant_meta.clone());
+            if let Err(refusal) = self.stage.execute(&mut req_ctx).await {
+                return refusal;
+            }
+            match req_ctx.state.workers {
+                Some(WorkerSelection::Single { ref worker }) => {
+                    assert_eq!(worker.worker().url(), "grpc://127.0.0.1:50051");
+                }
+                _ => panic!("expected regular gRPC worker selection"),
+            }
             (
                 StatusCode::OK,
                 [(CONTENT_TYPE, "application/json")],
@@ -2067,6 +2121,13 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
         Arc::new(BlockingGrpcRouter {
             entered: Arc::clone(&entered_grpc),
             release: Arc::clone(&release_grpc),
+            registry: Arc::clone(&registry),
+            stage: WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                Arc::clone(&ctx.policy_registry),
+                WorkerSelectionMode::Regular,
+                None,
+            ),
         }),
     );
 
@@ -2093,7 +2154,13 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
                 }
             }),
         )
-        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+        .route_layer(
+            StreamBodyState::new(
+                Arc::clone(&gateway) as Arc<dyn RouterTrait>,
+                Arc::clone(&ctx),
+            )
+            .layer(),
+        );
 
     let ahead = place_ahead_for(&http_router, "auth:ahead");
     let mut chat = asking("hello", false);
@@ -2132,6 +2199,17 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     release_grpc.notify_one();
     let answer = inflight.await.expect("task");
     assert_eq!(answer.status(), StatusCode::OK);
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:cross-family"));
+    release_grpc.notify_one();
+    let second = gateway
+        .route_chat(None, &second_caller, Arc::new(chat), "grpc-only")
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
 }
 
 #[tokio::test]

@@ -911,6 +911,9 @@ impl PDRouter {
             if attempt == 0 { None } else { Some(&admits) };
         let model_id = context.model_id;
         let (policies, caller) = (&self.policy_registry, context.caller);
+        let paid_admission = (attempt == 0)
+            .then(|| caller.and_then(super::router::take_paid_admission))
+            .flatten();
         // Copied out: the selection may wait for admission.
         let tried_before = tried.lock().clone();
         let selected = self
@@ -931,7 +934,8 @@ impl PDRouter {
                     hold: None,
                     asked_again: false,
                     missed: None,
-                    ..Default::default()
+                    paid_admission: paid_admission.as_ref(),
+                    paid_admission_kept: None,
                 },
                 sticky_key,
                 move || {

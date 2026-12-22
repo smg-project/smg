@@ -302,7 +302,8 @@ pub struct PlaceRequest<'a> {
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
     /// Admission name whose rate limits this request already paid; matching admissions skip
-    /// charging while load limits, scheduler queues, and preemption still run.
+    /// charging while load limits, scheduler queues, preemption, and token settlement still run.
+    /// The engine writes the name of each admission it charges back into the cell.
     pub paid_admission: Option<&'a Cell<Option<Arc<str>>>>,
     /// In a call that sets a capped band, copy with `made: request.made.clone()` to
     /// preserve it. Outside a call use `made: Default::default()`.
