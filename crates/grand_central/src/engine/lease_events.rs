@@ -9,7 +9,10 @@ use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
     framework::{
-        admission::booked::{Bookings, Key},
+        admission::{
+            booked::{Bookings, Key},
+            defer_in_flight_observers,
+        },
         Engine, Issuing, Stated,
     },
     view::{tokens_or_text, Session, WorkerId},
@@ -420,12 +423,16 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                 None
             };
             if counts {
-                if ends_a_send(&hearers.dispatched, held.decision, outcome.side) {
+                let leave = I::BOOKS && outcome.side == Side::Prefill;
+                let ends = ends_a_send(&hearers.dispatched, held.decision, outcome.side);
+                let _obs_defer =
+                    (ends && leave && hearers.issuing.is_some()).then(defer_in_flight_observers);
+                if ends {
                     pair_send_ended(hearers.sends, held, said, dated(decode, hearers.decode_at));
                 }
                 // At the prefill's end the booked part of a decode that never went leaves with it,
                 // ahead of the stages' event.
-                if I::BOOKS && outcome.side == Side::Prefill {
+                if leave {
                     if let Some(engine) = hearers.issuing {
                         engine.left(held);
                     }
@@ -466,15 +473,18 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
     let prefill = held.lease;
     let chosen = held.decode.chosen;
     let decode = decode_lent(held);
-    if hearers.sends.ends_sends() {
+    let (pools, leaves) = released_pools(side, chosen);
+    let (ends_prefill, ends_decode) = (pools & FIRST_POOL != 0, pools & DECODE_POOL != 0);
+    let sends_end = hearers.sends.ends_sends();
+    let obs_defer =
+        (I::BOOKS && hearers.issuing.is_some() && (leaves || (sends_end && pools != 0)))
+            .then(defer_in_flight_observers);
+    if sends_end {
         pair_send_ended(hearers.sends, held, said, dated(decode, hearers.decode_at));
     }
     let Some(engine) = hearers.issuing else {
         return;
     };
-    let (pools, leaves) = released_pools(side, chosen);
-    let (ends_prefill, ends_decode) = (pools & FIRST_POOL != 0, pools & DECODE_POOL != 0);
-    let decode = decode.filter(|_| ends_decode);
     if I::BOOKS {
         // Each side the release ends books no part from here. The
         // booking ends ahead of the stages' words: a stage that
@@ -484,6 +494,8 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
             engine.left(held);
         }
     }
+    drop(obs_defer);
+    let decode = decode.filter(|_| ends_decode);
     if ends_prefill {
         engine.released_table(prefill, reason);
     }
@@ -548,6 +560,7 @@ pub(crate) fn unbooked_behind(
     said: Said,
     (key, pools, leaves): (Key, u8, bool),
 ) {
+    let _obs_defer = (pools != 0 && leaves).then(defer_in_flight_observers);
     match said {
         Said::Dispatched(..) => bookings.unbook(key, pools),
         Said::Completed(_) => {}

@@ -4355,7 +4355,9 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_room_step, clear_set_step, load_panics::on_worker_load, on_set_step,
+    at_the_room_step, clear_set_step,
+    load_panics::{on_readiness_check, on_worker_load},
+    on_set_step,
 };
 
 #[cfg(test)]

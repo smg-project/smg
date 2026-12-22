@@ -7,7 +7,7 @@ use std::{
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc, Arc,
     },
     thread,
@@ -48,7 +48,7 @@ impl Drop for ReadinessHookGuard {
     }
 }
 
-fn on_readiness_check(step: impl Fn(&dyn Worker) + 'static) -> ReadinessHookGuard {
+pub(crate) fn on_readiness_check(step: impl Fn(&dyn Worker) + 'static) -> ReadinessHookGuard {
     READINESS_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
     ReadinessHookGuard
 }
@@ -1742,10 +1742,23 @@ fn pair_unbook_releases_decode_when_prefill_deferred_wake_panics() {
         COUNT_ONLY,
         [0],
     );
-    other_admitted
-        .share_in_flight_wake(1, Arc::new(|| panic_any("pair unbook deferred wake panic")));
-
     let pair_limits = pair_admitted.load_limits(0, MODEL).expect("pair");
+    let decode_seen_in_wake = Arc::new((AtomicI32::new(-1), AtomicI32::new(-1)));
+    let decode_seen_cb = Arc::clone(&decode_seen_in_wake);
+    let pair_limits_cb = Arc::clone(&pair_limits);
+    other_admitted.share_in_flight_wake(
+        1,
+        Arc::new(move || {
+            decode_seen_cb
+                .0
+                .store(pair_limits_cb.pools[1].free[0].load(SeqCst), SeqCst);
+            decode_seen_cb
+                .1
+                .store(pair_limits_cb.pools[1].open[0].load(SeqCst), SeqCst);
+            panic_any("pair unbook deferred wake panic");
+        }),
+    );
+
     let other_limits = other_admitted.load_limits(0, MODEL).expect("other");
     let clock = DecisionClock::new();
     let t0 = Instant::now();
@@ -1851,6 +1864,14 @@ fn pair_unbook_releases_decode_when_prefill_deferred_wake_panics() {
         "deferred wake panic must propagate after both pools unbook"
     );
     assert_eq!(
+        (
+            decode_seen_in_wake.0.load(SeqCst),
+            decode_seen_in_wake.1.load(SeqCst),
+        ),
+        (1, 1),
+        "decode pool free and open must already be 1 before deferred observers run"
+    );
+    assert_eq!(
         other_limits.pools[0].free[0].load(SeqCst),
         1,
         "other room must reopen during deferred observer drain"
@@ -1896,4 +1917,160 @@ fn pair_unbook_releases_decode_when_prefill_deferred_wake_panics() {
     );
     assert_eq!(pair_limits.pools[1].free[0].load(SeqCst), 1);
     assert_eq!(pair_limits.pools[1].open[0].load(SeqCst), 1);
+}
+
+#[test]
+fn sent_booked_releases_unsent_in_flight_when_deferred_wake_panics() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder, test_support::no_health_check, worker::WorkerStatus,
+    };
+
+    use crate::engine::framework::admission::{RequestTerms, NOT_READY};
+
+    let retired: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://sent-booked-worker:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    retired.set_status(WorkerStatus::Ready);
+    let worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://sent-booked-worker:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert!(worker.inherit_shared_state_from(&*retired));
+    retired.abort_background_tasks();
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut rule_tokens = LoadLimitRule {
+        index: 0,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    rule_tokens.request_terms = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    admitted.admit(
+        "dispatch",
+        (i32::MIN, -1),
+        vec![rule_tokens, live(1, 10.0)],
+        COUNT_ONLY,
+        [0],
+    );
+
+    let limits = admitted.load_limits(0, MODEL).expect("dispatch limits");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(t0);
+    let loads = LoadSnapshot::from_loads_for_test(
+        [(worker.url().to_owned(), report)].into_iter().collect(),
+    );
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&loads), &clock, t0);
+
+    let member = admitted
+        .member_of(&limits, 0, (ids[0], 0))
+        .expect("dispatch member");
+    assert!(member.load.room_lock.is_some());
+    assert!(member.load.live_worker.is_some());
+    assert_eq!(member.load.in_flight(), 0);
+
+    let mut other_admitted = Admitted::new(1);
+    other_admitted.admit(
+        "other",
+        (i32::MIN, -1),
+        vec![live(0, 10.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let in_flight_seen_in_wake = Arc::new(AtomicI64::new(-1));
+    let seen_cb = Arc::clone(&in_flight_seen_in_wake);
+    let member_cb = Arc::clone(&member);
+    other_admitted.share_in_flight_wake(
+        1,
+        Arc::new(move || {
+            seen_cb.store(member_cb.load.in_flight(), SeqCst);
+            panic_any("sent_booked deferred wake panic");
+        }),
+    );
+    let other_limits = other_admitted.load_limits(0, MODEL).expect("other limits");
+    other_admitted.staffed(
+        &other_limits,
+        0,
+        (&list, &ids, None),
+        Some(&loads),
+        &clock,
+        t0,
+    );
+    let other_member = other_admitted
+        .member_of(&other_limits, 0, (ids[0], 0))
+        .expect("other member");
+    {
+        let _panic_once = on_readiness_check(|_| panic_any("mark other room not ready"));
+        let _ = other_member.readiness_changed();
+    }
+    assert_ne!(other_member.load.over.load(SeqCst) & NOT_READY, 0);
+    assert_eq!(member.load.over.load(SeqCst) & NOT_READY, 0);
+
+    let target = Target {
+        id: ids[0],
+        dp_rank: 0,
+        ..Target::default()
+    };
+    let booked_part = Part {
+        tokens: 100,
+        uncached: 100,
+        output: 0,
+    };
+    assert!(admitted.record(Key::Seed(1), &limits, booked_part, FIRST, &target));
+    assert_eq!(member.load.in_flight(), 1);
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 0);
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let retired_cb = Arc::clone(&retired);
+    let fired_cb = Arc::clone(&fired);
+    let _hook = on_readiness_check(move |_| {
+        if !fired_cb.swap(true, SeqCst) {
+            retired_cb.republish_state();
+        }
+    });
+
+    let sent_part = Part {
+        tokens: 10,
+        uncached: 10,
+        output: 0,
+    };
+    let lease = Lease {
+        issued_micros: clock.micros(t0),
+        tokens: 10,
+        ..Lease::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        admitted.sent_booked((0, Key::Seed(1)), FIRST, (ids[0], 0), (sent_part, None))
+    }));
+    drop(_hook);
+
+    assert!(fired.load(SeqCst), "dispatch readiness hook must fire");
+    assert_eq!(
+        result.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("sent_booked deferred wake panic"),
+        "deferred wake panic must propagate after unsent in-flight release"
+    );
+    assert_eq!(
+        in_flight_seen_in_wake.load(SeqCst),
+        0,
+        "unsent in-flight decrement must complete before deferred observers drain"
+    );
+    assert_eq!(
+        member.load.in_flight(),
+        0,
+        "candidate.in_flight must return to its pre-booking value without leaking"
+    );
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(limits.pools[0].open[0].load(SeqCst), 1);
 }

@@ -342,3 +342,425 @@ fn a_dispatchs_holding_is_its_decisions_share_of_the_tokens_its_lease_states() {
         0
     );
 }
+
+mod deferred_wake_panics {
+    use std::{
+        panic::panic_any,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            Arc,
+        },
+    };
+
+    use serde_json::{json, Value};
+    use smg_worker::{
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        test_support::no_health_check,
+        worker::{WorkerSpec, WorkerStatus, WorkerType},
+    };
+
+    use super::MODEL;
+    use crate::{
+        document::spec::{Admission, AppliedSpec, DecodePick, PolicySpec},
+        engine::{
+            framework::admission::{
+                booked::tests::{booked, on_workers, records, worker_on_reader},
+                on_readiness_check,
+            },
+            in_process::{lists::PublishedList, InProcess, SpecHandle, WorkerLists},
+            records::WorkerVerdict,
+            view::{Role, WorkerId},
+            PairAdmission, PairLists, PartnerClasses, PlaceRequest,
+        },
+        stages::registry::StageRegistry,
+        tracking::{
+            lease::{Outcome, Side, TransportClass},
+            PlacedPair, Stated,
+        },
+    };
+
+    #[derive(Debug)]
+    struct Open;
+
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    fn holding_spec(mut document: PolicySpec, generation: u64, load_limits: Value) -> PolicySpec {
+        let written = json!({
+            "load_limits": load_limits,
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        });
+        let admission: Admission = serde_json::from_value(written).expect("well-formed admission");
+        document.generation = generation;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document
+    }
+
+    fn validated(document: &PolicySpec) -> AppliedSpec {
+        let catalog = StageRegistry::builtin()
+            .holding_requests()
+            .counting_worker_load();
+        AppliedSpec::validate_in(document, &catalog, &[]).expect("spec validates")
+    }
+
+    fn hosted(document: &PolicySpec) -> &'static InProcess {
+        Box::leak(Box::new(InProcess::new(validated(document))))
+    }
+
+    fn after_prefill_pairs(generation: u64) -> PolicySpec {
+        let load_limits = json!({
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let mut document = holding_spec(presets, generation, load_limits);
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        document
+    }
+
+    fn shared_prefill_and_decode(tag: &str) -> (Arc<dyn Worker>, Arc<dyn Worker>, Arc<dyn Worker>) {
+        let prefill_spec = || WorkerSpec {
+            worker_type: WorkerType::Prefill,
+            ..WorkerSpec::new(format!("grpc://{tag}-prefill:9000"))
+        };
+        let retired: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::from_spec(prefill_spec())
+                .health_config(no_health_check())
+                .build(),
+        );
+        retired.set_status(WorkerStatus::Ready);
+        let prefill: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::from_spec(prefill_spec())
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(prefill.inherit_shared_state_from(&*retired));
+        retired.abort_background_tasks();
+        let decode: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::from_spec(WorkerSpec {
+                worker_type: WorkerType::Decode,
+                ..WorkerSpec::new(format!("grpc://{tag}-decode:9000"))
+            })
+            .health_config(no_health_check())
+            .build(),
+        );
+        decode.set_status(WorkerStatus::Ready);
+        (retired, prefill, decode)
+    }
+
+    struct PanickingObserver {
+        woke: Arc<AtomicBool>,
+        booked_in_wake: Arc<AtomicUsize>,
+        decode_overloaded_in_wake: Arc<AtomicBool>,
+    }
+
+    fn install_panicking_observer(
+        retired: &Arc<dyn Worker>,
+        prefill: &Arc<dyn Worker>,
+        watched: SpecHandle,
+        decode_id: WorkerId,
+        message: &'static str,
+    ) -> PanickingObserver {
+        let doc = holding_spec(
+            PolicySpec::preset("round_robin").expect("preset"),
+            1,
+            json!({ "single": [{ "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        );
+        let spec = validated(&doc);
+        let woke = Arc::new(AtomicBool::new(false));
+        let booked_in_wake = Arc::new(AtomicUsize::new(usize::MAX));
+        let decode_overloaded_in_wake = Arc::new(AtomicBool::new(true));
+        let woke_cb = Arc::clone(&woke);
+        let booked_cb = Arc::clone(&booked_in_wake);
+        let over_cb = Arc::clone(&decode_overloaded_in_wake);
+        spec.engine()
+            .admitted()
+            .expect("other admitted")
+            .share_in_flight_wake(
+                1,
+                Arc::new(move || {
+                    woke_cb.store(true, SeqCst);
+                    let admitted = watched.engine().admitted().expect("watched admitted");
+                    booked_cb.store(booked(admitted), SeqCst);
+                    let limits = admitted.load_limits(0, MODEL).expect("model limits");
+                    let over = admitted
+                        .verdicts(&limits, None)
+                        .overloaded(Role::Decode, (decode_id, 0))
+                        .unwrap_or(true);
+                    over_cb.store(over, SeqCst);
+                    panic_any(message);
+                }),
+            );
+        let other: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let single_list = PublishedList::new(Arc::from([Arc::clone(prefill)]));
+        let place_req = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(single_list.lent()))
+        };
+        drop(other.place(&place_req).expect("other staffs prefill"));
+        let other_spec = other.spec();
+        let other_admitted = other_spec.engine().admitted().expect("other admitted");
+        assert_eq!(on_workers(other_admitted).0, [vec![0.0]]);
+        {
+            let _mark = on_readiness_check(|_| panic_any("mark other not ready"));
+            retired.republish_state();
+            let _ = prefill.routing_state();
+        }
+        assert_eq!(
+            on_workers(other_admitted).0,
+            [Vec::<f64>::new()],
+            "other membership must stand NOT_READY so a Ready republish reopens it"
+        );
+        PanickingObserver {
+            woke,
+            booked_in_wake,
+            decode_overloaded_in_wake,
+        }
+    }
+
+    fn pair_request<'a>(
+        model: &'a str,
+        prefills: &'a PublishedList,
+        decodes: &'a PublishedList,
+        classes: &'a PartnerClasses,
+    ) -> PlaceRequest<'a> {
+        let lists = PairLists {
+            prefill: prefills.lent(),
+            decode: decodes.lent(),
+            classes,
+            admission: &Open,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        PlaceRequest {
+            priority: -100,
+            decode_again: true,
+            ..PlaceRequest::of(model, WorkerLists::Pair(lists))
+        }
+    }
+
+    #[test]
+    fn split_after_prefill_release_unbooks_decode_when_prefill_deferred_wake_panics() {
+        let (retired, prefill, decode) = shared_prefill_and_decode("split-release");
+        let decode_id = WorkerId::from_address(decode.url());
+        let engine = hosted(&after_prefill_pairs(1));
+        let obs = install_panicking_observer(
+            &retired,
+            &prefill,
+            engine.spec(),
+            decode_id,
+            "pair_released deferred wake panic",
+        );
+
+        let prefills = PublishedList::new(Arc::from([Arc::clone(&prefill)]));
+        let decodes = PublishedList::new(Arc::from([Arc::clone(&decode)]));
+        let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+        let req = pair_request(MODEL, &prefills, &decodes, &classes);
+
+        let placement = engine.place(&req).expect("room on both pools");
+        assert!(placement.decode_chosen());
+        let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("split pair");
+
+        let spec = engine.spec();
+        let admitted = spec.engine().admitted().expect("admitted");
+        let decode_on = worker_on_reader(admitted, 1);
+        assert_eq!(booked(admitted), 1);
+        assert_eq!(decode_on(), 1);
+
+        // Dropping the unissued Later decode emits no event; prefill's release must run `left`.
+        drop(pair.decode);
+        assert_eq!(booked(admitted), 1);
+        assert_eq!(decode_on(), 1);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let retired_cb = Arc::clone(&retired);
+        let fired_cb = Arc::clone(&fired);
+        let _hook = on_readiness_check(move |_| {
+            if !fired_cb.swap(true, SeqCst) {
+                retired_cb.republish_state();
+            }
+        });
+
+        drop(pair.prefill);
+        drop(_hook);
+
+        assert!(fired.load(SeqCst), "prefill readiness hook must fire");
+        assert!(obs.woke.load(SeqCst), "panicking wake must drain");
+        assert_eq!(engine.unheard(), 1, "word_caught captures wake panic");
+        assert_eq!(
+            obs.booked_in_wake.load(SeqCst),
+            0,
+            "decode booking must end before deferred observers drain"
+        );
+        assert!(
+            !obs.decode_overloaded_in_wake.load(SeqCst),
+            "decode pool must reopen before deferred observers drain"
+        );
+        assert_eq!(booked(admitted), 0, "decode booking must not strand");
+        assert_eq!(records(admitted), 0, "no booking record may remain");
+        assert_eq!(decode_on(), 0, "decode unsent tally must be released");
+        assert_eq!(on_workers(admitted).0, [vec![0.0], vec![0.0]]);
+        drop(
+            engine
+                .place(&req)
+                .expect("subsequent pair places once decode booking clears"),
+        );
+    }
+
+    #[test]
+    fn split_after_prefill_release_behind_reload_unbooks_decode_when_prefill_deferred_wake_panics()
+    {
+        let (retired, prefill, decode) = shared_prefill_and_decode("split-behind");
+        let decode_id = WorkerId::from_address(decode.url());
+        let engine = hosted(&after_prefill_pairs(1));
+        let earlier = engine.spec();
+        let obs = install_panicking_observer(
+            &retired,
+            &prefill,
+            engine.spec(),
+            decode_id,
+            "unbooked_behind deferred wake panic",
+        );
+
+        let prefills = PublishedList::new(Arc::from([Arc::clone(&prefill)]));
+        let decodes = PublishedList::new(Arc::from([Arc::clone(&decode)]));
+        let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+        let req = pair_request(MODEL, &prefills, &decodes, &classes);
+
+        let placement = engine.place(&req).expect("room on both pools");
+        assert!(placement.decode_chosen());
+        let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("split pair");
+        let earlier_admitted = earlier.engine().admitted().expect("earlier admitted");
+        let decode_on = worker_on_reader(earlier_admitted, 1);
+
+        drop(pair.decode);
+        engine
+            .apply(validated(&after_prefill_pairs(2)))
+            .expect("reload applies");
+        assert_eq!(booked(earlier_admitted), 1);
+        assert_eq!(decode_on(), 1);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let retired_cb = Arc::clone(&retired);
+        let fired_cb = Arc::clone(&fired);
+        let _hook = on_readiness_check(move |_| {
+            if !fired_cb.swap(true, SeqCst) {
+                retired_cb.republish_state();
+            }
+        });
+
+        drop(pair.prefill);
+        drop(_hook);
+
+        assert!(fired.load(SeqCst), "prefill readiness hook must fire");
+        assert!(obs.woke.load(SeqCst), "panicking wake must drain");
+        assert_eq!(engine.unheard(), 1, "word_caught captures wake panic");
+        assert_eq!(
+            obs.booked_in_wake.load(SeqCst),
+            0,
+            "decode booking must end before deferred observers drain"
+        );
+        assert!(
+            !obs.decode_overloaded_in_wake.load(SeqCst),
+            "decode pool must reopen before deferred observers drain"
+        );
+        assert_eq!(
+            booked(earlier_admitted),
+            0,
+            "decode booking must not strand"
+        );
+        assert_eq!(records(earlier_admitted), 0, "no booking record may remain");
+        assert_eq!(decode_on(), 0, "decode unsent tally must be released");
+        assert_eq!(on_workers(earlier_admitted).0, [vec![0.0], vec![0.0]]);
+    }
+
+    #[test]
+    fn pair_prefill_completion_unbooks_unissued_decode_when_multi_member_deferred_wake_panics() {
+        let (retired, prefill, decode) = shared_prefill_and_decode("pair-completed");
+        let decode_id = WorkerId::from_address(decode.url());
+        let engine = hosted(&after_prefill_pairs(1));
+        let obs = install_panicking_observer(
+            &retired,
+            &prefill,
+            engine.spec(),
+            decode_id,
+            "pair_send_ended deferred wake panic",
+        );
+
+        let prefills_other = PublishedList::new(Arc::from([Arc::clone(&prefill)]));
+        let decodes_other = PublishedList::new(Arc::from([Arc::clone(&decode)]));
+        let prefills = PublishedList::new(Arc::from([Arc::clone(&prefill)]));
+        let decodes = PublishedList::new(Arc::from([Arc::clone(&decode)]));
+        let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+        let req_other = pair_request("model-b", &prefills_other, &decodes_other, &classes);
+        let req = pair_request(MODEL, &prefills, &decodes, &classes);
+
+        // Staff prefill in a second model's admission so `rejudge_ended` sees `members.len() > 1`.
+        drop(engine.place(&req_other).expect("model-b staffs prefill"));
+
+        let mut placement = engine.place(&req).expect("room on both pools");
+        assert!(placement.decode_chosen());
+        placement.sent(Side::Prefill);
+
+        let spec = engine.spec();
+        let admitted = spec.engine().admitted().expect("admitted");
+        let decode_on = worker_on_reader(admitted, 1);
+        assert_eq!(booked(admitted), 1, "unissued decode stays booked");
+        assert_eq!(decode_on(), 1);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let retired_cb = Arc::clone(&retired);
+        let fired_cb = Arc::clone(&fired);
+        let _hook = on_readiness_check(move |_| {
+            if !fired_cb.swap(true, SeqCst) {
+                retired_cb.republish_state();
+            }
+        });
+
+        let outcome = Outcome {
+            side: Side::Prefill,
+            served: placement.id(),
+            ..Outcome::reported(200, TransportClass::Ok)
+        };
+        placement.ended(Side::Prefill, outcome);
+        drop(_hook);
+
+        assert!(fired.load(SeqCst), "prefill readiness hook must fire");
+        assert!(obs.woke.load(SeqCst), "panicking wake must drain");
+        assert_eq!(engine.unheard(), 1, "word_caught captures wake panic");
+        assert_eq!(
+            obs.booked_in_wake.load(SeqCst),
+            0,
+            "decode booking must end before deferred observers drain"
+        );
+        assert!(
+            !obs.decode_overloaded_in_wake.load(SeqCst),
+            "decode pool must reopen before deferred observers drain"
+        );
+        assert_eq!(booked(admitted), 0, "unissued decode must not strand");
+        assert_eq!(records(admitted), 0, "no booking record may remain");
+        assert_eq!(decode_on(), 0, "decode unsent tally must be released");
+        drop(placement);
+        drop(
+            engine
+                .place(&req)
+                .expect("subsequent pair places once unissued decode clears"),
+        );
+    }
+}
