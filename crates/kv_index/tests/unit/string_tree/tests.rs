@@ -5817,17 +5817,16 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
                 last = now;
             }
         }
-        assert!(
-            (1..=64).contains(&updates),
-            "expected ~1-in-8 sampled touches in 128 calls, got {updates}"
+        assert_eq!(
+            updates, 16,
+            "expected exact 1-in-8 per-thread sampled touches in 128 calls, got {updates}"
         );
     }
 
     let before_ext = *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp");
-    for k in 0..128u32 {
+    for k in 0..16u32 {
         let suffix = char::from_u32(0x0100 + k).expect("valid scalar");
         tree.match_and_insert(&format!("alpha{suffix}"), "w1");
-        let _ = get_epoch();
     }
     assert!(
         *leaf.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_ext,
@@ -5838,14 +5837,26 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
     other_tree.insert_text("bravo", "w1");
     let bravo = path_nodes(&other_tree, "bravo").pop().expect("leaf");
     let before_other = *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp");
-    for _ in 0..128 {
+    for _ in 0..16 {
         other_tree.match_and_insert("bravo", "w2");
-        let _ = get_epoch();
     }
     assert!(
         *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_other,
         "hit_other must still sample-touch the matched tenant"
     );
+
+    for _ in 0..2 {
+        let evict_tree = Tree::new();
+        evict_tree.match_and_insert("alpha", "w1");
+        let one_leaf = evict_tree.total_char_size();
+        evict_tree.match_and_insert("bravo", "w1");
+        for _ in 0..8 {
+            evict_tree.match_and_insert("alpha", "w2");
+        }
+        evict_tree.evict_by_tenant(&w1, one_leaf);
+        assert_eq!(evict_tree.prefix_match_tenant("alpha", "w1"), "alpha");
+        assert_eq!(evict_tree.prefix_match_tenant("bravo", "w1"), "");
+    }
 
     other_tree.evict_tenant_by_size(0);
     assert!(bravo.tenant_last_access_time.is_empty());
@@ -5858,32 +5869,70 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
 #[test]
 fn attach_under_edge_and_attach_counted_at_handle_live_detached_and_racing_leaf() {
     let tree = Tree::new();
+    let w1 = intern_tenant("w1");
     let w2 = intern_tenant("w2");
+    let w3 = intern_tenant("w3");
     tree.insert_text("hello", "w1");
     let leaf = path_nodes(&tree, "hello").pop().expect("leaf");
+    let ts_w1 = *leaf.tenant_last_access_time.get(&w1).expect("w1");
     ensure_root_rows(
         &tree.root_tenants,
         &tree.root.tenant_last_access_time,
         &tree.tenant_char_count,
         &w2,
     );
+    ensure_root_rows(
+        &tree.root_tenants,
+        &tree.root.tenant_last_access_time,
+        &tree.tenant_char_count,
+        &w3,
+    );
 
-    assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, Some(999)));
-    assert_eq!(*leaf.tenant_last_access_time.get(&w2).expect("w2"), 999);
+    assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, true));
+    let ts_attached = *leaf.tenant_last_access_time.get(&w2).expect("w2");
+    assert!(ts_attached > ts_w1);
     let expected = "hello".len() + NODE_WEIGHT;
     assert_eq!(tree.tenant_char_size(&w2), expected);
 
-    tree.attach_counted_at(&leaf, &w2, expected, Some(1234));
-    assert_eq!(*leaf.tenant_last_access_time.get(&w2).expect("w2"), 1234);
+    tree.attach_counted_at(&leaf, &w2, expected, true);
+    let ts_advanced = *leaf.tenant_last_access_time.get(&w2).expect("w2");
+    assert!(ts_advanced > ts_attached);
     assert_eq!(tree.tenant_char_size(&w2), expected);
 
-    tree.attach_counted_at(&leaf, &w2, expected, None);
-    assert_eq!(*leaf.tenant_last_access_time.get(&w2).expect("w2"), 1234);
+    tree.attach_counted_at(&leaf, &w2, expected, false);
+    assert_eq!(
+        *leaf.tenant_last_access_time.get(&w2).expect("w2"),
+        ts_advanced
+    );
     assert_eq!(tree.tenant_char_size(&w2), expected);
+
+    *leaf.tenant_last_access_time.get_mut(&w2).expect("w2") = u64::MAX;
+    tree.attach_counted_at(&leaf, &w2, expected, true);
+    assert_eq!(
+        *leaf.tenant_last_access_time.get(&w2).expect("w2"),
+        u64::MAX
+    );
+    assert_eq!(tree.tenant_char_size(&w2), expected);
+    tree.match_and_insert("hello", "w2");
+    assert_eq!(
+        *leaf.tenant_last_access_time.get(&w2).expect("w2"),
+        u64::MAX
+    );
+    for _ in 0..8 {
+        Tree::maybe_touch_match(&leaf, &w2);
+    }
+    assert_eq!(
+        *leaf.tenant_last_access_time.get(&w2).expect("w2"),
+        u64::MAX
+    );
+
+    assert!(tree.attach_under_edge(&tree.root, 'h', &leaf, &w3, false));
+    assert_eq!(*leaf.tenant_last_access_time.get(&w3).expect("w3"), 0);
+    assert_eq!(tree.tenant_char_size(&w3), expected);
 
     tree.evict_tenant_by_size(0);
     assert!(tree.root.children.is_empty());
-    assert!(!tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, Some(2000)));
+    assert!(!tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, true));
     assert!(leaf.tenant_last_access_time.is_empty());
     assert_eq!(tree.tenant_char_size(&w2), 0);
 }
@@ -5923,7 +5972,7 @@ fn attach_under_edge_rejects_reparented_node_before_parent_edge_updates() {
         .get(&'h')
         .is_some_and(|e| Arc::ptr_eq(e.value(), &leaf)));
     assert!(!node_parent_is(&leaf, &tree.root));
-    assert!(!tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, Some(2000)));
+    assert!(!tree.attach_under_edge(&tree.root, 'h', &leaf, &w2, true));
     assert!(!leaf.tenant_last_access_time.contains_key(&w2));
     assert_eq!(tree.tenant_char_size(&w2), 0);
 }

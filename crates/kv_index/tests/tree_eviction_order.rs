@@ -18,7 +18,7 @@ use kv_index::{
 static TOKEN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 static STRING_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 
-// `Tree::match_prefix_with_counts` refreshes the leaf epoch when `epoch & 0x7 == 0`.
+// `Tree::match_prefix_with_counts` refreshes the leaf epoch once every 8 matched touches.
 const STRING_MATCH_SAMPLE_PERIOD: usize = 8;
 const STRING_NODE_WEIGHT: usize = 1024;
 
@@ -595,7 +595,7 @@ fn string_tree_match_and_insert_apis_promote_older_leaf_past_eviction() {
     let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
     let tenant: TenantId = Arc::from("tenant1");
 
-    // match_and_insert_with returning None delegates stamping to `finish_match`.
+    // match_and_insert_with returning None delegates stamping to `maybe_touch_match`.
     let tree = Tree::new();
     tree.insert_text("alpha_leaf", "tenant1");
     let one_leaf = tree.total_char_size();

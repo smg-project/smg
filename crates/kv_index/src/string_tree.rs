@@ -242,6 +242,10 @@ impl Clone for NodeText {
 /// For LRU eviction, relative ordering is all that matters.
 static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static MATCH_SAMPLE_COUNTER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 /// Get the next epoch value for LRU timestamp ordering.
 /// Uses fetch_add for lock-free, monotonically increasing values.
 /// Relaxed ordering is sufficient since we only need eventual consistency
@@ -1091,7 +1095,7 @@ impl Tree {
                 continue;
             }
             let parent = path[..i].last().unwrap_or(&self.root);
-            if !self.attach_under_edge(parent, keys[i], node, &tenant_id, None) {
+            if !self.attach_under_edge(parent, keys[i], node, &tenant_id, false) {
                 lost_edge = true;
                 break;
             }
@@ -1099,26 +1103,21 @@ impl Tree {
 
         if !lost_edge {
             if remaining.is_empty() {
-                let epoch = get_epoch();
                 let Some((leaf, ancestors)) = path.split_last() else {
                     if let Some(mut ts) = self.root.tenant_last_access_time.get_mut(&tenant_id) {
-                        *ts = epoch;
+                        let epoch = get_epoch();
+                        *ts = (*ts).max(epoch);
                     }
                     return result;
                 };
                 let stamped = if let Some(mut ts) = leaf.tenant_last_access_time.get_mut(&tenant_id)
                 {
-                    *ts = epoch;
+                    let epoch = get_epoch();
+                    *ts = (*ts).max(epoch);
                     true
                 } else {
                     let parent = ancestors.last().unwrap_or(&self.root);
-                    self.attach_under_edge(
-                        parent,
-                        keys[ancestors.len()],
-                        leaf,
-                        &tenant_id,
-                        Some(epoch),
-                    )
+                    self.attach_under_edge(parent, keys[ancestors.len()], leaf, &tenant_id, true)
                 };
                 if stamped {
                     if path_hash.is_some() {
@@ -1154,14 +1153,21 @@ impl Tree {
         result
     }
 
+    /// Touches 1 in 8 matches via a per-thread counter decoupled from insert epochs to keep map
+    /// contention low, skipping "empty"; `get_mut` never re-adds an evicted tenant uncounted.
     fn maybe_touch_match(match_node: &NodeRef, tenant: &TenantKey) {
         if tenant.as_ref() == "empty" {
             return;
         }
-        let epoch = get_epoch();
-        if epoch & 0x7 == 0 {
+        let sample = MATCH_SAMPLE_COUNTER.with(|counter| {
+            let next = counter.get().wrapping_add(1);
+            counter.set(next);
+            next
+        });
+        if sample & 0x7 == 0 {
             if let Some(mut ts) = match_node.tenant_last_access_time.get_mut(tenant) {
-                *ts = epoch;
+                let epoch = get_epoch();
+                *ts = (*ts).max(epoch);
             }
         }
     }
@@ -1612,13 +1618,15 @@ impl Tree {
     }
 
     /// Serializes with `detach_if_empty` via the parent edge and with splits via `text.read()`.
+    /// `false` when the edge no longer names `node` or `node` was reparented, so the caller
+    /// restarts from the root; `true` when `tenant_id` is on `node` (stamped if `stamp_leaf`).
     fn attach_under_edge(
         &self,
         parent: &NodeRef,
         key: char,
         node: &NodeRef,
         tenant_id: &TenantKey,
-        leaf_epoch: Option<u64>,
+        stamp_leaf: bool,
     ) -> bool {
         let edge = parent.children.get(&key);
         if !edge
@@ -1635,28 +1643,28 @@ impl Tree {
             node,
             tenant_id,
             text_guard.char_count() + NODE_WEIGHT,
-            leaf_epoch,
+            stamp_leaf,
         );
         drop(text_guard);
         drop(edge);
         true
     }
 
-    /// The count is written ahead of the ownership and taken back if another insert attached first,
-    /// so a removal always finds the count it debits.
     fn attach_counted(&self, node: &NodeRef, tenant_id: &TenantKey, size: usize) {
         if node.tenant_last_access_time.contains_key(tenant_id) {
             return;
         }
-        self.attach_counted_at(node, tenant_id, size, None);
+        self.attach_counted_at(node, tenant_id, size, false);
     }
 
+    /// The count is written ahead of the ownership and taken back if another insert attached first,
+    /// so a removal always finds the count it debits.
     fn attach_counted_at(
         &self,
         node: &NodeRef,
         tenant_id: &TenantKey,
         size: usize,
-        leaf_epoch: Option<u64>,
+        stamp_leaf: bool,
     ) {
         self.add_tenant_chars(tenant_id, size);
         let attached = match node
@@ -1664,12 +1672,14 @@ impl Tree {
             .entry(TenantKey::clone(tenant_id))
         {
             Entry::Vacant(entry) => {
-                entry.insert(leaf_epoch.unwrap_or(0));
+                entry.insert(if stamp_leaf { get_epoch() } else { 0 });
                 true
             }
             Entry::Occupied(mut entry) => {
-                if let Some(epoch) = leaf_epoch {
-                    *entry.get_mut() = epoch;
+                if stamp_leaf {
+                    let ts = entry.get_mut();
+                    let epoch = get_epoch();
+                    *ts = (*ts).max(epoch);
                 }
                 false
             }
