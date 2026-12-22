@@ -188,6 +188,12 @@ struct WorkerRegistry {
     free: Vec<u32>,
 }
 
+#[derive(Default)]
+pub(crate) struct SharedNonempty {
+    pub(crate) count: CachePadded<AtomicUsize>,
+    gate: CachePadded<Mutex<()>>,
+}
+
 /// Index of the KV cache blocks each worker holds, which scores a request by the leading blocks
 /// each worker has.
 pub struct ChainIndex {
@@ -213,7 +219,7 @@ pub struct ChainIndex {
     child_key_xor: u64,
     /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
     root_nonempty: AtomicU64,
-    shared_nonempty: Option<Arc<AtomicUsize>>,
+    shared_nonempty: Option<Arc<SharedNonempty>>,
 }
 
 impl Default for ChainIndex {
@@ -365,7 +371,7 @@ impl ChainIndex {
         Self::with_nonempty(max_workers, None)
     }
 
-    pub(crate) fn with_nonempty(max_workers: usize, nonempty: Option<Arc<AtomicUsize>>) -> Self {
+    pub(crate) fn with_nonempty(max_workers: usize, nonempty: Option<Arc<SharedNonempty>>) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
@@ -537,9 +543,13 @@ impl ChainIndex {
         if blocks == 0 {
             return;
         }
-        let prev = self.worker_blocks[worker as usize].fetch_add(blocks, Ordering::Release);
-        if let Some(shared) = self.shared_nonempty.as_ref().filter(|_| prev == 0) {
-            shared.fetch_add(1, Ordering::Release);
+        let slot = &self.worker_blocks[worker as usize];
+        let s = self.shared_nonempty.as_deref();
+        let s = s.filter(|_| slot.load(Ordering::Relaxed) == 0);
+        let _g = s.map(|s| s.gate.lock());
+        slot.fetch_add(blocks, Ordering::Release);
+        if let Some(s) = s {
+            s.count.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -550,10 +560,11 @@ impl ChainIndex {
             return;
         }
         let slot = &self.worker_blocks[worker as usize];
-        if let Some(shared) = &self.shared_nonempty {
-            if slot.load(Ordering::Relaxed) == blocks {
-                shared.fetch_sub(1, Ordering::AcqRel);
-            }
+        let s = self.shared_nonempty.as_deref();
+        let s = s.filter(|_| slot.load(Ordering::Relaxed) == blocks);
+        let _g = s.map(|s| s.gate.lock());
+        if let Some(s) = s {
+            s.count.fetch_sub(1, Ordering::AcqRel);
         }
         slot.fetch_sub(blocks, Ordering::Release);
     }

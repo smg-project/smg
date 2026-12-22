@@ -1063,3 +1063,122 @@ fn single_dp_rank_restart_preserves_sibling_ranks_lora_and_salted_namespaces() {
     assert_eq!(rig.raw_overlaps(&h_c), BTreeMap::from([(r1, 4)]));
     assert_eq!(rig.raw_overlaps(&h_plain), BTreeMap::from([(r0, 1)]));
 }
+
+#[test]
+fn pick_shard_follows_band_and_least_loaded_order() {
+    use crate::worker_host::kv_tables::{pick_shard, INDEX_SHARDS, INDEX_WORKERS, WORDS_PER_SHARD};
+
+    let live_with = |counts: [usize; INDEX_SHARDS]| {
+        let mut live = [0u64; INDEX_WORKERS / 64];
+        let mask = |n: usize| if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        for (s, c) in counts.into_iter().enumerate() {
+            (live[s * WORDS_PER_SHARD], live[s * WORDS_PER_SHARD + 1]) =
+                (mask(c.min(64)), mask(c.saturating_sub(64)));
+        }
+        live
+    };
+    let cases = [
+        ([0; 8], Some(0)),
+        ([7, 0, 0, 0, 0, 0, 0, 0], Some(0)),
+        ([8, 0, 0, 0, 0, 0, 0, 0], Some(1)),
+        ([8, 8, 8, 7, 0, 0, 0, 0], Some(3)),
+        ([8; 8], Some(0)),
+        ([9, 8, 8, 8, 8, 8, 8, 8], Some(1)),
+        ([128, 128, 128, 128, 128, 127, 128, 128], Some(5)),
+        ([128; 8], None),
+    ];
+    for (counts, expected) in cases {
+        assert_eq!(pick_shard(&live_with(counts)), expected, "{counts:?}");
+    }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn dense_sharded_tracks_nonempty_and_shard_gens() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use kv_index::{ApplyError, ChainBlockMap, StoredBlock};
+
+    use crate::worker_host::kv_tables::{to_sharded, DenseSharded};
+
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    };
+    let sharded = DenseSharded::new_for_test();
+    let (w0, mut map) = (
+        sharded.intern_worker("w0").expect("w0"),
+        ChainBlockMap::new(),
+    );
+    let st = || (sharded.is_empty(), sharded.shard_gen(0));
+    let put_d = |w, hs: &[u64], m: &mut ChainBlockMap| {
+        let blks: Vec<_> = hs.iter().map(|&h| blk(h)).collect();
+        sharded.apply_stored(w, &blks, None, m).expect("store");
+    };
+    assert_eq!(st(), (true, (0, false)));
+    sharded.apply_removed(w0, &[SequenceHash(9)], &mut map);
+    sharded.apply_cleared(w0, &mut map);
+    put_d(w0, &[], &mut map);
+    assert_eq!(st(), (true, (0, false)));
+    put_d(w0, &[1], &mut map);
+    assert_eq!(st(), (false, (1, false)));
+    put_d(w0, &[2], &mut map);
+    sharded.apply_removed(w0, &[SequenceHash(999)], &mut map);
+    assert_eq!(sharded.shard_gen(0), (2, false));
+    sharded.apply_removed(w0, &[SequenceHash(2)], &mut map);
+    assert_eq!(st(), (false, (3, false)));
+    sharded.apply_removed(w0, &[SequenceHash(1)], &mut map);
+    assert!(
+        sharded.is_empty()
+            && map.is_empty()
+            && map.capacity() > 0
+            && sharded.shard_gen(0) == (4, false)
+    );
+    sharded.apply_cleared(w0, &mut map);
+    assert_eq!(
+        (st(), map.capacity(), sharded.shard_gen(1)),
+        ((true, (4, false)), 0, (0, false))
+    );
+
+    let refused = sharded.apply_stored(w0, &[blk(3)], Some(SequenceHash(7)), &mut map);
+    assert!(matches!(refused, Err(ApplyError::WorkerNotTracked)) && st() == (true, (4, false)));
+    let id0 = to_sharded(w0).expect("id0");
+    sharded.bump_gen(id0, || {
+        assert_eq!(st(), (true, (4, true)));
+        sharded
+            .index
+            .apply_stored(id0, &[blk(6)], None, &mut map)
+            .expect("store");
+        assert!(!sharded.is_empty());
+    });
+    assert_eq!(st(), (false, (5, false)));
+    sharded.apply_cleared(w0, &mut map);
+    assert_eq!((st(), map.capacity()), ((true, (6, false)), 0));
+
+    let w8 = (1..=8)
+        .map(|at| sharded.intern_worker(&format!("w{at}")).expect("w"))
+        .last()
+        .expect("w8");
+    assert!((128..256).contains(&w8));
+    let mut map8 = ChainBlockMap::new();
+    for h in [4, 5] {
+        put_d(w8, &[h], &mut map8);
+    }
+    let ((g0, b0), (g1, b1), id8) = (
+        sharded.shard_gen(0),
+        sharded.shard_gen(1),
+        to_sharded(w8).expect("id8"),
+    );
+    assert_eq!((b0, b1, g1), (false, false, 2));
+    sharded.bump_gen(id8, || {
+        assert_eq!(sharded.shard_gen(1), (g1, true));
+        sharded.bump_gen(id8, || assert_eq!(sharded.shard_gen(1), (g1, true)));
+        assert_eq!(sharded.shard_gen(1), (g1 + 1, true));
+    });
+    assert_eq!(sharded.shard_gen(1), (g1 + 2, false));
+    assert!(catch_unwind(AssertUnwindSafe(|| sharded.bump_gen(id8, || panic!("op")))).is_err());
+    assert_eq!(
+        (sharded.shard_gen(1), sharded.shard_gen(0)),
+        ((g1 + 3, false), (g0, false))
+    );
+}

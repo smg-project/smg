@@ -172,11 +172,6 @@ pub fn deepest_within_groups(
     keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
 }
 
-#[cfg(feature = "controller")]
-thread_local! {
-    static SHARD_BUF: Cell<Vec<(u32, u32)>> = const { Cell::new(Vec::new()) };
-}
-
 #[cfg(all(test, feature = "controller"))]
 type ProbeHook = Box<dyn FnOnce(usize)>;
 
@@ -184,6 +179,7 @@ type ProbeHook = Box<dyn FnOnce(usize)>;
 thread_local! {
     static SHARDED_SCAN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static SHARD_PROBE_HOOK: RefCell<Option<ProbeHook>> = const { RefCell::new(None) };
+    static SHARDED_PEAK_CANDIDATES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -196,29 +192,100 @@ pub(crate) fn on_after_shard_probe(hook: impl FnOnce(usize) + 'static) {
     SHARD_PROBE_HOOK.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
 }
 
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_sharded_peak_candidates() -> usize {
+    SHARDED_PEAK_CANDIDATES.with(|peak| peak.replace(0))
+}
+
 #[cfg(feature = "controller")]
-fn load_gens(
-    gens: &mut [u64; 64],
-    mut mask: u64,
-    gen_of: &mut impl FnMut(usize) -> (u64, bool),
-) -> bool {
+fn load_gens(gens: &mut [u64; 64], mut m: u64, f: &mut impl FnMut(usize) -> (u64, bool)) -> bool {
     use std::sync::atomic::fence;
     fence(Ordering::Acquire);
     let mut retry = false;
-    while mask != 0 {
-        let s = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let (g, active) = gen_of(s);
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let (g, active) = f(s);
         retry |= mem::replace(&mut gens[s], g) != g || active;
     }
     retry
+}
+
+fn set_tie(ties: &mut [u64], used: &mut usize, count: &mut usize, worker: u32) {
+    let (wi, bit) = (worker as usize / 64, 1u64 << (worker % 64));
+    *count += usize::from(ties[wi] & bit == 0);
+    ties[wi] |= bit;
+    *used = (*used).max(wi + 1);
+}
+
+fn tie_words<'a>(stack: &'a mut [u64; 16], heap: &'a mut Vec<u64>, need: usize) -> &'a mut [u64] {
+    if need <= stack.len() {
+        return &mut stack[..need];
+    }
+    heap.resize(need, 0);
+    heap
+}
+
+fn draw_bitset(
+    words: &mut [u64],
+    (count, depth, room): (usize, u32, usize),
+    below: &mut dyn FnMut(u32) -> u32,
+    kept: &mut Vec<(u32, u32)>,
+) {
+    let mut left = count as u32;
+    for _ in 0..room.min(count) {
+        let mut r = 0;
+        if count > room {
+            r = below(left).min(left - 1);
+        }
+        for (wi, word) in words.iter_mut().enumerate() {
+            let ones = word.count_ones();
+            if r < ones {
+                let bit = (0..r).fold(*word, |w, _| w & (w - 1)).trailing_zeros();
+                *word &= !(1u64 << bit);
+                kept.push(((wi * 64) as u32 + bit, depth));
+                break;
+            }
+            r -= ones;
+        }
+        left -= 1;
+    }
+}
+
+#[cfg(feature = "controller")]
+fn push_bounded(
+    above: &mut Vec<(u32, u32)>,
+    ties: &mut [u64],
+    cap: usize,
+    (cut, used, count): &mut (u32, usize, usize),
+    (w, d): (u32, u32),
+) {
+    if d == 0 || d < *cut {
+        return;
+    }
+    if d == *cut {
+        return set_tie(ties, used, count, w);
+    }
+    above.push((w, d));
+    #[cfg(test)]
+    SHARDED_PEAK_CANDIDATES.with(|p| p.set(p.get().max(above.len())));
+    if above.len() == cap {
+        *cut = above.iter().fold(d, |m, &(_, depth)| m.min(depth));
+        ties[..*used].fill(0);
+        (*used, *count) = (0, 0);
+        above.retain(|&(w, depth)| {
+            depth != *cut || {
+                set_tie(ties, used, count, w);
+                false
+            }
+        });
+    }
 }
 
 /// [`deepest_within_groups`] over a sharded index whose caller numbers workers densely: worker
 /// `local` of shard `s` is `s * words_per_shard * 64 + local` in `within`, `groups` and `kept`
 /// (at most 64 shards).
 #[cfg(feature = "controller")]
-#[inline]
 #[expect(clippy::too_many_arguments, reason = "sharded lookup args")]
 pub(crate) fn deepest_sharded_within_groups(
     index: &kv_index::ShardedChainIndex,
@@ -245,13 +312,21 @@ pub(crate) fn deepest_sharded_within_groups(
     if multi {
         load_gens(&mut gens, within_mask, &mut shard_gen);
     }
-    let mut buf = SHARD_BUF.try_with(Cell::take).unwrap_or_default();
+    let (mut stack, mut heap) = ([0u64; 16], Vec::new());
+    let need = within.len().min(limit * words_per_shard);
+    let ties = tie_words(&mut stack, &mut heap, need);
+    let (mut state, mut use_groups) = ((0u32, 0usize, 0usize), false);
+    let mut p = PREFIXES.try_with(Cell::take).unwrap_or_default();
+    p.clear();
     loop {
         #[cfg(test)]
         if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
             hook();
         }
-        buf.clear();
+        use_groups |= !groups.is_empty();
+        kept.clear();
+        ties[..state.1].fill(0);
+        state = (0, 0, 0);
         let mut mask = within_mask;
         while mask != 0 {
             let s = mask.trailing_zeros() as usize;
@@ -259,11 +334,24 @@ pub(crate) fn deepest_sharded_within_groups(
             let (shard, base) = (index.shard(s), s * words_per_shard);
             if !shard.is_empty() {
                 let slice = &within[base..(base + words_per_shard).min(within.len())];
-                let base_id = (base * 64) as u32;
-                let mut hit = |l, d| {
-                    if is_set(slice, l as usize) {
-                        buf.push((base_id + l, d));
+                let (base_id, table) = ((base * 64) as u32, use_groups.then(|| groups.read()));
+                let mut hit = |l, d: u32| {
+                    if !is_set(slice, l as usize) {
+                        return;
                     }
+                    let w = base_id + l;
+                    let d = table.as_ref().and_then(|t| t.view(w)).map_or(d, |v| {
+                        let end = (d as usize).min(hashes.len());
+                        for &h in hashes.get(p.len()..end).unwrap_or_default() {
+                            let c = ContentHash(h);
+                            p.push(
+                                p.last()
+                                    .map_or(SequenceHash(h), |&l| chain_prefix_hash(l, c)),
+                            );
+                        }
+                        d.min(v.cap(&p, d, block_size as usize).depth)
+                    });
+                    push_bounded(kept, ties, cap, &mut state, (w, d));
                 };
                 shard.score_into(hashes, |h| *h, false, &mut hit);
             }
@@ -272,25 +360,22 @@ pub(crate) fn deepest_sharded_within_groups(
                 hook(s);
             }
         }
-        attempt += 1;
-        if !groups.is_empty() {
-            keep_within_groups(
-                Some(groups),
-                hashes,
-                block_size,
-                usize::MAX,
-                &mut |_| 0,
-                &mut buf,
-            );
+        if !use_groups && !groups.is_empty() {
+            use_groups = true;
+            continue;
         }
+        attempt += 1;
         if !multi || attempt >= 16 || !load_gens(&mut gens, within_mask, &mut shard_gen) {
             break;
         }
     }
-    keep_deepest(&mut buf, cap, below);
-    kept.clear();
-    kept.extend_from_slice(&buf);
-    let _ = SHARD_BUF.try_with(|cell| cell.set(buf));
+    let _ = PREFIXES.try_with(|list| list.set(p));
+    if state.0 != 0 {
+        let (cut, used, count, room) = (state.0, state.1, state.2, cap - kept.len());
+        draw_bitset(&mut ties[..used], (count, cut, room), below, kept);
+    }
+    #[cfg(test)]
+    SHARDED_PEAK_CANDIDATES.with(|p| p.set(p.get().max(kept.len())));
 }
 
 /// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
@@ -364,17 +449,18 @@ fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u3
     let from = kept.partition_point(|&(_, depth)| depth > cut);
     let until = kept.partition_point(|&(_, depth)| depth >= cut);
     let room = cap.saturating_sub(from);
-    kept[from..until].sort_unstable_by_key(|&(worker, _)| worker);
-    for taken in 0..room {
-        let left = until - from - taken;
-        if left < 2 {
-            break;
-        }
-        let left = u32::try_from(left).unwrap_or(u32::MAX);
-        let drawn = below(left).min(left - 1) as usize;
-        kept[from + taken..=from + taken + drawn].rotate_right(1);
+    if room == 0 {
+        kept.truncate(cap);
+        return;
     }
-    kept.truncate(cap);
+    let max_w = kept[from..until].iter().fold(0, |m, &(w, _)| m.max(w));
+    let (mut stack, mut heap, mut used, mut count) = ([0u64; 16], Vec::new(), 0, 0);
+    let words = tie_words(&mut stack, &mut heap, max_w as usize / 64 + 1);
+    for &(w, _) in &kept[from..until] {
+        set_tie(words, &mut used, &mut count, w);
+    }
+    kept.truncate(from);
+    draw_bitset(&mut words[..used], (count, cut, room), below, kept);
 }
 
 /// Where a host keeps its models' indexes of cache events, and its trees of the prompts it sent.

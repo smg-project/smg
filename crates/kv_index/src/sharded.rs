@@ -30,7 +30,7 @@ use std::{
 
 use crate::{
     block::{ApplyError, ContentHash, OverlapScores, SequenceHash, StoredBlock, WorkerIdExhausted},
-    chain_index::{ChainIndex, ChainIndexStats},
+    chain_index::{ChainIndex, ChainIndexStats, SharedNonempty},
     lane_map::ChainBlockMap,
 };
 
@@ -42,7 +42,7 @@ const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
 /// A chain index per shard; see the module documentation.
 pub struct ShardedChainIndex {
     shards: Box<[ChainIndex]>,
-    nonempty_workers: Arc<AtomicUsize>,
+    nonempty_workers: Arc<SharedNonempty>,
     next_shard: AtomicUsize,
 }
 
@@ -55,7 +55,7 @@ impl ShardedChainIndex {
             "at most {} shards",
             1 << (32 - SHARD_SHIFT)
         );
-        let nonempty = Arc::new(AtomicUsize::new(0));
+        let nonempty = Arc::new(SharedNonempty::default());
         Self {
             shards: (0..shards)
                 .map(|_| ChainIndex::with_nonempty(max_workers, Some(Arc::clone(&nonempty))))
@@ -187,7 +187,7 @@ impl ShardedChainIndex {
 
     /// Whether no worker of any shard holds a block (O(1) shared nonempty-worker count).
     pub fn is_empty(&self) -> bool {
-        self.nonempty_workers.load(Ordering::Acquire) == 0
+        self.nonempty_workers.count.load(Ordering::Acquire) == 0
     }
 
     /// Blocks held across all workers (a block two workers hold counts twice).
