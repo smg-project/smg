@@ -211,6 +211,7 @@ cell_file_kinds! {
     expect {
         Expectation::Answers(_) => "answers",
         Expectation::Received(_) => "received",
+        Expectation::Calls(_) => "calls",
         Expectation::Peak(_) => "peak",
         Expectation::Metric(_) => "metric",
     }

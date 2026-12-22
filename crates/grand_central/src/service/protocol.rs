@@ -102,6 +102,10 @@ pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took 
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const WATCH_LEAD_LOST: &str = "this replica no longer leads under the watch's term";
 
+/// Response header sent on a resumed `WatchWorkers` stream when the log holds the position with no pending tellable events.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const WATCH_CAUGHT_UP: &str = "x-smg-watch-caught-up";
+
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const PAGED_FROM: u32 = 3;
 

@@ -6,7 +6,10 @@ use std::{
     future::Future,
     num::NonZeroU16,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -43,6 +46,7 @@ use smg_worker::{
         ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerLoadGuard, WorkerType,
     },
     registry::RoutingSnapshot,
+    runtime::PoolRoutingSummary,
 };
 use tracing::{debug, warn};
 
@@ -176,7 +180,7 @@ impl<'a> PlacementInputs<'a> {
 }
 
 pub(crate) enum Candidates {
-    Shared(Arc<[Arc<dyn Worker>]>),
+    Shared(Arc<[Arc<dyn Worker>]>, Option<Arc<PoolRoutingSummary>>),
     Pinned(Vec<Arc<dyn Worker>>),
 }
 
@@ -186,20 +190,39 @@ impl Candidates {
         pool: RoutingPool,
         wire: Option<WireConstraint>,
     ) -> Self {
-        Self::Shared(Arc::clone(drawn_list(snapshot, pool, wire)))
+        let routing = snapshot.routing();
+        let summary = match wire {
+            None => routing.pool_summary(pool),
+            Some(w) => routing.pool_on_summary(pool, w.runtime, w.connection),
+        };
+        Self::Shared(
+            Arc::clone(drawn_list(snapshot, pool, wire)),
+            summary.cloned(),
+        )
     }
 
     pub(crate) fn as_slice(&self) -> &[Arc<dyn Worker>] {
         match self {
-            Self::Shared(shared) => shared,
+            Self::Shared(shared, _) => shared,
             Self::Pinned(pinned) => pinned,
         }
+    }
+
+    pub(crate) fn summary(&self) -> Option<&PoolRoutingSummary> {
+        match self {
+            Self::Shared(_, summary) => summary.as_deref(),
+            Self::Pinned(_) => None,
+        }
+    }
+
+    pub(crate) fn failure(&self, miss: SingleMiss, model: &str, shed: bool) -> PlacementFailure {
+        miss_failure(miss, self.as_slice(), self.summary(), model, shed)
     }
 
     #[cfg(test)]
     fn shared(&self) -> Option<&Arc<[Arc<dyn Worker>]>> {
         match self {
-            Self::Shared(shared) => Some(shared),
+            Self::Shared(shared, _) => Some(shared),
             Self::Pinned(_) => None,
         }
     }
@@ -344,16 +367,19 @@ impl PrefillCandidateError for PairFailure {
 /// An encoder can saturate before the pair is checked. Building the 503 counts a shed.
 pub(crate) enum EngineMiss {
     Pair(Box<PairFailure>),
-    Saturated,
+    Saturated(Option<RefusalBlock>),
 }
 
 impl EngineMiss {
     pub(crate) fn into_failure(self, model_id: &str) -> Box<PairFailure> {
         match self {
             Self::Pair(failure) => failure,
-            Self::Saturated => Box::new(PairFailure {
+            Self::Saturated(block) => Box::new(PairFailure {
                 role: WorkerRole::Decode,
-                verdict: PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+                verdict: PlacementFailure::AllOverloaded(overload::selection_shed_with(
+                    model_id,
+                    block.as_ref(),
+                )),
             }),
         }
     }
@@ -467,7 +493,9 @@ pub(crate) enum Unnamed {
     Unbound,
     Profile,
     Refused,
+    Overloaded(RefusalBlock),
     Typed(EngineRefusal, Option<RefusalDetails>),
+    LostPoolShed(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,8 +526,29 @@ impl SingleMiss {
         matches!(self.reason(), Some(Unnamed::Typed(..)))
     }
 
+    pub(crate) fn is_shed(&self) -> bool {
+        matches!(self, Self::Shed(_))
+            || matches!(self.reason(), Some(Unnamed::Overloaded(_)))
+            || self.shed_after_controller_wait().is_some()
+    }
+
+    pub(crate) fn shed_after_controller_wait(&self) -> Option<&'static str> {
+        match self.reason() {
+            Some(Unnamed::LostPoolShed(name)) => Some(name),
+            _ => None,
+        }
+    }
+
     fn of(unplaced: &Unplaced) -> Self {
         Self::from_call(unplaced, None)
+    }
+
+    #[cold]
+    fn from_held_call(miss: &Unplaced, details: Option<RefusalDetails>, lost: bool) -> Self {
+        match Self::from_call(miss, details) {
+            Self::Shed(name) if lost => Self::unnamed(Unnamed::LostPoolShed(name)),
+            other => other,
+        }
     }
 
     #[cold]
@@ -509,7 +558,10 @@ impl SingleMiss {
             (_, Some(Declined::Unbound), _) => Self::unnamed(Unnamed::Unbound),
             (_, Some(Declined::Profile), _) => Self::unnamed(Unnamed::Profile),
             (_, None, Unplaced::Shed { reason, .. }) if *reason == ShedReason::Saturated => {
-                Self::Shed(NotOverloaded.name())
+                match details.and_then(|details| details.block) {
+                    Some(block) => Self::unnamed(Unnamed::Overloaded(block)),
+                    None => Self::Shed(NotOverloaded.name()),
+                }
             }
             (_, _, Unplaced::Shed { emptied_by, .. }) => Self::Shed(emptied_by),
             (_, _, Unplaced::Refused(_)) => Self::unnamed(Unnamed::Refused),
@@ -597,7 +649,10 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                 request.issued_session = None;
             }
             let held: Option<AskedSingle<'k>> = answer.into();
+            let asked_had = held.as_ref().is_some_and(|asked| asked.1);
             let held = held.map(|asked| *asked.0);
+            let wait = ask_wait(held.as_ref());
+            let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
             placed_of::<COUNTED>(
                 policies,
@@ -607,7 +662,20 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                     Some(_) => engine.place_by(request, held).0,
                     None => place_named(engine, request, inputs.headers),
                 }),
-                |miss| keep_miss(request, inputs.hold, engine, miss),
+                |miss| {
+                    let empty = drawn_list(snapshot, pool, wire).is_empty();
+                    let details = keep_miss(
+                        request,
+                        inputs.hold,
+                        engine,
+                        miss,
+                        (wait, asked_had || !empty),
+                    );
+                    let lost = empty
+                        && matches!(miss, Unplaced::Shed { reason: r, .. } if *r == ShedReason::NoEndpoints)
+                        && lost_pool_after_wait(inputs.hold, evidence, controller_session(policies));
+                    SingleMiss::from_held_call(miss, details, lost)
+                },
             )
             .inspect(|_| count_fallback(request.lifted_veto()))
         }
@@ -700,15 +768,15 @@ fn placed_of<const COUNTED: bool>(
     model_id: &str,
     seen: Option<cache_trace::Observed>,
     answer: Result<Placement<'_>, Unplaced>,
-    missed: impl FnOnce(&Unplaced) -> Option<RefusalDetails>,
+    missed: impl FnOnce(&Unplaced) -> SingleMiss,
 ) -> Result<Placed, SingleMiss> {
     let placement = match &answer {
         Ok(placement) => placement,
         Err(unplaced) => {
-            let details = missed(unplaced);
+            let miss = missed(unplaced);
             report_unplaced(model_id, unplaced, "Grand Central placed no worker");
             engine_row(seen, || row_name(policies, None, ""), None);
-            return Err(SingleMiss::from_call(unplaced, details));
+            return Err(miss);
         }
     };
     if COUNTED {
@@ -1081,7 +1149,7 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
     }
 }
 
-pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
+pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>, bool);
 
 fn single_ask<'k, const REALTIME: bool>(
     asking: &'k Asking,
@@ -1093,6 +1161,7 @@ fn single_ask<'k, const REALTIME: bool>(
     stated: Stated,
 ) -> Ask<'k> {
     let (engine, under) = (asking.engine, &*asking.under);
+    let had_candidates = !drawn_list(snapshot, pool, wire).is_empty();
     let named = named_profile(engine, inputs.headers);
     let keyed = engine.needs_ring(&[Phase::Single]);
     // A single request's ask lends the lender of no worker too, the one a
@@ -1123,7 +1192,7 @@ fn single_ask<'k, const REALTIME: bool>(
         if let Some(heard) = asked.heard() {
             Metrics::record_controller_ask("single", heard, since.elapsed());
         }
-        AskedSingle(Box::new(asked))
+        AskedSingle(Box::new(asked), had_candidates)
     })
 }
 
@@ -1464,34 +1533,39 @@ pub(crate) fn single_failure(
     miss_failure(
         miss,
         candidates.as_slice(),
+        candidates.summary(),
         model_id,
         registry.overload_shed_enabled(),
     )
 }
 
 pub(crate) enum MissVerdict {
-    AllOverloaded,
+    AllOverloaded(Option<RefusalBlock>),
     Other(PlacementFailure),
 }
 
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
     use MissVerdict::{AllOverloaded, Other};
-    match classify_miss(miss, candidates, model_id, shedding) {
-        AllOverloaded => PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+    match classify_miss(miss, candidates, summary, model_id, shedding) {
+        AllOverloaded(block) => {
+            PlacementFailure::AllOverloaded(overload::selection_shed_with(model_id, block.as_ref()))
+        }
         Other(failure) => failure,
     }
 }
 
-/// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags
-/// and `shedding`.
+/// Empty pools take precedence, except for a held request shed over a pool emptied while it
+/// waited; then policy verdicts. Only an unnamed miss consults worker flags and `shedding`.
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     model_id: &str,
     shedding: bool,
 ) -> MissVerdict {
@@ -1501,11 +1575,15 @@ pub(crate) fn classify_miss(
     };
 
     if candidates.is_empty() {
-        return Other(NoCandidates);
+        return Other(
+            miss.shed_after_controller_wait()
+                .map_or(NoCandidates, ShedUnder),
+        );
     }
     let by_pool = |stage: Option<&'static str>, saturated: bool| {
-        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
-            AllOverloaded
+        if (saturated || shedding) && overload::selection_overloaded(candidates, summary, saturated)
+        {
+            AllOverloaded(None)
         } else {
             Other(stage.map_or(Unavailable, ShedUnder))
         }
@@ -1520,8 +1598,13 @@ pub(crate) fn classify_miss(
             Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
             Unnamed::Profile => Other(Refused(unknown_profile())),
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
+            Unnamed::Overloaded(block) => match by_pool(Some(NotOverloaded.name()), true) {
+                AllOverloaded(_) => AllOverloaded(Some(block)),
+                Other(failure) => Other(failure),
+            },
             Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
                 .map_or_else(|| by_pool(None, false), |answer| Other(Refused(answer))),
+            Unnamed::LostPoolShed(name) => Other(ShedUnder(name)),
         },
     }
 }
@@ -1531,7 +1614,7 @@ pub(crate) fn failure_from(
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    miss_failure(SingleMiss::UNSAID, candidates, model_id, shedding)
+    miss_failure(SingleMiss::UNSAID, candidates, None, model_id, shedding)
 }
 
 /// A pacing hint, not a recovery estimate: the breaker timeout and the health interval are far
@@ -1879,6 +1962,67 @@ pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
     }
 }
 
+const WAIT_UNAVAILABLE: u64 = u64::MAX;
+
+#[derive(Clone, Copy)]
+pub(crate) struct AskEvidence {
+    had: bool,
+    busy_or_ended: bool,
+    shed_no_endpoints: bool,
+    session: Option<u64>,
+}
+
+impl AskEvidence {
+    fn of<G: smg_worker::registry::Generation>(asked: &Asked<'_, G>, had: bool) -> Self {
+        Self {
+            had,
+            busy_or_ended: matches!(asked.by_host(), Some(ByHost::Busy | ByHost::NoSession)),
+            shed_no_endpoints: asked.shed_no_endpoints(),
+            session: asked.session(),
+        }
+    }
+}
+
+pub(crate) fn lost_pool_after_wait(
+    hold: Option<&RequestHold>,
+    ask: Option<AskEvidence>,
+    current: Option<u64>,
+) -> bool {
+    match hold
+        .and_then(|h| h.held.get())
+        .map_or(0, |h| h.wait.load(Ordering::Relaxed))
+    {
+        0 => ask.is_some_and(|a| {
+            a.had
+                && (a.busy_or_ended
+                    || a.shed_no_endpoints
+                    || a.session.is_some_and(|x| current != Some(x)))
+        }),
+        WAIT_UNAVAILABLE => true,
+        w => {
+            if ask.is_some_and(|a| !a.had && a.shed_no_endpoints && a.session == Some(w)) {
+                // `w` shed a re-ask sent with no candidates: the list was already empty under `w`,
+                // so no relist after a reconnect emptied it.
+                return false;
+            }
+            match current {
+                Some(c) => c != w || ask.and_then(|a| a.session).is_some_and(|s| s != w),
+                None => !ask.is_some_and(|a| a.shed_no_endpoints && a.session == Some(w)),
+            }
+        }
+    }
+}
+
+fn ask_wait<G: smg_worker::registry::Generation>(asked: Option<&Asked<'_, G>>) -> Option<u64> {
+    let asked = asked?;
+    (asked.unavailable().is_some() || asked.by_host().is_none())
+        .then(|| asked.session().unwrap_or(WAIT_UNAVAILABLE))
+}
+
+pub(crate) fn controller_session(policies: &PolicyRegistry) -> Option<u64> {
+    policies.controller().and_then(|under| under.link.session())
+}
+
 #[derive(Default)]
 pub(crate) struct RequestHold {
     held: OnceLock<Box<Held>>,
@@ -1890,6 +2034,9 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
+    /// `Link::session` that queued this request while candidates stood.
+    wait: AtomicU64,
 }
 
 impl RequestHold {
@@ -1905,12 +2052,19 @@ impl RequestHold {
         engine: &'static InProcess,
         ticket: Ticket,
         block: Option<RefusalBlock>,
+        (wait, had): (Option<u64>, bool),
     ) {
         let lent = lent.map(|lent| {
             let held = lent.held.get_or_init(Box::default);
             let same = held.hold.stated().is_some_and(|old| old.id == ticket.id);
             if !same && !held.hold.waits() {
                 drop(held.new_block.set(block));
+            }
+            if let Some(w) = wait.filter(|_| had) {
+                let prev = held.wait.load(Ordering::Relaxed);
+                if !(w == WAIT_UNAVAILABLE && prev != 0 && prev != WAIT_UNAVAILABLE) {
+                    held.wait.store(w, Ordering::Relaxed);
+                }
             }
             &held.hold
         });
@@ -1929,10 +2083,11 @@ fn keep_miss(
     hold: Option<&RequestHold>,
     engine: &'static InProcess,
     miss: &Unplaced,
+    wait: (Option<u64>, bool),
 ) -> Option<RefusalDetails> {
     let block = request.refusal_block();
     if let Unplaced::Held(ticket) = *miss {
-        RequestHold::keep(hold, engine, ticket, block);
+        RequestHold::keep(hold, engine, ticket, block, wait);
         return None;
     }
     Some(RefusalDetails {
@@ -2462,12 +2617,12 @@ fn relaxed_pair(
 
 /// `admitted` is asked only of a worker whose state stands: a route's rule can take a lock.
 fn pairs_over_vetoes(
-    registry: &WorkerRegistry,
+    shedding: bool,
     pairs: &PdPairIndex,
     admitted: impl Fn(&Arc<dyn Worker>) -> bool,
 ) -> bool {
-    let shedding = registry.overload_shed_enabled();
     let stands = |w: &Arc<dyn Worker>| {
+        overload::scan_step();
         overload::routable_but_for_veto(w.as_ref())
             && !(shedding && w.is_overloaded())
             && admitted(w)
@@ -2614,6 +2769,10 @@ impl AskedPair<'_> {
 
     pub(crate) fn by_host(&self) -> Option<ByHost> {
         self.0.by_host()
+    }
+
+    pub(crate) fn evidence(&self) -> AskEvidence {
+        AskEvidence::of(&self.0, true)
     }
 }
 
@@ -3017,7 +3176,18 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     }
-    if let Some(failure) = unpairable(policies, model_id, pairs) {
+    if let Some(mut failure) = unpairable(policies, model_id, pairs) {
+        let empty = pairs.prefill_pool.is_empty() && pairs.decode_pool.is_empty();
+        if empty
+            && matches!(failure.verdict, PlacementFailure::NoCandidates)
+            && lost_pool_after_wait(
+                inputs.hold,
+                answer.as_ref().map(AskedPair::evidence),
+                controller_session(policies),
+            )
+        {
+            failure.verdict = PlacementFailure::Unavailable;
+        }
         return Err(EngineMiss::Pair(failure));
     }
     let stated = stated();
@@ -3029,6 +3199,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let headers = inputs.headers;
     let mut details = None;
     let mut lifted = LiftedVeto::None;
+    let wait = ask_wait(answer.as_ref().map(|a| &*a.0));
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
     let local = OnceLock::new();
     let missed = inputs.missed.unwrap_or(&local);
@@ -3065,7 +3236,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 None => place_named(engine, request, headers),
             });
             let answered = answered.inspect_err(|miss| {
-                details = keep_miss(request, inputs.hold, engine, miss);
+                details = keep_miss(request, inputs.hold, engine, miss, (wait, true));
             });
             let placement = answered?;
             lifted = request.lifted_veto();
@@ -3127,7 +3298,11 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     PlacementFailure::NoPlanBound(no_plan_bound(model_id, "encode"))
                 }
                 Some(Declined::Profile) => PlacementFailure::Refused(unknown_profile()),
-                _ if refuses_overloaded(&refused) => return Err(EngineMiss::Saturated),
+                _ if refuses_overloaded(&refused) => {
+                    return Err(EngineMiss::Saturated(
+                        details.and_then(|details| details.block),
+                    ));
+                }
                 _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
             };
             return Err(fail(WorkerRole::Single, verdict));
@@ -3229,8 +3404,13 @@ fn pair_came_free(
     if !no_endpoint || named || inputs.asked_again {
         return false;
     }
-    let open = |pool: &[Arc<dyn Worker>]| {
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
+    let open = |pool: &[Arc<dyn Worker>], side: PairSide| {
+        if unfiltered {
+            return overload::any_available_with(pool, pairs.side_summary(side));
+        }
         pool.iter().any(|worker| {
+            overload::scan_step();
             WireConstraint::admits(wire, worker.as_ref())
                 && inputs
                     .candidate_filter
@@ -3238,7 +3418,7 @@ fn pair_came_free(
                 && worker.is_available()
         })
     };
-    open(&pairs.prefill) && open(&pairs.decode_pool)
+    open(&pairs.prefill, PairSide::Prefill) && open(&pairs.decode_pool, PairSide::Decode)
 }
 
 fn stated_before(stated: Stated) -> impl FnOnce() -> Stated {
@@ -3291,6 +3471,7 @@ fn pair_unplaced(
     if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, details)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref())
             && inputs
@@ -3318,15 +3499,34 @@ fn pair_unplaced(
         {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
-            let refusal = overload::selection_shed(model_id);
+            let block = details.and_then(|details| details.block.as_ref());
+            let refusal = overload::selection_shed_with(model_id, block);
             return fail(role, PlacementFailure::AllOverloaded(refusal));
         }
         _ => {}
     }
-    let available = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
-    let prefill_available = available(&pairs.prefill);
-    let both_open = (prefill_available && available(&pairs.decode_pool))
-        || pairs_over_vetoes(registry, pairs, admitted);
+    let shedding = registry.overload_shed_enabled();
+    let side_sum = |s| unfiltered.then(|| pairs.side_summary(s)).flatten();
+    let (p_sum, d_sum) = (side_sum(PairSide::Prefill), side_sum(PairSide::Decode));
+    let available = |pool: &[Arc<dyn Worker>], s| {
+        if unfiltered {
+            overload::any_available_with(pool, s)
+        } else {
+            pool.iter().any(|w| admitted(w) && w.is_available())
+        }
+    };
+    let prefill_available = available(&pairs.prefill, p_sum);
+    let none_stands = |s: Option<&PoolRoutingSummary>| {
+        s.and_then(PoolRoutingSummary::try_snapshot)
+            .is_some_and(|n| {
+                n.selection_overloaded(true) == Some(false)
+                    || (shedding && n.selection_overloaded(false) == Some(true))
+            })
+    };
+    let both_open = (prefill_available && available(&pairs.decode_pool, d_sum))
+        || (!none_stands(d_sum)
+            && !none_stands(p_sum)
+            && pairs_over_vetoes(shedding, pairs, admitted));
     let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
     } else if !both_open {
@@ -3346,9 +3546,17 @@ fn pair_unplaced(
     } else {
         &pairs.prefill
     };
-    let judged = admitted_pool(pool, wire, inputs);
-    let shedding = registry.overload_shed_enabled();
-    let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
+    let summary = if role == WorkerRole::Decode {
+        d_sum
+    } else {
+        p_sum
+    };
+    let failure = if unfiltered {
+        miss_failure(SingleMiss::UNSAID, pool, summary, model_id, shedding)
+    } else {
+        failure_from(&admitted_pool(pool, wire, inputs), model_id, shedding)
+    };
+    let verdict = match (failure, unplaced) {
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }

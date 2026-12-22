@@ -484,6 +484,18 @@ impl InForce {
         Some(&kept.name)
     }
 
+    #[cfg(feature = "follower")]
+    pub(super) fn number_for(
+        &self,
+        mut places: impl Iterator<Item = usize>,
+        name: &[u8],
+    ) -> Option<NonZeroU16> {
+        places.find_map(|at| {
+            let binding = u32::try_from(at).ok()?;
+            self.named(binding, name).ok().flatten()?.1
+        })
+    }
+
     fn nameable(
         &self,
         binding: u32,
@@ -851,6 +863,18 @@ impl InProcess {
             kept
         });
         AtEntry(kept.unwrap_or_else(|_| self.read_anew()))
+    }
+
+    /// A thread keeps the standing document between an apply's two stores; a lease of the newer
+    /// generation must still be decided and counted in the cell's document, where it booked.
+    #[inline(always)]
+    pub(in crate::engine) fn in_force_for(&self, generation: u64) -> AtEntry {
+        let doc = self.in_force();
+        if generation > doc.spec.generation() {
+            AtEntry(self.read_anew())
+        } else {
+            doc
+        }
     }
 
     #[cold]

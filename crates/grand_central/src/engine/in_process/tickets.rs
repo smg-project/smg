@@ -85,7 +85,7 @@ pub(crate) trait Room {
     /// Ends a turn taken by [`Self::book`].
     fn unbook(&self, part: Part, pools: u8);
     /// Keeps the latch and room capacity closed across an unobservable
-    /// `sent.in_flight` turn release until the post-unbook refresh completes.
+    /// `candidate.in_flight` turn release until the post-unbook refresh completes.
     /// Returns `true` when paired [`Self::end_unbook_hold`] must run.
     fn begin_unbook_hold(&self) -> bool {
         false
@@ -511,17 +511,27 @@ impl Waiter {
         self.taken.store(true, Ordering::Release);
     }
 
+    #[cfg(feature = "follower")]
+    pub(crate) fn mark_turned(&self) -> bool {
+        self.end
+            .compare_exchange(0, NOW, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn notify(&self) {
+        self.wake.notify_one();
+    }
+
     /// The controller that issued the ticket granted its turn. `false` if the wait had already
     /// ended: this waiter takes no turn, and the earlier end is kept.
     #[cfg(feature = "follower")]
     pub(crate) fn turned(&self) -> bool {
-        let waited = self
-            .end
-            .compare_exchange(0, NOW, Ordering::AcqRel, Ordering::Acquire);
-        if waited.is_ok() {
-            self.wake.notify_one();
+        let waited = self.mark_turned();
+        if waited {
+            self.notify();
         }
-        waited.is_ok()
+        waited
     }
 
     fn read(&self) -> Option<Wait> {

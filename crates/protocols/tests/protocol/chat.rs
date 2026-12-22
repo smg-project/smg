@@ -1924,6 +1924,18 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
             serde_json::to_string(resp).unwrap(),
             serde_json::to_string(&derived).unwrap()
         );
+        assert_eq!(
+            serde_json::to_vec(resp).unwrap(),
+            serde_json::to_vec(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(resp).unwrap(),
+            serde_json::to_string_pretty(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(resp).unwrap(),
+            serde_json::to_value(&derived).unwrap()
+        );
         for hr in [true, false] {
             assert_eq!(record(resp, hr), record(&derived, hr), "hr={hr}");
         }
@@ -2045,8 +2057,57 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
             serde_json::to_string(chunk).unwrap(),
             serde_json::to_string(&derived).unwrap()
         );
+        assert_eq!(
+            serde_json::to_vec(chunk).unwrap(),
+            serde_json::to_vec(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(chunk).unwrap(),
+            serde_json::to_string_pretty(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(chunk).unwrap(),
+            serde_json::to_value(&derived).unwrap()
+        );
         for hr in [true, false] {
             assert_eq!(record(chunk, hr), record(&derived, hr), "hr={hr}");
+        }
+    }
+
+    for mask in 0u8..16 {
+        let delta = ChatMessageDelta {
+            role: (mask & 1 != 0).then(|| "assistant".into()),
+            content: (mask & 2 != 0).then(|| "tok".into()),
+            tool_calls: (mask & 4 != 0).then(|| {
+                vec![ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    tool_type: Some("function".into()),
+                    function: None,
+                }]
+            }),
+            reasoning_content: (mask & 8 != 0).then(|| "r".into()),
+        };
+        let derived = DerivedDelta {
+            role: delta.role.clone(),
+            content: delta.content.clone(),
+            tool_calls: delta.tool_calls.clone(),
+            reasoning_content: delta.reasoning_content.clone(),
+        };
+        assert_eq!(
+            serde_json::to_string(&delta).unwrap(),
+            serde_json::to_string(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&delta).unwrap(),
+            serde_json::to_value(&derived).unwrap()
+        );
+        for hr in [true, false] {
+            assert_eq!(
+                record(&delta, hr),
+                record(&derived, hr),
+                "mask={mask} hr={hr}"
+            );
         }
     }
 }
@@ -2274,6 +2335,537 @@ fn chat_request_in_place_visitor_preserves_defaults_owned_keys_and_cross_loop_ha
         assert!(
             err.to_string().contains(expected_substr),
             "expected `{expected_substr}` in `{err}` for `{body}`"
+        );
+    }
+}
+
+#[test]
+fn chat_cross_parameter_rules_ordering_tool_choice_and_profiles() {
+    let parse_validate = |body: Value| {
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        req.validate()
+    };
+
+    let code_of = |body: Value| -> (String, Option<String>) {
+        let errs = parse_validate(body).unwrap_err();
+        let err = &errs.field_errors()["__all__"][0];
+        let field = err
+            .params
+            .get("field")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        (err.code.to_string(), field)
+    };
+
+    for (key, value) in [("regex", "[a-z]+"), ("ebnf", "root ::= \"a\"")] {
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        body[key] = json!(value);
+        assert!(parse_validate(body).is_ok(), "a lone {key} is accepted");
+    }
+
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "regex": "[a-z]+",
+            "ebnf": "root ::= \"a\""
+        })),
+        ("multiple_constraints".to_string(), Some("ebnf".to_string()))
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "regex": "[a-z]+",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+        })),
+        (
+            "regex_conflicts_with_json".to_string(),
+            Some("regex".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "ebnf": "root ::= \"a\"",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+        })),
+        (
+            "ebnf_conflicts_with_json".to_string(),
+            Some("ebnf".to_string())
+        )
+    );
+
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "", "parameters": 123}}],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        })),
+        (
+            "empty_string".to_string(),
+            Some("tools[0].function.name".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": 123}}],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        })),
+        (
+            "tool_choice_function_not_found".to_string(),
+            Some("tool_choice".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": 123}}],
+            "tool_choice": "auto"
+        })),
+        (
+            "invalid_type".to_string(),
+            Some("tools[0].function.parameters".to_string())
+        )
+    );
+
+    let normalized = |body: Value| {
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        serde_json::to_value(&req).unwrap()
+    };
+    let user = json!([{"role": "user", "content": "hi"}]);
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    assert_eq!(
+        normalized(json!({"model": "m", "messages": user, "tools": tools}))["tool_choice"],
+        "auto",
+        "non-empty tools default tool_choice to auto"
+    );
+    assert_eq!(
+        normalized(json!({"model": "m", "messages": user, "tools": []}))["tool_choice"],
+        "none",
+        "empty tools default tool_choice to none"
+    );
+    assert!(
+        normalized(json!({"model": "m", "messages": user}))
+            .get("tool_choice")
+            .is_none(),
+        "absent tools leave tool_choice unset"
+    );
+
+    for choice in ["none", "auto"] {
+        parse_validate(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": choice
+        }))
+        .unwrap();
+    }
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "required"
+        })),
+        (
+            "tool_choice_requires_tools".to_string(),
+            Some("tool_choice".to_string())
+        )
+    );
+
+    for (model, expects_ok) in [
+        ("MiniMax-M3", true),
+        ("m", false),
+        ("gpt-4o", false),
+        ("kimi-k3", false),
+        ("glm-5.3-flash", false),
+        ("deepseek-v4-pro", false),
+    ] {
+        let res = parse_validate(json!({
+            "model": model,
+            "messages": [{"role": "root", "content": "top"}, {"role": "user", "content": "hi"}]
+        }));
+        assert_eq!(res.is_ok(), expects_ok, "root message under {model}");
+        if !expects_ok {
+            assert_eq!(
+                res.unwrap_err().field_errors()["__all__"][0].code,
+                "invalid_role"
+            );
+        }
+    }
+
+    assert_eq!(
+        code_of(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10,
+            "max_completion_tokens": 20
+        }))
+        .0,
+        "invalid_parameter_combination"
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"thinking": "yes"}
+        }))
+        .0,
+        "invalid_thinking_override"
+    );
+}
+
+#[test]
+fn tool_choice_direct_deserialize_covers_strings_objects_fallbacks_and_refusals() {
+    use openai_protocol::common::{ToolChoice, ToolChoiceValue, ToolReference};
+
+    for (raw, expected) in [
+        (r#""auto""#, "\"auto\""),
+        (r#""\u0061uto""#, "\"auto\""),
+        (r#""required""#, "\"required\""),
+        (r#""none""#, "\"none\""),
+        (r#"{"auto":null}"#, "\"auto\""),
+        (r#"{"\u0061uto":null}"#, "\"auto\""),
+        (r#"{"required":null}"#, "\"required\""),
+        (r#"{"none":null}"#, "\"none\""),
+        (
+            r#"{"auto":null,"type":"function","function":{"name":"get_weather"}}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"function":{"name":"get_weather","extra":1},"type":"function","mode":99}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":["get_weather"]}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":{"name":"a"},"allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"b"}}]}}"#,
+            r#"{"type":"function","function":{"name":"a"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":123,"allowed_tools":{"mode":"auto","tools":[]}}"#,
+            r#"{"type":"function","allowed_tools":{"mode":"auto","tools":[]}}"#,
+        ),
+        (
+            r#"{"type":"function","function":{"name":"a"},"function":{"name":"b"},"allowed_tools":{"mode":"required","tools":[{"type":"file_search"}]}}"#,
+            r#"{"type":"function","allowed_tools":{"mode":"required","tools":[{"type":"file_search"}]}}"#,
+        ),
+        (
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","name":"a"},{"type":"function"},{"type":"function","name":"c"}]},"mode":"required","tools":[{"type":"function","name":"b"}]}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"b"}}]}}"#,
+        ),
+        (
+            r#"{"type":"allowed_tools","allowed_tools":"bad","mode":"auto","tools":[{"type":"function","name":"w"}]}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"w"}}]}}"#,
+        ),
+        (
+            r#"{"type":"allowed_tools","allowed_tools":["required",[["function","w"],[2]]] }"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"w"}},{"type":"file_search"}]}}"#,
+        ),
+    ] {
+        let parsed: ToolChoice = serde_json::from_str(raw).expect(raw);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), expected, "{raw}");
+    }
+
+    assert!(matches!(
+        serde_json::from_str::<ToolChoice>(r#""auto""#).unwrap(),
+        ToolChoice::Value(ToolChoiceValue::Auto)
+    ));
+    assert!(matches!(
+        serde_json::from_str::<ToolChoice>(
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"mcp","server_label":"s","name":null}]}}"#
+        )
+        .unwrap(),
+        ToolChoice::AllowedTools { tools, .. } if matches!(tools.as_slice(), [ToolReference::Mcp { server_label, name: None }] if server_label == "s")
+    ));
+
+    for bad in [
+        r#""AUTO""#,
+        "null",
+        "true",
+        "0",
+        "[]",
+        r#"["function",{"name":"f"}]"#,
+        "{}",
+        r#"{"auto":1}"#,
+        r#"{"auto":null,"extra":1}"#,
+        r#"{"auto":null,"auto":null}"#,
+        r#"{"type":"function","type":"function","function":{"name":"f"}}"#,
+        r#"{"type":"function","function":{"name":"a","name":"b"}}"#,
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":0,"function":{"name":"f"}}]}}"#,
+    ] {
+        let err = serde_json::from_str::<ToolChoice>(bad).unwrap_err();
+        assert!(!err.is_syntax(), "{bad}: {err}");
+        assert_eq!(
+            err.to_string(),
+            "data did not match any variant of untagged enum ToolChoice",
+            "{bad}"
+        );
+    }
+
+    for malformed in [
+        r#"{"type":"function","function":{"name":"f"},"extra":BAD}"#,
+        r#"{"type":1,"extra":BAD}"#,
+        r#"{"type":"function","function":{"name":"f","zz":"\udc00"}}"#,
+        r#"{"type":"function","function":{"name":"f"},"zz":"\udc00"}"#,
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[],"zz":"\udc00"}}"#,
+        r#"["auto","\udc00"]"#,
+    ] {
+        let err = serde_json::from_str::<ToolChoice>(malformed).unwrap_err();
+        assert!(err.is_syntax(), "{malformed}: {err}");
+    }
+
+    for overflow_in_ref in [
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"f"},"x":1e400}]},"mode":"auto","tools":[]}"#,
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[["function",{"name":"f"},1e400]]},"mode":"auto","tools":[]}"#,
+    ] {
+        let err = serde_json::from_str::<ToolChoice>(overflow_in_ref).unwrap_err();
+        assert!(err.is_syntax(), "{overflow_in_ref}: {err}");
+        assert!(
+            err.to_string().contains("number out of range"),
+            "{overflow_in_ref}: {err}"
+        );
+    }
+}
+
+#[test]
+fn function_direct_deserialize_covers_fields_extras_nulls_duplicates_and_paths() {
+    use openai_protocol::common::Function;
+
+    let f: Function = serde_json::from_str(
+        r#"{"vendor_a":1,"strict":true,"parameters":{"type":"object"},"description":"d","name":"f","vendor_a":2,"\u0065xt_b":"ok"}"#,
+    )
+    .unwrap();
+    assert_eq!(f.name, "f");
+    assert_eq!(f.description.as_deref(), Some("d"));
+    assert_eq!(f.parameters, Some(json!({"type": "object"})));
+    assert_eq!(f.strict, Some(true));
+    assert_eq!(f.extra.len(), 2);
+    assert_eq!(
+        f.extra.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["vendor_a", "ext_b"]
+    );
+    assert_eq!(f.extra.get("vendor_a"), Some(&json!(2)));
+    assert_eq!(f.extra.get("ext_b"), Some(&json!("ok")));
+
+    let null_params: Function = serde_json::from_str(
+        r#"{"\u006eame":"f","description":null,"parameters":null,"strict":null}"#,
+    )
+    .unwrap();
+    assert_eq!(null_params.name, "f");
+    assert_eq!(null_params.description, None);
+    assert_eq!(null_params.parameters, None);
+    assert_eq!(null_params.strict, None);
+    assert!(null_params.extra.is_empty());
+
+    let empty_params: Function = serde_json::from_str(r#"{"name":"f","parameters":{}}"#).unwrap();
+    assert_eq!(empty_params.parameters, Some(json!({})));
+
+    for (bad, needle) in [
+        ("{}", "missing field `name`"),
+        (r#"{"name":"a","name":"b"}"#, "duplicate field `name`"),
+        (
+            r#"{"name":"a","description":null,"description":null}"#,
+            "duplicate field `description`",
+        ),
+        (
+            r#"{"name":"a","parameters":null,"parameters":null}"#,
+            "duplicate field `parameters`",
+        ),
+        (
+            r#"{"name":"a","strict":null,"strict":null}"#,
+            "duplicate field `strict`",
+        ),
+        (r#"["f",null,null,null]"#, "expected struct Function"),
+        ("123", "expected struct Function"),
+    ] {
+        let err = serde_json::from_str::<Function>(bad).unwrap_err();
+        assert!(
+            err.to_string().contains(needle),
+            "{bad}: expected {needle:?}, got {err}"
+        );
+    }
+
+    let from_val: Function = serde_json::from_value(json!({
+        "name": "g",
+        "parameters": null,
+        "response": {"type": "string"}
+    }))
+    .unwrap();
+    assert_eq!(from_val.name, "g");
+    assert_eq!(from_val.parameters, None);
+    assert_eq!(
+        from_val.extra.get("response"),
+        Some(&json!({"type": "string"}))
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_normalize_and_validate_single_pass_generic_and_field_parity() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+    use tokio::runtime::Builder;
+
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let extract = |body: &Value| {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            req,
+            &(),
+        ))
+    };
+
+    // Populated valid optional fields (including 18-entry logit_bias exercising HashSet branch).
+    let mut big_bias = serde_json::Map::new();
+    for i in 0..18 {
+        big_bias.insert(i.to_string(), json!(0.5));
+    }
+    let populated = json!({
+        "model": "m",
+        "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+        "frequency_penalty": -1.5,
+        "presence_penalty": 1.5,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": -1,
+        "min_p": 0.05,
+        "repetition_penalty": 1.1,
+        "max_tokens": 64,
+        "max_completion_tokens": 128,
+        "min_tokens": 4,
+        "n": 2,
+        "logprobs": true,
+        "top_logprobs": 5,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "verbosity": "medium",
+        "stop": ["END", "STOP"],
+        "logit_bias": Value::Object(big_bias)
+    });
+    assert!(extract(&populated).is_ok());
+
+    // Foreign extension beside root message under Generic: extension stripped, root still refused.
+    let tool =
+        json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    for msgs in [
+        json!([{"role": "system", "content": "s", "tools": tool}, {"role": "root", "content": "r"}]),
+        json!([{"role": "root", "content": "r"}, {"role": "system", "content": "s", "tools": tool}]),
+    ] {
+        let body = json!({"model": "m", "messages": msgs});
+        assert!(extract(&body).is_err());
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        assert_eq!(
+            req.validate().unwrap_err().field_errors()["__all__"][0].code,
+            "invalid_role"
+        );
+    }
+
+    // Foreign extension alone under Generic is stripped and accepted.
+    let stripped = extract(&json!({
+        "model": "m",
+        "messages": [{"role": "system", "content": "s", "tools": tool}, {"role": "user", "content": "hi"}]
+    }))
+    .expect("foreign extension stripped on Generic")
+    .0;
+    assert_eq!(
+        serde_json::to_value(&stripped.messages[0])
+            .unwrap()
+            .get("tools"),
+        None
+    );
+
+    // Invalid field error takes precedence over root-role cross-parameter error.
+    let both = json!({
+        "model": "m",
+        "messages": [{"role": "root", "content": "r"}],
+        "temperature": 99.0
+    });
+    assert!(extract(&both).is_err());
+    let mut both_req: ChatCompletionRequest = serde_json::from_value(both).unwrap();
+    both_req.normalize();
+    let errs = both_req.validate().unwrap_err();
+    assert!(errs.field_errors().contains_key("temperature"));
+    assert!(!errs.field_errors().contains_key("__all__"));
+
+    // Spot-check invalid scalar & custom fields hit the exact cold error collector.
+    for (field, patch) in [
+        ("frequency_penalty", json!({"frequency_penalty": 3.0})),
+        ("presence_penalty", json!({"presence_penalty": -3.0})),
+        ("temperature", json!({"temperature": -0.1})),
+        ("top_p", json!({"top_p": 0.0})),
+        ("top_k", json!({"top_k": 0})),
+        ("min_p", json!({"min_p": 1.5})),
+        ("repetition_penalty", json!({"repetition_penalty": 2.5})),
+        ("max_tokens", json!({"max_tokens": 0})),
+        ("max_completion_tokens", json!({"max_completion_tokens": 0})),
+        ("n", json!({"n": 0})),
+        (
+            "top_logprobs",
+            json!({"logprobs": true, "top_logprobs": 21}),
+        ),
+        ("verbosity", json!({"verbosity": "loud"})),
+        ("stop", json!({"stop": ""})),
+        ("logit_bias", json!({"logit_bias": {"01": 1.0, "1": 2.0}})),
+        ("logit_bias", json!({"logit_bias": {"abc": 1.0}})),
+        ("logit_bias", json!({"logit_bias": {"1": 101.0}})),
+    ] {
+        let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        for (k, v) in patch.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        assert!(extract(&body).is_err(), "ValidatedJson must refuse {field}");
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        assert!(
+            req.validate()
+                .unwrap_err()
+                .field_errors()
+                .contains_key(field),
+            "validate must name {field}"
+        );
+    }
+
+    // All five vendor profiles accept valid requests through normalize_and_validate.
+    for (model, msgs) in [
+        ("gpt-4o", json!([{"role": "user", "content": "hi"}])),
+        (
+            "kimi-k3",
+            json!([{"role": "system", "content": "", "tools": tool}, {"role": "user", "content": "hi"}]),
+        ),
+        (
+            "MiniMax-M3",
+            json!([{"role": "root", "content": "r"}, {"role": "user", "content": "hi"}]),
+        ),
+        ("glm-5.3-flash", json!([{"role": "user", "content": "hi"}])),
+        (
+            "deepseek-v4-pro",
+            json!([{"role": "user", "content": "hi"}]),
+        ),
+    ] {
+        assert!(
+            extract(&json!({"model": model, "messages": msgs})).is_ok(),
+            "vendor profile {model} must accept valid request"
         );
     }
 }

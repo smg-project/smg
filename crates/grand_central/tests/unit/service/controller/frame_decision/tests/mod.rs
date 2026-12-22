@@ -581,7 +581,9 @@ fn served_call(
         issued_micros: 0,
         untold: false,
         canary: false,
+        named: request.names_profile(),
         prefill_row: word.unwrap_or(0),
+        held_tokens: 0,
     };
     let decided = store.deciding(|world| {
         decide_decode(

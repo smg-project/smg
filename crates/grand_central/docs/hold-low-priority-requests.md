@@ -467,7 +467,7 @@ The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | The name of a `load.` or `sent.` value, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
+| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. A number above zero, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -484,10 +484,10 @@ Under `limit: load.max_running`, a worker that states no running window always h
 The profile can steer requests in any band away from overloaded workers.
 Requests that arrive together are each checked before any of them is placed, so a burst can pass whole and land on one worker.
 
-An arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
+Without a `request.` metric, an arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
 Only `order: first-fit` and `order: best-fit` set a held request's size against a worker: [Which requests it holds](#which-requests-it-holds) explains them.
 
-A metric's `name` is one of three kinds listed in [Route by load](route-by-load.md#where-the-numbers-come-from):
+A metric's `name` is one of four kinds: the three worker kinds in [Route by load](route-by-load.md#where-the-numbers-come-from), or a `request.` name:
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
   It stands until the worker's next report, so it still counts work that ended since.
@@ -495,12 +495,15 @@ A metric's `name` is one of three kinds listed in [Route by load](route-by-load.
   A load limit leaves out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
   A controller counts the sends that it decided, for all its gateways.
 - A `signal.<name>` is a value that the spec declares under `signals`.
+- `request.prompt_tokens` and `request.max_output_tokens` size the request beside a worker metric or signal limit.
+  A worker short of room is overloaded for that request alone; the worker's mark stays unchanged.
+  They count no send, treat absent `max_tokens` as 0, and follow [The values and the pool](admission.md#the-values-and-the-pool).
 
 One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-requests-size) counts the sent tokens less what the worker holds of them.
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
 
 A load limit of the `single` role takes it, in a gateway's own process or at a controller.
-So does a load limit under `prefill` or `decode` in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
+So does a load limit under `prefill` or `decode` in a gateway's own process or at a controller, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 For the `decode` role it counts whole tokens: a decode worker prefills nothing.
 One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
 Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
@@ -510,18 +513,19 @@ With another size no block of a prompt matches the controller's index of cache e
 
 Some rules of a load limit:
 
-- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric.
+- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
 - A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
 - To bound the work in flight, read a `load.` name beside the `sent.` name: the report's own figure then counts that work.
+  On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
 - An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has load limits.
 - A load report counts at any age.
   A load limit that reads a signal needs that signal's `max_age_ms`.
 - A load limit counts only the workers of its pool that a decision could pick.
   A worker that is unhealthy, draining, under a [liveness doubt](glossary.md#how-a-decision-works) or behind an open [circuit breaker](glossary.md#when-a-part-fails) is not counted, and a worker that `not-overloaded` would drop still counts.
 - A load limit that reads a `load.` name counts a worker only under a report, and one that reads a signal only under a fresh value of that signal.
-- A load limit that reads `sent.` metrics alone counts every such worker, with or without a report.
+- A load limit that reads `sent.` metrics or `candidate.in_flight` alone counts every such worker, with or without a report.
 - Where the admission's bindings list worker labels in `labels`, a load limit counts only the workers of its role that carry them.
 - A queue can reserve only measured capacity.
   A worker outside that count can still serve requests if it passes the profile's filters.
@@ -658,9 +662,9 @@ It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 
 
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
 It refuses them under a controller too, where the gateway states `--policy-spec`.
-In the spec, write the cap as a load limit of the `prefill` role on `sent.in_flight`, and the wait as a queue of that admission's scheduler.
+In the spec, write the cap as a load limit of the `prefill` role on `candidate.in_flight`, and the wait as a queue of that admission's scheduler.
 
-`sent.in_flight` counts each pair on its prefill worker from its pick until its prefill ends, and no load report clears it.
+`candidate.in_flight` counts each pair on its prefill worker from its pick until its prefill ends, and no load report clears it.
 A gateway under a controller's address refuses that name: there, write `sent.requests`.
 `sent.requests` is no cap on the requests in flight: it counts a send until its request ends or its worker's report states it.
 
@@ -778,7 +782,6 @@ It writes one warning for each worker that states no running window under `limit
 
 - A `sent.` value in a load limit of the `encode` role: no program counts what it sends to an encode worker, and a spec that uses one is refused.
 - `sent.uncached_tokens` in a load limit of the `prefill` or `decode` role, unless `pd-pair` and `epd` bindings alone name its admission: a spec that uses it there is refused.
-  A controller refuses it on those two roles, whatever names the admission.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with load limits for one model's requests under one plan.
 
 [Admissions](policy-spec.md#admissions) has every field and rule, and [the admission step](admission.md) is the design.

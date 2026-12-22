@@ -52,14 +52,14 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// Pair spec capping prefill `sent.in_flight` at `limit`, with `size` tickets up to 60 s.
+/// Pair spec capping prefill `candidate.in_flight` at `limit`, with `size` tickets up to 60 s.
 pub(crate) fn in_flight_spec(limit: u32, size: u16) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"p":{{"filter":["healthy","not-overloaded"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"prefill":[{{"limit":{limit},
-                    "metrics":[{{"name":"sent.in_flight"}}]}}]}},
+                    "metrics":[{{"name":"candidate.in_flight"}}]}}]}},
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":{size},"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
@@ -883,7 +883,7 @@ async fn a_refusal_block_follows_the_same_ticket_across_turns() {
     let hold = wait.await.expect("the turn comes");
     let engine = policies.engine().expect("an engine");
     let ticket = hold.stated().expect("the ticket is stated");
-    RequestHold::keep(Some(&hold), engine, ticket, None);
+    RequestHold::keep(Some(&hold), engine, ticket, None, (None, false));
     let bounded = one_wait_place();
     let _taken = bounded.wait_place().expect("one place").expect("bounded");
     let again = turn(hold, &bounded).expect("the request waits again");
@@ -909,7 +909,7 @@ async fn a_new_ticket_replaces_the_refusal_block_of_the_last() {
     let hold = wait.await.expect("the turn comes");
     let ticket = hold.stated().expect("the ticket is stated");
     assert_ne!(ticket.id, other.id, "each request has its own ticket");
-    RequestHold::keep(Some(&hold), engine, other, None);
+    RequestHold::keep(Some(&hold), engine, other, None, (None, false));
     let bounded = one_wait_place();
     let _taken = bounded.wait_place().expect("one place").expect("bounded");
     let again = turn(hold, &bounded).expect("the request waits again");
@@ -971,7 +971,7 @@ async fn a_request_held_again_waits_on_the_place_it_took() {
     drop(futures::poll!(&mut between));
     let ticket = hold.stated().expect("the ticket is stated");
     let engine = policies.engine().expect("an engine");
-    RequestHold::keep(Some(&hold), engine, ticket, None);
+    RequestHold::keep(Some(&hold), engine, ticket, None, (None, false));
     assert!(hold.waits(), "the request is held again");
     let mut again = turn(hold, &policies).expect("the request waits again");
     if let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut again) {

@@ -77,11 +77,12 @@ use crate::{
 
 mod block_size;
 mod breaker_defaults;
+mod followed_overload;
 mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;
 mod pd_admission_window;
-mod unproven_list;
+pub(crate) mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
 pub(crate) const ANSWER_WAIT_MS: i64 = 50;
@@ -1423,12 +1424,15 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
         };
         let router = Router::new(&app).await.expect("the HTTP router");
 
+        let local_generate =
+            || placement::controller_answers_within(Duration::ZERO, generate(&router));
+
         until("the first spec's two words", || {
             words(&app) == (false, PdPairingMode::Lenient)
         })
         .await;
         over();
-        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(local_generate().await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert!(pairs(&app));
 
@@ -1439,7 +1443,7 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
         })
         .await;
         over();
-        assert_eq!(generate(&router).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(local_generate().await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert!(!pairs(&app));
 
@@ -1450,7 +1454,7 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
         })
         .await;
         over();
-        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(local_generate().await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 2);
         assert!(pairs(&app));
 
@@ -1772,13 +1776,13 @@ async fn a_gateway_that_never_reached_its_controller_counts_from_its_start() {
 
 /// The folder stands in memory where the host has a place for one (`/dev/shm`), where a sync waits
 /// on nothing, so a busy filesystem's sync does not delay the lease renew.
-fn lease_dir() -> tempfile::TempDir {
+pub(crate) fn lease_dir() -> tempfile::TempDir {
     tempfile::tempdir_in("/dev/shm")
         .or_else(|_| tempfile::tempdir())
         .expect("a temp dir")
 }
 
-async fn replica_over(lease: &Path, spec: &Path) -> Controller {
+pub(crate) async fn replica_over(lease: &Path, spec: &Path) -> Controller {
     let mut config = controller_config();
     config.election.lease = LeasePlace::File(lease.to_owned());
     let mut controller = Controller::bind(config)
@@ -1800,7 +1804,7 @@ async fn replica_over(lease: &Path, spec: &Path) -> Controller {
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn front_address(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
+pub(crate) async fn front_address(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
@@ -4239,6 +4243,113 @@ async fn a_followed_worker_whose_row_states_http2_is_dialed_so_under_the_switch_
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_followed_uppercase_https_row_skips_http2_prior_knowledge_and_patch_preserves_http2() {
+    use smg_grand_central::store::WorkerPatch;
+
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let run = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, versions) = version_worker().await;
+        let tls_url = "HTTPS://tls-upper:8000";
+        for (key, model) in [(url.as_str(), MODEL), (tls_url, "tls-model")] {
+            let stated = WorkerFacts {
+                key: key.to_owned(),
+                engine: key.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                models: vec![model.to_owned()],
+                dp_size: 1,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                http_version: HttpVersion::Http2,
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(&store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(&store, id, revision);
+        }
+
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            upstream_http2: true,
+            port: RouterConfig::default().port + 7,
+            ..RouterConfig::default()
+        };
+        let app = Arc::new(
+            AppContext::from_config(config, 60, None, None)
+                .await
+                .expect("the gateway starts"),
+        );
+        until("both rows followed", || {
+            app.worker_registry
+                .get_by_url(&url)
+                .is_some_and(|w| w.is_healthy())
+                && app
+                    .worker_registry
+                    .get_by_url(tls_url)
+                    .is_some_and(|w| w.is_healthy())
+        })
+        .await;
+        until("session with controller", || link(&app).stands()).await;
+
+        let tls_obj = app
+            .worker_registry
+            .get_by_url(tls_url)
+            .expect("uppercase https worker");
+        assert!(
+            !tls_obj.http2(),
+            "uppercase HTTPS must negotiate via ALPN, not prior knowledge"
+        );
+
+        let clear_row = holder.read_row_under(&url).expect("clear row");
+        let patch = WorkerPatch {
+            labels: Some([("tier".to_owned(), "gold".to_owned())].into()),
+            ..WorkerPatch::default()
+        };
+        holder
+            .patch(&store, clear_row.id, patch, clear_row.revision)
+            .expect("patch accepted");
+        until("patched label reflected", || {
+            app.worker_registry.get_by_url(&url).is_some_and(|w| {
+                w.metadata().spec.labels.get("tier").map(String::as_str) == Some("gold")
+            })
+        })
+        .await;
+        let clear_obj = app.worker_registry.get_by_url(&url).expect("clear worker");
+        assert!(clear_obj.http2(), "in-place relabel keeps http2");
+        let router = Router::new(&app).await.expect("the HTTP router");
+        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(versions.try_recv(), Ok(Version::HTTP_2));
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, run);
     served.expect("the controller stops clean");
 }
 
