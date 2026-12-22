@@ -52,7 +52,10 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{
+        load_report::{sampled_row, signal_values_with_freshness},
+        ReportSignals, SignalCells, SignalColumn,
+    },
     policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
 
@@ -541,7 +544,7 @@ pub(super) fn stated_report(
 
 fn write_signals(
     report: &WorkerLoadResponse,
-    sampled_at: Instant,
+    (sampled_at, rank_fresh_at): (Instant, Option<&[Option<Instant>]>),
     ranks: impl FnOnce() -> usize,
     columns: &[SignalColumn],
     clock: &DecisionClock,
@@ -551,22 +554,28 @@ fn write_signals(
     if !whole(report, ranks) {
         return false;
     }
-    signal_values(report, columns, sampled_at, |column, unit, value, at| {
-        column.write(cells, position, unit, value, clock.micros(at));
-    });
+    signal_values_with_freshness(
+        report,
+        columns,
+        sampled_at,
+        rank_fresh_at,
+        |column, unit, value, at| {
+            column.write(cells, position, unit, value, clock.micros(at));
+        },
+    );
     true
 }
 
 pub(super) fn stated_signals<'c>(
     report: &WorkerLoadResponse,
-    sampled_at: Instant,
+    at: (Instant, Option<&[Option<Instant>]>),
     ranks: usize,
     columns: &[SignalColumn],
     clock: &DecisionClock,
     cells: &'c mut SignalCells,
 ) -> ReportSignals<'c> {
     cells.blank(1, columns.len());
-    if !write_signals(report, sampled_at, || ranks, columns, clock, 0, cells) {
+    if !write_signals(report, at, || ranks, columns, clock, 0, cells) {
         return ReportSignals::NONE;
     }
     ReportSignals::new(cells.row(0).unwrap_or_default())
@@ -1664,12 +1673,22 @@ impl PoolRecords {
     ) {
         cells.blank(self.fixed.len(), self.signals.len());
         for (fixed, worker) in self.fixed.iter().zip(workers) {
-            let Some((report, sampled_at)) = loads.report_or_kept_for_worker(worker) else {
+            let Some((report, sampled_at, rank_fresh_at)) =
+                loads.report_or_kept_fresh_for_worker(worker)
+            else {
                 continue;
             };
             let ranks = || stated_ranks(&worker.metadata().spec);
             let (columns, position) = (&self.signals, fixed.position);
-            write_signals(report, sampled_at, ranks, columns, clock, position, cells);
+            write_signals(
+                report,
+                (sampled_at, rank_fresh_at),
+                ranks,
+                columns,
+                clock,
+                position,
+                cells,
+            );
         }
     }
 
