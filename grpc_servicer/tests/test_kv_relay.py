@@ -1707,6 +1707,99 @@ def test_nameless_non_main_store_excluded_from_tier_accounting():
     assert counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
 
 
+def test_nameless_non_main_parent_preserves_bounded_cache_salt_without_copies():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        kv_cache_spec_kind="sliding_window",
+                        extra_keys=[["tenant-a"]],
+                    )
+                ]
+            ),
+            _batch([_store([2], [5, 6, 7, 8], parent_block_hash=1)]),
+            _batch([{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"}]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=1)]),
+            _batch([_store([10], [1, 2, 3, 4], extra_keys=[["tenant-real"]])]),
+            _batch(
+                [
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        kv_cache_spec_kind="sliding_window",
+                        extra_keys=[["tenant-bogus"]],
+                    )
+                ]
+            ),
+            _batch([_store([11], [5, 6, 7, 8], parent_block_hash=10)]),
+        ]
+    )
+    assert batches[1].events[0].stored.cache_salt == "tenant-a"
+    assert not batches[3].events[0].stored.HasField("cache_salt")
+    assert batches[6].events[0].stored.cache_salt == "tenant-real"
+    assert counts.duplicate_stores == 0
+
+    cap_events = [
+        _store(
+            [1000 + i],
+            [1, 2, 3, 4],
+            kv_cache_spec_kind="sliding_window",
+            extra_keys=[[f"tenant-{i}"]],
+        )
+        for i in range(300)
+    ]
+    cap_batches, _ = _normalize(
+        [
+            _batch(cap_events),
+            _batch(
+                [
+                    _store([5000], [5, 6, 7, 8], parent_block_hash=1000),
+                    _store([5001], [5, 6, 7, 8], parent_block_hash=1299),
+                ]
+            ),
+        ]
+    )
+    assert not cap_batches[1].events[0].stored.HasField("cache_salt")
+    assert cap_batches[1].events[1].stored.cache_salt == "tenant-299"
+
+
+def test_nameless_non_main_store_runs_hash_check_without_overwriting_resident_digest():
+    chain = kv_relay.sglang_chain([1, 2, 3, 4, 5, 6, 7, 8], 4, None)
+    root, child = chain[0][1], chain[1][1]
+    normalizer = kv_relay.Normalizer(hash_check="sglang")
+    batch = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([root], [1, 2, 3, 4]),
+                    _store(
+                        [child + 1],
+                        [5, 6, 7, 8],
+                        parent_block_hash=root,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store(
+                        [root],
+                        [9, 9, 9, 9],
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store([child], [5, 6, 7, 8], parent_block_hash=root),
+                ]
+            )
+        ),
+        1,
+    )
+    assert len(batch.events) == 4
+    counts = normalizer.counts
+    assert (counts.hash_checked, counts.hash_mismatch, counts.hash_unverifiable) == (4, 2, 0)
+    tier_blocks = normalizer.ranks[0].tiers[kv_relay.common_pb2.KV_CACHE_TIER_DEVICE]
+    assert tier_blocks[root][2] == 1
+    assert (child + 1) not in tier_blocks
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

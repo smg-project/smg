@@ -2,7 +2,12 @@
 //! or legacy positional arrays) into the proto the gateway's per-worker prefix index reads.
 
 use std::{
-    borrow::Cow, collections::hash_map::Entry, fmt, marker::PhantomData, mem::size_of, sync::Arc,
+    borrow::Cow,
+    collections::{hash_map::Entry, VecDeque},
+    fmt,
+    marker::PhantomData,
+    mem::size_of,
+    sync::Arc,
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -804,6 +809,80 @@ impl Namespace {
 }
 
 const KINDLESS_GROUPS_CAP: usize = COPIES_CAP as usize * 2;
+const NAMELESS_PARENT_CAP: usize = 256;
+
+#[derive(Clone, Default)]
+struct ParentMeta {
+    namespace: Option<Arc<Namespace>>,
+    digest: Option<Digest32>,
+}
+
+#[derive(Default)]
+struct NamelessParents {
+    entries: FxHashMap<i64, (u64, ParentMeta)>,
+    order: VecDeque<(i64, u64)>,
+    next_gen: u64,
+}
+
+impl NamelessParents {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get(&self, hash: i64) -> Option<&ParentMeta> {
+        self.entries.get(&hash).map(|(_, meta)| meta)
+    }
+
+    fn remove(&mut self, hash: i64) {
+        self.entries.remove(&hash);
+    }
+
+    fn upsert(&mut self, hash: i64, update: impl FnOnce(&mut ParentMeta)) {
+        if let Some((_, meta)) = self.entries.get_mut(&hash) {
+            update(meta);
+            if meta.namespace.is_none() && meta.digest.is_none() {
+                self.entries.remove(&hash);
+            }
+            return;
+        }
+        let mut meta = ParentMeta::default();
+        update(&mut meta);
+        if meta.namespace.is_none() && meta.digest.is_none() {
+            return;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.entries.insert(hash, (generation, meta));
+        self.order.push_back((hash, generation));
+        while self.entries.len() > NAMELESS_PARENT_CAP {
+            let Some((old_hash, old_gen)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_hash)
+                .is_some_and(|&(cur_gen, _)| cur_gen == old_gen)
+            {
+                self.entries.remove(&old_hash);
+            }
+        }
+        if self.order.len() > NAMELESS_PARENT_CAP * 2 {
+            self.order.retain(|&(h, g)| {
+                self.entries
+                    .get(&h)
+                    .is_some_and(|&(cur_gen, _)| cur_gen == g)
+            });
+        }
+    }
+
+    fn set_namespace(&mut self, hash: i64, namespace: Option<Arc<Namespace>>) {
+        self.upsert(hash, |meta| meta.namespace = namespace);
+    }
+
+    fn set_digest(&mut self, hash: i64, digest: Digest32) {
+        self.upsert(hash, |meta| meta.digest = Some(digest));
+    }
+}
 
 /// Bounded per-hash fallback credits split into prefix-budget eras (strictly increasing `budget`
 /// up to `copies`, capped at `KINDLESS_GROUPS_CAP` total `(group, kindless, explicit)` slots).
@@ -860,6 +939,11 @@ impl KindlessEntry {
             }
             i += 1;
         }
+        let eras = &self.eras;
+        self.windows.retain(|&(g, _)| {
+            eras.iter()
+                .any(|era| era.groups.iter().any(|&(eg, k, _)| eg == g && k > 0))
+        });
     }
 }
 
@@ -869,9 +953,27 @@ struct TierState {
     namespaces: FxHashMap<i64, Arc<Namespace>>,
     digests: FxHashMap<i64, Digest32>,
     kindless_copies: FxHashMap<i64, KindlessEntry>,
+    nameless_parents: NamelessParents,
 }
 
 impl TierState {
+    fn parent_namespace(&self, hash: i64) -> Option<&Arc<Namespace>> {
+        if self.copies.contains_key(&hash) {
+            self.namespaces.get(&hash)
+        } else {
+            self.nameless_parents
+                .get(hash)
+                .and_then(|meta| meta.namespace.as_ref())
+        }
+    }
+
+    fn parent_digest(&self, hash: i64) -> Option<Digest32> {
+        if self.copies.contains_key(&hash) {
+            self.digests.get(&hash).copied()
+        } else {
+            self.nameless_parents.get(hash).and_then(|meta| meta.digest)
+        }
+    }
     fn add_copy(&mut self, group: u32, hash: i64, max_copies: u8, explicit: bool) {
         if max_copies == 0 || (explicit && !self.kindless_copies.contains_key(&hash)) {
             return;
@@ -1006,9 +1108,6 @@ impl TierState {
             era.budget = era.budget.saturating_sub(1);
         }
         entry.normalize();
-        if !entry.has_kindless_group(group) {
-            entry.windows.retain(|(g, _)| *g != group);
-        }
         if !entry.has_any_kindless() {
             self.kindless_copies.remove(&hash);
         }
@@ -1043,10 +1142,24 @@ impl TierState {
 const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
 const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
+enum GroupKind {
+    Main,
+    NonMain {
+        kind: Cow<'static, str>,
+        sliding_window: Option<u32>,
+    },
+}
+
+impl GroupKind {
+    fn is_main(&self) -> bool {
+        matches!(self, Self::Main)
+    }
+}
+
 #[derive(Default)]
 struct RankState {
     tiers: FxHashMap<i32, TierState>,
-    groups: FxHashMap<u32, bool>,
+    groups: FxHashMap<u32, GroupKind>,
     /// Non-main groups whose kind no forwarded store has named yet. The gateway reads their
     /// kind-less events as main, so `admit` drops them until `advertise_group` runs.
     suppressed_groups: FxHashSet<u32>,
@@ -1059,7 +1172,7 @@ struct RankState {
 
 impl RankState {
     fn main_seen(&self) -> bool {
-        self.main_shown || self.groups.values().any(|&main| main)
+        self.main_shown || self.groups.values().any(GroupKind::is_main)
     }
 
     fn show_main(&mut self) {
@@ -1307,7 +1420,7 @@ impl Normalizer {
             .group_idx
             .filter(|_| r.tail.kv_cache_spec_kind.is_none())?;
         let state = self.ranks.get_mut(&rank)?;
-        if state.groups.get(&g) != Some(&false)
+        if !matches!(state.groups.get(&g), Some(GroupKind::NonMain { .. }))
             || (state.suppressed_groups.contains(&g) && !kinds.contains_key(&g))
             || state.tiers.values().all(|t| t.kindless_copies.is_empty())
         {
@@ -1342,10 +1455,10 @@ impl Normalizer {
     }
 
     fn record_group(&mut self, rank: i32, tail: &EventTail, allow_main: bool) {
-        let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_deref()) else {
+        let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_ref()) else {
             return;
         };
-        let main = MAIN_ATTENTION_KINDS.contains(&kind);
+        let main = MAIN_ATTENTION_KINDS.contains(&kind.as_ref());
         if (main && !allow_main)
             || is_residency_agent(tail.ownership.as_deref())
             || locality_of(tail.locality.as_deref()).is_err()
@@ -1354,11 +1467,29 @@ impl Normalizer {
         }
         let state = self.ranks.entry(rank).or_default();
         if main {
-            state.groups.insert(group, true);
+            state.groups.insert(group, GroupKind::Main);
             state.suppressed_groups.remove(&group);
-        } else if let Entry::Vacant(entry) = state.groups.entry(group) {
-            entry.insert(false);
-            state.suppressed_groups.insert(group);
+        } else {
+            match state.groups.entry(group) {
+                Entry::Vacant(entry) => {
+                    entry.insert(GroupKind::NonMain {
+                        kind: kind.clone(),
+                        sliding_window: tail.kv_cache_spec_sliding_window,
+                    });
+                    state.suppressed_groups.insert(group);
+                }
+                Entry::Occupied(mut entry) => {
+                    if let GroupKind::NonMain {
+                        kind: prev_kind,
+                        sliding_window,
+                    } = entry.get_mut()
+                    {
+                        if prev_kind == kind {
+                            *sliding_window = sliding_window.or(tail.kv_cache_spec_sliding_window);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1514,28 +1645,51 @@ impl Normalizer {
         let mut lane = Lane::Main;
         if let Some(group) = tail.group_idx {
             let state = self.ranks.entry(rank).or_default();
-            let main = match tail.kv_cache_spec_kind.as_deref() {
+            let main = match tail.kv_cache_spec_kind.as_ref() {
                 Some(kind) => {
-                    let main = MAIN_ATTENTION_KINDS.contains(&kind);
+                    let main = MAIN_ATTENTION_KINDS.contains(&kind.as_ref());
                     if learn_group {
                         if main {
-                            state.groups.insert(group, true);
+                            state.groups.insert(group, GroupKind::Main);
                             state.suppressed_groups.remove(&group);
-                        } else if state.groups.insert(group, false) != Some(false) {
-                            state.suppressed_groups.insert(group);
+                        } else {
+                            let prev = state.groups.get(&group);
+                            let was_non_main = matches!(prev, Some(GroupKind::NonMain { .. }));
+                            let prev_window = match prev {
+                                Some(GroupKind::NonMain {
+                                    kind: prev_kind,
+                                    sliding_window,
+                                }) if prev_kind == kind => *sliding_window,
+                                _ => None,
+                            };
+                            state.groups.insert(
+                                group,
+                                GroupKind::NonMain {
+                                    kind: kind.clone(),
+                                    sliding_window: tail
+                                        .kv_cache_spec_sliding_window
+                                        .or(prev_window),
+                                },
+                            );
+                            if !was_non_main {
+                                state.suppressed_groups.insert(group);
+                            }
                         }
                     }
                     main
                 }
                 // Unknown groups default to main for compatibility with single-group publishers.
-                None => state.groups.get(&group).copied().unwrap_or(true),
+                None => state.groups.get(&group).is_none_or(GroupKind::is_main),
             };
             if !main {
                 let suppressed = state.suppressed_groups.contains(&group);
                 if learn_group && tail.kv_cache_spec_kind.is_none() && suppressed {
                     return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
                 }
-                lane = if !learn_group && (suppressed || state.groups.get(&group) != Some(&false)) {
+                lane = if !learn_group
+                    && (suppressed
+                        || !matches!(state.groups.get(&group), Some(GroupKind::NonMain { .. })))
+                {
                     Lane::Suppressed
                 } else if state.main_seen() {
                     Lane::Group
@@ -1632,12 +1786,26 @@ impl Normalizer {
             b.add_kindless_window(g, &stored.block_hashes);
         }
         self.advertise_group(rank, &stored.tail);
+        let mut tail = stored.tail;
+        if tail.kv_cache_spec_kind.is_none() {
+            if let Some(GroupKind::NonMain {
+                kind,
+                sliding_window,
+            }) = tail
+                .group_idx
+                .and_then(|g| self.ranks.get(&rank)?.groups.get(&g))
+            {
+                tail.kv_cache_spec_kind = Some(kind.clone());
+                tail.kv_cache_spec_sliding_window =
+                    tail.kv_cache_spec_sliding_window.or(*sliding_window);
+            }
+        }
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
             tier,
             locality,
-            stored.tail,
+            tail,
             namespace,
         ))
     }
@@ -1720,30 +1888,32 @@ impl Normalizer {
             self.counts.tail_aligned_stores += 1;
         }
         let main_store = is_main_store(&stored.tail);
-        if main_store || stored.tail.group_idx.is_some() {
-            let rank_state = self.ranks.entry(rank).or_default();
-            if !window_only && main_store && !rank_state.main_shown {
-                rank_state.show_main();
-            }
-            let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
-            // A chain stays in one namespace, so a child fills what it omits from its parent:
-            // vLLM names the salt on block 0 only, while SGLang repeats it.
-            if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
-                && !blocks_state.namespaces.is_empty()
+        // Match worker Admission::GroupNameless (apply.rs): nameless non-main stores hold no physical copies.
+        let track_copies = main_store || stored.tail.group_idx.is_some();
+        let rank_state = self.ranks.entry(rank).or_default();
+        if !window_only && main_store && !rank_state.main_shown {
+            rank_state.show_main();
+        }
+        let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
+        // A chain stays in one namespace, so a child fills what it omits from its parent:
+        // vLLM names the salt on block 0 only, while SGLang repeats it.
+        if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
+            && (!blocks_state.namespaces.is_empty() || !blocks_state.nameless_parents.is_empty())
+        {
+            if let Some(parent) = stored
+                .parent_block_hash
+                .and_then(|parent| blocks_state.parent_namespace(parent.0))
             {
-                if let Some(parent) = stored
-                    .parent_block_hash
-                    .and_then(|parent| blocks_state.namespaces.get(&parent.0))
-                {
-                    if namespace.lora_name.is_none() {
-                        namespace.lora_name.clone_from(&parent.lora_name);
-                    }
-                    if namespace.cache_salt.is_none() {
-                        namespace.cache_salt.clone_from(&parent.cache_salt);
-                    }
+                if namespace.lora_name.is_none() {
+                    namespace.lora_name.clone_from(&parent.lora_name);
+                }
+                if namespace.cache_salt.is_none() {
+                    namespace.cache_salt.clone_from(&parent.cache_salt);
                 }
             }
-            let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
+        }
+        let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
+        if track_copies {
             let explicit_main = stored.tail.kv_cache_spec_kind.is_some();
             let main_group = (!window_only
                 && (!explicit_main || !blocks_state.kindless_copies.is_empty()))
@@ -1751,6 +1921,9 @@ impl Normalizer {
             .flatten();
             let mut all_seen = true;
             for hash in &stored.block_hashes {
+                if !blocks_state.nameless_parents.is_empty() {
+                    blocks_state.nameless_parents.remove(hash.0);
+                }
                 match blocks_state.copies.get_mut(&hash.0) {
                     Some(copies) => {
                         *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
@@ -1783,23 +1956,32 @@ impl Normalizer {
             if all_seen {
                 self.counts.duplicate_stores += 1;
             }
-            if let Some(check) = self.hash_check {
-                verify_hashes(
-                    check,
-                    blocks_state,
-                    &mut self.counts,
-                    HashInput {
-                        hashes: &stored.block_hashes,
-                        parent: stored.parent_block_hash,
-                        tokens: &token_ids,
-                        width,
-                        bigram_words: bigram_words.as_deref(),
-                        extra_keys: stored.extra_keys.as_deref(),
-                        lora: stored.lora_id.is_some() || namespace.lora_name.is_some(),
-                        cache_salt: namespace.cache_salt.as_deref(),
-                    },
-                );
+        } else {
+            for hash in &stored.block_hashes {
+                if !blocks_state.copies.contains_key(&hash.0) {
+                    blocks_state
+                        .nameless_parents
+                        .set_namespace(hash.0, stored_namespace.clone());
+                }
             }
+        }
+        if let Some(check) = self.hash_check {
+            verify_hashes(
+                check,
+                blocks_state,
+                &mut self.counts,
+                track_copies,
+                HashInput {
+                    hashes: &stored.block_hashes,
+                    parent: stored.parent_block_hash,
+                    tokens: &token_ids,
+                    width,
+                    bigram_words: bigram_words.as_deref(),
+                    extra_keys: stored.extra_keys.as_deref(),
+                    lora: stored.lora_id.is_some() || namespace.lora_name.is_some(),
+                    cache_salt: namespace.cache_salt.as_deref(),
+                },
+            );
         }
 
         if window_only {
@@ -1891,6 +2073,8 @@ impl Normalizer {
                         let remaining = *copies;
                         blocks_state.cap_kindless(hash, remaining);
                     }
+                } else if !blocks_state.nameless_parents.is_empty() {
+                    blocks_state.nameless_parents.remove(hash);
                 }
             };
             match lane {
@@ -1967,11 +2151,12 @@ fn verify_hashes(
     check: EngineHash,
     records: &mut TierState,
     counts: &mut Counts,
+    store_resident: bool,
     input: HashInput<'_>,
 ) {
     let blocks = input.hashes.len() as u64;
     let mut prior: Option<Digest32> = match input.parent {
-        Some(parent) => match records.digests.get(&parent.0).copied() {
+        Some(parent) => match records.parent_digest(parent.0) {
             Some(digest) => Some(digest),
             None => {
                 counts.hash_unverifiable += blocks;
@@ -2018,8 +2203,12 @@ fn verify_hashes(
         if expected != hash.0 {
             counts.hash_mismatch += 1;
         }
-        if records.copies.contains_key(&hash.0) {
-            records.digests.insert(hash.0, digest);
+        if store_resident {
+            if records.copies.contains_key(&hash.0) {
+                records.digests.insert(hash.0, digest);
+            }
+        } else if !records.copies.contains_key(&hash.0) {
+            records.nameless_parents.set_digest(hash.0, digest);
         }
         prior = Some(digest);
     }

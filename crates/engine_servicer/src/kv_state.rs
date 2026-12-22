@@ -615,6 +615,7 @@ impl LiveState {
     }
 
     fn store(&mut self, rank: Option<i32>, stored: &common::KvBlocksStored) {
+        // Match worker Admission::GroupNameless (apply.rs): skip nameless non-main stores.
         if stored.blocks.is_empty()
             || (stored.group_idx.is_none()
                 && !names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx))

@@ -127,6 +127,7 @@ MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention"
 # The most physical copies of one block counted per record: the gateway's cap.
 COPIES_CAP = 8
 KINDLESS_GROUPS_CAP = COPIES_CAP * 2
+NAMELESS_PARENT_CAP = 256
 _RESIDENCY_AGENT = "kvcr"
 
 _TIER_BY_MEDIUM = {
@@ -490,7 +491,7 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
 
 
 class _RankState:
-    __slots__ = ("tiers", "groups", "kindless_copies")
+    __slots__ = ("tiers", "groups", "kindless_copies", "nameless_parents")
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -504,6 +505,34 @@ class _RankState:
         self.groups: dict[int, bool] = {}
         # (tier, hash) -> [[prefix_budget, sealed, {group: [kindless, explicit]}], ...]
         self.kindless_copies: dict[tuple[int, int], list[list]] = {}
+        # tier -> hash -> (namespace or None, digest or None) for nameless non-main stores
+        self.nameless_parents: dict[
+            int, dict[int, tuple[tuple[str | None, str | None] | None, bytes | None]]
+        ] = {}
+
+    def set_nameless_namespace(
+        self, tier: int, block_hash: int, namespace: tuple[str | None, str | None] | None
+    ) -> None:
+        tier_map = self.nameless_parents.get(tier)
+        existing = tier_map.get(block_hash) if tier_map is not None else None
+        digest = existing[1] if existing is not None else None
+        if namespace is None and digest is None:
+            if tier_map is not None:
+                tier_map.pop(block_hash, None)
+            return
+        if tier_map is None:
+            tier_map = self.nameless_parents.setdefault(tier, {})
+        tier_map[block_hash] = (namespace, digest)
+        if len(tier_map) > NAMELESS_PARENT_CAP:
+            del tier_map[next(iter(tier_map))]
+
+    def set_nameless_digest(self, tier: int, block_hash: int, digest: bytes) -> None:
+        tier_map = self.nameless_parents.setdefault(tier, {})
+        existing = tier_map.get(block_hash)
+        namespace = existing[0] if existing is not None else None
+        tier_map[block_hash] = (namespace, digest)
+        if len(tier_map) > NAMELESS_PARENT_CAP:
+            del tier_map[next(iter(tier_map))]
 
     @staticmethod
     def _normalize_eras(eras: list[list]) -> list[list]:
@@ -761,20 +790,31 @@ class Normalizer:
         )
         if event.bigrams:
             self.counts.bigram_stores += 1
-        if (
+        # Match worker Admission::GroupNameless (apply.rs): nameless non-main stores hold no physical copies.
+        track_copies = (
             event.group_idx is not None
             or event.kv_cache_spec_kind is None
             or event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
-        ):
-            blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
-            if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
-                parent = blocks_state.get(event.parent_block_hash)
-                if parent is not None:
-                    lora_name = lora_name if lora_name is not None else parent[0][0]
-                    cache_salt = cache_salt if cache_salt is not None else parent[0][1]
-            namespace = (lora_name, cache_salt)
+        )
+        rank_state = self.ranks.setdefault(rank, _RankState())
+        blocks_state = rank_state.tiers.setdefault(tier, {})
+        nameless_tier = rank_state.nameless_parents.get(tier)
+        if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
+            parent = blocks_state.get(event.parent_block_hash)
+            if parent is not None:
+                parent_ns = parent[0]
+            else:
+                nameless = nameless_tier.get(event.parent_block_hash) if nameless_tier else None
+                parent_ns = nameless[0] if nameless is not None else None
+            if parent_ns is not None:
+                lora_name = lora_name if lora_name is not None else parent_ns[0]
+                cache_salt = cache_salt if cache_salt is not None else parent_ns[1]
+        namespace = (lora_name, cache_salt)
+        if track_copies:
             all_seen = True
             for block_hash in event.block_hashes:
+                if nameless_tier:
+                    nameless_tier.pop(block_hash, None)
                 record = blocks_state.get(block_hash)
                 if record is None:
                     all_seen = False
@@ -789,15 +829,21 @@ class Normalizer:
             if all_seen:
                 self.counts.duplicate_stores += 1
             if event.group_idx is not None:
-                rank_state = self.ranks[rank]
                 explicit = event.kv_cache_spec_kind is not None
                 if not explicit or rank_state.kindless_copies:
                     for block_hash in event.block_hashes:
                         rank_state.add_copy(
                             tier, event.group_idx, block_hash, blocks_state[block_hash][2], explicit
                         )
-            if self.hash_check is not None:
-                self._verify_hashes(blocks_state, event, width, lora_name, cache_salt)
+        else:
+            stored_ns = namespace if (lora_name is not None or cache_salt is not None) else None
+            for block_hash in event.block_hashes:
+                if block_hash not in blocks_state:
+                    rank_state.set_nameless_namespace(tier, block_hash, stored_ns)
+        if self.hash_check is not None:
+            self._verify_hashes(
+                rank_state, tier, blocks_state, event, width, lora_name, cache_salt, track_copies
+            )
 
         cache_level = _CACHE_LEVEL[tier]
         extra_keys = event.extra_keys or []
@@ -856,11 +902,14 @@ class Normalizer:
                 state.take_main(tier, event.group_idx, block_hash)
         if state is not None:
             blocks_state = state.tiers.get(tier)
-            if blocks_state:
+            nameless_tier = state.nameless_parents.get(tier)
+            if blocks_state or nameless_tier:
                 # One physical copy goes; the record goes with the last.
                 for block_hash in block_hashes:
-                    record = blocks_state.get(block_hash)
-                    if record is None:
+                    record = blocks_state.get(block_hash) if blocks_state is not None else None
+                    if record is None or blocks_state is None:
+                        if nameless_tier:
+                            nameless_tier.pop(block_hash, None)
                         continue
                     if record[2] <= 1:
                         del blocks_state[block_hash]
@@ -885,15 +934,30 @@ class Normalizer:
         self.counts.forwarded_removed += 1
         return removed
 
-    def _verify_hashes(self, blocks_state, event: WireEvent, width: int, lora_name, cache_salt):
+    def _verify_hashes(
+        self,
+        rank_state: _RankState,
+        tier: int,
+        blocks_state,
+        event: WireEvent,
+        width: int,
+        lora_name,
+        cache_salt,
+        store_resident: bool,
+    ):
         """Rehash the store's blocks the worker's way and count the outcome;
         what is forwarded never changes. Digests stay on the records so
         children can chain on them."""
         check = self.hash_check
         blocks = len(event.block_hashes)
+        nameless_tier = rank_state.nameless_parents.get(tier)
         if event.parent_block_hash is not None:
             record = blocks_state.get(event.parent_block_hash)
-            prior = record[1] if record is not None else None
+            if record is not None:
+                prior = record[1]
+            else:
+                nameless = nameless_tier.get(event.parent_block_hash) if nameless_tier else None
+                prior = nameless[1] if nameless is not None else None
             if prior is None:
                 self.counts.hash_unverifiable += blocks
                 return
@@ -929,9 +993,12 @@ class Normalizer:
             self.counts.hash_checked += 1
             if expected != block_hash:
                 self.counts.hash_mismatch += 1
-            record = blocks_state.get(block_hash)
-            if record is not None:
-                blocks_state[block_hash] = (record[0], digest, record[2])
+            if store_resident:
+                record = blocks_state.get(block_hash)
+                if record is not None:
+                    blocks_state[block_hash] = (record[0], digest, record[2])
+            elif block_hash not in blocks_state:
+                rank_state.set_nameless_digest(tier, block_hash, digest)
             prior = digest
 
 

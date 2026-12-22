@@ -3489,3 +3489,274 @@ fn prealloc_caps_hints_by_one_mib_budget() {
     assert_eq!(prealloc::<[u8; 3]>(Some(usize::MAX)), (1 << 20) / 3);
     assert_eq!(prealloc::<()>(Some(usize::MAX)), 1 << 20);
 }
+
+#[test]
+fn hash_only_group_store_retains_learned_kind_for_fresh_snapshot_subscriber() {
+    use crate::kv_state::{LiveState, SnapshotChunks};
+
+    let ungrouped_main = with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", Value::Null);
+    let window_g2 = with(
+        with(window(&[9], None, &[5, 6, 7, 8]), "group_idx", json!(2)),
+        "kv_cache_spec_sliding_window",
+        json!(128),
+    );
+    let kindless_g2 = with(
+        with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+
+    let (batches, _) = normalize_all(vec![
+        one(vec![ungrouped_main]),
+        one(vec![window_g2]),
+        one(vec![remove_in(&[9], 2)]),
+        one(vec![kindless_g2]),
+        one(vec![remove_in(&[1], 2)]),
+    ]);
+
+    let mut live_state = LiveState::new();
+    for batch in &batches[..3] {
+        live_state.apply(batch);
+    }
+    let snapshot: Vec<_> = SnapshotChunks::at(live_state.snapshot(), 3, 3.0, 0).collect();
+
+    // Fresh worker mirroring `smg_worker::kv_events::apply` (`GroupsShown` + tokenless drop on Main).
+    let mut non_main_groups = FxHashSet::default();
+    let mut main_copies: FxHashMap<i64, u32> = FxHashMap::default();
+    let mut group_copies: FxHashMap<(u32, i64), u32> = FxHashMap::default();
+    let mut tokenless_main = 0u64;
+    for batch in snapshot.iter().chain(&batches[3..]) {
+        for ev in &batch.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                if let (Some(kind), Some(g)) = (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                    if !MAIN_ATTENTION_KINDS.contains(&kind) {
+                        non_main_groups.insert(g);
+                    }
+                }
+            }
+        }
+        for ev in &batch.events {
+            match &ev.data {
+                Some(kv_cache_event::Data::Stored(s)) => {
+                    let is_group = match (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        (Some(kind), Some(g)) if !MAIN_ATTENTION_KINDS.contains(&kind) => {
+                            non_main_groups.insert(g);
+                            Some(g)
+                        }
+                        (None, Some(g)) if non_main_groups.contains(&g) => Some(g),
+                        _ => None,
+                    };
+                    if let Some(g) = is_group {
+                        for b in &s.blocks {
+                            *group_copies.entry((g, b.block_hash)).or_default() += 1;
+                        }
+                    } else if s.blocks.iter().any(|b| b.token_ids.is_empty()) {
+                        tokenless_main += 1;
+                    } else {
+                        for b in &s.blocks {
+                            *main_copies.entry(b.block_hash).or_default() += 1;
+                        }
+                    }
+                }
+                Some(kv_cache_event::Data::Removed(r)) => {
+                    if let Some(g) = r.group_idx.filter(|g| non_main_groups.contains(g)) {
+                        for &h in &r.block_hashes {
+                            if let Some(c) = group_copies.get_mut(&(g, h)) {
+                                *c = c.saturating_sub(1);
+                            }
+                        }
+                    } else {
+                        for &h in &r.block_hashes {
+                            if let Some(c) = main_copies.get_mut(&h) {
+                                *c = c.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let hash_only = stored(&batches[3].events[0]);
+    assert!(hash_only.blocks[0].token_ids.is_empty());
+    assert_eq!(
+        hash_only.kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(hash_only.kv_cache_spec_sliding_window, Some(128));
+    assert_eq!(tokenless_main, 0);
+    assert_eq!(main_copies.get(&1).copied().unwrap_or(0), 1);
+    assert_eq!(group_copies.get(&(2, 1)).copied().unwrap_or(0), 0);
+
+    let mut snap_state = LiveState::new();
+    for batch in snapshot.iter().chain(&batches[3..]) {
+        snap_state.apply(batch);
+    }
+    assert_eq!(snap_state.copies(Some(0), KvCacheTier::Device, 1), 1);
+    assert_eq!(
+        snap_state.group_copies(Some(0), KvCacheTier::Device, 2, 1),
+        0
+    );
+}
+
+#[test]
+fn nameless_non_main_parent_preserves_bounded_cache_salt_without_copies() {
+    use crate::kv_state::LiveState;
+
+    let nameless_salted = |hash: i64, salt: &str| {
+        with(
+            with(
+                window(&[hash], None, &[1, 2, 3, 4]),
+                "group_idx",
+                Value::Null,
+            ),
+            "extra_keys",
+            json!([[salt]]),
+        )
+    };
+    let kindless_child = |hash: i64, parent: i64| {
+        with(
+            with(
+                store(&[hash], Some(parent), &[5, 6, 7, 8]),
+                "group_idx",
+                Value::Null,
+            ),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![nameless_salted(1, "tenant-a")]),
+        one(vec![kindless_child(2, 1)]),
+        one(vec![with(remove(&[1]), "group_idx", Value::Null)]),
+        one(vec![kindless_child(3, 1)]),
+        one(vec![with(
+            store(&[10], None, &[1, 2, 3, 4]),
+            "extra_keys",
+            json!([["tenant-real"]]),
+        )]),
+        one(vec![nameless_salted(10, "tenant-bogus")]),
+        one(vec![kindless_child(11, 10)]),
+    ]);
+
+    assert_eq!(
+        stored(&batches[1].events[0]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    assert_eq!(stored(&batches[3].events[0]).cache_salt, None);
+    assert_eq!(
+        stored(&batches[6].events[0]).cache_salt.as_deref(),
+        Some("tenant-real")
+    );
+    let tier = &normalizer.ranks[&0].tiers[&(KvCacheTier::Device as i32)];
+    assert!(!tier.copies.contains_key(&1));
+    assert_eq!(tier.copies.get(&10).copied(), Some(1));
+    assert_eq!(normalizer.counts().duplicate_stores, 0);
+
+    let mut state = LiveState::new();
+    for batch in &batches[..2] {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 1), 0);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 2), 1);
+
+    let mut cap_events = Vec::new();
+    for i in 0..300_i64 {
+        cap_events.push(nameless_salted(1000 + i, &format!("tenant-{i}")));
+    }
+    let (cap_batches, _) = normalize_all(vec![
+        one(cap_events),
+        one(vec![kindless_child(5000, 1000), kindless_child(5001, 1299)]),
+    ]);
+    assert_eq!(stored(&cap_batches[1].events[0]).cache_salt, None);
+    assert_eq!(
+        stored(&cap_batches[1].events[1]).cache_salt.as_deref(),
+        Some("tenant-299")
+    );
+}
+
+#[test]
+fn nameless_non_main_store_runs_hash_check_without_overwriting_resident_digest() {
+    use crate::engine_hash::sglang_chain;
+
+    let chain = sglang_chain(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None);
+    let (root, child) = (chain[0].1, chain[1].1);
+    let nameless_bad_child = with(
+        window(&[child.wrapping_add(1)], Some(root), &[5, 6, 7, 8]),
+        "group_idx",
+        Value::Null,
+    );
+    let nameless_bad_collide = with(
+        window(&[root], None, &[9, 9, 9, 9]),
+        "group_idx",
+        Value::Null,
+    );
+    let valid_child = store(&[child], Some(root), &[5, 6, 7, 8]);
+
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+    let batch = normalize(
+        &mut normalizer,
+        one(vec![
+            store(&[root], None, &[1, 2, 3, 4]),
+            nameless_bad_child,
+            nameless_bad_collide,
+            valid_child,
+        ]),
+        1,
+        &mut event_id,
+    );
+    assert_eq!(batch.events.len(), 4);
+    let counts = normalizer.counts();
+    assert_eq!(
+        (
+            counts.hash_checked,
+            counts.hash_mismatch,
+            counts.hash_unverifiable
+        ),
+        (4, 2, 0)
+    );
+    let tier = &normalizer.ranks[&0].tiers[&(KvCacheTier::Device as i32)];
+    assert_eq!(tier.copies.get(&root).copied(), Some(1));
+    assert!(!tier.copies.contains_key(&child.wrapping_add(1)));
+}
+
+#[test]
+fn exhausted_era_prunes_shadow_window_entries_for_other_groups() {
+    let ungrouped_main = with(store(&[99], None, &[1, 2, 3, 4]), "group_idx", Value::Null);
+    let kindless = |group: u32| {
+        with(
+            with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(group)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let window_in = |group: u32| with(window(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(group));
+    let ungrouped_remove = with(remove(&[1]), "group_idx", Value::Null);
+
+    let mut batches = vec![one(vec![ungrouped_main, kindless(10)])];
+    let mut a = 10u32;
+    let mut next_group = 11u32;
+    for _ in 0..64 {
+        let b = next_group;
+        let c = next_group + 1;
+        next_group += 2;
+        batches.push(one(vec![kindless(b)]));
+        batches.push(one(vec![window_in(a)]));
+        batches.push(one(vec![ungrouped_remove.clone()]));
+        batches.push(one(vec![kindless(c)]));
+        batches.push(one(vec![remove_in(&[1], b)]));
+        batches.push(one(vec![remove_in(&[1], a)]));
+        a = c;
+    }
+
+    let (_, normalizer) = normalize_all(batches);
+    let entry = &normalizer.ranks[&0].tiers[&(KvCacheTier::Device as i32)].kindless_copies[&1];
+    assert!(
+        entry.windows.is_empty(),
+        "stale window shadow entries leaked: len={}",
+        entry.windows.len()
+    );
+}
