@@ -235,7 +235,8 @@ pub(super) struct Reading {
     window_incomplete: bool,
     window_transient: bool,
     /// True when this sample carries pushed stream data: an `Events` report, a poll affected by
-    /// its pushed file's rows or metadata, or a report that inherited a pushed `retained_window`.
+    /// its pushed file's rows or metadata (including poll-history width recorded in
+    /// `file.coverage`), or a report that inherited a pushed `retained_window`.
     /// `retire_pushed_loads_if` withdraws such a sample even after eviction removes the file.
     has_pushed: bool,
     state: SampleState,

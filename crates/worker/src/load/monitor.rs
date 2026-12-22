@@ -1578,7 +1578,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .snapshot()
             .sample_has_pushed(worker)
             .is_some_and(|has_pushed| had_pushed || has_pushed || !loads_wanted);
-        if had_pushed || withdraw || !loads_wanted {
+        {
             let mut order = self.polls.lock();
             order.retired += 1;
             let retired = order.retired;
@@ -1706,13 +1706,14 @@ impl<G: Generation> WorkerMonitor<G> {
         file: Option<&PushedFile>,
         load: &mut WorkerLoadResponse,
         polled_rows: usize,
-    ) {
+    ) -> bool {
         let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
         let mut min_count = if load.loads.len() > polled_rows {
             load.loads.len()
         } else {
             0
         };
+        let mut file_learned = 0;
         if worker.dp_rank().is_none()
             && load.ranks_are_dp_ranks()
             && carries_per_rank_telemetry(is_grpc, load)
@@ -1730,19 +1731,29 @@ impl<G: Generation> WorkerMonitor<G> {
                     .filter(|(w, _)| same_worker_weak(w, worker))
                     .map_or(0, |(_, coverage)| coverage.floor()),
             };
-            min_count = min_count.max(learned);
+            if file.is_some() {
+                file_learned = learned;
+            } else {
+                min_count = min_count.max(learned);
+            }
             // A legacy idle row and a cold placeholder can have identical gauges.
             if load.loads.iter().any(|row| row.is_placeholder) {
                 min_count = min_count.max(load.loads.len().saturating_add(1));
             }
         }
+        let non_file = min_count;
+        let min_count = non_file.max(file_learned);
         if min_count > 0 {
             let floor = i32::try_from(min_count).unwrap_or(i32::MAX);
             if floor > load.dp_rank_count {
+                let raised_by_file =
+                    non_file == 0 || floor > i32::try_from(non_file).unwrap_or(i32::MAX);
                 load.dp_rank_count = floor;
                 load.dp_rank_count_unverified = true;
+                return raised_by_file;
             }
         }
+        false
     }
 
     #[cfg(test)]
@@ -2264,8 +2275,11 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                         None => self.note_polled_width(worker, load, (version, asked)),
                     }
+                    let pushed_count = load.dp_rank_count != before_count
+                        || load.dp_rank_count_unverified != before_unverified;
                     if !load.loads.is_empty() {
-                        self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                        let file_floored =
+                            self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
                         if merged.pushed > 0
                             && file
                                 .as_deref()
@@ -2285,10 +2299,8 @@ impl<G: Generation> WorkerMonitor<G> {
                                 file.exclude_superseded_remap_ranks(load, Some((version, asked)));
                             }
                         }
-                        has_pushed = file.is_some()
-                            && (merged.pushed > 0
-                                || load.dp_rank_count != before_count
-                                || load.dp_rank_count_unverified != before_unverified);
+                        has_pushed =
+                            file.is_some() && (merged.pushed > 0 || pushed_count || file_floored);
                     }
                 }
             }
@@ -14128,10 +14140,256 @@ mod native_loads_tests {
         w_push.set_status(WorkerStatus::Ready);
         mon.flush_pending_evictions();
 
+        {
+            let snap = mon.load_snapshot();
+            let sample = snap
+                .sample_for(&w_push)
+                .expect("1/4 push must survive recovery flush before retirement");
+            assert_eq!(sample.load.source, LoadReportSource::Events);
+            assert_eq!(sample.load.loads.len(), 1);
+            assert_eq!(sample.load.dp_rank_count, 4);
+            assert_eq!(sample.running_window, Some(192));
+        }
+
         mon.retire_pushed_loads(&w_push);
         assert!(
             mon.load_snapshot().sample_for(&w_push).is_none(),
             "retiring after eviction must still withdraw the 1/4 push itself even when its retained window came from polling"
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_pushed_loads_after_eviction_fences_pre_retirement_fallback_poll() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+        let t3 = t0 + Duration::from_secs(3);
+        let t4 = t0 + Duration::from_secs(4);
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let make_poll = |count, ranks: &[i32], running, window, unverified| {
+            let mut poll = polled_with_load(count, ranks, running, window, 1000);
+            poll.dp_rank_count_unverified = unverified;
+            poll
+        };
+
+        let w = reg_worker(
+            &reg,
+            "grpc://retire-fence-fallback-rejoin.invalid:50051",
+            vllm,
+        );
+        for rank in 0..4 {
+            mon.apply_pushed_load(&w, rank, &masked_record(10, 64, Some(4), Some(0b1111)), t0);
+        }
+        mon.flush_pushed();
+
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            make_poll(4, &[0, 1, 2, 3], 10, 64, false),
+            t1,
+            None,
+        );
+        let clean_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap
+                .sample_for(&w)
+                .expect("clean 4/4 poll replacing pushed rows must publish");
+            assert_eq!(sample.load.source, LoadReportSource::Poll);
+            assert_eq!(sample.load.loads.len(), 4);
+            assert_eq!(sample.running_window, Some(256));
+            sample.publication
+        };
+
+        let (run, pre_retire_started) = {
+            let order = mon.polls.lock();
+            (order.run, order.retired)
+        };
+        let mut delayed_poll = make_poll(4, &[0, 1, 2, 3], 10, 64, false);
+        delayed_poll.sampled_at = Some(t2);
+        for row in &mut delayed_poll.loads {
+            row.sampled_at = Some(t2);
+        }
+
+        w.set_status(WorkerStatus::NotReady);
+        mon.evict_worker_loads(&w);
+        w.set_status(WorkerStatus::Ready);
+        mon.flush_pending_evictions();
+        mon.retire_pushed_loads(&w);
+        {
+            let snap = mon.load_snapshot();
+            let kept = snap
+                .sample_for(&w)
+                .expect("clean 4/4 poll with no pushed data must survive retirement");
+            assert_eq!(kept.publication, clean_pub);
+            assert_eq!(kept.running_window, Some(256));
+        }
+
+        mon.apply_pushed_load(&w, 0, &masked_record(10, 64, None, None), t3);
+        mon.flush_pushed();
+        let rejoin_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap
+                .sample_for(&w)
+                .expect("replacement unmasked 1/1 push must publish");
+            assert!(sample.publication > clean_pub);
+            assert_eq!(sample.load.source, LoadReportSource::Events);
+            assert_eq!(sample.load.loads.len(), 1);
+            assert_eq!(sample.load.dp_rank_count, 1);
+            assert_eq!(sample.running_window, Some(64));
+            sample.publication
+        };
+
+        assert!(mon.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer::new(
+                t2,
+                pre_retire_started,
+                None,
+                vec![(Arc::clone(&w), Some(delayed_poll))],
+            )],
+        ));
+        {
+            let snap = mon.load_snapshot();
+            let after = snap
+                .sample_for(&w)
+                .expect("replacement 1/1 push must remain published");
+            assert_eq!(
+                after.publication, rejoin_pub,
+                "delayed pre-retirement 4/4 poll must be fenced and not overwrite replacement 1/1 push"
+            );
+            assert_eq!(after.load.loads.len(), 1);
+            assert_eq!(after.load.dp_rank_count, 1);
+            assert_eq!(
+                after.running_window,
+                Some(64),
+                "delayed pre-retirement 4/4 poll must not inflate replacement 1/1 window from 64 to 256"
+            );
+        }
+
+        let _ = publish_poll_under(&mon, &w, make_poll(1, &[0], 5, 64, false), t4, None);
+        let snap = mon.load_snapshot();
+        let fresh = snap
+            .sample_for(&w)
+            .expect("post-retirement 1/1 poll must publish normally");
+        assert!(fresh.publication > rejoin_pub);
+        assert_eq!(fresh.load.source, LoadReportSource::Poll);
+        assert_eq!(fresh.load.loads.len(), 1);
+        assert_eq!(fresh.running_window, Some(64));
+    }
+
+    #[tokio::test]
+    async fn retire_pushed_loads_after_eviction_keeps_placeholder_floored_poll_without_pushed_data()
+    {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let make_poll = |count, ranks: &[i32], running, window, unverified| {
+            let mut poll = polled_with_load(count, ranks, running, window, 1000);
+            poll.dp_rank_count_unverified = unverified;
+            poll
+        };
+
+        let w = reg_worker(&reg, "grpc://retire-placeholder-poll.invalid:50051", vllm);
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            make_poll(4, &[0, 1, 2, 3], 10, 48, false),
+            t0,
+            None,
+        );
+        let polled_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap.sample_for(&w).expect("complete 4/4 poll must publish");
+            assert_eq!(sample.load.source, LoadReportSource::Poll);
+            assert_eq!(sample.load.loads.len(), 4);
+            assert_eq!(sample.running_window, Some(192));
+            sample.publication
+        };
+
+        mon.apply_pushed_load(&w, 0, &masked_record(10, 48, None, None), t1);
+        mon.flush_pushed();
+        let push_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap.sample_for(&w).expect("1/4 push must publish");
+            assert!(sample.publication > polled_pub);
+            assert_eq!(sample.load.source, LoadReportSource::Events);
+            assert_eq!(sample.load.loads.len(), 1);
+            assert_eq!(sample.load.dp_rank_count, 4);
+            assert_eq!(sample.running_window, Some(192));
+            sample.publication
+        };
+
+        let mut placeholder_poll = make_poll(4, &[0, 1, 2, 3], 10, 48, false);
+        placeholder_poll.loads[3].is_placeholder = true;
+        let _ = publish_poll_under(&mon, &w, placeholder_poll, t2, None);
+        let placeholder_pub = {
+            let snap = mon.load_snapshot();
+            let sample = snap
+                .sample_for(&w)
+                .expect("placeholder-floored fallback poll must publish");
+            assert!(sample.publication > push_pub);
+            assert_eq!(sample.load.source, LoadReportSource::Poll);
+            assert_eq!(sample.load.loads.len(), 4);
+            assert_eq!(sample.load.dp_rank_count, 5);
+            assert!(sample.load.dp_rank_count_unverified);
+            assert_eq!(sample.running_window, Some(192));
+            sample.publication
+        };
+
+        w.set_status(WorkerStatus::NotReady);
+        mon.evict_worker_loads(&w);
+        w.set_status(WorkerStatus::Ready);
+        mon.flush_pending_evictions();
+        mon.retire_pushed_loads(&w);
+
+        let snap = mon.load_snapshot();
+        let kept = snap.sample_for(&w).expect(
+            "retiring after eviction must keep a placeholder-floored poll with no pushed rows",
+        );
+        assert_eq!(kept.publication, placeholder_pub);
+        assert_eq!(kept.load.loads.len(), 4);
+        assert_eq!(kept.load.dp_rank_count, 5);
+        assert_eq!(kept.running_window, Some(192));
+
+        let w_higher = reg_worker(
+            &reg,
+            "grpc://retire-placeholder-file-higher.invalid:50051",
+            vllm,
+        );
+        mon.apply_pushed_load(&w_higher, 0, &masked_record(10, 48, Some(6), None), t0);
+        mon.flush_pushed();
+        let mut higher_poll = polled_with_load(4, &[0, 1, 2, 3], 10, 48, 0);
+        higher_poll.loads[3].is_placeholder = true;
+        let _ = publish_poll_under(&mon, &w_higher, higher_poll, t1, None);
+        {
+            let snap = mon.load_snapshot();
+            let sample = snap
+                .sample_for(&w_higher)
+                .expect("file-floored placeholder poll must publish");
+            assert_eq!(sample.load.source, LoadReportSource::Poll);
+            assert_eq!(sample.load.loads.len(), 4);
+            assert_eq!(sample.load.dp_rank_count, 6);
+            assert!(sample.load.dp_rank_count_unverified);
+        }
+        w_higher.set_status(WorkerStatus::NotReady);
+        mon.evict_worker_loads(&w_higher);
+        w_higher.set_status(WorkerStatus::Ready);
+        mon.flush_pending_evictions();
+        mon.retire_pushed_loads(&w_higher);
+        assert!(
+            mon.load_snapshot().sample_for(&w_higher).is_none(),
+            "retiring after eviction must still withdraw when file width raised the count past the placeholder rule"
         );
     }
 }
