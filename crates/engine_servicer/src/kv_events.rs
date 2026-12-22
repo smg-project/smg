@@ -2736,6 +2736,9 @@ impl Relaying<'_> {
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
         lock(self.shared).lose_range(self.index, Some(self.source.rank), from, to);
+        if to >= from && (to - from).saturating_add(1) > GAP_CLEAR_THRESHOLD {
+            self.normalizer.clear_blocks(Some(self.source.rank));
+        }
     }
 }
 

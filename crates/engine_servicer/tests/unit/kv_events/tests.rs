@@ -10,7 +10,11 @@ use tokio::time::timeout;
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
-use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
+use crate::{
+    kv_state::CHUNK_BLOCKS,
+    kv_wire::{DropReason, WireBatch},
+    testing,
+};
 
 mod slow_subscriber;
 
@@ -5687,4 +5691,79 @@ async fn a_large_lost_gap_on_one_rank_clears_only_that_rank_and_emits_a_degraded
         ])
     );
     drop(held);
+}
+
+#[tokio::test]
+async fn a_large_lost_gap_clears_normalizer_suppressed_counts_before_post_gap_removal() {
+    let malformed_store = rmp_serde::to_vec_named(&serde_json::json!([2.0, [{
+        "type": "BlockStored",
+        "block_hashes": [42],
+        "parent_block_hash": null,
+        "token_ids": [1],
+        "block_size": 2,
+        "lora_id": null,
+        "medium": "GPU",
+    }], 0]))
+    .expect("encodes");
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, false).await;
+    lab.prime().await;
+    let before = lab.relay.wire_counts();
+    let mut stream = lab.subscribe(0).expect("live stream");
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    lab.publish(1, &store_payload(1.0, &[42], None)).await;
+    lab.publish(2, &malformed_store).await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 1);
+    assert_eq!(read(&mut stream).await.sequence_number, 2);
+    assert_eq!(
+        lab.relay.wire_counts().dropped(DropReason::UnalignedBlocks)
+            - before.dropped(DropReason::UnalignedBlocks),
+        1
+    );
+
+    lab.publish(1_028, &store_payload(1_028.0, &[42], None))
+        .await;
+    lab.publish(1_029, &remove_payload(&[42])).await;
+    wait_relayed(&lab.relay, 5).await;
+
+    let restored = read(&mut stream).await;
+    assert_eq!(restored.sequence_number, 1_028);
+    assert_eq!(stored_hashes(&restored), vec![(None, vec![42])]);
+
+    let removed = read(&mut stream).await;
+    assert_eq!(removed.sequence_number, 1_029);
+    let removed_hashes: Vec<Vec<i64>> = removed
+        .events
+        .iter()
+        .filter_map(|event| match &event.data {
+            Some(kv_cache_event::Data::Removed(removed)) => Some(removed.block_hashes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removed_hashes,
+        vec![vec![42]],
+        "post-clear removal must be forwarded, not dropped as suppressed_copy"
+    );
+    let after = lab.relay.wire_counts();
+    assert_eq!(
+        after.dropped(DropReason::SuppressedCopy) - before.dropped(DropReason::SuppressedCopy),
+        0
+    );
+    assert_eq!(after.forwarded_removed - before.forwarded_removed, 1);
+
+    let mut fresh = lab
+        .subscribe(0)
+        .expect("fresh snapshot after post-gap removal");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 1_029);
+    assert_eq!(
+        chunk
+            .snapshot
+            .as_ref()
+            .map(|c| (c.blocks, c.unknown_before)),
+        Some((0, 1_025))
+    );
+    assert!(stored_hashes(&chunk).is_empty());
 }
