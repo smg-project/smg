@@ -1393,7 +1393,7 @@ async fn write_pending_with_real_claims_restores_vacant_handoff_and_leaves_other
         None,
     )
     .unwrap();
-    assert_ne!(restored, 0);
+    assert_eq!(restored, older_id);
     let status = queue
         .get_status(key)
         .expect("vacant handoff restores pending ownership");
@@ -3075,5 +3075,129 @@ async fn claimed_removal_disposition_reflects_dispatched_kept_asker_when_blocker
         tokio::task::yield_now().await;
         assert!(queue.status_claims.live_removals.is_empty());
         assert!(queue.kept.get("one-key").is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vacant_or_terminal_handoff_preserves_claim_id_ordering_for_newer_retry() {
+    let key = Work::Other("first").key();
+
+    for (case, a_starts_first, d_fails) in [
+        ("vacant_a_processing", true, false),
+        ("vacant_a_pending", false, false),
+        ("terminal_failed_a_processing", true, true),
+        ("terminal_failed_a_pending", false, true),
+    ] {
+        let (a_tx, a_rx) = oneshot::channel();
+        let (c_tx, c_rx) = oneshot::channel();
+        let mut a_hold = Some(a_rx);
+        let initial_holds = if d_fails {
+            vec![("retry", c_rx)]
+        } else {
+            vec![("first", a_hold.take().unwrap()), ("retry", c_rx)]
+        };
+        let (host, mut started, mut failed) = RaceHost::new(initial_holds);
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+        let claim_a = queue
+            .claim_status_if_idle(&Work::Other("first"))
+            .expect("older registration A claims");
+        let id_a = claim_a.claim_id;
+        let _claim_b = queue
+            .claim_status_if_idle(&Work::Removal("b"))
+            .expect("unsubmitted removal B claims");
+        let claim_c = queue
+            .claim_status_if_idle(&Work::Other("retry"))
+            .expect("newer retry C claims");
+        let id_c = claim_c.claim_id;
+        assert!(
+            id_c > id_a,
+            "{case}: retry claim id must outrank older claim"
+        );
+
+        let d_job = if d_fails {
+            Work::Update("first")
+        } else {
+            Work::Update("d")
+        };
+        let claim_d = queue.claim_status_if_idle(&d_job).expect("D claims");
+        let id_d = claim_d.claim_id;
+        queue.submit_with_claim(d_job, claim_d).await.unwrap();
+        if d_fails {
+            assert_eq!(next(&mut started).await, "first");
+            assert_eq!(next(&mut failed).await, "first");
+            let st = queue.get_status(key).expect("D leaves terminal failed");
+            assert_eq!(
+                (st.job_type.as_str(), st.status.as_str()),
+                ("Update", "failed")
+            );
+            assert_eq!(queue.status_claims.slots.get(key).map(|s| s.0), Some(id_d));
+            host.holds
+                .lock()
+                .unwrap()
+                .insert("first", a_hold.take().unwrap());
+        } else {
+            assert_eq!(next(&mut started).await, "d");
+            wait_status_cleared(&queue, key).await;
+            assert!(queue.status_claims.slots.get(key).is_none());
+        }
+
+        queue
+            .submit_with_claim(Work::Other("first"), claim_a)
+            .await
+            .unwrap();
+        if a_starts_first {
+            assert_eq!(next(&mut started).await, "first");
+        }
+        let a_id_at_handoff = queue.status_claims.slots.get(key).map(|s| s.0);
+
+        queue
+            .submit_with_claim(Work::Other("retry"), claim_c)
+            .await
+            .unwrap();
+        let slot_after_c = queue.status_claims.slots.get(key).map(|s| (s.0, s.1.len()));
+
+        if a_starts_first {
+            assert_eq!(next(&mut started).await, "retry");
+        } else {
+            let mut seen = [next(&mut started).await, next(&mut started).await];
+            seen.sort_unstable();
+            assert_eq!(seen, ["first", "retry"]);
+        }
+
+        a_tx.send(()).unwrap();
+        assert_eq!(next(&mut failed).await, "first");
+
+        let status = queue
+            .get_status(key)
+            .expect("retry C must keep visible status after older A fails");
+        assert_eq!(
+            (status.job_type.as_str(), status.status.as_str()),
+            ("Other", "processing"),
+            "{case}: older A failing must not overwrite newer retry C"
+        );
+        assert!(
+            queue.claim_status_if_idle(&Work::Other("third")).is_none(),
+            "{case}: third registration must be rejected while retry C runs"
+        );
+        assert_eq!(
+            a_id_at_handoff,
+            Some(id_a),
+            "{case}: vacant/terminal handoff must keep A's original claim id"
+        );
+        assert_eq!(
+            slot_after_c,
+            Some((id_c, 1)),
+            "{case}: newer retry C must promote over older A"
+        );
+        assert_eq!(
+            queue.status_claims.slots.get(key).map(|s| (s.0, s.1.len())),
+            Some((id_c, 0)),
+            "{case}: A's failure must drain only its own displaced record"
+        );
+
+        c_tx.send(()).unwrap();
+        wait_status_cleared(&queue, key).await;
+        assert!(queue.status_claims.slots.get(key).is_none());
     }
 }

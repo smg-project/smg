@@ -1121,6 +1121,14 @@ impl<H: JobHost> JobQueue<H> {
         };
         let (id, mut e) = match (claim_id, entry) {
             (Some(id), Entry::Occupied(e)) if is_in_flight(e.get()) => (id, e),
+            (Some(id), entry) if id != 0 => {
+                let _guard = entry.insert(JobStatus::pending(job_type, url));
+                if let Some(c) = claims {
+                    c.slots.insert(url.to_string(), (id, Vec::new()));
+                }
+                drop(_guard);
+                return Some((id, live));
+            }
             (_, entry) => return Some((Self::stamp(entry, claims, job_type, false), live)),
         };
         let Some(c) = claims else {
