@@ -904,3 +904,190 @@ bindings:
         "expected at least one draw on 128-block depth"
     );
 }
+
+fn loaded(
+    position: u32,
+    in_flight: u32,
+    overlap_blocks: u32,
+    running: u32,
+    queued: u32,
+    waiting_uncached_tokens: u32,
+) -> Held {
+    let (row, held) = candidate(position, in_flight, overlap_blocks);
+    (
+        Candidate {
+            load: Some(LoadRow {
+                running,
+                queued,
+                queue_complete: true,
+                waiting_uncached_tokens,
+                live_rate: 1_000,
+                ..LoadRow::default()
+            }),
+            ..row
+        },
+        held,
+    )
+}
+
+#[test]
+fn per_worker_kv_pressure_spills_only_over_pressured_workers() {
+    let kv = KvPressureParams {
+        ceiling: Some(0.82),
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let params = PrefixAffinityParams::default();
+    let gated = PrefixAffinity::new(&params, Gates::of(Some(&params), Some(&kv), Some(16)));
+    let ceiling_pool = [
+        reporting(0, 0, 0, 900),
+        reporting(1, 0, 8, 300),
+        reporting(2, 0, 0, 300),
+    ];
+    assert_eq!(scores(&gated, &facts(16), &ceiling_pool), [0.0, 1.0, 0.5]);
+
+    let hot_holder_with_cool_runner = [
+        reporting(0, 0, 8, 900),
+        reporting(1, 0, 4, 300),
+        reporting(2, 0, 0, 300),
+    ];
+    assert_eq!(
+        scores(&gated, &facts(16), &hot_holder_with_cool_runner),
+        [0.0, 1.0, 0.5]
+    );
+
+    let spread_only = KvPressureParams {
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let by_spread = PrefixAffinity::new(
+        &params,
+        Gates::of(Some(&params), Some(&spread_only), Some(16)),
+    );
+    let spread_pool = [
+        reporting(0, 0, 0, 700),
+        reporting(1, 0, 8, 300),
+        reporting(2, 0, 0, 300),
+    ];
+    assert_eq!(
+        scores(&by_spread, &facts(16), &spread_pool),
+        [0.0, 1.0, 0.5]
+    );
+}
+
+#[test]
+fn multi_gw_reported_concurrency_and_queue_work_spill_without_idle_peer_restriction() {
+    let stage = affinity(None).with_backend_queue(true);
+    let req = facts(16);
+
+    let heavy_concurrency = [
+        loaded(0, 0, 8, 16, 4, 1_024),
+        loaded(1, 0, 0, 2, 0, 0),
+        loaded(2, 0, 0, 2, 0, 0),
+        loaded(3, 0, 0, 2, 0, 0),
+    ];
+    assert_eq!(
+        scores(&stage, &req, &heavy_concurrency),
+        [0.0, 0.5, 0.5, 0.5]
+    );
+
+    let non_idle_peer_and_local_in_flight =
+        [loaded(0, 1, 8, 2, 2, 8_192), loaded(1, 0, 0, 2, 0, 0)];
+    assert_eq!(
+        scores(&stage, &req, &non_idle_peer_and_local_in_flight),
+        [0.0, 0.5]
+    );
+
+    let long_hashes = [1u64; 256];
+    let long_req = RequestFacts {
+        block_hashes: &long_hashes,
+        prompt_tokens: 256 * 16,
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let within_recompute = [loaded(0, 1, 256, 2, 1, 3_000), loaded(1, 0, 0, 2, 0, 0)];
+    assert_eq!(scores(&stage, &long_req, &within_recompute), [1.0, 0.5]);
+
+    let past_recompute = [loaded(0, 1, 256, 2, 2, 5_000), loaded(1, 0, 0, 2, 0, 0)];
+    assert_eq!(scores(&stage, &long_req, &past_recompute), [0.0, 0.5]);
+}
+
+#[test]
+fn balanced_multi_gw_load_preserves_prefix_affinity() {
+    let stage = affinity(None).with_backend_queue(true);
+    let req = facts(16);
+
+    let balanced_running = [
+        loaded(0, 10, 8, 10, 0, 0),
+        loaded(1, 0, 0, 10, 0, 0),
+        loaded(2, 0, 0, 10, 0, 0),
+    ];
+    assert_eq!(scores(&stage, &req, &balanced_running), [1.0, 0.5, 0.5]);
+
+    let equal_queues = [loaded(0, 1, 8, 4, 2, 8_192), loaded(1, 0, 0, 4, 2, 8_192)];
+    assert_eq!(scores(&stage, &req, &equal_queues), [1.0, 0.5]);
+
+    let mild_skew = [loaded(0, 0, 8, 2, 0, 0), loaded(1, 0, 0, 0, 0, 0)];
+    assert_eq!(scores(&stage, &req, &mild_skew), [1.0, 0.5]);
+}
+
+#[test]
+fn drawn_tree_and_decayed_passes_apply_per_worker_kv_and_multi_gw_spill() {
+    let kv = KvPressureParams {
+        ceiling: Some(0.82),
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let params = PrefixAffinityParams::default();
+    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), Some(&kv), Some(16)))
+        .with_backend_queue(true);
+    let req = facts(16);
+
+    // Drawn non-tree pass: rows 0..2 were drawn, row 2 (holder) joined after draw.
+    let drawn_pool = [
+        loaded(0, 0, 0, 2, 0, 0),
+        loaded(1, 0, 0, 2, 0, 0),
+        loaded(2, 0, 8, 16, 4, 8_192),
+    ];
+    let drawn_rows = rows(&drawn_pool);
+    let holders = [holder(2, 8)];
+    let drawn = AffinityRows {
+        mean_in_flight: Some(0.0),
+        drawn_count: 2,
+        ..named(&holders, &[], false)
+    };
+    assert_eq!(
+        scores_named(&stage, &req, &drawn_rows, drawn),
+        [0.5, 0.5, 0.0]
+    );
+
+    // Tree pass: hot holder 0 spills by KV ceiling while cool holder 1 keeps affinity.
+    let tree_pool = [
+        reporting(0, 0, 0, 900),
+        reporting(1, 0, 0, 300),
+        reporting(2, 0, 0, 300),
+    ];
+    let tree_rows = rows(&tree_pool);
+    let tree_holders = [holder(0, 0), holder(1, 0)];
+    assert_eq!(
+        scores_named(&stage, &req, &tree_rows, in_tree(&tree_holders, 128, 256)),
+        [0.0, 1.0, 0.5]
+    );
+
+    // Decayed pass: hot worker 0 spills by KV while cool holder 1 keeps affinity.
+    let decay_params = PrefixAffinityParams {
+        decay: Some(1.0),
+        ..PrefixAffinityParams::default()
+    };
+    let decayed_stage = PrefixAffinity::tempered(
+        &decay_params,
+        Gates::of(Some(&decay_params), Some(&kv), Some(16)),
+    )
+    .with_backend_queue(true);
+    let decay_pool = [
+        reporting(0, 0, 8, 900),
+        reporting(1, 0, 4, 300),
+        reporting(2, 0, 0, 300),
+    ];
+    assert_eq!(scores(&decayed_stage, &req, &decay_pool), [0.0, 1.0, 0.5]);
+}

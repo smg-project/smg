@@ -149,7 +149,7 @@ Each request sent starts the `accounting_ttl_ms` time again.
 | `spread` | 1 | The gap in KV usage between the fullest worker and the emptiest. |
 | `ceiling` | 1 | The KV usage of the fullest worker. |
 
-Past either limit, `prefix-affinity` and `warmup-slice` stop preferring any worker, and load decides.
+A worker past either limit spills to load under `prefix-affinity` and is skipped by `warmup-slice`, while healthy workers keep prefix affinity.
 A limit at 1 or above is off, so the stage written with no settings leaves both off.
 A profile has one pair of limits: two `kv-pressure` entries in one profile must write the same limits, or the spec is refused.
 

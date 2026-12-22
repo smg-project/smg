@@ -1302,12 +1302,12 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
         (
             "existing local-count decision",
             [Some(long_queue), Some(idle)],
-            0,
+            1,
         ),
         (
             "queue-free peer still running",
             [Some(long_queue), Some(queue_free_but_running)],
-            0,
+            1,
         ),
         ("external queue", [Some(long_queue), Some(idle)], 1),
     ] {

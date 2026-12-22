@@ -141,16 +141,15 @@ impl Gates {
         self.kv_spread < 1.0 || self.kv_ceiling < 1.0
     }
 
-    /// Read from the active share of the rows that report; a pool without a report is never under
-    /// pressure.
-    fn kv_imbalanced(
+    /// Minimum reported active KV when any row crosses `kv_ceiling` or `kv_spread`.
+    fn kv_min(
         &self,
         candidates: &[Candidate],
         kept: &[u32],
         load: impl Fn(&Candidate) -> Option<&LoadRow>,
-    ) -> bool {
+    ) -> Option<f32> {
         if !self.kv_configured() {
-            return false;
+            return None;
         }
         let mut bounds: Option<(f32, f32)> = None;
         for &i in kept {
@@ -160,10 +159,16 @@ impl Gates {
             let usage = load.active_kv();
             bounds = Some(bounds.map_or((usage, usage), |(lo, hi)| (lo.min(usage), hi.max(usage))));
         }
-        let Some((lo, hi)) = bounds else {
-            return false;
-        };
-        hi > self.kv_ceiling || hi - lo > self.kv_spread
+        let (lo, hi) = bounds?;
+        (hi > self.kv_ceiling || hi - lo > self.kv_spread).then_some(lo)
+    }
+
+    #[inline(always)]
+    fn kv_over(&self, load: Option<&LoadRow>, min_kv: Option<f32>) -> bool {
+        min_kv.zip(load).is_some_and(|(lo, r)| {
+            let u = r.active_kv();
+            u > self.kv_ceiling || u - lo > self.kv_spread
+        })
     }
 
     /// The swing is two standard deviations of a Poisson count, rounded up.
@@ -286,6 +291,7 @@ struct Pass<'a> {
     best: u32,
     request_blocks: u32,
     draw: Draw,
+    min_kv: Option<f32>,
 }
 
 impl Pass<'_> {
@@ -297,7 +303,7 @@ impl Pass<'_> {
         let mut tied = 0usize;
         for (slot, &i) in self.kept.iter().enumerate() {
             let c = &self.candidates[i as usize];
-            let held = self.facts.in_flight(c);
+            let held = effective_requests(self.facts, c);
             if !wanted(i, c, held) {
                 continue;
             }
@@ -330,32 +336,107 @@ fn spill_mean(
     drawn.unwrap_or_else(|| mean_in_flight(facts, candidates, kept))
 }
 
+#[inline(always)]
+fn effective_requests(facts: &RequestFacts<'_>, c: &Candidate) -> u32 {
+    let l = facts.in_flight(c);
+    c.load
+        .as_ref()
+        .filter(|r| r.queue_complete)
+        .map_or(l, |r| l.max(r.running.saturating_add(r.queued)))
+}
+
+type Rows<'a> = (&'a RequestFacts<'a>, &'a [Candidate], &'a [u32]);
+
 #[derive(Clone, Copy, Default)]
 struct QueueGate {
-    idle_peer: bool,
-    max: u32,
+    sum: u64,
+    count: u32,
+    baseline: u32,
+    min_backlog: u32,
+    min_kv: Option<f32>,
 }
 
 impl QueueGate {
-    fn observe(&mut self, local: u32, load: Option<&LoadRow>) {
-        if local == 0 {
-            if let Some(load) = load {
-                self.idle_peer |= load.queue_idle();
-                self.max = self.max.max(load.complete_queue_tokens().unwrap_or(0));
+    const FLOOR: u32 = DEFAULT_MEAN_PREFILL_TOKENS;
+
+    #[inline(always)]
+    fn of(
+        gates: &Gates,
+        (facts, cs, kept): Rows<'_>,
+        drawn: u16,
+        backend: bool,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) -> Self {
+        let n = match usize::from(drawn) {
+            0 => kept.len(),
+            n => n.min(kept.len()),
+        };
+        let mut g = Self {
+            baseline: n as u32,
+            min_backlog: u32::MAX,
+            min_kv: gates.kv_min(cs, kept, &load),
+            ..Self::default()
+        };
+        if backend {
+            for &i in &kept[..n] {
+                let c = &cs[i as usize];
+                if let Some(r) = load(c).filter(|r| r.queue_complete) {
+                    g.record(facts.in_flight(c), r);
+                }
             }
         }
+        g
     }
 
-    fn over<'a>(self, local: u32, load: impl FnOnce() -> Option<&'a LoadRow>, held: f32) -> bool {
-        local == 0
-            && self.idle_peer
-            && load()
-                .and_then(LoadRow::complete_queue_tokens)
-                .is_some_and(|queue| queue as f32 > held.max(DEFAULT_MEAN_PREFILL_TOKENS as f32))
+    #[inline(always)]
+    fn balanced(&self) -> bool {
+        self.count == 0 && self.min_kv.is_none()
     }
 
-    fn balanced(self) -> bool {
-        !self.idle_peer || self.max <= DEFAULT_MEAN_PREFILL_TOKENS
+    #[inline(never)]
+    fn record(&mut self, local: u32, r: &LoadRow) {
+        let rep = r.running.saturating_add(r.queued);
+        let extra = local.saturating_sub(rep).saturating_mul(Self::FLOOR);
+        self.sum += u64::from(local.max(rep));
+        self.count += 1;
+        let backlog = r.waiting_uncached_tokens.saturating_add(extra);
+        self.min_backlog = self.min_backlog.min(backlog);
+    }
+
+    #[inline(always)]
+    fn over_count(
+        &self,
+        gates: &Gates,
+        (local, avg): (u32, f32),
+        load: Option<&LoadRow>,
+        m: f32,
+    ) -> bool {
+        if let Some(r) = load.filter(|r| self.count > 0 && r.queue_complete) {
+            let eff = local.max(r.running.saturating_add(r.queued)) as f32;
+            return gates.over(eff, self.sum as f32 / self.count as f32, m)
+                || (self.count < self.baseline && gates.over(local as f32, avg, m));
+        }
+        gates.over(local as f32, avg, m)
+    }
+
+    #[inline(always)]
+    fn blocked(&self, gates: &Gates, load: Option<&LoadRow>, held: Option<f32>) -> bool {
+        gates.kv_over(load, self.min_kv)
+            || self.count > 0
+                && held
+                    .zip(load.and_then(LoadRow::complete_queue_tokens))
+                    .is_some_and(|(h, q)| {
+                        q.saturating_sub(self.min_backlog) as f32 > h.max(Self::FLOOR as f32)
+                    })
+    }
+
+    #[inline(always)]
+    fn mean_or(&self, avg: f32) -> f32 {
+        if self.count > 0 && self.count >= self.baseline {
+            self.sum as f32 / self.count as f32
+        } else {
+            avg
+        }
     }
 }
 
@@ -534,6 +615,15 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         index.max(predicted)
     }
 
+    #[inline(always)]
+    fn match_row(&self, rl: Option<&LoadRow>, kv: Option<f32>, h: AffinityFacts, w: Whole) -> u32 {
+        if self.gates.kv_over(rl, kv) {
+            0
+        } else {
+            self.matched(h, w)
+        }
+    }
+
     /// Each row's match rides the row's slot, bit for bit, to the pass that scores; returns the
     /// band and the count of rows written the ceiling.
     #[expect(
@@ -554,7 +644,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
         let whole = self.gates.whole(facts);
         let (mut in_flight, mut most) = (0u64, 0u32);
-        let mut queue = QueueGate::default();
+        let r = (facts, candidates, kept);
+        let mut queue = QueueGate::of(&self.gates, r, 0, false, &load);
         let mut count = |row: u32| {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
@@ -569,17 +660,19 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             }
         } else {
             let mut entry = reads();
+            let reads_load = self.backend_queue || queue.min_kv.is_some();
             for (o, &i) in out.iter_mut().zip(kept) {
-                let matched = self.matched(entry(i), whole);
+                let c = &candidates[i as usize];
+                let rl = reads_load.then(|| load(c)).flatten();
+                let matched = self.match_row(rl, queue.min_kv, entry(i), whole);
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
                 if TEMPERED && matched > 0 {
                     low = low.min(matched);
                 }
                 count(i);
-                if self.backend_queue {
-                    let candidate = &candidates[i as usize];
-                    queue.observe(facts.in_flight(candidate), load(candidate));
+                if let Some(row) = rl.filter(|row| self.backend_queue && row.queue_complete) {
+                    queue.record(facts.in_flight(c), row);
                 }
             }
         }
@@ -594,14 +687,17 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             }
         });
         let held = if self.priced(facts) {
-            self.judge(best, avg);
+            self.judge(best, queue.mean_or(avg));
             self.gates.tokens_of(best, facts)
         } else {
             0.0
         };
+        if !queue.balanced() {
+            return self.score_loaded::<true>(r, out, (best, avg, held, None), queue, load);
+        }
         // A held prefix only widens the margin: where the most loaded row is not over the gate at
         // no held prefix, no row is over it at any.
-        if !self.gates.over(most as f32, avg, 0.0) && (best == 0 || queue.balanced()) {
+        if !self.gates.over(most as f32, avg, 0.0) {
             return (TieBand(0.0), under_gate(out, best, self.proportional));
         }
         let mut ceilings = 0u32;
@@ -629,13 +725,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             // Where the deepest match is above zero, the pass above wrote
             // this row's match into its slot.
             let matched = if best > 0 { o.to_bits() } else { 0 };
-            if matched > 0
-                && (matched == best || self.proportional)
-                && queue.over(in_flight, || load(c), self.queue_price(matched, facts))
-            {
-                *o = 0.0;
-                continue;
-            }
             *o = if best > 0 && matched == best && !self.gates.over(local, avg, held) {
                 ceilings += 1;
                 1.0
@@ -660,6 +749,52 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     }
 
     #[inline(never)]
+    fn score_loaded<const FRONT: bool>(
+        &self,
+        (facts, cs, kept): Rows<'_>,
+        out: &mut [f32],
+        (best, avg, held, tree_qp): (u32, f32, f32, Option<f32>),
+        queue: QueueGate,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) -> (TieBand, u32) {
+        let (priced, prop) = (self.priced(facts), self.proportional && tree_qp.is_none());
+        let mut ceilings = 0u32;
+        for (o, &i) in out.iter_mut().zip(kept) {
+            let (c, m) = (&cs[i as usize], if best > 0 { o.to_bits() } else { 0 });
+            let (inf, rl, top) = (facts.in_flight(c), load(c), best > 0 && m == best);
+            let qh = (m > 0 && (top || prop))
+                .then(|| tree_qp.unwrap_or_else(|| self.queue_price(m, facts)));
+            let over = |p| queue.over_count(&self.gates, (inf, avg), rl, p);
+            if queue.blocked(&self.gates, rl, qh) {
+                *o = 0.0;
+                continue;
+            }
+            let own = top && !over(held);
+            if FRONT || priced {
+                ceilings += u32::from(own);
+            }
+            *o = if own {
+                1.0
+            } else if prop && m > 0 && m < best {
+                let rh = [0.0, self.gates.tokens_of(m, facts)][usize::from(priced)];
+                if over(rh) {
+                    0.0
+                } else {
+                    runner_up_score(m, best)
+                }
+            } else if !over(0.0) {
+                0.5
+            } else {
+                0.0
+            };
+        }
+        if priced && ceilings == 0 {
+            self.unjudge();
+        }
+        (TieBand(0.0), ceilings)
+    }
+
+    #[inline(never)]
     fn rank_drawn<const FRONT: bool>(
         &self,
         facts: &RequestFacts<'_>,
@@ -669,12 +804,16 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
+        let r = (facts, candidates, kept);
+        let b = self.backend_queue && !named.holders.is_empty();
+        let queue = QueueGate::of(&self.gates, r, named.drawn_count, b, &load);
         let whole = self.gates.whole(facts);
         let mut best = 0;
         let mut low = u32::MAX;
         if !named.holders.is_empty() {
             for (o, &i) in out.iter_mut().zip(kept) {
-                let matched = self.matched(named.entry(i), whole);
+                let rl = queue.min_kv.and_then(|_| load(&candidates[i as usize]));
+                let matched = self.match_row(rl, queue.min_kv, named.entry(i), whole);
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
                 if TEMPERED && matched > 0 {
@@ -687,17 +826,15 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         }
         let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
         let held = if self.priced(facts) {
-            self.judge(best, avg);
+            self.judge(best, queue.mean_or(avg));
             self.gates.tokens_of(best, facts)
         } else {
             0.0
         };
+        if !queue.balanced() {
+            return self.score_loaded::<FRONT>(r, out, (best, avg, held, None), queue, load);
+        }
         let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
-        let queue = QueueGate {
-            idle_peer: self.backend_queue && named.drawn_idle_peer,
-            ..QueueGate::default()
-        };
-        let queue_price = self.queue_price(best, facts);
         let mut ceilings = 0u32;
         if !self.proportional {
             for (o, &i) in out.iter_mut().zip(kept) {
@@ -705,10 +842,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 let in_flight = facts.in_flight(candidate);
                 let local = in_flight as f32;
                 let deepest = (best > 0) & (o.to_bits() == best);
-                if deepest && queue.over(in_flight, || load(candidate), queue_price) {
-                    *o = 0.0;
-                    continue;
-                }
                 let own = deepest & !holder.over(local);
                 if FRONT {
                     ceilings += u32::from(own);
@@ -726,16 +859,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let local = in_flight as f32;
             let matched = if best > 0 { o.to_bits() } else { 0 };
             let deepest = best > 0 && matched == best;
-            if matched > 0
-                && queue.over(
-                    in_flight,
-                    || load(candidate),
-                    self.queue_price(matched, facts),
-                )
-            {
-                *o = 0.0;
-                continue;
-            }
             let own = deepest && !holder.over(local);
             if FRONT {
                 ceilings += u32::from(own);
@@ -790,48 +913,36 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
-        let mut queue = QueueGate {
-            idle_peer: self.backend_queue && named.drawn_idle_peer,
-            ..QueueGate::default()
-        };
-        let avg = named.mean_in_flight.unwrap_or_else(|| {
-            if units == 0 {
-                return mean_in_flight(facts, candidates, kept);
-            }
-            let mut sum = 0u64;
-            for &i in kept {
-                let candidate = &candidates[i as usize];
-                let local = facts.in_flight(candidate);
-                sum += u64::from(local);
-                if self.backend_queue {
-                    queue.observe(local, load(candidate));
-                }
-            }
-            sum as f32 / kept.len().max(1) as f32
-        });
+        let (r, b) = ((facts, candidates, kept), self.backend_queue && units > 0);
+        let queue = QueueGate::of(&self.gates, r, named.drawn_count, b, &load);
+        let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
         let queue_price = if facts.phase == Phase::Decode {
             0.0
         } else {
             price
         };
         let held = if self.priced(facts) {
-            self.judge(units, avg);
+            self.judge(units, queue.mean_or(avg));
             price
         } else {
             0.0
         };
-        let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
         let (drawn, mut walk) = (named.drawn(), named.walk());
+        if !queue.balanced() {
+            for (o, &i) in out.iter_mut().zip(kept) {
+                let holds = units > 0 && if drawn { named.names(i) } else { walk.names(i) };
+                *o = f32::from_bits(if holds { units } else { 0 });
+            }
+            let s = (units, avg, held, Some(queue_price));
+            return self.score_loaded::<FRONT>(r, out, s, queue, load);
+        }
+        let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let in_flight = facts.in_flight(candidate);
             let local = in_flight as f32;
             let holds = units > 0 && if drawn { named.names(i) } else { walk.names(i) };
-            if holds && queue.over(in_flight, || load(candidate), queue_price) {
-                *o = 0.0;
-                continue;
-            }
             let own = holds & !holder.over(local);
             if FRONT {
                 ceilings += u32::from(own);
@@ -861,15 +972,21 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let whole = self.gates.whole(facts);
         let mut least: Option<u32> = None;
         let drawn = facts.named_alone().filter(|named| named.drawn());
-        let mut queue = QueueGate {
-            idle_peer: self.backend_queue && drawn.is_some_and(|named| named.drawn_idle_peer),
-            ..QueueGate::default()
-        };
-        for (o, &i) in out.iter_mut().zip(kept) {
+        let (r, dc) = (
+            (facts, candidates, kept),
+            drawn.map_or(0, |n| n.drawn_count),
+        );
+        let mut queue = QueueGate::of(&self.gates, r, dc, false, &load);
+        for (slot, (o, &i)) in out.iter_mut().zip(kept).enumerate() {
             let candidate = &candidates[i as usize];
             let report = load(candidate);
-            if self.backend_queue && drawn.is_none() {
-                queue.observe(facts.in_flight(candidate), report);
+            let ok = self.backend_queue && slot < queue.baseline as usize;
+            if let Some(r) = report.filter(|r| ok && r.queue_complete) {
+                queue.record(facts.in_flight(candidate), r);
+            }
+            if self.gates.kv_over(report, queue.min_kv) {
+                *o = f32::from_bits(0);
+                continue;
             }
             let (matched, floors, spared) = match tree {
                 Some((named, (units, _))) if named.names(i) => (units, units > 0, false),
@@ -947,8 +1064,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let (mut ceilings, mut deepest) = (0u32, 0u32);
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
-            let in_flight = facts.in_flight(candidate);
-            let count = in_flight as f32;
+            let (in_flight, report) = (facts.in_flight(candidate), load(candidate));
             let slot = o.to_bits();
             let matched = slot & !SPARED;
             let stands = if slot > 0 {
@@ -967,14 +1083,13 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 Some((_, (_, price))) => price,
                 None => self.queue_price(matched, facts),
             };
-            if slot > 0
-                && (leads || self.proportional)
-                && queue.over(in_flight, || load(candidate), queue_price)
-            {
+            let qh = (slot > 0 && (leads || self.proportional)).then_some(queue_price);
+            if queue.blocked(&self.gates, report, qh) {
                 *o = 0.0;
                 continue;
             }
-            *o = if leads && !self.gates.over(count, avg, held) {
+            let over = |m| queue.over_count(&self.gates, (in_flight, avg), report, m);
+            *o = if leads && !over(held) {
                 ceilings += 1;
                 1.0
             } else if self.proportional && slot > 0 && stands > 0.0 && stands < lead {
@@ -983,12 +1098,12 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                     Some((_, (_, price))) => price,
                     None => self.gates.tokens_of(matched, facts),
                 };
-                if self.gates.over(count, avg, runner_held) {
+                if over(runner_held) {
                     0.0
                 } else {
                     clamp_runner_up(0.5 + 0.5 * (stands / lead))
                 }
-            } else if !self.gates.over(count, avg, 0.0) {
+            } else if !over(0.0) {
                 0.5
             } else {
                 0.0
@@ -998,7 +1113,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             }
         }
         if priced {
-            self.judge(deepest, avg);
+            self.judge(deepest, queue.mean_or(avg));
+            if ceilings == 0 {
+                self.unjudge();
+            }
         }
         (TieBand(0.0), ceilings)
     }
@@ -1059,10 +1177,6 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
-        if self.gates.kv_imbalanced(candidates, kept, load) {
-            self.unjudge();
-            return (neutral(out), ScoreFront::Unsaid);
-        }
         let (band, ceilings) = if self.decays() {
             self.rank_decayed(facts, candidates, kept, out, load)
         } else {
@@ -1148,7 +1262,11 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
             && judged.is_some_and(|(best, mean)| {
                 best == depth
                     && candidates.get(row as usize).is_some_and(|candidate| {
-                        let load = facts.in_flight(candidate) as f32;
+                        let load = if self.backend_queue {
+                            effective_requests(facts, candidate)
+                        } else {
+                            facts.in_flight(candidate)
+                        } as f32;
                         self.gates.over(load, mean, 0.0) && !self.gates.over(load, mean, price)
                     })
             });
@@ -1211,10 +1329,6 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         if let Some(named) = facts.named_alone() {
             return self.front_named(facts, candidates, asked, out, named, load);
         }
-        if self.gates.kv_imbalanced(candidates, asked, load) {
-            self.unjudge();
-            return (neutral(out), ScoreFront::Alike);
-        }
         let column = facts.affinity;
         let (band, ceilings) = if self.decays() {
             self.rank_decayed(facts, candidates, asked, out, load)
@@ -1248,10 +1362,6 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
-        if self.gates.kv_imbalanced(candidates, kept, load) {
-            self.unjudge();
-            return neutral(out);
-        }
         if self.decays() {
             return self.rank_decayed(facts, candidates, kept, out, load).0;
         }
@@ -1433,6 +1543,7 @@ impl WarmupSlice {
             best,
             request_blocks,
             draw: Draw::new(facts.seed ^ 0x77a7_2d5e_6f1c_3b09),
+            min_kv: self.gates.kv_min(candidates, kept, |c| c.load.as_ref()),
         };
         let slot = if thin_overlap {
             self.slice::<DRAWN>(&mut pass)
@@ -1514,7 +1625,11 @@ impl WarmupSlice {
         let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
         let (mut min_load, mut pick, mut tied) = (u32::MAX, None, 0usize);
         for (slot, &i) in pass.kept.iter().enumerate() {
-            let load = pass.facts.in_flight(&pass.candidates[i as usize]);
+            let c = &pass.candidates[i as usize];
+            if pass.min_kv.is_some() && self.gates.kv_over(c.load.as_ref(), pass.min_kv) {
+                continue;
+            }
+            let load = effective_requests(pass.facts, c);
             if load < min_load {
                 (min_load, pick, tied) = (load, warming(i).then_some(slot), 0);
             } else if load == min_load && warming(i) {
@@ -1545,6 +1660,7 @@ impl WarmupSlice {
             warm,
             best,
             request_blocks,
+            min_kv,
             ..
         } = *pass;
         let shallow = best as f32 / request_blocks as f32 <= DIVERT_SHALLOW_SHARE;
@@ -1564,7 +1680,7 @@ impl WarmupSlice {
             let mut reads = feed.reads();
             kept.iter()
                 .filter(|&&i| feed.read::<DRAWN>(&mut reads, i).overlap_blocks == best)
-                .map(|&i| facts.in_flight(&candidates[i as usize]))
+                .map(|&i| effective_requests(facts, &candidates[i as usize]))
                 .min()
         };
         // Eligibility and the window's reservation under one lock: two decisions due together
@@ -1574,6 +1690,7 @@ impl WarmupSlice {
             let (mut warming, mut held) = (self.warming::<DRAWN>(warm, feed), feed.reads());
             let slot = pass.least_loaded(|i, c, load| {
                 warming(i)
+                    && !self.gates.kv_over(c.load.as_ref(), min_kv)
                     && !(load > 0 && until.get(&c.id).is_some_and(|&t| now < t))
                     && !(holder_load.is_some_and(|h| load >= h)
                         && feed.read::<DRAWN>(&mut held, i).overlap_blocks != best)
@@ -1703,13 +1820,13 @@ impl ReadsLoad for WarmupSlice {
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        _load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         // The classic policy warms only on its cache events, and the index's blocks would make a
         // request without token ids a miss on every row.
         let no_ids = facts.hash_kind == HashKind::Text
             || (facts.prompt_size() == 0 && facts.block_hashes.is_empty());
-        if self.share <= 0.0 || no_ids || self.gates.kv_imbalanced(candidates, kept, load) {
+        if self.share <= 0.0 || no_ids {
             return neutral(out);
         }
         if let Some(named) = facts.named_alone() {

@@ -1,0 +1,107 @@
+shows: Under cache_aware with kv-pressure, an over-pressured or heavily queued holder spills to a lighter non-idle peer while a healthy holder keeps prefix affinity.
+
+not_under:
+  - file: not-under-no-kv-pressure.yaml
+    why: Without kv-pressure limits, worker a keeps gamma-kv-spill at 0.90 KV usage instead of spilling to c.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--context-length, "49152", --engine, realistic]
+  - name: c
+    wire: grpc
+    args: [--context-length, "32768", --engine, realistic]
+
+script:
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  # Prime `a` with two disjoint 10-block prompts (gamma and alpha) and `b` with beta.
+  - send:
+      as: warm-a-gamma
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &gamma "hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
+  - send:
+      as: warm-a-alpha
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &alpha "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 20 }
+  - send:
+      as: warm-b-beta
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &beta "w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 10 }
+  # Phase 1: `a` crosses KV ceiling (0.90 > 0.82), while `b` stays healthy (0.30)
+  # with higher load than `c` (running 3 vs 1). Barrier: 3 - 6/192 = 2.96875.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.90 } }
+  - state_load: { worker: b, load: { num_running_reqs: 3, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.30 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.20 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 3, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 1, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.96875
+  - send:
+      as: gamma-kv-spill
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *gamma }] }
+  - send:
+      as: beta-kv-keep
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *beta }] }
+  # Phase 2: KV is cool everywhere (0.20), `a` reports heavy waiting tokens (32000),
+  # `c` is non-idle (running 2) with zero queue, and `b` is non-queued (running 4).
+  # Barrier: 3 - 12/192 = 2.9375.
+  - state_load: { worker: a, load: { num_running_reqs: 6, num_waiting_reqs: 4, num_waiting_uncached_tokens: 32000, token_usage: 0.20 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.20 } }
+  - state_load: { worker: c, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.20 } }
+  - until:
+      report_read: { worker: a, running: 6, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 4, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 2, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.9375
+  - send:
+      as: alpha-queue-spill
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *alpha }] }
+  - send:
+      as: beta-balanced-keep
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *beta }] }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1, c: 1 } }
+  - answers: { of: warm-a-gamma, status: 200, worker: { a: 1 } }
+  - answers: { of: warm-a-alpha, status: 200, worker: { a: 1 } }
+  - answers: { of: warm-b-beta, status: 200, worker: { b: 1 } }
+  # Hot `a` spills gamma to `c`, while healthy `b` keeps beta despite `c` having lower load.
+  - answers: { of: gamma-kv-spill, status: 200, worker: { c: 3 } }
+  - answers: { of: beta-kv-keep, status: 200, worker: { b: 3 } }
+  # Queued `a` spills alpha to non-idle `c`, while non-queued `b` keeps beta.
+  - answers: { of: alpha-queue-spill, status: 200, worker: { c: 3 } }
+  - answers: { of: beta-balanced-keep, status: 200, worker: { b: 3 } }
+  - received: { a: 3, b: 8, c: 7 }

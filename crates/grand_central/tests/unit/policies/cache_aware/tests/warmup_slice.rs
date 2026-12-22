@@ -568,3 +568,58 @@ fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle(
         );
     }
 }
+
+#[test]
+fn warmup_slice_skips_externally_saturated_or_kv_pressured_warming_workers() {
+    let kv = KvPressureParams {
+        ceiling: Some(0.82),
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let params = WarmupSliceParams {
+        share: Some(1.0),
+        divert_every: Some(0),
+        blocks: Some(8),
+        ..WarmupSliceParams::default()
+    };
+    let slice = WarmupSlice::new(&params, Gates::of(None, Some(&kv), Some(16)));
+
+    // Externally saturated thin worker (running=20, local=0) must not take misses over idle peer.
+    let mut saturated = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    saturated[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    saturated[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    saturated[2].0.load = Some(LoadRow {
+        running: 20,
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&slice, &facts(16), &saturated), vec![1.0, 1.0, 1.0]);
+
+    // A cool thin worker still warms when another non-warming worker crosses KV ceiling.
+    let mut hot_peer = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    hot_peer[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 900,
+        ..LoadRow::default()
+    });
+    hot_peer[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    hot_peer[2].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&slice, &facts(16), &hot_peer), vec![0.0, 0.0, 1.0]);
+}

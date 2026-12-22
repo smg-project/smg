@@ -1684,7 +1684,7 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> (f32, bool) {
+    ) -> (f32, u16) {
         join_named(facts, named, candidates, keep, &mut self.kept)
     }
 
@@ -1695,7 +1695,7 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> Option<(f32, bool)> {
+    ) -> Option<(f32, u16)> {
         join_or_none(facts, named, candidates, keep, &mut self.kept)
     }
 
@@ -3989,20 +3989,12 @@ fn drawn_spill_load(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
-    has_holders: bool,
-) -> (f32, bool) {
-    if !has_holders {
-        return (mean_in_flight(facts, candidates, kept), false);
-    }
-    let mut sum = 0u64;
-    let mut idle = false;
-    for &i in kept {
-        let row = &candidates[i as usize];
-        let local = facts.in_flight(row);
-        sum += u64::from(local);
-        idle |= !idle && local == 0 && row.load.as_ref().is_some_and(|load| load.queue_idle());
-    }
-    (sum as f32 / kept.len().max(1) as f32, idle)
+    _: bool,
+) -> (f32, u16) {
+    (
+        mean_in_flight(facts, candidates, kept),
+        u16::try_from(kept.len()).unwrap_or(0),
+    )
 }
 
 fn join_named(
@@ -4011,7 +4003,7 @@ fn join_named(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> (f32, bool) {
+) -> (f32, u16) {
     let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
@@ -4028,7 +4020,7 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> Option<(f32, bool)> {
+) -> Option<(f32, u16)> {
     let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let drawn = kept.len();
     for holder in named.holders {
@@ -4103,7 +4095,7 @@ fn order_joined<const AGAIN: bool>(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
-    let (mean, drawn_idle_peer) = if AGAIN {
+    let (mean, drawn_count) = if AGAIN {
         let Some(loads) = buf.join_or_none(after, &named, candidates, keep) else {
             return;
         };
@@ -4114,7 +4106,7 @@ fn order_joined<const AGAIN: bool>(
     let joined = RequestFacts {
         named: Some(AffinityRows {
             mean_in_flight: Some(mean),
-            drawn_idle_peer,
+            drawn_count,
             ..named
         }),
         ..*after
