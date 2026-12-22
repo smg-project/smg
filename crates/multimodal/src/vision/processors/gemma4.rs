@@ -618,12 +618,15 @@ fn write_patches_with_lut(
 
 struct PooledFrame(Vec<u8>);
 
+impl PooledFrame {
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
 impl Drop for PooledFrame {
     fn drop(&mut self) {
-        #[cfg(target_arch = "x86_64")]
-        if !self.0.is_empty() {
-            buffer_pool::recycle(std::mem::take(&mut self.0));
-        }
+        buffer_pool::recycle(std::mem::take(&mut self.0));
     }
 }
 
@@ -641,8 +644,24 @@ fn write_wire_bands<W: StripWriter>(
     let patch_bytes = params.patch_pixels();
     let dst_patch_bytes = params.patch * run_bytes;
     let patch_rows_bytes = layout.grid_w * dst_patch_bytes;
-    let (real_band, pad_band) = band.split_at_mut(layout.grid_h * patch_rows_bytes);
     let src_strip_bytes = params.patch * row_bytes;
+    assert_eq!(
+        layout.width,
+        layout.grid_w * params.patch,
+        "Gemma 4 layout width {} must equal grid_w * patch ({})",
+        layout.width,
+        layout.grid_w * params.patch
+    );
+    assert_eq!(
+        data.len(),
+        layout.grid_h * src_strip_bytes,
+        "Gemma 4 RGB buffer length {} must equal {} for {}x{}",
+        data.len(),
+        layout.grid_h * src_strip_bytes,
+        layout.width,
+        layout.height
+    );
+    let (real_band, pad_band) = band.split_at_mut(layout.grid_h * patch_rows_bytes);
     if patch_bytes <= PATCH_STACK_BYTES {
         let mut patch_buf = [0_u8; PATCH_STACK_BYTES];
         for (dst_strip, src_strip) in real_band
@@ -683,7 +702,8 @@ fn write_wire_bands<W: StripWriter>(
 /// written once in `writer`'s dtype into `band` (the padding patches as
 /// zeros after them) and its positions into `positions`; the soft-token
 /// count. The channels share one table ([`Pixels::one_table`]), so each
-/// patch's interleaved bytes convert as one run.
+/// patch's interleaved bytes convert as one run (or per patch row above
+/// `PATCH_STACK_BYTES`).
 fn encode_wire<W: StripWriter>(
     image: &DynamicImage,
     layout: &Layout,
@@ -695,10 +715,9 @@ fn encode_wire<W: StripWriter>(
 ) -> Result<usize, TransformError> {
     let (source_w, source_h) = GenericImageView::dimensions(image);
     let (source_w, source_h) = (source_w as usize, source_h as usize);
-    if (layout.height, layout.width) == (source_h, source_w) {
-        let (_, _, raw) = rgb_bytes(image);
-        write_wire_bands(raw.as_ref(), layout, params, writer, band);
-    } else if pixels.filter == FilterType::CatmullRom {
+    if (layout.height, layout.width) != (source_h, source_w)
+        && pixels.filter == FilterType::CatmullRom
+    {
         let resized = PooledFrame(
             resize_bicubic_torch_aa_pooled(image, layout.width as u32, layout.height as u32)
                 .into_rgb8()
@@ -706,16 +725,8 @@ fn encode_wire<W: StripWriter>(
         );
         write_wire_bands(&resized.0, layout, params, writer, band);
     } else {
-        let (_, _, raw) = rgb_bytes(image);
-        let resized = resize_rgb_bytes(
-            raw.as_ref(),
-            source_w as u32,
-            source_h as u32,
-            layout.width as u32,
-            layout.height as u32,
-            pixels.filter,
-        )?;
-        write_wire_bands(resized.as_raw(), layout, params, writer, band);
+        let data = layout.pixels(image.rgb()?, source_w, source_h, pixels.filter)?;
+        write_wire_bands(&data, layout, params, writer, band);
     }
     layout.write_positions(positions);
     Ok(layout.num_patches() / (params.pool * params.pool))
@@ -932,35 +943,45 @@ impl Gemma4Processor {
         dtype: EncoderDtype,
         writer: &W,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        debug_assert_eq!(writer.element_size(), dtype.element_size());
         TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
         let (max_patches, patch_pixels) = (params.max_patches(), params.patch_pixels());
-        let band_bytes = max_patches * patch_pixels * writer.element_size();
+        let band_bytes = max_patches
+            .checked_mul(patch_pixels)
+            .and_then(|elements| elements.checked_mul(writer.element_size()))
+            .ok_or_else(|| TransformError::ReserveRefused("Gemma 4 wire size overflow".into()))?;
         let wire_len = band_bytes
             .checked_mul(images.len())
             .ok_or_else(|| TransformError::ReserveRefused("Gemma 4 wire size overflow".into()))?;
+        if wire_len > isize::MAX as usize {
+            let mut probe = Vec::<u8>::new();
+            probe.try_reserve_exact(wire_len).map_err(refused)?;
+        }
         let layouts = preflight_layouts(images, params, &self.pixels)?;
         // A pooled buffer: its bytes are a previous request's until the bands
         // below, padding included, are written.
-        let mut wire = buffer_pool::try_take(wire_len).map_err(refused)?;
+        let mut wire = PooledFrame(buffer_pool::try_take(wire_len).map_err(refused)?);
         let mut positions = vec![0_i64; images.len() * max_patches * 2];
         let mut tokens = Vec::with_capacity(images.len());
         for (((image, layout), band), positions) in images
             .iter()
             .zip(&layouts)
-            .zip(wire.chunks_exact_mut(band_bytes))
+            .zip(wire.0.chunks_exact_mut(band_bytes))
             .zip(positions.chunks_exact_mut(max_patches * 2))
         {
-            match encode_wire(image, layout, params, &self.pixels, writer, band, positions) {
-                Ok(n) => tokens.push(n),
-                Err(error) => {
-                    buffer_pool::recycle(wire);
-                    return Err(error);
-                }
-            }
+            tokens.push(encode_wire(
+                image,
+                layout,
+                params,
+                &self.pixels,
+                writer,
+                band,
+                positions,
+            )?);
         }
         let encoder_input = EncoderInput::wire(
-            wire,
+            wire.take(),
             dtype,
             vec![images.len(), max_patches, patch_pixels],
             self.pixels.norm,
@@ -2109,7 +2130,8 @@ mod tests {
                 EncoderDtype::Float16,
                 EncoderDtype::BFloat16,
             ] {
-                let writer = WireWriter::new(&norm, dtype).expect("wire writer");
+                let writer = WireWriter::new(&norm, dtype)
+                    .unwrap_or_else(|| panic!("wire writer patch={patch} dtype={dtype:?}"));
                 let total_bytes =
                     params.max_patches() * params.patch_pixels() * writer.element_size();
                 let mut got = vec![0xa5_u8; total_bytes];
@@ -2138,6 +2160,74 @@ mod tests {
                     "patch={patch} grid={grid_w}x{grid_h} dtype={dtype:?}"
                 );
             }
+            if let Some(formula) = F16FormulaVerdict::for_norm(&norm).formula() {
+                let total_bytes =
+                    params.max_patches() * params.patch_pixels() * formula.element_size();
+                let mut got = vec![0xa5_u8; total_bytes];
+                write_wire_bands(&data, &layout, params, &formula, &mut got);
+                let writer = WireWriter::new(&norm, EncoderDtype::Float16)
+                    .unwrap_or_else(|| panic!("f16 writer patch={patch}"));
+                let mut expected = vec![0xa5_u8; total_bytes];
+                write_wire_bands(&data, &layout, params, &writer, &mut expected);
+                assert_eq!(
+                    got, expected,
+                    "F16Formula mismatch patch={patch} grid={grid_w}x{grid_h}"
+                );
+            }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Gemma 4 RGB buffer length")]
+    fn write_wire_bands_panics_on_short_source() {
+        let params = Params {
+            patch: 16,
+            pool: 1,
+            max_soft_tokens: 70,
+        };
+        let layout = Layout {
+            height: 16,
+            width: 32,
+            grid_h: 1,
+            grid_w: 2,
+        };
+        let norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [0.0; 3],
+            divisor: [1.0; 3],
+            channel_block: 1,
+        };
+        let writer = WireWriter::new(&norm, EncoderDtype::BFloat16).expect("bf16 writer");
+        let mut band = vec![0xa5_u8; params.max_patches() * params.patch_pixels() * 2];
+        let short_data = vec![0_u8; layout.height * layout.width * CHANNELS - 1];
+        write_wire_bands(&short_data, &layout, params, &writer, &mut band);
+    }
+
+    #[test]
+    fn pooled_frame_recycles_on_drop_and_releases_on_take() {
+        let cap = 1_usize << 19;
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        {
+            let guard = PooledFrame(Vec::with_capacity(cap));
+            drop(guard);
+        }
+        let freed = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        assert!(
+            freed >= cap,
+            "drop must return pooled buffer: freed={freed}"
+        );
+
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let taken = {
+            let mut guard = PooledFrame(Vec::with_capacity(cap));
+            guard.take()
+        };
+        assert_eq!(taken.capacity(), cap);
+        assert_eq!(
+            buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+            0,
+            "take must transfer ownership without recycling on drop"
+        );
+        drop(taken);
     }
 }
