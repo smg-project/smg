@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use super::{rows, tokenizer::TOKENIZER, topology::WorkerPlace, Bed, HOST};
-use crate::{cell, http, receipts::Receipt};
+use crate::{cell, http, invariants::rate_limit::flag_value, receipts::Receipt};
 
 const RECEIPTS_PAGE_LIMIT: usize = 100_000;
 
@@ -37,6 +37,7 @@ pub struct Worker {
     pub(super) alive: bool,
     pub(super) prior_received: u64,
     pub(super) prior_received_at_replace: u64,
+    pub(super) replaced_at: Option<Instant>,
     pub(super) prior_receipts: Vec<Receipt>,
 }
 
@@ -49,8 +50,35 @@ impl Worker {
         self.place.spec.role()
     }
 
+    pub(crate) fn expected_urls(&self, gateway_args: &[String]) -> Vec<String> {
+        let flag = match self.role() {
+            cell::Role::Single => None,
+            cell::Role::Prefill => Some("--prefill-dp-aware"),
+            cell::Role::Decode => Some("--decode-dp-aware"),
+            cell::Role::Encode => Some("--encode-dp-aware"),
+        };
+        let dp_aware = flag.is_none_or(|f| flag_value(gateway_args, f) != Some("false"));
+        let dp_size = flag_value(&self.place.spec.args, "--grpc-dp-size")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 1 && self.place.spec.speaks_grpc() && dp_aware);
+        match dp_size {
+            Some(n) => (0..n).map(|r| format!("{}@{r}", self.url)).collect(),
+            None => vec![self.url.clone()],
+        }
+    }
+
     pub(crate) fn prior_before_registration(&self) -> u64 {
         self.prior_received_at_replace
+    }
+
+    pub(crate) fn replaced_at(&self) -> Option<Instant> {
+        self.replaced_at
+    }
+
+    pub(crate) fn prior_receipts_before_registration(&self) -> &[Receipt] {
+        let n =
+            usize::try_from(self.prior_received_at_replace).unwrap_or(self.prior_receipts.len());
+        &self.prior_receipts[..n.min(self.prior_receipts.len())]
     }
 
     #[cfg(test)]
@@ -92,6 +120,7 @@ impl Bed {
                 alive: true,
                 prior_received: 0,
                 prior_received_at_replace: 0,
+                replaced_at: None,
                 prior_receipts: Vec::new(),
             });
         }
@@ -217,13 +246,20 @@ impl Bed {
     }
 }
 
+pub(crate) fn strip_dp_rank(url: &str) -> &str {
+    url.rsplit_once('@')
+        .filter(|(_, rank)| !rank.is_empty() && rank.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(url, |(base, _)| base)
+}
+
 pub(crate) fn name_of_url<'a>(
     mut workers: impl Iterator<Item = (&'a str, &'a str)>,
     routed: &str,
 ) -> Option<&'a str> {
     let routed = routed.trim_end_matches('/');
+    let base = strip_dp_rank(routed);
     workers
-        .find(|(_, url)| *url == routed)
+        .find(|(_, url)| *url == routed || *url == base)
         .map(|(name, _)| name)
 }
 

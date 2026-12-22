@@ -41,6 +41,7 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
+use smg_grand_central::engine::RefusalBlock;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -930,7 +931,7 @@ impl Router {
         if let Some(shed) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             attempt.model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             return self.report_refusal(site, route_id, shed);
         }
@@ -1144,10 +1145,14 @@ impl Router {
         } else {
             model_id
         };
-        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+        let shed = miss.is_shed();
+        let miss = match (scope, pool.as_slice()) {
+            (Some(_), []) => placement::SingleMiss::UNSAID,
+            _ => miss,
+        };
         let shedding = self.worker_registry.overload_shed_enabled();
         let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
-            MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
+            MissVerdict::AllOverloaded(block) => return SelectionRefusal::AllOverloaded(block),
             MissVerdict::Other(failure) => failure,
         };
         let answer = placement_response(model_id, scope, failure);
@@ -1168,9 +1173,11 @@ impl Router {
             SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
                 self.report_refusal(function, model, response)
             }
-            SelectionRefusal::AllOverloaded => {
-                self.report_refusal(function, model, overload::selection_shed(model))
-            }
+            SelectionRefusal::AllOverloaded(block) => self.report_refusal(
+                function,
+                model,
+                overload::selection_shed_with(model, block.as_ref()),
+            ),
         }
     }
 
@@ -1634,7 +1641,7 @@ impl Router {
         if let Some(resp) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             attempt.model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             let resp = self.report_refusal(
                 "Router::route_multipart_transcription",
@@ -1822,7 +1829,7 @@ impl Router {
                         )),
                     ));
                 }
-            } else if pool_workers.is_empty() {
+            } else if pool_workers.is_empty() && hold.is_none_or(|h| h.stated().is_none()) {
                 return Err(self.no_transcription_pool(model_id));
             }
             Self::with_transcription_inputs(attempt, |inputs| {
@@ -2663,8 +2670,8 @@ const STREAMED_SITE: &str = "Router::route_streaming_request";
 
 enum SelectionRefusal {
     Ready(Response),
-    /// Building the 503 counts a shed, so it waits until the body's model is known.
-    AllOverloaded,
+    /// Building the overload response counts a shed, so it waits until the body's model is known.
+    AllOverloaded(Option<RefusalBlock>),
     OfModel(Response),
 }
 
@@ -3262,7 +3269,7 @@ impl Router {
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected.map_err(|miss| {
-                        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+                        let shed = miss.is_shed();
                         (waited || shed || miss.is_typed())
                             .then(|| self.selection_refusal(served, served, scope, miss))
                     });
@@ -3318,7 +3325,7 @@ impl Router {
             }
             return Err(req);
         }
-        let shedding = self.worker_registry.overload_shed_enabled();
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
         if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
             let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));
@@ -10202,6 +10209,118 @@ mod tests {
             assert_eq!(received(), expected, "{id}: the worker of the id");
         }
         assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+    }
+
+    #[tokio::test]
+    async fn output_only_load_limit_enforces_max_tokens_on_streamable_http_request_without_retries()
+    {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        let (url, count) = fixed_status_upstream(&["/v1/chat/completions"], StatusCode::OK).await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build();
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let mut router =
+            streaming_router_with_registry(Arc::new(policies), 1024 * 1024, vec![worker]);
+        router.retry_config.max_retries = 1;
+
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "default": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "sent.requests" },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "cap" }]
+        }))
+        .expect("valid output-only spec");
+        engine_on(
+            &router.policy_registry,
+            AppliedSpec::validate(&doc).expect("valid"),
+        );
+
+        let plain_headers = headers_with_content_length(Some("64"));
+        let mut hinted_headers = plain_headers.clone();
+        hinted_headers.insert("x-smg-routing-tokens", HeaderValue::from_static("1,2,3"));
+        assert_eq!(
+            router.request_body_path(&plain_headers, false),
+            BodyPath::Buffer(REASON_POLICY_NEEDS_TEXT)
+        );
+        assert_eq!(
+            router.request_body_path(&hinted_headers, false),
+            BodyPath::Buffer(REASON_POLICY_NEEDS_TEXT)
+        );
+
+        let body =
+            r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"max_tokens":1000}"#;
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for with_hint in [false, true] {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .header(CONTENT_LENGTH, body.len());
+            if with_hint {
+                req = req.header("x-smg-routing-tokens", HeaderValue::from_static("1,2,3"));
+            }
+            let req = req.body(Body::from(body)).unwrap();
+            let Err(handed_back) = router
+                .route_streaming_request(req, "/v1/chat/completions", false)
+                .await
+            else {
+                panic!("with_hint={with_hint}: output-only load limit must not stream body unread");
+            };
+            let (parts, raw) = handed_back.into_parts();
+            let bytes = to_bytes(raw, usize::MAX).await.unwrap();
+            let typed: ChatCompletionRequest =
+                serde_json::from_slice(&bytes).expect("valid chat request");
+            let resp = router
+                .route_chat(
+                    Some(&parts.headers),
+                    &tenant,
+                    Arc::new(typed),
+                    UNKNOWN_MODEL_ID,
+                )
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "with_hint={with_hint}: oversized max_tokens must shed 503"
+            );
+        }
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 0);
+
+        let small: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "mock",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100
+        }))
+        .unwrap();
+        let resp = router
+            .route_chat(None, &tenant, Arc::new(small), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
     }
 
     pub(super) async fn two_counting_workers(

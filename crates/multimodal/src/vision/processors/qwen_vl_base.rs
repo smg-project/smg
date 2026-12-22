@@ -21,7 +21,8 @@ use crate::{
         transforms::{
             buffer_over_decoder_limit, par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
             resize_bicubic_torch_aa_pooled, resize_bicubic_torch_aa_rgb, resize_rgb_bytes,
-            rgb_bytes, round_half_to_even, ClipBicubic, TransformError, TENSOR_PIXEL_BYTES,
+            rgb_bytes, round_half_to_even, ClipBicubic, ClipResizeScratch, TransformError,
+            TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -380,12 +381,7 @@ fn resize_rgb_frame_to_raw(
     target_width: u32,
     target_height: u32,
     filter: FilterType,
-    shared: Option<&ClipBicubic>,
 ) -> Result<Vec<u8>, TransformError> {
-    let (width, height) = (frame.width, frame.height);
-    if let Some(resized) = shared.and_then(|pair| pair.resize(width, height, frame.data)) {
-        return Ok(resized);
-    }
     let resized = if filter == FilterType::CatmullRom {
         resize_bicubic_torch_aa_rgb(
             frame.data,
@@ -407,33 +403,75 @@ fn resize_rgb_frame_to_raw(
     Ok(resized.into_raw())
 }
 
-fn prepare_video_rgb_frame<'a>(
-    frame: RgbFrameRef<'a>,
-    target_width: u32,
-    target_height: u32,
-    filter: FilterType,
-    do_resize: bool,
+#[derive(Clone)]
+enum ChunkFrame<'a> {
+    Slot(usize),
+    Bytes(Cow<'a, [u8]>),
+}
+
+fn prepare_video_rgb_chunk<'a>(
+    frames: &[RgbFrameRef<'a>],
+    (temporal_index, temporal_patch_size): (usize, usize),
+    plan: &QwenVideoPlan,
     shared: Option<&ClipBicubic>,
-) -> Result<VideoFrameRgb<'a>, TransformError> {
-    if do_resize && (frame.width != target_width || frame.height != target_height) {
-        Ok(VideoFrameRgb {
-            width: target_width as usize,
-            height: target_height as usize,
-            data: Cow::Owned(resize_rgb_frame_to_raw(
-                frame,
-                target_width,
-                target_height,
-                filter,
-                shared,
-            )?),
+    scratch: &'a mut ClipResizeScratch,
+    refused: impl Fn(TryReserveError) -> TransformError,
+) -> Result<Vec<VideoFrameRgb<'a>>, TransformError> {
+    let mut entries = Vec::with_capacity(temporal_patch_size);
+    let mut next_slot = 0_usize;
+    prepare_video_frame_chunk(
+        frames.len(),
+        temporal_index,
+        temporal_patch_size,
+        &mut entries,
+        |frame_index| {
+            let frame = frames[frame_index];
+            let kind = if plan.do_resize
+                && (frame.width != plan.target_width || frame.height != plan.target_height)
+            {
+                if shared
+                    .map(|k| {
+                        scratch.resize_slot(k, frame.width, frame.height, frame.data, next_slot)
+                    })
+                    .transpose()
+                    .map_err(&refused)?
+                    .unwrap_or(false)
+                {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    ChunkFrame::Slot(slot)
+                } else {
+                    scratch.drop_slots_from(next_slot);
+                    ChunkFrame::Bytes(Cow::Owned(resize_rgb_frame_to_raw(
+                        frame,
+                        plan.target_width,
+                        plan.target_height,
+                        plan.filter,
+                    )?))
+                }
+            } else {
+                ChunkFrame::Bytes(Cow::Borrowed(frame.data))
+            };
+            let (w, h) = match kind {
+                ChunkFrame::Bytes(Cow::Borrowed(_)) => {
+                    (frame.width as usize, frame.height as usize)
+                }
+                _ => (plan.target_width as usize, plan.target_height as usize),
+            };
+            Ok((w, h, kind))
+        },
+    )?;
+    Ok(entries
+        .into_iter()
+        .map(|(width, height, kind)| VideoFrameRgb {
+            width,
+            height,
+            data: match kind {
+                ChunkFrame::Slot(slot) => Cow::Borrowed(scratch.slot(slot)),
+                ChunkFrame::Bytes(data) => data,
+            },
         })
-    } else {
-        Ok(VideoFrameRgb {
-            width: frame.width as usize,
-            height: frame.height as usize,
-            data: Cow::Borrowed(frame.data),
-        })
-    }
+        .collect())
 }
 
 impl QwenVideoPlan {
@@ -448,39 +486,12 @@ impl QwenVideoPlan {
     }
 }
 
-fn prepare_video_rgb_chunk<'a>(
-    frames: &[RgbFrameRef<'a>],
-    temporal_index: usize,
-    temporal_patch_size: usize,
-    plan: &QwenVideoPlan,
-    shared: Option<&ClipBicubic>,
-) -> Result<Vec<VideoFrameRgb<'a>>, TransformError> {
-    let mut prepared = Vec::with_capacity(temporal_patch_size);
-    prepare_video_frame_chunk(
-        frames.len(),
-        temporal_index,
-        temporal_patch_size,
-        &mut prepared,
-        |frame_index| {
-            prepare_video_rgb_frame(
-                frames[frame_index],
-                plan.target_width,
-                plan.target_height,
-                plan.filter,
-                plan.do_resize,
-                shared,
-            )
-        },
-    )?;
-    Ok(prepared)
-}
-
-fn prepare_video_frame_chunk<'a>(
+fn prepare_video_frame_chunk<T: Clone>(
     frame_count: usize,
     temporal_index: usize,
     temporal_patch_size: usize,
-    prepared: &mut Vec<VideoFrameRgb<'a>>,
-    mut prepare_frame: impl FnMut(usize) -> Result<VideoFrameRgb<'a>, TransformError>,
+    prepared: &mut Vec<T>,
+    mut prepare_frame: impl FnMut(usize) -> Result<T, TransformError>,
 ) -> Result<(), TransformError> {
     prepared.clear();
     let mut previous_frame_index = None;
@@ -2120,15 +2131,22 @@ impl VisionPreProcessor for QwenVLProcessorBase {
         let fill_band = |first_group: usize,
                          output_band: &mut [u8]|
          -> Result<(), TransformError> {
+            let mut scratch = ClipResizeScratch::default();
             for (group_offset, group_output) in output_band.chunks_mut(values_per_group).enumerate()
             {
                 let temporal_index = first_group + group_offset;
                 let prepared = prepare_video_rgb_chunk(
                     frames,
-                    temporal_index,
-                    temporal_patch_size,
+                    (temporal_index, temporal_patch_size),
                     &plan,
                     shared.as_ref(),
+                    &mut scratch,
+                    |error| {
+                        TransformError::ReserveRefused(format!(
+                            "cannot reserve {} resized video frame ({}x{}): {error}",
+                            self.config.model_name, plan.target_width, plan.target_height
+                        ))
+                    },
                 )?;
                 let mut output_index = 0;
                 self.patchify_video_rgb_chunk_into(

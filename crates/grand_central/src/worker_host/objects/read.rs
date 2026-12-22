@@ -1,7 +1,11 @@
+#[cfg(feature = "discovery")]
+use std::collections::HashSet;
 #[cfg(any(test, feature = "controller"))]
 use std::time::Instant;
 
 use parking_lot::MutexGuard;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::registry::Generation;
 #[cfg(any(test, feature = "controller"))]
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
@@ -110,6 +114,48 @@ impl<G: Generation> Objects<G> {
         for laid in held.rows.values() {
             each(laid.object.as_ref(), laid.remainder.zone.as_deref());
         }
+    }
+
+    /// `each` must not read the holder: the objects stay read-locked across every call.
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_object(&self, mut each: impl FnMut(WorkerId, &dyn Worker)) {
+        for (&id, (_, laid)) in &self.held.read().objects {
+            each(id, laid.object.as_ref());
+        }
+    }
+
+    /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
+    /// (under each canonical key of `endpoints`, ranks included) after dropping `held`.
+    /// Neither `visit` nor `after` may call the holder: both run inside its turn.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn with_discovery_workers<T>(
+        &self,
+        endpoints: &HashSet<EndpointKey>,
+        mut acc: T,
+        mut visit: impl FnMut(&mut T, &EndpointKey, &dyn Worker),
+        after: impl FnOnce(T),
+    ) {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        for key in endpoints {
+            for row in held.by_endpoint.get(key).into_iter().flatten() {
+                if let Some((_, laid)) = held.objects.get(row) {
+                    visit(&mut acc, key, laid.object.as_ref());
+                }
+            }
+        }
+        drop(held);
+        after(acc);
+    }
+
+    #[cfg(feature = "discovery")]
+    pub(crate) fn discovery_records_at(&self, endpoint: &EndpointKey) -> Vec<WorkerRow> {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        let rows = held.by_endpoint.get(endpoint).into_iter().flatten();
+        rows.filter_map(|row| held.objects.get(row))
+            .map(|(_, laid)| laid.remainder.row(laid.object.as_ref()))
+            .collect()
     }
 
     /// `read` runs under the entries' lock and in no turn: it must not ask the holder. It is handed

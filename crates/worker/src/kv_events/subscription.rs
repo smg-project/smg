@@ -2,7 +2,12 @@
 //! pushed load records, and tell the sink what the stream brought and that the worker left.
 
 use std::{
-    sync::{Arc, Weak},
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
     time::{Duration, Instant},
 };
 
@@ -102,8 +107,7 @@ const SUBSCRIBE_DEADLINE: Duration = Duration::from_secs(2);
 /// live server answers in milliseconds.
 const SUBSCRIBE_RETRY_GRACE: Duration = Duration::from_millis(500);
 
-/// The least a reconnect waits, contact or not: a server that keeps closing
-/// the stream of a worker that is otherwise talking must not be hammered.
+/// Floor a contact wake cuts backoff to; stops a talking worker hammering the server.
 const RECONNECT_FLOOR: Duration = Duration::from_millis(INITIAL_RECONNECT_DELAY_MS);
 
 /// Kept short: until the stream is back, the blocks a restarted worker stores are invisible to the
@@ -159,18 +163,57 @@ enum Drained {
     Shutdown,
 }
 
-/// The reconnect backoff: the delay the next wait sleeps, doubled after each
-/// wait up to the cap, and back at the initial delay once a stream delivered
-/// a batch or the worker asked for a fresh start.
+/// Per-subscriber seed mixed from process entropy and a monotonic counter.
+fn random_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.finish()
+}
+
+/// SplitMix64 step with full 2^64 period from any seed, including zero.
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Equal jitter in `[step_ms / 2, step_ms]` inclusive from a uniform `u64`.
+fn jittered_delay_ms(step_ms: u64, draw: u64) -> u64 {
+    let floor = step_ms / 2;
+    let span = step_ms - floor + 1;
+    let offset = ((u128::from(draw) * u128::from(span)) >> 64) as u64;
+    floor + offset
+}
+
+/// Reconnect backoff: step doubles to [`MAX_RECONNECT_DELAY_MS`], wait drawn
+/// evenly in `[step / 2, step]`; resets on a delivered batch or explicit reset.
 pub(super) struct Backoff {
+    step_ms: u64,
     delay_ms: u64,
+    rng_state: u64,
 }
 
 impl Backoff {
-    pub(super) const fn new() -> Self {
-        Self {
+    pub(super) fn new() -> Self {
+        Self::with_seed(random_seed())
+    }
+
+    fn with_seed(seed: u64) -> Self {
+        let mut backoff = Self {
+            step_ms: INITIAL_RECONNECT_DELAY_MS,
             delay_ms: INITIAL_RECONNECT_DELAY_MS,
-        }
+            rng_state: seed,
+        };
+        backoff.draw();
+        backoff
+    }
+
+    fn draw(&mut self) {
+        let sample = next_u64(&mut self.rng_state);
+        self.delay_ms = jittered_delay_ms(self.step_ms, sample);
     }
 
     fn delay(&self) -> Duration {
@@ -181,12 +224,19 @@ impl Backoff {
         self.delay_ms
     }
 
+    #[cfg(test)]
+    fn step_ms(&self) -> u64 {
+        self.step_ms
+    }
+
     fn grow(&mut self) {
-        self.delay_ms = (self.delay_ms * 2).min(MAX_RECONNECT_DELAY_MS);
+        self.step_ms = self.step_ms.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+        self.draw();
     }
 
     fn reset(&mut self) {
-        self.delay_ms = INITIAL_RECONNECT_DELAY_MS;
+        self.step_ms = INITIAL_RECONNECT_DELAY_MS;
+        self.draw();
     }
 }
 
@@ -229,6 +279,7 @@ struct WorkerSubscription<'a, S: KvEventSink> {
     model_id: &'a str,
     load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
     wake: Option<&'a Arc<tokio::sync::Notify>>,
+    avail: &'a parking_lot::Mutex<()>,
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -288,10 +339,10 @@ async fn subscribe_with_deadline(
 pub(super) struct Rounds;
 
 impl Rounds {
-    async fn remove_from_sink<S>(sink: Arc<S>, id: S::Id, worker_url: &str) -> usize
-    where
-        S: KvEventSink + 'static,
-    {
+    pub(super) async fn run_sink_removal(
+        worker_url: &str,
+        f: impl FnOnce() -> usize + Send + 'static,
+    ) -> usize {
         let Ok(permit) = SINK_REMOVAL_PERMITS.acquire().await else {
             error!(
                 worker_url = %Endpoint::redacted_str(worker_url),
@@ -301,7 +352,7 @@ impl Rounds {
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            sink.removed_count(id)
+            f()
         })
         .await;
 
@@ -330,7 +381,7 @@ impl Rounds {
     /// runs once the sink has heard it, ahead of any loads fallback.
     #[expect(
         clippy::too_many_arguments,
-        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, and the freed call"
+        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, freed, and availability"
     )]
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
@@ -342,6 +393,7 @@ impl Rounds {
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         backoff: &mut Backoff,
         freed: impl FnOnce(usize),
+        avail: &parking_lot::Mutex<()>,
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -362,6 +414,7 @@ impl Rounds {
             model_id: &model_id,
             load_sink: load_sink.as_ref(),
             wake: wake.as_ref(),
+            avail,
         };
 
         // A panic inside a round is held until the sink has heard that the worker left, so its
@@ -375,8 +428,16 @@ impl Rounds {
         .catch_unwind()
         .await;
         let events = feed.is_some();
+        if events && matches!(ended, Ok(Round::Unsupported | Round::RelayFailed)) {
+            Self::set_unavailable(&worker_url, &roster, avail, true);
+        }
         if let Some((sink, id)) = feed {
-            let released = Self::remove_from_sink(sink, id, &worker_url).await;
+            let retained = roster.load_full();
+            let released = Self::run_sink_removal(&worker_url, move || {
+                let _retained = retained;
+                sink.removed_count(id)
+            })
+            .await;
             freed(released);
         }
         let end = match ended {
@@ -384,6 +445,9 @@ impl Rounds {
             Err(panic) => std::panic::resume_unwind(panic),
         };
         if !events {
+            if matches!(end, Round::Unsupported) {
+                liveness::retire_stream_stalls(roster.load().all());
+            }
             return false;
         }
         let retry_loads = match end {
@@ -391,7 +455,6 @@ impl Rounds {
             Round::RelayFailed => false,
             _ => return false,
         };
-        Self::set_unavailable(&worker, &worker_url, true);
         if load_sink.is_some() {
             let loads = WorkerSubscription::<S> {
                 worker: &worker,
@@ -401,27 +464,51 @@ impl Rounds {
                 model_id: &model_id,
                 load_sink: load_sink.as_ref(),
                 wake: wake.as_ref(),
+                avail,
             };
             if retry_loads {
                 backoff.reset();
             }
-            return matches!(
-                Self::rounds_to_end(&loads, shutdown_rx, backoff, retry_loads).await,
-                Round::Backoff
-            );
+            let end = Self::rounds_to_end(&loads, shutdown_rx, backoff, retry_loads).await;
+            if matches!(end, Round::Unsupported) {
+                liveness::retire_stream_stalls(loads.roster.load().all());
+            }
+            return matches!(end, Round::Backoff);
         }
         if !retry_loads && !sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
             drain_contact(wake.as_ref());
             backoff.grow();
             return true;
         }
+        if retry_loads {
+            liveness::retire_stream_stalls(roster.load().all());
+        }
         false
     }
 
-    fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
-        Metrics::set_kv_events_unavailable(worker_url, unavailable);
-        if let Some(state) = worker.runtime_state() {
-            state.set_kv_events_unavailable(unavailable);
+    fn set_unavailable(
+        worker_url: &str,
+        roster: &Arc<ArcSwap<EngineRoster>>,
+        avail: &parking_lot::Mutex<()>,
+        unavailable: bool,
+    ) {
+        let val = f64::from(u8::from(unavailable));
+        let _guard = avail.lock();
+        let snap = roster.load();
+        for (m, gauge) in snap.members() {
+            let hit = match m.runtime_state() {
+                Some(s) if s.kv_event_totals().is_some_and(|t| t.events_subscribed) => {
+                    s.set_kv_events_unavailable(unavailable);
+                    true
+                }
+                None if m.url() == worker_url => true,
+                _ => false,
+            };
+            if hit {
+                if let Some(g) = gauge {
+                    g.set(val);
+                }
+            }
         }
     }
 
@@ -581,7 +668,7 @@ impl Rounds {
                 // its first message would retry at the initial delay; both wait for a delivered
                 // batch or record.
                 if let Role::Index { sink, id } = sub.role {
-                    Self::set_unavailable(sub.worker, worker_url, false);
+                    Self::set_unavailable(worker_url, &sub.roster, sub.avail, false);
                     sink.reconnected(id);
                 }
                 if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
@@ -947,24 +1034,31 @@ pub fn batch_rank(batch: &KvEventBatch) -> Option<u16> {
 }
 
 /// The steps of one batch past which the sink admits it in a blocking
-/// section of the runtime, a step an event and a step a block the event
-/// names. A sink walks a batch in one synchronous call that takes time by
-/// its steps: past this count the tasks queued on the thread go on on
-/// another thread meanwhile.
+/// section of the runtime: one per event, named block, and stored token id.
+/// Past this count, queued tasks move to another thread while `admit` runs.
 const BLOCKING_ADMIT_STEPS: usize = 32_768;
 
 fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
     let mut steps = 0_usize;
     batch.events.iter().any(|event| {
-        let blocks = match &event.data {
+        steps = steps.saturating_add(1);
+        match &event.data {
             Some(kv_cache_event::Data::Stored(stored)) => {
-                stored.blocks.len().max(stored.block_hashes.len())
+                steps = steps.saturating_add(stored.blocks.len().max(stored.block_hashes.len()));
+                if steps > limit {
+                    return true;
+                }
+                stored.blocks.iter().any(|block| {
+                    steps = steps.saturating_add(block.token_ids.len());
+                    steps > limit
+                })
             }
-            Some(kv_cache_event::Data::Removed(removed)) => removed.block_hashes.len(),
-            Some(kv_cache_event::Data::Cleared(_)) | None => 0,
-        };
-        steps = steps.saturating_add(1).saturating_add(blocks);
-        steps > limit
+            Some(kv_cache_event::Data::Removed(removed)) => {
+                steps = steps.saturating_add(removed.block_hashes.len());
+                steps > limit
+            }
+            Some(kv_cache_event::Data::Cleared(_)) | None => steps > limit,
+        }
     })
 }
 
@@ -1032,13 +1126,13 @@ mod tests {
     use super::{super::port::KvCursor, *};
     use crate::{
         common_proto as common,
-        connection::engine::{EngineConnector, ZmqLink},
+        connection::engine::{AdminAnswer, EngineConnector, HealthAnswer, ZmqLink},
         identity::basic::{ConnectionMode, StallReason},
         test_support::{
             no_health_check, BasicWorkerBuilder, LoadReaders, Script, ScriptedEngine,
             WorkerMonitor, WorkerRegistry,
         },
-        worker::{RuntimeType, WorkerType},
+        worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
     };
 
     const URL: &str = "grpc://w1:9000";
@@ -1077,6 +1171,7 @@ mod tests {
                 None,
                 &mut backoff,
                 |_| {},
+                &parking_lot::Mutex::new(()),
             )
             .await;
         });
@@ -1173,32 +1268,58 @@ mod tests {
         }
     }
 
-    /// The reconnect delay a failing stream waits doubles from the initial
-    /// delay to the cap, stays at the cap once there, and a reset returns
-    /// it to the initial delay.
+    /// Backoff step doubles to the cap, draws each wait in `[step / 2, step]`,
+    /// and returns to the initial step on reset.
     #[test]
     fn the_reconnect_backoff_doubles_to_its_cap_and_a_reset_starts_over() {
-        let mut backoff = Backoff::new();
-        assert_eq!(backoff.delay_ms(), INITIAL_RECONNECT_DELAY_MS);
-        let mut delays = Vec::new();
+        let mut backoff = Backoff::with_seed(1);
+        assert_eq!(backoff.step_ms(), INITIAL_RECONNECT_DELAY_MS);
+        let initial = backoff.delay_ms();
+        assert_eq!(
+            backoff.delay(),
+            Duration::from_millis(initial),
+            "delay() and delay_ms() agree before grow()"
+        );
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS).contains(&initial),
+            "initial wait {initial} out of [{}, {}]",
+            INITIAL_RECONNECT_DELAY_MS / 2,
+            INITIAL_RECONNECT_DELAY_MS,
+        );
+        let mut steps = Vec::new();
         for _ in 0..8 {
             backoff.grow();
-            delays.push(backoff.delay_ms());
+            let step = backoff.step_ms();
+            steps.push(step);
+            assert!(
+                (step / 2..=step).contains(&backoff.delay_ms()),
+                "wait {} out of [{}, {}]",
+                backoff.delay_ms(),
+                step / 2,
+                step,
+            );
         }
         assert_eq!(
-            delays,
+            steps,
             [200, 400, 800, 1_600, 3_200, 5_000, 5_000, 5_000],
             "doubled from 100 ms up to the 5 s cap, then held there"
         );
-        assert_eq!(
-            backoff.delay(),
-            Duration::from_millis(MAX_RECONNECT_DELAY_MS)
+        assert!(
+            backoff.delay() >= Duration::from_millis(MAX_RECONNECT_DELAY_MS / 2)
+                && backoff.delay() <= Duration::from_millis(MAX_RECONNECT_DELAY_MS),
+            "capped wait {:?} out of half-to-whole cap bounds",
+            backoff.delay()
         );
         backoff.reset();
         assert_eq!(
-            backoff.delay_ms(),
+            backoff.step_ms(),
             INITIAL_RECONNECT_DELAY_MS,
-            "a reset returns the initial delay"
+            "a reset returns to the initial step"
+        );
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS)
+                .contains(&backoff.delay_ms()),
+            "a reset draws within the initial step's bounds"
         );
     }
 
@@ -1314,6 +1435,7 @@ mod tests {
                 model_id: "m",
                 load_sink: None,
                 wake: wake.as_ref(),
+                avail: &parking_lot::Mutex::new(()),
             };
             let mut snapshot = None;
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1425,6 +1547,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: wake.as_ref(),
+            avail: &parking_lot::Mutex::new(()),
         };
         let mut snapshot = None;
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1514,6 +1637,7 @@ mod tests {
                 model_id: "m",
                 load_sink: None,
                 wake: None,
+                avail: &parking_lot::Mutex::new(()),
             };
             let (_keep, mut shutdown_rx) = oneshot::channel();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
@@ -1549,15 +1673,9 @@ mod tests {
         }
     }
 
-    /// A stream that fails on its first message is a failed subscription,
-    /// not a working one: the delay before the next attempt doubles from
-    /// attempt to attempt instead of restarting at the initial delay on
-    /// every connect, the worker's own answer to the subscribe call does
-    /// not end the wait early, and the failure is counted by its code. The
-    /// doubling is read from the delays the subscription schedules (its
-    /// retry lines), not from the wall-clock gaps between the connects,
-    /// which a loaded host stretches unevenly; each gap is held to the delay
-    /// slept before it, a floor load can only raise.
+    /// A stream failing on its first message doubles its backoff step (each wait
+    /// jittered in `[step / 2, step]`), ignores its own subscribe response as a
+    /// wake, and counts the error; delays are read from retry logs, not gaps.
     #[traced_test]
     #[test]
     fn a_stream_that_fails_on_its_first_message_backs_off_and_is_counted() {
@@ -1585,12 +1703,8 @@ mod tests {
         });
 
         let calls: Vec<Instant> = engine.calls().into_iter().map(|(_, at)| at).collect();
-        // The delay scheduled after each failed stream doubles up to the cap,
-        // and each was slept: the gap before a connect is at least the delay
-        // the retry line before it scheduled. A loaded host only stretches a
-        // gap, so the floor reads the retry lines rather than a fixed value.
-        // A backoff that restarted on every connect would schedule the
-        // initial delay each time, and fail here.
+        // Each gap is at least its logged jittered delay (load only stretches gaps);
+        // a resetting backoff stays <= 100 ms and fails by the third wait (>= 200 ms).
         let gaps: Vec<Duration> = calls.windows(2).map(|pair| pair[1] - pair[0]).collect();
         logs_assert(|lines: &[&str]| {
             let delays = lines
@@ -1610,12 +1724,16 @@ mod tests {
                     delays.len()
                 ));
             }
-            if delays[0] != INITIAL_RECONNECT_DELAY_MS
-                || !delays
-                    .windows(2)
-                    .all(|pair| pair[1] == (pair[0] * 2).min(MAX_RECONNECT_DELAY_MS))
-            {
-                return Err(format!("the scheduled delays do not double: {delays:?}"));
+            let mut step = INITIAL_RECONNECT_DELAY_MS;
+            for (index, &delay) in delays.iter().enumerate() {
+                if !(step / 2..=step).contains(&delay) {
+                    return Err(format!(
+                        "retry {index} scheduled {delay} ms, outside [{}, {}]: {delays:?}",
+                        step / 2,
+                        step,
+                    ));
+                }
+                step = step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
             }
             if let Some((gap, delay)) = gaps
                 .iter()
@@ -1645,12 +1763,9 @@ mod tests {
         );
     }
 
-    /// The subscription takes the contact wake from its worker's own state:
-    /// a worker heard from on another path while its stream is in backoff
-    /// is retried at the floor, not after the delay. Without the wake a
-    /// connect never comes sooner after the one before it than the delay
-    /// slept between them, however loaded the host, so one that does is the
-    /// wake's doing.
+    /// A contact wake from worker state cuts backoff to the floor: without a
+    /// wake no connect arrives before its step's jitter floor, regardless of
+    /// host load, so an earlier connect proves the wake took effect.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_contact_with_the_worker_ends_its_subscriptions_backoff_early() {
         let (worker, engine) = connected(first_message_fails());
@@ -1665,25 +1780,26 @@ mod tests {
 
         let calls: Vec<Instant> = engine.calls().into_iter().map(|(_, at)| at).collect();
         let gaps: Vec<Duration> = calls.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        // The delay scheduled before each connect after the first, in the
-        // loop's own order: no stream here delivers a batch, so none resets.
-        let mut backoff = Backoff::new();
-        let delays: Vec<Duration> = std::iter::repeat_with(|| {
-            let delay = backoff.delay();
-            backoff.grow();
-            delay
+        // Lower bound per round without a contact wake: no stream delivers a
+        // batch, so step doubles each round and each wait is at least step / 2.
+        let mut step = INITIAL_RECONNECT_DELAY_MS;
+        let floors: Vec<Duration> = std::iter::repeat_with(|| {
+            let floor = Duration::from_millis(step / 2);
+            step = step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+            floor
         })
         .take(gaps.len())
         .collect();
         assert!(
-            gaps.iter().zip(&delays).any(|(gap, delay)| gap < delay),
-            "no connect came before its scheduled delay: gaps {gaps:?}, delays {delays:?}"
+            gaps.iter().zip(&floors).any(|(gap, floor)| gap < floor),
+            "no connect came before its step's jitter floor: gaps {gaps:?}, floors {floors:?}"
         );
     }
 
     fn said_subscription<'a>(
         worker: &'a Arc<dyn Worker>,
         sink: &'a Said,
+        avail: &'a parking_lot::Mutex<()>,
     ) -> WorkerSubscription<'a, Said> {
         WorkerSubscription {
             worker,
@@ -1693,6 +1809,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail,
         }
     }
 
@@ -1703,7 +1820,8 @@ mod tests {
             applied: 41,
             ..Said::default()
         };
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         let request = async {
@@ -1758,6 +1876,7 @@ mod tests {
                 None,
                 &mut backoff,
                 |_| {},
+                &parking_lot::Mutex::new(()),
             )
             .await;
         });
@@ -1805,7 +1924,8 @@ mod tests {
                 .build(),
         );
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         let removal = async {
@@ -1864,7 +1984,8 @@ mod tests {
         for (script, expected, again) in scripts {
             let (worker, _engine) = connected(Script::Stream(script));
             let sink = Said::default();
-            let sub = said_subscription(&worker, &sink);
+            let avail = parking_lot::Mutex::new(());
+            let sub = said_subscription(&worker, &sink, &avail);
             let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
             let round =
                 Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -1883,7 +2004,8 @@ mod tests {
         }
 
         let sink = Arc::new(Said::default());
-        Rounds::remove_from_sink(Arc::clone(&sink), 7, "grpc://w1:9000").await;
+        let sink_bg = Arc::clone(&sink);
+        Rounds::run_sink_removal("grpc://w1:9000", move || sink_bg.removed_count(7)).await;
         assert_eq!(sink.calls(), ["removed 7"]);
     }
 
@@ -1893,7 +2015,10 @@ mod tests {
             removed_panics: true,
             ..Said::default()
         });
-        assert_eq!(Rounds::remove_from_sink(sink, 7, "grpc://w1:9000").await, 1);
+        assert_eq!(
+            Rounds::run_sink_removal("grpc://w1:9000", move || sink.removed_count(7)).await,
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1914,7 +2039,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 2)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -1954,7 +2080,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 1)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         backoff.grow();
@@ -1987,13 +2114,20 @@ mod tests {
         let expired = Status::out_of_range("the replay cursor expired");
         let (worker, _engine) = connected(Script::Refuse(expired));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         backoff.grow();
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         assert!(matches!(round, Round::Again));
-        assert_eq!(backoff.delay_ms(), INITIAL_RECONNECT_DELAY_MS);
+        assert_eq!(backoff.step_ms(), INITIAL_RECONNECT_DELAY_MS);
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS)
+                .contains(&backoff.delay_ms()),
+            "reset wait {} out of initial bounds",
+            backoff.delay_ms()
+        );
         assert_eq!(
             sink.calls(),
             ["cursor 7 rank 0", "resync 7 None out_of_range"]
@@ -2014,7 +2148,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0, 3)), Ok(chunk(7, 0, 2)), Ok(chunk(8, 1, 2))];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2090,7 +2225,8 @@ mod tests {
         ];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2129,19 +2265,37 @@ mod tests {
         assert_eq!(counted, Some(2.0), "{body}");
     }
 
-    /// One batch of one stored event that names `blocks` blocks.
-    fn one_event_batch(blocks: usize) -> KvEventBatch {
+    fn one_event_batch_with_tokens(
+        blocks: usize,
+        tokens_per_block: usize,
+        snapshot: bool,
+    ) -> KvEventBatch {
+        let block = common::KvBlock {
+            token_ids: vec![1; tokens_per_block],
+            ..Default::default()
+        };
         KvEventBatch {
             sequence_number: 1,
             events: vec![common::KvCacheEvent {
                 event_id: 1,
                 data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                    blocks: vec![common::KvBlock::default(); blocks],
+                    blocks: vec![block; blocks],
                     ..Default::default()
                 })),
             }],
+            snapshot: snapshot.then_some(KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: blocks as u64,
+                unknown_before: 0,
+            }),
             ..Default::default()
         }
+    }
+
+    /// One batch of one stored event that names `blocks` tokenless blocks.
+    fn one_event_batch(blocks: usize) -> KvEventBatch {
+        one_event_batch_with_tokens(blocks, 0, false)
     }
 
     /// The event stream `client` answers a subscription with.
@@ -2163,8 +2317,51 @@ mod tests {
         stream
     }
 
-    /// The steps of a batch are its events and the blocks they store or
-    /// remove.
+    /// Returns whether a task ran while `sink.admit` held the call for `batch`.
+    async fn admit_ran_meanwhile(batch: KvEventBatch, wait: Duration, label: &str) -> bool {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
+        let stream = event_stream(&client).await;
+        // Inside `admit` the sink spawns a task and waits for its answer.
+        // The one worker thread is the sink's, so the task answers only
+        // from a thread the runtime handed the tasks to.
+        let ran_meanwhile = Arc::new(AtomicBool::new(false));
+        let sink = Said {
+            in_admit: Some(Box::new({
+                let ran_meanwhile = Arc::clone(&ran_meanwhile);
+                move || {
+                    let (answer, answered) = mpsc::channel();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the task answers the sink, which waits for it"
+                    )]
+                    tokio::spawn(async move { answer.send(()).ok() });
+                    let ran = answered.recv_timeout(wait).is_ok();
+                    ran_meanwhile.store(ran, Ordering::SeqCst);
+                }
+            })),
+            ..Said::default()
+        };
+        // The drain is a task of the worker thread, as in a host.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case awaits the task to its end"
+        )]
+        let drain = tokio::spawn(async move {
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await
+        });
+        assert!(
+            matches!(drain.await, Ok(StreamResult::Ended)),
+            "{label}: the stream ends"
+        );
+        ran_meanwhile.load(Ordering::SeqCst)
+    }
+
+    /// Steps of a tokenless batch: its events and stored or removed blocks.
     #[test]
     fn the_steps_of_a_batch_are_its_events_and_the_blocks_they_name() {
         let mut batch = one_event_batch(3);
@@ -2179,6 +2376,21 @@ mod tests {
         // Three events, three stored blocks and two removed ones.
         assert!(takes_more_steps_than(&batch, 7));
         assert!(!takes_more_steps_than(&batch, 8));
+
+        let removed_only = KvEventBatch {
+            sequence_number: 2,
+            events: vec![common::KvCacheEvent {
+                event_id: 1,
+                data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                    block_hashes: vec![1, 2],
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        assert!(takes_more_steps_than(&removed_only, 1));
+        assert!(takes_more_steps_than(&removed_only, 2));
+        assert!(!takes_more_steps_than(&removed_only, 3));
 
         let flat = KvEventBatch {
             sequence_number: 2,
@@ -2197,61 +2409,130 @@ mod tests {
         assert!(!takes_more_steps_than(&flat, 5));
     }
 
+    #[test]
+    fn the_steps_of_a_batch_include_stored_token_ids() {
+        let mut batch = KvEventBatch {
+            sequence_number: 1,
+            events: vec![
+                common::KvCacheEvent {
+                    event_id: 1,
+                    data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                        blocks: vec![
+                            common::KvBlock {
+                                token_ids: vec![1, 2, 3],
+                                ..Default::default()
+                            },
+                            common::KvBlock {
+                                token_ids: vec![4, 5],
+                                ..Default::default()
+                            },
+                            common::KvBlock::default(),
+                        ],
+                        ..Default::default()
+                    })),
+                },
+                common::KvCacheEvent {
+                    event_id: 2,
+                    data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                        block_hashes: vec![6, 7],
+                        ..Default::default()
+                    })),
+                },
+                common::KvCacheEvent {
+                    event_id: 3,
+                    data: Some(kv_cache_event::Data::Stored(
+                        common::KvBlocksStored::default(),
+                    )),
+                },
+            ],
+            ..Default::default()
+        };
+        // Three events, three stored blocks, five token ids, two removed blocks = 13 steps.
+        assert!(takes_more_steps_than(&batch, 12));
+        assert!(!takes_more_steps_than(&batch, 13));
+
+        batch.events.push(common::KvCacheEvent {
+            event_id: 4,
+            data: Some(kv_cache_event::Data::Stored(
+                common::KvBlocksStored::default(),
+            )),
+        });
+        assert!(takes_more_steps_than(&batch, 13));
+        assert!(!takes_more_steps_than(&batch, 14));
+
+        let small_live = one_event_batch_with_tokens(8, 16, false);
+        assert!(!takes_more_steps_than(&small_live, BLOCKING_ADMIT_STEPS));
+
+        let wide_chunk = one_event_batch_with_tokens(32, 1_152, true);
+        assert!(takes_more_steps_than(&wide_chunk, BLOCKING_ADMIT_STEPS));
+
+        // Exact token boundary on one stored event with one block (1 + 1 + tokens).
+        let at_limit = one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 2, true);
+        let past_limit = one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 1, true);
+        assert!(!takes_more_steps_than(&at_limit, BLOCKING_ADMIT_STEPS));
+        assert!(takes_more_steps_than(&past_limit, BLOCKING_ADMIT_STEPS));
+    }
+
     /// A batch past [`BLOCKING_ADMIT_STEPS`] is admitted in a blocking
     /// section: on a runtime of one worker thread a task runs while the sink
     /// holds the call. A batch at the count is admitted in place, and no
     /// task runs meanwhile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_task_runs_while_a_batch_past_the_count_is_admitted() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-
         // An event is one step and each of its blocks one more.
         for (blocks, wait, meanwhile) in [
             (BLOCKING_ADMIT_STEPS - 1, Duration::from_millis(100), false),
             (BLOCKING_ADMIT_STEPS, Duration::from_secs(10), true),
         ] {
-            let (_worker, client) = connected(Script::Stream(vec![Ok(one_event_batch(blocks))]));
-            let stream = event_stream(&client).await;
-            // Inside `admit` the sink spawns a task and waits for its answer.
-            // The one worker thread is the sink's, so the task answers only
-            // from a thread the runtime handed the tasks to.
-            let ran_meanwhile = Arc::new(AtomicBool::new(false));
-            let sink = Said {
-                in_admit: Some(Box::new({
-                    let ran_meanwhile = Arc::clone(&ran_meanwhile);
-                    move || {
-                        let (answer, answered) = mpsc::channel();
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "the task answers the sink, which waits for it"
-                        )]
-                        tokio::spawn(async move { answer.send(()).ok() });
-                        let ran = answered.recv_timeout(wait).is_ok();
-                        ran_meanwhile.store(ran, Ordering::SeqCst);
-                    }
-                })),
-                ..Said::default()
-            };
-            // The drain is a task of the worker thread, as in a host.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the case awaits the task to its end"
-            )]
-            let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {})
-                    .await
-            });
-            assert!(
-                matches!(drain.await, Ok(StreamResult::Ended)),
-                "{blocks} blocks: the stream ends"
-            );
+            let label = format!("{blocks} blocks");
+            let ran = admit_ran_meanwhile(one_event_batch(blocks), wait, &label).await;
             assert_eq!(
-                ran_meanwhile.load(Ordering::SeqCst),
-                meanwhile,
-                "{blocks} blocks: whether a task ran while the sink held the call"
+                ran, meanwhile,
+                "{label}: whether a task ran while the sink held the call"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn batch_admission_path_for_live_block_heavy_and_token_heavy_batches() {
+        let cases = [
+            (
+                "small live batch (8 blocks x 16 tokens)",
+                one_event_batch_with_tokens(8, 16, false),
+                Duration::from_millis(100),
+                false,
+            ),
+            (
+                "snapshot chunk heavy in blocks",
+                one_event_batch_with_tokens(BLOCKING_ADMIT_STEPS, 0, true),
+                Duration::from_secs(10),
+                true,
+            ),
+            (
+                "snapshot chunk at exact token limit (1 block x limit-2 tokens)",
+                one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 2, true),
+                Duration::from_millis(100),
+                false,
+            ),
+            (
+                "snapshot chunk heavy in tokens (32 blocks x 1,152 tokens)",
+                one_event_batch_with_tokens(32, 1_152, true),
+                Duration::from_secs(10),
+                true,
+            ),
+            (
+                "snapshot chunk just past token limit (1 block x limit-1 tokens)",
+                one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 1, true),
+                Duration::from_secs(10),
+                true,
+            ),
+        ];
+
+        for (label, batch, wait, expected_off_thread) in cases {
+            let ran = admit_ran_meanwhile(batch, wait, label).await;
+            assert_eq!(
+                ran, expected_off_thread,
+                "{label}: whether a task ran while the sink held the call"
             );
         }
     }
@@ -2287,7 +2568,8 @@ mod tests {
         ];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2586,6 +2868,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let mut backoff = Backoff::new();
         let (_leave, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2628,6 +2911,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         monitor.flush_pushed_for_test();
@@ -2707,6 +2991,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&weak_sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2735,6 +3020,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2786,6 +3072,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
 
         for rank in 0..4_i32 {
@@ -2858,6 +3145,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&shared_weak),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let load = EngineLoad {
             running_requests: 3,
@@ -2910,6 +3198,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
 
         let drain_one = |batch: KvEventBatch| async {
@@ -2965,5 +3254,306 @@ mod tests {
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    /// Records each subscribe call's Tokio instant for paused-clock backoff tests.
+    #[derive(Clone, Debug)]
+    struct TimedEngine(Arc<TimedEngineInner>);
+
+    #[derive(Debug)]
+    struct TimedEngineInner {
+        inner: ScriptedEngine,
+        times: Mutex<Vec<tokio::time::Instant>>,
+        called: tokio::sync::Notify,
+        now: fn() -> tokio::time::Instant,
+    }
+
+    impl TimedEngine {
+        fn new(script: Script, now: fn() -> tokio::time::Instant) -> Self {
+            Self(Arc::new(TimedEngineInner {
+                inner: ScriptedEngine::new(script),
+                times: Mutex::new(Vec::new()),
+                called: tokio::sync::Notify::new(),
+                now,
+            }))
+        }
+
+        async fn wait_calls(&self, count: usize) {
+            loop {
+                let notified = self.0.called.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.0.times.lock().unwrap().len() >= count {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        fn call_times(&self) -> Vec<tokio::time::Instant> {
+            self.0.times.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnection for TimedEngine {
+        fn carries_admin_calls(&self) -> bool {
+            self.0.inner.carries_admin_calls()
+        }
+        fn is_alive(&self) -> bool {
+            self.0.inner.is_alive()
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+            self.0.inner.health_answer().await
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+            self.0.inner.get_loads().await
+        }
+        async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, Status> {
+            self.0.inner.flush_cache(timeout_s).await
+        }
+        async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, Status> {
+            self.0.inner.start_profile(options).await
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+            self.0.inner.stop_profile().await
+        }
+        async fn model_labels(&self) -> Result<std::collections::HashMap<String, String>, Status> {
+            self.0.inner.model_labels().await
+        }
+        async fn server_labels(&self) -> Result<std::collections::HashMap<String, String>, Status> {
+            self.0.inner.server_labels().await
+        }
+        async fn subscribe_kv_events(
+            &self,
+            start_seq: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+            self.0.times.lock().unwrap().push((self.0.now)());
+            self.0.called.notify_waiters();
+            self.0.inner.subscribe_kv_events(start_seq).await
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+            self.0.times.lock().unwrap().push((self.0.now)());
+            self.0.called.notify_waiters();
+            self.0.inner.subscribe_load_records().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnector for TimedEngine {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Ok(Arc::new(self.clone()))
+        }
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".into())
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Runs one subscriber loop until `calls` subscribe attempts and returns virtual-clock gaps.
+    async fn collect_reconnect_gaps(
+        script: Script,
+        backoff: &mut Backoff,
+        calls: usize,
+        now: fn() -> tokio::time::Instant,
+    ) -> Vec<Duration> {
+        let engine = TimedEngine::new(script, now);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(Arc::new(engine.clone()))
+                .build(),
+        );
+        let (leave, mut leaving) = oneshot::channel();
+        let avail = parking_lot::Mutex::new(());
+        let loop_fut = Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            EngineRoster::single_cell(&worker),
+            Some((Arc::new(Said::default()), 7)),
+            "m".to_string(),
+            &mut leaving,
+            None,
+            backoff,
+            |_| {},
+            &avail,
+        );
+        let stop = async {
+            engine.wait_calls(calls).await;
+            let _ = leave.send(());
+        };
+        tokio::join!(loop_fut, stop);
+        let times = engine.call_times();
+        assert!(
+            times.len() >= calls,
+            "expected at least {calls} calls, got {}",
+            times.len()
+        );
+        times[..calls]
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect()
+    }
+
+    #[test]
+    fn jitter_holds_step_bounds_varies_across_seeds_and_at_the_cap() {
+        use std::collections::HashSet;
+
+        let all_steps = [100_u64, 200, 400, 800, 1_600, 3_200, 5_000];
+        for step in all_steps {
+            assert_eq!(jittered_delay_ms(step, 0), step / 2);
+            assert_eq!(jittered_delay_ms(step, u64::MAX), step);
+        }
+
+        let mut step0_draws = HashSet::new();
+        for seed in 0..64_u64 {
+            let mut backoff = Backoff::with_seed(seed);
+            step0_draws.insert(backoff.delay_ms());
+            let mut expected_step = INITIAL_RECONNECT_DELAY_MS;
+            let mut cap_draws = HashSet::new();
+            for _ in 0..12 {
+                assert_eq!(backoff.step_ms(), expected_step);
+                let wait = backoff.delay_ms();
+                assert!(
+                    (expected_step / 2..=expected_step).contains(&wait),
+                    "seed {seed} step {expected_step}: wait {wait} out of [{}, {}]",
+                    expected_step / 2,
+                    expected_step,
+                );
+                if expected_step == MAX_RECONNECT_DELAY_MS {
+                    cap_draws.insert(wait);
+                }
+                backoff.grow();
+                expected_step = expected_step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+            }
+            assert!(
+                cap_draws.len() > 1,
+                "seed {seed}: cap waits should vary across retries, got {cap_draws:?}"
+            );
+        }
+        assert!(
+            step0_draws.len() > 1,
+            "initial waits should vary across seeds, got {step0_draws:?}"
+        );
+
+        let sample_default = || {
+            let mut b = Backoff::new();
+            (0..8)
+                .map(|_| {
+                    let ms = b.delay_ms();
+                    b.grow();
+                    ms
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(
+            sample_default(),
+            sample_default(),
+            "two default Backoff instances must draw distinct wait sequences"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_subscribers_do_not_reconnect_in_lockstep() {
+        let mut backoff_a = Backoff::with_seed(1);
+        let mut backoff_b = Backoff::with_seed(2);
+        let refusal = Script::Refuse(Status::unavailable("relay restarting"));
+        let (gaps_a, gaps_b) = tokio::join!(
+            collect_reconnect_gaps(
+                refusal.clone(),
+                &mut backoff_a,
+                9,
+                tokio::time::Instant::now
+            ),
+            collect_reconnect_gaps(refusal, &mut backoff_b, 9, tokio::time::Instant::now),
+        );
+        assert_ne!(
+            gaps_a, gaps_b,
+            "two subscribers reconnected in lockstep: both waited {gaps_a:?}"
+        );
+        assert_ne!(
+            gaps_a[0], gaps_b[0],
+            "even the first reconnect wait should spread across subscribers"
+        );
+        for (label, gaps) in [("a", &gaps_a), ("b", &gaps_b)] {
+            let mut step = INITIAL_RECONNECT_DELAY_MS;
+            for (index, &gap) in gaps.iter().enumerate() {
+                let floor = Duration::from_millis(step / 2);
+                let ceiling = Duration::from_millis(step);
+                assert!(
+                    gap >= floor && gap <= ceiling,
+                    "subscriber {label} retry {index}: gap {gap:?} out of [{floor:?}, {ceiling:?}]"
+                );
+                step = step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_stream_resets_the_jittered_backoff_to_the_initial_step() {
+        let refused = Script::Refuse(Status::unavailable("relay restarting"));
+        let healthy = Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]);
+        let script = Script::Sequence(vec![
+            refused.clone(),
+            refused.clone(),
+            refused,
+            healthy,
+            Script::Open,
+        ]);
+        let mut backoff = Backoff::with_seed(7);
+        let gaps = collect_reconnect_gaps(script, &mut backoff, 5, tokio::time::Instant::now).await;
+
+        let expected_steps = [100_u64, 200, 400, INITIAL_RECONNECT_DELAY_MS];
+        for (index, (&gap, &step)) in gaps.iter().zip(&expected_steps).enumerate() {
+            let floor = Duration::from_millis(step / 2);
+            let ceiling = Duration::from_millis(step);
+            assert!(
+                gap >= floor && gap <= ceiling,
+                "gap {index}: {gap:?} out of [{floor:?}, {ceiling:?}] (all gaps: {gaps:?})"
+            );
+        }
+        assert_eq!(
+            backoff.step_ms(),
+            INITIAL_RECONNECT_DELAY_MS * 2,
+            "after sleeping the reset initial step, backoff grows to step 1"
+        );
+    }
+
+    #[test]
+    fn next_u64_matches_splitmix64_reference_vectors() {
+        let mut state = 0_u64;
+        assert_eq!(
+            [
+                next_u64(&mut state),
+                next_u64(&mut state),
+                next_u64(&mut state),
+            ],
+            [
+                0xe220_a839_7b1d_cdaf,
+                0x6e78_9e6a_a1b9_65f4,
+                0x06c4_5d18_8009_454f,
+            ]
+        );
+        let mut nonzero = 1_u64;
+        assert_eq!(
+            [
+                next_u64(&mut nonzero),
+                next_u64(&mut nonzero),
+                next_u64(&mut nonzero),
+            ],
+            [
+                0x910a_2dec_8902_5cc1,
+                0xbeeb_8da1_658e_ec67,
+                0xf893_a2ee_fb32_555e,
+            ]
+        );
     }
 }

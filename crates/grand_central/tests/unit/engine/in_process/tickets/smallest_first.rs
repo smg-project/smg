@@ -11,7 +11,7 @@ fn entry(bands: (i32, i32), queue_order: QueueOrder) -> BandTerms {
         queue_timeout_ms: 10_000,
         starvation_threshold_ms: 500,
         queue_size: 64,
-        reserved_share: 0.0,
+        limit_percent: 100,
         queue_order,
     }
 }
@@ -38,6 +38,7 @@ fn of_size(band: i32, seed: u64, tokens: u32) -> Asked<'static> {
     let part = Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     Asked {
         part,
@@ -164,7 +165,11 @@ fn a_tickets_size_is_its_tokens_left_to_prefill_where_its_part_states_them() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let left = |seed, tokens, uncached| Asked {
-        part: Part { tokens, uncached },
+        part: Part {
+            tokens,
+            uncached,
+            output: 0,
+        },
         ..asked(-100, seed)
     };
     let first = filed(&tickets, &spec, &large(-100, 1), now);
@@ -231,7 +236,11 @@ fn a_ticket_of_another_part_is_looked_at_behind_one_found_too_large() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let left = |seed, tokens, uncached| Asked {
-        part: Part { tokens, uncached },
+        part: Part {
+            tokens,
+            uncached,
+            output: 0,
+        },
         ..asked(-100, seed)
     };
     let long = filed(&tickets, &spec, &left(1, 8 * FITS, 1), now);
@@ -294,6 +303,7 @@ fn beyond_its_32_smallest_the_bands_earliest_ticket_is_tried() {
             let part = Part {
                 tokens: 8 * FITS,
                 uncached: 1,
+                output: 0,
             };
             let arrival = Asked {
                 part,

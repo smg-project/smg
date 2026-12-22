@@ -39,7 +39,7 @@ use crate::{
         framework::{
             admission::{
                 percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule,
-                OwnLimit,
+                OwnLimit, RequestTerms,
             },
             limits::Limit,
         },
@@ -116,6 +116,7 @@ pub(super) fn admitted_of(
             let mut terms = Vec::with_capacity(load_limit.metrics.len());
             let mut signal_terms = Vec::new();
             let mut uncached = 0.0;
+            let mut request_terms = RequestTerms::default();
             for (place, metric) in load_limit.metrics.iter().enumerate() {
                 let (written, multiplier) = (metric.name.as_str(), metric.multiplier);
                 if written == AdmissionLoadLimit::UNCACHED_TOKENS {
@@ -124,6 +125,14 @@ pub(super) fn admitted_of(
                 }
                 if written == AdmissionLoadLimit::IN_FLIGHT {
                     terms.push((CostTerm::InFlight, multiplier));
+                    continue;
+                }
+                if written == AdmissionLoadLimit::REQUEST_PROMPT_TOKENS {
+                    request_terms.prompt = multiplier;
+                    continue;
+                }
+                if written == AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS {
+                    request_terms.output = multiplier;
                     continue;
                 }
                 let at = At::new(format!("{}.metrics[{place}]", at.0));
@@ -212,6 +221,7 @@ pub(super) fn admitted_of(
                     .map(|(_, signal, multiplier)| (signal, multiplier))
                     .collect(),
                 capacity: own,
+                request_terms,
             });
         }
         let places = || named.iter().map(|(place, _)| *place);
@@ -302,8 +312,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         }
     };
     let plain = |queue: &&AdmissionQueue| {
-        queue.reserved_share == 0.0
-            && queue.starvation_threshold_ms.is_none()
+        queue.starvation_threshold_ms.is_none()
             && queue.order.unwrap_or_default() == QueueOrder::Fifo
             && queue.size == Some(queue_size)
             && !queue.can_preempt
@@ -318,11 +327,16 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
         queue_size: queue.size.unwrap_or(0),
         queue_order: queue.order.unwrap_or_default(),
-        reserved_share: queue.reserved_share,
+        limit_percent: queue.limit_percent,
     };
     let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
     let entries = BandEntries::of(queues.iter().filter(gives_entry).map(entry));
-    let entries = entries.over(queues.iter().map(|queue| bands_of(queues, queue).1));
+    let ceilings = queues
+        .iter()
+        .map(|queue| (bands_of(queues, queue), queue.limit_percent));
+    let entries = entries
+        .over(queues.iter().map(|queue| bands_of(queues, queue).1))
+        .lowering(ceilings);
     let rights = queues.iter().filter(gives_entry);
     let rights = rights.map(|queue| (queue.can_preempt && enforce, reach(queue)));
     let hold = Hold {

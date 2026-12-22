@@ -292,6 +292,8 @@ fn passing_probe(worker_id: WorkerId, worker: &Arc<dyn Worker>) -> ProbeCompleti
         expected_revision: worker.revision(),
         launched_status: WorkerStatus::NotReady,
         probe_result: Ok(()),
+        probe_contact: liveness::contact_failure_seq(worker).map(|seq| (seq, liveness::now_ms())),
+        http2_downgraded: false,
     }
 }
 
@@ -647,6 +649,8 @@ async fn a_worker_that_fails_under_a_removal_scope_is_handed_over_by_id_and_revi
             url: worker.url().to_string(),
             reason: "refused".to_string(),
         }),
+        probe_contact: None,
+        http2_downgraded: false,
     };
 
     for _ in 1..10 {
@@ -972,6 +976,7 @@ async fn a_failed_mesh_import_under_removal_keeps_its_probe_slot() {
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -2432,6 +2437,7 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
 
     let removals = queue_due_probes(
         &registry,
+        None,
         &config_removing(UnhealthyRemovalScope::AllLocal),
         &mut next_check,
         &mut in_flight,
@@ -2464,6 +2470,7 @@ async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
     let first_round = start + Duration::from_secs(1);
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -2477,6 +2484,7 @@ async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
     let second_round = first_round + Duration::from_secs(60);
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -2515,6 +2523,7 @@ async fn the_discovery_default_removes_only_the_discovered_failed_worker() {
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &config_removing(UnhealthyRemovalScope::DiscoveryOwned),
         &mut next_check,
         &mut in_flight,
@@ -2919,6 +2928,8 @@ async fn a_pending_worker_that_never_passes_fails_at_the_cap_through_its_probes_
             url: worker.url().to_string(),
             reason: "refused".to_string(),
         }),
+        probe_contact: None,
+        http2_downgraded: false,
     };
 
     for probe in 1..10 {
@@ -2958,6 +2969,8 @@ async fn test_apply_probe_completion_discards_stale_probe_after_replace() {
             url: worker.url().to_string(),
             reason: "stale probe".to_string(),
         }),
+        probe_contact: None,
+        http2_downgraded: false,
     };
 
     let replacement = make_worker("http://w:1", 1, 1);
@@ -3112,6 +3125,7 @@ async fn a_replacement_during_probe_queue_is_not_admitted_by_the_replaced_worker
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &test_config(),
         &mut next_check,
         &mut in_flight,
@@ -3191,6 +3205,7 @@ async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
         &registry,
+        None,
         &config,
         &mut next_check,
         &mut in_flight,
@@ -6661,6 +6676,8 @@ async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
             url: probed.url().to_string(),
             reason: "refused".to_string(),
         }),
+        probe_contact: None,
+        http2_downgraded: false,
     };
     let answer = apply_probe_completion(&registry, &sink, completion, None, None).await;
     assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::NotReady));
@@ -7380,6 +7397,7 @@ async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
         let (_, join_due_visits) = count_schedule_visits(|| {
             queue_due_probes(
                 &registry,
+                None,
                 &config,
                 &mut next_check,
                 &mut in_flight,
@@ -7414,6 +7432,7 @@ async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
         let (_, leave_due_visits) = count_schedule_visits(|| {
             queue_due_probes(
                 &registry,
+                None,
                 &config,
                 &mut next_check,
                 &mut in_flight,
@@ -7546,5 +7565,1109 @@ async fn lagged_registry_event_clears_stale_schedule_and_rebuilds() {
     assert_eq!(
         next_check,
         DeadlineSchedule::from([(pending, now), (ready, now + Duration::from_secs(7))])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_default_health_config_not_ready_worker_recovers_after_five_seconds() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://recovering:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(HealthCheckConfig::default())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::NotReady);
+    registry.register(worker.clone()).unwrap();
+    let mut manager = WorkerManager::start(registry, test_config(), None);
+
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "first passing probe is short of success_threshold"
+    );
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "second probe has not fired before the 5 s default timeout"
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::Ready,
+        "second recovery probe promotes the worker after the 5 s default timeout"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_downgrade_without_not_ready_triggers_label_refresh() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{header::AUTHORIZATION, StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+        task::JoinSet,
+    };
+
+    use crate::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2RevalidatingSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2RevalidatingSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    const KEY: &str = "probe-bearer-key";
+    let accept_http2 = Arc::new(AtomicBool::new(true));
+    let saw_h2_auth = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let accept_http2 = Arc::clone(&accept_http2);
+        let saw_h2_auth = Arc::clone(&saw_h2_auth);
+        async move {
+            let expected = format!("Bearer {KEY}");
+            let routes = Router::new().fallback(move |request: Request| {
+                let accept_http2 = Arc::clone(&accept_http2);
+                let saw_h2_auth = Arc::clone(&saw_h2_auth);
+                let expected = expected.clone();
+                async move {
+                    let authorized = request
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        == Some(expected.as_str());
+                    if !authorized {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if request.version() == Version::HTTP_2 {
+                        saw_h2_auth.store(true, Ordering::Release);
+                        if !accept_http2.load(Ordering::Acquire) {
+                            return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                        }
+                    }
+                    StatusCode::OK.into_response()
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .api_key(KEY)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 2,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2RevalidatingSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+    let queue = RecordedQueue::default();
+    let run_one_probe = |worker_id: &WorkerId| {
+        let registry = Arc::clone(&registry);
+        let sink = Arc::clone(&sink);
+        let worker_id = worker_id.clone();
+        async move {
+            let now = tokio::time::Instant::now();
+            let mut next_check = DeadlineSchedule::from([(worker_id, now)]);
+            let mut in_flight = HashSet::new();
+            let mut probes: ProbeFutures = FuturesUnordered::new();
+            let removals = queue_due_probes(
+                &registry,
+                Some(&sink),
+                &test_config(),
+                &mut next_check,
+                &mut in_flight,
+                &mut probes,
+                now,
+            );
+            assert!(removals.is_empty());
+            probes.next().await.expect("probe completion")
+        }
+    };
+
+    let completion = run_one_probe(&worker_id).await;
+    assert!(completion.probe_result.is_ok());
+    assert!(!completion.http2_downgraded);
+    assert!(saw_h2_auth.load(Ordering::Acquire));
+    let answer =
+        apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+    assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+    assert!(queue.get_status(&url).is_none());
+
+    accept_http2.store(false, Ordering::Release);
+    let completion = run_one_probe(&worker_id).await;
+    assert!(completion.probe_result.is_ok());
+    assert!(completion.http2_downgraded);
+    let answer =
+        apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+    assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+    assert!(matches!(
+        queue.get_status(&url),
+        Some(HeldJob {
+            job_type: "RefreshWorkerLabels",
+            asker: Some(WorkerJobAsker::Health),
+        })
+    ));
+
+    let eof_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind eof");
+    let eof_url = format!("http://{}", eof_listener.local_addr().expect("eof addr"));
+    servers.spawn(async move {
+        let mut callers = JoinSet::new();
+        while let Ok((mut stream, _)) = eof_listener.accept().await {
+            callers.spawn(async move {
+                let mut head = [0_u8; 256];
+                let Ok(read) = stream.read(&mut head).await else {
+                    return;
+                };
+                if read == 0 || head[..read].starts_with(b"PRI ") {
+                    return;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let eof_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let eof_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&eof_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(eof_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 2,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    eof_worker.set_status(WorkerStatus::Ready);
+    let eof_id = registry
+        .register(Arc::clone(&eof_worker))
+        .expect("register eof");
+
+    let completion = run_one_probe(&eof_id).await;
+    assert!(completion.probe_result.is_ok());
+    assert!(completion.http2_downgraded);
+    let answer =
+        apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+    assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+    assert_eq!(eof_worker.status(), WorkerStatus::Ready);
+    assert!(matches!(
+        queue.get_status(&eof_url),
+        Some(HeldJob {
+            job_type: "RefreshWorkerLabels",
+            asker: Some(WorkerJobAsker::Health),
+        })
+    ));
+
+    servers.abort_all();
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{header::CONTENT_TYPE, HeaderValue, StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
+
+    use crate::{
+        connection::http_client::{answers_grpc, WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2ProbeSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2ProbeSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let (h2_resp_tx, mut h2_resp_rx) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let mode = Arc::clone(&mode);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let mode = Arc::clone(&mode);
+                let h2_resp_tx = h2_resp_tx.clone();
+                async move {
+                    let mut resp = StatusCode::OK.into_response();
+                    if request.version() == Version::HTTP_2 {
+                        match mode.load(Ordering::Acquire) {
+                            0 => {
+                                resp.headers_mut()
+                                    .insert("grpc-status", HeaderValue::from_static("12"));
+                            }
+                            1 => {
+                                resp.headers_mut().insert(
+                                    CONTENT_TYPE,
+                                    HeaderValue::from_static("application/grpc"),
+                                );
+                            }
+                            _ => {
+                                resp = StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                            }
+                        }
+                        let _ = h2_resp_tx.send((resp.status(), answers_grpc(resp.headers())));
+                    }
+                    resp
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 2,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2ProbeSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+
+    for (variant, label, expected_status, expected_grpc_headers) in [
+        (0_u8, "200 with grpc-status: 12", StatusCode::OK, true),
+        (1_u8, "200 with application/grpc", StatusCode::OK, true),
+        (
+            2_u8,
+            "headerless 415",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            false,
+        ),
+    ] {
+        mode.store(variant, Ordering::Release);
+        let queue = RecordedQueue::default();
+        let now = tokio::time::Instant::now();
+        let mut next_check = DeadlineSchedule::from([(worker_id.clone(), now)]);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            Some(&sink),
+            &test_config(),
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        let completion = probes.next().await.expect("probe completion");
+        let (status, has_grpc_headers) = h2_resp_rx
+            .try_recv()
+            .unwrap_or_else(|err| panic!("{label} must hit the HTTP/2 handler: {err}"));
+        assert_eq!(status, expected_status, "{label} HTTP/2 response status");
+        assert_eq!(
+            has_grpc_headers, expected_grpc_headers,
+            "{label} HTTP/2 gRPC header classification"
+        );
+        assert!(
+            h2_resp_rx.try_recv().is_err(),
+            "{label} must issue exactly one HTTP/2 probe"
+        );
+        assert!(completion.probe_result.is_ok(), "{label}");
+        assert!(
+            completion.http2_downgraded,
+            "HTTP/2 {label} must fail HTTP/2 revalidation"
+        );
+        let answer =
+            apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+        assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(
+            matches!(
+                queue.get_status(&url),
+                Some(HeldJob {
+                    job_type: "RefreshWorkerLabels",
+                    asker: Some(WorkerJobAsker::Health),
+                })
+            ),
+            "{label} must queue RefreshWorkerLabels"
+        );
+    }
+
+    servers.abort_all();
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_503_and_timeout_do_not_trigger_label_refresh() {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    use crate::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2ProbeSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2ProbeSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let h2_hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let mode = Arc::clone(&mode);
+        let h2_hits = Arc::clone(&h2_hits);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let mode = Arc::clone(&mode);
+                let h2_hits = Arc::clone(&h2_hits);
+                async move {
+                    if request.version() == Version::HTTP_2 {
+                        h2_hits.fetch_add(1, Ordering::AcqRel);
+                        match mode.load(Ordering::Acquire) {
+                            0 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            _ => {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                            }
+                        }
+                    }
+                    StatusCode::OK.into_response()
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 1,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2ProbeSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+
+    for (idx, (variant, label)) in [(0_u8, "HTTP/2 503"), (1_u8, "HTTP/2 timeout")]
+        .into_iter()
+        .enumerate()
+    {
+        mode.store(variant, Ordering::Release);
+        let queue = RecordedQueue::default();
+        let now = tokio::time::Instant::now();
+        let mut next_check = DeadlineSchedule::from([(worker_id.clone(), now)]);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            Some(&sink),
+            &test_config(),
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        let completion = probes.next().await.expect("probe completion");
+        assert_eq!(
+            h2_hits.load(Ordering::Acquire),
+            idx + 1,
+            "{label} must hit the HTTP/2 handler"
+        );
+        assert!(completion.probe_result.is_ok(), "{label}");
+        assert!(
+            !completion.http2_downgraded,
+            "{label} must be inconclusive and not trigger a downgrade"
+        );
+        let answer =
+            apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+        assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+        assert!(
+            queue.get_status(&url).is_none(),
+            "{label} must queue no label refresh"
+        );
+    }
+
+    servers.abort_all();
+}
+
+#[tokio::test]
+async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failure() {
+    use std::{sync::mpsc, thread, time::Instant};
+
+    use crate::runtime::StallReason;
+
+    let stall = Duration::from_secs(1);
+    let elapsed = Duration::from_millis(liveness::now_ms());
+    thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old = make_worker("http://w-stale-probe-order:1", 1, 1);
+    old.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(old.clone()).unwrap();
+    let old_rev = old.revision();
+    let stale_probe = ProbeCompletion {
+        worker_id: worker_id.clone(),
+        worker: old.clone(),
+        expected_revision: old_rev,
+        launched_status: WorkerStatus::Ready,
+        probe_result: Ok(()),
+        probe_contact: liveness::contact_failure_seq(&old).map(|seq| (seq, liveness::now_ms())),
+        http2_downgraded: false,
+    };
+
+    let replacement = make_worker("http://w-stale-probe-order:1", 1, 1);
+    assert!(registry.replace(&worker_id, replacement.clone()));
+    let rt = replacement.runtime_state().unwrap();
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let rt_hold = Arc::clone(&rt);
+    let hold_thread = thread::spawn(move || {
+        let _liveness = rt_hold.liveness_lock();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+
+    let repl_fail = Arc::clone(&replacement);
+    let fail_thread = thread::spawn(move || {
+        liveness::on_contact_failed(&repl_fail, "primary transport");
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !rt.failure_queued_for_test() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for replacement transport failure to queue"
+        );
+        thread::yield_now();
+    }
+
+    let answer = apply_probe_completion(&registry, &*registry, stale_probe, None, None).await;
+    assert_eq!(answer, ProbeAnswer::Stale);
+
+    release_tx.send(()).unwrap();
+    hold_thread.join().unwrap();
+    fail_thread.join().unwrap();
+
+    assert!(
+        rt.transport_failure_pending(),
+        "stale passing probe from retired worker must not advance epoch and cancel replacement's queued failure"
+    );
+
+    rt.set_last_contact_for_test(1);
+    liveness::sweep_with(&replacement, stall, Duration::from_secs(3), Duration::ZERO);
+    assert_eq!(
+        replacement.stall_reason(),
+        Some(StallReason::Unreachable),
+        "idle sweep must still mark replacement Unreachable after its queued failure"
+    );
+
+    // A stale passing probe must also leave an active Unreachable veto intact.
+    let stale_while_unreachable = ProbeCompletion {
+        worker_id: worker_id.clone(),
+        worker: old.clone(),
+        expected_revision: old_rev,
+        launched_status: WorkerStatus::Ready,
+        probe_result: Ok(()),
+        probe_contact: liveness::contact_failure_seq(&old).map(|seq| (seq, liveness::now_ms())),
+        http2_downgraded: false,
+    };
+    assert_eq!(
+        apply_probe_completion(&registry, &*registry, stale_while_unreachable, None, None).await,
+        ProbeAnswer::Stale
+    );
+    assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+    assert!(rt.transport_failure_pending());
+
+    // The replacement's own passing probe still clears Unreachable and pending failure.
+    let live_probe = ProbeCompletion {
+        worker_id: worker_id.clone(),
+        worker: replacement.clone(),
+        expected_revision: replacement.revision(),
+        launched_status: WorkerStatus::Ready,
+        probe_result: Ok(()),
+        probe_contact: liveness::contact_failure_seq(&replacement)
+            .map(|seq| (seq, liveness::now_ms())),
+        http2_downgraded: false,
+    };
+    assert_ne!(
+        apply_probe_completion(&registry, &*registry, live_probe, None, None).await,
+        ProbeAnswer::Stale
+    );
+    assert_eq!(replacement.stall_reason(), None);
+    assert!(!rt.transport_failure_pending());
+}
+
+#[tokio::test]
+async fn passing_probe_does_not_erase_disconnect_queued_after_probe_succeeded() {
+    use std::{sync::mpsc, thread, time::Instant};
+
+    use crate::runtime::StallReason;
+
+    let stall = liveness::budgets().stall;
+    let elapsed = Duration::from_millis(liveness::now_ms());
+    thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-probe-late-disconnect:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(worker.clone()).unwrap();
+    let rt = worker.runtime_state().unwrap();
+    let config = test_config();
+
+    let run_one_probe = || {
+        let mut next_check = DeadlineSchedule::new();
+        let now = tokio::time::Instant::now();
+        next_check.insert(worker_id.clone(), now);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            None,
+            &config,
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        probes
+    };
+
+    // Probe succeeds while worker is Ready, then waits on mutation lock behind a sweep while a disconnect queues.
+    let mut probes = run_one_probe();
+    let completion = probes.next().await.expect("probe completed");
+    assert!(completion.probe_result.is_ok());
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (reg_hold, w_hold, rt_hold) = (Arc::clone(&registry), Arc::clone(&worker), Arc::clone(&rt));
+    let hold_thread = thread::spawn(move || {
+        reg_hold.with_current_worker(&w_hold, || {
+            let _liveness = rt_hold.liveness_lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+    });
+    held_rx.recv().unwrap();
+
+    let base_refs = registry.mutation_lock_strong_count(&worker_id);
+    let reg_apply = Arc::clone(&registry);
+    let apply_handle = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(apply_probe_completion(
+            &reg_apply,
+            &*reg_apply,
+            completion,
+            None,
+            None,
+        ))
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while registry.mutation_lock_strong_count(&worker_id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for apply_probe_completion to block on mutation lock"
+        );
+        thread::yield_now();
+    }
+
+    let w_fail = Arc::clone(&worker);
+    let fail_thread = thread::spawn(move || {
+        liveness::on_contact_failed(&w_fail, "primary transport");
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !rt.failure_queued_for_test() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for disconnect to queue behind sweep"
+        );
+        thread::yield_now();
+    }
+
+    release_tx.send(()).unwrap();
+    hold_thread.join().unwrap();
+    fail_thread.join().unwrap();
+    let answer = apply_handle.await.unwrap();
+    assert_ne!(answer, ProbeAnswer::Stale);
+
+    assert!(
+        rt.transport_failure_pending(),
+        "passing probe captured before disconnect must not erase newer queued failure"
+    );
+    rt.set_last_contact_for_test(1);
+    liveness::sweep_with(&worker, stall, Duration::from_secs(3), Duration::ZERO);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "idle sweep must still mark worker Unreachable after newer disconnect"
+    );
+
+    // A probe that succeeds AFTER the failure (with no newer disconnect) still recovers Unreachable.
+    let mut probes2 = run_one_probe();
+    let recovery = probes2.next().await.expect("recovery probe completed");
+    assert!(recovery.probe_result.is_ok());
+    let answer2 = apply_probe_completion(&registry, &*registry, recovery, None, None).await;
+    assert_ne!(answer2, ProbeAnswer::Stale);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!rt.transport_failure_pending());
+
+    // A probe that succeeded before a disconnect that already armed Unreachable must not lift it.
+    let mut probes3 = run_one_probe();
+    let before_outage = probes3.next().await.expect("pre-outage probe completed");
+    assert!(before_outage.probe_result.is_ok());
+    rt.set_last_contact_for_test(1);
+    liveness::on_contact_failed(&worker, "primary transport");
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(rt.transport_failure_pending());
+
+    let answer3 = apply_probe_completion(&registry, &*registry, before_outage, None, None).await;
+    assert_ne!(answer3, ProbeAnswer::Stale);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "pre-disconnect passing probe must not lift Unreachable armed by a newer disconnect"
+    );
+    assert!(rt.transport_failure_pending());
+
+    // A probe whose captured success timestamp is already older than stall publishes that stamp
+    // monotonically rather than fabricating a fresh now_ms() at apply time.
+    liveness::on_contact(&worker);
+    assert_eq!(worker.stall_reason(), None);
+    rt.set_last_contact_for_test(1);
+    let delayed_probe = ProbeCompletion {
+        worker_id: worker_id.clone(),
+        worker: worker.clone(),
+        expected_revision: worker.revision(),
+        launched_status: WorkerStatus::Ready,
+        probe_result: Ok(()),
+        probe_contact: liveness::contact_failure_seq(&worker).map(|seq| (seq, 1)),
+        http2_downgraded: false,
+    };
+    let answer4 = apply_probe_completion(&registry, &*registry, delayed_probe, None, None).await;
+    assert_ne!(answer4, ProbeAnswer::Stale);
+    assert!(
+        rt.contact_age() >= stall,
+        "delayed probe completion must publish captured contact_ms, not apply-time now_ms()"
+    );
+}
+
+#[tokio::test]
+async fn retired_unadopted_load_poll_failure_does_not_invalidate_replacement_probe() {
+    use std::{slice, thread};
+
+    use crate::{
+        common_proto::KvEventBatch,
+        load::monitor::WorkerMonitor,
+        runtime::StallReason,
+        test_support::Members,
+        worker::{ProfileOptions, WorkerLoadResponse, WorkerSpec},
+    };
+
+    #[derive(Debug)]
+    struct FailingLoadsConnection;
+
+    #[async_trait::async_trait]
+    impl EngineConnection for FailingLoadsConnection {
+        #[cfg(feature = "workflow")]
+        fn routable_zmq_ranks(&self) -> Option<usize> {
+            None
+        }
+
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })
+        }
+
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            Err(tonic::Status::unavailable("retired engine transport down"))
+        }
+
+        async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _options: &ProfileOptions,
+        ) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _start_seq: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    let stall = liveness::budgets().stall;
+    let elapsed = Duration::from_millis(liveness::now_ms());
+    thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut old_spec = WorkerSpec::new("grpc://w-retired-poll-probe:1");
+    old_spec.connection_mode = ConnectionMode::Grpc;
+    old_spec.runtime_type = RuntimeType::Sglang;
+    old_spec.dp_base_url = Some("grpc://eng-a:1".to_string());
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(old_spec)
+            .engine_connection(FailingLoadsConnection)
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    old.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(old.clone()).unwrap();
+
+    let mut repl_spec = WorkerSpec::new("grpc://w-retired-poll-probe:1");
+    repl_spec.connection_mode = ConnectionMode::Grpc;
+    repl_spec.runtime_type = RuntimeType::Sglang;
+    repl_spec.dp_base_url = Some("grpc://eng-b:1".to_string());
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(repl_spec)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    assert!(registry.replace(&worker_id, replacement.clone()));
+    let rt = replacement.runtime_state().unwrap();
+
+    rt.set_last_contact_for_test(1);
+    liveness::on_contact_failed(&replacement, "primary transport");
+    assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+    assert!(rt.transport_failure_pending());
+
+    let config = test_config();
+    let mut next_check = DeadlineSchedule::new();
+    let now = tokio::time::Instant::now();
+    next_check.insert(worker_id.clone(), now);
+    let mut in_flight = HashSet::new();
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+    let removals = queue_due_probes(
+        &registry,
+        None,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        now,
+    );
+    assert!(removals.is_empty());
+    let completion = probes.next().await.expect("replacement probe completed");
+    assert!(completion.probe_result.is_ok());
+
+    let seq_before = rt.contact_failure_seq();
+    assert!(
+        WorkerMonitor::<Members>::fetch_backend_load(slice::from_ref(&old))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rt.contact_failure_seq(),
+        seq_before,
+        "retired unadopted transport load-poll failure must not advance shared failure_seq"
+    );
+
+    let answer = apply_probe_completion(&registry, &*registry, completion, None, None).await;
+    assert_ne!(answer, ProbeAnswer::Stale);
+    assert_eq!(
+        replacement.stall_reason(),
+        None,
+        "retired unadopted transport failure must not discard replacement's passing probe recovery"
+    );
+    assert!(!rt.transport_failure_pending());
+
+    // Same-engine unadopted (API-key rotation): retired load poll must also not advance failure_seq.
+    let mut key_old_spec = WorkerSpec::new("grpc://w-retired-key-poll:1");
+    key_old_spec.connection_mode = ConnectionMode::Grpc;
+    key_old_spec.runtime_type = RuntimeType::Sglang;
+    key_old_spec.api_key = Some("k1".to_string());
+    let key_old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(key_old_spec)
+            .engine_connection(FailingLoadsConnection)
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    let key_id = registry.register(key_old.clone()).unwrap();
+    let mut key_new_spec = WorkerSpec::new("grpc://w-retired-key-poll:1");
+    key_new_spec.connection_mode = ConnectionMode::Grpc;
+    key_new_spec.runtime_type = RuntimeType::Sglang;
+    key_new_spec.api_key = Some("k2".to_string());
+    let key_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(key_new_spec)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    assert!(registry.replace(&key_id, key_new.clone()));
+    let key_rt = key_new.runtime_state().unwrap();
+    let key_seq = key_rt.contact_failure_seq();
+    assert!(
+        WorkerMonitor::<Members>::fetch_backend_load(slice::from_ref(&key_old))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        key_rt.contact_failure_seq(),
+        key_seq,
+        "unadopted same-engine retired transport failure must not advance shared failure_seq"
+    );
+
+    // Adopted same-engine transport: failure on the shared live connection still advances failure_seq.
+    let adopted_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-adopted-poll:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    let adopted_old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-adopted-poll:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(FailingLoadsConnection)
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    let adopted_id = registry.register(adopted_old.clone()).unwrap();
+    assert!(registry.replace(&adopted_id, adopted_new.clone()));
+    let adopted_rt = adopted_new.runtime_state().unwrap();
+    let adopted_seq = adopted_rt.contact_failure_seq();
+    assert!(
+        WorkerMonitor::<Members>::fetch_backend_load(slice::from_ref(&adopted_old))
+            .await
+            .is_err()
+    );
+    assert_ne!(
+        adopted_rt.contact_failure_seq(),
+        adopted_seq,
+        "adopted live transport failure must still advance failure_seq"
     );
 }

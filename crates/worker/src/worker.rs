@@ -23,7 +23,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(feature = "axum")]
 use serde_json::json;
 
-use super::{identity::endpoint::Endpoint, model_card::ModelCard, value_bounds};
+use super::{
+    identity::endpoint::Endpoint,
+    model_card::ModelCard,
+    settings::{
+        DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+        DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+    },
+    value_bounds,
+};
 
 pub const DEFAULT_WORKER_PRIORITY: u32 = 50;
 pub const DEFAULT_WORKER_COST: f32 = 1.0;
@@ -434,19 +443,19 @@ fn default_cost() -> f32 {
 }
 
 fn default_health_check_timeout() -> u64 {
-    30
+    DEFAULT_HEALTH_CHECK_TIMEOUT_SECS
 }
 
 fn default_health_check_interval() -> u64 {
-    60
+    DEFAULT_HEALTH_CHECK_INTERVAL_SECS
 }
 
 fn default_health_success_threshold() -> u32 {
-    2
+    DEFAULT_HEALTH_SUCCESS_THRESHOLD
 }
 
 fn default_health_failure_threshold() -> u32 {
-    3
+    DEFAULT_HEALTH_FAILURE_THRESHOLD
 }
 
 fn default_max_connection_attempts() -> u32 {
@@ -454,13 +463,13 @@ fn default_max_connection_attempts() -> u32 {
 }
 
 fn default_drain_settle_secs() -> u64 {
-    5
+    DEFAULT_DRAIN_SETTLE_SECS
 }
 
 /// Health check configuration shared across protocol and runtime layers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HealthCheckConfig {
-    /// Health check timeout in seconds (default: 30).
+    /// Health check timeout in seconds (default: 5).
     #[serde(default = "default_health_check_timeout")]
     pub timeout_secs: u64,
 
@@ -488,16 +497,21 @@ pub struct HealthCheckConfig {
     pub drain_settle_secs: u64,
 }
 
+impl HealthCheckConfig {
+    /// Default health check settings shared by the gateway and Grand Central.
+    pub const DEFAULT: Self = Self {
+        timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+        check_interval_secs: DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+        success_threshold: DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+        failure_threshold: DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        disable_health_check: false,
+        drain_settle_secs: DEFAULT_DRAIN_SETTLE_SECS,
+    };
+}
+
 impl Default for HealthCheckConfig {
     fn default() -> Self {
-        Self {
-            timeout_secs: default_health_check_timeout(),
-            check_interval_secs: default_health_check_interval(),
-            success_threshold: default_health_success_threshold(),
-            failure_threshold: default_health_failure_threshold(),
-            disable_health_check: false,
-            drain_settle_secs: default_drain_settle_secs(),
-        }
+        Self::DEFAULT
     }
 }
 
@@ -1211,6 +1225,14 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
+/// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportState {
+    Connected,
+    Failed,
+}
+pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]
@@ -1218,6 +1240,7 @@ pub struct EngineDial {
     api_key: Option<Arc<str>>,
     key_unsent: bool,
     policy: Option<Arc<dyn GrpcSendPolicy>>,
+    transport_hook: Option<TransportStateHook>,
 }
 
 impl EngineDial {
@@ -1233,6 +1256,16 @@ impl EngineDial {
 
     pub fn policy_guard(&self) -> Option<&Arc<dyn GrpcSendPolicy>> {
         self.policy.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_transport_hook(mut self, hook: Option<TransportStateHook>) -> Self {
+        self.transport_hook = hook;
+        self
+    }
+
+    pub fn transport_hook(&self) -> Option<&TransportStateHook> {
+        self.transport_hook.as_ref()
     }
 
     // HTTP/2 allows an internal tab but no trailing whitespace.
@@ -2946,6 +2979,22 @@ mod health_check_drain_settle_tests {
         let cfg: HealthCheckConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.drain_settle_secs, 5);
     }
+
+    #[test]
+    fn test_health_check_config_defaults_and_empty_json_use_shared_timeout() {
+        let expected = HealthCheckConfig {
+            timeout_secs: 5,
+            check_interval_secs: 60,
+            success_threshold: 2,
+            failure_threshold: 3,
+            disable_health_check: false,
+            drain_settle_secs: 5,
+        };
+        assert_eq!(HealthCheckConfig::DEFAULT, expected);
+        assert_eq!(HealthCheckConfig::default(), expected);
+        let from_empty: HealthCheckConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, expected);
+    }
 }
 
 #[cfg(test)]
@@ -3386,6 +3435,15 @@ mod debug_tests {
         }
         let bare = EngineDial::default();
         assert_eq!(bare.api_key(), None);
+        assert!(bare.transport_hook().is_none());
+        let observed = bare
+            .clone()
+            .with_transport_hook(Some(std::sync::Arc::new(|_| {})));
+        assert!(observed.transport_hook().is_some());
+        assert_eq!(
+            format!("{observed:?}"),
+            "EngineDial { api_key: None, key_unsent: false }"
+        );
         assert_eq!(
             format!("{bare:?}"),
             "EngineDial { api_key: None, key_unsent: false }"

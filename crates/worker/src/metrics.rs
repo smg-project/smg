@@ -200,6 +200,47 @@ pub mod handles {
         len < MAX_KEPT_PER_MAP && !is_sentinel(label)
     }
 
+    /// A match requires equal lengths and identical bytes. Ids up to 64 bytes avoid `memcmp`. From
+    /// 2 to 64 bytes, words from both ends cover the entire id.
+    #[inline(always)]
+    fn label_eq(label: &str, model_id: &str) -> bool {
+        let (a, b) = (label.as_bytes(), model_id.as_bytes());
+        let n = a.len();
+        if n != b.len() {
+            return false;
+        }
+        if n > 64 {
+            return a == b;
+        }
+        let differ = |at: usize| {
+            let word = |s: &[u8]| s[at..].first_chunk().map_or(0, |w| u128::from_ne_bytes(*w));
+            word(a) ^ word(b)
+        };
+        if n >= 32 {
+            return differ(0) | differ(16) | differ(n - 32) | differ(n - 16) == 0;
+        }
+        if n >= 16 {
+            return differ(0) | differ(n - 16) == 0;
+        }
+        if n >= 8 {
+            return ends_eq(a, b, u64::from_ne_bytes);
+        }
+        if n >= 4 {
+            return ends_eq(a, b, u32::from_ne_bytes);
+        }
+        if n >= 2 {
+            return ends_eq(a, b, u16::from_ne_bytes);
+        }
+        n == 0 || a[0] == b[0]
+    }
+
+    /// Whether `a` and `b`, of `N` bytes or more, agree in their first and last `N` bytes.
+    #[inline(always)]
+    fn ends_eq<const N: usize, W: PartialEq>(a: &[u8], b: &[u8], word: fn([u8; N]) -> W) -> bool {
+        let ends = |s: &[u8]| Some((word(*s.first_chunk()?), word(*s.last_chunk()?)));
+        ends(a) == ends(b)
+    }
+
     fn find_model_handle<'a, H, S: BuildHasher>(
         map: &'a HashMap<Arc<str>, H, S>,
         model_id: &str,
@@ -207,7 +248,7 @@ pub mod handles {
         if map.len() == 1 {
             map.iter()
                 .next()
-                .filter(|&(label, _)| **label == *model_id)
+                .filter(|&(label, _)| label_eq(label, model_id))
                 .map(|(_, handle)| handle)
         } else {
             map.get(model_id)
@@ -379,6 +420,31 @@ pub mod handles {
             assert_eq!(builds.get(), 2);
             assert_eq!(map.len(), 2);
             assert_eq!(used, [70, 70, 71, 70, 71]);
+        }
+
+        /// Run `cargo test -p smg-worker --features metrics one_model_lookup`.
+        #[test]
+        fn one_model_lookup_requires_equal_length_and_matching_bytes() {
+            for len in 0..=70 {
+                let id: Vec<u8> = (0..len).map(|i| b"abcdefghij"[i % 10]).collect();
+                let id = String::from_utf8(id).expect("ascii");
+                let map = HashMap::from([(Arc::<str>::from(id.as_str()), len)]);
+                assert_eq!(find_model_handle(&map, &id), Some(&len), "{len} bytes");
+                // A longer id can match both words compared by `ends_eq`.
+                for longer in [format!("{id}a"), format!("{id}a{id}")] {
+                    assert_eq!(find_model_handle(&map, &longer), None, "{id} vs {longer}");
+                }
+                for at in 0..len {
+                    let mut off = id.clone().into_bytes();
+                    off[at] = b'_';
+                    let off = String::from_utf8(off).expect("ascii");
+                    assert_eq!(
+                        find_model_handle(&map, &off),
+                        None,
+                        "{len} bytes, byte {at}"
+                    );
+                }
+            }
         }
 
         #[test]

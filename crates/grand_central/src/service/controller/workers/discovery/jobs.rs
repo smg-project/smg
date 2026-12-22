@@ -7,6 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use smg_service_discovery::DISCOVERY_ID_LABEL;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
@@ -214,12 +215,10 @@ fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSe
     }
 }
 
-/// A gRPC server answers the HTTP/2 prior-knowledge probe with success, so an address with no
-/// scheme is probed over HTTP/1.1 alone.
+/// Disable idle reuse so HTTP/2 negotiation dials fresh connections instead of winning on a pooled
+/// HTTP/2 stream.
 fn probed(mut spec: WorkerSpec) -> WorkerSpec {
-    if spec.http_pool.http2.is_none() && ConnectionMode::from_url(&spec.url).is_none() {
-        spec.http_pool.http2 = Some(false);
-    }
+    spec.http_pool.pool_max_idle_per_host = Some(0);
     spec
 }
 
@@ -341,16 +340,22 @@ impl Jobs {
         !find_workers_by_url(&self.registry, url).is_empty()
     }
 
-    fn found_here(&self, url: &str) -> bool {
+    fn found_here_ids(&self, url: &str) -> impl Iterator<Item = Option<String>> + '_ {
         find_workers_by_url(&self.registry, url)
-            .iter()
-            .any(|standing| {
-                let object = self.registry.get_id_by_url(standing.url());
-                let row = object.and_then(|object| self.objects.row_of(&object));
-                row.is_some_and(|row| {
-                    matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
-                })
-            })
+            .into_iter()
+            .filter_map(|w| self.objects.row_of(&self.registry.get_id_by_url(w.url())?))
+            .filter(|r| matches!(&r.maker, Registrant::Provider(b) if b.provider() == DISCOVERY))
+            .map(|r| r.facts.labels.get(DISCOVERY_ID_LABEL).cloned())
+    }
+
+    fn found_here(&self, url: &str) -> bool {
+        self.found_here_matches(url, None).is_some()
+    }
+
+    fn found_here_matches(&self, url: &str, id: Option<&str>) -> Option<bool> {
+        let mut ids = self.found_here_ids(url).peekable();
+        ids.peek()?;
+        Some(ids.all(|found| found.as_deref() == id))
     }
 
     fn registration_wait(&self) -> Duration {
@@ -378,6 +383,10 @@ impl WorkflowHost for Jobs {
         &self.settings
     }
 
+    fn requires_http1_on_clear_text(&self) -> bool {
+        true
+    }
+
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
         self.objects.registration_connector()
     }
@@ -393,9 +402,16 @@ impl JobHost for Jobs {
             WorkerJob::Add {
                 spec, mode, asker, ..
             } => {
-                // What a pass asked for the address is answered by this job, however it ends.
+                // Re-armed below only if a timeout cancels this recovery run before it writes.
                 let behind_a_return = self.owed.answer(&spec.url);
                 if let Some(why) = self.held_by_another(&spec.url, asker) {
+                    return Err(format!("the registration ended ahead of its dial: {why}"));
+                }
+                let discovery_id = spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str);
+                if behind_a_return
+                    && self.found_here_matches(&spec.url, discovery_id) == Some(false)
+                {
+                    let why = "another discovered instance stands at the address";
                     return Err(format!("the registration ended ahead of its dial: {why}"));
                 }
                 let mut data = Registration::new(
@@ -412,9 +428,29 @@ impl JobHost for Jobs {
                     .await
                     .map_err(|error| format!("the registration did not start: {error:?}"))?;
                 let label = Endpoint::redacted_str(&spec.url);
-                self.registration
-                    .wait_for_completion(run, &label, self.registration_wait())
-                    .await
+                let (eng, wait) = (&self.registration, self.registration_wait());
+                let state = match eng.wait_for_terminal_state(run, &label, wait).await {
+                    Ok(state) => state,
+                    Err(timeout) => match eng.cancel_workflow_if_active(run).await {
+                        Ok(true) => {
+                            let ended = eng.wait_for_terminal_state(run, &label, wait).await;
+                            let wrote = matches!(&ended, Ok(s) if s.context.data.workers.is_some());
+                            if behind_a_return
+                                && !wrote
+                                && self.found_here_matches(&spec.url, discovery_id) == Some(true)
+                            {
+                                self.owed.owe(&spec.url, discovery_id);
+                            }
+                            return Err(match ended {
+                                Ok(_) => format!("{timeout}; its run was cancelled"),
+                                Err(err) => format!("{timeout}; cancelled run did not end: {err}"),
+                            });
+                        }
+                        Ok(false) => eng.wait_for_terminal_state(run, &label, wait).await?,
+                        Err(_) => return Err(timeout),
+                    },
+                };
+                wfaas::completion_outcome(&state, &label)
             }
             WorkerJob::Remove {
                 url,
@@ -444,9 +480,15 @@ impl JobHost for Jobs {
                 self.removal
                     .wait_for_completion(run, &label, self.removal_wait)
                     .await
+                    .inspect(|_| self.owed.retain_standing_for(&self.objects, url))
             }
             WorkerJob::RefreshLabels { url, .. } => {
-                if self.found_here(url) && self.owed.owe(url) {
+                let mut ids = self.found_here_ids(url);
+                let owed = ids.next().is_some_and(|first| {
+                    let id = ids.all(|id| id == first).then_some(first).flatten();
+                    self.owed.owe(url, id.as_deref())
+                });
+                if owed {
                     Ok("the worker's source registers it again at its next pass".to_owned())
                 } else {
                     Ok("no row of this replica's discovery stands at the address".to_owned())

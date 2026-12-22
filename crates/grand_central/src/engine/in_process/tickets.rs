@@ -15,7 +15,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Notify;
 use tracing::info;
 
@@ -73,8 +73,8 @@ const _: () = assert!(TenantFair::EVERY_TURN == BandTerms::every_turn(QueueOrder
 
 pub(crate) trait Room {
     fn holds(&self, band: i32) -> bool;
-    /// A starved ticket (`band` is `None`) skips the band's reserve and the fit-a-worker test,
-    /// even when a queue covers `i32::MAX`.
+    /// A starved ticket (`band` is `None`) skips the queue's `limit_percent` and the fit-a-worker
+    /// test, even when a queue covers `i32::MAX`.
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
@@ -85,7 +85,7 @@ pub(crate) trait Room {
     /// Ends a turn taken by [`Self::book`].
     fn unbook(&self, part: Part, pools: u8);
     /// Keeps the latch and room capacity closed across an unobservable
-    /// `sent.in_flight` turn release until the post-unbook refresh completes.
+    /// `candidate.in_flight` turn release until the post-unbook refresh completes.
     /// Returns `true` when paired [`Self::end_unbook_hold`] must run.
     fn begin_unbook_hold(&self) -> bool {
         false
@@ -312,6 +312,9 @@ pub(crate) trait Rooms {
         Self: 'a;
 
     fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<Self::Room<'a>>;
+    fn needs_unobservable_refresh(&self, _room: &Self::Room<'_>) -> bool {
+        false
+    }
     fn refresh_unobservable(&self, _room: &Self::Room<'_>) {}
     fn refresh_unobservable_limits(&self, _room: &LoadLimits) {}
 
@@ -508,17 +511,27 @@ impl Waiter {
         self.taken.store(true, Ordering::Release);
     }
 
+    #[cfg(feature = "follower")]
+    pub(crate) fn mark_turned(&self) -> bool {
+        self.end
+            .compare_exchange(0, NOW, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn notify(&self) {
+        self.wake.notify_one();
+    }
+
     /// The controller that issued the ticket granted its turn. `false` if the wait had already
     /// ended: this waiter takes no turn, and the earlier end is kept.
     #[cfg(feature = "follower")]
     pub(crate) fn turned(&self) -> bool {
-        let waited = self
-            .end
-            .compare_exchange(0, NOW, Ordering::AcqRel, Ordering::Acquire);
-        if waited.is_ok() {
-            self.wake.notify_one();
+        let waited = self.mark_turned();
+        if waited {
+            self.notify();
         }
-        waited.is_ok()
+        waited
     }
 
     fn read(&self) -> Option<Wait> {
@@ -687,6 +700,20 @@ impl Wakes {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn append(&mut self, mut other: Self) {
+        match (std::mem::take(&mut other.0), &mut self.0) {
+            (WakesInner::None, _) => {}
+            (WakesInner::One(one), _) => self.push(one),
+            (WakesInner::Many(list), WakesInner::None) => self.0 = WakesInner::Many(list),
+            (WakesInner::Many(list), WakesInner::Many(own)) => own.extend(list),
+            (WakesInner::Many(list), WakesInner::One(_)) => {
+                list.into_iter().for_each(|one| self.push(one));
+            }
+        }
+    }
+
     #[cfg(feature = "follower")]
     pub(super) fn push_waiter(&mut self, waiter: Arc<Waiter>) {
         self.push(WakeOne::Waiter(waiter));
@@ -770,7 +797,15 @@ struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
 
 impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
-        std::mem::take(&mut self.0.turned.wakes)
+        self.1.append(std::mem::take(&mut self.0.turned.wakes));
+        std::mem::take(&mut self.1)
+    }
+
+    fn unlocked<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        if !self.0.turned.wakes.is_empty() {
+            self.1.append(std::mem::take(&mut self.0.turned.wakes));
+        }
+        MutexGuard::unlocked(&mut self.0, f)
     }
 }
 
@@ -793,7 +828,7 @@ impl Drop for FileLock<'_> {
     #[inline(always)]
     fn drop(&mut self) {
         if !self.0.turned.wakes.is_empty() {
-            self.1 = std::mem::take(&mut self.0.turned.wakes);
+            self.1.append(std::mem::take(&mut self.0.turned.wakes));
         }
     }
 }
@@ -1814,20 +1849,24 @@ impl File {
         Some((ticket, emptied))
     }
 
+    fn order_has_waiting(&self, admission: &str, model: &str) -> bool {
+        let ok = |h: &Held| h.orders.get(model).is_some_and(|o| !o.is_empty());
+        !self.tickets.is_empty() && self.held.get(admission).is_some_and(ok)
+    }
+
     /// A booking on an older spec's room is not released: those load limits are gone.
-    fn left<'a, R: Rooms>(
-        &mut self,
-        ticket: &Ticket,
-        emptied: bool,
+    /// May release `Tickets::file`; callers must revalidate state read before the call.
+    fn release_ticket<'a, R: Rooms>(
+        (tickets, file): (&Tickets, &mut FileLock<'_>),
+        (ticket, mut emptied): (&Ticket, bool),
         (end, until): (TicketEnd, Instant),
         rooms: &'a R,
-        now: Instant,
-    ) -> Option<DeferredSeek<R::Room<'a>>> {
+    ) -> Option<R::Room<'a>> {
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         // A turn survives a push even if its admission does not.
         if let Some(on) = ticket.booked_room() {
             if room.as_ref().is_none_or(|room| room.number() != on) {
-                self.first.finish(on, matches!(end, TicketEnd::Turn));
+                file.first.finish(on, matches!(end, TicketEnd::Turn));
             }
         }
         let room = match room {
@@ -1841,37 +1880,36 @@ impl File {
             }
         };
         ticket.ended(&room, end, until);
+        let under = rooms.number();
         let unbook = ticket.booked_room() == Some(room.number());
-        let clear_waits = emptied && rooms.number() == self.under;
-        let mut cleanup = LeftCleanup {
-            room: &room,
-            part: ticket.part,
-            pools: ticket.pools,
-            unbook,
-            unbook_hold: false,
-            clear_waits,
-        };
-        rooms.refresh_unobservable(&room);
-        if cleanup.unbook {
-            cleanup.unbook_hold = room.begin_unbook_hold();
-            cleanup.unbook = false;
-            room.unbook(ticket.part, ticket.pools);
-            rooms.refresh_unobservable(&room);
-            if cleanup.unbook_hold {
-                cleanup.unbook_hold = false;
-                room.end_unbook_hold();
+        let clear = (emptied && under == file.under).then_some((tickets, ticket, under));
+        let part = (ticket.part, ticket.pools);
+        if release_left((file, rooms), &room, part, (unbook, clear)) {
+            if under != file.under {
+                return None;
             }
+            emptied = !file.order_has_waiting(&ticket.admission, &ticket.model);
         }
         if emptied {
-            if cleanup.clear_waits {
-                cleanup.clear_waits = false;
+            if under == file.under {
                 room.waits(false);
             }
             return None;
         }
-        drop(cleanup);
+        (under == file.under).then_some(room)
+    }
+
+    /// May release `Tickets::file`; callers must revalidate state read before the call.
+    fn left<'a, R: Rooms>(
+        (tickets, file): (&Tickets, &mut FileLock<'_>),
+        (ticket, emptied): (&Ticket, bool),
+        ended: (TicketEnd, Instant),
+        rooms: &'a R,
+        now: Instant,
+    ) -> Option<DeferredSeek<R::Room<'a>>> {
+        let room = Self::release_ticket((tickets, file), (ticket, emptied), ended, rooms)?;
         let ages = room.entries().ages();
-        self.wake(
+        file.wake(
             &ticket.admission,
             &ticket.model,
             &room,
@@ -1879,7 +1917,7 @@ impl File {
             rooms.number(),
             now,
         );
-        self.deferred_for(&ticket.admission, &ticket.model, &room, rooms.number(), now)
+        file.deferred_for(&ticket.admission, &ticket.model, &room, rooms.number(), now)
             .map(|id| DeferredSeek(id, rooms.number(), room))
     }
 
@@ -1891,50 +1929,35 @@ impl File {
 
     #[cfg(any(test, feature = "controller"))]
     fn leave_as_given_up<'a, R: Rooms>(
-        &mut self,
-        gone: Vec<u64>,
+        (tickets, locked): (&Tickets, &mut FileLock<'_>),
+        (gone, drop_turned): (Vec<u64>, Option<GatewayId>),
         rooms: &'a R,
         now: Instant,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
-        let mut deferred = Vec::new();
-        for id in gone {
-            if let Some((ticket, emptied)) = self.leave(id) {
-                if let Some(seek) =
-                    self.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now)
-                {
-                    if !deferred
-                        .iter()
-                        .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
-                    {
-                        deferred.push(seek);
-                    }
-                }
-                self.spare_waiters.keep(ticket.waiter);
-            }
-        }
-        deferred.retain(|DeferredSeek(id, _, _)| self.still_waiting(*id));
+        let gone: Vec<_> = gone.into_iter().filter_map(|id| locked.leave(id)).collect();
+        drop_turned.and_then(|g| locked.turned.remove(&g));
+        let gone = gone.into_iter().map(|(t, _)| ((TicketEnd::Client, now), t));
+        let mut deferred = drain_left((tickets, locked), gone, (rooms, now));
+        deferred.retain(|DeferredSeek(id, _, _)| locked.still_waiting(*id));
         deferred
     }
 
     #[cfg(any(test, feature = "controller"))]
-    fn leave_all<R: Rooms>(&mut self, rooms: &R, now: Instant) {
-        for ticket in self.tickets.values_mut() {
+    fn leave_all<R: Rooms>(own: (&Tickets, &mut FileLock<'_>), rooms: &R, now: Instant) {
+        let (tickets, file) = own;
+        for ticket in file.tickets.values_mut() {
+            ticket.counts = Counts::Nothing;
             if ticket.stands == Stands::Waiting {
                 ticket.stands = Stands::Closed;
             }
         }
-        self.held.clear();
-        self.shrink_empty_held();
-        self.spare_held.clear();
-        for mut ticket in std::mem::take(&mut self.tickets).into_values() {
-            ticket.counts = Counts::Nothing;
-            self.left(&ticket, true, (TicketEnd::Client, now), rooms, now);
-            self.spare_waiters.keep(ticket.waiter);
-        }
-        for turned in self.turned.values() {
-            turned.clear();
-        }
-        self.turned.clear();
+        file.held.clear();
+        file.shrink_empty_held();
+        file.spare_held.clear();
+        file.turned.drain().for_each(|(_, turned)| turned.clear());
+        let taken = std::mem::take(&mut file.tickets).into_values();
+        let gone = taken.map(|t| ((TicketEnd::Client, now), t));
+        drain_left((tickets, file), gone, (rooms, now));
     }
 
     fn each_order<'a, R: Rooms>(
@@ -1985,21 +2008,25 @@ impl File {
     }
 
     fn wake_all<'a, R: Rooms>(
-        &mut self,
+        locked: &mut FileLock<'_>,
         rooms: &'a R,
         now: Instant,
         refresh: bool,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
-        if rooms.number() != self.under {
+        if rooms.number() != locked.under {
             return deferred;
         }
-        let under = self.under;
+        let under = locked.under;
         let mut emptied = false;
-        self.each_order(rooms, |tickets, told, (order, waiting), room| {
+        let mut to_refresh = Vec::new();
+        locked.each_order(rooms, |tickets, told, (order, waiting), room| {
             if let Some(room) = room {
-                if refresh {
-                    rooms.refresh_unobservable(&room);
+                if refresh && rooms.needs_unobservable_refresh(&room) {
+                    if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
+                        to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
+                    }
+                    return;
                 }
                 Self::hand_owed_of(&room, |handed, ages| {
                     Self::wake_order(tickets, told, (order, waiting), handed, ages, now);
@@ -2013,7 +2040,27 @@ impl File {
             }
         });
         if emptied {
-            self.prune_empty_held();
+            locked.prune_empty_held();
+        }
+        if !to_refresh.is_empty() {
+            locked.unlocked(|| {
+                let mut seen = FxHashSet::default();
+                for (_, _, r) in &to_refresh {
+                    if seen.insert(r.number()) {
+                        rooms.refresh_unobservable(r);
+                    }
+                }
+            });
+            if rooms.number() != locked.under {
+                return Vec::new();
+            }
+            for (adm, model, room) in to_refresh {
+                let owed = |h: &Handed<'_>, a| locked.wake(&adm, &model, h, a, under, now);
+                Self::hand_owed_of(&room, owed);
+                locked.wake(&adm, &model, &room, room.entries().ages(), under, now);
+                let id = locked.deferred_for(&adm, &model, &room, under, now);
+                deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
+            }
         }
         deferred
     }
@@ -2280,19 +2327,28 @@ impl Tickets {
                     } else {
                         TicketEnd::Client
                     };
-                    let deferred = file.left(&ticket, emptied, (end, now), rooms, now);
+                    let ended = (end, now);
+                    let deferred =
+                        File::left((self, &mut locked), (&ticket, emptied), ended, rooms, now);
                     if let Some(at) = turned_at {
-                        let paid = Paid::from_turned(ticket, at, &mut file.spare_waiters);
+                        let paid = Paid::from_turned(ticket, at, &mut locked.spare_waiters);
                         drop(locked);
                         self.seek_deferred(deferred, now);
                         return (Admitted::Passed { booked: None }, Some((None, id, paid)));
                     }
-                    file.spare_waiters.keep(ticket.waiter);
+                    locked.spare_waiters.keep(ticket.waiter);
+                    let moved = rooms.number() < locked.under;
+                    if moved || of_an_older_term(asked.minted_under, locked.led) {
+                        drop(locked);
+                        self.seek_deferred(deferred, now);
+                        return (Admitted::Passed { booked: None }, None);
+                    }
                     deferred_left = deferred;
                 }
             }
             None => {}
         }
+        let file = &mut *locked;
         let answer = 'admit: {
             let back = asked.minted_under == PUT_BACK;
             if room.unstaffed() && !back {
@@ -2656,12 +2712,12 @@ impl Tickets {
         rooms: &'a R,
         now: Instant,
     ) -> (bool, Option<DeferredSeek<R::Room<'a>>>, Wakes) {
-        let mut file = self.file.lock();
         let lent = rooms.room(room.name(), model, pools);
         let Some(lent) = lent.filter(|lent| lent.number() == room.number()) else {
             return (true, None, Wakes::default());
         };
         rooms.refresh_unobservable(&lent);
+        let mut file = self.file.lock();
         let handed = Handed {
             room,
             left: Cell::new(true),
@@ -2731,8 +2787,8 @@ impl Tickets {
             None => in_force.wrapping_sub(1),
         };
         let (deferred_room, deferred_lent) = {
-            let mut file = self.file.lock();
-            let file = &mut *file;
+            let mut locked = self.file.lock();
+            let file = &mut *locked;
             let Some(ticket) = file.tickets.get_mut(&id) else {
                 return;
             };
@@ -2746,27 +2802,10 @@ impl Tickets {
                         Stands::Turned(at, TurnBooking::Room(on) | TurnBooking::Aged(on)) => {
                             let room = rooms.room(admission, back.model, back.pools);
                             let room = room.filter(|room| room.number() == on);
-                            if let Some(room) = &room {
+                            room.map(|room| {
                                 ticket.stands = Stands::Turned(at, TurnBooking::None);
-                                let mut cleanup = LeftCleanup {
-                                    room,
-                                    part: ticket.part,
-                                    pools: ticket.pools,
-                                    unbook: true,
-                                    unbook_hold: false,
-                                    clear_waits: false,
-                                };
-                                rooms.refresh_unobservable(room);
-                                cleanup.unbook_hold = room.begin_unbook_hold();
-                                cleanup.unbook = false;
-                                room.unbook(ticket.part, ticket.pools);
-                                rooms.refresh_unobservable(room);
-                                if cleanup.unbook_hold {
-                                    cleanup.unbook_hold = false;
-                                    room.end_unbook_hold();
-                                }
-                            }
-                            room
+                                (room, ticket.part, ticket.pools)
+                            })
                         }
                         _ => None,
                     };
@@ -2786,7 +2825,9 @@ impl Tickets {
                             (id, ticket),
                         );
                     }
-                    let deferred = booked.and_then(|room| {
+                    let deferred = booked.and_then(|(room, part, pools)| {
+                        release_left((&mut locked, rooms), &room, (part, pools), (true, None));
+                        let file = &mut *locked;
                         let ages = room.entries().ages();
                         file.wake(admission, back.model, &room, ages, in_force, now);
                         file.deferred_for(admission, back.model, &room, in_force, now)
@@ -2795,7 +2836,14 @@ impl Tickets {
                     (deferred, None)
                 }
                 Some(lent) => {
-                    rooms.refresh_unobservable_limits(lent);
+                    if lent.needs_unobservable_recheck() {
+                        let refresh = || rooms.refresh_unobservable_limits(lent);
+                        locked.unlocked(refresh);
+                        if in_force != locked.under {
+                            return;
+                        }
+                    }
+                    let file = &mut *locked;
                     File::hand_owed_of(lent, |handed, ages| {
                         file.wake(admission, back.model, handed, ages, in_force, now);
                     });
@@ -2845,7 +2893,8 @@ impl Tickets {
             if file.tickets.get(&id).is_some_and(untaken) {
                 file.leave(id).and_then(|(mut ticket, emptied)| {
                     ticket.counts = Counts::Nothing;
-                    file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now)
+                    let ended = (TicketEnd::Client, now);
+                    File::left((self, &mut file), (&ticket, emptied), ended, rooms, now)
                 })
             } else {
                 None
@@ -3007,7 +3056,8 @@ impl Tickets {
                 return false;
             }
             if let Some((ticket, emptied)) = file.leave(id) {
-                let deferred = file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
+                let ended = (TicketEnd::Client, now);
+                let deferred = File::left((self, &mut file), (&ticket, emptied), ended, rooms, now);
                 file.spare_waiters.keep(ticket.waiter);
                 deferred
             } else {
@@ -3047,7 +3097,9 @@ impl Tickets {
                     } else {
                         now
                     };
-                    let deferred = file.left(&ticket, emptied, (end, until), rooms, now);
+                    let ended = (end, until);
+                    let deferred =
+                        File::left((self, &mut file), (&ticket, emptied), ended, rooms, now);
                     file.spare_waiters.keep(ticket.waiter);
                     deferred
                 })
@@ -3084,11 +3136,7 @@ impl Tickets {
             }
             let gone = file.held_by(gateway);
             file.charged_here.release_all(gateway, rooms, now);
-            let deferred = file.leave_as_given_up(gone, rooms, now);
-            // The list goes last: a leaving ticket can give the next turn to another of the
-            // gateway's tickets, which stays listed until it leaves too.
-            file.turned.remove(&gateway);
-            deferred
+            File::leave_as_given_up((self, &mut file), (gone, Some(gateway)), rooms, now)
         };
         self.seek_all(deferred, now);
         true
@@ -3114,7 +3162,7 @@ impl Tickets {
                 return true;
             }
             file.charged_here.release_all(gateway, rooms, now);
-            file.leave_as_given_up(gone, rooms, now)
+            File::leave_as_given_up((self, &mut file), (gone, None), rooms, now)
         };
         self.seek_all(deferred, now);
         true
@@ -3132,7 +3180,7 @@ impl Tickets {
         }
         file.led = led;
         file.charged_here.keep(&file.tickets, rooms, now);
-        file.leave_all(rooms, now);
+        File::leave_all((self, &mut locked), rooms, now);
         true
     }
 
@@ -3158,7 +3206,7 @@ impl Tickets {
                 return Waited::Gone;
             };
             let end = (TicketEnd::Waited, ticket.waiter.deadline);
-            let deferred = file.left(&ticket, emptied, end, rooms, now);
+            let deferred = File::left((self, &mut file), (&ticket, emptied), end, rooms, now);
             let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
             let terms = room.map_or(ticket.waiter.terms, |room| room.terms());
             (terms.hint(ticket.waiter.seed), deferred)
@@ -3238,7 +3286,8 @@ impl Tickets {
     /// its request may be listed for eviction ([`Counts::Listed`]). An aged ticket, and one
     /// whose end was counted, keep their state, and a put-back's ticket is never listed
     /// ([`put_back`]). `file` is held by the caller ([`Self::pushing`]).
-    fn applied(file: &mut File, rooms: &impl Rooms, now: Instant) {
+    fn applied(locked: &mut FileLock<'_>, rooms: &impl Rooms, now: Instant) {
+        let file = &mut **locked;
         file.under = file.under.max(rooms.number());
         let mut moves: FxHashMap<(Arc<str>, Arc<str>), Vec<Move>> = FxHashMap::default();
         for (&id, ticket) in &mut file.tickets {
@@ -3297,7 +3346,8 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
-        let _ = file.wake_all(rooms, now, true);
+        let _ = File::wake_all(locked, rooms, now, true);
+        let file = &mut **locked;
         file.shrink_empty_held();
         file.spare_held.clear();
     }
@@ -3318,7 +3368,7 @@ impl Tickets {
             if file.tickets.is_empty() {
                 return;
             }
-            file.wake_all(rooms, now, refresh)
+            File::wake_all(&mut file, rooms, now, refresh)
         };
         self.seek_all(deferred, now);
     }
@@ -3338,17 +3388,18 @@ impl Tickets {
                 return;
             }
             let admission = room.name();
-            let has_waiting = !file.tickets.is_empty()
-                && file
-                    .held
-                    .get(admission)
-                    .and_then(|held| held.orders.get(model))
-                    .is_some_and(|order| !order.is_empty());
+            let mut has_waiting = file.order_has_waiting(admission, model);
+            if has_waiting && room.needs_unobservable_recheck() {
+                file.unlocked(|| rooms.refresh_unobservable_limits(room));
+                if under != file.under || !room.has_waiters() {
+                    return;
+                }
+                has_waiting = file.order_has_waiting(admission, model);
+            }
             if !has_waiting {
                 room.waits(false);
                 return;
             }
-            rooms.refresh_unobservable_limits(room);
             let ages = room.entries().ages();
             file.wake(admission, model, &**room, ages, under, at);
             file.deferred_for(admission, model, &**room, under, at)
@@ -3379,27 +3430,16 @@ impl Tickets {
                 .filter(|(_, ticket)| stale(ticket))
                 .map(|(&id, _)| id)
                 .collect();
-            let mut deferred = Vec::new();
-            for id in gone {
-                if let Some((ticket, emptied)) = file.leave(id) {
-                    let end = match ticket.stands {
-                        Stands::Turned(..) => TicketEnd::Abandoned,
-                        Stands::Waiting | Stands::Closed => TicketEnd::Waited,
-                    };
-                    if let Some(seek) =
-                        file.left(&ticket, emptied, (end, ticket.waiter.deadline), rooms, now)
-                    {
-                        if !deferred
-                            .iter()
-                            .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
-                        {
-                            deferred.push(seek);
-                        }
-                    }
-                    file.spare_waiters.keep(ticket.waiter);
-                }
-            }
-            for seek in file.wake_all(rooms, now, true) {
+            let gone: Vec<_> = gone.into_iter().filter_map(|id| file.leave(id)).collect();
+            let gone = gone.into_iter().map(|(ticket, _)| {
+                let end = match ticket.stands {
+                    Stands::Turned(..) => TicketEnd::Abandoned,
+                    Stands::Waiting | Stands::Closed => TicketEnd::Waited,
+                };
+                ((end, ticket.waiter.deadline), ticket)
+            });
+            let mut deferred = drain_left((self, &mut file), gone, (rooms, now));
+            for seek in File::wake_all(&mut file, rooms, now, true) {
                 if !deferred
                     .iter()
                     .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
@@ -3433,7 +3473,68 @@ struct LeftCleanup<'a, R: Room> {
     pools: u8,
     unbook: bool,
     unbook_hold: bool,
-    clear_waits: bool,
+    clear_waits: Option<(&'a Tickets, &'a Ticket, u64)>,
+}
+
+fn drain_left<'a, R: Rooms>(
+    (own, file): (&Tickets, &mut FileLock<'_>),
+    gone: impl IntoIterator<Item = ((TicketEnd, Instant), Ticket)>,
+    (rooms, now): (&'a R, Instant),
+) -> Vec<DeferredSeek<R::Room<'a>>> {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    use crate::engine::framework;
+    let (mut deferred, mut panic) = (Vec::<DeferredSeek<_>>::new(), None);
+    for (end, ticket) in gone {
+        let emptied = !file.order_has_waiting(&ticket.admission, &ticket.model);
+        let f = AssertUnwindSafe(|| {
+            if panic.is_some() {
+                File::release_ticket((own, file), (&ticket, emptied), end, rooms);
+                None
+            } else {
+                File::left((own, file), (&ticket, emptied), end, rooms, now)
+            }
+        });
+        match catch_unwind(f) {
+            Ok(Some(seek)) if !deferred.iter().any(|d| d.0 == seek.0) => deferred.push(seek),
+            Err(err) if panic.is_none() => panic = Some(err),
+            Err(err) => file.unlocked(|| framework::release(err)),
+            Ok(_) => {}
+        }
+        file.spare_waiters.keep(ticket.waiter);
+    }
+    panic.map_or(deferred, |err| resume_unwind(err))
+}
+
+fn release_left<'a, 'b, R: Rooms>(
+    (locked, rooms): (&mut FileLock<'_>, &'a R),
+    room: &'b R::Room<'a>,
+    (part, pools): (Part, u8),
+    (unbook, clear_waits): (bool, Option<(&'b Tickets, &'b Ticket, u64)>),
+) -> bool {
+    if !rooms.needs_unobservable_refresh(room) {
+        unbook.then(|| room.unbook(part, pools));
+        return false;
+    }
+    locked.unlocked(|| {
+        let mut c = LeftCleanup {
+            room,
+            part,
+            pools,
+            unbook,
+            unbook_hold: false,
+            clear_waits,
+        };
+        rooms.refresh_unobservable(room);
+        if std::mem::take(&mut c.unbook) {
+            c.unbook_hold = room.begin_unbook_hold();
+            room.unbook(part, pools);
+            rooms.refresh_unobservable(room);
+            std::mem::take(&mut c.unbook_hold).then(|| room.end_unbook_hold());
+        }
+        c.clear_waits = None;
+    });
+    true
 }
 
 impl<R: Room> Drop for LeftCleanup<'_, R> {
@@ -3451,7 +3552,7 @@ impl<R: Room> Drop for LeftCleanup<'_, R> {
             }
         } else if held {
             self.room.mark_unobservable_stale();
-        } else if self.clear_waits && self.room.begin_unbook_hold() {
+        } else if self.clear_waits.is_some() && self.room.begin_unbook_hold() {
             // Invalidate cached unobservable capacity before clearing `WAITS` so stale `free`
             // cannot reopen the latch.
             self.room.mark_unobservable_stale();
@@ -3460,8 +3561,11 @@ impl<R: Room> Drop for LeftCleanup<'_, R> {
         if held {
             self.room.end_unbook_hold();
         }
-        if self.clear_waits {
-            self.room.waits(false);
+        if let Some((tickets, ticket, under)) = self.clear_waits {
+            let file = tickets.file.lock();
+            if under == file.under && !file.order_has_waiting(&ticket.admission, &ticket.model) {
+                self.room.waits(false);
+            }
         }
     }
 }
@@ -3481,6 +3585,10 @@ impl Rooms for InForce {
             Phase::Prefill
         };
         engine.admitted()?.room(engine, admission, model, phase)
+    }
+
+    fn needs_unobservable_refresh(&self, room: &Arc<LoadLimits>) -> bool {
+        room.needs_unobservable_recheck()
     }
 
     fn refresh_unobservable(&self, room: &Arc<LoadLimits>) {

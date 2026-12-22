@@ -12,6 +12,8 @@ use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 mod connection_reset;
 mod memory_reclaim;
+mod partitions;
+mod stream_recovery;
 
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {
@@ -260,15 +262,11 @@ fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let degraded_gauge = || {
-        handle
-            .render()
-            .lines()
-            .find(|line| {
-                line.starts_with("smg_kv_event_degraded_ranks{")
-                    && line.contains("worker=\"grpc://w1:9000\"")
-            })
-            .and_then(|line| line.rsplit(' ').next())
-            .and_then(|value| value.parse::<f64>().ok())
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
     };
 
     metrics::with_local_recorder(&recorder, || {
