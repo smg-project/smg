@@ -439,7 +439,7 @@ It places the request at once.
 
 Each worker is overloaded if any limit for its role closes at the request's priority.
 At every priority, `has-capacity` and `not-overloaded` read that verdict.
-Only limits with a `sent.` metric affect the queue.
+Only limits with a `sent.` metric or `candidate.in_flight` affect the queue.
 Each required pool needs a worker with room under all such limits.
 
 A limit of one that is on runs in the same three hosts.
@@ -585,7 +585,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric
+    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single or prefill
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
@@ -608,7 +608,7 @@ admissions:                          # at most 16
 | Field | What it holds | Default |
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
-| `scheduler` | Queues for limits that count sends. | None (optional; requires a `sent.` metric for each non-`encode` role under `load_limits`) |
+| `scheduler` | Queues for limits that count sends or requests in flight. | None (optional; requires a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, per non-`encode` role) |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -620,7 +620,7 @@ A load limit reads each worker of one pool as the filter `has-room` reads one wo
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
+| `metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. Above 0, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. What is left is the worker's ceiling. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -689,7 +689,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
 | `preemptible` | How far a put-out reaches into the queue's own placed requests: `never`, `before_first_byte` or `always`. | `never` |
 
-- `metrics` names no value of a request or of a candidate.
+- `metrics` names no `candidate.` name other than `candidate.in_flight`, and pairs `request.prompt_tokens` or `request.max_output_tokens` with at least one worker metric or signal limit.
   Every multiplier is above zero, and a signal's value under zero counts as zero: a worker's load is a sum of parts that are not negative.
 
 - A load limit of the `single` role takes one name more, `sent.uncached_tokens`.
@@ -712,7 +712,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   One that is on with neither is refused.
 
 - Load limits may stand without a scheduler.
-  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric.
+  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
@@ -791,7 +791,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Of those that fit, the one leaving the least room under the tightest load limit goes.
   A tie goes to the earliest.
 
-- For each limit that names a `sent.` metric, take the worker with the most room for the band.
+- For each limit that names a `sent.` metric or `candidate.in_flight`, take the worker with the most room for the band.
   The tightest limit leaves the smallest fraction of that worker's mark.
   Ties follow role order (`single`, `prefill`, `decode`, `encode`), then list order.
 
@@ -882,7 +882,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under load limits of `sent.` metrics alone, a request put out whose send a report already let go frees no room at its end.
   It was put out for nothing, and the arrival waits on.
 
-- A limit with no `sent.` metric never causes preemption.
+- A limit with no `sent.` metric or `candidate.in_flight` never causes preemption.
 
 - A request put out whose worker the load limit counts no more frees no room.
 
@@ -1301,20 +1301,17 @@ In a host's own process the field stands on a binding of any plan: `single`, `pd
 There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
 
-Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings.
+Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings, beside `override: allowed` too.
 No frame carries an estimate, so the controller takes one where it decides the frame.
 It reads the frame's block hashes in its cache-event index over the model's workers (for pairs and `epd`, the prefill list).
 
 - A pair's decode that is decided after its prefill takes no new estimate: it reuses the estimate stored from the pair's first call.
 
 - A frame is made where no estimate is taken.
-  Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
+  Its key and its places on a hash ring are read off the binding that its whole prompt finds.
 
 - So two bindings that the estimate tells apart read the same key sources, and their profiles read a hash ring alike or not at all.
   The controller refuses a spec where they differ, by the later binding's `sessions` or `profile`.
-
-- Neither of two such bindings says `override: allowed`.
-  The controller refuses that word by its own path, on a binding that states the field and on a later one that can take the same request.
 
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
   Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading for that binding.

@@ -602,7 +602,7 @@ fn sent_settings_are_still_refused_when_no_stage_or_bound_load_limit_reads_sends
 
     let mut in_flight = admitting(
         single(),
-        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     in_flight
         .profiles
@@ -709,7 +709,7 @@ fn sent_load_limits_without_scheduler_keep_one_tally_and_honor_share() {
 #[test]
 fn scheduled_in_flight_alone_allows_distinct_profile_sent_timings() {
     let in_flight =
-        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] });
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let presets = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut cross_model = admitting(presets, in_flight);
     let mut slow = cross_model.profiles["least_load"].clone();
@@ -729,6 +729,154 @@ fn scheduled_in_flight_alone_allows_distinct_profile_sent_timings() {
     same_model.bindings[0].matcher.prompt_tokens =
         serde_json::from_value(json!({ "max": 100 })).expect("bounds");
     assert!(AppliedSpec::validate_in(&same_model, &counting, &[]).is_ok());
+}
+
+#[test]
+fn request_prompt_tokens_propagates_prompt_size_need_per_covered_phase() {
+    use crate::engine::view::Phase;
+
+    let unscheduled = |mut document: PolicySpec, load_limits: Value| {
+        let admission: Admission =
+            serde_json::from_value(json!({ "load_limits": load_limits })).expect("admission");
+        document.generation = 1;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document
+    };
+
+    let single_prompt = validated(&unscheduled(
+        single(),
+        json!({
+            "single": [{
+                "limit": 1000,
+                "metrics": [
+                    { "name": "load.running" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }),
+    ))
+    .expect("single request.prompt_tokens validates");
+    assert!(single_prompt.needs().prompt_size);
+    assert!(
+        single_prompt
+            .engine()
+            .needs_for_phase(Phase::Single)
+            .prompt_size
+    );
+    assert!(
+        single_prompt
+            .engine()
+            .needs_for_phase(Phase::Prefill)
+            .prompt_size
+    );
+    assert!(
+        single_prompt
+            .engine()
+            .needs_for_phase(Phase::Decode)
+            .prompt_size
+    );
+
+    let single_output_only = validated(&unscheduled(
+        single(),
+        json!({
+            "single": [{
+                "limit": 1000,
+                "metrics": [
+                    { "name": "load.running" },
+                    { "name": "request.max_output_tokens" }
+                ]
+            }]
+        }),
+    ))
+    .expect("single request.max_output_tokens validates");
+    assert!(!single_output_only.needs().prompt_size);
+    assert!(
+        !single_output_only
+            .engine()
+            .needs_for_phase(Phase::Single)
+            .prompt_size
+    );
+
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+    let pair_prompt = validated(&unscheduled(
+        pair,
+        json!({
+            "prefill": [{
+                "limit": 1000,
+                "metrics": [
+                    { "name": "load.running" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }),
+    ))
+    .expect("pair request.prompt_tokens validates");
+    assert!(pair_prompt.needs().prompt_size);
+    assert!(
+        !pair_prompt
+            .engine()
+            .needs_for_phase(Phase::Single)
+            .prompt_size
+    );
+    assert!(
+        pair_prompt
+            .engine()
+            .needs_for_phase(Phase::Prefill)
+            .prompt_size
+    );
+    assert!(
+        pair_prompt
+            .engine()
+            .needs_for_phase(Phase::Decode)
+            .prompt_size
+    );
+    assert!(
+        !pair_prompt
+            .engine()
+            .needs_for_phase(Phase::Encode)
+            .prompt_size
+    );
+
+    let epd = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd");
+    let epd_prompt = validated(&unscheduled(
+        epd,
+        json!({
+            "decode": [{
+                "limit": 1000,
+                "metrics": [
+                    { "name": "load.running" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }),
+    ))
+    .expect("epd request.prompt_tokens validates");
+    assert!(epd_prompt.needs().prompt_size);
+    assert!(
+        !epd_prompt
+            .engine()
+            .needs_for_phase(Phase::Single)
+            .prompt_size
+    );
+    assert!(
+        epd_prompt
+            .engine()
+            .needs_for_phase(Phase::Prefill)
+            .prompt_size
+    );
+    assert!(
+        epd_prompt
+            .engine()
+            .needs_for_phase(Phase::Decode)
+            .prompt_size
+    );
+    assert!(
+        epd_prompt
+            .engine()
+            .needs_for_phase(Phase::Encode)
+            .prompt_size
+    );
 }
 
 #[test]

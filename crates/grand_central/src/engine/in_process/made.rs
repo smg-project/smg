@@ -425,7 +425,7 @@ impl<'r, 'a> Made<'r, 'a> {
         facts
     }
 
-    fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
+    pub(super) fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         RequestFacts {
             headers: self.shown_unkeyed(spec),
             priority: self.request.stated_band(spec),
