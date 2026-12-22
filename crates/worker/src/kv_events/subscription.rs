@@ -68,6 +68,11 @@ pub trait PushedLoadSink: Send + Sync {
     /// collector's slot lock, which every worker's stream shares, so it must not block or call the
     /// collector.
     fn stream_retired(&self, _worker: &Arc<dyn Worker>) {}
+
+    #[doc(hidden)]
+    fn stream_retired_if(&self, worker: &Arc<dyn Worker>, _expected_seq: Option<u64>) {
+        self.stream_retired(worker);
+    }
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -87,6 +92,10 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
 
     fn stream_retired(&self, worker: &Arc<dyn Worker>) {
         self.retire_pushed_loads(worker);
+    }
+
+    fn stream_retired_if(&self, worker: &Arc<dyn Worker>, expected_seq: Option<u64>) {
+        self.retire_pushed_loads_if(worker, expected_seq);
     }
 }
 
@@ -255,12 +264,13 @@ async fn sleep_or_shutdown(
 ) -> bool {
     drain_contact(wake);
     tokio::select! {
+        biased;
+        _ = &mut *shutdown_rx => true,
         () = tokio::time::sleep(delay) => false,
         () = async {
             tokio::time::sleep(delay.min(RECONNECT_FLOOR)).await;
             woken(wake).await;
         } => false,
-        _ = &mut *shutdown_rx => true,
     }
 }
 
@@ -285,6 +295,8 @@ async fn subscribe_with_deadline(
         }
     };
     tokio::select! {
+        biased;
+        _ = &mut *shutdown_rx => Subscribed::Shutdown,
         attempt = tokio::time::timeout(deadline, call) => match attempt {
             Ok(Ok(stream)) => Subscribed::Stream(stream),
             Ok(Err(status)) => Subscribed::Refused(status),
@@ -296,7 +308,6 @@ async fn subscribe_with_deadline(
             woken(wake).await;
             tokio::time::sleep(SUBSCRIBE_RETRY_GRACE).await;
         } => Subscribed::Contacted,
-        _ = &mut *shutdown_rx => Subscribed::Shutdown,
     }
 }
 
@@ -573,8 +584,9 @@ impl Rounds {
     ) -> Round {
         let worker_url = sub.worker_url;
         let connected = tokio::select! {
-            connected = sub.worker.engine_connection() => connected,
+            biased;
             _ = &mut *shutdown_rx => return Round::Shutdown,
+            connected = sub.worker.engine_connection() => connected,
         };
         let backend_client = match connected {
             Ok(Some(client)) => client,
@@ -826,23 +838,25 @@ impl Rounds {
                     applied = true;
                     let roster = sub.roster.load();
                     if !roster.for_rank(i32::from(rank), liveness::on_contact) {
-                        liveness::on_contact(sub.worker);
+                        roster.visit_if_live(sub.worker, liveness::on_contact);
                     }
                 };
                 tokio::select! {
+                    biased;
+                    _ = &mut *shutdown_rx => return Drained::Shutdown,
                     result = Self::process_stream(
                         stream, runtime.as_deref(), sub.worker_url, sink, id, snapshot, on_batch, on_load,
                     ) => result,
-                    _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
             }
             Role::Loads => {
                 let on_batch = |_: &KvEventBatch| applied = true;
                 tokio::select! {
+                    biased;
+                    _ = &mut *shutdown_rx => return Drained::Shutdown,
                     result = Self::process_records(
                         stream, runtime.as_deref(), sub.worker_url, on_batch, on_load,
                     ) => result,
-                    _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
             }
         };

@@ -1674,6 +1674,9 @@ impl WorkerRuntime {
 
     pub fn note_load_record(&self) {
         self.pushed_loads.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_pushed_load_report(&self) {
         self.load_record_seq.fetch_add(1, Ordering::Release);
     }
 
@@ -1688,11 +1691,15 @@ impl WorkerRuntime {
         self.pushed_loads.store(false, Ordering::Relaxed);
     }
 
-    /// Clears `pushed_loads` and `engine_stalled` when a worker's load stream is retired.
-    pub(crate) fn retire_load_records(&self) {
+    /// Clears `pushed_loads` and `engine_stalled` under `liveness_lock` if `expected_seq` matches.
+    pub(crate) fn retire_load_records(&self, expected_seq: Option<u64>) -> bool {
         let _liveness = self.liveness_lock.lock();
+        if expected_seq.is_some_and(|seq| self.load_record_seq() != seq) {
+            return false;
+        }
         self.pushed_loads.store(false, Ordering::Relaxed);
         self.engine_stalled.store(false, Ordering::Relaxed);
+        true
     }
 
     pub fn pushes_load_records(&self) -> bool {
@@ -4667,7 +4674,7 @@ mod tests {
         );
 
         runtime.note_load_record();
-        runtime.retire_load_records();
+        assert!(runtime.retire_load_records(None));
         assert!(!runtime.pushes_load_records());
         assert!(
             !runtime.engine_stalled(),

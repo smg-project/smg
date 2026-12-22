@@ -1452,13 +1452,22 @@ impl<G: Generation> WorkerMonitor<G> {
     /// stall evidence when its stream is retired, without disturbing any successor at the same URL
     /// or other workers' in-flight polls.
     pub fn retire_pushed_loads(&self, worker: &Arc<dyn Worker>) {
+        self.retire_pushed_loads_if(worker, None);
+    }
+
+    #[doc(hidden)]
+    pub fn retire_pushed_loads_if(&self, worker: &Arc<dyn Worker>, expected_seq: Option<u64>) {
         let url = worker.url();
         let mut reports = self.pushed_reports.lock();
         if !self.worker_registry.is_current_handle(worker) {
             return;
         }
         if let Some(state) = worker.runtime_state() {
-            state.retire_load_records();
+            if !state.retire_load_records(expected_seq) {
+                return;
+            }
+        } else if expected_seq.is_some_and(|seq| seq != 0) {
+            return;
         }
         let had_pushed = reports.get(url).is_some_and(|file| file.pushed_by(worker));
         if let Some(file) = had_pushed.then(|| reports.remove(url)).flatten() {

@@ -71,12 +71,19 @@ impl<T> EngineSlot<T> {
     }
 }
 
+struct GenEntry {
+    worker: Weak<dyn Worker>,
+    count: u64,
+    connected_drained: bool,
+    retrying_gen: Option<u64>,
+}
+
 /// Join and leave generations by object address. The `Weak` pins the allocation, so an address
 /// names one object while its entry stands, and pruning drops only dead objects: a live object's
 /// count never restarts (even on `Slots::drain`), so two equal reads mean no bump between.
 #[derive(Default)]
 pub(super) struct JoinGens {
-    gens: HashMap<usize, (Weak<dyn Worker>, u64)>,
+    gens: HashMap<usize, GenEntry>,
     prune_at: usize,
 }
 
@@ -84,23 +91,71 @@ impl JoinGens {
     pub(super) fn get(&self, worker: &Arc<dyn Worker>) -> u64 {
         self.gens
             .get(&Arc::as_ptr(worker).addr())
-            .map_or(0, |(_, g)| *g)
+            .map_or(0, |e| e.count)
     }
 
-    fn bump(&mut self, worker: &Arc<dyn Worker>) {
-        let addr = Arc::as_ptr(worker).addr();
-        if let Some((_, g)) = self.gens.get_mut(&addr) {
-            *g += 1;
-            return;
+    pub(super) fn is_connected_drained(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.gens
+            .get(&Arc::as_ptr(worker).addr())
+            .is_some_and(|e| e.connected_drained)
+    }
+
+    pub(super) fn unstarted_gen(&self, worker: &Arc<dyn Worker>) -> Option<u64> {
+        match self.gens.get(&Arc::as_ptr(worker).addr()) {
+            None => Some(0),
+            Some(e) if e.connected_drained => None,
+            Some(e) if e.count == 0 => Some(0),
+            Some(e) => e.retrying_gen.filter(|&g| g == e.count),
         }
-        if self.gens.len() >= self.prune_at {
+    }
+
+    fn entry_mut(&mut self, worker: &Arc<dyn Worker>) -> &mut GenEntry {
+        let addr = Arc::as_ptr(worker).addr();
+        if !self.gens.contains_key(&addr) && self.gens.len() >= self.prune_at {
             self.prune_dead();
         }
-        self.gens.insert(addr, (Arc::downgrade(worker), 1));
+        self.gens.entry(addr).or_insert_with(|| GenEntry {
+            worker: Arc::downgrade(worker),
+            count: 0,
+            connected_drained: false,
+            retrying_gen: None,
+        })
+    }
+
+    fn bump(&mut self, worker: &Arc<dyn Worker>) -> &mut GenEntry {
+        let e = self.entry_mut(worker);
+        e.count += 1;
+        e
+    }
+
+    fn mark_joined(&mut self, worker: &Arc<dyn Worker>) {
+        let e = self.bump(worker);
+        e.connected_drained = false;
+        e.retrying_gen = None;
+    }
+
+    fn mark_connected_drained(&mut self, worker: &Arc<dyn Worker>) {
+        let e = self.bump(worker);
+        e.connected_drained = true;
+        e.retrying_gen = None;
+    }
+
+    fn record_retrying_gen(&mut self, worker: &Arc<dyn Worker>, expected: u64) {
+        if let Some(e) = self.gens.get_mut(&Arc::as_ptr(worker).addr()) {
+            if !e.connected_drained && e.count == expected {
+                e.retrying_gen = Some(expected);
+            }
+        }
+    }
+
+    fn clear_retrying_gen(&mut self, worker: &Arc<dyn Worker>) {
+        if let Some(e) = self.gens.get_mut(&Arc::as_ptr(worker).addr()) {
+            e.retrying_gen = None;
+        }
     }
 
     fn prune_dead(&mut self) {
-        self.gens.retain(|_, (w, _)| w.strong_count() > 0);
+        self.gens.retain(|_, e| e.worker.strong_count() > 0);
         self.prune_at = self.gens.len().saturating_mul(2).max(64);
     }
 }
@@ -114,15 +169,18 @@ pub(super) struct Slots<T> {
     keys: HashMap<String, String>,
     pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
     pub(super) retire_cancels: HashMap<String, (Arc<AtomicBool>, Option<String>)>,
-    /// Mutated only by `Slots::join`, `Slots::leave`, `Slots::drain`, and `Slots::finish_draining`
-    /// under the collector's slot lock, and compared under that lock; the inner mutex lets
-    /// `arm_retire` snapshot a handle's generation before awaiting the slot lock.
+    /// Mutated only under the collector's slot lock (via `join`, `leave`, `drain`,
+    /// `finish_draining`, `mark_connected_drained`, and retrying-gen helpers), and compared under
+    /// that lock; the inner mutex lets `arm_retire` and unstarted-stall cleanup snapshot before
+    /// awaiting the slot lock.
     pub(super) join_gens: Arc<parking_lot::Mutex<JoinGens>>,
     draining_by_task: HashMap<u64, (Vec<DrainingMember>, DrainedActive)>,
     /// Active drained-task count by worker handle address; `Weak` entries in `draining_by_task` pin
     /// each address.
     draining_workers: HashMap<usize, usize>,
     waiting_count: usize,
+    #[cfg(test)]
+    pub(super) before_retire_stall: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<T> Default for Slots<T> {
@@ -136,6 +194,8 @@ impl<T> Default for Slots<T> {
             draining_by_task: HashMap::new(),
             draining_workers: HashMap::new(),
             waiting_count: 0,
+            #[cfg(test)]
+            before_retire_stall: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -229,7 +289,7 @@ impl<T> Slots<T> {
             let mut gens = self.join_gens.lock();
             for (_, weak) in tracked {
                 if let Some(worker) = weak.upgrade() {
-                    gens.bump(&worker);
+                    gens.mark_connected_drained(&worker);
                 }
             }
         }
@@ -253,6 +313,26 @@ impl<T> Slots<T> {
 
     pub(super) fn join_gen(&self, worker: &Arc<dyn Worker>) -> u64 {
         self.join_gens.lock().get(worker)
+    }
+
+    pub(super) fn is_connected_drained(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.join_gens.lock().is_connected_drained(worker)
+    }
+
+    pub(super) fn unstarted_gen(&self, worker: &Arc<dyn Worker>) -> Option<u64> {
+        self.join_gens.lock().unstarted_gen(worker)
+    }
+
+    pub(super) fn mark_connected_drained(&self, worker: &Arc<dyn Worker>) {
+        self.join_gens.lock().mark_connected_drained(worker);
+    }
+
+    pub(super) fn record_retrying_gen(&self, worker: &Arc<dyn Worker>, expected: u64) {
+        self.join_gens.lock().record_retrying_gen(worker, expected);
+    }
+
+    pub(super) fn clear_retrying_gen(&self, worker: &Arc<dyn Worker>) {
+        self.join_gens.lock().clear_retrying_gen(worker);
     }
 
     /// `worker` asks for a `kind` stream of the slot under `key`, in place of
@@ -282,7 +362,7 @@ impl<T> Slots<T> {
         if let Some((cancel, _)) = self.retire_cancels.remove(worker.url()) {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.join_gens.lock().bump(worker);
+        self.join_gens.lock().mark_joined(worker);
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
         let old = slot.members.insert(worker.url().to_string(), member);

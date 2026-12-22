@@ -93,6 +93,26 @@ impl EngineRoster {
         self.all.iter().zip(self.gauges.iter().map(Option::as_ref))
     }
 
+    pub(super) fn visit_if_live(
+        &self,
+        worker: &Arc<dyn Worker>,
+        mut visit: impl FnMut(&Arc<dyn Worker>),
+    ) -> bool {
+        let Some(idx) = self
+            .all
+            .iter()
+            .position(|m| std::ptr::addr_eq(Arc::as_ptr(m), Arc::as_ptr(worker)))
+        else {
+            return false;
+        };
+        let live = self.gates[idx].read();
+        if *live {
+            visit(&self.all[idx]);
+            return true;
+        }
+        false
+    }
+
     /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
     /// Unpinned members receive every non-negative rank.
     pub(super) fn for_rank(&self, dp_rank: i32, mut visit: impl FnMut(&Arc<dyn Worker>)) -> bool {
