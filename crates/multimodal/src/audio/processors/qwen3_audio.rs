@@ -515,6 +515,7 @@ fn qwen3_audio_output_length(input_length: usize, n_window: usize) -> usize {
 
 const FRAMES_PER_CHUNK: usize = 32;
 const FFT_BATCH_FRAMES: usize = 8;
+const _: () = assert!(FFT_BATCH_FRAMES > 0 && FFT_BATCH_FRAMES <= FRAMES_PER_CHUNK);
 
 const POWER_FLOOR: f32 = 1e-10;
 
@@ -735,18 +736,18 @@ fn fill_power_cols(
         return true;
     }
     let fft_bins = n_fft / 2 + 1;
+    let count = (frames.len() / n_fft)
+        .min(FFT_BATCH_FRAMES)
+        .min(FRAMES_PER_CHUNK.saturating_sub(at_offset));
+    debug_assert!(count > 0 && frames.len() == count * n_fft && power_cols.len() >= fft_bins);
     let Some(power_cols) = power_cols.get_mut(..fft_bins) else {
         return true;
     };
     // `mul_add`, as the product reads it, not `re * re + im * im`, which rounds twice and differs
     // on real spectra; do not copy the sibling frontends' unfused form.
-    let count = (frames.len() / n_fft)
-        .min(FFT_BATCH_FRAMES)
-        .min(FRAMES_PER_CHUNK.saturating_sub(at_offset));
     let mut all_finite = true;
-    for k in 0..count {
+    for (k, frame_bins) in frames.chunks_exact(n_fft).take(count).enumerate() {
         let at = at_offset + k;
-        let frame_bins = &frames[k * n_fft..k * n_fft + fft_bins];
         for (col, bin) in power_cols.iter_mut().zip(frame_bins) {
             let p = bin.re.mul_add(bin.re, bin.im * bin.im);
             col.0[at] = p;
