@@ -5233,3 +5233,44 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
         "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn replay_deadline_expires_on_paused_clock() {
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
+    let endpoint = "tcp://127.0.0.1:1";
+    let timeout = Duration::from_secs(10);
+    let mut replay = Replay::new(endpoint, 0, None, timeout, Duration::from_secs(1));
+
+    tokio::time::advance(timeout * REPLAY_BUDGET_TIMEOUTS).await;
+
+    let page = replay.next_page().await.expect("deadline ends cleanly");
+    assert!(page.is_none());
+    assert!(!replay.complete());
+    let lines = logs.lines_containing(endpoint);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("time budget"), "{}", lines[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_page_bounds_wait_by_paused_clock_deadline() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let endpoint = format!("tcp://{}", listener.local_addr().expect("addr"));
+    let timeout = Duration::from_secs(20);
+    let budget = timeout * REPLAY_BUDGET_TIMEOUTS;
+    let mut replay = Replay::new(&endpoint, 0, None, timeout, timeout);
+
+    let start = tokio::time::Instant::now();
+    tokio::time::advance(budget - Duration::from_secs(5)).await;
+
+    let err = replay
+        .next_page()
+        .await
+        .expect_err("connect times out at remaining budget");
+    assert!(err.contains("in time"), "{err}");
+    let elapsed = tokio::time::Instant::now().duration_since(start);
+    assert!(
+        elapsed >= budget && elapsed < budget + Duration::from_secs(1),
+        "{elapsed:?}"
+    );
+    drop(listener);
+}

@@ -268,7 +268,7 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
 }
 
 #[inline(always)]
-fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
+pub(crate) fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
     let first = held.decision.pick()?.targets.first()?;
     let issued = decode_as_issued(held.lease, first, held.decode.session)?;
     Some(Lease {
