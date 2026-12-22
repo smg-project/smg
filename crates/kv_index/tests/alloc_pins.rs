@@ -169,15 +169,15 @@ fn a_new_index_lays_out_no_slot_for_every_chunk_it_may_make() {
     );
 }
 
-/// `find_matches` allocates its score map once across dense, multi-word, early-exit, and
-/// run-boundary-drop lookups while `score_into` and pre-sized `deepest_into` allocate nothing.
+/// `find_matches` allocates its score map once across dense, multi-word, early-exit, partial,
+/// and run-boundary-drop lookups while `score_into` and pre-sized `deepest_into` allocate nothing.
 #[test]
 fn a_lookup_sizes_its_score_map_once() {
     const EVERY: [u64; 16] = [u64::MAX; 16];
     let chain = blocks(0, 0, 88);
     let request: Vec<ContentHash> = chain.iter().map(|block| block.content_hash).collect();
 
-    for holders in [1usize, 4, 20, 64, 512] {
+    for holders in [1usize, 2, 3, 4, 20, 64, 512] {
         let index = ChainIndex::with_max_workers(1024);
         for w in 0..holders {
             let worker = index.intern_worker(&format!("http://w{w}:8000")).unwrap();
@@ -222,7 +222,7 @@ fn a_lookup_sizes_its_score_map_once() {
                 .unwrap(),
         );
     }
-    for &w in &(0..10).chain(64..74).collect::<Vec<_>>() {
+    for w in (0..10).chain(64..74) {
         split_words
             .apply_stored(ids[w], &chain, None, &mut ChainBlockMap::new())
             .unwrap();
@@ -242,22 +242,159 @@ fn a_lookup_sizes_its_score_map_once() {
         0
     );
 
+    let lone_then_dense = ChainIndex::with_max_workers(1024);
+    let mut sparse_ids = Vec::with_capacity(193);
+    for w in 0..193 {
+        sparse_ids.push(
+            lone_then_dense
+                .intern_worker(&format!("http://s{w}:8000"))
+                .unwrap(),
+        );
+    }
+    for w in std::iter::once(0).chain(64..74) {
+        lone_then_dense
+            .apply_stored(sparse_ids[w], &chain, None, &mut ChainBlockMap::new())
+            .unwrap();
+    }
+    let sparse_res = lone_then_dense.find_matches(&request, false);
+    assert_eq!(sparse_res.scores.len(), 11);
+    for w in std::iter::once(0).chain(64..74) {
+        assert_eq!(sparse_res.scores.get(&sparse_ids[w]), Some(&88));
+    }
+    assert_eq!(
+        counted(|| drop(lone_then_dense.find_matches(&request, false))).0,
+        1
+    );
+    assert_eq!(
+        counted(|| drop(lone_then_dense.find_matches(&request, true))).0,
+        1
+    );
+
+    let one_per_word_chain = blocks(1, 0, 16);
+    let one_per_word_req: Vec<ContentHash> = one_per_word_chain
+        .iter()
+        .map(|block| block.content_hash)
+        .collect();
+    for w in [0usize, 64, 128, 192] {
+        lone_then_dense
+            .apply_stored(
+                sparse_ids[w],
+                &one_per_word_chain,
+                None,
+                &mut ChainBlockMap::new(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        lone_then_dense
+            .find_matches(&one_per_word_req, false)
+            .scores
+            .len(),
+        4
+    );
+    assert_eq!(
+        counted(|| drop(lone_then_dense.find_matches(&one_per_word_req, false))).0,
+        1
+    );
+
     let forked = ChainIndex::with_max_workers(1024);
+    let mut shallow_ids = Vec::with_capacity(20);
     for w in 0..20 {
         let worker = forked.intern_worker(&format!("http://p{w}:8000")).unwrap();
         forked
             .apply_stored(worker, &chain[..8], None, &mut ChainBlockMap::new())
             .unwrap();
+        shallow_ids.push(worker);
     }
-    let deep = forked.intern_worker("http://deep:8000").unwrap();
-    forked
-        .apply_stored(deep, &chain[..16], None, &mut ChainBlockMap::new())
-        .unwrap();
+    let mut deep_ids = Vec::with_capacity(20);
+    for w in 0..20 {
+        let worker = forked.intern_worker(&format!("http://d{w}:8000")).unwrap();
+        forked
+            .apply_stored(worker, &chain[..16], None, &mut ChainBlockMap::new())
+            .unwrap();
+        deep_ids.push(worker);
+    }
     let forked_res = forked.find_matches(&request[..16], false);
-    assert_eq!(forked_res.scores.len(), 21);
-    assert_eq!(forked_res.scores.get(&deep), Some(&16));
+    assert_eq!(forked_res.scores.len(), 40);
+    for worker in &shallow_ids {
+        assert_eq!(forked_res.scores.get(worker), Some(&8));
+    }
+    for worker in &deep_ids {
+        assert_eq!(forked_res.scores.get(worker), Some(&16));
+    }
     assert_eq!(
         counted(|| drop(forked.find_matches(&request[..16], false))).0,
+        1
+    );
+
+    let partials = ChainIndex::with_max_workers(1024);
+    let full = partials.intern_worker("http://full:8000").unwrap();
+    let mut full_map = ChainBlockMap::new();
+    partials
+        .apply_stored(full, &chain[..16], None, &mut full_map)
+        .unwrap();
+    let mut partial_ids = Vec::with_capacity(10);
+    for w in 0..3 {
+        let worker = partials
+            .intern_worker(&format!("http://part{w}:8000"))
+            .unwrap();
+        partials
+            .apply_stored(worker, &chain[..8], None, &mut ChainBlockMap::new())
+            .unwrap();
+        partial_ids.push(worker);
+    }
+    let partial_four = partials.find_matches(&request[..16], false);
+    assert_eq!(partial_four.scores.len(), 4);
+    assert_eq!(partial_four.scores.get(&full), Some(&16));
+    for worker in &partial_ids {
+        assert_eq!(partial_four.scores.get(worker), Some(&8));
+    }
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], false))).0,
+        1
+    );
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], true))).0,
+        1
+    );
+
+    let full_seq: Vec<SequenceHash> = chain[..16].iter().map(|b| b.seq_hash).collect();
+    let w3 = partials.intern_worker("http://part3:8000").unwrap();
+    partials
+        .apply_stored(w3, &chain[..8], None, &mut ChainBlockMap::new())
+        .unwrap();
+    partial_ids.push(w3);
+    partials.apply_removed(full, &full_seq, &mut full_map);
+    let only_four = partials.find_matches(&request[..16], false);
+    assert_eq!(only_four.scores.len(), 4);
+    for worker in &partial_ids {
+        assert_eq!(only_four.scores.get(worker), Some(&8));
+    }
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], false))).0,
+        1
+    );
+
+    for w in 4..10 {
+        let worker = partials
+            .intern_worker(&format!("http://part{w}:8000"))
+            .unwrap();
+        partials
+            .apply_stored(worker, &chain[..8], None, &mut ChainBlockMap::new())
+            .unwrap();
+        partial_ids.push(worker);
+    }
+    let only_ten = partials.find_matches(&request[..16], false);
+    assert_eq!(only_ten.scores.len(), 10);
+    for worker in &partial_ids {
+        assert_eq!(only_ten.scores.get(worker), Some(&8));
+    }
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], false))).0,
+        1
+    );
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], true))).0,
         1
     );
 }
