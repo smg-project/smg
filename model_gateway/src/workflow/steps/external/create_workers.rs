@@ -34,7 +34,7 @@ struct ExternalWorkerParts<'a> {
     /// The endpoint, normalized to `https://`.
     url: &'a str,
     engine_connector: Arc<dyn EngineConnector>,
-    /// The discovered models; none for a wildcard worker, which accepts any
+    /// Discovered or configured models; none for a wildcard worker, which accepts any
     /// model and forwards the user's auth.
     model_cards: &'a [ModelCard],
     provider: Option<openai_protocol::worker::ProviderType>,
@@ -80,7 +80,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     builder.build()
 }
 
-/// Creates one worker for an external endpoint, a wildcard worker when no models were discovered.
+/// Creates an external worker, a wildcard worker when neither discovery nor config lists models.
 pub struct CreateExternalWorkersStep;
 
 #[async_trait]
@@ -158,7 +158,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             debug!(
-                "Creating one external worker with {} discovered models for {}",
+                "Creating one external worker with {} models for {}",
                 model_cards.len(),
                 Endpoint::redacted_str(&config.url)
             );
@@ -188,7 +188,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             info!(
-                "Created external worker at {} with {} discovered models",
+                "Created external worker at {} with {} models",
                 Endpoint::redacted_str(&normalized_url),
                 model_cards.len()
             );

@@ -4,8 +4,6 @@
 //! enums, and core configuration. These types are shared across API
 //! request/response boundaries and internal runtime state.
 
-#[cfg(test)]
-use std::cell::Cell;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -432,9 +430,8 @@ impl ProviderType {
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {
     let h = host.strip_suffix('.').unwrap_or(host);
-    h == domain
-        || h.strip_suffix(domain)
-            .is_some_and(|p| p.len() > 1 && p.ends_with('.'))
+    let p = h.strip_suffix(domain);
+    h == domain || p.is_some_and(|p| p.len() > 1 && p.ends_with('.'))
 }
 
 /// True when any `/` or `:` segment starts with `gpt-oss` at a token boundary.
@@ -443,8 +440,7 @@ pub fn is_gpt_oss_model(model: &str) -> bool {
         let b = s.as_bytes();
         b.len() >= 7
             && b[..7].eq_ignore_ascii_case(b"gpt-oss")
-            && b.get(7)
-                .is_none_or(|c| matches!(c, b'-' | b'_' | b'.' | b'0'..=b'9'))
+            && matches!(b.get(7), None | Some(b'-' | b'_' | b'.' | b'0'..=b'9'))
     })
 }
 
@@ -554,7 +550,7 @@ pub enum WorkerModels {
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static WORKER_MODELS_FIND_SCANS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static WORKER_MODELS_FIND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl WorkerModels {

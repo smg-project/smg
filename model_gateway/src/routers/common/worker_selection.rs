@@ -7,7 +7,6 @@ use axum::{http::HeaderValue, response::Response};
 use futures_util::future::join_all;
 use openai_protocol::{model_card::ModelCard, models::ListModelsResponse, worker::ProviderType};
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
 use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
     health::overload::STAGE_SELECTION,
@@ -79,7 +78,7 @@ fn model_inventory_unavailable() -> Response {
     )
 }
 
-/// `router.takes`, not `filter_by_router`, even in a one-provider fleet: the caller's key
+/// `router.takes`, not `RoutingSnapshot::eligible_for_model`, even in a one-provider fleet: the caller's key
 /// reaches every worker returned and must not reach another provider.
 fn router_takes(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -> bool {
     router.is_none_or(|router| router.takes(worker.default_provider()))
@@ -446,7 +445,7 @@ fn preserve_card_metadata(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec
     let spec_provider = worker
         .single_spec_provider()
         .filter(|_| is_external && worker_provider.is_none());
-    let ids: FxHashSet<String> = cards.iter().map(|c| c.id.clone()).collect();
+    let ids: rustc_hash::FxHashSet<String> = cards.iter().map(|c| c.id.clone()).collect();
     let meta = worker.metadata();
     for card in &mut cards {
         if let Some(s) = meta.find_model(&card.id).filter(|s| s.id == card.id) {
@@ -464,11 +463,8 @@ fn preserve_card_metadata(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec
                 .or_else(|| worker_provider.clone())
                 .or_else(|| {
                     (is_external && unseen).then(|| {
-                        infer_provider_from_id(&card.id).or_else(|| {
-                            spec_provider
-                                .filter(|_| !is_known_passthrough_model(&card.id))
-                                .cloned()
-                        })
+                        let sp = spec_provider.filter(|_| !is_known_passthrough_model(&card.id));
+                        infer_provider_from_id(&card.id).or_else(|| sp.cloned())
                     })?
                 });
         }
@@ -3494,6 +3490,38 @@ mod tests {
         assert_eq!(refreshed_hit.url(), "http://127.0.0.1:18220");
         assert_eq!(effective_calls.load(Ordering::Relaxed), 0);
         assert_eq!(supports_calls.load(Ordering::Relaxed), 0);
+
+        const CARDS: usize = 8;
+        let linear_registry = WorkerRegistry::new();
+        let multi_cards: Vec<ModelCard> = (0..CARDS)
+            .map(|i| ModelCard::new(format!("multi-{i}")).with_provider(ProviderType::Anthropic))
+            .collect();
+        let multi_proxy = wrap(
+            BasicWorkerBuilder::new("http://127.0.0.1:18225")
+                .runtime_type(RuntimeType::External)
+                .models(multi_cards)
+                .health_config(no_health_check())
+                .build(),
+        );
+        effective_calls.store(0, Ordering::Relaxed);
+        linear_registry
+            .register(multi_proxy)
+            .expect("register multi-model proxy");
+        assert_eq!(
+            effective_calls.load(Ordering::Relaxed),
+            CARDS,
+            "ModelWorkerSnapshot registration must build provider index only for fleet (O(K), not O(K^2))"
+        );
+        let linear_hit = WorkerSelector::new(&linear_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "multi-5",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("multi-model proxy must remain selectable via fleet snapshot");
+        assert_eq!(linear_hit.url(), "http://127.0.0.1:18225");
+        assert_eq!(effective_calls.load(Ordering::Relaxed), CARDS);
     }
 
     #[tokio::test]

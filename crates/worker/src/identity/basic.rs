@@ -2083,12 +2083,11 @@ impl Worker for BasicWorker {
             self.metadata
                 .find_model(model_id)
                 .or_else(|| self.metadata.spec.models.primary())
-                .and_then(|c| c.context_length)
         } else {
             card_by_name(&active.models, &active.index, model_id)
                 .or_else(|| active.models.primary())
-                .and_then(|c| c.context_length)
         }
+        .and_then(|c| c.context_length)
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {

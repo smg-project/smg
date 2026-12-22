@@ -361,43 +361,12 @@ impl Generation for RoutingSnapshot {
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
-        let mut default_providers = FxHashMap::default();
-        let mut model_providers = FxHashMap::<Box<str>, Vec<_>>::default();
-        let mut wildcard_workers = Vec::new();
-        let mut seen = FxHashSet::default();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
             let wire = Self::wire_of(worker.as_ref());
             let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
             let external = spec.runtime_type == RuntimeType::External;
-            let d = worker.default_provider();
-            let slot = default_providers
-                .entry((*worker.worker_type(), wire))
-                .or_insert_with(|| Some(d.cloned()));
-            if slot.as_ref().is_some_and(|p| p.as_ref() != d) {
-                *slot = None;
-            }
-            seen.clear();
-            worker.any_model(&mut |c| {
-                seen.insert(c.id.clone());
-                seen.extend(c.aliases.iter().cloned());
-                false
-            });
-            if seen.is_empty() {
-                wildcard_workers.push(Arc::clone(worker));
-            } else {
-                for name in seen.drain() {
-                    let pair = (
-                        Arc::clone(worker),
-                        worker.effective_provider_for_model(&name),
-                    );
-                    model_providers
-                        .entry(name.into_boxed_str())
-                        .or_default()
-                        .push(pair);
-                }
-            }
             for pool in pool
                 .into_iter()
                 .chain(external.then_some(RoutingPool::External))
@@ -492,10 +461,14 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
-            default_providers,
-            model_providers,
-            wildcard_workers,
+            default_providers: FxHashMap::default(),
+            model_providers: FxHashMap::default(),
+            wildcard_workers: Vec::new(),
         }
+    }
+
+    fn of_fleet(m: &Workers, _: impl FnOnce() -> Vec<super::PublishedModelAlias>) -> Option<Self> {
+        Some(Self::of_fleet(Arc::clone(m)))
     }
 
     fn members(&self) -> &Workers {
@@ -504,6 +477,36 @@ impl Generation for RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
+    /// Fleet snapshot with the model/provider eligibility index populated.
+    pub fn of_fleet(members: Workers) -> Self {
+        let mut snap = Self::of(members);
+        let mut seen = FxHashSet::default();
+        let (dp, mp) = (&mut snap.default_providers, &mut snap.model_providers);
+        for w in snap.members.iter() {
+            let d = w.default_provider();
+            let k = (*w.worker_type(), Self::wire_of(w.as_ref()));
+            let slot = dp.entry(k).or_insert_with(|| Some(d.cloned()));
+            if slot.as_ref().is_some_and(|p| p.as_ref() != d) {
+                *slot = None;
+            }
+            seen.clear();
+            w.any_model(&mut |c| {
+                seen.insert(c.id.clone());
+                seen.extend(c.aliases.iter().cloned());
+                false
+            });
+            if seen.is_empty() {
+                snap.wildcard_workers.push(Arc::clone(w));
+            }
+            for id in seen.drain() {
+                let p = w.effective_provider_for_model(&id);
+                let v = mp.entry(id.into_boxed_str()).or_default();
+                v.push((Arc::clone(w), p));
+            }
+        }
+        snap
+    }
+
     pub fn pool(&self, pool: RoutingPool) -> &Workers {
         &self.pools[pool.index()]
     }
@@ -626,6 +629,8 @@ impl RoutingSnapshot {
         self.several_models
     }
 
+    /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`. When the filtered
+    /// fleet's default providers differ, keeps workers `takes` accepts by default or card provider.
     pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
         &'a self,
         model_id: &str,
@@ -636,30 +641,23 @@ impl RoutingSnapshot {
         ),
         takes: Option<F>,
     ) -> impl Iterator<Item = &'a Arc<dyn Worker>> {
+        let ok = move |w, (r, c)| {
+            wt.is_none_or(|x| w == x) && cm.is_none_or(|x| c == x) && rt.is_none_or(|x| r == x)
+        };
         let mut first = None;
         let takes = takes.filter(|_| {
-            self.default_providers.iter().any(|((w, (r, c)), prov)| {
-                wt.is_none_or(|x| *w == x)
-                    && cm.is_none_or(|x| *c == x)
-                    && rt.is_none_or(|x| *r == x)
-                    && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
+            self.default_providers.iter().any(|((w, wire), prov)| {
+                ok(*w, *wire) && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
             })
         });
-        self.model_providers
-            .get(model_id)
-            .into_iter()
-            .flatten()
-            .map(|(w, eff)| (w, eff.as_ref()))
+        let entries = self.model_providers.get(model_id);
+        let by_id = entries.into_iter().flatten().map(|(w, e)| (w, e.as_ref()));
+        by_id
             .chain(self.wildcard_workers.iter().map(|w| (w, None)))
-            .filter_map(move |(w, eff)| {
-                let (r, c) = Self::wire_of(w.as_ref());
-                (wt.is_none_or(|x| *w.worker_type() == x)
-                    && cm.is_none_or(|x| c == x)
-                    && rt.is_none_or(|x| r == x)
-                    && takes
-                        .as_ref()
-                        .is_none_or(|f| f(w.default_provider()) || eff.is_some_and(|p| f(Some(p)))))
-                .then_some(w)
+            .filter_map(move |(w, e)| {
+                let wire = Self::wire_of(w.as_ref());
+                let has_p = |f: &F| f(w.default_provider()) || e.is_some_and(|p| f(Some(p)));
+                (ok(*w.worker_type(), wire) && takes.as_ref().is_none_or(has_p)).then_some(w)
             })
     }
 }
@@ -2251,7 +2249,7 @@ mod tests {
         let mut custom_b = WorkerSpec::new("http://custom-b:8000");
         custom_b.connection_mode = ConnectionMode::Grpc;
         custom_b.provider = Some(ProviderType::Custom("vendor-b".to_owned()));
-        let custom_snap = RoutingSnapshot::of(Arc::from([
+        let custom_snap = RoutingSnapshot::of_fleet(Arc::from([
             Arc::new(
                 BasicWorkerBuilder::from_spec(custom_a)
                     .model(ModelCard::new("m"))
@@ -2272,6 +2270,181 @@ mod tests {
                 Some(&only_a)
             ),
             vec!["http://custom-a:8000"]
+        );
+    }
+
+    #[test]
+    fn fleet_only_provider_index_scales_linearly_with_model_count() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct CountingProviderWorker {
+            inner: BasicWorker,
+            effective_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Worker for CountingProviderWorker {
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, key: &str) -> usize {
+                self.inner.routing_key_inflight(key)
+            }
+            fn increment_routing_key_load(&self, key: &str) {
+                self.inner.increment_routing_key_load(key);
+            }
+            fn decrement_routing_key_load(&self, key: &str) {
+                self.inner.decrement_routing_key_load(key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
+                self.effective_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.effective_provider_for_model(model_id)
+            }
+            fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+                self.inner.known_card_provider(model_id)
+            }
+            fn single_spec_provider(&self) -> Option<&ProviderType> {
+                self.inner.single_spec_provider()
+            }
+            fn supports_model(&self, model_id: &str) -> bool {
+                self.inner.supports_model(model_id)
+            }
+            fn models(&self) -> Vec<ModelCard> {
+                self.inner.models()
+            }
+            fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+                self.inner.any_model(pred)
+            }
+            fn set_models(&self, models: Vec<ModelCard>) {
+                self.inner.set_models(models);
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        const CARDS: usize = 8;
+        let effective_calls = Arc::new(AtomicUsize::new(0));
+        let initial_cards: Vec<ModelCard> = (0..CARDS)
+            .map(|i| ModelCard::new(format!("model-{i}")).with_provider(ProviderType::Anthropic))
+            .collect();
+        let worker: Arc<dyn Worker> = Arc::new(CountingProviderWorker {
+            inner: BasicWorkerBuilder::new("http://multi-model-proxy:8000")
+                .runtime_type(RuntimeType::External)
+                .models(initial_cards)
+                .build(),
+            effective_calls: Arc::clone(&effective_calls),
+        });
+
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        registry
+            .register(Arc::clone(&worker))
+            .expect("register multi-model proxy");
+        assert_eq!(
+            effective_calls.load(Ordering::Relaxed),
+            CARDS,
+            "registering a worker with {CARDS} cards must call effective_provider_for_model O(K) times, not O(K^2)"
+        );
+
+        let fleet = registry.global_generation();
+        let found: Vec<&str> = fleet
+            .eligible_for_model(
+                "model-3",
+                (None, None, None),
+                Some(|p: Option<&ProviderType>| matches!(p, Some(ProviderType::Anthropic))),
+            )
+            .map(|w| w.url())
+            .collect();
+        assert_eq!(found, vec!["http://multi-model-proxy:8000"]);
+
+        effective_calls.store(0, Ordering::Relaxed);
+        let refreshed_cards: Vec<ModelCard> = (0..CARDS)
+            .map(|i| ModelCard::new(format!("refreshed-{i}")).with_provider(ProviderType::Gemini))
+            .collect();
+        assert!(registry.refresh_models(&worker, refreshed_cards));
+        assert_eq!(
+            effective_calls.load(Ordering::Relaxed),
+            CARDS,
+            "refresh_models with {CARDS} cards must call effective_provider_for_model O(K) times, not O(K^2)"
+        );
+
+        effective_calls.store(0, Ordering::Relaxed);
+        let _ = RoutingSnapshot::of(Arc::from([Arc::clone(&worker)]));
+        assert_eq!(
+            effective_calls.load(Ordering::Relaxed),
+            0,
+            "per-model RoutingSnapshot::of must not build the fleet provider index"
+        );
+
+        effective_calls.store(0, Ordering::Relaxed);
+        assert!(registry
+            .remove_by_url("http://multi-model-proxy:8000")
+            .is_some());
+        assert_eq!(
+            effective_calls.load(Ordering::Relaxed),
+            0,
+            "removing the only worker must not call effective_provider_for_model"
         );
     }
 }

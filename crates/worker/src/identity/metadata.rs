@@ -1,7 +1,5 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use rustc_hash::FxHashMap;
-
 use crate::{
     health::overload::OverloadThresholds,
     identity::{
@@ -22,22 +20,22 @@ use crate::{
 /// Name index over the spec it was built from. The `Weak` pins that allocation, so a replaced
 /// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SpecCardIndex {
-    spec: std::sync::Weak<WorkerSpec>,
-    index: Arc<FxHashMap<String, usize>>,
-}
+pub(crate) struct SpecCardIndex(
+    std::sync::Weak<WorkerSpec>,
+    Arc<rustc_hash::FxHashMap<String, usize>>,
+);
 
 impl SpecCardIndex {
     pub(crate) fn for_spec(spec: &Arc<WorkerSpec>) -> Self {
-        Self {
-            spec: Arc::downgrade(spec),
-            index: Arc::new(index_card_names(spec.models.all())),
-        }
+        Self(
+            Arc::downgrade(spec),
+            Arc::new(index_card_names(spec.models.all())),
+        )
     }
 
     pub(crate) fn find<'a>(&self, spec: &'a Arc<WorkerSpec>, id: &str) -> Option<&'a ModelCard> {
-        if std::ptr::eq(self.spec.as_ptr(), Arc::as_ptr(spec)) {
-            card_by_name(&spec.models, &self.index, id)
+        if std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(spec)) {
+            card_by_name(&spec.models, &self.1, id)
         } else {
             spec.models.find(id)
         }
