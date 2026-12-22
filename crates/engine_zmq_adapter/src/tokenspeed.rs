@@ -660,7 +660,29 @@ pub(crate) struct TokenSpeedHandshakes {
     pub(crate) grid_tensors: GridTensors,
 }
 
-fn control_ranks_of(engines: &[ConnectedEngine], ranks: &RankIndices) -> Vec<Option<u32>> {
+fn control_ranks_of(
+    engines: &[ConnectedEngine],
+    ranks: &RankIndices,
+    takes_generate: bool,
+    encoders: &[EngineId],
+) -> Vec<Option<u32>> {
+    if !takes_generate {
+        if encoders.len() != engines.len() {
+            return vec![None; engines.len()];
+        }
+        let by_id: std::collections::HashMap<&EngineId, u32> = encoders
+            .iter()
+            .enumerate()
+            .filter_map(|(r, id)| u32::try_from(r).ok().map(|r| (id, r)))
+            .collect();
+        if by_id.len() != encoders.len() {
+            return vec![None; engines.len()];
+        }
+        return engines
+            .iter()
+            .map(|e| by_id.get(&e.engine_id).copied())
+            .collect();
+    }
     if engines.len() > 1 && ranks.len() <= 1 {
         return vec![None; engines.len()];
     }
@@ -677,12 +699,14 @@ fn control_ranks_of(engines: &[ConnectedEngine], ranks: &RankIndices) -> Vec<Opt
 impl TokenSpeedHandshakes {
     pub(crate) fn declared(engines: &[ConnectedEngine]) -> Self {
         let ranks = RankIndices::of(engines);
-        let control_ranks = control_ranks_of(engines, &ranks);
         let takes_encode = |engine: &ConnectedEngine| {
             engine
                 .ready_response
                 .lists_request_kind(REQUEST_KIND_ENCODE)
         };
+        let takes_generate = engines
+            .iter()
+            .any(|engine| engine.ready_response.takes_generate());
         // A room minted for a rank must follow its declared rank even if the ZMQ identities are
         // numbered in a different order.
         let encoders = if ranks.len() == engines.len() && engines.iter().all(takes_encode) {
@@ -691,22 +715,21 @@ impl TokenSpeedHandshakes {
                 .iter()
                 .copied()
                 .map(EngineId::from_engine_index)
-                .collect()
+                .collect::<Vec<_>>()
         } else {
             engines
                 .iter()
                 .filter(|engine| takes_encode(engine))
                 .map(|engine| engine.engine_id.clone())
-                .collect()
+                .collect::<Vec<_>>()
         };
+        let control_ranks = control_ranks_of(engines, &ranks, takes_generate, &encoders);
         Self {
             can_tag_sessions: !engines.is_empty()
                 && engines.iter().all(|engine| {
                     TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response)
                 }),
-            takes_generate: engines
-                .iter()
-                .any(|engine| engine.ready_response.takes_generate()),
+            takes_generate,
             ranks,
             control_ranks,
             encoders,
@@ -2110,6 +2133,49 @@ pub(crate) mod tests {
         };
         assert!(RankIndices::of(&[decode(0), decode(1)]).is_decode());
         assert!(!RankIndices::of(&[decode(0), engine(1, 1)]).is_decode());
+
+        let opaque = |bytes: &[u8], declared_rank: u32, kinds: &[&str]| ConnectedEngine {
+            engine_id: EngineId::from(bytes.to_vec()),
+            ready_response: EngineCoreReadyResponse {
+                data_parallel_rank: declared_rank,
+                request_types: kinds.iter().map(ToString::to_string).collect(),
+                ..default_ready_response()
+            },
+        };
+        let indexed_with_kinds = |index: u32, declared_rank: u32, kinds: &[&str]| ConnectedEngine {
+            engine_id: EngineId::from_engine_index(index),
+            ready_response: EngineCoreReadyResponse {
+                data_parallel_rank: declared_rank,
+                request_types: kinds.iter().map(ToString::to_string).collect(),
+                ..default_ready_response()
+            },
+        };
+        let mixed_encoders = TokenSpeedHandshakes::declared(&[
+            opaque(b"abc", 2, &[REQUEST_KIND_ENCODE]),
+            indexed_with_kinds(100, 0, &[REQUEST_KIND_ENCODE]),
+            indexed_with_kinds(101, 1, &[REQUEST_KIND_ENCODE]),
+        ]);
+        assert_eq!(
+            mixed_encoders.control_ranks,
+            vec![Some(0), Some(1), Some(2)]
+        );
+        let partial_encoders = TokenSpeedHandshakes::declared(&[
+            opaque(b"abc", 0, &[REQUEST_KIND_ENCODE]),
+            indexed_with_kinds(100, 1, &[REQUEST_KIND_ENCODE]),
+            indexed_with_kinds(101, 2, &["control"]),
+        ]);
+        assert_eq!(partial_encoders.control_ranks, vec![None, None, None]);
+        let mixed_generate = TokenSpeedHandshakes::declared(&[
+            indexed_with_kinds(0, 1, &[]),
+            indexed_with_kinds(1, 0, &[]),
+            opaque(b"abc", 2, &[]),
+        ]);
+        assert_eq!(mixed_generate.control_ranks, vec![Some(0), Some(1), None]);
+        let unpinnable_generate = TokenSpeedHandshakes::declared(&[
+            opaque(b"abc", 0, &[]),
+            indexed_with_kinds(1, 1, &[]),
+        ]);
+        assert_eq!(unpinnable_generate.control_ranks, vec![None, None]);
     }
 
     #[test]

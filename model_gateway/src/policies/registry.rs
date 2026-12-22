@@ -226,6 +226,9 @@ pub struct PolicyRegistry {
     /// addition's insert must not publish over the bits that addition published.
     text_needs_refresh: Arc<Mutex<()>>,
 
+    /// Whether [`Self::clear_cache_for_workers`] has anything to clear: a cache-aware policy in any
+    /// slot (classic), or Grand Central's sent-prefix records or lent trees. `store_cache_aware`
+    /// writes it under `text_needs_refresh`; a store added to the clear must be counted there too.
     has_cache_aware: Arc<AtomicBool>,
 
     /// Only ever set, and set before the policy is published; the completion sink reports to no

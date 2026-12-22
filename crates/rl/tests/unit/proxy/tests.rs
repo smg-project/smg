@@ -562,6 +562,31 @@ async fn single_worker_flush_cache_clears_cache_only_on_successful_flush() {
         0,
     )
     .await;
+    let mixed_case_soft_fail = {
+        use axum::{http::header::CONTENT_TYPE, routing::any, Router};
+        use tokio::net::TcpListener;
+
+        #[expect(clippy::disallowed_methods, reason = "test server task")]
+        async fn start_mixed_case() -> String {
+            let app = Router::new().route(
+                "/{*path}",
+                any(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "Application/JSON")],
+                        r#"{"success":false,"message":"busy"}"#,
+                    )
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        }
+        start_mixed_case().await
+    };
     let slow = FakeEngine::start(StatusCode::OK, json!({}), 1500).await;
 
     let hook = FakeCacheClear::new();
@@ -570,6 +595,7 @@ async fn single_worker_flush_cache_clears_cache_only_on_successful_flush() {
             worker("w_ok", &ok.url, RuntimeType::Sglang),
             worker("w_fail", &fail.url, RuntimeType::Sglang),
             worker("w_soft", &soft_fail.url, RuntimeType::Sglang),
+            worker("w_soft_case", &mixed_case_soft_fail, RuntimeType::Sglang),
             worker("w_dead", "http://127.0.0.1:9", RuntimeType::Sglang),
             worker("w_slow", &slow.url, RuntimeType::Sglang),
         ],
@@ -604,6 +630,7 @@ async fn single_worker_flush_cache_clears_cache_only_on_successful_flush() {
     for (wid, expected) in [
         ("w_fail", StatusCode::INTERNAL_SERVER_ERROR),
         ("w_soft", StatusCode::OK),
+        ("w_soft_case", StatusCode::OK),
         ("w_dead", StatusCode::BAD_GATEWAY),
         ("w_slow", StatusCode::GATEWAY_TIMEOUT),
     ] {
@@ -1434,6 +1461,294 @@ async fn needs_clear_is_skipped_for_non_flushing_requests_and_checked_once_per_f
             hook.take_needs_clear_calls(),
             1,
             "needs_clear must run exactly once for flushing {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn duplicate_flush_cache_keys_follow_forwarded_last_value() {
+    use crate::testing::FakeCacheClear;
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let zmq_calls = FakeCalls::succeeding(2);
+    let z1 = zmq_worker("z1", Arc::clone(&zmq_calls));
+    let z1_url = z1.url.clone();
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![worker("h1", &ok.url, RuntimeType::Sglang), z1],
+        5,
+        Arc::clone(&hook),
+    ));
+
+    for (wid, expected_url) in [("h1", ok.url.clone()), ("z1", z1_url)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/workers/{wid}/engine/update_weights_from_disk"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model_path":"/ckpt","flush_cache":false,"flush_cache":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{wid} false->true");
+        assert_eq!(
+            hook.take_flattened(),
+            vec![expected_url],
+            "{wid} duplicate flush_cache ending in true must clear cache"
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/workers/{wid}/engine/update_weights_from_disk"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model_path":"/ckpt","flush_cache":true,"flush_cache":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{wid} true->false");
+        assert!(
+            hook.take_flattened().is_empty(),
+            "{wid} duplicate flush_cache ending in false must not clear cache"
+        );
+    }
+
+    let seen = zmq_calls.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].1.as_ref().and_then(|v| v.get("flush_cache")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        seen[1].1.as_ref().and_then(|v| v.get("flush_cache")),
+        Some(&json!(false))
+    );
+}
+
+#[tokio::test]
+async fn non_flushing_engine_connection_call_uses_unranked_fail_fast_path() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{calls::RankedOutcome, testing::FakeCacheClear};
+
+    #[derive(Debug, Default)]
+    struct FailFastSpy {
+        unranked: AtomicUsize,
+        ranked: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl RlControlCalls for FailFastSpy {
+        async fn call(
+            &self,
+            _method: &str,
+            _body: Option<Value>,
+            _timeout: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.unranked.fetch_add(1, Ordering::SeqCst);
+            Err(CallFailure::Failed("rank 1 input blocked".to_string()))
+        }
+
+        async fn call_ranked(
+            &self,
+            _method: &str,
+            _body: Option<Value>,
+            _timeout: Duration,
+            _on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+        ) -> Result<Vec<RankedOutcome>, CallFailure> {
+            self.ranked.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                (Some(0), Err(CallFailure::Timeout)),
+                (
+                    Some(1),
+                    Err(CallFailure::Failed("rank 1 input blocked".to_string())),
+                ),
+            ])
+        }
+    }
+
+    let spy = Arc::new(FailFastSpy::default());
+    let mut z1 = worker("z1", "ipc:///tmp/smg-zmq/z1", RuntimeType::TokenSpeed);
+    z1.connection_mode = ConnectionMode::Zmq;
+    z1.control_url = None;
+    z1.control_dial_url = None;
+    z1.control_calls = Some(Arc::clone(&spy) as Arc<dyn RlControlCalls>);
+
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(vec![z1], 5, Arc::clone(&hook)));
+
+    for (path, body) in [
+        ("/workers/z1/engine/pause_generation", "{}"),
+        (
+            "/workers/z1/engine/update_weights_from_disk",
+            r#"{"flush_cache":false}"#,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "{path} must report rank 1 transport error, not rank 0 timeout"
+        );
+        let body = json_body(resp).await;
+        assert_eq!(body["error"], "upstream_unreachable");
+        assert!(body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rank 1 input blocked"));
+    }
+    assert_eq!(spy.unranked.load(Ordering::SeqCst), 2);
+    assert_eq!(spy.ranked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn disconnect_while_peer_rank_pending_still_clears_acknowledged_dp_rank() {
+    use std::sync::Mutex;
+
+    use futures::channel::oneshot;
+
+    use crate::{calls::RankedOutcome, fanout::run_fanout};
+
+    struct BlockingPeerCalls {
+        ack_sent: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl std::fmt::Debug for BlockingPeerCalls {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BlockingPeerCalls")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RlControlCalls for BlockingPeerCalls {
+        async fn call(
+            &self,
+            _method: &str,
+            _body: Option<Value>,
+            _timeout: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            std::future::pending().await
+        }
+
+        async fn call_ranked(
+            &self,
+            _method: &str,
+            _body: Option<Value>,
+            _timeout: Duration,
+            on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+        ) -> Result<Vec<RankedOutcome>, CallFailure> {
+            on_rank_ok(Some(0));
+            if let Some(tx) = self.ack_sent.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            std::future::pending().await
+        }
+    }
+
+    struct NotifyingCacheClear {
+        cleared: Mutex<Vec<String>>,
+        done: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RlCacheClear for NotifyingCacheClear {
+        async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) -> Result<(), String> {
+            self.cleared.lock().unwrap().extend(worker_urls);
+            if let Some(tx) = self.done.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+    }
+
+    for via_fanout in [false, true] {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let calls = Arc::new(BlockingPeerCalls {
+            ack_sent: Mutex::new(Some(ack_tx)),
+        });
+        let mut r0 = worker("dp0", "ipc:///tmp/smg-zmq/dp@0", RuntimeType::TokenSpeed);
+        r0.connection_mode = ConnectionMode::Zmq;
+        r0.control_url = None;
+        r0.control_dial_url = None;
+        r0.control_calls = Some(Arc::clone(&calls) as Arc<dyn RlControlCalls>);
+        r0.dp_size = Some(2);
+        let mut r1 = worker("dp1", "ipc:///tmp/smg-zmq/dp@1", RuntimeType::TokenSpeed);
+        r1.connection_mode = ConnectionMode::Zmq;
+        r1.control_url = None;
+        r1.control_dial_url = None;
+        r1.control_calls = Some(calls);
+        r1.dp_size = Some(2);
+
+        let hook = Arc::new(NotifyingCacheClear {
+            cleared: Mutex::new(Vec::new()),
+            done: Mutex::new(Some(done_tx)),
+        });
+        let cfg = RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        };
+        let state = Arc::new(
+            RlState::new(Arc::new(FakeView(vec![r0.clone(), r1])), cfg)
+                .with_cache_clear(Arc::clone(&hook) as Arc<dyn RlCacheClear>),
+        );
+
+        if via_fanout {
+            let req = ProxyRequest::from_parts(
+                Method::POST,
+                "flush_cache",
+                None,
+                &HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+            )
+            .unwrap();
+            let fut = run_fanout(&state, vec![r0], &req);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("fan-out must remain blocked on rank 1"),
+                res = ack_rx => res.expect("rank 0 ack delivered"),
+            }
+            // Dropping `fut` simulates a client disconnect mid-fan-out.
+        } else {
+            let app = router::<()>(state);
+            let fut = app.oneshot(
+                Request::post("/workers/dp0/engine/flush_cache")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("proxy call must remain blocked on rank 1"),
+                res = ack_rx => res.expect("rank 0 ack delivered"),
+            }
+            // Dropping `fut` simulates a client disconnect mid-proxy.
+        }
+
+        tokio::time::timeout(Duration::from_millis(500), done_rx)
+            .await
+            .expect("confirmed rank 0 cleanup must complete after caller disconnect")
+            .expect("notified");
+        assert_eq!(
+            *hook.cleared.lock().unwrap(),
+            vec!["ipc:///tmp/smg-zmq/dp@0".to_string()],
+            "via_fanout={via_fanout}"
         );
     }
 }

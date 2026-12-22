@@ -215,7 +215,7 @@ impl RlControlCalls for FakeCalls {
         body: Option<serde_json::Value>,
         timeout: std::time::Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
-        self.call_ranked(method, body, timeout)
+        self.call_ranked(method, body, timeout, &|_| {})
             .await?
             .into_iter()
             .map(|(_, res)| res)
@@ -227,12 +227,19 @@ impl RlControlCalls for FakeCalls {
         method: &str,
         body: Option<serde_json::Value>,
         timeout: std::time::Duration,
+        on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
     ) -> Result<Vec<RankedOutcome>, CallFailure> {
         self.seen
             .lock()
             .expect("seen")
             .push((method.to_string(), body, timeout));
-        self.answer.clone()
+        let answer = self.answer.clone()?;
+        for (rank, res) in &answer {
+            if matches!(res, Ok(reply) if reply.success) {
+                on_rank_ok(*rank);
+            }
+        }
+        Ok(answer)
     }
 }
 

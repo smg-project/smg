@@ -1,7 +1,9 @@
 //! Verbatim proxy of one engine-native route to one worker.
 
 use std::{
-    sync::Arc,
+    borrow::Cow,
+    collections::HashSet,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -12,8 +14,12 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use futures::{channel::mpsc, StreamExt};
 use openai_protocol::{rl::RlCallOutcome, worker::ConnectionMode};
-use serde::Deserialize;
+use serde::{
+    de::{IgnoredAny, MapAccess, Visitor},
+    Deserialize,
+};
 use serde_json::Value;
 use tracing::info;
 
@@ -100,7 +106,13 @@ pub(crate) fn parse_body(
     }
     let is_json = content_type
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("json"));
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|media| {
+            media
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"json"))
+        });
     if is_json {
         if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
             return (v, false);
@@ -114,18 +126,46 @@ pub(crate) fn parse_body(
     )
 }
 
-#[derive(Deserialize)]
-struct FlushCacheField {
-    #[serde(default, deserialize_with = "present_value")]
-    flush_cache: Option<Value>,
+struct LastFlushCache(Option<Value>);
+
+impl<'de> Deserialize<'de> for LastFlushCache {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct LastFlushVisitor;
+        impl<'de> Visitor<'de> for LastFlushVisitor {
+            type Value = LastFlushCache;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut last = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "flush_cache" {
+                        last = Some(map.next_value::<Value>()?);
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(LastFlushCache(last))
+            }
+        }
+        d.deserialize_map(LastFlushVisitor)
+    }
 }
 
-fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+fn value_flushes_cache(body: Option<&Value>) -> bool {
+    match body {
+        None => true,
+        Some(Value::Object(fields)) => fields
+            .get("flush_cache")
+            .is_none_or(|v| v == &Value::Bool(true)),
+        Some(_) => false,
+    }
 }
 
 /// Engine `update_weights_*` refit routes flush KV caches by default unless `"flush_cache": false`.
-fn request_flushes_cache(req: &ProxyRequest) -> bool {
+fn request_flushes_cache(req: &ProxyRequest, parsed_body: Option<Option<&Value>>) -> bool {
     let path = req.path.trim_start_matches('/');
     if path == "flush_cache" {
         return matches!(req.method, Method::GET | Method::POST);
@@ -133,9 +173,12 @@ fn request_flushes_cache(req: &ProxyRequest) -> bool {
     if req.method != Method::POST || !path.starts_with("update_weights_") || path.contains('/') {
         return false;
     }
+    if let Some(body) = parsed_body {
+        return value_flushes_cache(body);
+    }
     req.body.is_empty()
-        || serde_json::from_slice::<FlushCacheField>(&req.body)
-            .is_ok_and(|f| f.flush_cache.is_none_or(|v| v == Value::Bool(true)))
+        || serde_json::from_slice::<LastFlushCache>(&req.body)
+            .is_ok_and(|f| f.0.is_none_or(|v| v == Value::Bool(true)))
 }
 
 pub(crate) struct ProxyCallError(pub(crate) RlError, pub(crate) Option<String>);
@@ -147,45 +190,141 @@ impl From<RlError> for ProxyCallError {
 }
 
 fn active_cache_clear<'a>(state: &'a RlState, req: &ProxyRequest) -> Option<&'a dyn RlCacheClear> {
-    if !request_flushes_cache(req) {
+    if !request_flushes_cache(req, None) {
         return None;
     }
     state.cache_clear.as_deref().filter(|h| h.needs_clear())
+}
+
+fn all_worker_urls(view: &dyn RlWorkerView, worker: &RlWorkerInfo) -> Vec<String> {
+    let mut urls = if worker.is_dp_aware {
+        let mut urls = view.dp_rank_urls(&worker.base_url);
+        if !urls.iter().any(|u| u == &worker.url) {
+            urls.push(worker.url.clone());
+        }
+        urls
+    } else {
+        vec![worker.url.clone()]
+    };
+    urls.sort();
+    urls.dedup();
+    urls
 }
 
 async fn clear_cache(
     view: &dyn RlWorkerView,
     hook: &dyn RlCacheClear,
     worker: &RlWorkerInfo,
-    ok_ranks: Option<&[usize]>,
 ) -> Option<String> {
-    let mut urls = if !worker.is_dp_aware {
-        vec![worker.url.clone()]
-    } else if let Some(ranks) = ok_ranks {
-        let target = worker
-            .url
-            .rsplit_once('@')
-            .and_then(|(_, r)| r.parse().ok());
-        ranks
-            .iter()
-            .filter_map(|&r| {
-                view.dp_rank_url(&worker.base_url, r)
-                    .or_else(|| (target == Some(r)).then(|| worker.url.clone()))
-            })
-            .collect()
-    } else {
-        let mut urls = view.dp_rank_urls(&worker.base_url);
-        if !urls.iter().any(|u| u == &worker.url) {
-            urls.push(worker.url.clone());
-        }
-        urls
-    };
-    urls.sort();
-    urls.dedup();
+    let urls = all_worker_urls(view, worker);
     if urls.is_empty() {
         return None;
     }
     hook.clear_cache_for_workers(urls).await.err()
+}
+
+struct IncrementalCacheClear {
+    hook: Arc<dyn RlCacheClear>,
+    active: Option<bool>,
+    seen_ranks: HashSet<usize>,
+    seen_urls: HashSet<String>,
+    tx: Option<mpsc::UnboundedSender<String>>,
+    task: Option<tokio::task::JoinHandle<Vec<String>>>,
+}
+
+impl IncrementalCacheClear {
+    fn new(hook: Arc<dyn RlCacheClear>) -> Self {
+        Self {
+            hook,
+            active: None,
+            seen_ranks: HashSet::new(),
+            seen_urls: HashSet::new(),
+            tx: None,
+            task: None,
+        }
+    }
+
+    fn is_active(&mut self) -> bool {
+        *self.active.get_or_insert_with(|| self.hook.needs_clear())
+    }
+
+    fn enqueue(&mut self, url: String) {
+        if !self.seen_urls.insert(url.clone()) {
+            return;
+        }
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, mut rx) = mpsc::unbounded::<String>();
+            let hook = Arc::clone(&self.hook);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "shutdown discards in-memory policy caches; detaching preserves confirmed rank invalidation across caller disconnect"
+            )]
+            let task = tokio::spawn(async move {
+                let mut errors = Vec::new();
+                while let Some(first) = rx.next().await {
+                    let mut batch = vec![first];
+                    let closed = loop {
+                        match rx.try_recv() {
+                            Ok(more) => batch.push(more),
+                            Err(err) => break err.is_closed(),
+                        }
+                    };
+                    if let Err(err) = hook.clear_cache_for_workers(batch).await {
+                        if !errors.contains(&err) {
+                            errors.push(err);
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+                errors
+            });
+            self.task = Some(task);
+            tx
+        });
+        let _ = tx.unbounded_send(url);
+    }
+
+    fn enqueue_rank(
+        &mut self,
+        view: &dyn RlWorkerView,
+        worker: &RlWorkerInfo,
+        target_rank: Option<usize>,
+        rank: Option<usize>,
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        if !worker.is_dp_aware {
+            self.enqueue(worker.url.clone());
+        } else if let Some(r) = rank.filter(|r| self.seen_ranks.insert(*r)) {
+            if let Some(url) = view
+                .dp_rank_url(&worker.base_url, r)
+                .or_else(|| (target_rank == Some(r)).then(|| worker.url.clone()))
+            {
+                self.enqueue(url);
+            }
+        }
+    }
+
+    async fn finish(mut self, extra_urls: Vec<String>, unmapped: bool) -> Option<String> {
+        for url in extra_urls {
+            self.enqueue(url);
+        }
+        drop(self.tx.take());
+        let mut errors = match self.task.take() {
+            Some(task) => task.await.unwrap_or_else(|err| vec![err.to_string()]),
+            None => Vec::new(),
+        };
+        if unmapped {
+            let msg = "one or more flushed ranks had no mapped DP rank".to_string();
+            if !errors.contains(&msg) {
+                errors.push(msg);
+            }
+        }
+        (!errors.is_empty()).then(|| errors.join("; "))
+    }
 }
 
 fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
@@ -372,7 +511,7 @@ pub(crate) async fn call_worker_matching(
     let cleanup_error =
         if outcome.is_success() && outcome.body.get("success") != Some(&Value::Bool(false)) {
             if let Some(hook) = active_cache_clear(state, req) {
-                clear_cache(state.view.as_ref(), hook, worker, None).await
+                clear_cache(state.view.as_ref(), hook, worker).await
             } else {
                 None
             }
@@ -380,6 +519,114 @@ pub(crate) async fn call_worker_matching(
             None
         };
     Ok((outcome, cleanup_error))
+}
+
+fn map_control_failure(
+    state: &RlState,
+    worker: &RlWorkerInfo,
+    op: &'static str,
+    failure: CallFailure,
+    elapsed: Duration,
+) -> RlError {
+    match failure {
+        CallFailure::Timeout => {
+            record_control_call(op, "timeout", elapsed);
+            RlError::UpstreamTimeout {
+                worker_id: worker.id.clone(),
+                url: worker.url.clone(),
+                timeout_secs: state.config.control_timeout_secs,
+            }
+        }
+        CallFailure::Failed(message) => {
+            record_control_call(op, "unreachable", elapsed);
+            RlError::UpstreamUnreachable {
+                worker_id: worker.id.clone(),
+                url: worker.url.clone(),
+                message,
+            }
+        }
+        CallFailure::Unsupported(message) => no_control_endpoint(
+            worker,
+            &format!("{message}; label `rl.control_url` to reach the engine's own control app"),
+        ),
+    }
+}
+
+async fn call_ranked_with_cleanup(
+    state: &RlState,
+    worker: &RlWorkerInfo,
+    calls: &dyn RlControlCalls,
+    hook: Arc<dyn RlCacheClear>,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(Vec<RankReply>, Option<String>, Duration), ProxyCallError> {
+    let op = op_label(path);
+    let timeout = Duration::from_secs(state.config.control_timeout_secs);
+    let target_rank = worker
+        .url
+        .rsplit_once('@')
+        .and_then(|(_, r)| r.parse().ok());
+    let pending = Mutex::new(IncrementalCacheClear::new(hook));
+    let started = Instant::now();
+    let replies = {
+        let on_rank_ok = |rank: Option<usize>| {
+            let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.enqueue_rank(state.view.as_ref(), worker, target_rank, rank);
+        };
+        calls.call_ranked(path, body, timeout, &on_rank_ok).await
+    };
+    let elapsed = started.elapsed();
+    let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
+    let replies = match replies {
+        Ok(r) => r,
+        Err(f) => {
+            let cleanup_error = pending.finish(Vec::new(), false).await;
+            return Err(ProxyCallError(
+                map_control_failure(state, worker, op, f, elapsed),
+                cleanup_error,
+            ));
+        }
+    };
+    let any_ok = replies
+        .iter()
+        .any(|(_, res)| matches!(res, Ok(r) if r.success));
+    let cleanup_error = if any_ok && pending.is_active() {
+        let all_ok = !replies.is_empty()
+            && replies
+                .iter()
+                .all(|(_, res)| matches!(res, Ok(r) if r.success));
+        let partial = worker.is_dp_aware && !all_ok;
+        let mut extra_urls = Vec::new();
+        let mut unmapped = false;
+        if partial {
+            for &(rank, ref res) in &replies {
+                if matches!(res, Ok(r) if r.success) {
+                    if rank.is_none() {
+                        unmapped = true;
+                    } else {
+                        pending.enqueue_rank(state.view.as_ref(), worker, target_rank, rank);
+                    }
+                }
+            }
+        } else {
+            extra_urls = all_worker_urls(state.view.as_ref(), worker);
+        }
+        pending.finish(extra_urls, unmapped).await
+    } else {
+        pending.finish(Vec::new(), false).await
+    };
+    let plain: Vec<RankReply> = replies
+        .into_iter()
+        .map(|(_, res)| {
+            res.map_err(|f| {
+                ProxyCallError(
+                    map_control_failure(state, worker, op, f, elapsed),
+                    cleanup_error.clone(),
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((plain, cleanup_error, elapsed))
 }
 
 async fn call_over_engine_connection(
@@ -418,71 +665,21 @@ async fn call_over_engine_connection(
     };
     let op = op_label(&req.path);
     let timeout = Duration::from_secs(state.config.control_timeout_secs);
-    let started = Instant::now();
-    let replies = calls.call_ranked(&req.path, body, timeout).await;
-    let elapsed = started.elapsed();
-    let map_failure = |failure| match failure {
-        CallFailure::Timeout => {
-            record_control_call(op, "timeout", elapsed);
-            RlError::UpstreamTimeout {
-                worker_id: worker.id.clone(),
-                url: worker.url.clone(),
-                timeout_secs: state.config.control_timeout_secs,
-            }
+    let flushes = request_flushes_cache(req, Some(body.as_ref()));
+    let (plain, cleanup_error, elapsed) = match (flushes, state.cache_clear.as_ref()) {
+        (true, Some(hook)) => {
+            call_ranked_with_cleanup(state, worker, calls, Arc::clone(hook), &req.path, body)
+                .await?
         }
-        CallFailure::Failed(message) => {
-            record_control_call(op, "unreachable", elapsed);
-            RlError::UpstreamUnreachable {
-                worker_id: worker.id.clone(),
-                url: worker.url.clone(),
-                message,
-            }
+        _ => {
+            let started = Instant::now();
+            let replies = calls.call(&req.path, body, timeout).await;
+            let elapsed = started.elapsed();
+            let plain = replies.map_err(|f| map_control_failure(state, worker, op, f, elapsed))?;
+            (plain, None, elapsed)
         }
-        CallFailure::Unsupported(message) => no_control_endpoint(
-            worker,
-            &format!("{message}; label `rl.control_url` to reach the engine's own control app"),
-        ),
     };
-    let replies = replies.map_err(map_failure)?;
-    let any_ok = replies
-        .iter()
-        .any(|(_, res)| matches!(res, Ok(r) if r.success));
-    let cleanup_error = if let Some(hook) = any_ok.then(|| active_cache_clear(state, req)).flatten()
-    {
-        let all_ok = !replies.is_empty()
-            && replies
-                .iter()
-                .all(|(_, res)| matches!(res, Ok(r) if r.success));
-        let partial = worker.is_dp_aware && !all_ok;
-        let unmapped = partial
-            && replies
-                .iter()
-                .any(|(rank, res)| rank.is_none() && matches!(res, Ok(r) if r.success));
-        let ok: Vec<usize> = replies
-            .iter()
-            .filter_map(|(rank, res)| matches!(res, Ok(r) if r.success).then_some(*rank).flatten())
-            .collect();
-        let hook_err = clear_cache(
-            state.view.as_ref(),
-            hook,
-            worker,
-            partial.then_some(ok.as_slice()),
-        )
-        .await;
-        let unmapped_err =
-            unmapped.then(|| "one or more flushed ranks had no mapped DP rank".to_string());
-        match (hook_err, unmapped_err) {
-            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-            (a, b) => a.or(b),
-        }
-    } else {
-        None
-    };
-    let ranks = replies.len();
-    let plain: Vec<RankReply> = replies
-        .into_iter()
-        .map(|(_, res)| res.map_err(|f| ProxyCallError(map_failure(f), cleanup_error.clone())))
-        .collect::<Result<_, _>>()?;
+    let ranks = plain.len();
     let (status, body) = route_answer(&plain);
     let outcome = RlCallOutcome {
         worker_id: worker.id.clone(),

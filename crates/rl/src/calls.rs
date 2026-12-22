@@ -36,14 +36,21 @@ pub trait RlControlCalls: Send + Sync + fmt::Debug {
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure>;
 
-    /// [`Self::call`] preserving each reply's DP rank and individual outcome when available.
+    /// [`Self::call`] preserving each reply's DP rank and individual outcome when available,
+    /// calling `on_rank_ok` with each rank's DP index as soon as that rank confirms `success: true`.
     async fn call_ranked(
         &self,
         method: &str,
         body: Option<Value>,
         timeout: Duration,
+        on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
     ) -> Result<Vec<RankedOutcome>, CallFailure> {
         let replies = self.call(method, body, timeout).await?;
+        for r in &replies {
+            if r.success {
+                on_rank_ok(None);
+            }
+        }
         Ok(replies.into_iter().map(|r| (None, Ok(r))).collect())
     }
 }

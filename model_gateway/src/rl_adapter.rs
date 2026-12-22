@@ -181,6 +181,14 @@ impl fmt::Debug for EngineConnectionControl {
     }
 }
 
+fn map_control_status(status: tonic::Status) -> CallFailure {
+    match status.code() {
+        tonic::Code::DeadlineExceeded => CallFailure::Timeout,
+        tonic::Code::Unimplemented => CallFailure::Unsupported(status.message().to_string()),
+        _ => CallFailure::Failed(status.message().to_string()),
+    }
+}
+
 #[async_trait]
 impl RlControlCalls for EngineConnectionControl {
     async fn call(
@@ -189,11 +197,31 @@ impl RlControlCalls for EngineConnectionControl {
         body: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
-        self.call_ranked(method, body, timeout)
-            .await?
-            .into_iter()
-            .map(|(_, res)| res)
-            .collect()
+        let client = get_backend_client(self.worker.as_ref())
+            .await
+            .map_err(|e| CallFailure::Failed(format!("the engine is not connected: {e}")))?
+            .ok_or_else(|| {
+                CallFailure::Failed("the worker has no engine connection".to_string())
+            })?;
+        let BackendClient::Zmq(client) = client.as_ref() else {
+            return Err(CallFailure::Failed(
+                "the worker is not a direct-ZMQ worker".to_string(),
+            ));
+        };
+        match client.rl_control_call(method, body, timeout).await {
+            Ok(replies) => Ok(replies
+                .into_iter()
+                .map(|(success, message)| RankReply { success, message })
+                .collect()),
+            Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
+                Err(CallFailure::Timeout)
+            }
+            // Missing wire support maps to HTTP 422, distinct from a reachable engine's failure.
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                Err(CallFailure::Unsupported(status.message().to_string()))
+            }
+            Err(status) => Err(CallFailure::Failed(status.message().to_string())),
+        }
     }
 
     async fn call_ranked(
@@ -201,6 +229,7 @@ impl RlControlCalls for EngineConnectionControl {
         method: &str,
         body: Option<serde_json::Value>,
         timeout: Duration,
+        on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
     ) -> Result<Vec<RankedOutcome>, CallFailure> {
         let client = get_backend_client(self.worker.as_ref())
             .await
@@ -213,23 +242,19 @@ impl RlControlCalls for EngineConnectionControl {
                 "the worker is not a direct-ZMQ worker".to_string(),
             ));
         };
-        let map_status = |status: tonic::Status| match status.code() {
-            tonic::Code::DeadlineExceeded => CallFailure::Timeout,
-            // Missing wire support maps to HTTP 422, distinct from a reachable engine's failure.
-            tonic::Code::Unimplemented => CallFailure::Unsupported(status.message().to_string()),
-            _ => CallFailure::Failed(status.message().to_string()),
-        };
         let res = client
-            .rl_control_call_with_ranks(method, body, timeout)
+            .rl_control_call_with_ranks_hook(method, body, timeout, |rank| {
+                on_rank_ok(rank.and_then(|r| usize::try_from(r).ok()));
+            })
             .await
-            .map_err(map_status)?;
+            .map_err(map_control_status)?;
         Ok(res
             .into_iter()
             .map(|(rank, out)| {
                 (
                     rank.and_then(|r| usize::try_from(r).ok()),
                     out.map(|(success, message)| RankReply { success, message })
-                        .map_err(map_status),
+                        .map_err(map_control_status),
                 )
             })
             .collect())
