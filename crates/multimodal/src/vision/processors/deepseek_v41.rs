@@ -199,7 +199,9 @@ impl DeepseekV41Processor {
                 .unwrap_or(DEFAULT_MAX_NUM_TOKENS)
                 .max(MIN_MAX_NUM_TOKENS),
             min_pixels: config.min_pixels.unwrap_or(DEFAULT_MIN_PIXELS),
-            max_wh_ratio: config.get_extra("max_wh_ratio"),
+            max_wh_ratio: config
+                .get_extra::<f64>("max_wh_ratio")
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
         }
     }
 
@@ -570,6 +572,19 @@ impl VisionPreProcessor for DeepseekV41Processor {
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         Ok(self.checked_plan(width, height)?.num_image_tokens())
+    }
+
+    fn image_input_elements(&self, width: u32, height: u32) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let plan = self.checked_plan(width, height).ok()?;
+        let p = self.patch_size;
+        output_len(&[plan.n_vit_h, plan.n_vit_w, 3, p, p]).ok()
+    }
+
+    fn patch_downsample_geometry(&self) -> Option<(usize, usize)> {
+        Some((self.patch_size, self.downsample_ratio))
     }
 
     fn model_name(&self) -> &'static str {
@@ -1102,5 +1117,61 @@ mod tests {
         assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
         assert!(width * height * TENSOR_PIXEL_BYTES > limit);
         assert!(processor.calculate_num_tokens(300, 900).is_err());
+    }
+
+    #[test]
+    fn image_input_elements_matches_preprocessed_patch_tensors() {
+        let default_proc = DeepseekV41Processor::new();
+        for (w, h) in [(100, 100), (640, 480), (1920, 1080), (546, 546)] {
+            let image = gradient(w, h, 3);
+            let out = default_proc.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                default_proc.image_input_elements(w, h),
+                Some(out.encoder_input.view().len()),
+                "{w}x{h}"
+            );
+            let wire = default_proc
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .expect("bf16 wire")
+                .unwrap();
+            assert_eq!(
+                default_proc.image_input_elements(w, h),
+                Some(wire.encoder_input.view().len()),
+                "{w}x{h} wire"
+            );
+        }
+
+        let custom_cfg: PreProcessorConfig =
+            serde_json::from_value(serde_json::json!({"patch_size": 16, "downsample_ratio": 2}))
+                .unwrap();
+        let custom_proc = DeepseekV41Processor::from_preprocessor_config(&custom_cfg);
+        let image = gradient(640, 480, 5);
+        let out = custom_proc.preprocess(&[&image]).unwrap();
+        assert_eq!(
+            custom_proc.image_input_elements(640, 480),
+            Some(out.encoder_input.view().len())
+        );
+    }
+
+    #[test]
+    fn image_input_elements_rejects_zero_and_over_limit_dimensions() {
+        let processor = DeepseekV41Processor::new();
+        for (w, h) in [(0, 0), (0, 100), (100, 0)] {
+            assert_eq!(processor.image_input_elements(w, h), None, "{w}x{h}");
+        }
+        let huge_plan_cfg = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            DeepseekV41Processor::from_preprocessor_config(&huge_plan_cfg)
+                .image_input_elements(640, 480),
+            None
+        );
+        let oversized_patch = DeepseekV41Processor {
+            patch_size: 1 << 30,
+            ..DeepseekV41Processor::new()
+        };
+        assert_eq!(oversized_patch.image_input_elements(1, 1), None);
     }
 }

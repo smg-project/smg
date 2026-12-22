@@ -4035,3 +4035,501 @@ def test_compact_video_timestamps_validation_rejects_malformed_and_conflicting(m
             [_req({**base, "video_timestamps": [[0.25, 1.25]]}), _req(base)],
             SimpleNamespace(name="VIDEO"),
         )
+
+
+def _v41_compact_request(req_id, raw_bytes, shape, grid_thw, lengths, hashes, *, dtype="float32"):
+    batch = {
+        "pixel_dtype": dtype,
+        "pixel_shape": shape,
+        "pixel_offset": 0,
+        "pixel_nbytes": len(raw_bytes),
+        "grid_thw": grid_thw,
+        "placeholder_lengths": lengths,
+        "item_hashes": hashes,
+    }
+    first = {
+        epd_encoder.ARTIFACT_V2_KEY: {
+            "kind": "compact",
+            "shm_name": None,
+            "shm_nbytes": 0,
+            "inline_pixels": raw_bytes,
+            "batches": [batch],
+        }
+    }
+    return {"req_id": req_id, "mm_items": [first, *([None] * (len(grid_thw) - 1))]}
+
+
+def _v41_fake_encoder(hf_config, *, dtype="bfloat16", supports_mod=lambda _m: True):
+    preproc = SimpleNamespace(
+        process_batch_mm_items=lambda *_a, **_kw: None,
+        get_num_patches=lambda grid, _mod: int(grid[0]) * int(grid[1]) * int(grid[2]),
+        supports_modality=supports_mod,
+        preproc_executor=SimpleNamespace(submit=lambda *_a, **_kw: None),
+    )
+    return SimpleNamespace(
+        preprocessor=preproc,
+        model_type="deepseek_v41",
+        model_config=SimpleNamespace(hf_config=hf_config, revision="rev-v41", dtype=dtype),
+        server_args=SimpleNamespace(tp_size=1, revision="rev-v41"),
+        rank=0,
+        cache_namespace="base-ns",
+    )
+
+
+def test_resolve_visual_dtype_handles_deepseek_v41_vision_and_skips_fp8():
+    """Vision dtype resolution handles model.vision without .dtype and skips unsupported FP8 params."""
+    torch = pytest.importorskip("torch")
+    fp8 = SimpleNamespace(dtype=getattr(torch, "float8_e4m3fn", "torch.float8_e4m3fn"))
+    fp32 = torch.nn.Parameter(torch.ones((1,), dtype=torch.float32))
+    bf16 = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.bfloat16))
+
+    def _vision(*params):
+        return SimpleNamespace(vision=SimpleNamespace(parameters=lambda: iter(params)))
+
+    assert (
+        epd_launcher._resolve_visual_dtype(
+            SimpleNamespace(visual=SimpleNamespace(dtype=torch.float16)), "bfloat16"
+        )
+        == "float16"
+    )
+    assert epd_launcher._resolve_visual_dtype(_vision(fp8, fp32, bf16), "float32") == "bfloat16"
+    assert epd_launcher._resolve_visual_dtype(_vision(fp8, fp32), "bfloat16") == "bfloat16"
+    assert epd_launcher._resolve_visual_dtype(_vision(fp32), "bfloat16") == "float32"
+    assert epd_launcher._resolve_visual_dtype(_vision(fp8), "bfloat16") == "bfloat16"
+
+
+def test_stable_identity_namespace_fingerprints_flattened_deepseek_v41_vision():
+    """Flattened DeepSeek-V4.1 vision_* fields affect item identity without changing other models."""
+
+    def _enc(model_type, **hf_fields):
+        return SimpleNamespace(
+            model_type=model_type,
+            _embedding_dtype="bfloat16",
+            model_config=SimpleNamespace(
+                revision="rev1",
+                dtype="bfloat16",
+                hf_config=SimpleNamespace(model_type=model_type, vision_config=None, **hf_fields),
+            ),
+        )
+
+    v41_base = dict(
+        vision_n_layers=32,
+        vision_dim=1024,
+        vision_n_heads=16,
+        vision_inter_dim=2816,
+        vision_patch_size=14,
+        vision_rope_theta=10000,
+        vision_downsample_ratio=3,
+        vision_min_pixels=295936,
+        vision_max_wh_ratio=None,
+    )
+    assert epd_encoder._build_stable_identity_namespace(
+        _enc("deepseek_v41", vision_max_n_token=1024, **v41_base), "smg-image-grid-v1"
+    ) != epd_encoder._build_stable_identity_namespace(
+        _enc("deepseek_v41", vision_max_n_token=512, **v41_base), "smg-image-grid-v1"
+    )
+    assert epd_encoder._build_stable_identity_namespace(
+        _enc("qwen3_vl"), "smg-image-grid-v1"
+    ) == epd_encoder._build_stable_identity_namespace(
+        _enc("qwen3_vl", vision_patch_size=14, vision_downsample_ratio=3, vision_max_n_token=1024),
+        "smg-image-grid-v1",
+    )
+
+
+def _install_fake_v41_sglang_modules(monkeypatch):
+    class _FakeEncoderPreprocessOutput(dict):
+        def __init__(self, values=None, *, mm_items):
+            super().__init__(values or {})
+            self.mm_items = list(mm_items)
+            if not self.mm_items:
+                raise ValueError("EncoderPreprocessOutput requires at least one item")
+
+    class _FakeMmItem:
+        def __init__(self, *, modality, feature, model_specific_data):
+            self.modality, self.feature = modality, feature
+            self.model_specific_data = dict(model_specific_data)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(
+            EncoderPreprocessResult=SimpleNamespace,
+            EncoderPreprocessOutput=_FakeEncoderPreprocessOutput,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.multimodal.encoder_preprocessing",
+        SimpleNamespace(EncoderPreprocessOutput=_FakeEncoderPreprocessOutput),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.req_types",
+        SimpleNamespace(MultimodalDataItem=_FakeMmItem, MultimodalProcessorOutput=SimpleNamespace),
+    )
+    return _FakeEncoderPreprocessOutput, _FakeMmItem
+
+
+def test_deepseek_v41_bridge_materializes_per_image_items_and_rejects_invalid(monkeypatch):
+    """DeepSeek-V4.1 bridge emits EncoderPreprocessOutput per-image items and refuses video/bad shapes."""
+    torch = pytest.importorskip("torch")
+    FakeOutput, _ = _install_fake_v41_sglang_modules(monkeypatch)
+
+    bridge = epd_encoder.RustPreprocessorBridge(
+        None,
+        64 * 1024 * 1024,
+        model_type="deepseek_v41",
+        v41_vision=(2, 3),
+        item_cache_enabled=True,
+    )
+    assert bridge.supports_modality(SimpleNamespace(name="IMAGE")) is True
+    assert bridge.supports_modality(SimpleNamespace(name="VIDEO")) is False
+
+    raw_tensor = torch.arange(33 * 3 * 2 * 2, dtype=torch.float32).reshape(33, 3, 2, 2)
+    raw_bytes = raw_tensor.numpy().tobytes()
+    request = _v41_compact_request(
+        "v41-req-1", raw_bytes, [33, 3, 2, 2], [[1, 3, 3], [1, 4, 6]], [4, 8], ["h0", "h1"]
+    )
+    result, items_per_req = bridge._materialize_batch([request], SimpleNamespace(name="IMAGE"))
+    assert items_per_req == [2]
+    assert result.token_counts == [4, 8]
+    assert result.grid_thw.tolist() == [[1, 3, 3], [1, 4, 6]]
+    assert isinstance(result.mm_inputs, FakeOutput)
+    item0, item1 = result.mm_inputs.mm_items
+    assert item0.model_specific_data == {"n_vit_h": 3, "n_vit_w": 3}
+    assert item1.model_specific_data == {"n_vit_h": 4, "n_vit_w": 6}
+    assert torch.equal(item0.feature, raw_tensor[:9])
+    assert torch.equal(item1.feature, raw_tensor[9:])
+    assert (
+        epd_encoder._compute_image_item_keys(
+            SimpleNamespace(), SimpleNamespace(preprocess_result=result, num_items=2)
+        )
+        is None
+    )
+
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 encoder supports image modality only"):
+        bridge._materialize_batch([request], SimpleNamespace(name="VIDEO"))
+
+    bad_tokens = _v41_compact_request(
+        "v41-bad-tok", raw_bytes, [33, 3, 2, 2], [[1, 3, 3], [1, 4, 6]], [5, 8], ["h0", "h1"]
+    )
+    with pytest.raises(ValueError, match="token count 5 disagrees"):
+        bridge._materialize_batch([bad_tokens], SimpleNamespace(name="IMAGE"))
+
+    bad_grid = _v41_compact_request(
+        "v41-bad-t", raw_bytes[: 9 * 3 * 2 * 2 * 4], [9, 3, 2, 2], [[2, 3, 3]], [4], ["h0"]
+    )
+    with pytest.raises(ValueError, match="invalid DeepSeek-V4.1 grid row"):
+        bridge._materialize_batch([bad_grid], SimpleNamespace(name="IMAGE"))
+
+
+@pytest.mark.asyncio
+async def test_deepseek_v41_cached_direct_embedding_list_output_and_mixed_hit_miss(monkeypatch):
+    """DeepSeek-V4.1 handles list[Tensor] get_image_feature and mixed cache_hit + compact batches."""
+    torch = pytest.importorskip("torch")
+    from smg_grpc_servicer.sglang.config_view import v41_image_tokens
+
+    FakeOutput, _ = _install_fake_v41_sglang_modules(monkeypatch)
+    bridge = epd_encoder.RustPreprocessorBridge(
+        None,
+        64 * 1024 * 1024,
+        model_type="deepseek_v41",
+        v41_vision=(2, 3),
+        item_cache_enabled=True,
+    )
+    pinned_hit = torch.full((4, 8), 7.0, dtype=torch.float32)
+    miss_bytes = (
+        torch.arange(33 * 3 * 2 * 2, dtype=torch.float32).reshape(33, 3, 2, 2).numpy().tobytes()
+    )
+    hit_req = {
+        "req_id": "v41-hit",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "cache_hit",
+                    "item_keys": ["11" * 32],
+                    "grid_thw": [[1, 3, 3]],
+                    "token_counts": [4],
+                    "pinned_embeddings": [pinned_hit],
+                }
+            }
+        ],
+    }
+    miss_req = _v41_compact_request(
+        "v41-miss", miss_bytes, [33, 3, 2, 2], [[1, 3, 3], [1, 4, 6]], [4, 8], ["m0", "m1"]
+    )
+    preproc, items_per_req = bridge._materialize_batch(
+        [hit_req, miss_req], SimpleNamespace(name="IMAGE")
+    )
+    assert items_per_req == [1, 2]
+    assert type(preproc.mm_inputs) is dict
+    assert len(preproc._smg_pixel_mm_items) == 2
+    assert preproc._smg_pixel_item_indices == [1, 2]
+
+    forwarded_items = []
+
+    class _FakeV41Encoder:
+        _smg_tp_size = 1
+        _smg_item_cache_budget_bytes = 16 * 1024 * 1024
+
+        def __init__(self):
+            self._smg_item_cache = epd_encoder.PerItemEmbeddingCache(16 * 1024 * 1024)
+
+        def _build_model_mm_items(self, _mm_feature, build_preproc, indices, _modality):
+            assert isinstance(build_preproc.mm_inputs, FakeOutput)
+            assert len(build_preproc.mm_inputs.mm_items) == len(build_preproc.grid_thw)
+            return [build_preproc.mm_inputs.mm_items[i] for i in indices]
+
+    def fake_get_image_feature(mm_items):
+        forwarded_items.append(
+            [(it.model_specific_data, tuple(it.feature.shape)) for it in mm_items]
+        )
+        return [
+            torch.full(
+                (
+                    v41_image_tokens(
+                        it.model_specific_data["n_vit_h"], it.model_specific_data["n_vit_w"], 3
+                    ),
+                    8,
+                ),
+                float(it.model_specific_data["n_vit_h"]),
+                dtype=torch.float32,
+            )
+            for it in mm_items
+        ]
+
+    encoder = _FakeV41Encoder()
+    preseeded = torch.full((4, 8), 9.0, dtype=torch.float32)
+    encoder._smg_item_cache.put(preproc._smg_item_keys[1], preseeded)
+
+    async def should_not_fallback(*_a, **_kw):
+        raise AssertionError("original fallback must not run on managed V4.1 cache path")
+
+    ctx = SimpleNamespace(
+        preprocess_result=preproc,
+        mm_feature=preproc.mm_inputs["pixel_values"],
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=3,
+        is_health_check=False,
+        get_feature_fn=fake_get_image_feature,
+    )
+    combined = await epd_encoder.cached_compute_direct_embedding(
+        should_not_fallback, encoder, ctx, keep_on_gpu=False
+    )
+    assert forwarded_items == [[({"n_vit_h": 4, "n_vit_w": 6}, (24, 3, 2, 2))]]
+    assert combined.shape == (16, 8)
+    assert torch.equal(combined[0:4], pinned_hit)
+    assert torch.equal(combined[4:8], preseeded)
+    assert torch.equal(combined[8:16], torch.full((8, 8), 4.0, dtype=torch.float32))
+    assert encoder._smg_item_cache.contains(preproc._smg_item_keys[2])
+
+    # Two-miss list output with matching total (5+7 == 4+8) is refused before caching.
+    two_miss_preproc, _ = bridge._materialize_batch([miss_req], SimpleNamespace(name="IMAGE"))
+    bad_enc = _FakeV41Encoder()
+    bad_ctx = SimpleNamespace(
+        preprocess_result=two_miss_preproc,
+        mm_feature=two_miss_preproc.mm_inputs["pixel_values"],
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=2,
+        is_health_check=False,
+        get_feature_fn=lambda _items: [torch.ones((5, 8)), torch.ones((7, 8))],
+    )
+    with pytest.raises(ValueError, match="item 0 returned 5 rows, expected 4"):
+        await epd_encoder.cached_compute_direct_embedding(
+            should_not_fallback, bad_enc, bad_ctx, keep_on_gpu=False
+        )
+    assert not bad_enc._smg_item_cache.contains(two_miss_preproc._smg_item_keys[0])
+    assert not bad_enc._smg_item_cache.contains(two_miss_preproc._smg_item_keys[1])
+
+    with pytest.raises(ValueError, match="returned 1 tensors for 2 items"):
+        epd_encoder._normalize_feature_output([torch.zeros((12, 8))], expected_token_counts=[4, 8])
+    with pytest.raises(ValueError, match="empty embedding sequence"):
+        epd_encoder._normalize_feature_output([])
+    with pytest.raises(ValueError, match="non-scalar tensors"):
+        epd_encoder._normalize_feature_output([torch.tensor(1.0)])
+    with pytest.raises(ValueError, match="non-scalar tensors"):
+        epd_encoder._normalize_feature_output(["not-a-tensor"])
+
+
+@pytest.mark.asyncio
+async def test_deepseek_v41_startup_fails_fast_on_missing_container_or_geometry(
+    monkeypatch, tmp_path
+):
+    """Startup fails fast if EncoderPreprocessOutput or V4.1 geometry is absent, and forwards geometry."""
+    from smg_grpc_servicer.sglang import model_artifacts
+
+    with pytest.raises(ValueError, match="positive vision_patch_size and vision_downsample_ratio"):
+        epd_encoder.install_bridge(
+            _v41_fake_encoder(SimpleNamespace(model_type="deepseek_v41")),
+            "smg-image-grid-v1",
+            64 * 1024 * 1024,
+        )
+
+    monkeypatch.setattr(
+        epd_encoder,
+        "_import_encoder_preprocess_output",
+        lambda: (_ for _ in ()).throw(
+            ValueError("managed deepseek_v41 encoder requires SGLang EncoderPreprocessOutput")
+        ),
+    )
+    with pytest.raises(ValueError, match="EncoderPreprocessOutput"):
+        epd_encoder.install_bridge(
+            _v41_fake_encoder(
+                SimpleNamespace(
+                    model_type="deepseek_v41", vision_patch_size=14, vision_downsample_ratio=3
+                )
+            ),
+            "smg-image-grid-v1",
+            64 * 1024 * 1024,
+        )
+
+    captured = {}
+
+    def _fake_server(_cfg_json, proc_opts, _tok_dir, _max_art_bytes):
+        captured["processor_options"] = dict(proc_opts)
+        return SimpleNamespace(
+            reserve_cpu_bytes=lambda _n: None,
+            drain=lambda: None,
+            active=lambda: 0,
+            running=lambda: True,
+            last_error=lambda: None,
+            stop=lambda _t: None,
+        )
+
+    def _make_backend(hf_config):
+        return SimpleNamespace(
+            encoder=SimpleNamespace(
+                _smg_item_cache_budget_bytes=0,
+                preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+                model_config=SimpleNamespace(hf_config=hf_config),
+                model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+            ),
+            scheduler=SimpleNamespace(max_batch_size=8),
+            tp_processes=[],
+            start=lambda: None,
+            stop=lambda: asyncio.sleep(0),
+        )
+
+    monkeypatch.setitem(
+        sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_fake_server)
+    )
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _args: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "serve_native", lambda *_a: asyncio.sleep(0))
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "sock"))
+    monkeypatch.setenv("SMG_WARMUP", "off")
+    args = SimpleNamespace(model_path="m", served_model_name=None, host="127.0.0.1", port=30000)
+
+    def _cfg():
+        return dict(
+            max_active=16,
+            max_context_bytes=epd_launcher.MAX_CONTEXT_BYTES,
+            max_control_bytes=256 * 1024**2,
+            max_artifact_bytes=64 * 1024**2,
+            max_receivers=8,
+            embedding_dtype="bfloat16",
+            embedding_backend="mooncake",
+            processor_options={"model_id": "m"},
+            shutdown_timeout_seconds=30.0,
+        )
+
+    monkeypatch.setattr(
+        epd_encoder,
+        "launch_runtime",
+        lambda _a, _m: _make_backend(
+            SimpleNamespace(
+                model_type="deepseek_v41", vision_patch_size=16, vision_downsample_ratio=2
+            )
+        ),
+    )
+    await epd_launcher.serve(_cfg(), args)
+    assert captured["processor_options"]["vision_patch_size"] == 16
+    assert captured["processor_options"]["vision_downsample_ratio"] == 2
+
+    monkeypatch.setattr(
+        epd_encoder,
+        "launch_runtime",
+        lambda _a, _m: _make_backend(SimpleNamespace(model_type="deepseek_v41")),
+    )
+    with pytest.raises(ValueError, match="positive vision_patch_size and vision_downsample_ratio"):
+        await epd_launcher.serve(_cfg(), args)
+
+
+def test_deepseek_v41_real_sglang_config_and_mm_encoder_build_items():
+    """Verify real SGLang DeepseekV41Config flattening and MMEncoder._build_model_mm_items contract."""
+    torch = pytest.importorskip("torch")
+    server_mod = pytest.importorskip("sglang.srt.disaggregation.encoder.server")
+    v41_cfg_mod = pytest.importorskip("sglang.srt.configs.deepseek_v41")
+    ep_mod = pytest.importorskip("sglang.srt.multimodal.encoder_preprocessing")
+    from sglang.srt.multimodal.modality import Modality
+    from smg_grpc_servicer.sglang import prepared_input as native
+
+    hf_config = v41_cfg_mod.DeepseekV41Config(
+        architectures=["DeepseekV41ForCausalLM"],
+        image_token_id=129264,
+        vision_config={
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": 32,
+            "hidden_size": 1024,
+            "num_attention_heads": 16,
+            "intermediate_size": 2816,
+            "patch_size": 14,
+            "rope_theta": 10000,
+            "downsample_ratio": 3,
+            "max_image_tokens": 1024,
+            "min_pixels": 295936,
+            "max_wh_ratio": None,
+        },
+    )
+    assert getattr(hf_config, "vision_config", None) is None
+    assert hf_config.model_type == "deepseek_v41"
+    assert native._has_vision_model(hf_config) is True
+    assert (
+        native._has_vision_model(
+            v41_cfg_mod.DeepseekV41Config(architectures=["DeepseekV41ForCausalLM"])
+        )
+        is False
+    )
+
+    fake_encoder = _v41_fake_encoder(
+        hf_config, dtype=torch.bfloat16, supports_mod=lambda mod: mod == Modality.IMAGE
+    )
+    epd_encoder.install_bridge(fake_encoder, "smg-image-grid-v1", 64 * 1024 * 1024)
+    assert fake_encoder.preprocessor.model_type == "deepseek_v41"
+    assert fake_encoder.preprocessor.v41_vision == (14, 3)
+
+    total_patches = 34 * 45 + 39 * 39
+    raw_bytes = bytes(
+        torch.zeros((total_patches, 3, 14, 14), dtype=torch.bfloat16)
+        .view(torch.uint8)
+        .numpy()
+        .tobytes()
+    )
+    request = _v41_compact_request(
+        "v41-real-sglang",
+        raw_bytes,
+        [total_patches, 3, 14, 14],
+        [[1, 34, 45], [1, 39, 39]],
+        [194, 184],
+        ["real-h0", "real-h1"],
+        dtype="bfloat16",
+    )
+    preproc, items_per_req = fake_encoder.preprocessor._materialize_batch([request], Modality.IMAGE)
+    assert items_per_req == [2]
+    assert isinstance(preproc.mm_inputs, ep_mod.EncoderPreprocessOutput)
+
+    built = server_mod.MMEncoder._build_model_mm_items(
+        fake_encoder, preproc.mm_inputs["pixel_values"], preproc, [0, 1], Modality.IMAGE
+    )
+    assert [(tuple(it.feature.shape), it.model_specific_data) for it in built] == [
+        ((34 * 45, 3, 14, 14), {"n_vit_h": 34, "n_vit_w": 45}),
+        ((39 * 39, 3, 14, 14), {"n_vit_h": 39, "n_vit_w": 39}),
+    ]
+    assert built[0].processor_fingerprint == fake_encoder.cache_namespace
+
+    built_subset = server_mod.MMEncoder._build_model_mm_items(
+        fake_encoder, preproc.mm_inputs["pixel_values"], preproc, [1], Modality.IMAGE
+    )
+    assert len(built_subset) == 1
+    assert tuple(built_subset[0].feature.shape) == (39 * 39, 3, 14, 14)
+    assert built_subset[0].model_specific_data == {"n_vit_h": 39, "n_vit_w": 39}
+    assert built_subset[0].processor_fingerprint == fake_encoder.cache_namespace

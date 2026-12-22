@@ -56,7 +56,12 @@ from smg_grpc_servicer.sglang.compat import (
     redact_engine_secrets,
     resolved_server_args,
 )
-from smg_grpc_servicer.sglang.config_view import EngineConfigView, v41_vision
+from smg_grpc_servicer.sglang.config_view import (
+    EngineConfigView,
+    v41_image_tokens,
+    v41_patch_row_values,
+    v41_vision,
+)
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
 from smg_grpc_servicer.sglang.hidden_states import (
     refuse_hidden_states_above_server_mode,
@@ -119,14 +124,6 @@ V41_MARKER = "vit_grid"
 V41_PREFIX = "DeepSeek-V4.1 image batch:"
 
 
-def _v41_image_tokens(height: int, width: int, ratio: int) -> int:
-    """How many prompt positions SGLang's V4.1 model fills for a patch grid: the
-    length of its ``image_token_types`` for the downsampled grid, a start token,
-    each line's tokens and a newline, and an end token."""
-    lines, tokens_per_line = (height + ratio - 1) // ratio, (width + ratio - 1) // ratio
-    return lines * (tokens_per_line + 1) + 2
-
-
 def _deepseek_v41_items(feature, tensors: dict, offsets: list, vision=None) -> list:
     """One item per image, the shape SGLang's own DeepSeek-V4.1 processor builds.
 
@@ -180,11 +177,12 @@ def _deepseek_v41_items(feature, tensors: dict, offsets: list, vision=None) -> l
         # The model's patch embedding is a Linear(3 * patch_size**2, ...) over
         # each flattened row.
         row_values = math.prod(feature.shape[1:])
-        if row_values != 3 * patch_size**2:
+        expected_row_values = v41_patch_row_values(patch_size)
+        if row_values != expected_row_values:
             raise ValueError(
                 f"{prefix} each patch row holds {row_values} values, but the model's "
                 f"{patch_size}x{patch_size} patches take 3x{patch_size}x{patch_size} = "
-                f"{3 * patch_size**2}"
+                f"{expected_row_values}"
             )
     items = []
     start = 0
@@ -209,7 +207,7 @@ def _deepseek_v41_items(feature, tensors: dict, offsets: list, vision=None) -> l
                 f"{tokens[index]} tokens"
             )
         if vision is not None:
-            grid_tokens = _v41_image_tokens(height, width, vision[1])
+            grid_tokens = v41_image_tokens(height, width, vision[1])
             if span != grid_tokens:
                 raise ValueError(
                     f"{prefix} image {index} fills {span} prompt positions but its "

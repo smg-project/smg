@@ -1469,3 +1469,171 @@ def test_managed_plugin_hooks_pass_stand_in_bootstrap_warmup_without_epd_transfe
         assert plugin.release_inflight_owners([req], object()) is None
         assert plugin.release_aborted_prefill_owner(True, object(), req) is None
         assert plugin.release_bootstrap_failure_owner(None, object(), req) is None
+
+
+@pytest.mark.parametrize(
+    ("vision_n_layers", "should_pass"),
+    [(32, True), (1, True), (0, False), (None, False), (True, False)],
+)
+def test_verify_contract_accepts_flattened_deepseek_v41_vision_only_when_layers_positive(
+    monkeypatch, vision_n_layers, should_pass
+):
+    """DeepSeek-V4.1 flattens vision_config onto hf_config; accept vision_n_layers > 0 only."""
+    native = plugin.native
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.req_types",
+        SimpleNamespace(
+            MultimodalDataItem=SimpleNamespace(__struct_fields__=native._ITEM_FIELDS),
+            MultimodalProcessorOutput=SimpleNamespace(__struct_fields__=native._OUTPUT_FIELDS),
+        ),
+    )
+
+    class _V41Scheduler:
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v41",
+                vision_config=None,
+                vision_n_layers=vision_n_layers,
+            )
+        )
+
+        def _add_request_to_queue(self, req):
+            pass
+
+        def handle_generate_request(self, recv_req, *, mm_input_error=None):
+            pass
+
+        _get_multimodal_inputs = _maybe_compute_mrope_positions = _add_request_to_queue
+
+    if should_pass:
+        native.verify_contract(_V41Scheduler())
+    else:
+        with pytest.raises(ValueError, match="requires a vision model"):
+            native.verify_contract(_V41Scheduler())
+
+
+def test_deepseek_v41_export_and_decode_omit_grid_and_mrope_and_reject_invalid_metadata(
+    monkeypatch,
+):
+    """DeepSeek-V4.1 P->D roundtrip validates n_vit_h/n_vit_w without fabricating image_grid_thw."""
+    torch = pytest.importorskip("torch")
+    from smg_grpc_servicer.sglang import prepared_input as native
+
+    class _FakeModality:
+        IMAGE = SimpleNamespace(name="IMAGE")
+        VIDEO = SimpleNamespace(name="VIDEO")
+
+    class _FakeItem(SimpleNamespace):
+        __struct_fields__ = native._ITEM_FIELDS | {
+            "identity",
+            "pad_values",
+            "processor_fingerprint",
+        }
+
+        def __init__(self, **kw):
+            kw.setdefault("feature", None)
+            kw.setdefault("precomputed_embeddings", None)
+            kw.setdefault("keep_device_embedding", False)
+            kw["model_specific_data"] = dict(kw.get("model_specific_data") or {})
+            super().__init__(**kw)
+
+    class _FakeOutput(SimpleNamespace):
+        __struct_fields__ = native._OUTPUT_FIELDS
+
+        def __init__(self, **kw):
+            kw.setdefault("mrope_positions", None)
+            kw.setdefault("mrope_position_delta", None)
+            kw.setdefault("token_type_ids", None)
+            super().__init__(**kw)
+
+    monkeypatch.setattr(
+        native,
+        "_import_mm_types",
+        lambda: (_FakeItem, _FakeOutput, _FakeModality, lambda v: SimpleNamespace(value=v)),
+    )
+    monkeypatch.setattr(native, "_import_mm_item_types", lambda: (_FakeItem, _FakeOutput))
+
+    pb = native._proto()
+    binding = pb.InputBinding(
+        prefill_rid="v41-p",
+        decode_rid="v41-d",
+        layout_contract=native.LAYOUT,
+        model_revision="rev1",
+        processor_contract="smg-image-grid-v1",
+        bootstrap=pb.Bootstrap(host="127.0.0.1", port=8998, room=7),
+    )
+
+    def _make_req(model_specific_data, modality=_FakeModality.IMAGE):
+        item = _FakeItem(
+            modality=modality,
+            hash=42,
+            pad_value=1_000_001,
+            offsets=[(1, 4)],
+            format=SimpleNamespace(value=1),
+            identity=b"\x07" * 32,
+            pad_values=(1_000_001,),
+            model_specific_data=model_specific_data,
+        )
+        mm = SimpleNamespace(
+            mm_items=[item],
+            im_token_id=129264,
+            im_start_id=None,
+            im_end_id=None,
+            video_token_id=None,
+            mrope_positions=None,
+            mrope_position_delta=None,
+            token_type_ids=None,
+        )
+        return SimpleNamespace(
+            multimodal_inputs=mm,
+            to_finish=None,
+            rid="v41-p",
+            origin_input_ids_unpadded=[1, 129264, 129264, 129264, 129264, 2],
+            origin_input_ids=[1, 1_000_001, 1_000_001, 1_000_001, 1_000_001, 2],
+        )
+
+    for valid_meta in (
+        {"n_vit_h": 39, "n_vit_w": 39},
+        {
+            "n_vit_h": torch.tensor(39, dtype=torch.int64),
+            "n_vit_w": torch.tensor(45, dtype=torch.int64),
+        },
+        {},
+    ):
+        manifest = native.export_layout(_make_req(valid_meta), binding, require_mrope=False)
+        assert manifest.image_token_id == 129264
+        assert manifest.image_start_id == 0
+        assert manifest.image_end_id == 0
+        assert not manifest.HasField("mrope_positions")
+        assert list(manifest.images[0].grid_thw) == []
+
+        decoded = native.decode_input(manifest, require_mrope=False)
+        assert decoded.im_token_id == 129264
+        assert decoded.im_start_id is None
+        assert decoded.im_end_id is None
+        assert decoded.mrope_positions is None
+        assert decoded.mm_items[0].model_specific_data == {}
+        assert decoded.mm_items[0].feature is None
+        assert decoded.mm_items[0].precomputed_embeddings is None
+
+    for bad_meta in (
+        {"n_vit_h": 39},
+        {"n_vit_h": 39, "n_vit_w": 39, "image_grid_thw": [[1, 39, 39]]},
+        {"n_vit_h": True, "n_vit_w": 39},
+        {"n_vit_h": 0, "n_vit_w": 39},
+        {"n_vit_h": -1, "n_vit_w": 39},
+        {"n_vit_h": torch.tensor([39], dtype=torch.int64), "n_vit_w": 39},
+        {"n_vit_h": torch.tensor(39.0, dtype=torch.float32), "n_vit_w": 39},
+        {"n_vit_h": torch.tensor(True), "n_vit_w": 39},
+    ):
+        with pytest.raises(ValueError):
+            native.export_layout(_make_req(bad_meta), binding, require_mrope=False)
+
+    # n_vit_h/n_vit_w on VIDEO is rejected.
+    with pytest.raises(ValueError, match="unsupported managed media metadata"):
+        native.export_layout(
+            _make_req({"n_vit_h": 39, "n_vit_w": 39}, modality=_FakeModality.VIDEO),
+            binding,
+            require_mrope=False,
+        )

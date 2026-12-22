@@ -957,6 +957,37 @@ fn native_media_options(
                 .map_err(PyValueError::new_err)
         })
         .transpose()?;
+    let positive_int_opt = |key: &str| -> PyResult<Option<usize>> {
+        let Some(value) = item(key)? else {
+            return Ok(None);
+        };
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+            return Err(PyValueError::new_err(format!(
+                "{key} must be a positive integer"
+            )));
+        }
+        let parsed = value
+            .extract::<usize>()
+            .map_err(|_| PyValueError::new_err(format!("{key} must be a positive integer")))?;
+        if parsed == 0 {
+            return Err(PyValueError::new_err(format!(
+                "{key} must be a positive integer"
+            )));
+        }
+        Ok(Some(parsed))
+    };
+    let expected_vision_geometry = match (
+        positive_int_opt("vision_patch_size")?,
+        positive_int_opt("vision_downsample_ratio")?,
+    ) {
+        (Some(patch_size), Some(downsample_ratio)) => Some((patch_size, downsample_ratio)),
+        (None, None) => None,
+        _ => {
+            return Err(PyValueError::new_err(
+                "vision_patch_size and vision_downsample_ratio must both be set",
+            ));
+        }
+    };
     Ok(NativeMediaOptions {
         settings: WorkerMediaSettings {
             model_dir: required("model_dir")?,
@@ -981,6 +1012,7 @@ fn native_media_options(
             video_loader_rule: string("video_loader_rule")?,
             encoder_budget,
             turbojpeg,
+            expected_vision_geometry,
         },
         source: string("source")?.unwrap_or_else(|| "default".to_string()),
         max_inflight: count("max_inflight")?.unwrap_or(4).max(1),

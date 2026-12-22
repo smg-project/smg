@@ -225,6 +225,135 @@ def _derive_item_key_from_rust_hash(
     return hasher.digest()
 
 
+_DEEPSEEK_V41_VISION_ATTRS = (
+    "vision_n_layers",
+    "vision_dim",
+    "vision_n_heads",
+    "vision_inter_dim",
+    "vision_patch_size",
+    "vision_rope_theta",
+    "vision_downsample_ratio",
+    "vision_max_n_token",
+    "vision_min_pixels",
+    "vision_max_wh_ratio",
+)
+
+
+def _import_encoder_preprocess_output():
+    """Import SGLang's ``EncoderPreprocessOutput`` container for per-item encoder inputs."""
+    try:
+        from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
+
+        return EncoderPreprocessOutput
+    except ImportError:
+        pass
+    try:
+        from sglang.srt.disaggregation.encoder import preprocessor as preproc_mod
+
+        cls = getattr(preproc_mod, "EncoderPreprocessOutput", None)
+        if cls is not None:
+            return cls
+    except ImportError:
+        pass
+    raise ValueError("managed deepseek_v41 encoder requires SGLang EncoderPreprocessOutput")
+
+
+def _build_deepseek_v41_mm_items(pixel, grid_rows, token_counts, modality, v41_vision=None):
+    """Slice a batched DeepSeek-V4.1 4D patch tensor into per-image ``MultimodalDataItem``s."""
+    from .config_view import v41_image_tokens, v41_patch_row_values
+    from .prepared_input import _import_mm_item_types
+
+    if (
+        pixel.ndim != 4
+        or pixel.shape[1] != 3
+        or pixel.shape[2] <= 0
+        or pixel.shape[2] != pixel.shape[3]
+    ):
+        raise ValueError(f"invalid DeepSeek-V4.1 patch tensor shape {list(pixel.shape)}")
+    if len(grid_rows) != len(token_counts):
+        raise ValueError("DeepSeek-V4.1 token counts do not match grid items")
+    if v41_vision is not None:
+        patch_size, downsample_ratio = v41_vision
+        row_values = math.prod(pixel.shape[1:])
+        expected_row_values = v41_patch_row_values(patch_size)
+        if row_values != expected_row_values:
+            raise ValueError(
+                f"DeepSeek-V4.1 patch row holds {row_values} values, expected {expected_row_values}"
+            )
+    else:
+        downsample_ratio = None
+
+    MultimodalDataItem, _ = _import_mm_item_types()
+    items = []
+    offset = 0
+    total_rows = int(pixel.shape[0])
+    for row, token_count in zip(grid_rows, token_counts):
+        if len(row) != 3 or any(type(v) is not int for v in row):
+            raise ValueError(f"invalid DeepSeek-V4.1 grid row: {row!r}")
+        t_dim, n_vit_h, n_vit_w = row[0], row[1], row[2]
+        if t_dim != 1 or n_vit_h <= 0 or n_vit_w <= 0:
+            raise ValueError(f"invalid DeepSeek-V4.1 grid row: [{t_dim}, {n_vit_h}, {n_vit_w}]")
+        if downsample_ratio is not None:
+            expected_tokens = v41_image_tokens(n_vit_h, n_vit_w, downsample_ratio)
+            if int(token_count) != expected_tokens:
+                raise ValueError(
+                    f"DeepSeek-V4.1 token count {int(token_count)} disagrees with grid "
+                    f"{n_vit_h}x{n_vit_w} ({expected_tokens} tokens)"
+                )
+        patches = n_vit_h * n_vit_w
+        if offset + patches > total_rows:
+            raise ValueError("DeepSeek-V4.1 patch tensor truncated relative to grid_thw")
+        items.append(
+            MultimodalDataItem(
+                modality=modality,
+                feature=pixel[offset : offset + patches],
+                model_specific_data={"n_vit_h": n_vit_h, "n_vit_w": n_vit_w},
+            )
+        )
+        offset += patches
+    if offset != total_rows:
+        raise ValueError(
+            f"DeepSeek-V4.1 patch rows ({total_rows}) disagree with grid_thw total ({offset})"
+        )
+    return items
+
+
+def _normalize_feature_output(output, expected_token_counts=None):
+    """Normalize a 2D tensor or sequence of per-item tensors into one 2D tensor."""
+    import torch
+
+    tensor_cls = getattr(torch, "Tensor", None)
+
+    def _to_2d(value):
+        if tensor_cls is not None and not isinstance(value, tensor_cls):
+            raise ValueError("encoder get_feature_fn must return non-scalar tensors")
+        shape = getattr(value, "shape", None)
+        if shape is None or len(shape) == 0:
+            raise ValueError("encoder get_feature_fn must return non-scalar tensors")
+        if len(shape) != 2:
+            return value.reshape(-1, shape[-1])
+        return value
+
+    if isinstance(output, (list, tuple)):
+        if not output:
+            raise ValueError("encoder get_feature_fn returned an empty embedding sequence")
+        normalized = [_to_2d(elem) for elem in output]
+        if expected_token_counts is not None:
+            if len(normalized) != len(expected_token_counts):
+                raise ValueError(
+                    "encoder get_feature_fn returned "
+                    f"{len(normalized)} tensors for {len(expected_token_counts)} items"
+                )
+            for idx, (elem, expected) in enumerate(zip(normalized, expected_token_counts)):
+                if elem.shape[0] != expected:
+                    raise ValueError(
+                        f"encoder get_feature_fn item {idx} returned {elem.shape[0]} rows, "
+                        f"expected {expected}"
+                    )
+        return normalized[0] if len(normalized) == 1 else torch.cat(normalized, dim=0)
+    return _to_2d(output)
+
+
 def _build_stable_identity_namespace(encoder, processor_contract):
     """Build a host-, path-, and rank-independent 32-byte namespace for EPD item identities."""
     model_config = getattr(encoder, "model_config", None)
@@ -244,6 +373,14 @@ def _build_stable_identity_namespace(encoder, processor_contract):
             vision_cfg = {k: v for k, v in vars(vision_cfg).items() if not k.startswith("_")}
         vision_cfg.pop("_name_or_path", None)
         vision_cfg.pop("model_path", None)
+    elif model_type == "deepseek_v41" and hf_config is not None:
+        flattened = {
+            attr: getattr(hf_config, attr)
+            for attr in _DEEPSEEK_V41_VISION_ATTRS
+            if hasattr(hf_config, attr)
+        }
+        if flattened:
+            vision_cfg = flattened
     payload = json.dumps(
         {
             "v": "smg-epd-item-id-v1",
@@ -349,6 +486,9 @@ class RustPreprocessorBridge:
         identity_sink=None,
         tp_size=1,
         item_cache_enabled=None,
+        model_type=None,
+        v41_vision=None,
+        v41_output_cls=None,
     ):
         """Wrap SGLang's encoder preprocessor to consume immutable Rust-produced artifacts."""
         self.original = original
@@ -360,6 +500,13 @@ class RustPreprocessorBridge:
         )
         self.identity_sink = identity_sink
         self.tp_size = max(1, int(tp_size))
+        self.model_type = model_type
+        self.v41_vision = v41_vision
+        self._v41_output_cls = (
+            v41_output_cls
+            if v41_output_cls is not None or model_type != "deepseek_v41"
+            else _import_encoder_preprocess_output()
+        )
         self._item_cache_enabled = (
             bool(item_cache_enabled)
             if item_cache_enabled is not None
@@ -367,12 +514,16 @@ class RustPreprocessorBridge:
         )
 
     def supports_modality(self, modality):
-        """Return True only for IMAGE and VIDEO modalities supported by managed EPD."""
+        """Return True only for modalities supported by managed EPD for the served model."""
+        if self.model_type == "deepseek_v41":
+            return modality.name == "IMAGE"
         return modality.name in ("IMAGE", "VIDEO")
 
     def get_num_patches(self, grid, modality):
         """Delegate patch-count calculation to the native preprocessor for supported modalities."""
         if not self.supports_modality(modality):
+            if self.model_type == "deepseek_v41" and modality.name == "VIDEO":
+                raise ValueError("managed DeepSeek-V4.1 encoder supports image modality only")
             raise ValueError("managed encoder supports image and video artifacts only")
         return self.original.get_num_patches(grid, modality)
 
@@ -409,6 +560,8 @@ class RustPreprocessorBridge:
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessResult
 
         if not self.supports_modality(modality):
+            if self.model_type == "deepseek_v41" and modality.name == "VIDEO":
+                raise ValueError("managed DeepSeek-V4.1 encoder supports image modality only")
             raise ValueError("managed encoder refuses non-image/video preprocessing")
         is_video = modality.name == "VIDEO"
         feature_key = "pixel_values_videos" if is_video else "pixel_values"
@@ -419,8 +572,10 @@ class RustPreprocessorBridge:
             else (lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2]))
         )
         need_legacy_keys = self.identity_sink is not None or self._item_cache_enabled
+        is_deepseek_v41 = self.model_type == "deepseek_v41"
         pixels, grids, counts, items_per_req, second_per_grids, all_keys = [], [], [], [], [], []
         video_timestamps_all = []
+        v41_items = []
         pinned_embs = []
         pixel_item_indices = []
         has_cache_hit = False
@@ -532,11 +687,16 @@ class RustPreprocessorBridge:
                             video_timestamps_all.extend(batch_video_timestamps)
                     elif raw_video_timestamps is not None:
                         raise ValueError("video_timestamps metadata is supported for videos only")
-                    counts.extend(
-                        self._batch_token_counts_from_lengths(
-                            batch["placeholder_lengths"], grid, modality, is_video
-                        )
+                    batch_counts = self._batch_token_counts_from_lengths(
+                        batch["placeholder_lengths"], grid, modality, is_video
                     )
+                    counts.extend(batch_counts)
+                    if is_deepseek_v41:
+                        v41_items.extend(
+                            _build_deepseek_v41_mm_items(
+                                pixel, grid_rows, batch_counts, modality, self.v41_vision
+                            )
+                        )
                     item_hashes = batch.get("item_hashes") or []
                     if req_keys_valid and len(item_hashes) == len(grid_rows):
                         for row_idx, (rust_hash, row) in enumerate(zip(item_hashes, grid_rows)):
@@ -635,7 +795,14 @@ class RustPreprocessorBridge:
                     if batch_has_spg:
                         spg_tensor = _tensor(batch.model_specific_tensors["video_second_per_grid"])
                         second_per_grids.append(spg_tensor)
-                counts.extend(self._batch_token_counts(batch, grid, modality, is_video))
+                batch_counts = self._batch_token_counts(batch, grid, modality, is_video)
+                counts.extend(batch_counts)
+                if is_deepseek_v41:
+                    v41_items.extend(
+                        _build_deepseek_v41_mm_items(
+                            pixel, grid.tolist(), batch_counts, modality, self.v41_vision
+                        )
+                    )
                 if req_keys_valid:
                     batch_keys = _hash_batch_items(
                         self.stable_identity_ns,
@@ -680,6 +847,8 @@ class RustPreprocessorBridge:
             )
         if video_timestamps_all:
             mm_inputs["video_timestamps"] = video_timestamps_all
+        if v41_items and not has_cache_hit:
+            mm_inputs = self._v41_output_cls(mm_inputs, mm_items=v41_items)
         result = EncoderPreprocessResult(mm_inputs=mm_inputs, grid_thw=grid, token_counts=counts)
         if all_keys_valid and len(all_keys) == len(counts):
             result._smg_item_keys = all_keys
@@ -689,6 +858,9 @@ class RustPreprocessorBridge:
             result._smg_pinned_embeddings = pinned_embs
             if pixels:
                 result._smg_pixel_item_indices = pixel_item_indices
+                if v41_items:
+                    result._smg_pixel_mm_items = v41_items
+                    result._smg_v41_output_cls = self._v41_output_cls
         return result, items_per_req
 
 
@@ -835,6 +1007,8 @@ class PerItemEmbeddingCache:
 def _compute_image_item_keys(encoder, ctx):
     """Compute per-item content keys from preprocessed pixel_values and grid_thw."""
     mm_inputs = ctx.preprocess_result.mm_inputs
+    if getattr(mm_inputs, "mm_items", None) is not None:
+        return None
     if not isinstance(mm_inputs, dict) or set(mm_inputs.keys()) != {
         "pixel_values",
         "image_grid_thw",
@@ -967,6 +1141,18 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         compact_grid = preproc.grid_thw[pixel_item_indices]
         compact_mm_inputs = dict(preproc.mm_inputs)
         compact_mm_inputs["image_grid_thw"] = compact_grid
+        pixel_mm_items = getattr(preproc, "_smg_pixel_mm_items", None)
+        if pixel_mm_items is None:
+            pixel_mm_items = getattr(preproc.mm_inputs, "mm_items", None)
+        if pixel_mm_items is not None:
+            if len(pixel_mm_items) != len(compact_grid):
+                raise ValueError("partial-pixel cache-hit batch per-item metadata length mismatch")
+            output_cls = (
+                getattr(preproc, "_smg_v41_output_cls", None)
+                or getattr(getattr(encoder, "preprocessor", None), "_v41_output_cls", None)
+                or _import_encoder_preprocess_output()
+            )
+            compact_mm_inputs = output_cls(compact_mm_inputs, mm_items=pixel_mm_items)
         build_preproc = SimpleNamespace(
             mm_inputs=compact_mm_inputs,
             grid_thw=compact_grid,
@@ -980,14 +1166,15 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     mm_items = encoder._build_model_mm_items(
         ctx.mm_feature, build_preproc, build_indices, ctx.modality
     )
+    miss_token_counts = [token_counts[i] for i in miss_indices]
     forward_start = time.perf_counter()
     with torch.inference_mode():
-        miss_embedding = ctx.get_feature_fn(mm_items)
+        miss_embedding = _normalize_feature_output(
+            ctx.get_feature_fn(mm_items), expected_token_counts=miss_token_counts
+        )
         if not keep_on_gpu:
             miss_embedding = miss_embedding.cpu()
-    if len(miss_embedding.shape) != 2:
-        miss_embedding = miss_embedding.reshape(-1, miss_embedding.shape[-1])
-    if miss_embedding.shape[0] != sum(token_counts[i] for i in miss_indices):
+    if miss_embedding.shape[0] != sum(miss_token_counts):
         if pinned_embs is not None:
             raise ValueError("partial-pixel cache-hit batch miss embedding token count mismatch")
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
@@ -1015,7 +1202,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                 # Serve from the resident cache and avoid evicting its currently used entries.
                 cache_for_insert = None
     for slice_tensor, item_idx in zip(
-        torch.split(miss_embedding, [token_counts[i] for i in miss_indices], dim=0),
+        torch.split(miss_embedding, miss_token_counts, dim=0),
         miss_indices,
     ):
         cached_items[item_idx] = slice_tensor
@@ -1910,6 +2097,19 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     sink = {} if getattr(encoder, "rank", 0) == 0 else None
     if sink is not None:
         encoder._smg_req_item_identities = sink
+    hf_config = getattr(getattr(encoder, "model_config", None), "hf_config", None)
+    model_type = getattr(encoder, "model_type", None) or getattr(hf_config, "model_type", None)
+    from .config_view import v41_vision
+
+    vision_geom = v41_vision(hf_config) if hf_config is not None else None
+    v41_output_cls = None
+    if model_type == "deepseek_v41":
+        if vision_geom is None:
+            raise ValueError(
+                "managed DeepSeek-V4.1 encoder requires positive vision_patch_size and "
+                "vision_downsample_ratio on the served model config"
+            )
+        v41_output_cls = _import_encoder_preprocess_output()
     encoder.preprocessor = RustPreprocessorBridge(
         encoder.preprocessor,
         max_artifact_bytes,
@@ -1917,6 +2117,9 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
         identity_sink=sink,
         tp_size=tp_size,
         item_cache_enabled=budget_bytes > 0,
+        model_type=model_type,
+        v41_vision=vision_geom,
+        v41_output_cls=v41_output_cls,
     )
     if tp_size > 1 and encoder.rank != 0:
         _release_follower_inputs(encoder)

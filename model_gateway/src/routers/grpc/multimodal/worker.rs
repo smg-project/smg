@@ -97,6 +97,9 @@ pub struct WorkerMediaSettings {
     /// When libjpeg-turbo cannot be loaded, `Require` refuses to construct the pipeline. `None`
     /// leaves it to `SMG_MM_TURBOJPEG`, read strictly, so an unreadable value refuses too.
     pub turbojpeg: Option<TurboJpegPolicy>,
+    /// Expected `(patch_size, downsample_ratio)` advertised by the served model, verified
+    /// against the effective image processor at startup when set.
+    pub expected_vision_geometry: Option<(usize, usize)>,
 }
 
 const LOADER_FLAG_RULE: &str = "--media-io-kwargs ";
@@ -649,7 +652,17 @@ impl WorkerMediaPipeline {
             .get(&Modality::Image)
             .is_some_and(|limit| limit.limit > 0)
         {
-            vision_processors.image()?;
+            let image_processor = vision_processors.image()?;
+            if let Some(expected) = settings.expected_vision_geometry {
+                let actual = image_processor.patch_downsample_geometry();
+                anyhow::ensure!(
+                    actual == Some(expected),
+                    "the {spec_name} image processor geometry {actual:?} does not match the \
+                     served model's vision geometry (patch_size={}, downsample_ratio={})",
+                    expected.0,
+                    expected.1
+                );
+            }
         }
         if serves_video(&item_limits) {
             vision_processors.video()?;
@@ -1340,6 +1353,7 @@ mod tests {
             video_loader_rule: None,
             encoder_budget: None,
             turbojpeg: None,
+            expected_vision_geometry: None,
         }
     }
 
@@ -1591,6 +1605,7 @@ mod tests {
             video_loader_rule: None,
             encoder_budget: None,
             turbojpeg: None,
+            expected_vision_geometry: None,
         };
         let tokenizer = Arc::new(MockTokenizer::new().with_tokens(tokens));
         let pipeline = WorkerMediaPipeline::new(settings, tokenizer).await.unwrap();
@@ -1648,6 +1663,170 @@ mod tests {
             code: MediaErrorCode::InvalidRequest,
             message,
         }) if message.contains("aspect ratio < 200:1")));
+    }
+
+    #[tokio::test]
+    async fn managed_encoder_preprocesses_deepseek_v41_images_and_honors_vision_config() {
+        let dir = tempfile::Builder::new()
+            .prefix("deepseek-v41-epd-")
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "model_type": "deepseek_v41",
+                "image_token_id": 129264,
+                "vision_config": {
+                    "model_type": "deepseek_v41_vision",
+                    "num_hidden_layers": 32,
+                    "hidden_size": 1024,
+                    "patch_size": 14,
+                    "downsample_ratio": 3,
+                    "max_image_tokens": 1024,
+                    "min_pixels": 295936,
+                    "max_wh_ratio": null
+                }
+            }"#,
+        )
+        .unwrap();
+        let settings = WorkerMediaSettings {
+            encoder_dtype: "bfloat16".to_string(),
+            ..pipeline_settings(dir.path().to_str().unwrap())
+        };
+        let tokenizer =
+            Arc::new(MockTokenizer::new().with_tokens(&[("<｜deepseek_image｜>", 129264)]));
+        let pipeline = WorkerMediaPipeline::new_sglang(settings, tokenizer)
+            .await
+            .unwrap();
+        assert_eq!(pipeline.spec_name(), "deepseek_v41");
+
+        let proc = llm_multimodal::vision::DeepseekV41Processor::new();
+        let plan_a = proc.plan_image_grid(64, 48);
+        let plan_b = proc.plan_image_grid(100, 100);
+        let expected_tokens = vec![
+            (plan_a.n_llm_h * (plan_a.n_llm_w + 1) + 2) as u32,
+            (plan_b.n_llm_h * (plan_b.n_llm_w + 1) + 2) as u32,
+        ];
+        let total_patches = plan_a.n_vit_h * plan_a.n_vit_w + plan_b.n_vit_h * plan_b.n_vit_w;
+
+        let (compact, handoff_bytes) = pipeline
+            .process_sglang_encoder_compact(
+                vec![
+                    blank_png_item_with_size(64, 48),
+                    blank_png_item_with_size(100, 100),
+                ],
+                64 * 1024 * 1024,
+                1,
+                |_| Ok(()),
+            )
+            .await
+            .expect("DeepSeek-V4.1 managed encoder preprocessing succeeds");
+        assert_eq!(compact.batches.len(), 1);
+        let batch = &compact.batches[0];
+        assert_eq!(batch.modality, "image");
+        assert_eq!(batch.pixel_dtype, "bfloat16");
+        assert_eq!(batch.pixel_shape, vec![total_patches as u32, 3, 14, 14]);
+        assert_eq!(
+            batch.grid_thw,
+            vec![
+                [1, plan_a.n_vit_h as i64, plan_a.n_vit_w as i64],
+                [1, plan_b.n_vit_h as i64, plan_b.n_vit_w as i64],
+            ]
+        );
+        assert_eq!(batch.placeholder_lengths, expected_tokens);
+        assert_eq!(
+            compact.embedding_tokens,
+            expected_tokens.iter().map(|&n| u64::from(n)).sum::<u64>()
+        );
+        assert!(handoff_bytes >= batch.pixel_nbytes);
+
+        // Extreme aspect surfaces the processor's own TransformError::ShapeError as a client error.
+        let extreme = pipeline
+            .process_sglang_encoder_compact(
+                vec![blank_png_item_with_size(1, 50_000)],
+                64 * 1024 * 1024,
+                1,
+                |_| Ok(()),
+            )
+            .await;
+        assert!(
+            matches!(
+                extreme,
+                Err(WorkerMediaError::Media {
+                    fault: WorkerMediaFault::Client,
+                    code: MediaErrorCode::InvalidRequest,
+                    ..
+                })
+            ),
+            "{extreme:?}"
+        );
+
+        // Checkpoint vision_config overrides take effect without preprocessor_config.json.
+        let custom_dir = tempfile::Builder::new()
+            .prefix("deepseek-v41-custom-")
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            custom_dir.path().join("config.json"),
+            r#"{
+                "model_type": "deepseek_v41",
+                "image_token_id": 129264,
+                "vision_config": {
+                    "patch_size": 14,
+                    "downsample_ratio": 3,
+                    "max_image_tokens": 120,
+                    "min_pixels": 1024,
+                    "max_wh_ratio": null
+                }
+            }"#,
+        )
+        .unwrap();
+        let custom_pipeline = WorkerMediaPipeline::new_sglang(
+            WorkerMediaSettings {
+                encoder_dtype: "bfloat16".to_string(),
+                expected_vision_geometry: Some((14, 3)),
+                ..pipeline_settings(custom_dir.path().to_str().unwrap())
+            },
+            Arc::new(MockTokenizer::new().with_tokens(&[("<｜deepseek_image｜>", 129264)])),
+        )
+        .await
+        .unwrap();
+        let (capped, _) = custom_pipeline
+            .process_sglang_encoder_compact(
+                vec![blank_png_item_with_size(1024, 1024)],
+                64 * 1024 * 1024,
+                1,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert!(capped.batches[0].placeholder_lengths[0] <= 120);
+
+        // Incompatible Rust vs served model vision geometry fails at startup before readiness.
+        std::fs::write(
+            custom_dir.path().join("preprocessor_config.json"),
+            r#"{"patch_size": 14, "downsample_ratio": 3}"#,
+        )
+        .unwrap();
+        let mismatch_err = match WorkerMediaPipeline::new_sglang(
+            WorkerMediaSettings {
+                encoder_dtype: "bfloat16".to_string(),
+                expected_vision_geometry: Some((16, 3)),
+                ..pipeline_settings(custom_dir.path().to_str().unwrap())
+            },
+            Arc::new(MockTokenizer::new().with_tokens(&[("<｜deepseek_image｜>", 129264)])),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected startup geometry mismatch error"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{mismatch_err:#}")
+                .contains("does not match the served model's vision geometry"),
+            "{mismatch_err:#}"
+        );
     }
 
     fn blank_png_item() -> WorkerMediaItem {
