@@ -1,4 +1,13 @@
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use arc_swap::ArcSwap;
+use rustc_hash::FxHashMap;
 
 use crate::{
     document::spec::{CostMargin, Needs, Unreported},
@@ -15,7 +24,7 @@ use crate::{
     },
     tracking::{
         dispatch_credit::DispatchCredit,
-        lease::{EventKind, EventSet, Lease, Membership, Side},
+        lease::{EventKind, EventSet, Lease, Membership, Outcome, Side, TransportClass},
         rank_credit::{Credits, DispatchCounts, HeldCredit, RankCredit, RankRows, SendSize},
     },
 };
@@ -992,6 +1001,284 @@ fn write_cost_scores(
     TieBand(0.0)
 }
 
+const FEEDBACK_MAX_WORKERS: usize = 4_096;
+const RELAXED: Ordering = Ordering::Relaxed;
+type FeedbackMap = FxHashMap<WorkerId, Arc<FeedbackSlot>>;
+type FeedbackScratch = (Vec<(f64, f64, f64, f64)>, Vec<f64>, Vec<f64>);
+
+#[derive(Debug, Default)]
+struct FeedbackSlot {
+    prefill: AtomicU64,
+    tpot: AtomicU64,
+    failures: AtomicU32,
+    sample_at: AtomicU64,
+    fail_at: AtomicU64,
+}
+
+#[inline]
+fn update_ewma(cell: &AtomicU64, sample: f64, alpha: f64) -> bool {
+    let s = sample.max(0.1);
+    let _ = cell.try_update(RELAXED, RELAXED, |b| {
+        let p = f64::from_bits(b);
+        let n = if p > 0.0 && p.is_finite() {
+            (1.0 - alpha) * p + alpha * s
+        } else {
+            s
+        };
+        Some(n.to_bits())
+    });
+    true
+}
+
+impl FeedbackSlot {
+    fn record(&self, lease: &Lease, o: &Outcome, at: u64, alpha: f64, failed: bool) {
+        if failed {
+            let _ = self
+                .failures
+                .try_update(RELAXED, RELAXED, |n| Some(n.saturating_add(1)));
+            self.fail_at.fetch_max(at, RELAXED);
+            return;
+        }
+        self.failures.store(0, RELAXED);
+        let tin = match o.tokens_in {
+            0 => lease.prompt_size(),
+            n => n,
+        };
+        let uncached = f64::from(tin.saturating_sub(o.tokens_cached).max(1));
+        let p_side = matches!(o.side, Side::Single | Side::Prefill);
+        let d_side = matches!(o.side, Side::Single | Side::Decode);
+        let (ttft, dur, out) = (o.ttft_micros, o.duration_micros, o.tokens_out);
+        let p_us = match (ttft > 0 && p_side, ttft == 0 && !(out > 0 && d_side)) {
+            (true, _) => ttft,
+            (false, true) => dur,
+            _ => 0,
+        };
+        let mut hit = p_us > 0 && update_ewma(&self.prefill, f64::from(p_us) / uncached, alpha);
+        if out > 0 && d_side && dur > 0 {
+            let tpot = if ttft > 0 && dur > ttft {
+                Some(f64::from(dur - ttft) / f64::from(out.saturating_sub(1).max(1)))
+            } else {
+                (ttft == 0 || o.side == Side::Decode).then(|| f64::from(dur) / f64::from(out))
+            };
+            hit |= tpot.is_some_and(|s| update_ewma(&self.tpot, s, alpha));
+        }
+        if hit {
+            self.sample_at.fetch_max(at, RELAXED);
+        }
+    }
+}
+
+thread_local! {
+    static FEEDBACK_SCRATCH: Cell<FeedbackScratch> = const { Cell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// Scores workers by per-worker EWMA latency against the fleet baseline and recent failure decay.
+#[derive(Debug)]
+pub struct LatencyFeedback {
+    alpha: f64,
+    fail_us: u64,
+    decay_us: u64,
+    table: ArcSwap<FeedbackMap>,
+}
+
+impl Default for LatencyFeedback {
+    fn default() -> Self {
+        Self::new(0.25, 3_000, 30_000)
+    }
+}
+
+impl LatencyFeedback {
+    pub const NAME: &'static str = "latency-feedback";
+    pub const DEFAULT_ALPHA: f32 = 0.25;
+    pub const DEFAULT_FAILURE_PENALTY_MS: u32 = 3_000;
+    pub const MAX_FAILURE_PENALTY_MS: u32 = 300_000;
+    pub const DEFAULT_DECAY_MS: u32 = 30_000;
+    pub const MAX_DECAY_MS: u32 = 3_600_000;
+
+    pub fn new(alpha: f32, failure_penalty_ms: u32, decay_ms: u32) -> Self {
+        let alpha = if alpha.is_finite() && alpha > 0.0 {
+            f64::from(alpha).min(1.0)
+        } else {
+            f64::from(Self::DEFAULT_ALPHA)
+        };
+        Self {
+            alpha,
+            fail_us: u64::from(failure_penalty_ms.min(Self::MAX_FAILURE_PENALTY_MS)) * 1_000,
+            decay_us: u64::from(decay_ms.min(Self::MAX_DECAY_MS)) * 1_000,
+            table: ArcSwap::from_pointee(FeedbackMap::default()),
+        }
+    }
+
+    pub fn tracked_workers(&self) -> usize {
+        self.table.load().len()
+    }
+
+    fn slot_for(&self, id: WorkerId) -> Arc<FeedbackSlot> {
+        if let Some(slot) = self.table.load().get(&id) {
+            return Arc::clone(slot);
+        }
+        let fresh = Arc::new(FeedbackSlot::default());
+        self.table.rcu(|cur| {
+            if cur.contains_key(&id) {
+                return Arc::clone(cur);
+            }
+            let mut next: FeedbackMap = if cur.len() < FEEDBACK_MAX_WORKERS {
+                FeedbackMap::clone(cur)
+            } else {
+                let last =
+                    |e: &FeedbackSlot| e.sample_at.load(RELAXED).max(e.fail_at.load(RELAXED));
+                let cut = (cur.values().map(|e| u128::from(last(e))).sum::<u128>()
+                    / cur.len() as u128) as u64;
+                cur.iter()
+                    .filter(|(_, e)| last(e) >= cut)
+                    .take(FEEDBACK_MAX_WORKERS / 2)
+                    .map(|(&k, v)| (k, Arc::clone(v)))
+                    .collect()
+            };
+            next.insert(id, Arc::clone(&fresh));
+            Arc::new(next)
+        });
+        self.table.load().get(&id).map_or(fresh, Arc::clone)
+    }
+}
+
+impl Lifecycle for LatencyFeedback {
+    fn on_completed(&self, lease: &Lease, o: &Outcome) {
+        let failed = o.status >= 500
+            || matches!(
+                o.class,
+                TransportClass::ConnectFailed
+                    | TransportClass::ServerError
+                    | TransportClass::Timeout
+            );
+        if o.served == WorkerId(0) || (!failed && o.class != TransportClass::Ok) {
+            return;
+        }
+        let at = lease
+            .issued_micros
+            .saturating_add(u64::from(o.duration_micros));
+        self.slot_for(o.served)
+            .record(lease, o, at, self.alpha, failed);
+    }
+
+    fn on_membership(&self, change: &Membership<'_>) {
+        if self.table.load().is_empty() {
+            return;
+        }
+        let mut sorted = Vec::new();
+        let gone: Option<WorkerId> = match change {
+            Membership::Removed(id)
+            | Membership::Replaced { old: id, .. }
+            | Membership::Added(id) => Some(*id),
+            Membership::Snapshot(ids) => {
+                sorted.extend(ids.iter().map(|w| w.0));
+                sorted.sort_unstable();
+                None
+            }
+            _ => return,
+        };
+        let keep =
+            |id: WorkerId| gone.map_or_else(|| sorted.binary_search(&id.0).is_ok(), |g| id != g);
+        self.table.rcu(|cur| {
+            if cur.keys().all(|&id| keep(id)) {
+                return Arc::clone(cur);
+            }
+            Arc::new(
+                cur.iter()
+                    .filter(|(&id, _)| keep(id))
+                    .map(|(&k, v)| (k, Arc::clone(v)))
+                    .collect(),
+            )
+        });
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::NONE.with(EventKind::Completed)
+    }
+}
+
+impl Scorer for LatencyFeedback {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+    fn row_wise(&self) -> bool {
+        true
+    }
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+    fn reads_request(&self) -> bool {
+        false
+    }
+
+    fn score(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        let table = self.table.load();
+        if table.is_empty() || kept.is_empty() {
+            out.fill(1.0);
+            return TieBand(0.0);
+        }
+        let (now, (mut rows, mut prefill, mut tpot)) = (facts.now_micros, FEEDBACK_SCRATCH.take());
+        for &idx in kept {
+            let Some(s) = table.get(&candidates[idx as usize].id) else {
+                rows.push((0.0, 0.0, 0.0, 1.0));
+                continue;
+            };
+            let dt = now.saturating_sub(s.sample_at.load(RELAXED)) as f64;
+            let keep = if self.decay_us > 0 {
+                (1.0 - dt / self.decay_us as f64).max(0.0)
+            } else {
+                1.0
+            };
+            let fails = s.failures.load(RELAXED);
+            let fdt = now.saturating_sub(s.fail_at.load(RELAXED));
+            let fail = if fails > 0 && fdt < self.fail_us {
+                (fdt as f64 / self.fail_us as f64).powi(fails.min(4) as i32)
+            } else {
+                1.0
+            };
+            let (p, t) = (
+                f64::from_bits(s.prefill.load(RELAXED)),
+                f64::from_bits(s.tpot.load(RELAXED)),
+            );
+            rows.push((p, t, keep, fail));
+            if keep > 0.0 && fail >= 1.0 {
+                prefill.extend((p > 0.0).then_some(p));
+                tpot.extend((t > 0.0).then_some(t));
+            }
+        }
+        let med = |v: &mut Vec<f64>| {
+            let Some(k) = v.len().checked_sub(1) else {
+                return 0.0;
+            };
+            *v.select_nth_unstable_by(k / 2, f64::total_cmp).1
+        };
+        let (bp, bt) = (med(&mut prefill), med(&mut tpot));
+        let ratio = |v: f64, b: f64| if v > 0.0 && b > 0.0 { v / b } else { 1.0 };
+        for (slot, &(p, t, keep, fail)) in out.iter_mut().zip(&rows) {
+            let r = 1.0 + (ratio(p, bp).max(ratio(t, bt)).max(1.0) - 1.0) * keep;
+            *slot = ((1.35 / r).clamp(0.05, 1.0) * fail).clamp(0.0, 1.0) as f32;
+        }
+        rows.clear();
+        prefill.clear();
+        tpot.clear();
+        FEEDBACK_SCRATCH.set((rows, prefill, tpot));
+        TieBand(0.0)
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/stages/scorers/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/stages/scorers/latency_feedback.rs"]
+mod latency_feedback;

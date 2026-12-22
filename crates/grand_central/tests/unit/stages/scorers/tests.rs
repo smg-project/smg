@@ -891,3 +891,90 @@ fn session_affinity_scores_preferred_over_failover_and_duplicate_failover_ids() 
     score_session_affinity([id2, id1], &pool, &[0, 1, 3], &mut sub);
     assert_eq!(sub, [0.0, 1.0, 1.0]);
 }
+
+#[test]
+fn latency_feedback_profile_avoids_idle_straggler_and_failed_worker() {
+    use crate::{
+        document::PolicySpec,
+        engine::{Constraints, PoolFacts, Scratch},
+        tracking::lease::{Outcome, TransportClass},
+    };
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"
+apiVersion: smg.policy/v1
+profiles:
+  p:
+    filter: [healthy]
+    score: [latency-feedback, least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: p
+"#,
+    )
+    .expect("latency-feedback spec parses");
+    let engine = spec.validate().expect("latency-feedback spec validates");
+
+    let rows = [candidate(0, 0), candidate(1, 0)];
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let lease = Lease {
+        issued_micros: 1_000_000,
+        tokens: 1_000,
+        ..Lease::default()
+    };
+    let mut fast = Outcome::reported(200, TransportClass::Ok).with_served(Side::Single, rows[1].id);
+    fast.ttft_micros = 30_000;
+    fast.duration_micros = 110_000;
+    fast.tokens_in = 1_000;
+    fast.tokens_out = 10;
+
+    let mut slow = Outcome::reported(200, TransportClass::Ok).with_served(Side::Single, rows[0].id);
+    slow.ttft_micros = 90_000;
+    slow.duration_micros = 330_000;
+    slow.tokens_in = 1_000;
+    slow.tokens_out = 10;
+
+    for _ in 0..3 {
+        engine.on_completed(&lease, &fast);
+        engine.on_completed(&lease, &slow);
+    }
+
+    let mut scratch = Scratch::new();
+    let cx = Constraints::default();
+    for seed in 0..16u64 {
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            now_micros: 1_500_000,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(&facts, &pool, &rows, &cx, &mut scratch);
+        let picked = decision.pick().expect("picked a worker");
+        assert_eq!(picked.targets.as_slice()[0].id, rows[1].id, "seed {seed}");
+    }
+
+    let failed =
+        Outcome::reported(502, TransportClass::ConnectFailed).with_served(Side::Single, rows[1].id);
+    let fail_lease = Lease {
+        issued_micros: 1_600_000,
+        ..Lease::default()
+    };
+    engine.on_completed(&fail_lease, &failed);
+
+    for seed in 0..16u64 {
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            now_micros: 1_700_000,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(&facts, &pool, &rows, &cx, &mut scratch);
+        let picked = decision.pick().expect("picked a worker");
+        assert_eq!(picked.targets.as_slice()[0].id, rows[0].id, "seed {seed}");
+    }
+}

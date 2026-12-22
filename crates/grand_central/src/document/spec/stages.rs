@@ -21,7 +21,7 @@ use super::{
 use crate::stages::{
     cost_terms::{CostTerm, SIGNAL_FAMILY},
     filters::HasRoomRule,
-    scorers::LeastCost,
+    scorers::{LatencyFeedback, LeastCost},
 };
 
 fn one() -> f32 {
@@ -752,6 +752,36 @@ impl JsonSchema for AbsoluteOrParts {
     }
 }
 
+/// The latency-feedback scorer: per-worker EWMA latency and failure decay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct LatencyFeedbackParams {
+    #[serde(default = "one")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub weight: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1.0))]
+    pub alpha: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("maximum" = LatencyFeedback::MAX_FAILURE_PENALTY_MS))]
+    pub failure_penalty_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("maximum" = LatencyFeedback::MAX_DECAY_MS))]
+    pub decay_ms: Option<u32>,
+}
+
+impl Default for LatencyFeedbackParams {
+    fn default() -> Self {
+        Self {
+            weight: 1.0,
+            alpha: None,
+            failure_penalty_ms: None,
+            decay_ms: None,
+        }
+    }
+}
+
 /// The `best` picker's parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -798,6 +828,7 @@ pub enum ScoreStage {
     ConsistentHash(ConsistentHashParams),
     ResidentWork(ResidentWorkParams),
     LeastCost(LeastCostParams),
+    LatencyFeedback(LatencyFeedbackParams),
 }
 
 impl ScoreStage {
@@ -815,6 +846,7 @@ impl ScoreStage {
             Self::ConsistentHash(_) => "consistent-hash",
             Self::ResidentWork(_) => "resident-work",
             Self::LeastCost(_) => LeastCost::NAME,
+            Self::LatencyFeedback(_) => LatencyFeedback::NAME,
         }
     }
 
@@ -830,6 +862,7 @@ impl ScoreStage {
             Self::ConsistentHash(p) => p.weight,
             Self::ResidentWork(p) => p.weight,
             Self::LeastCost(p) => p.weight,
+            Self::LatencyFeedback(p) => p.weight,
         }
     }
 
@@ -847,6 +880,7 @@ impl ScoreStage {
             "warmup-slice" => Self::WarmupSlice(WarmupSliceParams::default()),
             "bucket" => Self::Bucket(BucketParams::default()),
             "consistent-hash" => Self::ConsistentHash(ConsistentHashParams::default()),
+            LatencyFeedback::NAME => Self::LatencyFeedback(LatencyFeedbackParams::default()),
             _ => return None,
         })
     }
@@ -1226,6 +1260,7 @@ impl Serialize for ScoreSpec {
             ScoreStage::ConsistentHash(p) => map.serialize_entry(stage.name(), p)?,
             ScoreStage::ResidentWork(p) => map.serialize_entry(stage.name(), p)?,
             ScoreStage::LeastCost(p) => map.serialize_entry(stage.name(), p)?,
+            ScoreStage::LatencyFeedback(p) => map.serialize_entry(stage.name(), p)?,
         }
         map.end()
     }
@@ -1252,6 +1287,7 @@ fn scorer_entry<'de, A: MapAccess<'de>>(mut map: A) -> Result<ScoreSpec, A::Erro
         "consistent-hash" => ScoreStage::ConsistentHash(map.next_value()?),
         "resident-work" => ScoreStage::ResidentWork(map.next_value()?),
         LeastCost::NAME => ScoreStage::LeastCost(map.next_value()?),
+        LatencyFeedback::NAME => ScoreStage::LatencyFeedback(map.next_value()?),
         _ => {
             let Written(written) = map.next_value()?;
             return single_key(map, ScoreSpec::Added { name: key, written });

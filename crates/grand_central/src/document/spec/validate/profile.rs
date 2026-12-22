@@ -30,9 +30,9 @@ use crate::{
             profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
         },
         scorers::{
-            FewestSessions, LeastCost, LeastCostSignals, LeastCostWithDispatches, LeastRequests,
-            ResidentWork, SessionAffinity, DEFAULT_KV_PRESSURE_WEIGHT, DEFAULT_MEAN_PREFILL_TOKENS,
-            DEFAULT_THROUGHPUT,
+            FewestSessions, LatencyFeedback, LeastCost, LeastCostSignals, LeastCostWithDispatches,
+            LeastRequests, ResidentWork, SessionAffinity, DEFAULT_KV_PRESSURE_WEIGHT,
+            DEFAULT_MEAN_PREFILL_TOKENS, DEFAULT_THROUGHPUT,
         },
     },
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
@@ -131,6 +131,24 @@ fn check_stage(stage: &ScoreStage, at: &At) -> Result<(), SpecError> {
                 ),
                 None => Ok(()),
             }
+        }
+        ScoreStage::LatencyFeedback(p) => {
+            at.number(
+                "alpha",
+                p.alpha,
+                |v| v > 0.0 && v <= 1.0,
+                "a finite number above 0 and at most 1",
+            )?;
+            if let Some(ms) = p
+                .failure_penalty_ms
+                .filter(|&v| v > LatencyFeedback::MAX_FAILURE_PENALTY_MS)
+            {
+                return Err(at.bad("failure_penalty_ms", ms, "at most 300000"));
+            }
+            if let Some(ms) = p.decay_ms.filter(|&v| v > LatencyFeedback::MAX_DECAY_MS) {
+                return Err(at.bad("decay_ms", ms, "at most 3600000"));
+            }
+            Ok(())
         }
     }
 }
@@ -378,6 +396,12 @@ fn scorer_of(
         }
         ScoreStage::ResidentWork(p) => built_scorer(ResidentWork::new(p.request_tokens)),
         ScoreStage::LeastCost(p) => least_cost_of(p, from.signals, sent, at)?,
+        ScoreStage::LatencyFeedback(p) => built_scorer(LatencyFeedback::new(
+            p.alpha.unwrap_or(LatencyFeedback::DEFAULT_ALPHA),
+            p.failure_penalty_ms
+                .unwrap_or(LatencyFeedback::DEFAULT_FAILURE_PENALTY_MS),
+            p.decay_ms.unwrap_or(LatencyFeedback::DEFAULT_DECAY_MS),
+        )),
     })
 }
 

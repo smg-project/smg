@@ -150,6 +150,7 @@ A fraction's range includes its ends unless its line says otherwise.
 | `consistent-hash` | The routing key, or a prefix key where the stage sets one. | The key's owner on a ring, then its successors. |
 | `resident-work` | Reported resident context, requests, the host's counts and the sends no report shows yet. | The lowest total work. |
 | `least-cost` | The fields its `terms` name. | Workers within the cost margin of the least weighted sum. |
+| `latency-feedback` | Per-worker EWMA latency and recent transport or 5xx failures from completed dispatches. | Workers near the fleet's fast baseline without recent failures. |
 <!-- scorers: end -->
 
 `least-requests`, `fewest-sessions` and `session-affinity` take a weight and nothing else.
@@ -157,11 +158,12 @@ A fraction's range includes its ends unless its line says otherwise.
 ### A request that states a route's rule
 
 A host can state a rule with a request: which workers the request may be sent to.
-Seven scorers compare a worker with the others they are handed.
+Eight scorers compare a worker with the others they are handed.
 `prefix-affinity` and `consistent-hash` (under `bounded_load`) read the mean requests in flight, and `warmup-slice` reads the fewest requests in flight.
 
 `least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
 `least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
+`latency-feedback` compares each worker's observed latency against the lower median of the healthy workers handed.
 `session-affinity` scores the failover pin only when no preferred survivor remains among the workers handed.
 
 Under a profile that holds one of them, a single request that states a rule is decided among the workers the rule takes.
@@ -581,6 +583,18 @@ With this scorer alone, `best` draws from those rows before the others.
 
 - Both parts of the margin and the request cost are zero or above.
 
+### `latency-feedback`
+
+`latency-feedback` tracks each worker's EWMA normalized TTFT and decode TPOT from completed dispatches, plus a decaying penalty for transport or 5xx failures.
+Healthy workers within 1.35x of the lower-median baseline tie at 1, while slower stragglers and recently failed workers score lower.
+A worker's entry leaves when membership removes, replaces or re-adds that worker.
+
+| Setting | Default | Bounds |
+|---|---|---|
+| `alpha` | `0.25` | Above 0 and at most 1. |
+| `failure_penalty_ms` | `3000` | 0 to 300000; 0 turns the failure penalty off. |
+| `decay_ms` | `30000` | 0 to 3600000; 0 turns idle latency decay off. |
+
 ### A request hashed by its text
 
 A host with no token ids can hash a request's text in their place.
@@ -704,7 +718,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   When a stage reads affinity, it also needs a host that names prefix holders and warming rows.
 
 - A scorer works on a draw when it scores each drawn row from that row alone.
-  These do: `least-load`, `least-requests`, `fewest-sessions`, `resident-work`, `least-cost` and `kv-pressure`.
+  These do: `least-load`, `least-requests`, `fewest-sessions`, `resident-work`, `least-cost`, `latency-feedback` and `kv-pressure`.
   So do `prefix-affinity` and `warmup-slice` while the KV gate is off.
   The scores are normalized over the drawn rows.
 

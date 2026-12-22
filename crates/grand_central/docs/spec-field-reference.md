@@ -176,6 +176,9 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `least-cost` | `terms` | map of value name to coefficient | At least one; no coefficient of 0; each from -1e15 to 1e15 | Required | The fields whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | number, or a map of `absolute` and `relative` | `absolute` 0 to 1e15; `relative` 0 to 1e6 | `0` | How far above the least cost a worker still ties for the top score. |
 | `least-cost` | `unreported` | `missing-as-zero`, or `over-least` with `request_cost` | `request_cost` 0 to 1e15 | Unset | What a worker costs when a value is missing; required for terms that read a report or a signal. |
+| `latency-feedback` | `alpha` | number | Above 0 and at most 1 | `0.25` | EWMA smoothing weight for each completed request's normalized latency. |
+| `latency-feedback` | `failure_penalty_ms` | integer | 0 to 300000; 0 is off | `3000` | Window over which a transport or 5xx failure penalizes a worker, in milliseconds. |
+| `latency-feedback` | `decay_ms` | integer | 0 to 3600000; 0 is off | `30000` | Idle window over which a worker's latency penalty decays toward neutral, in milliseconds. |
 
 The `terms` of `least-cost` take the value names of `has-room` except the two `request.` names, or `signal.<name>`.
 The `least-cost` weight is at most 1e15.

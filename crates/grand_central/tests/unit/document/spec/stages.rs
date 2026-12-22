@@ -137,6 +137,7 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         "kv-pressure",
         "warmup-slice",
         "bucket",
+        "latency-feedback",
     ];
     for &name in SCORERS {
         let bare = spec_with_score(&format!("{name:?}"));
@@ -163,6 +164,7 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         r#"{"prefix-affinity":{"accounting_ttl_ms":200,"decay":0.9,"temperature":0.05}}"#,
         r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#,
         r#"{"bucket":{"abs_threshold":32,"rel_threshold":1.0001,"adjust_interval_s":5}}"#,
+        r#"{"latency-feedback":{"alpha":0.3,"failure_penalty_ms":2000,"decay_ms":15000}}"#,
     ] {
         assert!(spec_with_score(score).validate().is_ok(), "{score}");
     }
