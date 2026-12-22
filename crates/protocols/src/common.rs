@@ -2407,11 +2407,102 @@ impl ToolReference {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Tool {
     #[serde(rename = "type")]
     pub tool_type: String, // "function"
     pub function: Function,
+}
+
+const _: fn(&Tool) = |Tool {
+                          tool_type: _,
+                          function: _,
+                      }| {};
+
+#[cold]
+#[inline(never)]
+fn bytes_str<E: de::Error>(v: &[u8], allow: bool, exp: &dyn de::Expected) -> Result<String, E> {
+    if !allow {
+        return Err(de::Error::invalid_type(de::Unexpected::Bytes(v), exp));
+    }
+    std::str::from_utf8(v)
+        .map(str::to_owned)
+        .map_err(|_| de::Error::invalid_value(de::Unexpected::Bytes(v), exp))
+}
+
+struct StrSeed<const BYTES: bool, const SLOT: u8 = 0>;
+impl<'de, const BYTES: bool, const SLOT: u8> DeserializeSeed<'de> for StrSeed<BYTES, SLOT> {
+    type Value = String;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+        if BYTES {
+            d.deserialize_string(self)
+        } else {
+            d.deserialize_str(self)
+        }
+    }
+}
+impl<'de, const BYTES: bool, const SLOT: u8> Visitor<'de> for StrSeed<BYTES, SLOT> {
+    type Value = String;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(if BYTES { "a string" } else { "a string key" })
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+        Ok(v.to_owned())
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<String, E> {
+        Ok(v.to_owned())
+    }
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
+        Ok(v)
+    }
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<String, E> {
+        bytes_str(v, BYTES, &self)
+    }
+    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<String, E> {
+        bytes_str(&v, BYTES, &self)
+    }
+}
+
+struct WriteStringSlot<'a, const SLOT: u8 = 0>(&'a mut String);
+impl<'de, const SLOT: u8> DeserializeSeed<'de> for WriteStringSlot<'_, SLOT> {
+    type Value = ();
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        write_fresh_slot(self.0, StrSeed::<true, SLOT>.deserialize(d)?);
+        Ok(())
+    }
+}
+
+struct WriteOptSlot<'a, T, S>(&'a mut Option<T>, S);
+impl<'de, T, S: DeserializeSeed<'de, Value = T>> DeserializeSeed<'de> for WriteOptSlot<'_, T, S> {
+    type Value = ();
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_option(self)
+    }
+}
+impl<'de, T, S: DeserializeSeed<'de, Value = T>> Visitor<'de> for WriteOptSlot<'_, T, S> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("option")
+    }
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        write_fresh_slot(self.0, Some(self.1.deserialize(d)?));
+        Ok(())
+    }
 }
 
 #[inline(always)]
@@ -2497,23 +2588,232 @@ macro_rules! set_unique_slot {
     }};
 }
 
+impl<'de> Deserialize<'de> for Tool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        define_struct_field_seed!(
+            Field,
+            FieldSeed,
+            [(Type, "type", 0), (Function, "function", 1)]
+        );
+
+        struct ToolVisitor;
+        impl<'de> Visitor<'de> for ToolVisitor {
+            type Value = Tool;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("struct Tool")
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Tool, A::Error> {
+                let exp = "struct Tool with 2 elements";
+                let tool_type = seq_req(&mut seq, 0, exp)?;
+                let mut function = empty_function();
+                seq.next_element_seed(WriteFunction(&mut function))?
+                    .ok_or_else(|| de::Error::invalid_length(1, &exp))?;
+                Ok(Tool {
+                    tool_type,
+                    function,
+                })
+            }
+
+            #[inline]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Tool, A::Error> {
+                let (mut tool_type, mut function, mut seen) =
+                    (String::new(), empty_function(), 0u8);
+                while let Some(field) = map.next_key_seed(FieldSeed)? {
+                    match field {
+                        Field::Type => {
+                            set_unique_slot!(seed seen, 1, "type", map, WriteStringSlot::<1>(&mut tool_type));
+                        }
+                        Field::Function => {
+                            set_unique_slot!(seed seen, 2, "function", map, WriteFunction(&mut function));
+                        }
+                        Field::Ignore => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                if seen != 3 {
+                    return Err(missing_required_field(seen, &["type", "function"]));
+                }
+                Ok(Tool {
+                    tool_type,
+                    function,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("Tool", &["type", "function"], ToolVisitor)
+    }
+}
+
 /// The schema a function declared without `parameters` is read with wherever
 /// a schema is needed: per the OpenAI spec, omitting the field defines a
 /// function with an empty parameter list.
 static EMPTY_PARAMETERS_SCHEMA: LazyLock<Value> = LazyLock::new(|| Value::Object(Map::new()));
 
+struct ParametersValue;
+impl<'de> DeserializeSeed<'de> for ParametersValue {
+    type Value = Value;
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+struct ParamValSlot<const SLOT: u8>;
+impl<'de, const SLOT: u8> DeserializeSeed<'de> for ParamValSlot<SLOT> {
+    type Value = Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        ParametersValue.deserialize(d)
+    }
+}
+
+#[inline(always)]
+fn param_cap(hint: Option<usize>, extra: usize, min: usize) -> usize {
+    hint.unwrap_or(0).min(128).saturating_add(extra).max(min)
+}
+
+#[inline(never)]
+fn finish_parameters_seq<'de, A: SeqAccess<'de>>(
+    first: [Value; 3],
+    mut seq: A,
+) -> Result<Value, A::Error> {
+    let mut out = Vec::with_capacity(param_cap(seq.size_hint(), 3, 4));
+    out.extend(first);
+    while let Some(v) = seq.next_element_seed(ParamValSlot::<8>)? {
+        out.push(v);
+    }
+    Ok(Value::Array(out))
+}
+
+#[cold]
+#[inline(never)]
+fn reserved_param_map<'de, A: de::MapAccess<'de>>(
+    first: String,
+    map: A,
+) -> Result<Value, A::Error> {
+    use de::value::{MapAccessDeserializer, StringDeserializer};
+    struct ReplayFirst<A>(Option<String>, A);
+    impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ReplayFirst<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            s: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            match self.0.take() {
+                Some(k) => s.deserialize(StringDeserializer::new(k)).map(Some),
+                None => self.1.next_key_seed(s),
+            }
+        }
+        fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, A::Error> {
+            self.1.next_value_seed(s)
+        }
+    }
+    Value::deserialize(MapAccessDeserializer::new(ReplayFirst(Some(first), map)))
+}
+
+macro_rules! map_of {
+    ($n:expr; $($k:expr => $v:expr),+ $(,)?) => {{
+        let mut out = Map::with_capacity($n);
+        $(out.insert($k, $v);)+
+        out
+    }};
+}
+
+#[inline(never)]
+fn finish_parameters_map<'de, A: de::MapAccess<'de>>(
+    mut out: Map<String, Value>,
+    next_key: String,
+    mut map: A,
+) -> Result<Value, A::Error> {
+    out.insert(next_key, map.next_value_seed(ParamValSlot::<6>)?);
+    while let Some(k) = map.next_key_seed(StrSeed::<false, 4>)? {
+        out.insert(k, map.next_value_seed(ParamValSlot::<7>)?);
+    }
+    Ok(Value::Object(out))
+}
+
+macro_rules! param_leaf_visitors {
+    ($($name:ident($($v:ident: $ty:ty)?) => $body:expr),+ $(,)?) => {
+        $( #[inline(always)] fn $name<E: de::Error>(self $(, $v: $ty)?) -> Result<Value, E> { $body } )+
+    };
+}
+
+impl<'de> Visitor<'de> for ParametersValue {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    param_leaf_visitors!(
+        visit_bool(v: bool) => Ok(Value::Bool(v)),
+        visit_i64(v: i64) => Ok(Value::Number(v.into())),
+        visit_u64(v: u64) => Ok(Value::Number(v.into())),
+        visit_f64(v: f64) => Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)),
+        visit_i128(v: i128) => serde_json::Number::deserialize(de::value::I128Deserializer::new(v)).map(Value::Number),
+        visit_u128(v: u128) => serde_json::Number::deserialize(de::value::U128Deserializer::new(v)).map(Value::Number),
+        visit_str(v: &str) => Ok(Value::String(v.to_owned())),
+        visit_borrowed_str(v: &'de str) => Ok(Value::String(v.to_owned())),
+        visit_string(v: String) => Ok(Value::String(v)),
+        visit_none() => Ok(Value::Null),
+        visit_unit() => Ok(Value::Null),
+    );
+    #[inline]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let Some(v0) = seq.next_element_seed(ParamValSlot::<3>)? else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        let Some(v1) = seq.next_element_seed(ParamValSlot::<4>)? else {
+            return Ok(Value::Array(vec![v0]));
+        };
+        let Some(v2) = seq.next_element_seed(ParamValSlot::<5>)? else {
+            return Ok(Value::Array(vec![v0, v1]));
+        };
+        finish_parameters_seq([v0, v1, v2], seq)
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let Some(k0) = map.next_key_seed(StrSeed::<false, 0>)? else {
+            return Ok(Value::Object(Map::new()));
+        };
+        if k0.starts_with("$serde_json::private::") {
+            return reserved_param_map(k0, map);
+        }
+        let v0 = map.next_value_seed(ParamValSlot::<0>)?;
+        let Some(k1) = map.next_key_seed(StrSeed::<false, 1>)? else {
+            return Ok(Value::Object(map_of!(1; k0 => v0)));
+        };
+        let v1 = map.next_value_seed(ParamValSlot::<1>)?;
+        let Some(k2) = map.next_key_seed(StrSeed::<false, 2>)? else {
+            return Ok(Value::Object(map_of!(2; k0 => v0, k1 => v1)));
+        };
+        let v2 = map.next_value_seed(ParamValSlot::<2>)?;
+        let Some(k3) = map.next_key_seed(StrSeed::<false, 3>)? else {
+            return Ok(Value::Object(map_of!(3; k0 => v0, k1 => v1, k2 => v2)));
+        };
+        let out = map_of!(param_cap(map.size_hint(), 4, 4); k0 => v0, k1 => v1, k2 => v2);
+        finish_parameters_map(out, k3, map)
+    }
+}
+
 /// `parameters` as the client gave it: `None` for an explicit `null` as for
 /// an absent field. The serving engine reads both as "no schema" and its own
 /// template sees `null` for both, so the two must stay apart from a client's
 /// own `{}`, which the template renders as `{}`.
+#[inline(always)]
 fn deserialize_parameters<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Value>, D::Error> {
-    let value = Value::deserialize(deserializer)?;
+    let value = ParametersValue.deserialize(deserializer)?;
     Ok((!value.is_null()).then_some(value))
 }
 
-// `Deserialize` is hand-written in `FunctionVisitor` below; field
+// `Deserialize` is hand-written in `WriteFunction` below; field
 // `#[serde(...)]` attributes here apply only to `Serialize` and `JsonSchema`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -2599,12 +2899,15 @@ impl Visitor<'_> for FunctionKeySeed<'_> {
     }
 }
 
-struct ParametersSeed;
-impl<'de> DeserializeSeed<'de> for ParametersSeed {
-    type Value = Option<Value>;
+struct WriteParametersSlot<'a>(&'a mut Option<Value>);
+impl<'de> DeserializeSeed<'de> for WriteParametersSlot<'_> {
+    type Value = ();
     #[inline]
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserialize_parameters(deserializer)
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if let Some(value) = deserialize_parameters(deserializer)? {
+            write_fresh_slot(self.0, Some(value));
+        }
+        Ok(())
     }
 }
 
@@ -2617,6 +2920,7 @@ impl<'de> DeserializeSeed<'de> for ExtraValueSeed {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn insert_function_extra<'de, A: de::MapAccess<'de>>(
     extra: &mut Map<String, Value>,
@@ -2630,48 +2934,74 @@ fn insert_function_extra<'de, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-impl<'de> Deserialize<'de> for Function {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct FunctionVisitor;
-        impl<'de> Visitor<'de> for FunctionVisitor {
-            type Value = Function;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("struct Function")
+#[inline(always)]
+fn empty_function() -> Function {
+    Function {
+        name: String::new(),
+        description: None,
+        parameters: None,
+        strict: None,
+        extra: Map::new(),
+    }
+}
+
+struct WriteFunction<'a>(&'a mut Function);
+
+impl<'de> DeserializeSeed<'de> for WriteFunction<'_> {
+    type Value = ();
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for WriteFunction<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("struct Function")
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        const NAMES: [&str; 4] = ["name", "description", "parameters", "strict"];
+        let mut seen = 0u8;
+        let mut unknown_key = None;
+        while let Some(field) = map.next_key_seed(FunctionKeySeed(&mut unknown_key))? {
+            let Some(id) = field else {
+                insert_function_extra(&mut self.0.extra, &mut unknown_key, &mut map)?;
+                continue;
+            };
+            let bit = 1u8 << id;
+            if seen & bit != 0 {
+                return Err(de::Error::duplicate_field(NAMES[usize::from(id)]));
             }
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Function, A::Error> {
-                const NAMES: [&str; 4] = ["name", "description", "parameters", "strict"];
-                let mut seen = 0u8;
-                let (mut name, mut description, mut parameters, mut strict) =
-                    (None, None, None, None);
-                let mut extra = Map::new();
-                let mut unknown_key = None;
-                while let Some(field) = map.next_key_seed(FunctionKeySeed(&mut unknown_key))? {
-                    let Some(id) = field else {
-                        insert_function_extra(&mut extra, &mut unknown_key, &mut map)?;
-                        continue;
-                    };
-                    let bit = 1u8 << id;
-                    if seen & bit != 0 {
-                        return Err(de::Error::duplicate_field(NAMES[usize::from(id)]));
-                    }
-                    seen |= bit;
-                    match id {
-                        0 => name = Some(map.next_value()?),
-                        1 => description = map.next_value()?,
-                        2 => parameters = map.next_value_seed(ParametersSeed)?,
-                        _ => strict = map.next_value()?,
-                    }
+            seen |= bit;
+            match id {
+                0 => map.next_value_seed(WriteStringSlot::<2>(&mut self.0.name))?,
+                1 => {
+                    map.next_value_seed(WriteOptSlot(&mut self.0.description, StrSeed::<true, 3>))?;
                 }
-                Ok(Function {
-                    name: name.ok_or_else(|| de::Error::missing_field("name"))?,
-                    description,
-                    parameters,
-                    strict,
-                    extra,
-                })
+                2 => map.next_value_seed(WriteParametersSlot(&mut self.0.parameters))?,
+                _ => map.next_value_seed(WriteOptSlot(
+                    &mut self.0.strict,
+                    std::marker::PhantomData::<bool>,
+                ))?,
             }
         }
-        deserializer.deserialize_map(FunctionVisitor)
+        if seen & 1 == 0 {
+            return Err(de::Error::missing_field("name"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Function {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out = empty_function();
+        WriteFunction(&mut out).deserialize(deserializer)?;
+        Ok(out)
     }
 }
 
