@@ -226,9 +226,9 @@ pub struct PolicyRegistry {
     /// addition's insert must not publish over the bits that addition published.
     text_needs_refresh: Arc<Mutex<()>>,
 
-    /// Whether [`Self::clear_cache_for_workers`] has anything to clear: a cache-aware policy in any
-    /// slot (classic), or Grand Central's sent-prefix records or lent trees. `store_cache_aware`
-    /// writes it under `text_needs_refresh`; a store added to the clear must be counted there too.
+    /// Classic slots only: written under `text_needs_refresh` by `store_cache_aware` and ahead of
+    /// publication by `publish_with_shared_state`. Grand Central is read live in
+    /// `has_cache_aware_policy`; count any store added to `clear_cache_for_workers` in its mode.
     has_cache_aware: Arc<AtomicBool>,
 
     /// Only ever set, and set before the policy is published; the completion sink reports to no
@@ -834,13 +834,9 @@ impl PolicyRegistry {
         // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
         // is not met by the new spec without its tenant, which would take the cap of `"*"`.
         self.callers.read_spec_too(&spec);
-        if spec.needs().sent_prefixes {
-            self.has_cache_aware.store(true, Ordering::Release);
-        }
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
             self.callers.set_flags(&engine.spec());
-            self.refresh_cache_aware();
             return Err(stale);
         }
         workers.publish_again();
@@ -903,9 +899,7 @@ impl PolicyRegistry {
         page: u32,
         workers: &WorkerRegistry,
     ) -> Arc<LentTrees> {
-        let trees = LentTrees::lend(&self.lent_trees, document, page, workers);
-        self.refresh_cache_aware();
-        trees
+        LentTrees::lend(&self.lent_trees, document, page, workers)
     }
 
     pub(crate) fn lent_cell(&self) -> Arc<OnceLock<Arc<LentTrees>>> {
@@ -1402,27 +1396,24 @@ impl PolicyRegistry {
     }
 
     fn store_cache_aware(&self) {
-        let has = if self.classic {
-            as_cache_aware(self.default_policy.as_ref()).is_some()
-                || [
-                    &self.prefill_policy,
-                    &self.decode_policy,
-                    &self.encode_policy,
-                ]
-                .into_iter()
-                .any(|slot| {
-                    slot.get()
-                        .is_some_and(|p| as_cache_aware(p.as_ref()).is_some())
-                })
-                || self
-                    .model_policies
-                    .iter()
-                    .any(|entry| as_cache_aware(entry.value().as_ref()).is_some())
-        } else {
-            self.engine()
-                .is_some_and(|engine| engine.spec().needs().sent_prefixes)
-                || self.lent_trees.get().is_some()
-        };
+        if !self.classic {
+            return;
+        }
+        let has = as_cache_aware(self.default_policy.as_ref()).is_some()
+            || [
+                &self.prefill_policy,
+                &self.decode_policy,
+                &self.encode_policy,
+            ]
+            .into_iter()
+            .any(|slot| {
+                slot.get()
+                    .is_some_and(|p| as_cache_aware(p.as_ref()).is_some())
+            })
+            || self
+                .model_policies
+                .iter()
+                .any(|entry| as_cache_aware(entry.value().as_ref()).is_some());
         self.has_cache_aware.store(has, Ordering::Release);
     }
 
@@ -1558,14 +1549,13 @@ impl PolicyRegistry {
     }
 
     pub(crate) fn has_cache_aware_policy(&self) -> bool {
-        if self.has_cache_aware.load(Ordering::Acquire) {
-            return true;
+        if self.classic {
+            return self.has_cache_aware.load(Ordering::Acquire);
         }
-        !self.classic
-            && (self.lent_trees.get().is_some()
-                || self
-                    .engine()
-                    .is_some_and(|engine| engine.spec().needs().sent_prefixes))
+        self.lent_trees.get().is_some()
+            || self
+                .engine()
+                .is_some_and(|engine| engine.spec().needs().sent_prefixes)
     }
 
     pub(crate) fn may_activate_cache_aware_for(
