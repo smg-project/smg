@@ -816,57 +816,71 @@ fn wild_event_sequences_match_the_reference_at_every_step() {
     }
 }
 
+fn run_twins_seed(seed: u64, events: usize, label: &str) -> Harness {
+    let mut harness = Harness::new(seed, 6);
+    let mut twin_names = Vec::new();
+    while harness.events < events {
+        let before = harness.events;
+        harness.step_wild(true, &mut twin_names);
+        if harness.events == before {
+            continue;
+        }
+        if harness.events.is_multiple_of(16) {
+            let produced = harness.production.debug_blocks();
+            let expected = harness.reference.blocks();
+            let phantom: Vec<_> = produced.difference(&expected).take(4).collect();
+            assert!(
+                phantom.is_empty(),
+                "{label}: production holds blocks the reference does not after {} events: {phantom:?}",
+                harness.events
+            );
+            for (&worker, map) in &harness.maps {
+                assert!(
+                    harness.production.worker_block_count(worker) <= map.len(),
+                    "{label}: worker {worker} credited beyond its lane map after {} events",
+                    harness.events
+                );
+            }
+        }
+        if harness.events.is_multiple_of(64) {
+            for _ in 0..4 {
+                let Some(index) = harness.pick_held() else {
+                    break;
+                };
+                let query = harness.held[index].contents.clone();
+                let produced = harness.production_scores(&query);
+                let expected = harness.reference.find_matches(&query);
+                for (worker, score) in &produced {
+                    assert!(
+                        expected.get(worker).is_some_and(|e| e >= score),
+                        "{label}: worker {worker} scores {score} in production against {:?} in the reference after {} events",
+                        expected.get(worker),
+                        harness.events
+                    );
+                }
+            }
+        }
+    }
+    harness
+}
+
+#[test]
+fn twins_replay_seed_49755_does_not_skip_stale_twin_prefix() {
+    let harness = run_twins_seed(49755, 500, "twins regression seed 49755");
+    assert!(
+        harness.production.stats().engine_conflicts > 0,
+        "twins regression seed 49755: the corpus produced no twin"
+    );
+}
+
 #[test]
 fn twins_never_panic_and_never_overstate_the_reference() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
     let seeds = env_or("KV_INDEX_WILD_SEEDS", 6);
     let base = env_or("KV_INDEX_EXACTNESS_SEED", 20261006);
     for seed in 0..seeds {
-        let mut harness = Harness::new(base.wrapping_add(seed.wrapping_mul(0x51f1)), 6);
-        let mut twin_names = Vec::new();
         let label = format!("twins seed {seed}");
-        while harness.events < events {
-            let before = harness.events;
-            harness.step_wild(true, &mut twin_names);
-            if harness.events == before {
-                continue;
-            }
-            if harness.events.is_multiple_of(16) {
-                let produced = harness.production.debug_blocks();
-                let expected = harness.reference.blocks();
-                let phantom: Vec<_> = produced.difference(&expected).take(4).collect();
-                assert!(
-                    phantom.is_empty(),
-                    "{label}: production holds blocks the reference does not after {} events: {phantom:?}",
-                    harness.events
-                );
-                for (&worker, map) in &harness.maps {
-                    assert!(
-                        harness.production.worker_block_count(worker) <= map.len(),
-                        "{label}: worker {worker} credited beyond its lane map after {} events",
-                        harness.events
-                    );
-                }
-            }
-            if harness.events.is_multiple_of(64) {
-                for _ in 0..4 {
-                    let Some(index) = harness.pick_held() else {
-                        break;
-                    };
-                    let query = harness.held[index].contents.clone();
-                    let produced = harness.production_scores(&query);
-                    let expected = harness.reference.find_matches(&query);
-                    for (worker, score) in &produced {
-                        assert!(
-                            expected.get(worker).is_some_and(|e| e >= score),
-                            "{label}: worker {worker} scores {score} in production against {:?} in the reference after {} events",
-                            expected.get(worker),
-                            harness.events
-                        );
-                    }
-                }
-            }
-        }
+        let harness = run_twins_seed(base.wrapping_add(seed.wrapping_mul(0x51f1)), events, &label);
         assert!(
             harness.production.stats().engine_conflicts > 0,
             "{label}: the corpus produced no twin"

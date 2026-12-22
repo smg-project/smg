@@ -16,6 +16,7 @@ pub struct BlockRef {
     pub offset: u32,
 }
 
+/// A block location with an optional hop-0 generation check (`None` only on untracked maps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrackedRef {
     pub(crate) at: BlockRef,
@@ -93,7 +94,9 @@ pub struct ChainBlockMap {
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
-    /// Per-key run generations, allocated lazily once a worker creates a twin.
+    /// Per-key run generations, allocated lazily once a worker creates a twin. Every index write
+    /// into a tracked map records a generation; keys lacking one (written via public `insert`)
+    /// are skipped by tracked lookups, removals, and worker drops rather than acting as wildcards.
     gens: Option<Box<FxHashMap<SequenceHash, u32>>>,
 }
 
@@ -210,7 +213,10 @@ impl ChainBlockMap {
     #[inline]
     pub(crate) fn get_tracked(&self, key: SequenceHash) -> Option<TrackedRef> {
         let at = self.get(key)?;
-        let generation = self.gens.as_deref().and_then(|g| g.get(&key).copied());
+        let generation = match self.gens.as_deref() {
+            None => None,
+            Some(g) => Some(*g.get(&key)?),
+        };
         Some(TrackedRef::new(at, generation))
     }
 
@@ -225,10 +231,8 @@ impl ChainBlockMap {
 
     #[cold]
     #[inline(never)]
-    fn clear_gen(&mut self, key: SequenceHash) {
-        if let Some(gens) = &mut self.gens {
-            gens.remove(&key);
-        }
+    fn clear_gen(gens: &mut FxHashMap<SequenceHash, u32>, key: SequenceHash) {
+        gens.remove(&key);
     }
 
     fn val_at(&self, index: usize) -> BlockRef {
@@ -283,12 +287,18 @@ impl ChainBlockMap {
     }
 
     /// Insert or replace; the previous location when the key was present.
+    ///
+    /// On a tracked map, an identical `BlockRef` preserves the key's generation; changing it
+    /// clears the generation so the unversioned entry is skipped rather than unchecked at hop 0.
     #[inline]
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
-        if self.gens.is_some() {
-            self.clear_gen(key);
+        let old = self.insert_slot(key, at);
+        if let Some(gens) = self.gens.as_deref_mut() {
+            if old != Some(at) {
+                Self::clear_gen(gens, key);
+            }
         }
-        self.insert_slot(key, at)
+        old
     }
 
     #[inline]
@@ -338,8 +348,8 @@ impl ChainBlockMap {
     #[inline]
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
         let removed = self.remove_slot(key)?;
-        if self.gens.is_some() {
-            self.clear_gen(key);
+        if let Some(gens) = self.gens.as_deref_mut() {
+            Self::clear_gen(gens, key);
         }
         Some(removed)
     }
@@ -425,12 +435,14 @@ impl ChainBlockMap {
     pub(crate) fn remove_all_tracked(
         &mut self,
         keys: &[SequenceHash],
-        mut on_removed: impl FnMut(TrackedRef),
+        mut on_removed: impl FnMut(BlockRef, u32),
     ) {
+        debug_assert!(self.gens.is_some());
         for &key in keys {
             if let Some(at) = self.remove_slot(key) {
-                let generation = self.gens.as_deref_mut().and_then(|g| g.remove(&key));
-                on_removed(TrackedRef::new(at, generation));
+                if let Some(generation) = self.gens.as_deref_mut().and_then(|g| g.remove(&key)) {
+                    on_removed(at, generation);
+                }
             }
         }
     }
@@ -525,8 +537,9 @@ impl ChainBlockMap {
         keys: impl ExactSizeIterator<Item = SequenceHash>,
         first: BlockRef,
         generation: u32,
-        mut on_moved: impl FnMut(TrackedRef, TrackedRef),
+        mut on_moved: impl FnMut((BlockRef, u32), (BlockRef, u32)),
     ) {
+        debug_assert!(self.gens.is_some());
         for (index, key) in keys.enumerate() {
             let at = BlockRef {
                 run: first.run,
@@ -536,13 +549,10 @@ impl ChainBlockMap {
                 .gens
                 .as_deref_mut()
                 .and_then(|g| g.insert(key, generation));
-            let new = TrackedRef::new(at, Some(generation));
-            if let Some(old) = self
-                .insert_slot(key, at)
-                .map(|o| TrackedRef::new(o, old_gen))
-                .filter(|&o| o != new)
-            {
-                on_moved(old, new);
+            if let (Some(old_at), Some(old_gen)) = (self.insert_slot(key, at), old_gen) {
+                if (old_at, old_gen) != (at, generation) {
+                    on_moved((old_at, old_gen), (at, generation));
+                }
             }
         }
     }
@@ -603,8 +613,13 @@ impl ChainBlockMap {
 
     pub(crate) fn tracked_places(&self) -> impl Iterator<Item = TrackedRef> + '_ {
         let gens = self.gens.as_deref();
-        self.iter()
-            .map(move |(key, at)| TrackedRef::new(at, gens.and_then(|g| g.get(&key).copied())))
+        self.iter().filter_map(move |(key, at)| match gens {
+            None => Some(TrackedRef::new(at, None)),
+            Some(g) => g
+                .get(&key)
+                .copied()
+                .map(|gen_id| TrackedRef::new(at, Some(gen_id))),
+        })
     }
 
     #[cfg(test)]

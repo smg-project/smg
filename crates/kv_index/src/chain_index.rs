@@ -42,15 +42,15 @@
 //! own hashes key its lane map.
 //!
 //! The index assumes one engine hash per worker per (parent, content) position. A second name
-//! for a position the worker holds (a twin) is filed onto that position and counted, not stored
-//! twice: the worker still scores the position, but once the first name is removed the position
-//! goes with it while the second name is still in the lane map, and a store under that name cuts
-//! the run at the parent and goes on after it (`store_in_run`). The reference indexer keeps a
-//! position until its last name goes, so under twins the index holds at most what the reference
-//! holds and never scores a worker above it (the exactness suite's twins test). The normalizer
-//! guarantees one name per position for vLLM, whose hash is the chain hash, so the count stays
-//! zero in the gateway. A lane-map slot carries its key, so a probe is settled in the map with
-//! no read into the index per block.
+//! for a held position (a twin) is filed onto it and counted, not stored twice: once the first
+//! name is removed the position goes while the twin stays in the lane map. A store under that
+//! name cuts the run at the parent (`store_in_run`) while the run stays live at its recorded
+//! generation; once it dies or its id is reused, `is_held` is false, a store fails with
+//! `ParentBlockNotFound`, and removal ignores the new run. The reference indexer keeps a block
+//! until its last name goes, so under twins the index never scores above it (exactness twins
+//! test). For vLLM, the normalizer guarantees one name per position, keeping the count zero in
+//! the gateway. A lane-map slot carries its key, so a probe settles in the map with no index
+//! read per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
@@ -665,8 +665,11 @@ impl ChainIndex {
 
     /// Whether `map` holds the block with engine hash `key`.
     pub fn is_held(&self, map: &ChainBlockMap, key: SequenceHash) -> bool {
-        let _ = self;
-        map.contains_key(key)
+        if !map.is_tracked() {
+            return map.contains_key(key);
+        }
+        map.get_tracked(key)
+            .is_some_and(|tracked| self.resolve(tracked.at, tracked.generation).is_some())
     }
 
     /// `Ok(Some)` when another writer linked a child with this head meanwhile: the caller descends
@@ -1221,7 +1224,10 @@ impl ChainIndex {
                 }
                 match map.get_tracked(hash) {
                     Some(tracked) => Some((hash, tracked)),
-                    None => return Err(ApplyError::ParentBlockNotFound),
+                    None => {
+                        map.remove(hash);
+                        return Err(ApplyError::ParentBlockNotFound);
+                    }
                 }
             }
         };
@@ -1271,6 +1277,23 @@ impl ChainIndex {
         }
     }
 
+    #[inline]
+    fn placement<'b>(
+        &self,
+        placed: &Placed,
+        blocks: &'b [StoredBlock],
+    ) -> (BlockRef, &'b [StoredBlock]) {
+        if placed.conflicts != 0 {
+            self.engine_conflicts
+                .fetch_add(placed.conflicts, Ordering::Relaxed);
+        }
+        let first = BlockRef {
+            run: placed.run,
+            offset: placed.offset,
+        };
+        (first, &blocks[placed.start..placed.start + placed.count])
+    }
+
     /// An unmoved block's new place is on the forwarding chain from its old one; comparing the two
     /// resolved ends races with a split and releases the real holding.
     fn write_placements(
@@ -1289,15 +1312,7 @@ impl ChainIndex {
         }
         let mut moved: Vec<BlockRef> = Vec::new();
         for placed in pending {
-            let first = BlockRef {
-                run: placed.run,
-                offset: placed.offset,
-            };
-            let range = &blocks[placed.start..placed.start + placed.count];
-            if placed.conflicts != 0 {
-                self.engine_conflicts
-                    .fetch_add(placed.conflicts, Ordering::Relaxed);
-            }
+            let (first, range) = self.placement(placed, blocks);
             map.insert_run(
                 range.iter().map(|stored| stored.seq_hash),
                 first,
@@ -1338,20 +1353,16 @@ impl ChainIndex {
         map: &mut ChainBlockMap,
     ) -> bool {
         let mut moved: Vec<BlockRef> = Vec::new();
+        let mut held_cursor = held_runs;
         for (idx, placed) in pending.iter().enumerate() {
-            let first = BlockRef {
-                run: placed.run,
-                offset: placed.offset,
+            let (first, range) = self.placement(placed, blocks);
+            let held = match held_cursor.split_first() {
+                Some((&(at, count), rest)) if at == idx => {
+                    held_cursor = rest;
+                    count
+                }
+                _ => 0,
             };
-            let range = &blocks[placed.start..placed.start + placed.count];
-            if placed.conflicts != 0 {
-                self.engine_conflicts
-                    .fetch_add(placed.conflicts, Ordering::Relaxed);
-            }
-            let held = held_runs
-                .iter()
-                .find(|&&(at, _)| at == idx)
-                .map_or(0, |&(_, count)| count);
             let mut twinned = false;
             map.insert_run_checked(
                 range.iter().map(|stored| stored.seq_hash),
@@ -1373,7 +1384,7 @@ impl ChainIndex {
                 map.track_generations(|run| self.slab.run(run).generation());
                 let tracked_moved = moved
                     .into_iter()
-                    .map(|at| TrackedRef::new(at, Some(self.slab.run(at.run).generation())))
+                    .map(|at| (at, self.slab.run(at.run).generation()))
                     .collect();
                 return self.write_placements_tracked(
                     worker,
@@ -1395,25 +1406,19 @@ impl ChainIndex {
         blocks: &[StoredBlock],
         pending: &[Placed],
         map: &mut ChainBlockMap,
-        mut moved: Vec<TrackedRef>,
+        mut moved: Vec<(BlockRef, u32)>,
     ) -> bool {
         for placed in pending {
-            let first = BlockRef {
-                run: placed.run,
-                offset: placed.offset,
-            };
+            let (first, range) = self.placement(placed, blocks);
             let generation = self.slab.run(placed.run).generation();
-            let range = &blocks[placed.start..placed.start + placed.count];
-            if placed.conflicts != 0 {
-                self.engine_conflicts
-                    .fetch_add(placed.conflicts, Ordering::Relaxed);
-            }
             map.insert_run_tracked(
                 range.iter().map(|stored| stored.seq_hash),
                 first,
                 generation,
                 |old, new| {
-                    if !self.forwards_to(old, new) {
+                    let from = TrackedRef::new(old.0, Some(old.1));
+                    let to = TrackedRef::new(new.0, Some(new.1));
+                    if !self.forwards_to(from, to) {
                         moved.push(old);
                     }
                 },
@@ -1935,8 +1940,8 @@ impl ChainIndex {
     #[cold]
     #[inline(never)]
     fn apply_removed_tracked(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        let mut refs: Vec<TrackedRef> = Vec::with_capacity(hashes.len());
-        map.remove_all_tracked(hashes, |entry| refs.push(entry));
+        let mut refs: Vec<(BlockRef, u32)> = Vec::with_capacity(hashes.len());
+        map.remove_all_tracked(hashes, |at, generation| refs.push((at, generation)));
         if self.apply_removals_tracked(worker, refs) {
             self.apply_cleared(worker, map);
         }
@@ -1944,27 +1949,27 @@ impl ChainIndex {
 
     #[cold]
     #[inline(never)]
-    fn apply_removals_tracked(&self, worker: u32, mut refs: Vec<TrackedRef>) -> bool {
-        refs.sort_unstable_by_key(|entry| (entry.at.run, entry.generation));
+    fn apply_removals_tracked(&self, worker: u32, mut refs: Vec<(BlockRef, u32)>) -> bool {
+        refs.sort_unstable_by_key(|&(at, generation)| std::cmp::Reverse((at.run, generation)));
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
         let mut work: Vec<Removal> = Vec::new();
         let mut freed = FreedRuns::Empty;
         let mut forgot = false;
         let mut rest = refs.as_slice();
-        while let Some((first, tail)) = rest.split_first() {
-            let key = (first.at.run, first.generation);
+        while let Some((&(first, generation), tail)) = rest.split_first() {
+            let key = (first.run, generation);
             let count = tail
                 .iter()
-                .take_while(|entry| (entry.at.run, entry.generation) == key)
+                .take_while(|&&(at, gen_id)| (at.run, gen_id) == key)
                 .count();
             let (same, next) = tail.split_at(count);
             offsets.clear();
-            offsets.push(first.at.offset);
-            offsets.extend(same.iter().map(|entry| entry.at.offset));
+            offsets.push(first.offset);
+            offsets.extend(same.iter().map(|&(at, _)| at.offset));
             forgot |= self.remove_from_run(
                 worker,
-                first.at.run,
-                first.generation,
+                first.run,
+                Some(generation),
                 &mut offsets,
                 &mut work,
                 &mut freed,

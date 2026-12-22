@@ -4509,7 +4509,7 @@ fn removing_and_moving_surviving_twin_hash_does_not_evict_recycled_run() {
 }
 
 #[test]
-fn tracked_removals_group_by_run_forward_splits_and_propagate_cap_clear() {
+fn tracked_removals_group_by_run_and_forward_splits() {
     let index = ChainIndex::with_max_workers(8);
     let v = index.intern_worker("v").expect("v");
     let w = index.intern_worker("w").expect("w");
@@ -4559,7 +4559,10 @@ fn tracked_removals_group_by_run_forward_splits_and_propagate_cap_clear() {
     index.apply_removed(v, &[shared_blocks[1].seq_hash], &mut mv);
     index.apply_removed(w, &[shared_blocks[2].seq_hash], &mut mw);
     assert_eq!(scores(&index, &shared), vec![(v, 1), (w, 2)]);
+}
 
+#[test]
+fn tracked_removals_propagate_cap_clear_on_direct_split() {
     for forget_both in [false, true] {
         let capped = ChainIndex::with_max_workers(8);
         let worker = capped.intern_worker("w").expect("w");
@@ -4595,7 +4598,10 @@ fn tracked_removals_group_by_run_forward_splits_and_propagate_cap_clear() {
         assert!(!map.is_tracked());
         assert_eq!(capped.worker_block_count(worker), 0);
     }
+}
 
+#[test]
+fn tracked_removals_propagate_cap_clear_on_forwarded_split() {
     let capped_fwd = ChainIndex::with_max_workers(8);
     let vf = capped_fwd.intern_worker("vf").expect("vf");
     let wf = capped_fwd.intern_worker("wf").expect("wf");
@@ -4627,7 +4633,10 @@ fn tracked_removals_group_by_run_forward_splits_and_propagate_cap_clear() {
     capped_fwd.apply_removed(wf, &[bf[3].seq_hash], &mut mwf);
     assert!(mwf.is_empty());
     assert_eq!(capped_fwd.worker_block_count(wf), 0);
+}
 
+#[test]
+fn tracked_move_removal_propagates_cap_clear() {
     let capped_move = ChainIndex::with_max_workers(8);
     let wm = capped_move.intern_worker("wm").expect("wm");
     let mut mwm = ChainBlockMap::default();
@@ -4672,6 +4681,89 @@ fn tracked_removals_group_by_run_forward_splits_and_propagate_cap_clear() {
         Err(ApplyError::ArenaCapReached { placed: 0 })
     ));
     assert!(mwm.is_empty());
+}
+
+#[test]
+fn tracked_forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let chain_a: Vec<ContentHash> = (0..4).map(|p| content(120, p)).collect();
+    let chain_b: Vec<ContentHash> = (0..4).map(|p| content(121, p)).collect();
+    let blocks_a = blocks_of(&chain_a);
+    let blocks_b = blocks_of(&chain_b);
+    let mut reference = ReferenceIndexer::new();
+
+    index
+        .apply_stored(w, &blocks_a, None, &mut map)
+        .expect("store a");
+    reference
+        .apply_stored(w, &blocks_a, None)
+        .expect("ref store a");
+    index
+        .apply_stored(w, &blocks_b, None, &mut map)
+        .expect("store b");
+    reference
+        .apply_stored(w, &blocks_b, None)
+        .expect("ref store b");
+    map.track_generations(|run| index.slab.run(run).generation());
+    assert!(map.is_tracked());
+
+    index.apply_removed(w, &[blocks_b[1].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks_b[1].seq_hash]);
+    assert_eq!(index.stats().runs_free, 0);
+
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let batch = [
+        blocks_a[1].seq_hash,
+        blocks_b[2].seq_hash,
+        blocks_b[3].seq_hash,
+    ];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert_eq!(index.worker_block_count(w), 4);
+    assert_eq!(map.len(), 4);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
+    assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
+}
+
+#[test]
+fn tracked_removing_deep_segmented_chain_in_one_batch_avoids_deep_recursion() {
+    let depth = 2_000usize;
+    let lengths = vec![1usize; depth];
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let words_before = words_in_use(&index);
+    let mut map = ChainBlockMap::default();
+    let (_, blocks) = build_segmented_chain(&index, w, &mut map, 122, &lengths);
+    map.track_generations(|run| index.slab.run(run).generation());
+    assert!(map.is_tracked());
+    let stats_before = index.stats();
+    assert_eq!(stats_before.runs_live, depth);
+    let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
+
+    let (index, map) = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            index.apply_removed(w, &all, &mut map);
+            (index, map)
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert!(map.is_empty());
+    let stats_after = index.stats();
+    assert_eq!(stats_after.runs_live, 0);
+    assert_eq!(stats_after.runs_died, stats_before.runs_died + depth);
+    assert_eq!(stats_after.runs_free, stats_before.runs_free + depth);
+    assert_eq!(words_in_use(&index), words_before);
+    assert!(index.debug_blocks().is_empty());
 }
 
 #[test]
@@ -4763,60 +4855,10 @@ fn non_twin_re_stores_stay_untracked_and_multi_placed_twin_upgrades_cleanly() {
             .offset,
         3
     );
+}
 
-    let old_child_run = mw.get(child_b[0].seq_hash).expect("child").run;
-    let stale_key = SequenceHash(0x8099);
-    mw.insert(
-        stale_key,
-        BlockRef {
-            run: old_child_run,
-            offset: 0,
-        },
-    );
-    assert_eq!(
-        mw.get_tracked(stale_key).expect("plain insert").generation,
-        None
-    );
-    assert_eq!(mw.tracked_gen_count(), mw.len() - 1);
-    mw.insert_tracked(
-        stale_key,
-        BlockRef {
-            run: old_child_run,
-            offset: 0,
-        },
-        7,
-    );
-    assert_eq!(
-        mw.get_tracked(stale_key)
-            .expect("tracked insert")
-            .generation,
-        Some(7)
-    );
-    assert_eq!(mw.tracked_gen_count(), mw.len());
-    mw.insert(
-        stale_key,
-        BlockRef {
-            run: old_child_run,
-            offset: 1,
-        },
-    );
-    assert_eq!(
-        mw.get_tracked(stale_key)
-            .expect("plain insert clears gen")
-            .generation,
-        None
-    );
-    mw.insert_tracked(
-        stale_key,
-        BlockRef {
-            run: old_child_run,
-            offset: 0,
-        },
-        9,
-    );
-    assert!(mw.remove(stale_key).is_some());
-    assert_eq!(mw.tracked_gen_count(), mw.len());
-
+#[test]
+fn tracked_parent_resolve_records_recycled_suffix_generation() {
     let idx2 = ChainIndex::with_max_workers(8);
     let a = idx2.intern_worker("a").expect("a");
     let b = idx2.intern_worker("b").expect("b");
@@ -4872,7 +4914,10 @@ fn non_twin_re_stores_stay_untracked_and_multi_placed_twin_upgrades_cleanly() {
         ma.get_tracked(p_blocks[2].seq_hash),
         Some(TrackedRef::new(suffix_ref.0, Some(2)))
     );
+}
 
+#[test]
+fn apply_cleared_resets_tracking_and_preserves_recycled_run_for_other_worker() {
     let idx3 = ChainIndex::with_max_workers(8);
     let w3 = idx3.intern_worker("w3").expect("w3");
     let v3 = idx3.intern_worker("v3").expect("v3");
@@ -4929,7 +4974,10 @@ fn non_twin_re_stores_stay_untracked_and_multi_placed_twin_upgrades_cleanly() {
     assert!(!m3.is_tracked());
     assert_eq!(idx3.worker_block_count(w3), 0);
     assert_eq!(scores(&idx3, &[sy]), vec![(v3, 1)]);
+}
 
+#[test]
+fn moving_hash_onto_already_held_block_enables_tracking() {
     let idx4 = ChainIndex::with_max_workers(8);
     let w4 = idx4.intern_worker("w4").expect("w4");
     let mut m4 = ChainBlockMap::default();
@@ -4968,7 +5016,10 @@ fn non_twin_re_stores_stay_untracked_and_multi_placed_twin_upgrades_cleanly() {
         &mut m4,
     );
     assert!(matches!(err, Err(ApplyError::ParentBlockNotFound)));
+}
 
+#[test]
+fn twin_on_held_prefix_via_store_in_run_enables_tracking() {
     let idx5 = ChainIndex::with_max_workers(8);
     let v5 = idx5.intern_worker("v5").expect("v5");
     let w5 = idx5.intern_worker("w5").expect("w5");
@@ -4993,4 +5044,263 @@ fn non_twin_re_stores_stay_untracked_and_multi_placed_twin_upgrades_cleanly() {
     )
     .expect("twin on held prefix plus new block via store_in_run");
     assert!(mw5.is_tracked());
+}
+
+#[test]
+fn is_held_rejects_stale_twin_after_run_freed_or_recycled_and_accepts_forwarded_live_run() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("v");
+    let w = index.intern_worker("w").expect("w");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let chain: Vec<ContentHash> = (0..3).map(|p| content(123, p)).collect();
+    let blocks = blocks_of(&chain);
+    let h_twin = SequenceHash(0x8501);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: h_twin,
+                content_hash: chain[0],
+            }],
+            None,
+            &mut mw,
+        )
+        .expect("twin");
+    assert!(mw.is_tracked());
+    assert!(index.is_held(&mw, blocks[2].seq_hash));
+    assert!(!index.is_held(&mw, SequenceHash(0x8599)));
+
+    index.apply_removed(v, &[blocks[1].seq_hash], &mut mv);
+    assert!(index.is_held(&mw, blocks[2].seq_hash));
+
+    let single = content(124, 0);
+    let h1 = SequenceHash(0x8511);
+    let h2 = SequenceHash(0x8512);
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: h1,
+                content_hash: single,
+            }],
+            None,
+            &mut mw,
+        )
+        .expect("h1");
+    let run_id = mw.get(h1).expect("h1").run;
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: h2,
+                content_hash: single,
+            }],
+            None,
+            &mut mw,
+        )
+        .expect("h2");
+    assert!(index.is_held(&mw, h2));
+
+    index.apply_removed(w, &[h1], &mut mw);
+    assert!(!index.is_held(&mw, h2));
+
+    let hy = SequenceHash(0x8513);
+    index
+        .apply_stored(
+            v,
+            &[StoredBlock {
+                seq_hash: hy,
+                content_hash: content(125, 0),
+            }],
+            None,
+            &mut mv,
+        )
+        .expect("v recycle");
+    assert_eq!(mv.get(hy).expect("hy").run, run_id);
+    assert!(!index.is_held(&mw, h2));
+}
+
+#[test]
+fn public_insert_preserves_generation_on_identical_ref_and_unversioned_entries_never_act_as_wildcards(
+) {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+
+    let x = content(126, 0);
+    let y = content(127, 0);
+    let z = content(128, 0);
+    let u = content(129, 0);
+    let h1 = SequenceHash(0x8601);
+    let h2 = SequenceHash(0x8602);
+    let hy = SequenceHash(0x8603);
+    let hz = SequenceHash(0x8604);
+    let unv = SequenceHash(0x8605);
+
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: h1,
+                content_hash: x,
+            }],
+            None,
+            &mut map,
+        )
+        .expect("h1");
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: h2,
+                content_hash: x,
+            }],
+            None,
+            &mut map,
+        )
+        .expect("h2");
+    let h2_ref = map.get(h2).expect("h2 ref");
+    let h2_gen = map.get_tracked(h2).expect("h2 tracked").generation;
+    assert!(h2_gen.is_some());
+    assert_eq!(map.insert(h2, h2_ref), Some(h2_ref));
+    assert_eq!(map.get_tracked(h2), Some(TrackedRef::new(h2_ref, h2_gen)));
+    assert_eq!(map.tracked_gen_count(), map.len());
+
+    index.apply_removed(w, &[h1], &mut map);
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: hy,
+                content_hash: y,
+            }],
+            None,
+            &mut map,
+        )
+        .expect("recycle for y");
+    let recycled = map.get(hy).expect("hy ref");
+    assert_eq!(recycled.run, h2_ref.run);
+
+    index.apply_removed(w, &[h2], &mut map);
+    assert_eq!(scores(&index, &[y]), vec![(w, 1)]);
+    assert_eq!(index.worker_block_count(w), 1);
+
+    map.insert(unv, recycled);
+    assert_eq!(map.get_tracked(unv), None);
+    assert_eq!(map.tracked_gen_count(), map.len() - 1);
+    assert!(!index.is_held(&map, unv));
+    let err = index.apply_stored(
+        w,
+        &[StoredBlock {
+            seq_hash: hz,
+            content_hash: z,
+        }],
+        Some(unv),
+        &mut map,
+    );
+    assert!(matches!(err, Err(ApplyError::ParentBlockNotFound)));
+    assert!(!map.contains_key(unv));
+    assert_eq!(scores(&index, &[y]), vec![(w, 1)]);
+
+    map.insert_tracked(unv, recycled, 7);
+    assert_eq!(
+        map.get_tracked(unv),
+        Some(TrackedRef::new(recycled, Some(7)))
+    );
+    let moved_ref = BlockRef {
+        run: recycled.run,
+        offset: 1,
+    };
+    assert_eq!(map.insert(unv, moved_ref), Some(recycled));
+    assert_eq!(map.get_tracked(unv), None);
+    assert_eq!(map.tracked_gen_count(), map.len() - 1);
+
+    map.insert(unv, recycled);
+    index.apply_removed(w, &[unv], &mut map);
+    assert!(!map.contains_key(unv));
+    assert_eq!(scores(&index, &[y]), vec![(w, 1)]);
+
+    map.insert(unv, recycled);
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: unv,
+                content_hash: u,
+            }],
+            None,
+            &mut map,
+        )
+        .expect("overwrite unversioned entry without evicting recycled run");
+    assert_eq!(scores(&index, &[y]), vec![(w, 1)]);
+    assert_eq!(scores(&index, &[u]), vec![(w, 1)]);
+    assert!(map.get_tracked(unv).is_some());
+
+    assert!(map.remove(unv).is_some());
+    assert_eq!(map.tracked_gen_count(), map.len());
+
+    let hy_ref = map.remove(hy).expect("remove hy directly");
+    map.insert(unv, hy_ref);
+    index.apply_cleared(w, &mut map);
+    assert!(map.is_empty());
+    assert!(!map.is_tracked());
+    assert_eq!(scores(&index, &[y]), vec![(w, 1)]);
+}
+
+#[test]
+fn write_held_placements_advances_cursor_across_segmented_held_runs() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let (chain, blocks) = build_segmented_chain(&index, w, &mut map, 130, &[2, 2, 2]);
+    assert!(!map.is_tracked());
+
+    let mut re_store = blocks.clone();
+    re_store[5] = StoredBlock {
+        seq_hash: SequenceHash(0x8701),
+        content_hash: chain[5],
+    };
+    index
+        .apply_stored(w, &re_store, None, &mut map)
+        .expect("twin on third segmented run");
+    assert!(map.is_tracked());
+    assert_eq!(index.stats().engine_conflicts, 1);
+}
+
+#[test]
+fn write_held_placements_skips_unheld_prefix_before_held_twin_suffix() {
+    let index = ChainIndex::with_max_workers(8);
+    let v = index.intern_worker("v").expect("v");
+    let w = index.intern_worker("w").expect("w");
+    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(131, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(v, &blocks, None, &mut mv).expect("v");
+    index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    index.apply_removed(w, &[blocks[0].seq_hash, blocks[1].seq_hash], &mut mw);
+    assert!(!mw.is_tracked());
+
+    index
+        .apply_stored(w, &blocks, None, &mut mw)
+        .expect("healing unheld prefix before held suffix stays untracked");
+    assert!(!mw.is_tracked());
+
+    index.apply_removed(w, &[blocks[0].seq_hash, blocks[1].seq_hash], &mut mw);
+    let heal_with_twin = [
+        blocks[0],
+        blocks[1],
+        blocks[2],
+        StoredBlock {
+            seq_hash: SequenceHash(0x8702),
+            content_hash: chain[3],
+        },
+    ];
+    index
+        .apply_stored(w, &heal_with_twin, None, &mut mw)
+        .expect("non-held prefix then held suffix with twin");
+    assert!(mw.is_tracked());
+    assert_eq!(index.stats().engine_conflicts, 1);
 }
