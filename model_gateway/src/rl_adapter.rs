@@ -334,8 +334,9 @@ impl RlCacheClear for PolicyCacheClear {
         self.0.has_cache_aware_policy()
     }
 
-    fn may_activate_clear(&self) -> bool {
-        !self.0.keeps_classic_policies()
+    fn may_activate_clear(&self, worker: &RlWorkerInfo) -> bool {
+        self.0
+            .may_activate_cache_aware_for(worker.worker_type, &worker.model_id)
     }
 }
 

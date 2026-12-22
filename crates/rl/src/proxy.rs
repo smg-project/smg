@@ -230,7 +230,7 @@ struct IncrementalCacheClear {
     active: bool,
     seen_ranks: HashSet<usize>,
     seen_urls: HashSet<String>,
-    deferred_urls: Vec<String>,
+    deferred_urls: HashSet<String>,
     tx: Option<mpsc::UnboundedSender<String>>,
     task: Option<tokio::task::JoinHandle<Vec<String>>>,
 }
@@ -242,7 +242,7 @@ impl IncrementalCacheClear {
             active,
             seen_ranks: HashSet::new(),
             seen_urls: HashSet::new(),
-            deferred_urls: Vec::new(),
+            deferred_urls: HashSet::new(),
             tx: None,
             task: None,
         }
@@ -299,8 +299,8 @@ impl IncrementalCacheClear {
     fn record_url(&mut self, url: String) {
         if self.is_active() {
             self.enqueue(url);
-        } else if !self.deferred_urls.contains(&url) {
-            self.deferred_urls.push(url);
+        } else {
+            self.deferred_urls.insert(url);
         }
     }
 
@@ -702,7 +702,7 @@ async fn call_over_engine_connection(
         .and_then(|h| {
             if h.needs_clear() {
                 Some(IncrementalCacheClear::new(Arc::clone(h), true))
-            } else if h.may_activate_clear() {
+            } else if h.may_activate_clear(worker) {
                 Some(IncrementalCacheClear::new(Arc::clone(h), false))
             } else {
                 None

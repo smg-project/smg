@@ -1849,7 +1849,7 @@ async fn mid_call_cache_clear_activation_clears_acknowledged_zmq_ranks() {
             self.active.load(Ordering::SeqCst)
         }
 
-        fn may_activate_clear(&self) -> bool {
+        fn may_activate_clear(&self, _worker: &RlWorkerInfo) -> bool {
             true
         }
     }
@@ -2096,6 +2096,13 @@ async fn mid_call_cache_clear_activation_clears_acknowledged_zmq_ranks() {
                 release_tx
                     .send(Ok(vec![
                         (
+                            Some(0),
+                            Ok(RankReply {
+                                success: true,
+                                message: String::new(),
+                            }),
+                        ),
+                        (
                             None,
                             Ok(RankReply {
                                 success: true,
@@ -2117,4 +2124,67 @@ async fn mid_call_cache_clear_activation_clears_acknowledged_zmq_ranks() {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert!(hook.cleared_sorted().is_empty());
     }
+}
+
+#[tokio::test]
+async fn incremental_cache_clear_deduplicates_and_drains_deferred_urls() {
+    use std::sync::atomic::AtomicBool;
+
+    struct DeferredHook {
+        active: AtomicBool,
+        cleared: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RlCacheClear for DeferredHook {
+        async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) -> Result<(), String> {
+            self.cleared.lock().unwrap().extend(worker_urls);
+            Ok(())
+        }
+
+        fn needs_clear(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
+    }
+
+    let rank_count = 512usize;
+    let hook = Arc::new(DeferredHook {
+        active: AtomicBool::new(false),
+        cleared: Mutex::new(Vec::new()),
+    });
+    let mut pending = IncrementalCacheClear::new(Arc::clone(&hook) as Arc<dyn RlCacheClear>, false);
+    for rank in 0..rank_count {
+        let url = format!("ipc:///tmp/smg-zmq/dp@{rank}");
+        pending.record_url(url.clone());
+        pending.record_url(url);
+    }
+    assert_eq!(pending.deferred_urls.len(), rank_count);
+    assert!(hook.cleared.lock().unwrap().is_empty());
+
+    hook.active.store(true, Ordering::SeqCst);
+    assert!(pending.is_active());
+    assert!(pending.deferred_urls.is_empty());
+    assert_eq!(pending.finish(Vec::new(), false).await, None);
+
+    let mut cleared = hook.cleared.lock().unwrap().clone();
+    cleared.sort();
+    let mut expected: Vec<String> = (0..rank_count)
+        .map(|rank| format!("ipc:///tmp/smg-zmq/dp@{rank}"))
+        .collect();
+    expected.sort();
+    assert_eq!(cleared, expected);
+
+    // Staying inactive discards every deferred URL with zero clears.
+    let inactive_hook = Arc::new(DeferredHook {
+        active: AtomicBool::new(false),
+        cleared: Mutex::new(Vec::new()),
+    });
+    let mut inactive =
+        IncrementalCacheClear::new(Arc::clone(&inactive_hook) as Arc<dyn RlCacheClear>, false);
+    for rank in 0..rank_count {
+        inactive.record_url(format!("ipc:///tmp/smg-zmq/dp@{rank}"));
+    }
+    assert_eq!(inactive.deferred_urls.len(), rank_count);
+    assert_eq!(inactive.finish(Vec::new(), false).await, None);
+    assert!(inactive_hook.cleared.lock().unwrap().is_empty());
 }

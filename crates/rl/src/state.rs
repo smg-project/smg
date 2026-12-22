@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::{config::RlConfig, view::RlWorkerView};
+use crate::{
+    config::RlConfig,
+    view::{RlWorkerInfo, RlWorkerView},
+};
 
 #[async_trait]
 pub trait RlCacheClear: Send + Sync {
@@ -12,8 +15,9 @@ pub trait RlCacheClear: Send + Sync {
         true
     }
 
-    /// Whether `needs_clear` can flip from false to true while a control call is in flight.
-    fn may_activate_clear(&self) -> bool {
+    /// Whether `needs_clear` can flip from false to true for `worker` while a control call is in
+    /// flight.
+    fn may_activate_clear(&self, _worker: &RlWorkerInfo) -> bool {
         false
     }
 }

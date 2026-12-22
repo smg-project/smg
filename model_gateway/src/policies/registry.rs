@@ -834,9 +834,13 @@ impl PolicyRegistry {
         // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
         // is not met by the new spec without its tenant, which would take the cap of `"*"`.
         self.callers.read_spec_too(&spec);
+        if spec.needs().sent_prefixes {
+            self.has_cache_aware.store(true, Ordering::Release);
+        }
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
             self.callers.set_flags(&engine.spec());
+            self.refresh_cache_aware();
             return Err(stale);
         }
         workers.publish_again();
@@ -1121,7 +1125,13 @@ impl PolicyRegistry {
         if policy.hears_request_complete() {
             self.completion_heard.store(true, Ordering::Release);
         }
-        publish();
+        if as_cache_aware(policy.as_ref()).is_some() {
+            let _refresh = self.text_needs_refresh.lock();
+            self.has_cache_aware.store(true, Ordering::Release);
+            publish();
+        } else {
+            publish();
+        }
     }
 
     /// Drops `model_id`'s policy once no worker of this node serves the model, so a later
@@ -1548,7 +1558,47 @@ impl PolicyRegistry {
     }
 
     pub(crate) fn has_cache_aware_policy(&self) -> bool {
-        self.has_cache_aware.load(Ordering::Acquire)
+        if self.has_cache_aware.load(Ordering::Acquire) {
+            return true;
+        }
+        !self.classic
+            && (self.lent_trees.get().is_some()
+                || self
+                    .engine()
+                    .is_some_and(|engine| engine.spec().needs().sent_prefixes))
+    }
+
+    pub(crate) fn may_activate_cache_aware_for(
+        &self,
+        worker_type: WorkerType,
+        model_id: &str,
+    ) -> bool {
+        if !self.classic {
+            return true;
+        }
+        let side_open = match worker_type {
+            WorkerType::Prefill => self
+                .prefill_policy
+                .get()
+                .is_none_or(|p| as_cache_aware(p.as_ref()).is_some()),
+            WorkerType::Decode => self
+                .decode_policy
+                .get()
+                .is_none_or(|p| as_cache_aware(p.as_ref()).is_some()),
+            WorkerType::Encode => self
+                .encode_policy
+                .get()
+                .is_none_or(|p| as_cache_aware(p.as_ref()).is_some()),
+            WorkerType::Regular => false,
+        };
+        side_open
+            || model_id.is_empty()
+            || model_id == UNKNOWN_MODEL_ID
+            || self
+                .model_policies
+                .get(model_id)
+                .is_none_or(|p| as_cache_aware(p.as_ref()).is_some())
+            || self.has_cache_aware_policy()
     }
 
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
@@ -3630,6 +3680,42 @@ mod tests {
         let ca_spec = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
         ca_engine.set_engine(Box::leak(Box::new(InProcess::new(ca_spec))));
         assert!(ca_engine.has_cache_aware_policy());
+    }
+
+    #[test]
+    fn has_cache_aware_policy_sees_applied_grand_central_spec_and_trees_before_refresh() {
+        let mut rr_doc = PolicySpec::preset("round_robin").expect("round_robin preset");
+        rr_doc.generation = 1;
+        let rr_spec = AppliedSpec::validate(&rr_doc).expect("valid round_robin spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(rr_spec)));
+        let reg = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        reg.set_engine(engine);
+        assert!(!reg.has_cache_aware_policy());
+
+        let mut ca_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        ca_doc.generation = 2;
+        let ca_spec = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
+        engine.apply(ca_spec).expect("apply cache_aware spec");
+        assert!(
+            reg.has_cache_aware_policy(),
+            "eligibility must see applied cache_aware spec before read_spec_again runs"
+        );
+
+        let reg_trees = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let workers = WorkerRegistry::new();
+        let cell = reg_trees.lent_cell();
+        let ca_spec2 = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
+        let _ = LentTrees::under(&cell, ca_doc, true, ca_spec2.block_size(), &workers);
+        assert!(
+            reg_trees.has_cache_aware_policy(),
+            "eligibility must see installed lent_trees before refresh_cache_aware runs"
+        );
     }
 
     #[tokio::test]
