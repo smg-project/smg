@@ -600,7 +600,54 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     }
 }
 
-pub(crate) fn clear_unreachable_on_contact_if(
+/// Record contact and lift `Unreachable` only while `worker` is both the live transport and
+/// accepted by the caller's handle fence.
+pub(crate) fn on_contact_if(
+    worker: &Arc<dyn Worker>,
+    mut gate_contact: impl FnMut(&mut dyn FnMut()) -> bool,
+    still_active: impl FnOnce() -> bool,
+) -> bool {
+    let state = worker.runtime_state();
+    let accepted = match state.as_deref() {
+        Some(rt) => {
+            let mut noted = false;
+            let mut note = || {
+                noted = with_live_worker(rt, worker, false, |_| {
+                    rt.note_contact();
+                });
+            };
+            gate_contact(&mut note) && noted
+        }
+        None => {
+            let mut note = || {};
+            gate_contact(&mut note)
+        }
+    };
+    if !accepted {
+        return false;
+    }
+    match state.as_deref() {
+        Some(rt) => {
+            if !rt.unreachable_or_provisional() {
+                return true;
+            }
+            let mut active = false;
+            with_live_worker(rt, worker, true, |target| {
+                active = true;
+                clear_unreachable_on_contact_if(target, Some(rt), || {
+                    active = !is_superseded(worker) && is_live_worker(rt, worker) && still_active();
+                    active
+                });
+            }) && active
+        }
+        None => {
+            clear_unreachable_on_contact_if(worker, None, still_active);
+            true
+        }
+    }
+}
+
+fn clear_unreachable_on_contact_if(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
     still_active: impl FnOnce() -> bool,
@@ -631,6 +678,13 @@ pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     if let Some(state) = worker.runtime_state() {
         state.note_sibling_contact();
     }
+}
+
+fn is_live_worker(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_none_or(|basic| basic.is_liveness_live(runtime))
 }
 
 fn with_live_worker(
@@ -760,7 +814,11 @@ pub(crate) fn sweep_with(
     sweep_trial(worker, (stall, wedge, stale), DEFAULT_UNREACHABLE_TRIAL);
 }
 
-fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), trial: Duration) {
+pub(crate) fn sweep_trial(
+    worker: &Arc<dyn Worker>,
+    b: (Duration, Duration, Duration),
+    trial: Duration,
+) {
     let (stall, wedge, stale) = b;
     let state = worker.runtime_state();
     let state = state.as_deref();

@@ -289,33 +289,26 @@ struct WorkerSubscription<'a, S: KvEventSink> {
 
 impl<S: KvEventSink> WorkerSubscription<'_, S> {
     fn note_contact_if_not_superseded(&self, worker: &Arc<dyn Worker>) -> bool {
-        let state = worker.runtime_state();
-        let mut note = || {
-            if let Some(state) = &state {
-                state.note_contact();
-            }
-        };
         let registry = self
             .registry
             .and_then(OnceLock::get)
             .and_then(Weak::upgrade);
-        let accepted = match &registry {
-            Some(reg) => reg.if_not_superseded(worker, &mut note),
-            None if liveness::is_superseded(worker) => false,
-            None => {
-                note();
-                true
-            }
-        };
-        if !accepted {
-            return false;
-        }
-        liveness::clear_unreachable_on_contact_if(worker, state.as_deref(), || {
-            registry
-                .as_ref()
-                .is_none_or(|reg| !reg.is_superseded_handle(worker))
-        });
-        true
+        liveness::on_contact_if(
+            worker,
+            |note| match &registry {
+                Some(reg) => reg.if_not_superseded(worker, note),
+                None if liveness::is_superseded(worker) => false,
+                None => {
+                    note();
+                    true
+                }
+            },
+            || {
+                registry
+                    .as_ref()
+                    .is_none_or(|reg| !reg.is_superseded_handle(worker))
+            },
+        )
     }
 }
 

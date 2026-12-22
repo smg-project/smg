@@ -1405,13 +1405,23 @@ impl<G: Generation> WorkerMonitor<G> {
             .unwrap_or(received_at);
         let url = worker.url();
         let runtime = worker.runtime_state();
-        if !self.worker_registry.if_not_superseded(worker, || {
-            #[cfg(test)]
-            self.pause_before_load_mark(worker);
-            if let Some(state) = &runtime {
-                state.note_load_record();
-            }
-        }) {
+        let activity = worker.engine_activity();
+        let marked = {
+            let _liveness = runtime.as_deref().map(WorkerRuntime::liveness_lock);
+            let same_activity = match (&runtime, &activity) {
+                (Some(state), Some(activity)) => Arc::ptr_eq(activity, &state.engine_activity()),
+                _ => true,
+            };
+            same_activity
+                && self.worker_registry.if_not_superseded(worker, || {
+                    #[cfg(test)]
+                    self.pause_before_load_mark(worker);
+                    if let Some(state) = &runtime {
+                        state.note_load_record();
+                    }
+                })
+        };
+        if !marked {
             return;
         }
         if let Some(state) = &runtime {

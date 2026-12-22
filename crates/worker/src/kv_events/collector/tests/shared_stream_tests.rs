@@ -5527,6 +5527,7 @@ async fn waiting_on_other_draining_slot_preserves_events_pushed_loads_reset() {
         &rt0,
         &rank0_grpc.runtime_state().expect("rank0 grpc runtime")
     ));
+    rt0.note_load_record();
 
     let mut stop0 = Box::pin(collector.on_worker_added_without_stream(&rank0_grpc));
     poll_fn(|cx| {
@@ -5554,6 +5555,10 @@ async fn waiting_on_other_draining_slot_preserves_events_pushed_loads_reset() {
         .await
         .key_of(&url0)
         .is_none());
+    assert!(
+        rt0.pushes_load_records(),
+        "pushed_loads must stay armed before rank0 ZMQ draining slot lifts"
+    );
 
     let _ = loads_release_tx.send(());
     tokio::time::timeout(Duration::from_secs(5), &mut stop0)
@@ -5685,6 +5690,7 @@ async fn retry_waiting_on_events_keeps_fresh_wedged_veto_when_loads_lifts_first(
         let rank = engine.rank_worker(base, 1, 4);
         registry.register_or_replace(Arc::clone(&rank));
         assert!(Arc::ptr_eq(&rt, &rank.runtime_state().expect("runtime")));
+        rt.note_load_record();
 
         {
             let mut stop_loads = Box::pin(collector.on_worker_added_without_stream(&rank));
@@ -5732,6 +5738,10 @@ async fn retry_waiting_on_events_keeps_fresh_wedged_veto_when_loads_lifts_first(
         );
         assert_eq!(rank.stall_reason(), Some(StallReason::Wedged));
         assert!(rt.engine_stalled());
+        assert!(
+            rt.pushes_load_records(),
+            "pushed_loads must stay armed before Loads draining slot lifts"
+        );
 
         let _ = loads_release_tx.send(());
         wait_until(

@@ -1393,6 +1393,15 @@ impl BasicWorker {
         view
     }
 
+    pub(crate) fn is_liveness_live(&self, rt: &WorkerRuntime) -> bool {
+        match rt.liveness_guard.load().as_deref() {
+            Some(g) => {
+                !g.retired.load(Ordering::Acquire) && self.engine_connection.slot_ptr_eq(&g.slot)
+            }
+            None => !self.liveness_retired.load(Ordering::Acquire),
+        }
+    }
+
     pub(crate) fn with_liveness_target(
         &self,
         rt: &WorkerRuntime,

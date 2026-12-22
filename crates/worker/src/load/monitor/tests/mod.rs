@@ -3125,6 +3125,130 @@ async fn a_superseded_workers_record_does_not_mark_its_successors_shared_runtime
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_load_paused_before_mark_does_not_undo_incompatible_replace_reset() {
+    use std::sync::mpsc as sync_mpsc;
+
+    use tokio::sync::oneshot;
+
+    let (registry, monitor) = build_monitor();
+    let build = |url: &str, mode: ConnectionMode| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(mode)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+
+    // Case 1: in-flight load paused at pause_before_load_mark while registry.replace runs directly.
+    let old = build("grpc://w-incompat-pause:9000", ConnectionMode::Zmq);
+    let old_id = registry.register(Arc::clone(&old)).expect("register old");
+    let next = build("grpc://w-incompat-pause:9000", ConnectionMode::Grpc);
+    let rt = old.runtime_state().expect("old runtime");
+    let next_activity = next.engine_activity().expect("next activity");
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    *monitor.before_load_mark.lock() = Some((Arc::as_ptr(&old).addr(), entered_tx, release_rx));
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let load_thread = std::thread::spawn({
+        let monitor = Arc::clone(&monitor);
+        let old = Arc::clone(&old);
+        move || {
+            let _enter = rt_handle.enter();
+            monitor.apply_pushed_load(&old, 0, &pushed(1), Instant::now());
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("in-flight load reached pause_before_load_mark")
+        .expect("entered channel");
+
+    let replace_thread = std::thread::spawn({
+        let registry = Arc::clone(&registry);
+        let old_id = old_id.clone();
+        let next = Arc::clone(&next);
+        move || {
+            assert!(
+                registry.replace(&old_id, next),
+                "incompatible registry.replace must succeed"
+            );
+        }
+    });
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while Instant::now() < deadline && !Arc::ptr_eq(&next_activity, &rt.engine_activity()) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = release_tx.send(());
+    load_thread.join().expect("load thread");
+    replace_thread.join().expect("replace thread");
+
+    assert!(Arc::ptr_eq(
+        &rt,
+        &next.runtime_state().expect("next runtime")
+    ));
+    assert!(
+        !rt.pushes_load_records(),
+        "in-flight load paused before mark must not undo incompatible replace reset"
+    );
+    next.set_stall(Some(StallReason::Unreachable));
+    rt.set_last_contact_for_test(0);
+    rt.set_unreachable_since_for_test(0);
+    std::thread::sleep(Duration::from_millis(5));
+    let stale = Duration::from_millis(1);
+    let trial = Duration::from_millis(1);
+    liveness::sweep_trial(
+        &next,
+        (Duration::from_secs(60), Duration::from_secs(60), stale),
+        trial,
+    );
+    assert_eq!(
+        next.stall_reason(),
+        None,
+        "cleared pushed_loads must allow silent successor recovery trial"
+    );
+
+    // Case 2: prepare() already reset the runtime and replaced engine_activity before workers.insert.
+    let old2 = build("grpc://w-incompat-after-prepare:9000", ConnectionMode::Zmq);
+    registry.register(Arc::clone(&old2)).expect("register old2");
+    let next2 = build("grpc://w-incompat-after-prepare:9000", ConnectionMode::Grpc);
+    let rt2 = old2.runtime_state().expect("old2 runtime");
+    rt2.note_load_record();
+    assert!(next2.inherit_shared_state_from(old2.as_ref()));
+    assert!(!rt2.pushes_load_records());
+
+    monitor.apply_pushed_load(&old2, 0, &pushed(1), Instant::now());
+    assert!(
+        !rt2.pushes_load_records(),
+        "old-engine load after incompatible prepare() must not restore pushed_loads before handle swap"
+    );
+    assert!(
+        monitor.pushed_reports.lock().get(old2.url()).is_none(),
+        "rejected old-engine load must not create a pushed report"
+    );
+    next2.set_stall(Some(StallReason::Unreachable));
+    rt2.set_last_contact_for_test(0);
+    rt2.set_unreachable_since_for_test(0);
+    std::thread::sleep(Duration::from_millis(5));
+    liveness::sweep_trial(
+        &next2,
+        (Duration::from_secs(60), Duration::from_secs(60), stale),
+        trial,
+    );
+    assert_eq!(
+        next2.stall_reason(),
+        None,
+        "silent successor recovery trial must release when old-engine load is rejected"
+    );
+}
+
 #[tokio::test]
 async fn a_record_of_a_worker_that_is_not_ready_is_filed_and_not_published() {
     let (registry, monitor, sink) =
