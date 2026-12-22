@@ -161,7 +161,8 @@ class Workloads(unittest.TestCase):
         draws = measure.split("let draws =", 1)[1].split("let check_list =", 1)[0]
         bare_best = draws.rsplit("||", 2)[1]
         self.assertIn("run.workers >= DRAW_FROM", bare_best)
-        self.assertIn('profile.pick.name() == "best"', bare_best)
+        self.assertIn('matches!(&profile.pick, PickSpec::Name(n) if n == "best")', bare_best)
+        self.assertNotIn("profile.pick.name()", bare_best)
 
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
@@ -399,6 +400,18 @@ class InProcess(unittest.TestCase):
                 '{"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}',
                 (),
                 1,
+            ),
+            (
+                "32",
+                '{"pick":{"best":{"sample":16}}}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                1,
+            ),
+            (
+                "33",
+                '{"pick":{"best":{"sample":16}}}',
+                ("--other-models", "1", "--other-profile", "least_load"),
+                0,
             ),
             ("64", '{"score":["least-load"],"pick":"best"}', (), 1),
             (
