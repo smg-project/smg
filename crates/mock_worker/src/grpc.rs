@@ -264,6 +264,10 @@ async fn serve_on(
         tracing::error!("grpc worker {addr:?} cannot load script: {e}");
         return;
     }
+    if let Err(e) = cfg.check_kv_zmq_ports() {
+        tracing::error!("grpc worker {addr:?} {e}");
+        return;
+    }
     // Bound before the worker joins the fleet and serves, as an engine's bootstrap server is up
     // when its health answers.
     let bootstrap_port = addr
@@ -288,9 +292,7 @@ async fn serve_on(
                 match kv_zmq::bind(&kv).await {
                     Ok(bound) => bound_publishers.push((usize::from(dp_rank), kv, bound)),
                     Err(e) => {
-                        for (_, _, bound) in bound_publishers {
-                            bound.close().await;
-                        }
+                        join_all(bound_publishers.into_iter().map(|(_, _, b)| b.close())).await;
                         tracing::error!("grpc worker {addr:?} {e}");
                         return;
                     }
@@ -426,7 +428,7 @@ async fn serve_on(
     };
     let mut server = pin!(server);
     let sides = async {
-        let publishers = async {
+        let publisher = async {
             if publishers.is_empty() {
                 pending::<()>().await;
             } else {
@@ -439,7 +441,7 @@ async fn serve_on(
                 None => pending().await,
             }
         };
-        tokio::join!(publishers, bootstrap);
+        tokio::join!(publisher, bootstrap);
     };
     tokio::select! {
         () = &mut server => {}
@@ -5232,5 +5234,42 @@ mod tests {
             .await
             .expect("rank 0 replay port released on startup failure");
         drop(collider);
+    }
+
+    #[tokio::test]
+    async fn multi_rank_grpc_worker_fails_startup_when_kv_ports_invalid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let pub_guard = TcpListener::bind("127.0.0.1:0").await.expect("pub port");
+        let pub_base = pub_guard.local_addr().expect("pub addr").port();
+        drop(pub_guard);
+
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            kv_events_zmq_base_port: Some(pub_base),
+            kv_events_zmq_replay_base_port: Some(u16::MAX),
+            ..Config::default()
+        };
+        let worker_name = format!("grpc:{}", addr.port());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("invalid KV port range must fail startup promptly");
+
+        assert!(
+            !script::knows(&worker_name),
+            "invalid KV port config must abort before worker registration"
+        );
+        TcpListener::bind(("127.0.0.1", addr.port()))
+            .await
+            .expect("gRPC port released on invalid KV config");
+        TcpListener::bind(("127.0.0.1", pub_base))
+            .await
+            .expect("rank 0 PUB port never bound on invalid KV config");
     }
 }

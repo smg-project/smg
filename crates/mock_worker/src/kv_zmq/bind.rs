@@ -26,7 +26,7 @@ impl BoundPublisher {
             publisher: "zmq".to_string(),
             endpoint: self.endpoint.clone(),
             replay_endpoint: self.replay_endpoint.clone(),
-            buffer_steps: u32::try_from(cfg.buffer_steps).unwrap_or(u32::MAX),
+            buffer_steps: u32::try_from(cfg.buffer_steps.max(1)).unwrap_or(u32::MAX),
             hwm: 0,
             max_queue_size: 0,
             topic: cfg.topic.clone(),
@@ -53,10 +53,7 @@ pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
     if let Some(target) = cfg.replay_endpoint() {
         let mut router = RouterSocket::new();
         match router.bind(&target).await {
-            Ok(bound) => {
-                replay_endpoint = Some(bound.to_string());
-                replay = Some(router);
-            }
+            Ok(b) => (replay, replay_endpoint) = (Some(router), Some(b.to_string())),
             Err(e) => {
                 let _ = publisher.close().await;
                 return Err(format!("kv-events replay failed to bind {target}: {e}"));
@@ -134,6 +131,12 @@ mod tests {
         assert_eq!(hs.replay_endpoint.as_deref(), first.replay_endpoint());
         assert_eq!(hs.topic, "kv");
         assert_eq!(hs.buffer_steps, 256);
+
+        let zero_cfg = KvZmqConfig {
+            buffer_steps: 0,
+            ..KvZmqConfig::default()
+        };
+        assert_eq!(first.handshake_config(&zero_cfg).buffer_steps, 1);
 
         let no_replay = bind_ephemeral(false).await.expect("pub-only bind");
         parse_loopback_port(no_replay.endpoint());
@@ -254,5 +257,92 @@ mod tests {
             .await
             .expect("pub port released immediately when replay bind fails");
         drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn run_until_shuts_down_and_unbinds_with_active_replay_peer() {
+        use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+
+        use crate::kv_zmq::run_until;
+
+        let pub_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("pub port");
+        let replay_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("replay port");
+        let pub_port = pub_guard.local_addr().expect("pub addr").port();
+        let replay_port = replay_guard.local_addr().expect("replay addr").port();
+        drop((pub_guard, replay_guard));
+
+        let params = EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let engine = Engine::spawn(params);
+        let mut observed = engine.subscribe_published();
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            ..KvZmqConfig::default()
+        };
+        let bound = bind(&cfg).await.expect("bind fixed ports");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stops and joins publisher task"
+        )]
+        let publisher = tokio::spawn(run_until(engine.clone(), cfg, bound, async move {
+            let _ = stop_rx.await;
+        }));
+
+        for i in 0..16u32 {
+            let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
+            engine.submit(NewRequest {
+                request_id: format!("bp-{i}"),
+                prompt_token_ids: (i * 1024..(i + 1) * 1024).collect(),
+                max_new: 1,
+                choice: 0,
+                events: tx,
+            });
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+            observed.next().await.expect("published batch");
+        }
+
+        let mut dealer = DealerSocket::new();
+        dealer
+            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .await
+            .expect("dealer connects");
+        let mut probe = ZmqMessage::from(Vec::new());
+        probe.push_back(u64::MAX.to_be_bytes().to_vec().into());
+        dealer.send(probe).await.expect("probe send");
+        let probe_reply = timeout(Duration::from_secs(2), dealer.recv())
+            .await
+            .expect("probe reply before timeout")
+            .expect("probe reply ok");
+        assert_eq!(probe_reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+
+        let mut req = ZmqMessage::from(Vec::new());
+        req.push_back(0u64.to_be_bytes().to_vec().into());
+        dealer.send(req).await.expect("replay request");
+
+        let _ = stop_tx.send(());
+        timeout(Duration::from_secs(2), publisher)
+            .await
+            .expect("run_until must shut down promptly while replay peer is active")
+            .expect("publisher task ok");
+
+        TcpListener::bind(("127.0.0.1", pub_port))
+            .await
+            .expect("PUB port released immediately after shutdown");
+        TcpListener::bind(("127.0.0.1", replay_port))
+            .await
+            .expect("ROUTER port released immediately after shutdown");
+        drop((dealer, observed, engine));
     }
 }

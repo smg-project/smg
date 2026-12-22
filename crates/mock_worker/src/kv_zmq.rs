@@ -10,10 +10,10 @@
 //!   counting from 0 per publisher;
 //! - the payload is the array-like `EventBatch` `[ts, events, rank]` with
 //!   tagged-map events (`type`);
-//! - optional replay on a ROUTER socket at the next port: a request's last
-//!   frame is the start sequence (8 bytes big-endian); the reply is every
-//!   buffered batch from it, then an END marker with the sequence slot set to
-//!   eight 0xff bytes ((-1) signed); the last `buffer_steps` batches are kept.
+//! - optional replay on a ROUTER socket at `replay_port` (next port in stride-2,
+//!   `replay_base + i` in contiguous layout): a request's last frame is the start
+//!   sequence (8 bytes big-endian); the reply is every buffered batch from it, then
+//!   an END marker with eight 0xff bytes ((-1) signed); `buffer_steps` batches kept.
 //!
 //! vLLM wire (`Wire::Vllm`): events in vLLM's field order with its
 //! `omit_defaults`: a `BlockStored` carries `block_hashes`,
@@ -34,11 +34,11 @@
 //! and nothing else (no medium, group or spec fields), one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
-//! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
-//! of several ZMQ ranks of the process, as SGLang names it under attention
-//! DP, and is nil otherwise (a gRPC worker; a ZMQ rank 0 alone in its
-//! process, also as rank 0 of a group split over processes, which the
-//! process cannot tell from an engine of one rank); the publisher starts
+//! slot (`attn_dp_rank`) names the rank of a multi-rank gRPC worker, a ZMQ rank
+//! past rank 0, or one of several ZMQ ranks of the process, as SGLang names it
+//! under attention DP, and is nil otherwise (a gRPC worker of one rank; a ZMQ
+//! rank 0 alone in its process, also as rank 0 of a group split over processes,
+//! which the process cannot tell from an engine of one rank); the publisher starts
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
@@ -47,7 +47,7 @@ use std::{cmp::Ordering, collections::VecDeque};
 use futures::StreamExt;
 use smg_grpc_client::common_proto as common;
 use zeromq::{
-    prelude::{Socket, SocketRecv, SocketSend},
+    prelude::{SocketRecv, SocketSend},
     PubSocket, RouterSocket, ZmqError, ZmqMessage,
 };
 
@@ -139,7 +139,7 @@ pub async fn run_on(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) {
 pub(crate) async fn run_until(
     engine: Engine,
     cfg: KvZmqConfig,
-    bound: BoundPublisher,
+    mut bound: BoundPublisher,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
     tracing::info!(
@@ -150,15 +150,20 @@ pub(crate) async fn run_until(
         bound.replay_endpoint().unwrap_or("off"),
         cfg.topic
     );
-    run(engine, cfg, bound.publisher, bound.replay, shutdown).await;
+    tokio::select! {
+        biased;
+        () = shutdown => {}
+        () = run(engine, cfg, &mut bound.publisher, &mut bound.replay) => {}
+    }
+    // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
+    bound.close().await;
 }
 
 async fn run(
     engine: Engine,
     cfg: KvZmqConfig,
-    mut publisher: PubSocket,
-    mut replay: Option<RouterSocket>,
-    shutdown: impl std::future::Future<Output = ()>,
+    publisher: &mut PubSocket,
+    replay: &mut Option<RouterSocket>,
 ) {
     let mut events = engine.subscribe_published();
     let mut state = Publisher::new(
@@ -178,11 +183,8 @@ async fn run(
             tracing::warn!("kv-events publish failed: {e}");
         }
     }
-    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         tokio::select! {
-            biased;
-            () = &mut shutdown => break,
             item = events.next() => {
                 let Some(item) = item else { break };
                 if item.generation != generation {
@@ -195,7 +197,7 @@ async fn run(
                     }
                 }
             }
-            request = recv_replay(&mut replay) => {
+            request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
                 let Some(router) = replay.as_mut() else { continue };
                 for reply in state.replay(&request) {
@@ -206,11 +208,6 @@ async fn run(
                 }
             }
         }
-    }
-    // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
-    let _ = publisher.close().await;
-    if let Some(router) = replay {
-        let _ = router.close().await;
     }
 }
 
