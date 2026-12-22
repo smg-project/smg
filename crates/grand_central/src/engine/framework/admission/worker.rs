@@ -835,11 +835,12 @@ impl Since {
         // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
         // Match read_in_flight on expired Weak (no stabilize spin) without dropping worker Arc.
         if self.load.load_panicked.load(SeqCst)
-            && self
-                .load
-                .live_worker
-                .as_ref()
-                .is_some_and(|worker| worker.strong_count() != 0)
+            && observe_liveness(
+                self.load
+                    .live_worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.strong_count() != 0),
+            )
         {
             for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
                 if rule.pool == self.pool
@@ -1212,6 +1213,13 @@ pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn
             );
         });
     }
+}
+
+#[inline(always)]
+fn observe_liveness(live: bool) -> bool {
+    #[cfg(test)]
+    super::tests::load_panics::run_the_liveness_step();
+    live
 }
 
 #[cold]

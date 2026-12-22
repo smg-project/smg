@@ -39,6 +39,30 @@ type WorkerLoadStep = Rc<dyn Fn(&dyn Worker)>;
 
 thread_local! {
     static WORKER_LOAD_STEP: RefCell<Option<WorkerLoadStep>> = const { RefCell::new(None) };
+    static LIVENESS_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+struct LivenessHookGuard;
+
+impl Drop for LivenessHookGuard {
+    fn drop(&mut self) {
+        LIVENESS_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn on_liveness_step(step: impl FnOnce() + 'static) -> LivenessHookGuard {
+    LIVENESS_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    LivenessHookGuard
+}
+
+pub(in crate::engine::framework::admission) fn run_the_liveness_step() {
+    if let Some(step) = LIVENESS_STEP
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        step();
+    }
 }
 
 pub(crate) struct WorkerLoadHookGuard;
@@ -3165,109 +3189,120 @@ fn orphaned_booking_unbook_after_worker_weak_expires_with_latched_panic_terminat
 }
 
 #[test]
-fn crossed_with_latched_panic_does_not_upgrade_or_drop_last_worker_arc() {
+fn crossed_pass_end_liveness_check_does_not_upgrade_or_drop_last_worker_arc() {
     struct UnbookOnWorkerDrop {
         bookings: Arc<super::super::booked::Bookings>,
         key: Key,
-        crosser: Arc<Mutex<Option<thread::ThreadId>>>,
-        dropped_on_crosser: Arc<AtomicBool>,
         unbooked: Arc<AtomicUsize>,
     }
     impl Drop for UnbookOnWorkerDrop {
         fn drop(&mut self) {
-            if self
-                .crosser
-                .lock()
-                .is_some_and(|id| id == thread::current().id())
-            {
-                self.dropped_on_crosser.store(true, SeqCst);
-            }
             self.bookings.unbook(self.key, FIRST);
             self.unbooked.fetch_add(1, SeqCst);
         }
     }
 
-    let dropped_on_crosser = Arc::new(AtomicBool::new(false));
-    for _ in 0..200 {
-        let crosser_id = Arc::new(Mutex::new(None));
-        let unbooked = Arc::new(AtomicUsize::new(0));
-        let on_drop_guard = Arc::new(Mutex::new(None::<UnbookOnWorkerDrop>));
-        let guard_holder = Arc::clone(&on_drop_guard);
-        let on_drop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = &guard_holder;
-        });
-        let worker = panicking_reads_with(
-            ready_worker("http://w0:8000", MODEL),
-            Arc::new(AtomicU8::new(0)),
-            on_drop,
+    let unbooked = Arc::new(AtomicUsize::new(0));
+    let on_drop_guard = Arc::new(Mutex::new(None::<UnbookOnWorkerDrop>));
+    let guard_holder = Arc::clone(&on_drop_guard);
+    let on_drop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = &guard_holder;
+    });
+    let worker = panicking_reads_with(
+        ready_worker("http://w0:8000", MODEL),
+        Arc::new(AtomicU8::new(0)),
+        on_drop,
+    );
+    let rules = vec![
+        LoadLimitRule {
+            index: 0,
+            pool: 0,
+            ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+        },
+        LoadLimitRule {
+            index: 1,
+            pool: 1,
+            ..live(1, 10.0)
+        },
+    ];
+    let (room, _start) = room_with(COUNT_ONLY, rules, Arc::from([Arc::clone(&worker)]), &[]);
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.admitted.record(
+        Key::Lease(1),
+        &room.load_limits,
+        Part::default(),
+        FIRST,
+        &target,
+    ));
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool 0 member must exist");
+    assert!(member.load.live_worker.is_some());
+    assert_eq!(member.load.on.read().0, 1);
+    member.load.load_panicked.store(true, SeqCst);
+
+    let bookings = room.admitted.shared_bookings();
+    *on_drop_guard.lock() = Some(UnbookOnWorkerDrop {
+        bookings,
+        key: Key::Lease(1),
+        unbooked: Arc::clone(&unbooked),
+    });
+    drop(on_drop_guard);
+    drop(room);
+    assert_eq!(Arc::strong_count(&worker), 1);
+    assert_eq!(
+        unbooked.load(SeqCst),
+        0,
+        "the unbook must wait for the worker to drop"
+    );
+
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let strong_during_check = Arc::new(AtomicUsize::new(0));
+    let unbooked_right_after_drop = Arc::new(AtomicUsize::new(0));
+    let hook_ran_bg = Arc::clone(&hook_ran);
+    let strong_bg = Arc::clone(&strong_during_check);
+    let unbooked_bg = Arc::clone(&unbooked);
+    let unbooked_after_bg = Arc::clone(&unbooked_right_after_drop);
+    let _liveness_hook = on_liveness_step(move || {
+        hook_ran_bg.store(true, SeqCst);
+        strong_bg.store(Arc::strong_count(&worker), SeqCst);
+        assert_eq!(
+            unbooked_bg.load(SeqCst),
+            0,
+            "the unbook must wait for the worker to drop"
         );
-        let rules = vec![
-            LoadLimitRule {
-                index: 0,
-                pool: 0,
-                ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
-            },
-            LoadLimitRule {
-                index: 1,
-                pool: 1,
-                ..live(1, 10.0)
-            },
-        ];
-        let (room, _start) = room_with(COUNT_ONLY, rules, Arc::from([Arc::clone(&worker)]), &[]);
-        let target = Target {
-            id: room.ids[0],
-            ..Target::default()
-        };
-        assert!(room.admitted.record(
-            Key::Lease(1),
-            &room.load_limits,
-            Part::default(),
-            FIRST,
-            &target,
-        ));
-        let member = room
-            .admitted
-            .member_of(&room.load_limits, 0, (room.ids[0], 0))
-            .expect("pool 0 member must exist");
-        assert!(member.load.live_worker.is_some());
-        member.load.load_panicked.store(true, SeqCst);
-
-        let bookings = room.admitted.shared_bookings();
-        *on_drop_guard.lock() = Some(UnbookOnWorkerDrop {
-            bookings,
-            key: Key::Lease(1),
-            crosser: Arc::clone(&crosser_id),
-            dropped_on_crosser: Arc::clone(&dropped_on_crosser),
-            unbooked: Arc::clone(&unbooked),
-        });
-        drop(on_drop_guard);
-        drop(room);
-        assert_eq!(Arc::strong_count(&worker), 1);
-
-        let entered = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let entered_bg = Arc::clone(&entered);
-        let stop_bg = Arc::clone(&stop);
-        let crosser_bg = Arc::clone(&crosser_id);
-        let member_bg = Arc::clone(&member);
-        let handle = thread::spawn(move || {
-            *crosser_bg.lock() = Some(thread::current().id());
-            while !stop_bg.load(SeqCst) {
-                let _ = member_bg.crossed();
-                entered_bg.store(true, SeqCst);
-            }
-        });
-
-        while !entered.load(SeqCst) {
-            thread::yield_now();
-        }
         drop(worker);
-        stop.store(true, SeqCst);
-        handle.join().expect("crossed worker thread panicked");
-        assert_eq!(unbooked.load(SeqCst), 1);
-        assert!(
-            !dropped_on_crosser.load(SeqCst),
-            "crossed_with_pending must not temporarily upgrade or drop the last worker Arc"
-        );
-    }
+        unbooked_after_bg.store(unbooked_bg.load(SeqCst), SeqCst);
+    });
+
+    let _ = member.crossed();
+
+    assert!(
+        hook_ran.load(SeqCst),
+        "pass-end liveness check hook must run"
+    );
+    assert_eq!(
+        strong_during_check.load(SeqCst),
+        1,
+        "pass-end liveness check must not temporarily upgrade the worker Weak into an Arc"
+    );
+    assert_eq!(
+        unbooked_right_after_drop.load(SeqCst),
+        1,
+        "dropping the sole owner Arc must immediately drop the worker and unbook rather than deferring drop to a temporary Arc in the pass-end liveness check"
+    );
+    assert_eq!(
+        unbooked.load(SeqCst),
+        1,
+        "worker drop must fire the same-shard unbook"
+    );
+    assert_eq!(
+        member.load.on.read().0,
+        0,
+        "same-shard unbook on worker drop must remove the booking"
+    );
 }
