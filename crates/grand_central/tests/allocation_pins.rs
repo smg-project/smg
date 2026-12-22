@@ -1434,6 +1434,23 @@ mod in_process {
         Box::leak(Box::new(InProcess::new(spec)))
     }
 
+    #[test]
+    fn publishing_with_a_routing_summary_allocates_nothing() {
+        use smg_grand_central::engine::PublishedList;
+        use smg_worker::runtime::PoolRoutingSummary;
+
+        for n in [8, 64, 512] {
+            let workers: Arc<[Arc<dyn Worker>]> = (0..n)
+                .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
+                .collect();
+            let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
+            let (list, calls) =
+                allocations_during(|| PublishedList::with_summary(workers, Some(summary)));
+            assert_eq!(calls, 0, "publishing {n} workers");
+            assert_eq!(list.workers().len(), n);
+        }
+    }
+
     #[cfg(feature = "follower")]
     #[test]
     fn an_answer_allocates_a_box_for_a_count_only_where_it_keeps_nothing_else() {

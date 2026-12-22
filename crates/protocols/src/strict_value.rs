@@ -12,27 +12,87 @@ fn duplicate_field_error<E: Error>(key: &str) -> E {
     Error::custom(format_args!("duplicate field `{key}`"))
 }
 
-/// The entries of an object, each value read by [`StrictValue`]: the read
-/// costs what the plain value read costs.
 #[inline(never)]
-pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
+fn build_small_map(
+    e0: (String, Value),
+    e1: Option<(String, Value)>,
+    e2: Option<(String, Value)>,
+) -> Map<String, Value> {
+    let cap = 1 + usize::from(e1.is_some()) + usize::from(e2.is_some());
+    let mut fields = Map::with_capacity(cap);
+    fields.insert(e0.0, e0.1);
+    if let Some((k, v)) = e1 {
+        fields.insert(k, v);
+    }
+    if let Some((k, v)) = e2 {
+        fields.insert(k, v);
+    }
+    fields
+}
+
+#[cold]
+#[inline(never)]
+fn strict_entries_more<'de, A: MapAccess<'de>>(
     entries: &mut A,
+    staged: [(String, Value); 3],
+    k3: String,
 ) -> Result<Map<String, Value>, A::Error> {
-    let Some(first_key) = entries.next_key::<String>()? else {
-        return Ok(Map::new());
+    if staged.iter().any(|(k, _)| *k == k3) {
+        return Err(duplicate_field_error(&k3));
+    }
+    let v3 = entries.next_value_seed(StrictValue)?;
+    let next = entries.next_key::<String>()?;
+    let mut fields = Map::with_capacity(if next.is_some() { 8 } else { 4 });
+    for (k, v) in staged {
+        fields.insert(k, v);
+    }
+    fields.insert(k3, v3);
+    let mut key = match next {
+        Some(k) => k,
+        None => return Ok(fields),
     };
-    let first_value = entries.next_value_seed(StrictValue)?;
-    let mut fields = Map::new();
-    fields.insert(first_key, first_value);
-    while let Some(key) = entries.next_key::<String>()? {
+    loop {
         let slot = match fields.entry(key) {
             Entry::Occupied(slot) => return Err(duplicate_field_error(slot.key())),
             Entry::Vacant(slot) => slot,
         };
         let value = entries.next_value_seed(StrictValue)?;
         slot.insert(value);
+        match entries.next_key::<String>()? {
+            Some(k) => key = k,
+            None => return Ok(fields),
+        }
     }
-    Ok(fields)
+}
+
+/// The entries of an object, each value read by [`StrictValue`]: the read
+/// costs what the plain value read costs.
+#[inline(never)]
+pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
+    entries: &mut A,
+) -> Result<Map<String, Value>, A::Error> {
+    let Some(k0) = entries.next_key::<String>()? else {
+        return Ok(Map::new());
+    };
+    let v0 = entries.next_value_seed(StrictValue)?;
+    let Some(k1) = entries.next_key::<String>()? else {
+        return Ok(build_small_map((k0, v0), None, None));
+    };
+    if k1 == k0 {
+        return Err(duplicate_field_error(&k1));
+    }
+    let v1 = entries.next_value_seed(StrictValue)?;
+    let Some(k2) = entries.next_key::<String>()? else {
+        return Ok(build_small_map((k0, v0), Some((k1, v1)), None));
+    };
+    if k2 == k0 || k2 == k1 {
+        return Err(duplicate_field_error(&k2));
+    }
+    let v2 = entries.next_value_seed(StrictValue)?;
+    if let Some(k3) = entries.next_key::<String>()? {
+        return strict_entries_more(entries, [(k0, v0), (k1, v1), (k2, v2)], k3);
+    }
+    Ok(build_small_map((k0, v0), Some((k1, v1)), Some((k2, v2))))
 }
 
 #[inline(never)]
@@ -154,7 +214,22 @@ impl<'de> Visitor<'de> for StrictValue {
         const MAX_PREALLOC: usize = 1usize << (4096 / size_of::<Value>()).ilog2();
         let mut values = match elements.size_hint() {
             Some(hint) => Vec::with_capacity(hint.min(MAX_PREALLOC)),
-            None => Vec::new(),
+            None => {
+                let Some(v0) = elements.next_element_seed(StrictValue)? else {
+                    return Ok(Value::Array(Vec::new()));
+                };
+                let Some(v1) = elements.next_element_seed(StrictValue)? else {
+                    return Ok(Value::Array(vec![v0]));
+                };
+                let Some(v2) = elements.next_element_seed(StrictValue)? else {
+                    return Ok(Value::Array(vec![v0, v1]));
+                };
+                let mut v = Vec::with_capacity(4);
+                v.push(v0);
+                v.push(v1);
+                v.push(v2);
+                v
+            }
         };
         while let Some(value) = elements.next_element_seed(StrictValue)? {
             values.push(value);
@@ -296,6 +371,40 @@ mod tests {
                 len.next_power_of_two()
             };
             assert_eq!(items.capacity(), want_cap, "len={len}");
+        }
+    }
+
+    #[test]
+    fn strict_entries_preserves_order_and_refuses_duplicates_across_all_staging_boundaries() {
+        let read_value = |text: &str| {
+            let mut de = serde_json::Deserializer::from_str(text);
+            DeserializeSeed::deserialize(StrictValue, &mut de)
+        };
+        for count in 0usize..=10 {
+            let body: String = (0..count)
+                .map(|i| format!(r#""k\u005f{i}\u00e9":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let json = format!("{{{body}}}");
+            let strict = read_value(&json).expect("unique keys accepted");
+            let plain: Value = serde_json::from_str(&json).expect("valid JSON");
+            assert_eq!(strict.to_string(), plain.to_string(), "count={count}");
+        }
+        for (raw, dup_key) in [
+            (r#"{"a":1,"a":@}"#, "a"),
+            (r#"{"a":1,"b":2,"a":@}"#, "a"),
+            (r#"{"a":1,"b":2,"b":@}"#, "b"),
+            (r#"{"a":1,"b":2,"c":3,"c":@}"#, "c"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"a":@}"#, "a"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"d":@}"#, "d"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"b":@}"#, "b"),
+            (r#"{"k\u00e9":1,"ké":@}"#, "ké"),
+        ] {
+            let err = read_value(raw).unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("duplicate field `{dup_key}`")),
+                "raw={raw} err={err}"
+            );
         }
     }
 }

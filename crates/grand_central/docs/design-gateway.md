@@ -744,15 +744,18 @@ A start refuses a document whose bindings differ on an overload word, and one wh
 A push holds neither refusal: such a document goes in force.
 Where its bindings differ on the shed word the routes steer, and one warning line a push names the first binding that differs.
 The engine still sheds by each binding's own word, so no request is refused against its binding: a binding that sheds loses the routes' re-check of the chosen worker alone.
-The shed word reaches no request today.
-Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
+Under a controller the gateway polls no load and builds a followed worker with no overload threshold.
+Instead it copies the controller's published overload bit onto each followed worker object while the controller session stands, gated for default-judged workers by the pushed document's `overload.enabled` switch (a worker whose registration states its own thresholds keeps its published verdict while `enabled` is false).
+When the session ends, the gateway lowers those copied flags so an outage never leaves stale vetoes stuck.
+It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
+Routes under a controller skip the post-selection dispatch re-check against the raw copied bit because `Decide` and `WatchWorkers` ride separate streams and a binding's load limits can admit a worker whose published default bit is set; selection enforces each binding's overload verdict on both the controller and local fallback.
 
 The controller publishes its own overload verdict for each worker in the worker's health bits, which snapshots and status events carry.
 A missing bit gives no veto.
 The controller publishes a veto at once and lifts it after two consecutive clear readings of that worker in one term and policy generation.
 A poll counts only if at least one polled rank remains after the monitor merges newer pushes.
 On relabel, policy change or takeover the leader withdraws a veto if it cannot dial the worker or no threshold remains.
-A gateway stores the published bit in its worker table and does not act on it yet.
+A gateway stores the published bit in its worker table and propagates it onto each followed worker object while its session stands so local fallback honors steering and shedding.
 
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
 If the gateway refuses a push, its engine keeps the document it ran.
@@ -786,8 +789,8 @@ It polls no worker's load, so `GET /loads` and its alias `GET /get_loads` answer
 Its `/readiness` is not ready before the follower has taken the controller's first list whole.
 From then readiness is the registry's answer, also while the controller is away.
 Under a pushed spec that follows the count of gateways it also waits for its controller's first count ([Under a controller](admission.md#under-a-controller)).
-A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does.
-The task on the registry's events submits the load, from the row's labels or the gateway's own tokenizer path.
+A gRPC worker of the list gets each advertised model's tokenizer as a mesh peer's worker does.
+The task on the registry's events submits each load from the row's labels, the gateway's own paths, or that model's ID.
 The gateway opens no cache-event stream to such a worker: a registration's steps open one, and the list does not.
 Under `cache_aware` the engine then reads only the prefixes this gateway sent it.
 
@@ -810,8 +813,9 @@ A followed HTTP worker is dialed with a client of the gateway's settings, as a w
 For its followed workers the gateway makes a second client cache, of those settings and with no client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`): each object that dials over HTTP takes its client there.
 One thing of that client is not built: the gateway presents no client certificate to a followed worker and gives it no key, since it did not write the list.
 Under `--upstream-http2` a followed worker on a clear-text URL is dialed over HTTP/2 where its record states that it answered HTTP/2.
-The controller's own registration probes for the version where the worker's address states `http://`, and the list tells it (`WorkerRow.http_version`).
-The gateway probes none, and a record that states no HTTP/2 is dialed over HTTP/1.1: a control call's, and one found by an address with no scheme.
+The controller's own registration probes for the version on every clear-text address, and the list tells it (`WorkerRow.http_version`).
+The gateway probes none and dials as the record states.
+A control call's record states no HTTP/2, since `WorkerSpec` carries no version, so it is dialed over HTTP/1.1.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then `Asked::place`).
 It stands in two halves around the wait, because a `PlaceRequest` is not `Send`: the gateway states its request once for each half.

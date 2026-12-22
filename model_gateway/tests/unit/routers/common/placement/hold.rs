@@ -52,14 +52,14 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// Pair spec capping prefill `sent.in_flight` at `limit`, with `size` tickets up to 60 s.
+/// Pair spec capping prefill `candidate.in_flight` at `limit`, with `size` tickets up to 60 s.
 pub(crate) fn in_flight_spec(limit: u32, size: u16) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"p":{{"filter":["healthy","not-overloaded"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"prefill":[{{"limit":{limit},
-                    "metrics":[{{"name":"sent.in_flight"}}]}}]}},
+                    "metrics":[{{"name":"candidate.in_flight"}}]}}]}},
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":{size},"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
