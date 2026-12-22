@@ -2785,6 +2785,7 @@ pub(crate) mod avx2 {
         let scale = _mm256_set1_ps(scale);
         let offset = _mm256_set1_ps(offset);
         let divisor = _mm256_set1_ps(divisor);
+        // Indexed, not zipped: without LTO, `Zip::new` stays an out-of-line call in this kernel.
         let n = chunks.len().min(out.len());
         let chunks = &chunks[..n];
         let out = &mut out[..n];
@@ -4225,8 +4226,8 @@ pub(crate) mod tests {
     fn write_f32_matches_reference_across_lengths_guards_and_mismatched_slices() {
         let norm = PixelNorm {
             scale: 1.0,
-            offset: [0.5 * 255.0; 3],
-            divisor: [0.5 * 255.0; 3],
+            offset: [0.48 * 255.0; 3],
+            divisor: [0.27 * 255.0; 3],
             channel_block: 201,
         };
         let f32s = norm.table_f32().map(|channel| channel.map(f32::to_bits));
@@ -4264,7 +4265,7 @@ pub(crate) mod tests {
 
             #[cfg(target_arch = "x86_64")]
             {
-                let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.5_f32, 0.5_f32);
+                let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.48_f32, 0.27_f32);
                 let got_scalar: Vec<u8> = src
                     .iter()
                     .flat_map(|&b| ((f32::from(b) * scale - offset) / divisor).to_le_bytes())
@@ -4307,7 +4308,7 @@ pub(crate) mod tests {
 
         #[cfg(target_arch = "x86_64")]
         {
-            let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.5_f32, 0.5_f32);
+            let (scale, offset, divisor) = (1.0_f32 / 255.0, 0.48_f32, 0.27_f32);
             for (src_len, dst_len) in [
                 (1_usize, 7_usize),
                 (1, 60),
