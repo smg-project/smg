@@ -3927,5 +3927,27 @@ mod tests {
             dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
             vec![6..6]
         );
+
+        // 42. Tokens a decoder deletes between an insertion's neighbors (`end\u{FFFD}tail`) stay out
+        //     of its render: EOS alone renders `mid+\u{FFFD}`, so its stop keeps `+\u{FFFD}` (0..7).
+        let gap_tok = mid_tail_tok(serde_json::json!([
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "(?<=tail)"}, "content": "X\u{FFFD}"},
+            {"type": "Replace", "pattern": {"String": "end\u{FFFD}tail"}, "content": ""},
+            {"type": "Replace", "pattern": {"String": "mide"}, "content": "Mide"}, // codespell:ignore mide
+            {"type": "Replace", "pattern": {"Regex": "(?<=id)"}, "content": "+\u{FFFD}"}
+        ]));
+        let mut dec = StopSequenceDecoder::new(gap_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 4, 6, 4].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        dec.finish_into(&mut out).unwrap();
+        assert_eq!(out, "mid+\u{FFFD}X\u{FFFD}end\u{FFFD}");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..7]
+        );
     }
 }

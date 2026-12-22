@@ -303,18 +303,34 @@ fn resolve_tags(run: &TrackedRun, judge: &mut InsertionJudge<'_>) -> Option<Vec<
     let mut resolved: Vec<Owner> = Vec::with_capacity(run.events.len());
     for (ordinal, &(left, right)) in run.events.iter().enumerate() {
         let (l, r) = (resolve(left, &resolved)?, resolve(right, &resolved)?);
-        // An unchecked right neighbor holds a stand-in owner from the same buckets, but the
-        // render boundary needs its exact owner.
-        let take_left = judge.relevant(l, r) && {
-            let boundary = exact_owner(right, run, &last, judge, &mut exact)?.0;
-            judge.covers(boundary, last[ordinal], &run.text)
-        };
+        // Unchecked neighbors hold stand-in owners from the same buckets, but the render
+        // boundary needs their exact owners; a checked insertion's decision is exact, so it is
+        // recorded for the insertions that border it.
+        let mut take_left = false;
+        if judge.relevant(l, r) {
+            let exact_left = exact_owner(left, run, &last, judge, &mut exact)?;
+            let exact_right = exact_owner(right, run, &last, judge, &mut exact)?;
+            take_left = exact_left != exact_right
+                && judge.covers(
+                    render_boundary(exact_left, exact_right),
+                    last[ordinal],
+                    &run.text,
+                );
+            *exact.get_mut(ordinal)? = Some(if take_left { exact_left } else { exact_right });
+        }
         resolved.push(if take_left { l } else { r });
     }
     run.owners
         .iter()
         .map(|&owner| resolve(owner, &resolved))
         .collect()
+}
+
+/// The dense token boundary an insertion between `left` and `right` is rendered up to: the end
+/// of the left owner, so tokens a decoder deletes between the two stay out of the render, or the
+/// start of a right owner that overlaps it.
+fn render_boundary(left: Owner, right: Owner) -> u32 {
+    left.1.min(right.0)
 }
 
 /// The owner `owner` stands for with every insertion it depends on checked, cut or not.
@@ -334,7 +350,9 @@ fn exact_owner(
     let &(left, right) = run.events.get(ordinal)?;
     let left = exact_owner(left, run, last, judge, exact)?;
     let right = exact_owner(right, run, last, judge, exact)?;
-    let owner = if left != right && judge.covers(right.0, *last.get(ordinal)?, &run.text) {
+    let owner = if left != right
+        && judge.covers(render_boundary(left, right), *last.get(ordinal)?, &run.text)
+    {
         left
     } else {
         right
@@ -376,7 +394,7 @@ fn decide_by_reruns(
                 .iter()
                 .zip(&trial.owners)
                 .rposition(|(a, b)| a != b);
-            if judge.covers(right.0, last, &run.text) {
+            if judge.covers(render_boundary(left, right), last, &run.text) {
                 run = trial;
             } else {
                 lefts.pop();
@@ -389,8 +407,8 @@ fn decide_by_reruns(
 
 /// Runs `pieces` through `decoder` (or space-joins them when `None`), returning the final text
 /// and per-byte `(start_tok, end_tok)` ownership ranges. A zero-width regex insertion between
-/// two owners goes left only when the real decoder renders it from the pieces before the right
-/// owner alone; only insertions that `cuts` tells apart are checked.
+/// two owners goes left only when the real decoder renders it from the pieces through the left
+/// owner alone (see `render_boundary`); only insertions that `cuts` tells apart are checked.
 pub(crate) fn decode_chain_tracked(
     decoder: Option<&DecoderWrapper>,
     pieces: Vec<TrackedPiece>,
