@@ -939,7 +939,7 @@ impl Since {
             }
         }
         let flushed = pending.apply();
-        if flushed || net_cleared != 0 {
+        if flushed || (net_cleared != 0 && self.load.over.load(SeqCst) & SHARE_ISOLATED == 0) {
             self.load_limits.latched();
             pending.owe();
             return true;
@@ -1039,7 +1039,7 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized {
+                if notify_resized && was & (NOT_READY | SHARE_ISOLATED | RETIRED) == 0 {
                     pending.resized();
                 }
                 return RecheckStep {
@@ -1149,11 +1149,23 @@ impl Since {
         self.load.caps.fetch_add(1, SeqCst);
         #[cfg(test)]
         super::tests::run_the_forget_step(self.worker.0);
+        let mut reset_room = false;
+        let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
         for ((rule, stated), part) in load_limits.readings(&self.load).zip(parts) {
             if rule.pool == self.pool && rule.reads_report() {
                 stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                if let Some(slots) = stated.room.as_deref() {
+                    for slot in slots {
+                        slot.store(f64::INFINITY.to_bits(), Release);
+                    }
+                    reset_room = true;
+                }
                 *part = None;
             }
+        }
+        drop(room_guard);
+        if reset_room {
+            self.mark_sizing_dirty();
         }
     }
 }

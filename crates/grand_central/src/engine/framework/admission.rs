@@ -2403,10 +2403,12 @@ impl Drop for OwedOnUnlock<'_> {
     }
 }
 
-/// Drops `kept` before `owed` (field declaration order) so unwinds publish wakes unlocked.
+/// Drops `kept` before `owed` and `_observers` (field declaration order) so unwinds
+/// publish wakes and drain nested load observers unlocked.
 struct KeptGuard<'a> {
     kept: parking_lot::MutexGuard<'a, Kept>,
     owed: OwedOnUnlock<'a>,
+    _observers: ObserverDeferGuard,
 }
 
 #[derive(Debug, Default)]
@@ -3141,9 +3143,11 @@ impl Admitted {
     }
 
     fn lock_kept(&self) -> KeptGuard<'_> {
+        let _observers = defer_in_flight_observers();
         KeptGuard {
             kept: self.kept.lock(),
             owed: OwedOnUnlock(&self.owes.0, false),
+            _observers,
         }
     }
 
@@ -3241,6 +3245,7 @@ impl Admitted {
         run_the_unobservable_recheck_step(self.kept.is_locked());
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
+        let _observers = defer_in_flight_observers();
         let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
@@ -3362,6 +3367,7 @@ impl Admitted {
         }
         let among = f64::from(hosts).to_bits();
         {
+            let _observers = defer_in_flight_observers();
             let mut kept = self.kept.lock();
             let prev = self.hosts.load(Relaxed);
             kept.share_changed = true;
@@ -3447,6 +3453,23 @@ impl Admitted {
         };
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(_) | Update::Sweep));
+        struct ShareStaleGuard(Vec<Arc<LoadLimits>>);
+        impl Drop for ShareStaleGuard {
+            fn drop(&mut self) {
+                for load_limits in &self.0 {
+                    load_limits.mark_share_stale();
+                }
+            }
+        }
+        let mut share_guard = ShareStaleGuard(if whole && *share_tightened {
+            known
+                .iter()
+                .filter(|k| self.admissions[k.admission].hold.follows())
+                .map(|k| Arc::clone(&k.load_limits))
+                .collect()
+        } else {
+            Vec::new()
+        });
         if let Some(deferred) = deferred {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
@@ -3598,27 +3621,6 @@ impl Admitted {
                     || !stale_gens.is_empty()
                     || self.reads_sends
                     || self.reads_window);
-            struct ShareStaleGuard<'a> {
-                known: &'a [Known],
-                admissions: &'a [Admission],
-                armed: bool,
-            }
-            impl Drop for ShareStaleGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        for k in self.known {
-                            if self.admissions[k.admission].hold.follows() {
-                                k.load_limits.mark_share_stale();
-                            }
-                        }
-                    }
-                }
-            }
-            let mut share_guard = ShareStaleGuard {
-                known,
-                admissions: &self.admissions,
-                armed: force_all && *share_tightened,
-            };
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
@@ -3643,7 +3645,7 @@ impl Admitted {
                 through = through.min(until);
                 reopened |= woke;
             }
-            share_guard.armed = false;
+            share_guard.0.clear();
             drop(share_guard);
             if force_all {
                 *share_changed = false;
@@ -4129,6 +4131,7 @@ impl Admitted {
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
+        let _observers = defer_in_flight_observers();
         let kept = self.kept.lock();
         // A pass that unwound out of the host's `each` skipped the reset at the end: drop its
         // per-pass bits (`> USAGE_WARNED`, since `USAGE_WARNED` is bit 0) before starting.

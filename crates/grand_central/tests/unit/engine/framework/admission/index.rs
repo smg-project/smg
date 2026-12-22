@@ -968,6 +968,10 @@ thread_local! {
     static REBIND_STEP: std::cell::RefCell<Option<RebindStep>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(super) fn on_rebind_step(step: impl FnOnce(&Arc<dyn Worker>) + 'static) {
+    REBIND_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
 pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<dyn Worker>) {
     if let Some(step) = REBIND_STEP.with(|slot| slot.borrow_mut().take()) {
         step(worker);
