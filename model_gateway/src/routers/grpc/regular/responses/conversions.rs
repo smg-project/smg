@@ -54,8 +54,6 @@ pub(crate) enum ConversionError {
         part: &'static str,
         why: &'static str,
     },
-    #[error("{0}")]
-    UnsupportedToolOutput(String),
     #[error("Request must contain at least one message")]
     NoMessages,
     #[error("No tool call found for function call output with call_id '{0}'")]
@@ -65,9 +63,7 @@ pub(crate) enum ConversionError {
 impl ConversionError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::UnsupportedContentPart { .. } | Self::UnsupportedToolOutput(_) => {
-                "unsupported_content_part"
-            }
+            Self::UnsupportedContentPart { .. } => "unsupported_content_part",
             Self::UnsupportedItem | Self::NoMessages | Self::UnansweredToolResult(_) => {
                 "convert_request_failed"
             }
@@ -413,12 +409,21 @@ fn push_item(
             ..
         } => {
             if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
-                messages.push(tool_result(
-                    call_id,
-                    output
-                        .to_text_only()
-                        .map_err(ConversionError::UnsupportedToolOutput)?,
-                ));
+                // Text parts join into one string; a part without text, such as an image,
+                // keeps the parts, which a chat tool message carries.
+                let content = match output {
+                    StringOrContentParts::String(text) => MessageContent::Text(text.clone()),
+                    StringOrContentParts::Array(parts) => {
+                        match parts.iter().map(ResponseContentPart::text).collect() {
+                            Some(text) => MessageContent::Text(text),
+                            None => response_parts_to_message_content(parts)?,
+                        }
+                    }
+                };
+                messages.push(ChatMessage::Tool {
+                    content,
+                    tool_call_id: call_id.to_string(),
+                });
             } else {
                 let parts = lower_call_id_less_tool_output_parts(
                     name.as_deref(),
