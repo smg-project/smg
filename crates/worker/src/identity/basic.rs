@@ -18,7 +18,10 @@ use tokio::{
     time,
 };
 
-use super::{metadata::http_route_url, running_window::ReportedWindow};
+use super::{
+    metadata::http_route_url,
+    running_window::{ReportedWindow, WindowSource},
+};
 pub use super::{
     metadata::WorkerMetadata,
     running_window::{running_window, WINDOW_LABELS},
@@ -375,16 +378,35 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// estimate otherwise. The PD admission gate uses it as the decode
     /// side's admission bound.
     fn max_running_requests(&self) -> Option<u16> {
-        self.metadata().running_window
+        self.metadata()
+            .running_window
+            .or_else(|| self.reported_window().and_then(WindowSource::get))
     }
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
-    fn record_running_window(&self, _load: &WorkerLoadResponse) {}
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        if self.metadata().running_window.is_none() {
+            if let Some(source) = self.reported_window() {
+                source.record(load);
+            }
+        }
+    }
+
+    /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
+    /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
+    /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
+        None
+    }
 
     /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
-    /// event says.
+    /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
+    /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        None
+        if self.metadata().running_window.is_some() {
+            return None;
+        }
+        self.reported_window().map(WindowSource::moves)
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
@@ -1644,19 +1666,11 @@ impl Worker for BasicWorker {
         self.runtime.load().enable_load_timeline();
     }
 
-    fn max_running_requests(&self) -> Option<u16> {
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
         self.metadata
             .running_window
-            .or_else(|| self.reported_window.get())
-    }
-
-    fn record_running_window(&self, load: &WorkerLoadResponse) {
-        self.reported_window.record(load);
-    }
-
-    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        let labelled = self.metadata.running_window.is_some();
-        (!labelled).then(|| self.reported_window.moves())
+            .is_none()
+            .then(|| self.reported_window.source())
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
