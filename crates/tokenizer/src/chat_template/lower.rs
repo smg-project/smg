@@ -1,7 +1,13 @@
 //! AST-verified, fail-closed load-time materialization of loop-indexed
 //! slices of `messages`.
+//!
+//! Binding rule: once a slice `set v = messages[a:b]` is bound, `v` keeps it
+//! for the rest of the render — `v` has one top-level slice binding, every
+//! other binding of `v` is a top-level `set v = messages` either before it or
+//! in the false arm of an `if` whose true arm holds it, every read of `v` is a
+//! whitelisted slice use, and `v` is loop-indexed somewhere in the template.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use minijinja::{
     machinery::{
@@ -20,9 +26,8 @@ use minijinja::{
 struct TemplateFacts<'a> {
     abort: bool,
     messages_rebound: bool,
-    slice_seen_vars: HashSet<&'a str>,
-    live_slice_vars: HashSet<&'a str>,
-    live_trail: Vec<(&'a str, bool)>,
+    slice_index: HashMap<&'a str, usize>,
+    false_arm_slices: (usize, usize),
     disqualified_slice_vars: HashSet<&'a str>,
     loop_indexed_vars: HashSet<&'a str>,
     slice_candidates: Vec<(&'a str, usize, usize)>,
@@ -38,6 +43,21 @@ impl<'a> TemplateFacts<'a> {
         }
         if !allow_slice {
             self.disqualified_slice_vars.insert(name);
+        }
+    }
+
+    fn record_set(&mut self, v: &'a str, expr: &'a Expr<'a>, top_level: bool) {
+        let is_slice = matches!(expr, Expr::Slice(s) if is_const_nonneg_messages_slice(s));
+        let is_src = is_slice || matches!(expr, Expr::Var(r) if r.id == "messages");
+        let (lo, hi) = self.false_arm_slices;
+        let prior = self.slice_index.get(v);
+        let ok = top_level && is_src && prior.is_none_or(|&i| !is_slice && (lo..hi).contains(&i));
+        self.record_binding(v, ok);
+        if let (true, Expr::Slice(s)) = (ok, expr) {
+            self.slice_index.insert(v, self.slice_candidates.len());
+            let sp = s.span();
+            self.slice_candidates
+                .push((v, sp.start_offset as usize, sp.end_offset as usize));
         }
     }
 
@@ -69,33 +89,7 @@ impl<'a> TemplateFacts<'a> {
                     let Set { target, expr } = &**n;
                     self.visit_expr(expr, in_loop, false);
                     if let Expr::Var(v) = target {
-                        let is_slice =
-                            matches!(expr, Expr::Slice(s) if is_const_nonneg_messages_slice(s));
-                        let is_src = is_slice || matches!(expr, Expr::Var(r) if r.id == "messages");
-                        let ok = top_level
-                            && is_src
-                            && !(is_slice && self.slice_seen_vars.contains(v.id));
-                        self.record_binding(v.id, ok);
-                        if ok {
-                            if let Expr::Slice(s) = expr {
-                                self.slice_seen_vars.insert(v.id);
-                                if self.live_slice_vars.insert(v.id) {
-                                    self.live_trail.push((v.id, true));
-                                    #[cfg(test)]
-                                    tests::count_branch_op(1);
-                                }
-                                let sp = s.span();
-                                self.slice_candidates.push((
-                                    v.id,
-                                    sp.start_offset as usize,
-                                    sp.end_offset as usize,
-                                ));
-                            } else if self.live_slice_vars.remove(v.id) {
-                                self.live_trail.push((v.id, false));
-                                #[cfg(test)]
-                                tests::count_branch_op(1);
-                            }
-                        }
+                        self.record_set(v.id, expr, top_level);
                     } else {
                         self.bind_target(target, in_loop);
                     }
@@ -140,36 +134,16 @@ impl<'a> TemplateFacts<'a> {
                         false_body,
                     } = &**n;
                     self.visit_expr(expr, in_loop, false);
-                    if top_level {
-                        let mark = self.live_trail.len();
-                        self.visit_stmts(true_body, true, in_loop);
-                        let true_live: Vec<_> = self.live_trail[mark..]
-                            .iter()
-                            .filter_map(|&(name, _)| {
-                                self.live_slice_vars.contains(name).then_some(name)
-                            })
-                            .collect();
-                        #[cfg(test)]
-                        tests::count_branch_op(self.live_trail.len() - mark);
-                        for (name, added) in self.live_trail.drain(mark..).rev() {
-                            if added {
-                                self.live_slice_vars.remove(name);
-                            } else {
-                                self.live_slice_vars.insert(name);
-                            }
-                        }
-                        self.visit_stmts(false_body, true, in_loop);
-                        for name in true_live {
-                            if self.live_slice_vars.insert(name) {
-                                self.live_trail.push((name, true));
-                                #[cfg(test)]
-                                tests::count_branch_op(1);
-                            }
-                        }
-                    } else {
-                        self.visit_stmts(true_body, false, in_loop);
-                        self.visit_stmts(false_body, false, in_loop);
+                    let start = self.slice_candidates.len();
+                    self.visit_stmts(true_body, top_level, in_loop);
+                    let end = self.slice_candidates.len();
+                    let saved = self.false_arm_slices;
+                    if top_level && start < end {
+                        self.false_arm_slices =
+                            (if start == saved.1 { saved.0 } else { start }, end);
                     }
+                    self.visit_stmts(false_body, top_level, in_loop);
+                    self.false_arm_slices = saved;
                 }
                 Stmt::Macro(n) => {
                     let Macro {
@@ -236,9 +210,7 @@ impl<'a> TemplateFacts<'a> {
                 } = &**n;
                 if in_loop && !matches!(subscript_expr, Expr::Const(_)) {
                     if let Expr::Var(var) = expr {
-                        if self.live_slice_vars.contains(var.id) {
-                            self.loop_indexed_vars.insert(var.id);
-                        }
+                        self.loop_indexed_vars.insert(var.id);
                     }
                 }
                 self.visit_expr(expr, in_loop, true);
@@ -453,7 +425,6 @@ mod tests {
 
     std::thread_local! {
         static DISABLE_FOR_TEST: Cell<bool> = const { Cell::new(false) };
-        pub(super) static BRANCH_OPS: Cell<usize> = const { Cell::new(0) };
         pub(super) static PREFILTER_SCANNED: Cell<usize> = const { Cell::new(0) };
         pub(super) static AST_WALKS: Cell<usize> = const { Cell::new(0) };
         pub(super) static PARSE_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -472,10 +443,6 @@ mod tests {
         }
         let _guard = Reset(DISABLE_FOR_TEST.with(|cell| cell.replace(true)));
         f()
-    }
-
-    pub(super) fn count_branch_op(n: usize) {
-        BRANCH_OPS.with(|c| c.set(c.get() + n));
     }
 
     pub(super) fn count_scan(n: usize) {
@@ -554,27 +521,6 @@ mod tests {
         );
         let cut = full.find("messages[2:]").unwrap() + 4;
         assert!(materialize_indexed_slices_from_ast(&full[..cut], &ast).is_none());
-    }
-
-    #[test]
-    fn branch_liveness_work_is_linear_on_1000_sets_and_1000_ifs() {
-        let mut tmpl = String::with_capacity(64_000);
-        for i in 0..1_000 {
-            tmpl.push_str(&format!("{{%- set v{i} = messages[1:] -%}}"));
-        }
-        for _ in 0..1_000 {
-            tmpl.push_str("{%- if true -%}x{%- else -%}y{%- endif -%}");
-        }
-        tmpl.push_str("{%- for i in range(v0 | length) -%}{{ v0[i] }}{%- endfor -%}");
-
-        BRANCH_OPS.with(|c| c.set(0));
-        let lowered = materialize_indexed_slices(&tmpl);
-        let ops = BRANCH_OPS.with(Cell::get);
-        assert!(lowered.is_some(), "v0 slice must still materialize");
-        assert!(
-            ops <= 2_000,
-            "expected linear branch liveness ops for 1000 sets + 1000 ifs, got {ops}"
-        );
     }
 
     fn may_slice_messages_ref(template: &str) -> bool {
