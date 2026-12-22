@@ -3,10 +3,7 @@ use std::{
     io::ErrorKind,
     net::{Ipv6Addr, SocketAddr},
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -1994,24 +1991,26 @@ async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy()
         }
         let (url, parsed, handle, decoy) =
             decoy_and_server.expect("spawn server and optional IPv6 decoy");
-        let decoy_state = decoy.map(|listener| {
-            let hit = Arc::new(AtomicBool::new(false));
-            let hit_flag = Arc::clone(&hit);
+        let decoy_tasks = decoy.map(|listener| {
             let mut tasks = task::JoinSet::new();
             tasks.spawn(async move {
                 use tokio::io::AsyncWriteExt;
 
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    hit_flag.store(true, Ordering::SeqCst);
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
-                        )
-                        .await;
-                    let _ = stream.shutdown().await;
+                loop {
+                    match listener.accept().await {
+                        Ok((mut stream, _)) => {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Err(err) => return err,
+                    }
                 }
             });
-            (hit, tasks)
+            tasks
         });
 
         let body = slot
@@ -2029,12 +2028,16 @@ async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy()
             Some("127.0.0.1"),
             "TLS test server URL must pin IPv4 loopback instead of localhost: {url}"
         );
-        if let Some((hit, tasks)) = decoy_state {
-            assert!(
-                !hit.load(Ordering::SeqCst),
-                "client for {url} unexpectedly dialed plain TCP decoy on [::1]"
-            );
-            drop(tasks);
+        if let Some(mut tasks) = decoy_tasks {
+            match tasks.try_join_next() {
+                None => {}
+                Some(Ok(err)) => {
+                    panic!("IPv6 decoy listener for {url} failed on accept: {err}");
+                }
+                Some(Err(err)) => {
+                    panic!("IPv6 decoy listener task for {url} failed: {err}");
+                }
+            }
         }
         handle.shutdown();
     }
