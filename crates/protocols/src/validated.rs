@@ -1148,13 +1148,12 @@ where
     }
     if stock_mode {
         std::task::Poll::Ready(stock(bytes))
+    } else if let Some(poll_fn) = direct_poll_fn::<T>() {
+        poll_fn(bytes)
     } else if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
         poll_fn(bytes)
     } else if std::any::TypeId::of::<T>()
-        == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
-        || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::completion::CompletionRequest>()
+        == std::any::TypeId::of::<crate::generate::GenerateRequest>()
         || is_fast_direct::<T>()
     {
         typed_poll_direct(bytes)
@@ -1958,6 +1957,15 @@ fn direct_poll_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
         .downcast_mut::<Option<DirectPollFn<crate::completion::CompletionRequest>>>()
     {
         *slot = Some(crate::completion::typed_poll_completion);
+    } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::interactions::InteractionsRequest>>>()
+    {
+        *slot = Some(crate::interactions::typed_poll_interactions::<Bytes>);
+    } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::realtime_session::RealtimeSessionCreateRequest>>>(
+        )
+    {
+        *slot = Some(crate::realtime_session::typed_poll_realtime_session::<Bytes>);
     }
     out
 }
@@ -2047,11 +2055,11 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
     false
 }
 
-/// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`),
-/// `CompletionRequest` (via `typed_poll_completion`), `GenerateRequest` (in-place `wire_default` +
-/// `deserialize_into`), and `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` /
-/// `ClassifyRequest` / `DecisionsRequest` / `SystemOneRequest` (`&str` fast path, fallback via
-/// `poll_stock_ready`).
+/// Direct `Poll::Ready` fill path for `direct_poll_fn` types (`ChatCompletionRequest`,
+/// `CompletionRequest`, `InteractionsRequest`, `RealtimeSessionCreateRequest`), `GenerateRequest`
+/// (in-place `wire_default` + `deserialize_into`), and `is_fast_direct` types (`RerankRequest`,
+/// `TokenizeRequest`, `EmbeddingRequest`, `ClassifyRequest`, `DecisionsRequest`,
+/// `SystemOneRequest`; fallback via `poll_stock_ready`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -8248,5 +8256,235 @@ mod pool_tests {
                 .await
                 .unwrap_or_default()
         );
+    }
+
+    #[tokio::test]
+    async fn interactions_and_realtime_fast_json_matches_stock_across_all_shapes_and_depths() {
+        use crate::{
+            interactions::InteractionsRequest, realtime_session::RealtimeSessionCreateRequest,
+        };
+
+        async fn check_parity<T>(raw: &[u8], expect_fallback: usize)
+        where
+            T: serde::Serialize + DeserializeOwned + Validate + Normalizable + Send + 'static,
+        {
+            let bytes = Bytes::copy_from_slice(raw);
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes.clone()))
+                .expect("request builds");
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let direct = ValidatedJson::<T>::from_request(req, &()).await;
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expect_fallback,
+                "single-frame fallback count raw={:?}",
+                String::from_utf8_lossy(raw)
+            );
+            let expected = stock::<T>(bytes.clone());
+            match (direct, expected) {
+                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    assert_eq!(
+                        serde_json::to_value(&a).expect("direct ser"),
+                        serde_json::to_value(&b).expect("stock ser"),
+                        "raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(
+                        a.status(),
+                        b.status(),
+                        "raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(ab, bb, "raw={:?}", String::from_utf8_lossy(raw));
+                }
+                (d, e) => panic!(
+                    "parity mismatch ok=({},{}) raw={:?}",
+                    d.is_ok(),
+                    e.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+            if raw.len() >= 4 {
+                struct PendingPair(std::collections::VecDeque<Option<Bytes>>);
+                impl http_body::Body for PendingPair {
+                    type Data = Bytes;
+                    type Error = std::convert::Infallible;
+                    fn poll_frame(
+                        mut self: std::pin::Pin<&mut Self>,
+                        cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+                    {
+                        match self.0.pop_front() {
+                            Some(None) => {
+                                cx.waker().wake_by_ref();
+                                std::task::Poll::Pending
+                            }
+                            Some(Some(d)) => {
+                                std::task::Poll::Ready(Some(Ok(http_body::Frame::data(d))))
+                            }
+                            None => std::task::Poll::Ready(None),
+                        }
+                    }
+                }
+                let mid = raw.len() / 2;
+                let steps = [
+                    Some(Bytes::copy_from_slice(&raw[..mid])),
+                    None,
+                    Some(Bytes::copy_from_slice(&raw[mid..])),
+                ]
+                .into();
+                let preq = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::new(PendingPair(steps)))
+                    .expect("pending request builds");
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let pending = ValidatedJson::<T>::from_request(preq, &()).await;
+                assert_eq!(
+                    STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                    expect_fallback,
+                    "pending-frame fallback count raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+                let expected = stock::<T>(bytes);
+                assert_eq!(
+                    pending.is_ok(),
+                    expected.is_ok(),
+                    "pending parity mismatch raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+        }
+
+        let flat_130_items = format!(
+            "[{}]",
+            (0..130)
+                .map(|i| format!(r#"{{"k":"v{i}","n":{i}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let flat_130_tools = format!(
+            "[{}]",
+            (0..130)
+                .map(|i| format!(
+                    r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"x":{{"type":"string"}}}}}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let arr = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+
+        let int_cases: &[(&[u8], usize)] = &[
+            (br#"{"model":"m","input":"Tell me a short joke."}"#, 0),
+            (br#"{"model":"m","input":"Hi","system_instruction":"Be brief.","previous_interaction_id":"i1","response_mime_type":"text/plain","stream":true,"store":false,"background":false}"#, 0),
+            (br#"{"model":"m","input":"Hi","systemInstruction":"Be brief.","previousInteractionId":"i1","responseMimeType":"text/plain"}"#, 0),
+            (br#"{"agent":"research","input":"Deep dive","background":true,"store":false,"stream":null}"#, 0),
+            (br#"{"model":"m\n1","input":"line1\n\"quoted\"\t\\\u00e9\uD83D\uDE00","system_instruction":"a\/b\b\f\r"}"#, 0),
+            ("{\"model\":\"モデル\",\"input\":\"こんにちは世界 🚀 café résumé\"}".as_bytes(), 0),
+            (br#"{"\u006dod\u0065l":"m","input":"Tell me a short joke."}"#, 0),
+            (br#"{"model":"m","input":"Hi","system\u0049nstruction":"Be brief.","\u0073tream":true}"#, 0),
+            (b"{\n  \"model\" : \"m\",\n  \"input\" : \"Hi\",\n  \"stream\" : false\n}\n", 0),
+            (br#"{"model":"m","input":"hi","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
+            (br#"{"model":"m","input":"hi","response_format":{"$serde_json::private::RawValue":"[]"},"response_mime_type":"application/json"}"#, 0),
+            (br#"{"model":"  ","input":"hi"}"#, 0),
+            (br#"{"model":"m","input":"   "}"#, 0),
+            (br#"{"model":"m","input":"\uD800\u0041"}"#, 1),
+            (br#"{"model":"m","input":"\uD800\u0000"}"#, 1),
+            (br#"{"\uD800\u0041":"m","input":"hi"}"#, 1),
+            (br#"{"model":"m","input":"\u+041"}"#, 1),
+            (br#"{"model":"m","input":"\u-041"}"#, 1),
+            ("{\"model\":\"m\",\"input\":\"\\é\"}".as_bytes(), 1),
+            ("{\"model\":\"m\",\"input\":\"\\🚀\"}".as_bytes(), 1),
+            (br#"{"model":"a","model":"b","input":"hi"}"#, 1),
+            (br#"{"model":"m"}"#, 1),
+            (b"{}", 1),
+            (br#"{"model":"m","input":"hi"} trailing"#, 1),
+            (b"{\"model\":\"m\",\"input\":\"bad\xffbyte\"}", 1),
+        ];
+        for &(raw, fb) in int_cases {
+            check_parity::<InteractionsRequest>(raw, fb).await;
+        }
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","tools":{flat_130_tools}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","extra":{flat_130_items}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(
+                r#"{{"model":"m","input":"hi","x":{{"a":{},"a":0}}}}"#,
+                arr(126)
+            )
+            .as_bytes(),
+            1,
+        )
+        .await;
+        for depth in 125..=129 {
+            let raw = format!(r#"{{"model":"m","input":"hi","x":{}}}"#, arr(depth));
+            check_parity::<InteractionsRequest>(raw.as_bytes(), usize::from(depth >= 127)).await;
+        }
+
+        let rt_cases: &[(&[u8], usize)] = &[
+            (br#"{"type":"realtime","model":"m"}"#, 0),
+            (br#"{"type":"realtime","model":"gpt-4o-realtime","instructions":"Be concise."}"#, 0),
+            (br#"{"type":"realtime","model":"m","output_modalities":null}"#, 0),
+            (br#"{"extra":1,"model":"gpt-4o-realtime","type":"realtime","extra2":{"a":[1,2]},"extra3":"str"}"#, 0),
+            (br#"{"type":"r\u0065altime","model":"m\n1","instructions":"line1\n\"hi\"\u00e9\uD83D\uDE00"}"#, 0),
+            ("{\"type\":\"realtime\",\"model\":\"モデル\",\"instructions\":\"こんにちは 🚀\"}".as_bytes(), 0),
+            (br#"{"\u0074ype":"realtime","model":"m"}"#, 0),
+            (br#"{"type":"realtime","model":"m","inst\u0072uctions":"Be brief."}"#, 0),
+            (b"{\n  \"type\" : \"realtime\",\n  \"model\" : \"m\",\n  \"instructions\" : \"Hi\"\n}\n", 0),
+            (br#"{"type":"realtime","model":"m","x":"\uD800\u0041"}"#, 0),
+            (br#"{"type":"realtime","model":"m","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
+            (br#"{"type":"realtime","model":"   "}"#, 0),
+            (br#"{"type":"realtime","model":"\uD800\u0041"}"#, 1),
+            (br#"{"type":"realtime","model":"\u+041"}"#, 1),
+            ("{\"type\":\"realtime\",\"model\":\"\\é\"}".as_bytes(), 1),
+            ("{\"type\":\"realtime\",\"model\":\"\\🚀\"}".as_bytes(), 1),
+            (br#"{"type":"realtime","model":"a","model":"b"}"#, 1),
+            (br#"{"type":"realtime"}"#, 1),
+            (b"{}", 1),
+            (br#"{"type":"realtime","model":"m"} trailing"#, 1),
+            (b"{\"type\":\"realtime\",\"model\":\"bad\xffbyte\"}", 1),
+        ];
+        for &(raw, fb) in rt_cases {
+            check_parity::<RealtimeSessionCreateRequest>(raw, fb).await;
+        }
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(r#"{{"type":"realtime","model":"m","extra":{flat_130_items}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(r#"{{"type":"realtime","model":"m","tools":{flat_130_tools}}}"#).as_bytes(),
+            1,
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"fn_0","description":"tool","parameters":{{"items":{flat_130_items}}}}}}}"#
+            )
+            .as_bytes(),
+            0,
+        )
+        .await;
+        for depth in 125..=129 {
+            let raw = format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, arr(depth));
+            check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), 0).await;
+        }
     }
 }

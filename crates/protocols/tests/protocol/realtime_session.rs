@@ -670,3 +670,144 @@ fn realtime_session_response_direct_serialize_preserves_serde_data_model_events(
     assert!(events(&with_empty_mods, true)
         .contains("f(output_modalities)= | Some( | seq(Some(0)) | end_seq | )"));
 }
+
+#[cfg(feature = "axum")]
+#[test]
+fn realtime_session_validated_json_direct_fast_path_matches_serde_parity() {
+    use std::{
+        collections::VecDeque,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use axum::{
+        body::{to_bytes, Body, Bytes},
+        extract::FromRequest,
+        http::Request,
+    };
+    use http_body::{Body as HttpBody, Frame};
+    use openai_protocol::{
+        realtime_session::RealtimeSessionCreateRequest, validated::ValidatedJson,
+    };
+    use tokio::runtime::Builder;
+    use validator::Validate;
+
+    struct PendingFrames(VecDeque<Option<Bytes>>);
+    impl HttpBody for PendingFrames {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            match self.0.pop_front() {
+                Some(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                Some(None) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    let rt = Builder::new_current_thread().build().unwrap();
+    let extract = |body: Body| {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        rt.block_on(ValidatedJson::<RealtimeSessionCreateRequest>::from_request(
+            req,
+            &(),
+        ))
+    };
+    let post_two_frame = |raw: &[u8]| {
+        let mid = raw.len() / 2;
+        Body::new(PendingFrames(VecDeque::from([
+            Some(Bytes::copy_from_slice(&raw[..mid])),
+            None,
+            Some(Bytes::copy_from_slice(&raw[mid..])),
+        ])))
+    };
+    let nested_arr = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+    let flat_130_items = format!(
+        "[{}]",
+        (0..130)
+            .map(|i| format!(r#"{{"k":"v{i}","n":{i}}}"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let flat_130_tools = format!(
+        "[{}]",
+        (0..130)
+            .map(|i| format!(
+                r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"x":{{"type":"string"}}}}}}}}"#
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("plain", br#"{"type":"realtime","model":"m"}"#.to_vec()),
+        ("instructions", br#"{"type":"realtime","model":"gpt-4o-realtime","instructions":"Be concise."}"#.to_vec()),
+        ("all_opts", br#"{"type":"realtime","model":"gpt-4o-realtime","instructions":"Hi","output_modalities":["text"],"max_output_tokens":256,"tracing":"auto","truncation":"auto","include":["item.input_audio_transcription.logprobs"]}"#.to_vec()),
+        ("output_mod_null", br#"{"type":"realtime","model":"m","output_modalities":null}"#.to_vec()),
+        ("unknown_keys", br#"{"extra":1,"model":"gpt-4o-realtime","type":"realtime","extra2":{"a":[1,2]},"extra3":"str"}"#.to_vec()),
+        ("escaped_str", br#"{"type":"r\u0065altime","model":"m\n1","instructions":"line1\n\"hi\"\u00e9\uD83D\uDE00"}"#.to_vec()),
+        ("non_ascii", "{\"type\":\"realtime\",\"model\":\"モデル\",\"instructions\":\"こんにちは 🚀\"}".as_bytes().to_vec()),
+        ("esc_key_first", br#"{"\u0074ype":"realtime","model":"m"}"#.to_vec()),
+        ("esc_key_late", br#"{"type":"realtime","model":"m","inst\u0072uctions":"Be brief."}"#.to_vec()),
+        ("pretty", b"{\n  \"type\" : \"realtime\",\n  \"model\" : \"m\",\n  \"instructions\" : \"Be concise.\"\n}\n".to_vec()),
+        ("surr_hi_u0041", br#"{"type":"realtime","model":"\uD800\u0041"}"#.to_vec()),
+        ("surr_hi_u0041_skip", br#"{"type":"realtime","model":"m","x":"\uD800\u0041"}"#.to_vec()),
+        ("u_plus_041", br#"{"type":"realtime","model":"\u+041"}"#.to_vec()),
+        ("esc_eacute", "{\"type\":\"realtime\",\"model\":\"\\é\"}".as_bytes().to_vec()),
+        ("esc_rocket", "{\"type\":\"realtime\",\"model\":\"\\🚀\"}".as_bytes().to_vec()),
+        ("raw_val_unknown", br#"{"type":"realtime","model":"m","x":{"$serde_json::private::RawValue":"[]"}}"#.to_vec()),
+        ("flat_130_unknown", format!(r#"{{"type":"realtime","model":"m","extra":{flat_130_items}}}"#).into_bytes()),
+        ("flat_130_tools", format!(r#"{{"type":"realtime","model":"m","tools":{flat_130_tools}}}"#).into_bytes()),
+        ("unknown_depth_128", format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, nested_arr(128)).into_bytes()),
+        ("invalid_utf8", b"{\"type\":\"realtime\",\"model\":\"bad\xffbyte\"}".to_vec()),
+        ("empty_obj", b"{}".to_vec()),
+    ];
+
+    for (name, raw) in &cases {
+        let stock_ok = serde_json::from_slice::<RealtimeSessionCreateRequest>(raw)
+            .ok()
+            .filter(|r| r.validate().is_ok());
+        for (mode, body) in [
+            ("single", Body::from(raw.clone())),
+            ("pending_2frame", post_two_frame(raw)),
+        ] {
+            match (extract(body), &stock_ok) {
+                (Ok(ValidatedJson(got)), Some(expected)) => {
+                    assert_eq!(
+                        serde_json::to_value(&got).unwrap(),
+                        serde_json::to_value(expected).unwrap(),
+                        "RealtimeSessionCreateRequest wire mismatch on {name} ({mode})"
+                    );
+                }
+                (Err(resp), None) => {
+                    assert!(
+                        matches!(resp.status().as_u16(), 400 | 422),
+                        "unexpected status {} on {name} ({mode})",
+                        resp.status()
+                    );
+                    let body_bytes = rt.block_on(to_bytes(resp.into_body(), usize::MAX)).unwrap();
+                    assert!(!body_bytes.is_empty(), "empty rejection body on {name}");
+                }
+                (Ok(_), None) => panic!("expected rejection on {name} ({mode}), got Ok"),
+                (Err(resp), Some(_)) => {
+                    let status = resp.status();
+                    let text = String::from_utf8_lossy(
+                        &rt.block_on(to_bytes(resp.into_body(), usize::MAX)).unwrap(),
+                    )
+                    .into_owned();
+                    panic!("expected Ok on {name} ({mode}), got {status}: {text}");
+                }
+            }
+        }
+    }
+}
