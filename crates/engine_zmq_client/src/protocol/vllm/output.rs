@@ -329,7 +329,8 @@ struct WireEngineCoreOutputs {
 }
 
 /// The scheduler stats map as far as it is read; its KV-transfer samples are absent or nil when
-/// the engine runs no KV connector. Every message moves it, so the cache hits add a word each.
+/// the engine runs no KV connector. Every message moves it, so each cache record adds one word:
+/// the local hits, and the connector's boxed.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct WireSchedulerStats {
     num_running_reqs: u64,
@@ -1304,6 +1305,14 @@ mod tests {
                 num_skipped_waiting_reqs: 1,
                 kv_cache_usage: 0.25,
             })
+        );
+        assert_eq!(
+            decoded.cache_hits.as_deref().copied(),
+            Some(
+                CacheHits::default()
+                    .with(cache_hits::CacheHitSource::Device, 7)
+                    .with(cache_hits::CacheHitSource::ExternalUnspecified, 1)
+            )
         );
     }
 
