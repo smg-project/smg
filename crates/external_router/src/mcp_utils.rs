@@ -48,17 +48,15 @@ fn is_http_server_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-fn has_sse_path(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|parsed| {
-        parsed
-            .path_segments()
-            .is_some_and(|mut segments| segments.any(|segment| segment == "sse"))
-    })
+fn has_sse_segments(parsed: &Url) -> bool {
+    parsed
+        .path_segments()
+        .is_some_and(|mut segments| segments.any(|segment| segment == "sse"))
 }
 
-/// A `server_url` that `connect_mcp_servers` dials: HTTP(S), and not the removed SSE transport.
+/// A `server_url` that `connect_mcp_servers` dials: valid HTTP(S), not the removed SSE transport.
 fn dials_server_url(url: &str) -> bool {
-    is_http_server_url(url) && !has_sse_path(url)
+    is_http_server_url(url) && Url::parse(url).is_ok_and(|parsed| !has_sse_segments(&parsed))
 }
 
 /// Connect each input's HTTP(S) URL, or bind a connected server by label when the URL is absent,
@@ -85,11 +83,19 @@ pub async fn connect_mcp_servers(
                 continue;
             }
 
+            let Ok(parsed_url) = Url::parse(server_url) else {
+                warn!(
+                    "Ignoring malformed MCP server_url: {}",
+                    redacted_url(server_url)
+                );
+                continue;
+            };
+
             let token = input.authorization.clone();
             let headers = input.headers.clone();
             let server_url = server_url.to_string();
 
-            let transport = if has_sse_path(&server_url) {
+            let transport = if has_sse_segments(&parsed_url) {
                 McpTransport::Sse {
                     url: server_url,
                     token,

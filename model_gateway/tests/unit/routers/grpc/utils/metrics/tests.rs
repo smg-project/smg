@@ -374,7 +374,10 @@ fn a_policy_preempted_response_counts_as_unavailable_and_overload_shed() {
 
 #[tokio::test]
 async fn responses_client_faults_classify_as_validation_error_while_preserving_infra_failures() {
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     use openai_protocol::responses::{ResponseTool, ResponsesRequest};
     use serde_json::json;
@@ -542,7 +545,14 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         metrics_labels::ERROR_INTERNAL
     );
 
-    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback proxy listener");
+    let proxy_port = proxy_listener
+        .local_addr()
+        .expect("proxy listener addr")
+        .port();
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let proxy_orchestrator = Arc::new(
         McpOrchestrator::new(McpConfig {
             servers: vec![],
@@ -561,10 +571,54 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         .await
         .expect("proxy mcp orchestrator"),
     );
+    let dials = AtomicUsize::new(0);
+    for url in [
+        "https://example.com:65536/sse",
+        "https://my server/mcp",
+        "https://",
+    ] {
+        dials.store(0, Ordering::SeqCst);
+        let tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": "malformed",
+            "server_url": url
+        }))
+        .expect("mcp tool with malformed server_url");
+        let tools = [tool];
+        let accept = async {
+            while let Ok((stream, _)) = proxy_listener.accept().await {
+                dials.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            std::future::pending().await
+        };
+        let resp = tokio::select! {
+            res = ensure_mcp_connection(&proxy_orchestrator, &format_registry, Some(&tools)) => res,
+            res = accept => res,
+        }
+        .expect_err("malformed server_url returns 424");
+        assert_eq!(resp.status(), StatusCode::FAILED_DEPENDENCY, "{url}");
+        assert_eq!(
+            error_type_for_response(&resp),
+            metrics_labels::ERROR_VALIDATION,
+            "{url}"
+        );
+        assert_eq!(
+            error_reason_for_response(&resp),
+            metrics_labels::REASON_INVALID_REQUEST,
+            "{url}"
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "malformed URL must not open a network connection ({url})"
+        );
+    }
     for url in [
         "https://sse.example.com/mcp",
         "https://example.com/mcp?redirect=/sse",
     ] {
+        dials.store(0, Ordering::SeqCst);
         let tool: ResponseTool = serde_json::from_value(json!({
             "type": "mcp",
             "server_label": "remote",
@@ -573,7 +627,8 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         .expect("mcp tool with streamable server_url");
         let tools = [tool];
         let accept = async {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok((stream, _)) = proxy_listener.accept().await {
+                dials.fetch_add(1, Ordering::SeqCst);
                 drop(stream);
             }
             std::future::pending().await
@@ -588,6 +643,10 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
             error_type_for_response(&resp),
             metrics_labels::ERROR_INTERNAL,
             "{url}"
+        );
+        assert!(
+            dials.load(Ordering::SeqCst) > 0,
+            "streamable HTTP URL must be dialed ({url})"
         );
     }
 

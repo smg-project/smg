@@ -1265,6 +1265,9 @@ async fn sse_classification_checks_url_path_not_hostname_or_query() {
         "https://example.com/sse/",
         "https://example.com/sse?token=1",
         "wss://example.com/mcp",
+        "https://example.com:65536/sse",
+        "https://my server/mcp",
+        "https://",
     ] {
         assert!(
             !dials_server_url(url),
@@ -1357,6 +1360,9 @@ async fn sse_classification_checks_url_path_not_hostname_or_query() {
         "https://example.com/sse/",
         "https://example.com/sse?token=1",
         "wss://example.com/mcp",
+        "https://example.com:65536/sse",
+        "https://my server/mcp",
+        "https://",
     ] {
         dials.store(0, Ordering::SeqCst);
         let tool: ResponseTool = serde_json::from_value(json!({
@@ -1409,6 +1415,40 @@ async fn a_refused_server_url_is_named_masked() {
     assert!(bindings.is_empty());
     assert!(logs_contain(
         "Ignoring MCP server_url with unsupported scheme: wss://***@127.0.0.1:1/sse"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let inputs = [
+        McpServerInput {
+            label: "bad-port".to_string(),
+            url: Some("https://example.com:65536/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "bad-host".to_string(),
+            url: Some("https://user:secret@my server/mcp".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("secret"));
+    assert!(!logs_contain("Failed to connect MCP server"));
+    assert!(logs_contain(
+        "Ignoring malformed MCP server_url: https://example.com:65536/sse"
+    ));
+    assert!(logs_contain(
+        "Ignoring malformed MCP server_url: https://***@my server/mcp"
     ));
 }
 
