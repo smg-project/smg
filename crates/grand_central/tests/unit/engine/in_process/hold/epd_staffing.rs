@@ -2710,3 +2710,351 @@ async fn dropped_stated_id_publication_retires_capacity_on_sweep_while_other_hol
         assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
     }
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn republishing_same_array_and_id_after_sweep_preserves_pending_booking() {
+    let fact = |id: u64| FixedFacts {
+        id: Some(WorkerId(id)),
+        ..FixedFacts::default()
+    };
+    let labelled = |url: &str, kind: WorkerType, gold: bool| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            worker_type: kind,
+            ..WorkerSpec::new(url)
+        };
+        let mut built = <BasicWorkerBuilder>::from_spec(spec).health_config(no_health_check());
+        if gold {
+            built = built.label("tier", "gold");
+        }
+        let worker = built.build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    for with_labels in [false, true] {
+        let load_limits = json!({
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        });
+        let mut doc = holding(epd_stock(), 1, load_limits, 8);
+        if with_labels {
+            doc.view.labels = vec!["tier=gold".to_owned()];
+            doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+        }
+        let catalog = StageRegistry::builtin().holding_requests().holding_labels();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let p_workers: Arc<[Arc<dyn Worker>]> = if with_labels {
+            Arc::from([
+                labelled("http://repub-book-p0:8000", WorkerType::Prefill, true),
+                labelled("http://repub-book-p1:8000", WorkerType::Prefill, false),
+            ])
+        } else {
+            Arc::from([labelled(
+                "http://repub-book-p0:8000",
+                WorkerType::Prefill,
+                false,
+            )])
+        };
+        let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://repub-book-d0:8000",
+            WorkerType::Decode,
+            with_labels,
+        )]);
+        let e_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://repub-book-e0:8000",
+            WorkerType::Regular,
+            with_labels,
+        )]);
+        let classes = if with_labels {
+            PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..]])
+        } else {
+            PartnerClasses::number(1, [&[0_u32][..]])
+        };
+        let p_facts = || -> Box<[FixedFacts]> {
+            if with_labels {
+                Box::from([fact(11), fact(99)])
+            } else {
+                Box::from([fact(11)])
+            }
+        };
+
+        let p1 = PublishedList::stating(Arc::clone(&p_workers), p_facts());
+        let d1 = PublishedList::stating(Arc::clone(&d_workers), Box::from([fact(21)]));
+        let e1 = PublishedList::stating(Arc::clone(&e_workers), Box::from([fact(31)]));
+        let mut placed = EncodePlaced::new();
+        let ask = |p: &PublishedList, placed: &mut EncodePlaced| {
+            let asks = EncodeAsks {
+                model: MODEL,
+                priority: -100,
+                prompt_tokens: 0,
+                lists: epd_lists(p, &d1, &e1, &classes),
+                loads: None,
+            };
+            let now = Instant::now();
+            let (decided, later) = engine
+                .decide_encode_at(&asks, EncodeItems::default(), placed, || now)
+                .expect("decide_encode_at");
+            (decided, later, now)
+        };
+
+        let (dec1, later1, now1) = ask(&p1, &mut placed);
+        assert_eq!(
+            dec1.decision
+                .pick()
+                .expect("first request picks id 11")
+                .targets
+                .first()
+                .expect("target")
+                .id,
+            WorkerId(11),
+            "with_labels={with_labels}"
+        );
+        let g1 = DecisionGuard::holding(engine, GatewayId::LOCAL, dec1, later1, now1);
+        assert_eq!(held(engine).0[0], 1.0, "with_labels={with_labels}");
+
+        let p2 = PublishedList::stating(Arc::clone(&p_workers), p_facts());
+        drop(p1);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            held(engine).0[0],
+            0.0,
+            "unasked replacement must not count retired capacity (with_labels={with_labels})"
+        );
+
+        let (dec2, _, _) = ask(&p2, &mut placed);
+        let Decision::Queue(queue2) = dec2.decision else {
+            panic!(
+                "republishing same array and ID after sweep must preserve pending booking and queue \
+                 instead of over-admitting (with_labels={with_labels}): {:?}",
+                dec2.decision
+            );
+        };
+        assert_eq!(held(engine).0[0], 1.0, "with_labels={with_labels}");
+        let ticket2 = Ticket {
+            id: queue2.ticket,
+            max_wait_micros: queue2.max_wait_micros,
+        };
+        let turn2 = engine.turn(ticket2);
+        tokio::pin!(turn2);
+        tokio::select! {
+            biased;
+            turn = &mut turn2 => panic!("ticket woke while g1 remained booked: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        drop(g1);
+        assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
+        tokio::select! {
+            biased;
+            turn = &mut turn2 => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!("releasing g1 must wake queued ticket after sweep rejoin (with_labels={with_labels})");
+            }
+        }
+        engine.give_up(ticket2, ReleaseReason::ClientGone);
+
+        let (dec3, later3, now3) = ask(&p2, &mut placed);
+        assert_eq!(
+            dec3.decision
+                .pick()
+                .expect("picks id 11 after g1 released")
+                .targets
+                .first()
+                .expect("target")
+                .id,
+            WorkerId(11),
+            "with_labels={with_labels}"
+        );
+        let mut g3 = DecisionGuard::holding(engine, GatewayId::LOCAL, dec3, later3, now3);
+        let p3 = PublishedList::stating(Arc::clone(&p_workers), p_facts());
+        drop(p2);
+        engine.sweep(Instant::now());
+
+        let (dec4, _, _) = ask(&p3, &mut placed);
+        let Decision::Queue(queue4) = dec4.decision else {
+            panic!(
+                "second sweep rejoin must still preserve pending booking (with_labels={with_labels}): {:?}",
+                dec4.decision
+            );
+        };
+        let ticket4 = Ticket {
+            id: queue4.ticket,
+            max_wait_micros: queue4.max_wait_micros,
+        };
+        let turn4 = engine.turn(ticket4);
+        tokio::pin!(turn4);
+        g3.dispatched(Instant::now());
+        assert_eq!(
+            held(engine).0[0],
+            1.0,
+            "converting reactivated booking on dispatch must count once (with_labels={with_labels})"
+        );
+        tokio::select! {
+            biased;
+            turn = &mut turn4 => panic!("ticket woke while dispatched g3 was still active: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(g3);
+        tokio::select! {
+            biased;
+            turn = &mut turn4 => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!("ending dispatched g3 must wake queued ticket (with_labels={with_labels})");
+            }
+        }
+        engine.give_up(ticket4, ReleaseReason::ClientGone);
+        engine.sweep(Instant::now());
+        assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn replacing_published_worker_id_wakes_waiting_fifo_ticket_immediately() {
+    let fact = |id: u64| FixedFacts {
+        id: Some(WorkerId(id)),
+        ..FixedFacts::default()
+    };
+    let labelled = |url: &str, kind: WorkerType, gold: bool| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            worker_type: kind,
+            ..WorkerSpec::new(url)
+        };
+        let mut built = <BasicWorkerBuilder>::from_spec(spec).health_config(no_health_check());
+        if gold {
+            built = built.label("tier", "gold");
+        }
+        let worker = built.build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    for with_labels in [false, true] {
+        let load_limits = json!({
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }] }],
+            "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        });
+        let mut doc = holding(epd_stock(), 1, load_limits, 8);
+        if with_labels {
+            doc.view.labels = vec!["tier=gold".to_owned()];
+            doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+        }
+        let catalog = StageRegistry::builtin().holding_requests().holding_labels();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let p_url = "http://replace-id-wake-p0:8000";
+        let e_url = "http://replace-id-wake-e0:8000";
+        let p_workers: Arc<[Arc<dyn Worker>]> = if with_labels {
+            Arc::from([
+                labelled(p_url, WorkerType::Prefill, true),
+                labelled("http://replace-id-wake-p1:8000", WorkerType::Prefill, false),
+            ])
+        } else {
+            Arc::from([labelled(p_url, WorkerType::Prefill, false)])
+        };
+        let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://replace-id-wake-d0:8000",
+            WorkerType::Decode,
+            with_labels,
+        )]);
+        let e_workers: Arc<[Arc<dyn Worker>]> =
+            Arc::from([labelled(e_url, WorkerType::Regular, with_labels)]);
+        let classes = if with_labels {
+            PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..]])
+        } else {
+            PartnerClasses::number(1, [&[0_u32][..]])
+        };
+        let p_facts = |id: u64| -> Box<[FixedFacts]> {
+            if with_labels {
+                Box::from([fact(id), fact(99)])
+            } else {
+                Box::from([fact(id)])
+            }
+        };
+        let snap = |queued: i32| {
+            LoadSnapshot::from_loads_for_test(vec![
+                (p_url.to_owned(), one_rank_load_reqs_only(queued, 0.0, 0.0)),
+                (e_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            ])
+        };
+
+        let p1 = PublishedList::stating(Arc::clone(&p_workers), p_facts(11));
+        let d1 = PublishedList::stating(Arc::clone(&d_workers), Box::from([fact(21)]));
+        let e1 = PublishedList::stating(Arc::clone(&e_workers), Box::from([fact(31)]));
+        let mut placed = EncodePlaced::new();
+
+        let high = snap(1);
+        let asks1 = EncodeAsks {
+            model: MODEL,
+            priority: -100,
+            prompt_tokens: 0,
+            lists: epd_lists(&p1, &d1, &e1, &classes),
+            loads: Some(high),
+        };
+        let (dec1, _) = engine
+            .decide_encode_at(&asks1, EncodeItems::default(), &mut placed, Instant::now)
+            .expect("decide_encode_at on overloaded id 11");
+        let Decision::Queue(queue1) = dec1.decision else {
+            panic!(
+                "held request must queue behind overloaded id 11 (with_labels={with_labels}): {:?}",
+                dec1.decision
+            );
+        };
+        let ticket1 = Ticket {
+            id: queue1.ticket,
+            max_wait_micros: queue1.max_wait_micros,
+        };
+        let turn1 = engine.turn(ticket1);
+        tokio::pin!(turn1);
+        tokio::select! {
+            biased;
+            turn = &mut turn1 => panic!("ticket woke before id 12 replaced id 11: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        drop(p1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let p2 = PublishedList::stating(Arc::clone(&p_workers), p_facts(12));
+        let low = snap(0);
+        let asks2 = EncodeAsks {
+            model: MODEL,
+            priority: 0,
+            prompt_tokens: 0,
+            lists: epd_lists(&p2, &d1, &e1, &classes),
+            loads: Some(low),
+        };
+        let now2 = Instant::now();
+        let (dec2, later2) = engine
+            .decide_encode_at(&asks2, EncodeItems::default(), &mut placed, || now2)
+            .expect("above-band request on id 12");
+        assert_eq!(
+            dec2.decision
+                .pick()
+                .expect("above-band request picks id 12")
+                .targets
+                .first()
+                .expect("target")
+                .id,
+            WorkerId(12),
+            "with_labels={with_labels}"
+        );
+        let g2 = DecisionGuard::holding(engine, GatewayId::LOCAL, dec2, later2, now2);
+
+        tokio::select! {
+            biased;
+            turn = &mut turn1 => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!(
+                    "replacing overloaded id 11 with free id 12 must wake waiting FIFO ticket \
+                     immediately without waiting for Tickets::sweep (with_labels={with_labels})"
+                );
+            }
+        }
+        engine.give_up(ticket1, ReleaseReason::ClientGone);
+        drop(g2);
+    }
+}

@@ -1851,9 +1851,39 @@ impl Held {
         for member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake);
+            let _ = self.join(&member.load_limits, member.pool, key, wake, None);
         }
         (old.worker, reopened)
+    }
+
+    fn resumed_parked(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        key: Key,
+        unobservable: bool,
+        rejoin: Option<(&Workers, &ParkedMap)>,
+    ) -> Option<(Arc<Since>, ParkedKey)> {
+        let (workers, parked) = rejoin?;
+        let pk = (
+            load_limits.number(),
+            pool,
+            key,
+            list_addr(Arc::as_ptr(workers)),
+        );
+        let entry = parked.get(&pk)?;
+        let same_list = entry
+            .list
+            .upgrade()
+            .is_some_and(|l| Arc::ptr_eq(&l, workers));
+        let same_worker = entry
+            .worker
+            .upgrade()
+            .is_some_and(|w| Arc::ptr_eq(&w, &self.worker));
+        let since = entry.since.upgrade()?;
+        let retired = since.load.over.load(SeqCst) & RETIRED != 0;
+        (same_list && same_worker && retired && since.unobservable == unobservable)
+            .then_some((since, pk))
     }
 
     fn join(
@@ -1862,43 +1892,49 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-    ) -> bool {
+        rejoin: Option<(&Workers, &ParkedMap)>,
+    ) -> Option<Option<ParkedKey>> {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
-            let load = Arc::new(WorkerLoad {
-                on: Tally::default(),
-                sent: Tally::default(),
-                over: AtomicU64::new(UNCOUNTED | UNREPORTED),
-                stated: load_limits.unstated(),
-                near: Tally::default(),
-                restating: AtomicU32::new(0),
-                live_worker: (pool == 0 && load_limits.reads_in_flight())
-                    .then(|| Arc::downgrade(&self.worker)),
-                unsent_in_flight: AtomicI64::new(0),
-                tx_active: AtomicU32::new(0),
-                tx_epoch: AtomicU64::new(0),
-                rejudge: AtomicBool::new(false),
-                worker: (id, first, self.ranks),
-                report_at: AtomicU64::new(0),
-                load_panicked: AtomicBool::new(false),
-            });
-            load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             #[cfg(test)]
             tests::run_the_join_step(reads_if, &*self.worker);
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
-            let since = Arc::new(Since {
-                load_limits: Arc::clone(load_limits),
-                pool,
-                worker: (id, first, self.ranks),
-                memberships: AtomicUsize::new(1),
-                load,
-                unobservable,
-                last_unobservable_in_flight: AtomicI64::new(0),
-            });
+            let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
+            let (since, resumed_key) = match resumed {
+                Some((since, pk)) => (since, Some(pk)),
+                None => {
+                    let load = Arc::new(WorkerLoad {
+                        on: Tally::default(),
+                        sent: Tally::default(),
+                        over: AtomicU64::new(UNCOUNTED | UNREPORTED),
+                        stated: load_limits.unstated(),
+                        near: Tally::default(),
+                        restating: AtomicU32::new(0),
+                        live_worker: reads_if.then(|| Arc::downgrade(&self.worker)),
+                        unsent_in_flight: AtomicI64::new(0),
+                        tx_active: AtomicU32::new(0),
+                        tx_epoch: AtomicU64::new(0),
+                        rejudge: AtomicBool::new(false),
+                        worker: (id, first, self.ranks),
+                        report_at: AtomicU64::new(0),
+                        load_panicked: AtomicBool::new(false),
+                    });
+                    load.near.state((i64::MAX, i64::MAX, i64::MAX));
+                    let since = Arc::new(Since {
+                        load_limits: Arc::clone(load_limits),
+                        pool,
+                        worker: (id, first, self.ranks),
+                        memberships: AtomicUsize::new(1),
+                        load,
+                        unobservable,
+                        last_unobservable_in_flight: AtomicI64::new(0),
+                    });
+                    (since, None)
+                }
+            };
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),
@@ -1906,6 +1942,10 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            if resumed_key.is_some() {
+                since.reactivate();
+            }
+            load_limits.size_on(pool, (id, first), Some(&since.load));
             if unobservable {
                 load_limits.unobservable_joined();
             }
@@ -1919,9 +1959,9 @@ impl Held {
                 unobservable,
                 _observer: observer,
             });
-            return true;
+            return Some(resumed_key);
         }
-        false
+        None
     }
 
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
@@ -2000,6 +2040,34 @@ fn listed_upgrade((workers, token, ..): &Listed) -> Option<Workers> {
     workers.upgrade()
 }
 
+type WeakWorkers = Weak<[Arc<dyn Worker>]>;
+
+fn list_addr(ptr: *const [Arc<dyn Worker>]) -> usize {
+    ptr.cast::<()>() as usize
+}
+
+type ParkedKey = (u64, usize, Key, usize);
+
+#[derive(Debug)]
+struct ParkedSince {
+    list: WeakWorkers,
+    worker: Weak<dyn Worker>,
+    since: Weak<Since>,
+}
+
+impl ParkedSince {
+    fn live(&self) -> bool {
+        self.list.strong_count() != 0
+            && self.worker.strong_count() != 0
+            && self
+                .since
+                .upgrade()
+                .is_some_and(|s| s.load.over.load(SeqCst) & RETIRED != 0)
+    }
+}
+
+type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
@@ -2025,6 +2093,7 @@ struct Kept {
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
+    parked: ParkedMap,
     share_changed: bool,
 }
 
@@ -2849,6 +2918,7 @@ impl Admitted {
             by_url,
             unobservable,
             expiries,
+            parked,
             ..
         } = kept;
         let ranks = workers
@@ -2860,6 +2930,7 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
+        let mut resumed_parked = Vec::new();
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -2885,8 +2956,12 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if held.join(load_limits, pool, key, wake) {
+            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
+            {
                 mark_dirty(dirty, key, held.ranks);
+                if let Some(pk) = resumed {
+                    resumed_parked.push(pk);
+                }
             }
             if held.of.last().is_some_and(|m| m.unobservable) {
                 sync_unobservable(unobservable, key, held);
@@ -2907,6 +2982,9 @@ impl Admitted {
         let standing = &mut known[known_idx].lists[pool];
         if !standing.iter().any(same) {
             standing.push((listed, token, labels, keys));
+        }
+        for pk in resumed_parked {
+            parked.remove(&pk);
         }
     }
 
@@ -3080,6 +3158,7 @@ impl Admitted {
             by_url,
             unobservable,
             expiries,
+            parked,
             share_changed,
         } = kept;
         let latest = latest.as_deref();
@@ -3094,13 +3173,29 @@ impl Admitted {
         };
         if let Some(deferred) = deferred.as_deref_mut() {
             let mut standing = FxHashSet::default();
+            let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
+                FxHashMap::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
                 let listed = every.any(listed_live);
                 let unasked = !listed && known.load_limits.never_listed();
+                let number = known.load_limits.number();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    lists.retain(listed_live);
+                    lists.retain(|entry| {
+                        if listed_live(entry) {
+                            return true;
+                        }
+                        if entry.0.strong_count() != 0 {
+                            for &(_, key) in &entry.3 {
+                                expired_lists
+                                    .entry((number, pool, key))
+                                    .or_default()
+                                    .push(Weak::clone(&entry.0));
+                            }
+                        }
+                        false
+                    });
                     let keys = lists.iter().flat_map(|(_, _, _, keys)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
@@ -3131,10 +3226,23 @@ impl Admitted {
                     mark_dirty(dirty, *key, held.ranks);
                 }
                 for member in leave {
+                    let number = member.load_limits.number();
                     if member.unobservable {
-                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                        unindex_unobservable(unobservable, number, *key);
                     }
                     member.since.gone();
+                    if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
+                        for list in lists {
+                            parked.insert(
+                                (number, member.pool, *key, list_addr(list.as_ptr())),
+                                ParkedSince {
+                                    list: Weak::clone(list),
+                                    worker: Arc::downgrade(&held.worker),
+                                    since: Arc::downgrade(&member.since),
+                                },
+                            );
+                        }
+                    }
                 }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
@@ -3178,6 +3286,9 @@ impl Admitted {
             if !dirty.is_empty() {
                 sync_senders(workers, &self.senders, dirty);
                 dirty.clear();
+            }
+            if !parked.is_empty() {
+                parked.retain(|_, entry| entry.live());
             }
         }
         let (given, published) = if self.hears_no_report.load(Relaxed) {
