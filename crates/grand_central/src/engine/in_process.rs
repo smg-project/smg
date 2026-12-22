@@ -967,7 +967,9 @@ impl InProcess {
                 };
                 let now = Instant::now();
                 door.word_caught(|| {
-                    if admitted.restated_of_added(&target, &door.clock, now) {
+                    let (reopened, faults) = admitted.restated_of_added(&target, &door.clock, now);
+                    door.note_upkeep(faults);
+                    if reopened {
                         door.tickets.reported(&*document, now);
                     }
                 });

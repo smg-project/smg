@@ -450,7 +450,8 @@ impl Loaded<'_, '_> {
                 // The request's own workers are restated first: their loads then read its
                 // ended sends no more.
                 let now = Instant::now();
-                let reopened = admitted.restated_of(&went(), &self.object.clock, now);
+                let (reopened, faults) = admitted.restated_of(&went(), &self.object.clock, now);
+                self.object.note_upkeep(faults);
                 let order = (list.model(), listed.pools());
                 let (taken, deferred, wakes) = tickets.handed(&room, order, self.document, now);
                 if !taken {
@@ -813,10 +814,11 @@ impl InProcess {
         let (rooms, now) = (self.in_force(), Instant::now());
         // Every guard drop and end restates the worker, whatever became of the room's one turn: its
         // stated load includes the send until restated.
-        let reopened = match (went, rooms.spec.engine().admitted()) {
+        let (reopened, faults) = match (went, rooms.spec.engine().admitted()) {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
-            _ => false,
+            _ => (false, 0),
         };
+        self.note_upkeep(faults);
         let mut wakes = None;
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
@@ -912,7 +914,8 @@ impl LoadReleased for InProcess {
         }
         let (rooms, now) = (self.in_force(), Instant::now());
         if let Some(admitted) = rooms.spec.engine().admitted() {
-            let mut reopened = admitted.restated_of(went, &self.clock, now);
+            let (mut reopened, faults) = admitted.restated_of(went, &self.clock, now);
+            self.note_upkeep(faults);
             if admitted.reads_in_flight() {
                 admitted.rejudge_in_flight_after_restate(
                     (went.id, went.dp_rank),
