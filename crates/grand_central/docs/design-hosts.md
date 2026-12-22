@@ -34,7 +34,7 @@ A host's start has these steps.
    A host with no load monitor or no index says `None`.
    The call returns the engine, which lives as long as the process, and the engine's own task.
 2. **It spawns that task, once,** on a runtime of its choice, which needs its timer on.
-   The task does five things:
+   The task does six things:
 
    - it runs the upkeep once a second;
 
@@ -44,7 +44,9 @@ A host's start has these steps.
 
    - it tells each new load report to the policies that keep them;
 
-   - it fills the cells of the lists the host handed, ahead of their requests.
+   - it fills the cells of the lists the host handed, ahead of their requests;
+
+   - it wakes orders owed a deferred pass after a starved promotion or a filing pass that emptied its queue.
 
 3. **It keeps an empty cell beside each published worker list**: a `ListCell` in its value of a membership generation.
    The cell is lent with the list as a `LentList`, with `facts` where the host knows a fact of its workers that their objects do not hold.
@@ -266,7 +268,7 @@ The start answers the task, and the host spawns it on a runtime of its choice: t
 The call is marked `#[must_use]`, with the reason that the task does nothing until it is spawned.
 So the compiler warns a caller that drops the whole answer.
 It does not warn a caller that keeps the engine and drops the task.
-That caller's engine keeps no load snapshot, runs no upkeep, tells no policy a load report and fills no cell ahead of a request.
+That caller's engine keeps no load snapshot, runs no upkeep, skips deferred order wakes, tells no policy a load report and fills no cell ahead of a request.
 By itself it tells the policies no worker either, with one exception: a later document put in force has the policies it builds new told the workers that stand (section 8.1, step 6).
 
 The start takes no worker lists.
@@ -274,7 +276,7 @@ Each request gives its own.
 The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below).
 
 The engine's background task does what a host did by hand.
-Five of its jobs are built (`InProcess::run`), the five that section 8.1's step 2 lists:
+Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 lists:
 
 1. the upkeep, once a second;
 
@@ -284,7 +286,9 @@ Five of its jobs are built (`InProcess::run`), the five that section 8.1's step 
 
 4. each new load report told to a policy that keeps a number of it;
 
-5. a model's cells filled ahead of its requests, for a host that handed its lists.
+5. a model's cells filled ahead of its requests, for a host that handed its lists;
+
+6. deferred passes woken on the orders owed one after a starved promotion or a filing pass that emptied its queue (a controller's `Gateways::run` runs the same wake).
 
 A host that builds another load monitor hands its channel again (`engine.set_loads`): a channel ends with its monitor.
 
