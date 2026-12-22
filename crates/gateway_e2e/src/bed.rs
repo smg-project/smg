@@ -103,6 +103,8 @@ pub(crate) struct Program {
 
 pub struct Bed {
     gateways: Vec<Gateway>,
+    cell: Option<cell::Cell>,
+    pub(crate) explain_sample: bool,
     controller: Option<Controller>,
     controller_place: Option<ControllerPlace>,
     pub workers: Vec<Worker>,
@@ -216,6 +218,8 @@ impl Bed {
             {
                 Ok(mut bed) => {
                     bed.specs = cell.specs.clone();
+                    bed.explain_sample =
+                        crate::trace::spec_explain_sample(&cell.spec_text).is_some();
                     return Ok(bed);
                 }
                 Err(error) if try_again(&error, tries, deadline) => tries += 1,
@@ -252,6 +256,8 @@ impl Bed {
     ) -> Self {
         Self {
             gateways: Vec::new(),
+            cell: None,
+            explain_sample: false,
             controller: None,
             controller_place: None,
             workers: Vec::new(),

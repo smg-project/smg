@@ -163,9 +163,8 @@ impl Run {
     pub(super) fn begin_update(&self) {
         // SeqCst against inserters' `inflight` and active writers' `active_runs`; the Release
         // fence orders the step's stores so a reader seeing any of them fails its version check.
-        let v = self.version.load(Ordering::Relaxed);
-        self.version
-            .store((v & !SEQ_MASK) + ((v + 1) & SEQ_MASK), Ordering::SeqCst);
+        let (ver, v) = (&self.version, self.version.load(Ordering::Relaxed));
+        ver.store((v & !SEQ_MASK) + ((v + 1) & SEQ_MASK), Ordering::SeqCst);
         fence(Ordering::Release);
     }
 
@@ -175,11 +174,10 @@ impl Run {
 
     /// Closes a seqlock step and updates bits 24..32; callers must hold `meta`.
     pub(super) fn end_update_flags(&self, clear: u64, set: u64) {
-        let v = self.version.load(Ordering::Relaxed);
+        let (ver, v) = (&self.version, self.version.load(Ordering::Relaxed));
         let seq = (v + 1) & SEQ_MASK;
         (seq == 0).then(|| SEQLOCK_WRAPS.fetch_add(1, Ordering::AcqRel));
-        self.version
-            .store((v & !(SEQ_MASK + clear)) + set + seq, Ordering::Release);
+        ver.store((v & !(SEQ_MASK + clear)) + set + seq, Ordering::Release);
     }
 
     /// Advances the generation and resets the window; callers must hold `meta`.

@@ -19,8 +19,6 @@ pub(super) const PROMOTE_MISSES: u64 = 4;
 pub(super) enum Flip {
     Join,
     Leave,
-    Sync,
-    Hint,
 }
 
 pub(super) const fn hot_slot(v: u64) -> Option<usize> {
@@ -68,9 +66,8 @@ impl HotCoverage {
         self.read_words(&mut vals[..words], n.load(Acquire));
         fence(Acquire);
         for (i, &v) in vals[..words].iter().enumerate() {
-            if let Some(c) = (v != 0).then(|| to.cell_or_make(i)).or_else(|| to.cell(i)) {
-                (c.load(Relaxed) != v).then(|| c.store(v, Release));
-            }
+            let cell = (v != 0).then(|| to.cell_or_make(i)).or_else(|| to.cell(i));
+            let _ = cell.map(|c| (c.load(Relaxed) != v).then(|| c.store(v, Release)));
         }
     }
 
@@ -80,13 +77,12 @@ impl HotCoverage {
         (op == Flip::Join).then(|| st.fetch_or(bit, SeqCst));
         (op == Flip::Leave).then(|| st.fetch_and(!bit, SeqCst));
         if v & HOT_DIRECT == 0 {
-            let target = self.seq[0].load(SeqCst) + 1;
-            self.seq[1].fetch_max(target, SeqCst);
-            while self.seq[2].load(Acquire) < target {
+            let (s, target) = (&self.seq, self.seq[0].load(SeqCst) + 1);
+            s[1].fetch_max(target, SeqCst);
+            while s[2].load(Acquire) < target {
                 if self.combining.load(Relaxed) {
                     std::hint::spin_loop();
                 } else if !self.combining.swap(true, Acquire) {
-                    let s = &self.seq;
                     for _ in (0..8).take_while(|_| s[1].load(SeqCst) != s[0].load(Relaxed)) {
                         let cur = s[0].load(Relaxed) + 1;
                         s[0].store(cur, Release);
@@ -169,17 +165,17 @@ impl ChainIndex {
         v & HOT_DIRECT != 0 && self.slab.hot_get(v).is_some_and(HotCoverage::hinted)
     }
 
-    pub(super) fn switch_hot(&self, id: u32) {
+    /// Locks `meta` and switches a live direct hot run to combined mode (`force` bypasses hint).
+    pub(super) fn switch_hot(&self, id: u32, force: bool) {
         let m = self.slab.writer(id).meta.lock();
-        (!m.dead).then(|| self.set_full(id, self.slab.coverage(id), 0, Flip::Sync));
+        (!m.dead).then(|| self.apply_hot(id, self.slab.coverage(id), None, force));
     }
 
     pub(super) fn drain_hot(&self, id: u32, v: u64) {
-        if v & HOT_MASK != 0 {
-            for s in &self.active_runs[..self.interned_workers.load(SeqCst)] {
-                while s.load(SeqCst) == id {
-                    std::hint::spin_loop();
-                }
+        let n = (v & HOT_MASK != 0).then(|| self.interned_workers.load(SeqCst));
+        for s in &self.active_runs[..n.unwrap_or(0)] {
+            while s.load(SeqCst) == id {
+                std::hint::spin_loop();
             }
         }
     }
@@ -199,23 +195,34 @@ impl ChainIndex {
         p.1.fetch_or(1u64 << slot, Release);
     }
 
+    /// Flips worker `w`'s full-run bit under `meta`, draining on witness handoff or hinted switch.
     pub(super) fn set_full(&self, id: u32, cov: Coverage<'_>, w: u32, op: Flip) {
+        self.apply_hot(id, cov, Some((w, op)), false);
+    }
+
+    /// Under `meta`, drains and switches an even hinted direct hot run to combined mode.
+    pub(super) fn switch_if_hinted(&self, id: u32) {
+        self.apply_hot(id, self.slab.coverage(id), None, false);
+    }
+
+    fn apply_hot(&self, id: u32, cov: Coverage<'_>, change: Option<(u32, Flip)>, force: bool) {
         let run = self.slab.run(id);
         let v = run.version.load(Relaxed);
-        let flip = matches!(op, Flip::Join | Flip::Leave);
         if let Some(h) = self.slab.hot_get(v) {
             let (wit, even) = (h.witness.0.load(Relaxed), v & 1 == 0);
-            let handoff = op == Flip::Leave && wit == w;
-            let switch = even && v & HOT_DIRECT != 0 && (op == Flip::Sync || h.hinted());
+            let handoff = matches!(change, Some((w, Flip::Leave)) if wit == w);
+            let switch = even && v & HOT_DIRECT != 0 && (force || h.hinted());
             let top = switch || (handoff && even);
             top.then(|| run.begin_update());
             (handoff || switch).then(|| self.drain_hot(id, v));
-            flip.then(|| h.flip(cov, &self.slab, &self.interned_workers, w, op, v));
-            (op == Flip::Join && wit == GONE).then(|| h.witness.0.store(w, Release));
+            if let Some((w, op)) = change {
+                h.flip(cov, &self.slab, &self.interned_workers, w, op, v);
+                (op == Flip::Join && wit == GONE).then(|| h.witness.0.store(w, Release));
+            }
             handoff.then(|| h.witness.0.store(h.any_holder(), Release));
             switch.then(|| h.copy_into(cov, &self.slab, &self.interned_workers));
             top.then(|| run.end_update_flags(if switch { HOT_DIRECT } else { 0 }, 0));
-        } else if flip {
+        } else if let Some((w, op)) = change {
             (if op == Flip::Join { set } else { clear })(cov, w);
         }
     }
