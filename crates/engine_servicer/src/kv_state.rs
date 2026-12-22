@@ -17,7 +17,7 @@ use crate::kv_wire::MAIN_ATTENTION_KINDS;
 /// The gateway's `COPIES_CAP` in `crates/worker/src/kv_events/apply.rs`, mirrored so a snapshot
 /// rebuilds the counts the gateway would hold.
 pub const COPIES_CAP: u32 = 8;
-const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
+const _: () = assert!(COPIES_CAP <= u8::BITS);
 
 /// The most blocks a snapshot chunk holds, doubled while a rank would get more chunks than it has
 /// sequences to number them.
@@ -110,6 +110,8 @@ pub(crate) struct SlotBlock {
     token_pool: u8,
     flags: u8,
     copies: u8,
+    /// Bit i is set if copy i differs from the first store's parent requirement.
+    different_parent_mask: u8,
 }
 
 const _: () = assert!(size_of::<Option<SlotBlock>>() <= 64);
@@ -140,7 +142,7 @@ impl Deref for TokenSlice {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LiveBlock {
     slot: SlotBlock,
     pub tokens: TokenSlice,
@@ -354,7 +356,13 @@ impl RankBlocks {
         self.copying.iter().any(|log| log.id == id)
     }
 
-    fn store(&mut self, k: BlockKey, toks: &[u32], f: impl FnOnce() -> SlotBlock) -> Option<bool> {
+    fn store(
+        &mut self,
+        k: BlockKey,
+        toks: &[u32],
+        require_parent: bool,
+        f: impl FnOnce() -> SlotBlock,
+    ) -> Option<bool> {
         match self.index.entry(k) {
             hash_map::Entry::Occupied(occupied) => {
                 let slot = *occupied.get();
@@ -362,7 +370,11 @@ impl RankBlocks {
                     return None;
                 }
                 keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
-                self.slots[slot as usize].as_mut()?.copies += 1;
+                let block = self.slots[slot as usize].as_mut()?;
+                if require_parent != block.tail.require_parent {
+                    block.different_parent_mask |= 1 << block.copies;
+                }
+                block.copies += 1;
                 Some(false)
             }
             hash_map::Entry::Vacant(vacant) => {
@@ -394,7 +406,9 @@ impl RankBlocks {
             return false;
         };
         if block.copies > 1 {
+            // Removals name only the hash. Retire the last counted copy.
             block.copies -= 1;
+            block.different_parent_mask &= !(1 << block.copies);
         } else {
             let (pool, tok) = (block.token_pool, block.token_slot);
             occupied.remove();
@@ -513,9 +527,11 @@ impl LiveState {
         let tail = self.tail_for(stored);
         let blocks = self.ranks.entry(rank).or_default();
         let mut parent = stored.parent_block_hash;
+        let require_parent = stored.require_parent;
         for block in &stored.blocks {
             let key = (tier, lane, block.block_hash);
-            if let Some(overflow) = blocks.store(key, &block.token_ids, || {
+            let tokens = &block.token_ids;
+            if let Some(overflow) = blocks.store(key, tokens, require_parent, || {
                 self.order += 1;
                 let mut flags = 0u8;
                 if parent.is_some() {
@@ -546,6 +562,7 @@ impl LiveState {
                     token_pool: TOKEN_POOL_EMPTY,
                     flags,
                     copies: 1,
+                    different_parent_mask: 0,
                 }
             }) {
                 self.blocks += 1;
@@ -816,6 +833,26 @@ pub(crate) struct SnapshotEntry {
     pub(crate) copies: u32,
 }
 
+impl SnapshotEntry {
+    fn push_copies(&self, out: &mut Vec<Arc<LiveBlock>>, start: u32) {
+        // Only mixed copies need a second tail. Keep sharing the token slice.
+        let mut alternate = None;
+        for i in start..self.copies {
+            let block = if self.block.different_parent_mask & (1 << i) == 0 {
+                &self.block
+            } else {
+                alternate.get_or_insert_with(|| {
+                    let mut other = (*self.block).clone();
+                    let tail = Arc::make_mut(&mut other.slot.tail);
+                    tail.require_parent = !tail.require_parent;
+                    Arc::new(other)
+                })
+            };
+            out.push(Arc::clone(block));
+        }
+    }
+}
+
 /// The live set at one point of the stream, unordered.
 pub struct Snapshot {
     pub(crate) ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
@@ -1082,12 +1119,6 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
     }
     let mut done = vec![false; entries.len()];
     let mut path: Vec<u32> = Vec::new();
-    let push_units = |index: usize, out: &mut Vec<Arc<LiveBlock>>| {
-        let entry = &entries[index];
-        for _ in 0..entry.copies {
-            out.push(Arc::clone(&entry.block));
-        }
-    };
     for index in 0..entries.len() {
         if done[index] {
             continue;
@@ -1114,7 +1145,7 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
         for &first in path.iter().rev() {
             let mut ancestor = first;
             while ancestor != NO_NEXT {
-                push_units(ancestor as usize, &mut out);
+                entries[ancestor as usize].push_copies(&mut out, 0);
                 ancestor = next[ancestor as usize];
             }
         }
@@ -1123,29 +1154,18 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
             let s = sibling as usize;
             if !done[s] {
                 done[s] = true;
-                push_units(s, &mut out);
+                entries[s].push_copies(&mut out, 0);
             }
             sibling = next[s];
         }
     }
     if let Some(entry) = &leading {
-        for _ in 1..entry.copies {
-            out.push(Arc::clone(&entry.block));
-        }
+        entry.push_copies(&mut out, 1);
     }
     for entry in grouped {
-        for _ in 0..entry.copies {
-            out.push(Arc::clone(&entry.block));
-        }
+        entry.push_copies(&mut out, 0);
     }
     out
-}
-
-/// Whether unit `at` is one of several copies of the same block (copies are
-/// adjacent in the emission order).
-fn is_copy(units: &[Arc<LiveBlock>], at: usize) -> bool {
-    (at > 0 && Arc::ptr_eq(&units[at - 1], &units[at]))
-        || (at + 1 < units.len() && Arc::ptr_eq(&units[at], &units[at + 1]))
 }
 
 /// Each extra copy of a block is its own single-block event so the gateway counts it.
@@ -1153,9 +1173,9 @@ fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent
     let mut start = 0;
     while start < units.len() {
         let mut end = start + 1;
-        if !is_copy(units, start) {
+        if units[start].copies == 1 {
             while end < units.len()
-                && !is_copy(units, end)
+                && units[end].copies == 1
                 && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
