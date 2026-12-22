@@ -3657,9 +3657,18 @@ expect:
         "{ type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
         "{ type: audio_url, audio_url: { url: \"data:audio/wav;base64,AA==\" } }",
     );
+    let with_array_tool = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - [\"tool\", [{ type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }], \"c1\"]",
+    );
     let want =
         "step 1 of the script: `send.ends` on a non-held EPD media send is not supported yet";
-    for text in [delayed_encoder.to_string(), with_chat_query, with_audio] {
+    for text in [
+        delayed_encoder.to_string(),
+        with_chat_query,
+        with_audio,
+        with_array_tool,
+    ] {
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
@@ -3695,6 +3704,14 @@ expect:
         "      body:\n        model: mock-model\n        messages:\n          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n",
         "      path: /v1/completions\n      body: { model: mock-model, prompt: hi }\n",
     );
+    let array_tool_text = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - [\"tool\", \"ok\", \"c1\"]",
+    );
+    let array_function_media = delayed_encoder.replace(
+        "          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "          - [\"function\", [{ type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }], \"fn1\"]",
+    );
     for (label, text) in [
         ("held image", held_image),
         ("text with assistant refusal", text_with_refusal),
@@ -3702,6 +3719,8 @@ expect:
         ("non-held image without ends", without_ends),
         ("PD-only image with ends", pd_only),
         ("completions with ends", completions),
+        ("array tool text", array_tool_text),
+        ("array function media", array_function_media),
     ] {
         parse(&text).unwrap_or_else(|err| panic!("should accept {label}: {err:#}"));
     }

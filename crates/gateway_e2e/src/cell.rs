@@ -329,8 +329,16 @@ pub(crate) fn media_item_count(body: Option<&Value>) -> usize {
         return 0;
     };
     msgs.iter()
-        .filter(|m| !matches!(m["role"].as_str(), Some("assistant" | "function")))
-        .filter_map(|m| m["content"].as_array())
+        .filter_map(|m| {
+            let (role, content) = match m.as_array() {
+                Some(arr) => (arr.first().and_then(Value::as_str), arr.get(1)?),
+                None => (m["role"].as_str(), &m["content"]),
+            };
+            if matches!(role, Some("assistant" | "function")) {
+                return None;
+            }
+            content.as_array()
+        })
         .map(|p| count(p))
         .sum()
 }
