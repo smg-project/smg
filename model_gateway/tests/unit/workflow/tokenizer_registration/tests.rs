@@ -2702,6 +2702,10 @@ async fn cancelling_during_revalidation_does_not_leak_bundle_multimodal_config_t
         parsed_mm.load(Ordering::SeqCst),
         "pause must occur only after the bundle parsed Some(mm_config)"
     );
+    assert!(
+        !app_context.tokenizer_registry.contains("m"),
+        "pause must occur during pre-publication revalidation before publication"
+    );
     attempt1.abort();
     let _ = attempt1.await;
     server.abort();
@@ -3395,4 +3399,241 @@ async fn retry_after_post_rollback_snapshot_cancellation_uses_fresh_id() {
         "delayed DELETE for the rolled-back UUID must not remove the replacement"
     );
     assert!(app_context.tokenizer_registry.get_by_name("m").is_some());
+}
+
+#[tokio::test]
+async fn concurrent_worker_load_waits_for_provisional_validation_and_preserves_failure_after_timeout(
+) {
+    let old_dir = tokenizer_dir_with_token("old_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+    app_context.tokenizer_load_failures.load_started("m");
+    app_context.tokenizer_load_failures.load_started("m");
+
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let paused_slot = Arc::new(Mutex::new(Some(paused_tx)));
+    let ctx_ref = Arc::clone(&app_context);
+    let before_current_worker: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx_ref);
+        let paused_slot = Arc::clone(&paused_slot);
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m") {
+                if let Some(tx) = paused_slot.lock().await.take() {
+                    let _ = tx.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    });
+    let hooks = TestStepHooks {
+        before_current_worker: Some(before_current_worker),
+        ..Default::default()
+    };
+
+    let mut ctx1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test aborts the spawned task")]
+    let attempt1 = tokio::spawn(async move { execute_load_step(&mut ctx1, hooks).await });
+
+    paused_rx
+        .await
+        .expect("attempt 1 paused during post-publish validation");
+    assert!(app_context.tokenizer_registry.contains("m"));
+
+    assert!(app_context
+        .worker_registry
+        .replace(&worker_id, worker_without_source("grpc://w1:30000", "m")));
+
+    let mut ctx2 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t2", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    let (dup_done_tx, mut dup_done_rx) = oneshot::channel();
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let dup = tokio::spawn(async move {
+        let res = LoadTokenizerStep.execute(&mut ctx2).await;
+        let _ = dup_done_tx.send(());
+        res
+    });
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        dup_done_rx.try_recv().is_err(),
+        "concurrent duplicate load must wait while provisional tokenizer is validating"
+    );
+
+    attempt1.abort();
+    let _ = attempt1.await;
+    note_tokenizer_load_outcome(
+        &app_context.tokenizer_load_failures,
+        &app_context.tokenizer_registry,
+        &app_context.worker_registry,
+        "m",
+        &Err("step timed out".to_string()),
+    );
+
+    let dup_res = dup.await.expect("duplicate task finishes");
+    let dup_outcome = dup_res
+        .as_ref()
+        .map(|_| "ok".to_string())
+        .map_err(|e| e.to_string());
+    note_tokenizer_load_outcome(
+        &app_context.tokenizer_load_failures,
+        &app_context.tokenizer_registry,
+        &app_context.worker_registry,
+        "m",
+        &dup_outcome,
+    );
+    let err = dup_res.expect_err("duplicate load must recheck after rollback and fail");
+    assert!(
+        err.to_string().contains("supplies a tokenizer source"),
+        "unexpected error: {err}"
+    );
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+    assert!(
+        matches!(
+            app_context.tokenizer_load_failures.get("m"),
+            Some(TokenizerLoadFailure::Failed(_))
+        ),
+        "publisher timeout followed by duplicate recheck must preserve failure instead of leaving clients on tokenizer_not_ready"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_worker_load_waits_for_provisional_rollback_and_loads_replacement() {
+    let old_dir = tokenizer_dir_with_token("old_tok");
+    let new_dir = tokenizer_dir_with_token("new_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let paused_slot = Arc::new(Mutex::new(Some(paused_tx)));
+    let ctx_ref = Arc::clone(&app_context);
+    let before_current_worker: PhaseHook = Arc::new(move |_url, _tpl| {
+        let ctx = Arc::clone(&ctx_ref);
+        let paused_slot = Arc::clone(&paused_slot);
+        Box::pin(async move {
+            if ctx.tokenizer_registry.contains("m") {
+                if let Some(tx) = paused_slot.lock().await.take() {
+                    let _ = tx.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    });
+    let hooks = TestStepHooks {
+        before_current_worker: Some(before_current_worker),
+        ..Default::default()
+    };
+
+    let mut ctx1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test aborts the spawned task")]
+    let attempt1 = tokio::spawn(async move { execute_load_step(&mut ctx1, hooks).await });
+
+    paused_rx
+        .await
+        .expect("attempt 1 paused during post-publish validation");
+    assert!(app_context.tokenizer_registry.contains("m"));
+
+    assert!(app_context.worker_registry.replace(
+        &worker_id,
+        worker_with_source("grpc://w1:30000", "m", &new_source, None),
+    ));
+
+    let mut ctx2 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t2", "m", &new_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    let (dup_done_tx, mut dup_done_rx) = oneshot::channel();
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let dup = tokio::spawn(async move {
+        let res = LoadTokenizerStep.execute(&mut ctx2).await;
+        let _ = dup_done_tx.send(());
+        res
+    });
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        dup_done_rx.try_recv().is_err(),
+        "concurrent duplicate load must wait while provisional tokenizer is validating"
+    );
+
+    attempt1.abort();
+    let _ = attempt1.await;
+
+    assert_eq!(
+        dup.await
+            .expect("duplicate task finishes")
+            .expect("duplicate load publishes replacement after rollback"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("duplicate load must repeat lookup and publish replacement after rollback");
+    assert_eq!(entry.id, "t2");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("new_tok"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_tok"), None);
+}
+
+#[tokio::test]
+async fn load_gate_cleans_up_entries_after_release_and_cancellation() {
+    let failures = TokenizerLoadFailures::new();
+    let g1 = failures.lock_name("m").await;
+    assert_eq!(failures.load_gates.len(), 1);
+    {
+        let waiter = failures.lock_name("m");
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("second caller must wait while gate is held"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    assert_eq!(failures.load_gates.len(), 1);
+    drop(g1);
+    assert!(failures.load_gates.is_empty());
 }

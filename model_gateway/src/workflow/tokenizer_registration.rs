@@ -110,12 +110,31 @@ struct ModelLoadState {
     failure: Option<TokenizerLoadFailure>,
 }
 
+struct LoadGateCleanup<'a> {
+    locks: &'a DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    key: String,
+}
+
+impl Drop for LoadGateCleanup<'_> {
+    fn drop(&mut self) {
+        self.locks
+            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
+struct LoadGateGuard<'a> {
+    // Dropped first so the mutex releases before cleanup checks `Arc::strong_count`.
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+    _cleanup: LoadGateCleanup<'a>,
+}
+
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
 /// With autoload enabled, requests for a served model missing its tokenizer get a retry hint
 /// unless a [`TokenizerLoadFailure`] is recorded.
 #[derive(Debug, Default)]
 pub struct TokenizerLoadFailures {
     by_model: DashMap<String, ModelLoadState>,
+    load_gates: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl TokenizerLoadFailures {
@@ -179,6 +198,23 @@ impl TokenizerLoadFailures {
         self.by_model.remove_if(model, |_, state| {
             state.in_flight == 0 && state.failure.is_none()
         });
+    }
+
+    async fn lock_name(&self, name: &str) -> LoadGateGuard<'_> {
+        let cleanup = LoadGateCleanup {
+            locks: &self.load_gates,
+            key: name.to_string(),
+        };
+        let lock = self
+            .load_gates
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let permit = lock.lock_owned().await;
+        LoadGateGuard {
+            _permit: permit,
+            _cleanup: cleanup,
+        }
     }
 }
 
@@ -254,12 +290,18 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
             }
         );
 
-        if config.for_worker {
+        let name = config.name.clone();
+        let for_worker = config.for_worker;
+        // Serialize loads per name across post-publish validation and rollback so a duplicate
+        // cannot observe `AlreadyExists` for a provisional tokenizer.
+        let _name_gate = app_context.tokenizer_load_failures.lock_name(&name).await;
+
+        if for_worker {
             return execute_worker_load(&app_context, context).await;
         }
 
+        let config = &context.data.config;
         let id = config.id.clone();
-        let name = config.name.clone();
         let source = config.source.clone();
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
