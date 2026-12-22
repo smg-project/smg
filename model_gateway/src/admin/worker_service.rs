@@ -950,6 +950,7 @@ impl WorkerService {
 
         // An id with no worker is a POST's registration still in flight; removing it cancels that
         // job, which releases the id and the URL when it ends.
+        let mut cancelled_in_flight = false;
         if self.worker_registry.get(&worker_id).is_none() {
             match cancel_registration(
                 job_queue,
@@ -961,15 +962,13 @@ impl WorkerService {
             .await
             .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?
             {
-                CancelRegistrationOutcome::Cancelled
-                    if self.worker_registry.get(&worker_id).is_none() =>
-                {
-                    return Ok(DeleteWorkerResult { worker_id, url });
+                CancelRegistrationOutcome::Cancelled => {
+                    cancelled_in_flight = true;
                 }
                 CancelRegistrationOutcome::Superseded => {
                     return Ok(DeleteWorkerResult { worker_id, url });
                 }
-                CancelRegistrationOutcome::Cancelled | CancelRegistrationOutcome::NotInFlight => {}
+                CancelRegistrationOutcome::NotInFlight => {}
             }
         }
 
@@ -982,16 +981,28 @@ impl WorkerService {
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
-        if self.worker_registry.get(&worker_id).is_none() {
-            if let Some(initial) = initial_reservation.as_ref() {
-                if self.worker_registry.get_reservation_by_url(&url).as_ref() != Some(initial) {
-                    return Ok(DeleteWorkerResult { worker_id, url });
-                }
+        let has_own_worker = self.worker_registry.get(&worker_id).is_some();
+        if cancelled_in_flight && !has_own_worker && entries.is_empty() {
+            return Ok(DeleteWorkerResult { worker_id, url });
+        }
+        if let Some(initial) = initial_reservation.as_ref() {
+            let same_claim = initial_claim.is_some()
+                && job_queue.active_registration_claim(&url) == initial_claim;
+            let current = self.worker_registry.get_reservation_by_url(&url);
+            let superseded = if same_claim {
+                current.as_ref().is_none_or(|res| res.id() != &worker_id)
+            } else {
+                current.as_ref() != Some(initial)
+            };
+            if superseded {
+                return Ok(DeleteWorkerResult { worker_id, url });
             }
         }
         // The named worker's own id, not one read back through the URL: a registration landing at
         // the URL between the two reads is not this request's to remove.
-        entries.insert(worker_id.as_str().to_string(), None);
+        if entries.is_empty() || has_own_worker {
+            entries.insert(worker_id.as_str().to_string(), None);
+        }
         let job = Job::RemoveWorker {
             url: url.clone(),
             expected_revisions: Some(entries),
