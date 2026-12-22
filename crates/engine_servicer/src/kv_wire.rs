@@ -1060,7 +1060,11 @@ struct TierState {
     nameless_digests: BoundedCache<Digest32>,
     gap_namespaces: BoundedCache<Arc<CachedNamespace>, GAP_PARENT_CAP>,
     gap_digests: BoundedCache<Digest32, GAP_PARENT_CAP>,
+    /// `(source group, hash)` kind-less main copies `show_main` moved to the sole window-signal
+    /// group, or `None` when several signals made the gateway drop them, with removals left.
     migrated_sources: FxHashMap<(u32, i64), (Option<u32>, u8)>,
+    /// Copies migrated onto a `(target group, hash)` suppressed at the switch, so their removals
+    /// pass `Lane::Suppressed`; unsuppressing the group clears its entries.
     migrated_targets: FxHashMap<(u32, i64), u8>,
 }
 
