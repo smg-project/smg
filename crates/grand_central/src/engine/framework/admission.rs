@@ -399,21 +399,27 @@ impl LoadLimitRule {
     #[cfg(test)]
     #[inline(always)]
     fn added_on(&self, load: &WorkerLoad) -> f64 {
-        self.added_live(load, ReadMode::Admit, 0)
+        self.added_live(load, ReadMode::Admit)
     }
 
     fn added_for_usage(&self, load: &WorkerLoad, state: &AtomicU8) -> f64 {
-        self.added_live(load, ReadMode::Usage(state), 0)
+        self.added_live(load, ReadMode::Usage(state))
     }
 
     #[inline(always)]
-    fn added_live(&self, load: &WorkerLoad, mode: ReadMode<'_>, in_flight_offset: i64) -> f64 {
-        let (requests, tokens, left) = load.on.read();
-        let in_flight = if self.terms.in_flight == 0.0 {
+    fn live_in_flight(&self, load: &WorkerLoad, mode: ReadMode<'_>, in_flight_offset: i64) -> f64 {
+        if self.terms.in_flight == 0.0 {
             0.0
         } else {
             live_count_offset(load.read_in_flight(mode), in_flight_offset)
-        };
+        }
+    }
+
+    #[inline(always)]
+    fn added_live(&self, load: &WorkerLoad, mode: ReadMode<'_>) -> f64 {
+        // Sample in-flight before sends so a dispatch + guard-drop cannot under-read.
+        let in_flight = self.live_in_flight(load, mode, 0);
+        let (requests, tokens, left) = load.on.read();
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
@@ -462,16 +468,19 @@ impl LoadLimitRule {
         in_flight_offset: i64,
     ) -> ((f64, f64), f64) {
         let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
-        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            return (held, self.added_live(load, mode, in_flight_offset));
-        };
-        let in_f = if self.terms.in_flight == 0.0 {
-            0.0
-        } else {
-            live_count_offset(load.read_in_flight(mode), in_flight_offset)
-        };
-        let added = self.weighed_units([r, t, l, in_f]);
-        ((stated.reported(), 0.0), added)
+        // Sample in-flight before sends so a dispatch + guard-drop cannot under-read.
+        let in_flight = self.live_in_flight(load, mode, in_flight_offset);
+        if let Some([r, t, l]) = self.live_units(load, turn, held.1) {
+            return (
+                (stated.reported(), 0.0),
+                self.weighed_units([r, t, l, in_flight]),
+            );
+        }
+        let (requests, tokens, left) = load.on.read();
+        (
+            held,
+            self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight]),
+        )
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.

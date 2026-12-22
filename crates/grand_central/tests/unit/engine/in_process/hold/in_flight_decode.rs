@@ -1,8 +1,10 @@
 //! Multi-pool `candidate.in_flight` on the `decode` role (and alongside `prefill`).
 
 use std::{
+    cell::RefCell,
     future::Future,
     pin::pin,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -1351,6 +1353,43 @@ fn ready_decode(url: &str) -> Arc<dyn Worker> {
     Arc::new(built)
 }
 
+fn place_taking_alternate(
+    engine: &'static InProcess,
+    sides: &Sides,
+    decode_a: &Arc<dyn Worker>,
+    decode_b: &Arc<dyn Worker>,
+) -> (Placement<'static>, Arc<dyn Worker>, Arc<dyn Worker>) {
+    let url_a = decode_a.url().to_owned();
+    let url_b = decode_b.url().to_owned();
+    let seen_a = AtomicBool::new(false);
+    let seen_b = AtomicBool::new(false);
+    let rejected_first = AtomicBool::new(false);
+    let reject_target_zero = |w: &dyn Worker| {
+        let url = w.url();
+        let seen = if url == url_a {
+            seen_a.swap(true, Ordering::SeqCst)
+        } else if url == url_b {
+            seen_b.swap(true, Ordering::SeqCst)
+        } else {
+            return true;
+        };
+        if !seen {
+            return true;
+        }
+        rejected_first.swap(true, Ordering::SeqCst)
+    };
+    let req = PlaceRequest {
+        admits: Some(&reject_target_zero),
+        ..sides.request(true)
+    };
+    let placed = engine.place(&req).expect("takes alternate decode").kept();
+    if placed.decode_id() == Some(worker_id(decode_b.as_ref())) {
+        (placed, Arc::clone(decode_a), Arc::clone(decode_b))
+    } else {
+        (placed, Arc::clone(decode_b), Arc::clone(decode_a))
+    }
+}
+
 #[tokio::test]
 async fn decode_again_discounts_only_booked_or_live_ahead_member() {
     let mut spec = pair_spec(json!({
@@ -1361,41 +1400,6 @@ async fn decode_again_discounts_only_booked_or_live_ahead_member() {
         .overload
         .get_or_insert_default()
         .shed_when_all_vetoed = true;
-
-    let place_taking_alternate = |engine: &'static InProcess,
-                                  sides: &Sides,
-                                  decode_a: &Arc<dyn Worker>,
-                                  decode_b: &Arc<dyn Worker>| {
-        let url_a = decode_a.url().to_owned();
-        let url_b = decode_b.url().to_owned();
-        let seen_a = AtomicBool::new(false);
-        let seen_b = AtomicBool::new(false);
-        let rejected_first = AtomicBool::new(false);
-        let reject_target_zero = |w: &dyn Worker| {
-            let url = w.url();
-            let seen = if url == url_a {
-                seen_a.swap(true, Ordering::SeqCst)
-            } else if url == url_b {
-                seen_b.swap(true, Ordering::SeqCst)
-            } else {
-                return true;
-            };
-            if !seen {
-                return true;
-            }
-            rejected_first.swap(true, Ordering::SeqCst)
-        };
-        let req = PlaceRequest {
-            admits: Some(&reject_target_zero),
-            ..sides.request(true)
-        };
-        let placed = engine.place(&req).expect("takes alternate decode").kept();
-        if placed.decode_id() == Some(worker_id(decode_b.as_ref())) {
-            (placed, Arc::clone(decode_a), Arc::clone(decode_b))
-        } else {
-            (placed, Arc::clone(decode_b), Arc::clone(decode_a))
-        }
-    };
 
     let engine = counting_hosted(&spec);
     let prefills = side("prefill", WorkerType::Prefill, 1);
@@ -1915,4 +1919,83 @@ fn booking_only_decode_again_reuses_kept_decode_rows() {
             .join()
             .expect("worker thread completed");
     });
+}
+
+#[test]
+fn decode_again_discounted_read_sees_alternate_send_before_guard_drop() {
+    let mut spec = pair_spec(json!({
+        "decode": [{
+            "limit": 2,
+            "metrics": [
+                { "name": "sent.requests" },
+                { "name": "candidate.in_flight" },
+            ],
+        }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decode_a = ready_decode("grpc://decode-0:9000");
+    let decode_b = ready_decode("grpc://decode-1:9001");
+    let sides = Sides {
+        published: [
+            Arc::clone(&prefills),
+            Arc::from([Arc::clone(&decode_a), Arc::clone(&decode_b)]),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
+    };
+
+    let (mut alt, booked_d, taken_d) = place_taking_alternate(engine, &sides, &decode_a, &decode_b);
+    alt.sent(Side::Prefill);
+    let mut direct = engine
+        .place(&sides.request(true))
+        .expect("caller books the alternate decoder");
+    assert_eq!(direct.decode_id(), Some(worker_id(taken_d.as_ref())));
+
+    let fill_b1 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    let fill_b2 = WorkerLoadGuard::with_key(Arc::clone(&booked_d), None);
+    let alt_guard = WorkerLoadGuard::with_key(Arc::clone(&taken_d), None);
+    direct.sent(Side::Prefill);
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = Arc::clone(&fired);
+    let target_url = taken_d.url().to_owned();
+    let pending = Rc::new(RefCell::new(Some((alt, alt_guard))));
+    let settled = Rc::new(RefCell::new(None));
+    let pending_hook = Rc::clone(&pending);
+    let settled_hook = Rc::clone(&settled);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == target_url && !fired_hook.swap(true, Ordering::SeqCst) {
+            if let Some((mut alt, alt_guard)) = pending_hook.borrow_mut().take() {
+                alt.sent(Side::Decode);
+                drop(alt_guard);
+                *settled_hook.borrow_mut() = Some(alt);
+            }
+        }
+    });
+
+    let again = direct.decode_again(&sides.request(true));
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "discounted worker load hook must run during decode_again"
+    );
+    assert!(
+        matches!(
+            again,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "alternate dispatch+guard-drop (1+1 -> 2+1 -> 2+0) must not misread as 1+0: {again:?}"
+    );
+    drop(_hook);
+    drop((settled, pending, fill_b1, fill_b2, direct));
 }
