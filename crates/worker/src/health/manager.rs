@@ -57,7 +57,7 @@ use crate::{
         event::{WorkerConnected, WorkerEvent, WorkerSignal},
         Generation, ProbeSnapshot, WorkerId, WorkerOrigin, WorkerRegistry,
     },
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     settings::UnhealthyRemovalScope,
     worker::{
         EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, GrpcPolicyRefusal,
@@ -358,9 +358,134 @@ struct ProbeCompletion {
     worker: Arc<dyn Worker>,
     expected_revision: u64,
     launched_status: WorkerStatus,
+    launched_at: tokio::time::Instant,
     probe_result: WorkerResult<()>,
     probe_contact: Option<(u64, u64)>,
     http2_downgraded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LivenessProbeGate {
+    not_before: tokio::time::Instant,
+    pending: bool,
+}
+
+#[derive(Default)]
+struct LivenessProbeGates(FxHashMap<WorkerId, LivenessProbeGate>);
+
+impl LivenessProbeGates {
+    /// Bring a `Ready` worker vetoed `Unreachable` forward for probing, bounded to one probe per
+    /// timeout window so rapid liveness churn cannot flood probes.
+    fn probe_unreachable<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        worker_id: &WorkerId,
+        worker: &dyn Worker,
+        next_check: &mut DeadlineSchedule,
+        in_flight: &HashSet<WorkerId>,
+        config: &WorkerManagerConfig,
+    ) {
+        if worker.stall_reason() != Some(StallReason::Unreachable)
+            || worker.status() != WorkerStatus::Ready
+            || in_flight.contains(worker_id)
+        {
+            return;
+        }
+        let slot = ProbeSlot::of_worker(registry, worker_id, worker, WorkerStatus::Ready, config);
+        if !matches!(slot, ProbeSlot::Probe(_)) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let due = match self.0.get_mut(worker_id) {
+            Some(gate) if gate.not_before > now => {
+                gate.pending = true;
+                gate.not_before
+            }
+            _ => {
+                let gap = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
+                self.0.insert(
+                    worker_id.clone(),
+                    LivenessProbeGate {
+                        not_before: deadline_after(now, gap),
+                        pending: false,
+                    },
+                );
+                now
+            }
+        };
+        next_check.bring_forward(worker_id.clone(), due);
+    }
+
+    fn probe_unreachable_all<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        next_check: &mut DeadlineSchedule,
+        in_flight: &HashSet<WorkerId>,
+        config: &WorkerManagerConfig,
+    ) {
+        for descriptor in registry.reconcile_snapshot() {
+            if let Some(worker) = registry.get(&descriptor.worker_id) {
+                self.probe_unreachable(
+                    registry,
+                    &descriptor.worker_id,
+                    worker.as_ref(),
+                    next_check,
+                    in_flight,
+                    config,
+                );
+            }
+        }
+    }
+
+    fn on_stood_ready<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        worker_id: WorkerId,
+        worker: &dyn Worker,
+        launched_at: tokio::time::Instant,
+        next_check: &mut DeadlineSchedule,
+        config: &WorkerManagerConfig,
+    ) {
+        if worker.stall_reason() == Some(StallReason::Unreachable) {
+            let slot =
+                ProbeSlot::of_worker(registry, &worker_id, worker, WorkerStatus::Ready, config);
+            if matches!(slot, ProbeSlot::Probe(_)) {
+                let gap = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
+                let due = deadline_after(launched_at, gap);
+                self.0.insert(
+                    worker_id.clone(),
+                    LivenessProbeGate {
+                        not_before: due,
+                        pending: true,
+                    },
+                );
+                next_check.bring_forward(worker_id, due);
+            }
+            return;
+        }
+        let Some(gate) = self.0.get_mut(&worker_id) else {
+            return;
+        };
+        if launched_at < gate.not_before {
+            return;
+        }
+        if gate.pending {
+            let gap = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
+            gate.not_before = deadline_after(launched_at, gap);
+            gate.pending = false;
+        } else {
+            self.0.remove(&worker_id);
+        }
+    }
+
+    fn remove(&mut self, worker_id: &WorkerId) {
+        self.0.remove(worker_id);
+    }
+
+    fn retain_present<G: Generation>(&mut self, registry: &WorkerRegistry<G>) {
+        self.0
+            .retain(|worker_id, _| registry.get(worker_id).is_some());
+    }
 }
 
 #[derive(Debug)]
@@ -792,8 +917,10 @@ async fn run_health_loop<G: Generation>(
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let mut in_flight: HashSet<WorkerId> = HashSet::new();
     let mut pending_removals: HashMap<WorkerId, u64> = HashMap::new();
+    let mut liveness_gates = LivenessProbeGates::default();
 
     tell_liveness_of_all(&registry, sink.as_ref());
+    liveness_gates.probe_unreachable_all(&registry, &mut next_check, &in_flight, &config);
 
     loop {
         let now = tokio::time::Instant::now();
@@ -834,6 +961,7 @@ async fn run_health_loop<G: Generation>(
                 let worker_id = completion.worker_id.clone();
                 let worker = Arc::clone(&completion.worker);
                 let expected_revision = completion.expected_revision;
+                let launched_at = completion.launched_at;
                 let probe_ok = completion.probe_result.is_ok();
                 in_flight.remove(&worker_id);
                 match apply_probe_completion(
@@ -855,6 +983,7 @@ async fn run_health_loop<G: Generation>(
                         ) == ProbeSlot::Removal
                         {
                             next_check.remove(&worker_id);
+                            liveness_gates.remove(&worker_id);
                             if removal_queue.is_some() {
                                 pending_removals.insert(worker_id, expected_revision);
                             }
@@ -884,6 +1013,16 @@ async fn run_health_loop<G: Generation>(
                             next_check.bring_forward(worker_id, due);
                         }
                     }
+                    ProbeAnswer::Stood(WorkerStatus::Ready) => {
+                        liveness_gates.on_stood_ready(
+                            &registry,
+                            worker_id,
+                            worker.as_ref(),
+                            launched_at,
+                            &mut next_check,
+                            &config,
+                        );
+                    }
                     ProbeAnswer::Stood(_) | ProbeAnswer::Stale => {}
                 }
             }
@@ -892,7 +1031,18 @@ async fn run_health_loop<G: Generation>(
             signal = signals.recv() => {
                 match signal {
                     Some(WorkerSignal::LivenessMoved { url }) => {
-                        apply_liveness_signal(&registry, sink.as_ref(), &url);
+                        if let Some((worker_id, worker)) =
+                            apply_liveness_signal(&registry, sink.as_ref(), &url)
+                        {
+                            liveness_gates.probe_unreachable(
+                                &registry,
+                                &worker_id,
+                                worker.as_ref(),
+                                &mut next_check,
+                                &in_flight,
+                                &config,
+                            );
+                        }
                     }
                     Some(WorkerSignal::Connected(connected)) => {
                         apply_connect_signal_and_refresh(
@@ -910,6 +1060,14 @@ async fn run_health_loop<G: Generation>(
             }
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
+                let lagged = matches!(event, Err(broadcast::error::RecvError::Lagged(_)));
+                if let Ok(
+                    WorkerEvent::Removed { worker_id, .. }
+                    | WorkerEvent::Replaced { worker_id, .. },
+                ) = &event
+                {
+                    liveness_gates.remove(worker_id);
+                }
                 match apply_registry_event(
                     event,
                     &registry,
@@ -931,6 +1089,15 @@ async fn run_health_loop<G: Generation>(
                         }
                     }
                     ControlFlow::Continue(None) => {}
+                }
+                if lagged {
+                    liveness_gates.retain_present(&registry);
+                    liveness_gates.probe_unreachable_all(
+                        &registry,
+                        &mut next_check,
+                        &in_flight,
+                        &config,
+                    );
                 }
             }
             () = shutdown.notified() => {
@@ -1173,6 +1340,7 @@ fn queue_due_probes<G: Generation>(
                 worker,
                 expected_revision,
                 launched_status,
+                launched_at: now,
                 probe_result,
                 probe_contact,
                 http2_downgraded,
@@ -1195,6 +1363,7 @@ async fn apply_probe_completion<G: Generation>(
         worker,
         expected_revision,
         launched_status,
+        launched_at: _,
         probe_result,
         probe_contact,
         http2_downgraded,
@@ -1401,14 +1570,11 @@ fn apply_liveness_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
     url: &str,
-) {
-    let Some(worker_id) = registry.get_id_by_url(url) else {
-        return;
-    };
-    let Some(worker) = registry.get(&worker_id) else {
-        return;
-    };
+) -> Option<(WorkerId, Arc<dyn Worker>)> {
+    let worker_id = registry.get_id_by_url(url)?;
+    let worker = registry.get(&worker_id)?;
     tell_liveness(sink, &worker_id, worker.as_ref());
+    Some((worker_id, worker))
 }
 
 fn tell_liveness_of_all<G: Generation>(registry: &Arc<WorkerRegistry<G>>, sink: &dyn HealthSink) {

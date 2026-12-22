@@ -1,0 +1,72 @@
+shows: Under a controller with the default 60 s health-check interval, a killed gRPC worker is probed on its liveness veto and marked unhealthy on the gateway's followed worker list well inside one interval, so local fallback during a controller kill skips it on the first attempt.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # One attempt per request so any fallback request routed to the dead worker
+  # fails instead of retrying onto the survivor, and wait past the 5 ms default
+  # so a busy host does not fall back before the controller kill.
+  args:
+    - --retry-max-retries
+    - "1"
+    - --grand-central-answer-wait-ms
+    - "50"
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+script:
+  - send: { as: before, count: 4 }
+  - kill: b
+  # The controller discovers workers with the 60 s default probe interval and a
+  # failure threshold of three. Its liveness veto brings those probes forward so
+  # the gateway's followed list marks `b` unhealthy well inside one interval.
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${b}" }, is: 0 }
+      within_ms: 25000
+  # With the controller killed, the gateway falls back locally and skips `b` on
+  # the first attempt because its followed list already marks `b` NotReady.
+  - kill: lead
+  - send: { as: fallback, count: 4 }
+  - restart: lead
+  - restart: b
+  # Wait until the restarted controller counts its gateway again.
+  - until:
+      metric: { of: lead, name: smg_policy_hosts, is: 1 }
+      within_ms: 40000
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers:
+      of: before
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+      attempts: 1
+  - answers:
+      of: fallback
+      status: 200
+      worker: { a: 4 }
+      attempts: 1
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+      attempts: 1
+  - received: { a: 8, b: 4 }
+  - metric:
+      name: smg_worker_health
+      labels: { worker: "${b}" }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 8
+  - metric:
+      name: smg_policy_placed_without_controller_total
+      labels: { reason: no-session }
+      is: 4

@@ -291,6 +291,7 @@ fn passing_probe(worker_id: WorkerId, worker: &Arc<dyn Worker>) -> ProbeCompleti
         worker: Arc::clone(worker),
         expected_revision: worker.revision(),
         launched_status: WorkerStatus::NotReady,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(worker).map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
@@ -645,6 +646,7 @@ async fn a_worker_that_fails_under_a_removal_scope_is_handed_over_by_id_and_revi
         worker: worker.clone(),
         expected_revision: revision,
         launched_status: WorkerStatus::Pending,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Err(WorkerError::HealthCheckFailed {
             url: worker.url().to_string(),
             reason: "refused".to_string(),
@@ -2924,6 +2926,7 @@ async fn a_pending_worker_that_never_passes_fails_at_the_cap_through_its_probes_
         worker: worker.clone(),
         expected_revision: worker.revision(),
         launched_status: WorkerStatus::Pending,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Err(WorkerError::HealthCheckFailed {
             url: worker.url().to_string(),
             reason: "refused".to_string(),
@@ -2965,6 +2968,7 @@ async fn test_apply_probe_completion_discards_stale_probe_after_replace() {
         worker: worker.clone(),
         expected_revision,
         launched_status: WorkerStatus::Ready,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Err(WorkerError::HealthCheckFailed {
             url: worker.url().to_string(),
             reason: "stale probe".to_string(),
@@ -6672,6 +6676,7 @@ async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
         worker: Arc::clone(&probed),
         expected_revision: probed.revision(),
         launched_status: WorkerStatus::Pending,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Err(WorkerError::HealthCheckFailed {
             url: probed.url().to_string(),
             reason: "refused".to_string(),
@@ -8198,6 +8203,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         worker: old.clone(),
         expected_revision: old_rev,
         launched_status: WorkerStatus::Ready,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(&old).map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
@@ -8256,6 +8262,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         worker: old.clone(),
         expected_revision: old_rev,
         launched_status: WorkerStatus::Ready,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(&old).map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
@@ -8273,6 +8280,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         worker: replacement.clone(),
         expected_revision: replacement.revision(),
         launched_status: WorkerStatus::Ready,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(&replacement)
             .map(|seq| (seq, liveness::now_ms())),
@@ -8436,6 +8444,7 @@ async fn passing_probe_does_not_erase_disconnect_queued_after_probe_succeeded() 
         worker: worker.clone(),
         expected_revision: worker.revision(),
         launched_status: WorkerStatus::Ready,
+        launched_at: tokio::time::Instant::now(),
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(&worker).map(|seq| (seq, 1)),
         http2_downgraded: false,
@@ -8670,4 +8679,370 @@ async fn retired_unadopted_load_poll_failure_does_not_invalidate_replacement_pro
         adopted_seq,
         "adopted live transport failure must still advance failure_seq"
     );
+}
+
+struct CountingRegistrySink {
+    registry: Arc<WorkerRegistry>,
+    probes: Arc<AtomicUsize>,
+}
+
+impl HealthSink for CountingRegistrySink {
+    fn probe_outcome(
+        &self,
+        worker_id: &WorkerId,
+        passed: bool,
+        revision: u64,
+        launched: WorkerStatus,
+    ) -> ProbeAnswer {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        HealthSink::probe_outcome(
+            self.registry.as_ref(),
+            worker_id,
+            passed,
+            revision,
+            launched,
+        )
+    }
+
+    fn connected(
+        &self,
+        worker_id: &WorkerId,
+        revision: u64,
+    ) -> Option<(WorkerStatus, WorkerStatus)> {
+        HealthSink::connected(self.registry.as_ref(), worker_id, revision)
+    }
+}
+
+fn scripted_signalled_worker(
+    registry: &Arc<WorkerRegistry>,
+    url: &str,
+    engine: Arc<ScriptedAnswers>,
+    health: HealthCheckConfig,
+) -> Arc<dyn Worker> {
+    use crate::test_support::ScriptedConnector;
+
+    let connector: Arc<dyn EngineConnector> =
+        Arc::new(ScriptedConnector::default().with_engine(RuntimeType::default(), engine));
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connector(connector)
+            .health_config(health)
+            .connect_signal_tx(registry.connect_signal_sender())
+            .build(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_veto_on_a_ready_worker_brings_forward_its_probes_to_demote_before_the_interval(
+) {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let worker = scripted_signalled_worker(
+        &registry,
+        "grpc://unreachable-demote:1",
+        Arc::clone(&engine),
+        HealthCheckConfig {
+            check_interval_secs: 60,
+            timeout_secs: 5,
+            failure_threshold: 3,
+            success_threshold: 2,
+            ..HealthCheckConfig::default()
+        },
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready the worker",
+        || worker.status() == WorkerStatus::Ready,
+    )
+    .await;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    engine.set_health(Ok(HealthAnswer {
+        healthy: false,
+        message: String::new(),
+    }));
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    // First failing probe runs at once without waiting 60 s.
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        "unreachable veto did not launch an immediate probe",
+        || probes.load(Ordering::SeqCst) == 2,
+    )
+    .await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::Ready,
+        "one failure is short of failure_threshold=3"
+    );
+
+    // Remaining two failures run one probe timeout (5 s) apart instead of 60 s intervals.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(probes.load(Ordering::SeqCst), 3);
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(probes.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "third failure demotes Ready -> NotReady in two probe timeouts rather than three intervals"
+    );
+
+    // Once NotReady, failure probing reverts to the normal 60 s interval so NotReady -> Failed
+    // keeps its full grace window.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        4,
+        "NotReady worker must not accelerate failure probes toward Failed"
+    );
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rapid_liveness_churn_bounds_unreachable_probes_to_one_per_timeout_and_clears_false_veto() {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let worker = scripted_signalled_worker(
+        &registry,
+        "grpc://churn:1",
+        Arc::clone(&engine),
+        HealthCheckConfig {
+            check_interval_secs: 60,
+            timeout_secs: 5,
+            failure_threshold: 3,
+            success_threshold: 2,
+            ..HealthCheckConfig::default()
+        },
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready the worker",
+        || worker.status() == WorkerStatus::Ready,
+    )
+    .await;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    // A passing immediate probe clears a false-positive Unreachable veto.
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        "immediate probe did not run and clear false Unreachable veto",
+        || probes.load(Ordering::SeqCst) == 2 && worker.stall_reason().is_none(),
+    )
+    .await;
+
+    // Rapid liveness flapping inside the 5 s timeout window cannot flood probes.
+    for _ in 0..20 {
+        assert!(worker.set_stall(Some(StallReason::Unreachable)));
+        tokio::task::yield_now().await;
+        assert!(worker.set_stall(None));
+        tokio::task::yield_now().await;
+    }
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        2,
+        "rapid liveness churn inside one timeout window must launch no extra probe"
+    );
+
+    // Once the 5 s window elapses, one probe runs and clears the standing veto.
+    tokio::time::sleep(Duration::from_secs(1) + Duration::from_millis(10)).await;
+    assert_eq!(probes.load(Ordering::SeqCst), 3);
+    assert_eq!(worker.stall_reason(), None);
+
+    // Another immediate flap right after the 5 s probe is again held for one full timeout.
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        3,
+        "subsequent flap after cooldown expiry must still respect the one-per-timeout cap"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wedged_and_unprobed_workers_do_not_accelerate_probes_on_liveness_move() {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let wedged = scripted_signalled_worker(
+        &registry,
+        "grpc://wedged:1",
+        Arc::clone(&engine),
+        HealthCheckConfig {
+            check_interval_secs: 60,
+            timeout_secs: 5,
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthCheckConfig::default()
+        },
+    );
+    let unprobed = scripted_signalled_worker(
+        &registry,
+        "grpc://unprobed:1",
+        Arc::clone(&engine),
+        HealthCheckConfig {
+            disable_health_check: true,
+            ..HealthCheckConfig::default()
+        },
+    );
+    unprobed.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&wedged)).unwrap();
+    registry.register(Arc::clone(&unprobed)).unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready the probed worker",
+        || wedged.status() == WorkerStatus::Ready,
+    )
+    .await;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    assert!(wedged.set_stall(Some(StallReason::Wedged)));
+    assert!(unprobed.set_stall(Some(StallReason::Unreachable)));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "neither a Wedged worker nor a disable_health_check worker may launch an accelerated probe"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_workers_brought_forward_probe_never_lands_after_its_scheduled_interval() {
+    use crate::runtime::StallReason;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let worker = scripted_signalled_worker(
+        &registry,
+        "grpc://short-interval:1",
+        Arc::clone(&engine),
+        HealthCheckConfig {
+            check_interval_secs: 2,
+            timeout_secs: 5,
+            failure_threshold: 3,
+            success_threshold: 1,
+            ..HealthCheckConfig::default()
+        },
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        "registration probe did not ready the worker",
+        || worker.status() == WorkerStatus::Ready,
+    )
+    .await;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    engine.set_health(Ok(HealthAnswer {
+        healthy: false,
+        message: String::new(),
+    }));
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        "unreachable veto did not launch an immediate probe",
+        || probes.load(Ordering::SeqCst) == 2,
+    )
+    .await;
+
+    // Interval is 2 s < timeout 5 s: the two remaining failures run at +2 s and +4 s, not +5 s.
+    tokio::time::sleep(Duration::from_secs(4) + Duration::from_millis(10)).await;
+    assert_eq!(probes.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "brought-forward failure deadline must not delay past the shorter check_interval_secs"
+    );
+
+    manager.shutdown().await;
 }
