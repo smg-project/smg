@@ -10015,3 +10015,58 @@ async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_ap
         }),
     );
 }
+
+#[tokio::test]
+async fn nested_classic_guard_drop_during_ahead_release_restoration_wakes_waiter() {
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs worker at 0/2"));
+    let classic = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
+    assert_eq!(list[0].load(), 1);
+
+    let pa = place(None).map(Placement::kept).expect("pa places at 1/2");
+    let ga = pa.guard_ahead(None);
+    assert_eq!(list[0].load(), 2);
+
+    let Err(Unplaced::Held(ticket)) = place(None) else {
+        panic!("arrival must queue at limit 2");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let nested = RefCell::new(Some(classic));
+    at_the_ahead_release(move |_| {
+        drop(nested.borrow_mut().take());
+    });
+
+    // Dropping ga restores its unsent booking unit (1 -> 1), while the nested classic drop
+    // genuinely frees 1 unit (effective load 2 -> 1 < 2) and must wake the queued ticket.
+    drop(ga);
+    assert_eq!(list[0].load(), 0);
+    assert!(
+        woke.0.load(Ordering::SeqCst),
+        "nested classic guard drop during ahead restoration must not be swallowed and must wake waiter"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((
+        place(Some(ticket)).expect("ticket places at effective load 1/2"),
+        pa,
+    ));
+}

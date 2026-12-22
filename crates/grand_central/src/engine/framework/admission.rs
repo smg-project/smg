@@ -22,7 +22,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -1029,6 +1029,35 @@ pub(super) struct Since {
     handled_in_flight: AtomicI64,
 }
 
+/// Identifies the in-flight load counter a guard or membership observes: the shared
+/// `WorkerRuntime` (preserved across registry replacement), or the worker object when none exists.
+#[derive(Clone, Debug)]
+pub(crate) enum LoadCounter {
+    Runtime(Weak<WorkerRuntime>),
+    Worker(Weak<dyn Worker>),
+}
+
+impl LoadCounter {
+    pub(crate) fn of(worker: &Arc<dyn Worker>) -> Self {
+        match worker.runtime_state() {
+            Some(runtime) => Self::Runtime(Arc::downgrade(&runtime)),
+            None => Self::Worker(Arc::downgrade(worker)),
+        }
+    }
+
+    pub(super) fn matches_member(
+        &self,
+        live_worker: &Weak<dyn Worker>,
+        live_runtime: Option<&Weak<WorkerRuntime>>,
+    ) -> bool {
+        match (self, live_runtime) {
+            (Self::Runtime(a), Some(b)) => Weak::ptr_eq(a, b),
+            (Self::Worker(a), None) => std::ptr::addr_eq(a.as_ptr(), live_worker.as_ptr()),
+            _ => false,
+        }
+    }
+}
+
 /// One membership's counters. A waiting ticket and a listing may observe
 /// them without keeping the worker or its admission alive.
 #[derive(Debug)]
@@ -1049,6 +1078,8 @@ struct WorkerLoad {
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
+    /// Shared `WorkerRuntime` counter when `live_worker` exposes one; survives registry replace.
+    live_runtime: Option<Weak<WorkerRuntime>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
@@ -1505,13 +1536,11 @@ impl AheadState {
                 let member = Arc::downgrade(&self.0.member);
                 DEFERRED_IN_FLIGHT_OBSERVERS.with(|q| {
                     let mut q = q.borrow_mut();
-                    let mut i = deferred_start;
-                    while i < q.len() {
-                        if !q[i].2 && Weak::ptr_eq(&q[i].0, &member) {
-                            q.remove(i);
-                        } else {
-                            i += 1;
-                        }
+                    if let Some(pos) = q[deferred_start..]
+                        .iter()
+                        .position(|entry| !entry.2 && Weak::ptr_eq(&entry.0, &member))
+                    {
+                        q.remove(deferred_start + pos);
                     }
                 });
             }
@@ -1920,6 +1949,12 @@ impl Held {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            #[cfg(test)]
+            tests::run_the_join_step(reads_if, &*self.worker);
+            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+            let live_runtime = runtime.as_ref().map(Arc::downgrade);
+            let unobservable = reads_if && runtime.is_none();
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -1927,8 +1962,8 @@ impl Held {
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
-                live_worker: (pool == 0 && load_limits.reads_in_flight())
-                    .then(|| Arc::downgrade(&self.worker)),
+                live_worker: reads_if.then(|| Arc::downgrade(&self.worker)),
+                live_runtime,
                 unsent_in_flight: AtomicI64::new(0),
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
@@ -1940,11 +1975,6 @@ impl Held {
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
-            let reads_if = pool == 0 && load_limits.reads_in_flight();
-            #[cfg(test)]
-            tests::run_the_join_step(reads_if, &*self.worker);
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
-            let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
                 pool,

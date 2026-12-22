@@ -18,7 +18,7 @@ use crate::{
     engine::{
         decision::Share,
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
-        framework::admission::booked,
+        framework::admission::{booked, LoadCounter},
         in_process::{InFlightDrop, InProcess, Loaded},
         records::{stated_rank, worker_id},
         view::{Session, WorkerId},
@@ -224,7 +224,7 @@ impl SendOwed {
     #[inline(never)]
     fn end_said(&mut self) {
         let ends = std::mem::take(&mut self.ends);
-        self.door.sent_ended(self.end_record(), ends);
+        self.door.sent_ended(self.end_record(), ends, None);
     }
 }
 
@@ -473,13 +473,6 @@ impl Encoders {
                 Some(Owed::DropOnly(_)) => false,
                 None => false,
             })
-    }
-
-    fn sends_end(&self) -> bool {
-        matches!(
-            self.0.as_deref().and_then(|named| named.send.as_ref()),
-            Some(Owed::Counts(send)) if send.ends != 0
-        )
     }
 
     fn in_flight_target(
@@ -862,19 +855,6 @@ impl Placement<'_> {
         self.encoders.in_flight_target(self.worker.as_ref())
     }
 
-    pub(super) fn in_flight_unreported_target(
-        &self,
-    ) -> Option<(&'static InProcess, (WorkerId, u16))> {
-        if self.decode.is_some()
-            || self.held.guard().is_some_and(DecisionGuard::owes)
-            || self.encoders.sends_end()
-        {
-            return None;
-        }
-        let (door, target, _) = self.in_flight_target()?;
-        Some((door, target))
-    }
-
     /// For a booked in-process placement, returns the engine door and
     /// admission booking key so [`Placed::ahead`](crate::tracking::Placed::ahead)
     /// can pair its primary guard with the standing booking before dispatch.
@@ -1071,27 +1051,27 @@ impl Placement<'_> {
                     None,
                 ),
             };
-            let counter = Arc::downgrade(&self.worker);
-            let hold = target.and_then(|(door, (worker, rank), lease)| {
-                InProcess::primary_guard_added(door, worker, rank, lease, counter.clone())
-            });
+            let counter = target.map(|_| LoadCounter::of(&self.worker));
+            let hold =
+                target
+                    .zip(counter.clone())
+                    .and_then(|((door, (worker, rank), lease), c)| {
+                        InProcess::primary_guard_added(door, worker, rank, lease, c)
+                    });
             self.sent(self.decode.as_ref().map_or(Side::Single, |_| Side::Prefill));
             if let Some(hold) = hold {
                 return guard.keeping_with_release(Box::new(hold));
             }
             if let Some((door, (worker, rank), _)) = target {
                 return guard.keeping_with_release(Box::new(InFlightDrop::new(
-                    door,
-                    worker,
-                    rank,
-                    Some(counter),
+                    door, worker, rank, counter,
                 )));
             }
             return guard;
         }
         let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
         if let Some((door, (worker, rank), lease)) = target {
-            let counter = Arc::downgrade(&self.worker);
+            let counter = LoadCounter::of(&self.worker);
             if let Some(hold) =
                 InProcess::in_flight_guard_added(door, worker, rank, lease, Some(counter.clone()))
             {
@@ -1119,7 +1099,7 @@ impl Placement<'_> {
         if !unsent {
             let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
             if let Some((door, (worker, rank), lease)) = target {
-                let counter = Arc::downgrade(&self.worker);
+                let counter = LoadCounter::of(&self.worker);
                 if let Some(hold) = InProcess::in_flight_guard_added(
                     door,
                     worker,
@@ -1154,10 +1134,12 @@ impl Placement<'_> {
                 None,
             ),
         };
-        let counter = Arc::downgrade(&self.worker);
-        let hold = target.and_then(|(door, (worker, rank), lease)| {
-            InProcess::primary_guard_added(door, worker, rank, lease, counter.clone())
-        });
+        let counter = target.map(|_| LoadCounter::of(&self.worker));
+        let hold = target
+            .zip(counter.clone())
+            .and_then(|((door, (worker, rank), lease), c)| {
+                InProcess::primary_guard_added(door, worker, rank, lease, c)
+            });
         match (hold, paired) {
             (Some(hold), Some(state)) => {
                 guard.keeping_with_release(Box::new(hold.with_ahead(state)))
@@ -1167,9 +1149,8 @@ impl Placement<'_> {
                 guard.keeping_with_release(Box::new(AheadGuard::new(state, counter, target)))
             }
             (None, None) => match target {
-                Some((door, (worker, rank), _)) => guard.keeping_with_release(Box::new(
-                    InFlightDrop::new(door, worker, rank, Some(counter)),
-                )),
+                Some((door, (worker, rank), _)) => guard
+                    .keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank, counter))),
                 None => guard,
             },
         }

@@ -3,7 +3,6 @@
 
 use std::{
     collections::hash_map::{Entry, OccupiedEntry},
-    ptr,
     sync::{
         atomic::{
             AtomicU64,
@@ -16,7 +15,6 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use smg_worker::identity::basic::Worker;
 
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 #[cfg(feature = "controller")]
@@ -1511,7 +1509,7 @@ impl Admitted {
     pub(crate) fn rejudge_in_flight(
         &self,
         worker: (WorkerId, u16),
-        counter: Option<&Weak<dyn Worker>>,
+        counter: Option<&super::LoadCounter>,
         skip: Option<&super::AheadState>,
     ) {
         if let Some(members) = self.senders.load().get(&worker) {
@@ -1520,7 +1518,9 @@ impl Admitted {
                     continue;
                 }
                 if let Some(live) = since.load.live_worker.as_ref() {
-                    if counter.is_none_or(|c| ptr::addr_eq(live.as_ptr(), c.as_ptr())) {
+                    if counter
+                        .is_none_or(|c| c.matches_member(live, since.load.live_runtime.as_ref()))
+                    {
                         since.rejudged();
                     }
                 }

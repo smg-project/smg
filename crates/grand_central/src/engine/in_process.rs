@@ -58,7 +58,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -91,7 +91,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, AheadState, FirstPass},
+        admission::{booked, AheadState, FirstPass, LoadCounter},
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -859,15 +859,17 @@ impl InProcess {
         self.reads_in_flight.load(Ordering::Acquire)
     }
 
-    pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
+    pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32, counter: Option<&LoadCounter>) {
         let document = self.in_force();
         if document.ends_unleased == ends {
             self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
             self.wake_owed(&document);
         }
-        if self.reads_in_flight.load(Ordering::Acquire) {
-            let ((worker, rank), _) = sent.counted();
-            self.in_flight_released_at(&document, worker, rank, None, None);
+        if let Some(counter) = counter {
+            if self.reads_in_flight.load(Ordering::Acquire) {
+                let ((worker, rank), _) = sent.counted();
+                self.in_flight_released_at(&document, worker, rank, Some(counter), None);
+            }
         }
     }
 
@@ -911,7 +913,7 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
-        counter: Weak<dyn Worker>,
+        counter: LoadCounter,
     ) -> Option<GuardHold> {
         let lease = lease?;
         let (room, listed) = door.listings.guard_added(lease)?;
@@ -928,7 +930,7 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
-        counter: Option<Weak<dyn Worker>>,
+        counter: Option<LoadCounter>,
     ) -> Option<GuardHold> {
         if door.reads_in_flight.load(Ordering::Acquire) {
             let document = door.in_force();
@@ -953,7 +955,7 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
-        counter: Option<Weak<dyn Worker>>,
+        counter: Option<LoadCounter>,
     ) -> Option<GuardHold> {
         let document = door.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
@@ -971,10 +973,10 @@ impl InProcess {
                 });
             }
         }
-        let lease = lease?;
+        let (lease, counter) = (lease?, counter?);
         let (room, listed) = door.listings.guard_added(lease)?;
         Some(GuardHold::new(
-            door, room, listed, worker, rank, lease, counter?,
+            door, room, listed, worker, rank, lease, counter,
         ))
     }
 
@@ -986,7 +988,7 @@ impl InProcess {
         door: &'static Self,
         worker: WorkerId,
         rank: u16,
-        counter: Option<&Weak<dyn Worker>>,
+        counter: Option<&LoadCounter>,
         skip: Option<&AheadState>,
     ) {
         if !door.reads_in_flight.load(Ordering::Acquire) {
@@ -1000,7 +1002,7 @@ impl InProcess {
         document: &InForce,
         worker: WorkerId,
         rank: u16,
-        counter: Option<&Weak<dyn Worker>>,
+        counter: Option<&LoadCounter>,
         skip: Option<&AheadState>,
     ) {
         let Some(admitted) = document
@@ -2720,12 +2722,6 @@ impl DecisionEngine for InProcess {
             _ => document.hears_leases(),
         } {
             self.told_in_line(&document, held, said);
-        }
-        if matches!(held.lease.side, Side::Single | Side::Prefill)
-            && !matches!(said, Said::Dispatched(..))
-            && self.reads_in_flight.load(Ordering::Acquire)
-        {
-            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank, None, None);
         }
     }
 

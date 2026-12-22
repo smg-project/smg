@@ -1,12 +1,7 @@
 //! One side of a placed request, kept by its host from send to end; a pair's sides may share their
 //! placement behind a lock that nothing asked under decode_again may take.
 
-use std::{
-    any::Any,
-    fmt,
-    sync::{Arc, Weak},
-    time::Instant,
-};
+use std::{any::Any, fmt, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
@@ -22,7 +17,7 @@ use super::{
 use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     fingerprint,
-    framework::admission::booked,
+    framework::admission::{booked, LoadCounter},
     in_process::{GuardHold, InFlightDrop, InProcess},
     view::WorkerId,
     PlaceRequest, Unplaced,
@@ -192,10 +187,10 @@ impl Of {
         }
     }
 
-    fn in_flight_worker(&self) -> Weak<dyn Worker> {
+    fn in_flight_counter(&self) -> LoadCounter {
         match self {
-            Self::Whole(placement) => Arc::downgrade(&placement.worker),
-            Self::Shared(pair) => Arc::downgrade(&pair.lock().placement.worker),
+            Self::Whole(placement) => LoadCounter::of(&placement.worker),
+            Self::Shared(pair) => LoadCounter::of(&pair.lock().placement.worker),
         }
     }
 
@@ -397,10 +392,10 @@ impl PlacementSide {
         }
     }
 
-    pub(super) fn in_flight_worker(&self) -> Weak<dyn Worker> {
+    pub(super) fn in_flight_counter(&self) -> LoadCounter {
         match &self.kept {
-            Kept::Own(of) => of.in_flight_worker(),
-            Kept::Told(told) => told.lock().of.in_flight_worker(),
+            Kept::Own(of) => of.in_flight_counter(),
+            Kept::Told(told) => told.lock().of.in_flight_counter(),
         }
     }
 
@@ -564,8 +559,8 @@ impl Drop for PlacementSide {
         match &mut self.kept {
             Kept::Own(Of::Whole(placement)) => {
                 if self.recheck_in_flight {
-                    if let Some((door, (worker, rank))) = placement.in_flight_unreported_target() {
-                        let counter = Arc::downgrade(&placement.worker);
+                    if let Some((door, (worker, rank), _)) = placement.in_flight_target() {
+                        let counter = LoadCounter::of(&placement.worker);
                         InProcess::in_flight_guard_dropped(
                             door,
                             worker,
@@ -579,19 +574,17 @@ impl Drop for PlacementSide {
             Kept::Own(Of::Shared(pair)) => {
                 let target = {
                     let mut pair = pair.lock();
-                    let owes = pair.placement.owes_events();
-                    if owes {
+                    if pair.placement.owes_events() {
                         let at = Instant::now();
                         pair.ended(self.side, End { at, outcome: None });
                     }
                     (self.side == Side::Prefill
                         && self.recheck_in_flight
-                        && (!owes || pair.held_end.is_some())
                         && pair.placement.reads_in_flight())
                     .then(|| {
                         pair.placement
                             .in_flight_target()
-                            .map(|t| (t, Arc::downgrade(&pair.placement.worker)))
+                            .map(|t| (t, LoadCounter::of(&pair.placement.worker)))
                     })
                     .flatten()
                 };
@@ -602,22 +595,15 @@ impl Drop for PlacementSide {
             Kept::Told(told) => {
                 let target = {
                     let mut locked = told.lock();
-                    let owes = locked.of.owes();
-                    if owes {
+                    if locked.of.owes() {
                         locked.dropped = Some(Instant::now());
                     }
-                    let prefill_live = self.side == Side::Prefill
-                        && self.recheck_in_flight
-                        && locked.of.reads_in_flight();
-                    // `Told::drop` rejudges only where it says an end right here: something is owed
-                    // and no other handle holds `told`. A prefill can also defer its end for decode.
-                    (prefill_live
-                        || (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1)))
+                    self.recheck_in_flight
                         .then(|| {
                             locked
                                 .of
                                 .in_flight_target()
-                                .map(|t| (t, locked.of.in_flight_worker()))
+                                .map(|t| (t, locked.of.in_flight_counter()))
                         })
                         .flatten()
                 };
@@ -801,17 +787,17 @@ impl RequestEnd {
                         locked
                             .of
                             .in_flight_target()
-                            .map(|t| (t, locked.of.in_flight_worker()))
+                            .map(|t| (t, locked.of.in_flight_counter()))
                     })
                     .flatten()
             })
             .or_else(|| {
                 let side = guard.kept_ref::<PlacementSide>()?;
-                Some((side.in_flight_target()?, side.in_flight_worker()))
+                Some((side.in_flight_target()?, side.in_flight_counter()))
             })
             .or_else(|| {
                 let side = &guard.kept_ref::<GuardedSide>()?.side;
-                Some((side.in_flight_target()?, side.in_flight_worker()))
+                Some((side.in_flight_target()?, side.in_flight_counter()))
             });
         let mut replica = guard.replicate();
         if let Some(((door, (worker, rank), lease), counter)) = target {

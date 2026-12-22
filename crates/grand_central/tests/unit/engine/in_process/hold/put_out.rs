@@ -6353,3 +6353,645 @@ fn deferred_in_flight_crossing_inside_restate_does_not_rearm_parked_turns_out_he
     let _ = engine.tickets.give_up(h_a.id, &*doc, Instant::now());
     drop((fill_a2, fill_a1, stays_a0, v_a, wait_a));
 }
+
+#[test]
+fn listed_guard_drop_after_worker_registry_replace_rearms_parked_turns_out_head() {
+    use smg_worker::registry::{RoutingSnapshot, WorkerRegistry};
+
+    use crate::engine::framework::admission::LoadLimits;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 3,
+                        "reopen_at_percent": 50,
+                        "metrics": [{ "name": "sent.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
+        ]
+    }))
+    .expect("first-fit sent.in_flight spec with 50% reopen");
+
+    let build_worker = |url: &str| -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(url.to_owned());
+        spec.worker_type = WorkerType::Regular;
+        let worker = <BasicWorkerBuilder>::from_spec(spec)
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let w0_url = "grpc://listed-replace-0:9000";
+    let w1_url = "grpc://listed-replace-1:9000";
+    let w0_old = build_worker(w0_url);
+    let w0_old_weak = Arc::downgrade(&w0_old);
+    let w1 = build_worker(w1_url);
+    let w0_reg_id = registry.register(Arc::clone(&w0_old)).expect("register w0");
+    registry.register(Arc::clone(&w1));
+
+    let engine = in_flight::counting_hosted(&spec);
+    let place_on = |list: &PublishedList, at: Option<usize>, priority: i32| {
+        let url_filter = at.map(|idx| list.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-a", WorkerLists::Single(list.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let single_before = PublishedList::new(Arc::from([Arc::clone(&w0_old), Arc::clone(&w1)]));
+    let (p_drop, wait_drop) = engine.preemptible(|| place_on(&single_before, Some(0), -100));
+    let (mut p_drop, wait_drop) = (
+        p_drop.expect("listed primary drop on old worker"),
+        wait_drop.expect("p_drop listed"),
+    );
+    let g_drop = p_drop.guard(None);
+    assert!(wait_drop.first_byte(), "p_drop commits first byte");
+    drop(p_drop);
+    assert_eq!(w0_old.load(), 1);
+
+    // Replace w0 through the registry while g_drop is held: w0_new inherits w0_old's WorkerRuntime.
+    let w0_new = build_worker(w0_url);
+    assert!(
+        registry.replace(&w0_reg_id, Arc::clone(&w0_new)),
+        "registry replacement must succeed"
+    );
+    assert!(!Arc::ptr_eq(&w0_old, &w0_new));
+    assert!(Arc::ptr_eq(
+        &w0_old.runtime_state().expect("old runtime"),
+        &w0_new.runtime_state().expect("new runtime"),
+    ));
+    assert_eq!(w0_new.load(), 1);
+    drop((single_before, w0_old));
+
+    let single_after = PublishedList::new(Arc::from([Arc::clone(&w0_new), Arc::clone(&w1)]));
+    let (v0, wait_v0) = engine.preemptible(|| place_on(&single_after, Some(0), -100));
+    let (mut v0, wait_v0) = (
+        v0.expect("victim v0 on rebound worker"),
+        wait_v0.expect("v0 listed"),
+    );
+    let g_v0 = v0.guard(None);
+
+    let mut stay = place_on(&single_after, Some(0), -2).expect("3rd guard on rebound worker");
+    let g_stay = stay.guard(None);
+    assert_eq!(w0_new.load(), 3);
+    assert_eq!(
+        w0_old_weak.strong_count(),
+        1,
+        "g_drop holds the sole remaining Arc to w0_old so drop-time Weak::upgrade would fail"
+    );
+
+    let doc = engine.in_force();
+    let room = doc.room("adm", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(h)) = place_on(&single_after, None, -5).map(|_| ()) else {
+        panic!("preempting head h must queue and park in TurnsOut");
+    };
+    assert!(
+        put_out(&wait_v0).is_none(),
+        "v0 cannot reopen w0 while live in_flight is 3"
+    );
+
+    // Dropping g_drop takes shared runtime load 3 -> 2: overload mark stays set (2 > 1.5),
+    // while v0 (2 - 1 = 1 <= 1.5) is now eligible and must be evicted immediately.
+    drop(g_drop);
+    assert!(w0_old_weak.upgrade().is_none(), "old worker Arc is gone");
+    assert_eq!(w0_new.load(), 2);
+    assert!(
+        put_out(&wait_v0).is_some(),
+        "listed guard drop across WorkerRegistry::replace must match shared WorkerRuntime and evict v0"
+    );
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((g_stay, stay, g_v0, v0, wait_v0, single_after, registry));
+}
+
+#[test]
+fn abandoning_or_completing_pinned_placement_does_not_rearm_wide_turns_out_head() {
+    use crate::{
+        engine::framework::admission::{at_the_in_flight_read, at_the_put_out_look, LoadLimits},
+        tracking::Placed,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm_wide": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
+                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            },
+            "adm_pin": {
+                "load_limits": {
+                    "single": [{ "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-wide" }, "profile": "single", "admission": "adm_wide" },
+            { "match": { "model": "model-pin" }, "profile": "single", "admission": "adm_pin" }
+        ]
+    }))
+    .expect("wide + pinned counter isolation spec");
+
+    let ranked_worker =
+        |url: &str, dp_rank: Option<usize>, dp_size: Option<usize>| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url.to_owned());
+            spec.worker_type = WorkerType::Regular;
+            (spec.dp_rank, spec.dp_size) = (dp_rank, dp_size);
+            let worker = <BasicWorkerBuilder>::from_spec(spec)
+                .health_config(no_health_check())
+                .build();
+            worker.set_status(WorkerStatus::Ready);
+            Arc::new(worker)
+        };
+    let shared_url = "grpc://shared-dp-abandon-0:9000";
+    let wide_workers: Arc<[Arc<dyn Worker>]> = Arc::from([
+        ranked_worker(shared_url, None, Some(2)),
+        ranked_worker("grpc://shared-dp-abandon-1:9000", None, None),
+        ranked_worker("grpc://shared-dp-abandon-2:9000", None, None),
+    ]);
+    let pin_workers: Arc<[Arc<dyn Worker>]> = Arc::from([ranked_worker(shared_url, Some(1), None)]);
+    let single_wide = PublishedList::new(wide_workers);
+    let single_pin = PublishedList::new(pin_workers);
+
+    let engine = in_flight::counting_hosted(&spec);
+    let ids = [7_u32; 100];
+    let place_wide = |at: Option<usize>, priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let url_filter = at.map(|idx| single_wide.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            prompt,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-wide", WorkerLists::Single(single_wide.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+    let place_pin = || {
+        let ask = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("model-pin", WorkerLists::Single(single_pin.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let stays_w0 = place_wide(Some(0), -2, 80).expect("fill w0 to 80");
+    let fill_w1 = place_wide(Some(1), -2, 90).expect("fill w1 to 90");
+    let (v_w, wait_w) = engine.preemptible(|| place_wide(Some(2), -100, 70));
+    let (v_w, wait_w) = (v_w.expect("victim on model-wide"), wait_w.expect("listed"));
+    let fill_w2 = place_wide(Some(2), -2, 30).expect("fill w2 to 100");
+
+    let (p_pin_unsent, wait_unsent) = engine.preemptible(place_pin);
+    let (p_pin_unsent, _wait_unsent) = (
+        p_pin_unsent.expect("unsent listed pinned placement"),
+        wait_unsent.expect("listed"),
+    );
+    let u_pin_unsent = place_pin().expect("unsent unlisted pinned placement");
+
+    let doc = engine.in_force();
+    let room_wide = doc
+        .room("adm_wide", "model-wide", FIRST)
+        .expect("room_wide");
+    assert!(LoadLimits::book(&room_wide, Part::default(), FIRST));
+    assert!(LoadLimits::book(&room_wide, Part::default(), FIRST));
+    let Err(Unplaced::Held(t_block)) = place_wide(None, -2, 50).map(|_| ()) else {
+        panic!("non-preempting blocker must queue on model-wide");
+    };
+    let Err(Unplaced::Held(h_w)) = place_wide(None, -5, 50).map(|_| ()) else {
+        panic!("50-token model-wide head must queue behind blocker");
+    };
+    room_wide.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(engine.tickets.give_up(t_block.id, &*doc, Instant::now()));
+    assert!(put_out(&wait_w).is_none(), "h_w parks in TurnsOut");
+
+    assert!(LoadLimits::book(&room_wide, Part::default(), FIRST));
+
+    // 1. Abandoning unsent pinned placements (Said::Released) must not touch wide (id, 0).
+    drop(p_pin_unsent);
+    assert!(
+        put_out(&wait_w).is_none(),
+        "abandoning an unsent listed pinned placement on (id, 1) must not rearm wide (id, 0)'s parked head"
+    );
+    drop(u_pin_unsent);
+    assert!(
+        put_out(&wait_w).is_none(),
+        "abandoning an unsent unlisted pinned placement on (id, 1) must not rearm wide (id, 0)'s parked head"
+    );
+
+    // Control: a genuine turn release on room_wide must rearm h_w and evict v_w.
+    single_wide.workers()[1].set_status(WorkerStatus::NotReady);
+    engine.upkeep(Instant::now());
+    room_wide.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(
+        put_out(&wait_w).is_some(),
+        "genuine turn release on room_wide must rearm h_w and evict v_w"
+    );
+
+    room_wide.unbook(FIRST);
+    let _ = engine.tickets.give_up(h_w.id, &*doc, Instant::now());
+    drop((fill_w2, fill_w1, stays_w0, v_w, wait_w));
+
+    // 2. On a sent.in_flight-only wide room (takes_ends == false), neither Said::Released nor
+    // Said::Completed from pinned (id, 1) (including Placed::guard) may signal a release on wide.
+    let spec_if: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm_wide": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 3,
+                        "reopen_at_percent": 50,
+                        "metrics": [{ "name": "sent.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            },
+            "adm_pin": {
+                "load_limits": {
+                    "single": [{ "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-wide" }, "profile": "single", "admission": "adm_wide" },
+            { "match": { "model": "model-pin" }, "profile": "single", "admission": "adm_pin" }
+        ]
+    }))
+    .expect("wide + pinned sent.in_flight-only spec");
+
+    let shared_if_url = "grpc://shared-dp-complete-0:9000";
+    let wide_if_workers: Arc<[Arc<dyn Worker>]> = Arc::from([
+        ranked_worker(shared_if_url, None, Some(2)),
+        ranked_worker("grpc://shared-dp-complete-1:9000", None, None),
+        ranked_worker("grpc://shared-dp-complete-2:9000", None, None),
+    ]);
+    let pin_if_workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ranked_worker(shared_if_url, Some(1), None)]);
+    let single_wide_if = PublishedList::new(wide_if_workers);
+    let single_pin_if = PublishedList::new(pin_if_workers);
+    let engine_if = in_flight::counting_hosted(&spec_if);
+
+    let place_wide_if = |at: Option<usize>, priority: i32| {
+        let url_filter = at.map(|idx| single_wide_if.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-wide", WorkerLists::Single(single_wide_if.lent()))
+        };
+        engine_if.place(&ask).map(Placement::kept)
+    };
+    let place_pin_if = || {
+        let ask = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("model-pin", WorkerLists::Single(single_pin_if.lent()))
+        };
+        engine_if.place(&ask).map(Placement::kept)
+    };
+
+    // Load w0 (wide) to 3/3 (v_if ineligible at 3 - 1 = 2 > 1.5), leaving w1 open (free = 1).
+    let (v_if, wait_if) = engine_if.preemptible(|| place_wide_if(Some(0), -100));
+    let (mut v_if, wait_if) = (v_if.expect("v_if on w0"), wait_if.expect("v_if listed"));
+    let g_v_if = v_if.guard(None);
+    let mut w0_b = place_wide_if(Some(0), -2).expect("w0 2");
+    let g_w0_b = w0_b.guard(None);
+    let mut w0_c = place_wide_if(Some(0), -2).expect("w0 3");
+    let g_w0_c = w0_c.guard(None);
+
+    let mut w2_a = place_wide_if(Some(2), -2).expect("w2 1");
+    let g_w2_a = w2_a.guard(None);
+    let mut w2_b = place_wide_if(Some(2), -2).expect("w2 2");
+    let g_w2_b = w2_b.guard(None);
+    let mut w2_c = place_wide_if(Some(2), -2).expect("w2 3");
+    let g_w2_c = w2_c.guard(None);
+
+    let (p_if_sent, wait_p_if_sent) = engine_if.preemptible(place_pin_if);
+    let (mut p_if_sent, _wait_p_if_sent) = (
+        p_if_sent.expect("sent listed pinned"),
+        wait_p_if_sent.expect("listed"),
+    );
+    let (p_if_placed, wait_p_if_placed) = engine_if.preemptible(place_pin_if);
+    let (p_if_placed, _wait_p_if_placed) = (
+        p_if_placed.expect("placed listed pinned"),
+        wait_p_if_placed.expect("listed"),
+    );
+    let u_if_placed = place_pin_if().expect("placed unlisted pinned");
+
+    let doc_if = engine_if.in_force();
+    let room_if = doc_if
+        .room("adm_wide", "model-wide", FIRST)
+        .expect("room_if");
+    assert!(LoadLimits::book(&room_if, Part::default(), FIRST));
+    let Err(Unplaced::Held(h_if)) = place_wide_if(None, -5).map(|_| ()) else {
+        panic!("preempting head h_if must queue and park in TurnsOut");
+    };
+    assert!(put_out(&wait_if).is_none(), "h_if parks in TurnsOut");
+
+    // Completing a sent pinned placement (Said::Completed) must not broadcast rejudge_in_flight.
+    drop(p_if_sent.guard(None));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_in = Arc::clone(&reads);
+    at_the_in_flight_read(move || {
+        reads_in.fetch_add(1, Ordering::SeqCst);
+    });
+    drop(p_if_sent);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "Said::Completed on pinned (id, 1) must not broadcast rejudge_in_flight to wide (id, 0)"
+    );
+    at_the_in_flight_read(|| {});
+    assert!(!room_if.take_released(), "room_if must stay unreleased");
+    assert!(put_out(&wait_if).is_none());
+
+    // Dropping unlisted and listed Placed::guard on pinned (id, 1) must leave room_if unreleased.
+    let placed_u = Placed::try_from(u_if_placed).expect("single");
+    drop(placed_u.guard(None));
+    assert!(!room_if.take_released(), "room_if must stay unreleased");
+    assert!(put_out(&wait_if).is_none());
+
+    let placed_pin = Placed::try_from(p_if_placed).expect("single");
+    drop(placed_pin.guard(None));
+    assert!(!room_if.take_released(), "room_if must stay unreleased");
+    assert!(put_out(&wait_if).is_none());
+
+    // Control: a genuine guard drop on wide (id, 0) (3 -> 2, mark stays set) rearms h_if, enters
+    // put_out_at holds(), and evicts v_if on w0.
+    let looks_ctrl = Arc::new(AtomicUsize::new(0));
+    let looks_ctrl_in = Arc::clone(&looks_ctrl);
+    at_the_put_out_look(move || {
+        looks_ctrl_in.fetch_add(1, Ordering::SeqCst);
+    });
+    drop(g_w0_c);
+    assert_eq!(
+        looks_ctrl.load(Ordering::SeqCst),
+        1,
+        "genuine guard drop on wide (id, 0) must rearm h_if and enter put_out_at"
+    );
+    assert!(
+        put_out(&wait_if).is_some(),
+        "genuine guard drop on wide (id, 0) (3 -> 2) must evict v_if"
+    );
+
+    room_if.unbook(FIRST);
+    let _ = engine_if.tickets.give_up(h_if.id, &*doc_if, Instant::now());
+    drop((
+        g_v_if, v_if, wait_if, g_w0_b, w0_b, w0_c, g_w2_a, w2_a, g_w2_b, w2_b, g_w2_c, w2_c,
+    ));
+}
+
+#[test]
+fn in_flight_guard_added_with_missing_counter_does_not_leak_live_guards() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::engine::in_process::GuardHold;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
+        ]
+    }))
+    .expect("preemptible sent.in_flight limit-2 spec");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let single = PublishedList::new(side("single-missing-counter", WorkerType::Regular, 1));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let ask = PlaceRequest {
+            priority,
+            ticket,
+            ..PlaceRequest::of("model-a", WorkerLists::Single(single.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let (v0, wait_v0) = engine.preemptible(|| place(-100, None));
+    let (mut v0, wait_v0) = (v0.expect("victim v0"), wait_v0.expect("v0 listed"));
+    let g_v0 = v0.guard(None);
+    let mut stay = place(-2, None).expect("2nd request fills limit 2");
+    let g_stay = stay.guard(None);
+    let lease = g_v0
+        .kept_ref::<GuardHold>()
+        .expect("listed guard holds GuardHold")
+        .lease();
+
+    assert!(
+        InProcess::in_flight_guard_added(engine, v0.id(), 0, Some(lease), None).is_none(),
+        "missing counter must return None"
+    );
+
+    let Err(Unplaced::Held(h)) = place(-5, None) else {
+        panic!("preempting request must queue and evict v0");
+    };
+    assert!(put_out(&wait_v0).is_some(), "v0 must be evicted");
+    // Give up h and hold an extra guard so dropping g_v0 leaves the worker overloaded
+    // (reopened == false, so tickets.reported does not consume the owed room).
+    let doc = engine.in_force();
+    assert!(engine.tickets.give_up(h.id, &*doc, Instant::now()));
+    let extra = WorkerLoadGuard::with_key(Arc::clone(&single.workers()[0]), None);
+    assert_eq!(single.workers()[0].load(), 3);
+
+    drop(g_v0);
+    assert_eq!(single.workers()[0].load(), 2);
+    let room = doc.room("adm", "model-a", FIRST).expect("room");
+    assert!(
+        room.put_out_list().expect("put_out_list").take_owed(),
+        "missing counter must not leak Listed::live_guards and prevent hand_evicted_room from owing"
+    );
+    drop((extra, g_stay, stay, v0, wait_v0));
+}

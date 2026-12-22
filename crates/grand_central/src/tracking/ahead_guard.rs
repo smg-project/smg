@@ -1,15 +1,19 @@
-use std::{any::Any, ptr, sync::Weak};
+use std::{any::Any, ptr};
 
-use smg_worker::identity::basic::{GuardKept, Worker};
+use smg_worker::identity::basic::GuardKept;
 
-use crate::engine::{framework::admission::AheadState, in_process::InProcess, view::WorkerId};
+use crate::engine::{
+    framework::admission::{AheadState, LoadCounter},
+    in_process::InProcess,
+    view::WorkerId,
+};
 
 pub(super) trait InFlightDoor: Sync + 'static {
     fn guard_dropped(
         &'static self,
         worker: WorkerId,
         rank: u16,
-        counter: Option<&Weak<dyn Worker>>,
+        counter: Option<&LoadCounter>,
         skip: Option<&AheadState>,
     );
 }
@@ -19,7 +23,7 @@ impl InFlightDoor for InProcess {
         &'static self,
         worker: WorkerId,
         rank: u16,
-        counter: Option<&Weak<dyn Worker>>,
+        counter: Option<&LoadCounter>,
         skip: Option<&AheadState>,
     ) {
         InProcess::in_flight_guard_dropped(self, worker, rank, counter, skip);
@@ -31,7 +35,7 @@ impl InFlightDoor for InProcess {
 /// the same counter and wakes the tickets it reopens.
 pub(super) struct AheadGuard<D: InFlightDoor> {
     state: AheadState,
-    worker: Weak<dyn Worker>,
+    counter: Option<LoadCounter>,
     restored: bool,
     target: Option<(&'static D, (WorkerId, u16), Option<u64>)>,
 }
@@ -39,12 +43,12 @@ pub(super) struct AheadGuard<D: InFlightDoor> {
 impl<D: InFlightDoor> AheadGuard<D> {
     pub(super) fn new(
         state: AheadState,
-        worker: Weak<dyn Worker>,
+        counter: Option<LoadCounter>,
         target: Option<(&'static D, (WorkerId, u16), Option<u64>)>,
     ) -> Self {
         Self {
             state,
-            worker,
+            counter,
             restored: false,
             target,
         }
@@ -70,7 +74,7 @@ impl<D: InFlightDoor> Drop for AheadGuard<D> {
     fn drop(&mut self) {
         if let Some((door, (worker, rank), _)) = self.target {
             let skip = self.restored.then_some(&self.state);
-            door.guard_dropped(worker, rank, Some(&self.worker), skip);
+            door.guard_dropped(worker, rank, self.counter.as_ref(), skip);
         }
     }
 }

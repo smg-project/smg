@@ -8,7 +8,7 @@ use std::{
     ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Weak,
+        Arc,
     },
     time::Instant,
 };
@@ -28,6 +28,7 @@ use crate::engine::WithoutController;
 use crate::{
     document::spec::routing_key::ISSUED_BYTES,
     engine::{
+        framework::admission::LoadCounter,
         in_process::{GuardHold, InFlightDrop, InProcess},
         view::WorkerId,
         IssuedSession,
@@ -276,6 +277,7 @@ struct UnleasedEnd {
     door: &'static InProcess,
     sent: RankSend,
     ends: u32,
+    counter: Option<LoadCounter>,
 }
 
 impl GuardKept for UnleasedEnd {
@@ -286,7 +288,8 @@ impl GuardKept for UnleasedEnd {
 
 impl Drop for UnleasedEnd {
     fn drop(&mut self) {
-        self.door.sent_ended(self.sent, self.ends);
+        self.door
+            .sent_ended(self.sent, self.ends, self.counter.as_ref());
     }
 }
 
@@ -306,7 +309,7 @@ impl OwedSend {
                 self.send.door(),
                 self.send.target(),
                 None,
-                Arc::downgrade(&worker),
+                LoadCounter::of(&worker),
             )));
         }
         let mut placement = Placement::alone(worker, "");
@@ -316,34 +319,44 @@ impl OwedSend {
 
     #[cold]
     #[inline(never)]
-    fn attach_end(&self, guard: WorkerLoadGuard, ends: u32) -> WorkerLoadGuard {
+    fn attach_end(
+        &self,
+        guard: WorkerLoadGuard,
+        ends: u32,
+        counter: Option<LoadCounter>,
+    ) -> WorkerLoadGuard {
         guard.keeping_with_release(Box::new(UnleasedEnd {
             door: self.send.door(),
             sent: self.send.end_record(),
             ends,
+            counter,
         }))
     }
 
     #[cold]
     #[inline(never)]
-    fn attach_in_flight_drop(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+    fn attach_in_flight_drop(
+        &self,
+        guard: WorkerLoadGuard,
+        counter: Option<LoadCounter>,
+    ) -> WorkerLoadGuard {
         let door = self.send.door();
         let (worker, rank) = self.send.target();
         if guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank)) {
             return guard;
         }
-        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank, None)))
+        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank, counter)))
     }
 
     #[cold]
     #[inline(never)]
-    fn extra_guard(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+    fn extra_guard(&self, guard: WorkerLoadGuard, counter: Option<LoadCounter>) -> WorkerLoadGuard {
         let door = self.send.door();
         let (worker, rank) = self.send.target();
         if door.reads_in_flight() {
             let _ = InProcess::in_flight_guard_added(door, worker, rank, None, None);
         }
-        self.attach_in_flight_drop(guard)
+        self.attach_in_flight_drop(guard, counter)
     }
 
     #[cold]
@@ -354,7 +367,7 @@ impl OwedSend {
         }
         let door = self.send.door();
         let (worker_id, rank) = self.send.target();
-        let counter = Arc::downgrade(&worker);
+        let counter = LoadCounter::of(&worker);
         let (guard, _) = door.pair_primary_guard(None, Some((worker_id, rank)), true, || {
             WorkerLoadGuard::with_key(worker, key)
         });
@@ -368,13 +381,15 @@ impl OwedSend {
 
     #[inline]
     fn guard(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        self.send(WorkerLoadGuard::with_key(worker, key))
+        let counter = (self.unobservable || self.send.door().reads_in_flight())
+            .then(|| LoadCounter::of(&worker));
+        self.send(WorkerLoadGuard::with_key(worker, key), counter)
     }
 
     #[inline]
-    fn send(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+    fn send(&self, guard: WorkerLoadGuard, counter: Option<LoadCounter>) -> WorkerLoadGuard {
         if self.sent.swap(true, Ordering::AcqRel) {
-            return self.extra_guard(guard);
+            return self.extra_guard(guard, counter);
         }
         let sent = self.send.sent_at(Instant::now());
         let mut ends = 0;
@@ -383,10 +398,10 @@ impl OwedSend {
             sent
         });
         if ends != 0 {
-            return self.attach_end(guard, ends);
+            return self.attach_end(guard, ends, counter);
         }
         if reads_in_flight || self.unobservable {
-            return self.attach_in_flight_drop(guard);
+            return self.attach_in_flight_drop(guard, counter);
         }
         guard
     }
@@ -394,13 +409,17 @@ impl OwedSend {
 
 #[cold]
 #[inline(never)]
-fn attach_in_flight(target: DropTarget, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+fn attach_in_flight(
+    target: DropTarget,
+    guard: WorkerLoadGuard,
+    counter: Option<LoadCounter>,
+) -> WorkerLoadGuard {
     let (door, (worker_id, rank)) = (target.0, target.1);
     if guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker_id, rank)) {
         return guard;
     }
     let _ = InProcess::replica_guard_added(door, worker_id, rank, None, None);
-    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank, None)))
+    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank, counter)))
 }
 
 #[derive(Debug)]
@@ -424,11 +443,21 @@ impl Kept {
     }
 
     #[inline(never)]
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
+    fn send(
+        &self,
+        guard: WorkerLoadGuard,
+        keeping_end: bool,
+        worker: Option<&Arc<dyn Worker>>,
+    ) -> WorkerLoadGuard {
         match self {
-            Self::Engine(engine) => engine.send(guard, keeping_end),
-            Self::Send(owed) => owed.send(guard),
-            Self::Drop(target, _) => attach_in_flight(*target, guard),
+            Self::Engine(engine) => engine.send(guard, keeping_end, worker),
+            Self::Send(owed) => {
+                let counter = worker
+                    .filter(|_| owed.unobservable || owed.send.door().reads_in_flight())
+                    .map(LoadCounter::of);
+                owed.send(guard, counter)
+            }
+            Self::Drop(target, _) => attach_in_flight(*target, guard, worker.map(LoadCounter::of)),
             #[cfg(feature = "follower")]
             Self::Count(_) => guard,
         }
@@ -444,7 +473,10 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.guard(worker, key, keeping_end),
             Self::Send(owed) => owed.guard(worker, key),
-            Self::Drop(t, _) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
+            Self::Drop(t, _) => {
+                let counter = LoadCounter::of(&worker);
+                attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key), Some(counter))
+            }
             #[cfg(feature = "follower")]
             Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
         }
@@ -455,7 +487,10 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.ahead(worker, engine.key(key)),
             Self::Send(owed) => owed.ahead(worker, key),
-            Self::Drop(t, _) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
+            Self::Drop(t, _) => {
+                let counter = LoadCounter::of(&worker);
+                attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key), Some(counter))
+            }
             #[cfg(feature = "follower")]
             Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
         }
@@ -603,7 +638,7 @@ type InFlightTarget = (
     &'static InProcess,
     (WorkerId, u16),
     Option<u64>,
-    Weak<dyn Worker>,
+    LoadCounter,
 );
 
 enum SideSlot {
@@ -682,7 +717,7 @@ impl SideSlot {
             Self::Unsent(side) => {
                 let target = side
                     .in_flight_target()
-                    .map(|(door, wr, lease)| (door, wr, lease, side.in_flight_worker()));
+                    .map(|(door, wr, lease)| (door, wr, lease, side.in_flight_counter()));
                 *self = Self::Sent(target.clone());
                 Ok((side, target))
             }
@@ -1093,7 +1128,7 @@ impl Placed {
         );
         match &*self.engine {
             None => ahead,
-            Some(kept) => kept.send(ahead, false),
+            Some(kept) => kept.send(ahead, false, Some(&self.worker)),
         }
     }
 
@@ -1209,11 +1244,17 @@ impl Unsent {
                     engine.ahead(worker, key)
                 }
                 slot => match slot.unleased_drop() {
-                    Some(t) => attach_in_flight(t, WorkerLoadGuard::with_key(worker, key)),
+                    Some(t) => {
+                        let counter = LoadCounter::of(&worker);
+                        attach_in_flight(t, WorkerLoadGuard::with_key(worker, key), Some(counter))
+                    }
                     None => WorkerLoadGuard::with_key(worker, key),
                 },
             },
-            Some(Kept::Drop(t, _)) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
+            Some(Kept::Drop(t, _)) => {
+                let counter = LoadCounter::of(&worker);
+                attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key), Some(counter))
+            }
             _ => WorkerLoadGuard::with_key(worker, key),
         }
     }
@@ -1229,7 +1270,7 @@ impl Unsent {
             Some(key) => guard.under_key(key),
             None => guard,
         };
-        kept.send(guard, false)
+        kept.send(guard, false, None)
     }
 }
 
@@ -1259,14 +1300,15 @@ impl ByEngine {
             let mut slot = self.side.lock();
             if let SideSlot::DropOnly(t) = *slot {
                 drop(slot);
-                return attach_in_flight(t, WorkerLoadGuard::with_key(worker, key));
+                let counter = LoadCounter::of(&worker);
+                return attach_in_flight(t, WorkerLoadGuard::with_key(worker, key), Some(counter));
             }
             slot.take_for_send()
         };
         match taken {
             Ok((mut side, target)) => {
                 let booking = side.in_flight_booking_key();
-                let counter = Arc::downgrade(&worker);
+                let counter = target.as_ref().map(|_| LoadCounter::of(&worker));
                 let (guard, _) = match booking
                     .map(|(door, _)| door)
                     .or_else(|| target.as_ref().map(|(door, ..)| *door))
@@ -1279,17 +1321,11 @@ impl ByEngine {
                     ),
                     None => (WorkerLoadGuard::with_key(worker, key), None),
                 };
-                let primary = target
-                    .as_ref()
-                    .and_then(|(door, (worker_id, rank), lease, _)| {
-                        InProcess::primary_guard_added(
-                            door,
-                            *worker_id,
-                            *rank,
-                            *lease,
-                            counter.clone(),
-                        )
-                    });
+                let primary = target.as_ref().zip(counter).and_then(
+                    |((door, (worker_id, rank), lease, _), c)| {
+                        InProcess::primary_guard_added(door, *worker_id, *rank, *lease, c)
+                    },
+                );
                 side.sent();
                 if keeping_end {
                     *self.end.lock() = side.side_end();
@@ -1307,7 +1343,7 @@ impl ByEngine {
                 }
             }
             Err(Some((door, (worker_id, rank), lease, _))) => {
-                let counter = Arc::downgrade(&worker);
+                let counter = LoadCounter::of(&worker);
                 let guard = WorkerLoadGuard::with_key(worker, key);
                 if let Some(hold) = InProcess::in_flight_guard_added(
                     door,
@@ -1337,7 +1373,12 @@ impl ByEngine {
             let slot = self.side.lock();
             if let Some(target) = slot.unleased_drop() {
                 drop(slot);
-                return attach_in_flight(target, WorkerLoadGuard::with_key(worker, key));
+                let counter = LoadCounter::of(&worker);
+                return attach_in_flight(
+                    target,
+                    WorkerLoadGuard::with_key(worker, key),
+                    Some(counter),
+                );
             }
             slot.as_unsent()
                 .map(|side| (side.in_flight_booking_key(), side.in_flight_target()))
@@ -1348,7 +1389,7 @@ impl ByEngine {
         let door = booking
             .map(|(door, _)| door)
             .or_else(|| target.map(|(door, ..)| door));
-        let counter = Arc::downgrade(&worker);
+        let counter = target.map(|_| LoadCounter::of(&worker));
         let (guard, paired) = match door {
             Some(door) => door.pair_primary_guard(
                 booking.map(|(_, key)| key),
@@ -1358,9 +1399,11 @@ impl ByEngine {
             ),
             None => (WorkerLoadGuard::with_key(worker, key), None),
         };
-        let hold = target.and_then(|(door, (worker_id, rank), lease)| {
-            InProcess::primary_guard_added(door, worker_id, rank, lease, counter.clone())
-        });
+        let hold = target
+            .zip(counter.clone())
+            .and_then(|((door, (worker_id, rank), lease), c)| {
+                InProcess::primary_guard_added(door, worker_id, rank, lease, c)
+            });
         match (hold, paired) {
             (Some(hold), Some(state)) => {
                 guard.keeping_with_release(Box::new(hold.with_ahead(state)))
@@ -1371,19 +1414,24 @@ impl ByEngine {
             }
             (None, None) => match target {
                 Some((door, (worker_id, rank), _)) => guard.keeping_with_release(Box::new(
-                    InFlightDrop::new(door, worker_id, rank, Some(counter)),
+                    InFlightDrop::new(door, worker_id, rank, counter),
                 )),
                 None => guard,
             },
         }
     }
 
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
+    fn send(
+        &self,
+        guard: WorkerLoadGuard,
+        keeping_end: bool,
+        worker: Option<&Arc<dyn Worker>>,
+    ) -> WorkerLoadGuard {
         let taken = {
             let mut slot = self.side.lock();
             if let SideSlot::DropOnly(t) = *slot {
                 drop(slot);
-                return attach_in_flight(t, guard);
+                return attach_in_flight(t, guard, worker.map(LoadCounter::of));
             }
             slot.take_for_send()
         };
