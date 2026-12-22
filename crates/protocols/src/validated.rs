@@ -1126,6 +1126,8 @@ fn is_fast_direct<T: 'static>() -> bool {
         || ty == std::any::TypeId::of::<crate::tokenize::TokenizeRequest>()
         || ty == std::any::TypeId::of::<crate::embedding::EmbeddingRequest>()
         || ty == std::any::TypeId::of::<crate::classify::ClassifyRequest>()
+        || ty == std::any::TypeId::of::<crate::decisions::DecisionsRequest>()
+        || ty == std::any::TypeId::of::<crate::systemone::SystemOneRequest>()
 }
 
 #[cfg(feature = "axum")]
@@ -1979,7 +1981,8 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
 /// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`),
 /// `CompletionRequest` (via `typed_poll_completion`), `GenerateRequest` (in-place `wire_default` +
 /// `fast_json::try_deserialize`), and `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` /
-/// `ClassifyRequest` (`&str` fast path).
+/// `ClassifyRequest` / `DecisionsRequest` / `SystemOneRequest` (`&str` fast path, fallback via
+/// `poll_stock_ready`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -2007,6 +2010,12 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
         } else if let Some(s) = any.downcast_mut::<PollRes<crate::classify::ClassifyRequest>>() {
             use crate::embedding::fast_json::{try_deserialize, FastReq};
             try_fill_fast_str(text, s, FastReq::wire_default, try_deserialize)
+        } else if let Some(s) = any.downcast_mut::<PollRes<crate::decisions::DecisionsRequest>>() {
+            use crate::decisions::{fast_json::FastJson, DecisionsRequest as Dr};
+            try_fill_fast_str(text, s, Dr::wire_default, Dr::try_deserialize)
+        } else if let Some(s) = any.downcast_mut::<PollRes<crate::systemone::SystemOneRequest>>() {
+            use crate::{decisions::fast_json::FastJson, systemone::SystemOneRequest as Sr};
+            try_fill_fast_str(text, s, Sr::wire_default, Sr::try_deserialize)
         } else {
             false
         };
@@ -2080,9 +2089,10 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     if is_fast_direct::<T>()
         || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
     {
+        let fallback = bytes.clone();
         return match typed_poll_direct(bytes) {
             std::task::Poll::Ready(res) => res,
-            std::task::Poll::Pending => stock(Bytes::new()),
+            std::task::Poll::Pending => stock(fallback),
         };
     }
     if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -7435,6 +7445,417 @@ mod pool_tests {
     }
 
     #[tokio::test]
+    async fn decisions_and_systemone_fast_json_matches_stock_and_pending_frames() {
+        use std::collections::VecDeque;
+
+        use serde::Serialize;
+
+        use crate::{decisions::DecisionsRequest, systemone::SystemOneRequest};
+
+        async fn check_type<T>(valid: &[&'static [u8]], invalid: &[&'static [u8]])
+        where
+            T: DeserializeOwned + Serialize + Validate + Normalizable + Send + 'static,
+        {
+            for &body in valid {
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let req = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(Bytes::from_static(body)))
+                    .expect("request builds");
+                let Ok(ValidatedJson(fast)) = ValidatedJson::<T>::from_request(req, &()).await
+                else {
+                    panic!(
+                        "fast path rejected valid body: {:?}",
+                        String::from_utf8_lossy(body)
+                    );
+                };
+                assert_eq!(
+                    STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                    0,
+                    "valid body fell back to stock: {:?}",
+                    String::from_utf8_lossy(body)
+                );
+                let Ok(ValidatedJson(ref_val)) = stock::<T>(Bytes::from_static(body)) else {
+                    panic!("stock rejected valid body");
+                };
+                assert_eq!(
+                    serde_json::to_string(&fast).expect("ser fast"),
+                    serde_json::to_string(&ref_val).expect("ser stock")
+                );
+            }
+            for &body in invalid {
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let req = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(Bytes::from_static(body)))
+                    .expect("request builds");
+                let Err(fast_err) = ValidatedJson::<T>::from_request(req, &()).await else {
+                    panic!(
+                        "fast path accepted invalid body: {:?}",
+                        String::from_utf8_lossy(body)
+                    );
+                };
+                assert_eq!(
+                    STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                    1,
+                    "invalid body must fall back to stock once: {:?}",
+                    String::from_utf8_lossy(body)
+                );
+                let Err(stock_err) = stock::<T>(Bytes::from_static(body)) else {
+                    panic!("stock accepted invalid body");
+                };
+                assert_eq!(fast_err.status(), stock_err.status());
+                let fb = axum::body::to_bytes(fast_err.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                assert_eq!(fb, sb);
+            }
+        }
+
+        let dec_valid: &[&'static [u8]] = &[
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}]}"#,
+            br#"{"\u006dodel":"a\/b\n\t\r\b\f\"\\","in\u0070ut":"hi \ud83d\ude80","questions":[{"type":"predicate","instructions":"\u0041?","name":"q1"},{"type":"choice","instructions":"pick","choices":[{"value":"a"},{"value":"b"}]}],"safety_identifier":null,"extra":1}"#,
+            br#"{"model":"m","input":[{"role":"user","content":"hi"}],"questions":[{"type":"score","instructions":"rate","levels":[{"label":"low"},{"label":"high"}]}],"safety_identifier":"s-1"}"#,
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}],"ext":{"a":1,"$serde_json::private::RawValue":"[]"}}"#,
+        ];
+        let dec_invalid: &[&'static [u8]] = &[
+            br#"{"model":"m","mod\u0065l":"m2","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}]}"#,
+            br#"{"model":"\u+041","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}]}"#,
+            br#"{"model":"\udc00","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}]}"#,
+            b"{\"model\":\"a\x01b\",\"input\":\"hi\",\"questions\":[{\"type\":\"predicate\",\"instructions\":\"ok?\"}]}",
+            "{\"model\":\"\\\u{00e9}\",\"input\":\"hi\",\"questions\":[{\"type\":\"predicate\",\"instructions\":\"ok?\"}]}".as_bytes(),
+            "{\"model\":\"\\🚀\",\"input\":\"hi\",\"questions\":[{\"type\":\"predicate\",\"instructions\":\"ok?\"}]}".as_bytes(),
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}],"ext":{"$serde_json::private::RawValue":"not-json"}}"#,
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}]} trailing"#,
+            b"\xff\xfe",
+        ];
+        check_type::<DecisionsRequest>(dec_valid, dec_invalid).await;
+
+        for (body, is_sys) in [
+            (
+                br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}],"ext":{"$serde_json::private::RawValue":"[]"}}"#.as_slice(),
+                false,
+            ),
+            (
+                br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}],"ext":{"\u0024serde_json::private::RawValue":"[]"}}"#.as_slice(),
+                false,
+            ),
+            (
+                br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}],"ext":{"$serde_json::private::Number":"1"}}"#.as_slice(),
+                false,
+            ),
+            (
+                br#"{"model":"m","state":{"a":{"$serde_json::private::RawValue":"[]"}},"questions":{"q":{"type":"noul","instructions":"ok?"}}}"#.as_slice(),
+                true,
+            ),
+            (
+                br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":"ok?"}},"ext":{"$serde_json::private::RawValue":"[]"}}"#.as_slice(),
+                true,
+            ),
+        ] {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from_static(body)))
+                .expect("request builds");
+            if is_sys {
+                let Ok(ValidatedJson(fast)) =
+                    ValidatedJson::<SystemOneRequest>::from_request(req, &()).await
+                else {
+                    panic!("raw_value systemone sentinel rejected");
+                };
+                let Ok(ValidatedJson(ref_val)) = stock::<SystemOneRequest>(Bytes::from_static(body))
+                else {
+                    panic!("stock rejected raw_value systemone sentinel");
+                };
+                assert_eq!(
+                    serde_json::to_string(&fast).expect("ser"),
+                    serde_json::to_string(&ref_val).expect("ser")
+                );
+            } else {
+                let Ok(ValidatedJson(fast)) =
+                    ValidatedJson::<DecisionsRequest>::from_request(req, &()).await
+                else {
+                    panic!("raw_value decisions sentinel rejected");
+                };
+                let Ok(ValidatedJson(ref_val)) = stock::<DecisionsRequest>(Bytes::from_static(body))
+                else {
+                    panic!("stock rejected raw_value decisions sentinel");
+                };
+                assert_eq!(
+                    serde_json::to_string(&fast).expect("ser"),
+                    serde_json::to_string(&ref_val).expect("ser")
+                );
+            }
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+        }
+
+        let sys_valid: &[&'static [u8]] = &[
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":"ok?","criteria":null}}}"#,
+            br#"{"\u006dodel":"m\n\u0031","st\u0061te":[1,2],"questions":{"q\u0031":{"type":"noul","instructions":"check \"x\" \ud83d\ude80","criteria":{"true":"yes","false":"no"}},"q2":{"type":"score","instructions":"rate","criteria":["low","high"]}},"extra":{"k":1}}"#,
+            br#"{"model":"m","state":{"k":"v"},"questions":{"q":{"type":"choice","instructions":"pick","criteria":{"a":"A","b":null}}}}"#,
+        ];
+        let sys_invalid: &[&'static [u8]] = &[
+            br#"{"model":"m","mod\u0065l":"m2","state":"s","questions":{"q":{"type":"noul"}}}"#,
+            br#"{"model":"\u+041","state":"s","questions":{"q":{"type":"noul"}}}"#,
+            br#"{"model":"\udc00","state":"s","questions":{"q":{"type":"noul"}}}"#,
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul"}}} trailing"#,
+            b"\xff\xfe",
+        ];
+        check_type::<SystemOneRequest>(sys_valid, sys_invalid).await;
+
+        let objs130 = format!(
+            "[{}]",
+            (0..130)
+                .map(|i| format!(r#"{{"i":{i},"name":"item","ok":true}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        for (body, is_sys) in [
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"ext":{objs130}}}"#
+                ),
+                false,
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?","ext":{objs130}}}]}}"#
+                ),
+                false,
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","state":{objs130},"questions":{{"q":{{"type":"noul","instructions":"ok?"}}}}}}"#
+                ),
+                true,
+            ),
+        ] {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(body.clone())))
+                .expect("request builds");
+            if is_sys {
+                let Ok(ValidatedJson(fast)) =
+                    ValidatedJson::<SystemOneRequest>::from_request(req, &()).await
+                else {
+                    panic!("fast path rejected 130-object systemone body");
+                };
+                let Ok(ValidatedJson(ref_val)) = stock::<SystemOneRequest>(Bytes::from(body))
+                else {
+                    panic!("stock rejected 130-object systemone body");
+                };
+                assert_eq!(
+                    serde_json::to_string(&fast).expect("ser"),
+                    serde_json::to_string(&ref_val).expect("ser")
+                );
+            } else {
+                let Ok(ValidatedJson(fast)) =
+                    ValidatedJson::<DecisionsRequest>::from_request(req, &()).await
+                else {
+                    panic!("fast path rejected 130-object decisions body");
+                };
+                let Ok(ValidatedJson(ref_val)) = stock::<DecisionsRequest>(Bytes::from(body))
+                else {
+                    panic!("stock rejected 130-object decisions body");
+                };
+                assert_eq!(
+                    serde_json::to_string(&fast).expect("ser"),
+                    serde_json::to_string(&ref_val).expect("ser")
+                );
+            }
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+        }
+
+        let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let dec_depth_pairs: &[(String, String)] = &[
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{}}}"#,
+                    nest(126)
+                ),
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{}}}"#,
+                    nest(127)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{{"a":{},"a":1}}}}"#,
+                    nest(125)
+                ),
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{{"a":{},"a":1}}}}"#,
+                    nest(126)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","input":[{{"role":"user","content":"hi","x":{}}}],"questions":[{{"type":"predicate","instructions":"ok?"}}]}}"#,
+                    nest(124)
+                ),
+                format!(
+                    r#"{{"model":"m","input":[{{"role":"user","content":"hi","x":{}}}],"questions":[{{"type":"predicate","instructions":"ok?"}}]}}"#,
+                    nest(125)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?","x":{}}}]}}"#,
+                    nest(124)
+                ),
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?","x":{}}}]}}"#,
+                    nest(125)
+                ),
+            ),
+        ];
+        for (ok_body, bad_body) in dec_depth_pairs {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req_ok = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(ok_body.clone())))
+                .expect("request builds");
+            assert!(ValidatedJson::<DecisionsRequest>::from_request(req_ok, &())
+                .await
+                .is_ok());
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req_bad = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(bad_body.clone())))
+                .expect("request builds");
+            let Err(fast_deep) =
+                ValidatedJson::<DecisionsRequest>::from_request(req_bad, &()).await
+            else {
+                panic!("depth 128 must fail");
+            };
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+            let Err(stock_deep) = stock::<DecisionsRequest>(Bytes::from(bad_body.clone())) else {
+                panic!("stock depth 128 must fail");
+            };
+            assert_eq!(fast_deep.status(), stock_deep.status());
+        }
+
+        let sys_depth_pairs: &[(String, String)] = &[
+            (
+                format!(
+                    r#"{{"model":"m","state":{},"questions":{{"q":{{"type":"noul","instructions":"ok?"}}}}}}"#,
+                    nest(126)
+                ),
+                format!(
+                    r#"{{"model":"m","state":{},"questions":{{"q":{{"type":"noul","instructions":"ok?"}}}}}}"#,
+                    nest(127)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":{}}}}}}}"#,
+                    nest(124)
+                ),
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":{}}}}}}}"#,
+                    nest(125)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"ok?","criteria":{{"x":{}}}}}}}}}"#,
+                    nest(123)
+                ),
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"ok?","criteria":{{"x":{}}}}}}}}}"#,
+                    nest(124)
+                ),
+            ),
+        ];
+        for (ok_body, bad_body) in sys_depth_pairs {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req_ok = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(ok_body.clone())))
+                .expect("request builds");
+            assert!(ValidatedJson::<SystemOneRequest>::from_request(req_ok, &())
+                .await
+                .is_ok());
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req_bad = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(bad_body.clone())))
+                .expect("request builds");
+            let Err(fast_deep) =
+                ValidatedJson::<SystemOneRequest>::from_request(req_bad, &()).await
+            else {
+                panic!("depth 128 must fail");
+            };
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+            let Err(stock_deep) = stock::<SystemOneRequest>(Bytes::from(bad_body.clone())) else {
+                panic!("stock depth 128 must fail");
+            };
+            assert_eq!(fast_deep.status(), stock_deep.status());
+        }
+
+        struct PendingFrames(VecDeque<Option<Bytes>>);
+        impl axum::body::HttpBody for PendingFrames {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.0.pop_front() {
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(Some(d)) => std::task::Poll::Ready(Some(Ok(http_body::Frame::data(d)))),
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+        }
+
+        for (body, is_sys) in [(dec_valid[0], false), (sys_valid[0], true)] {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let queued = VecDeque::from([
+                Some(Bytes::from_static(&body[..12])),
+                None,
+                Some(Bytes::from_static(&body[12..])),
+            ]);
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::new(PendingFrames(queued)))
+                .expect("request builds");
+            if is_sys {
+                assert!(ValidatedJson::<SystemOneRequest>::from_request(req, &())
+                    .await
+                    .is_ok());
+            } else {
+                assert!(ValidatedJson::<DecisionsRequest>::from_request(req, &())
+                    .await
+                    .is_ok());
+            }
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn generate_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
         use crate::generate::GenerateRequest;
 
@@ -7576,6 +7997,8 @@ mod pool_tests {
             b"\xff\xfe",
             b"{\"model\":\"m\",\"text\":\"a\xffb\"}",
             b"{\"model\":\"m\",\"text\":\"a\x01b\"}",
+            b"{\"model\":\"m\",\"text\":\"abcdefg\x01hij\"}",
+            br#"{"model":"m","text":"hi","sampling_params":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[1,2,3]]}"#,
             br#"{"model":"m","text":"\udc00"}"#,
             br#"{"mod\udc00l":"m","text":"hi"}"#,
             b"\x0c{\"model\":\"m\",\"text\":\"hi\"}",
@@ -7590,23 +8013,24 @@ mod pool_tests {
                 .unwrap_or_default();
             let fast = ValidatedJson::<GenerateRequest>::from_request(req, &()).await;
             let fast_fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
             let via_typed = typed::<GenerateRequest>(Bytes::copy_from_slice(raw));
-            for (label, got) in [("from_request", fast), ("typed", via_typed)] {
+            let typed_fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+            for (label, got, fallbacks) in [
+                ("from_request", fast, fast_fallbacks),
+                ("typed", via_typed, typed_fallbacks),
+            ] {
                 let base = stock::<GenerateRequest>(Bytes::copy_from_slice(raw));
                 match (got, base) {
                     (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
-                        if label == "from_request" {
-                            let expected_fb = usize::from(
-                                raw == sp_seq_depth_ok.as_bytes()
-                                    || raw.windows(22).any(|w| w == b"$serde_json::private::"),
-                            );
-                            assert_eq!(
-                                fast_fallbacks,
-                                expected_fb,
-                                "unexpected fallback count for {:?}",
-                                String::from_utf8_lossy(raw)
-                            );
-                        }
+                        let expected_fb =
+                            usize::from(raw.windows(22).any(|w| w == b"$serde_json::private::"));
+                        assert_eq!(
+                            fallbacks,
+                            expected_fb,
+                            "{label} unexpected fallback count for {:?}",
+                            String::from_utf8_lossy(raw)
+                        );
                         assert_eq!(
                             serde_json::to_value(&a).ok(),
                             serde_json::to_value(&b).ok(),
@@ -7615,8 +8039,8 @@ mod pool_tests {
                         );
                     }
                     (Err(a), Err(b)) => {
-                        if label == "from_request" && raw == br#"{"text":"hi"} {}"# {
-                            assert_eq!(fast_fallbacks, 1);
+                        if raw == br#"{"text":"hi"} {}"# {
+                            assert_eq!(fallbacks, 1, "{label} trailing-object fallback");
                         }
                         assert_eq!(a.status(), b.status(), "{label} status mismatch");
                         assert_eq!(
@@ -7694,23 +8118,25 @@ mod pool_tests {
             serde_json::to_value(&st.0).ok()
         );
 
-        // Exhaustive bit-exact f32 parity across 0.00..=2.00 hundredths.
+        // Exhaustive bit-exact f32 parity across 0.00..=2.00 hundredths against both stock and
+        // single-rounding str::parse::<f32>() (matching serde_json/float_roundtrip).
         for k in 0..=200u32 {
-            let s = format!(
-                r#"{{"model":"m","text":"x","sampling_params":{{"temperature":{}.{:02}}}}}"#,
-                k / 100,
-                k % 100
-            );
+            let dec = format!("{}.{:02}", k / 100, k % 100);
+            let s =
+                format!(r#"{{"model":"m","text":"x","sampling_params":{{"temperature":{dec}}}}}"#,);
             let a = typed::<GenerateRequest>(Bytes::from(s.clone())).expect("fast");
             let b = stock::<GenerateRequest>(Bytes::from(s)).expect("stock");
-            assert_eq!(
+            let got =
                 a.0.sampling_params
                     .and_then(|p| p.temperature)
-                    .map(f32::to_bits),
+                    .map(f32::to_bits);
+            assert_eq!(
+                got,
                 b.0.sampling_params
                     .and_then(|p| p.temperature)
-                    .map(f32::to_bits),
+                    .map(f32::to_bits)
             );
+            assert_eq!(got, dec.parse::<f32>().ok().map(f32::to_bits));
         }
     }
 }

@@ -1089,14 +1089,22 @@ pub(crate) mod fast_json {
             Some(val)
         }
 
+        #[cold]
+        #[inline(never)]
+        fn sp_seq(&mut self, slot: &mut Option<SamplingParams>) -> Option<()> {
+            macro_rules! seq {
+                ($($f:ident),*) => {{ self.sep(b'[')?; let mut p = SamplingParams::default(); $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$f, self.res()?); } self.sep(b',')?;)* if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { matches!(self.0.as_bytes().first(), Some(b'{')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Object(m) => Some(m), _ => return None }); } self.sep(b']')?; write_fresh_field(slot, Some(p)); Some(()) }};
+            }
+            seq! { temperature, max_new_tokens, top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty, stop, ignore_eos, skip_special_tokens, json_schema, regex, ebnf, min_p, min_new_tokens, stop_token_ids, no_stop_trim, n, sampling_seed }
+        }
+
         #[inline(always)]
         fn try_hot_sampling_params(&mut self, slot: &mut Option<SamplingParams>) -> Option<()> {
             if self.0.strip_prefix("null").map(|r| self.0 = r).is_some() {
                 return Some(());
             }
             if self.0.starts_with('[') {
-                write_fresh_field(slot, self.res()?);
-                return (!slot.as_ref().is_some_and(|x| x.custom_params.is_some())).then_some(());
+                return self.sp_seq(slot);
             }
             self.sep(b'{')?;
             let (mut seen, mut temp, mut max_tok) = (0u32, None, None);
@@ -1222,33 +1230,26 @@ pub(crate) mod fast_json {
     }
 
     struct Key;
-    seed_vis!(Key => String, deserialize_string {
-        visit_str(v: &str) => v.to_owned(); visit_string(v: String) => v;
-    });
+    seed_vis! { Key => String, deserialize_string { visit_str(v: &str) => v.to_owned(); visit_string(v: String) => v; } }
 
     struct Depth(u8);
-    seed_vis!(Depth => Value, deserialize_any {
-        visit_unit() => Value::Null; visit_bool(v: bool) => Value::Bool(v);
-        visit_i64(v: i64) => Value::Number(v.into()); visit_u64(v: u64) => Value::Number(v.into());
-        visit_f64(v: f64) => serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
-        visit_str(v: &str) => Value::String(v.into()); visit_string(v: String) => Value::String(v);
-    }
-        #[inline(always)]
-        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-            let (d, mut out) = (self.0.checked_sub(2).ok_or_else(|| de::Error::custom("d"))? + 1, Vec::new());
-            while let Some(v) = seq.next_element_seed(Self(d))? { out.push(v); }
-            Ok(Value::Array(out))
+    seed_vis! {
+        Depth => Value, deserialize_any {
+            visit_unit() => Value::Null; visit_bool(v: bool) => Value::Bool(v);
+            visit_i64(v: i64) => Value::Number(v.into()); visit_u64(v: u64) => Value::Number(v.into());
+            visit_f64(v: f64) => serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
+            visit_str(v: &str) => Value::String(v.into()); visit_string(v: String) => Value::String(v);
         }
-        #[inline(always)]
-        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        #[inline(always)] fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let (d, mut out) = (self.0.checked_sub(2).ok_or_else(|| de::Error::custom("d"))? + 1, Vec::new());
+            while let Some(v) = seq.next_element_seed(Self(d))? { out.push(v); } Ok(Value::Array(out))
+        }
+        #[inline(always)] fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
             let (d, mut out) = (self.0.checked_sub(2).ok_or_else(|| de::Error::custom("d"))? + 1, Map::new());
-            while let Some(k) = map.next_key_seed(Key)? {
-                if k.starts_with("$serde_json::private::") { return Err(de::Error::custom("s")); }
-                out.insert(k, map.next_value_seed(Self(d))?);
-            }
+            while let Some(k) = map.next_key_seed(Key)? { if k.starts_with("$serde_json::private::") { return Err(de::Error::custom("s")); } out.insert(k, map.next_value_seed(Self(d))?); }
             Ok(Value::Object(out))
         }
-    );
+    }
 
     #[inline(always)]
     pub(crate) fn has_object_bounds(s: &str) -> bool {

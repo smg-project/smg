@@ -206,6 +206,7 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
             start_sequence_number: 0,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
         .err()
         .expect("a down relay refuses");
@@ -220,6 +221,7 @@ async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_stre
         start_sequence_number: 0,
         load_records_before_first_batch: false,
         loads_only: false,
+        content_hashes_only: false,
     };
     let mut open = relay
         .subscribe(request)
@@ -922,6 +924,7 @@ impl Lab {
             start_sequence_number: cursor,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 
@@ -933,6 +936,7 @@ impl Lab {
             start_sequence_number: cursor,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 
@@ -2085,6 +2089,7 @@ impl RankLab {
             start_sequence_number: cursor,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 }
@@ -2571,6 +2576,7 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
             start_sequence_number: 0,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         });
         (stream, started.elapsed())
     });
@@ -2741,6 +2747,7 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
                     start_sequence_number: 0,
                     load_records_before_first_batch: false,
                     loads_only: false,
+                    content_hashes_only: false,
                 });
                 (stream.expect("a snapshot"), started.elapsed())
             })
@@ -4950,6 +4957,7 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5005,6 +5013,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5068,6 +5077,7 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("single-rank stream");
     let first = read(&mut stream).await;
@@ -5131,6 +5141,7 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5185,6 +5196,7 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
