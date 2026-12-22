@@ -523,6 +523,31 @@ mod chain_split_races {
         }
     }
 
+    struct RoundSync {
+        gate: SyncGate,
+        writers_left: AtomicUsize,
+        split_done: AtomicBool,
+        append_done: [AtomicBool; 2],
+    }
+
+    impl RoundSync {
+        fn new(parties: usize) -> Self {
+            Self {
+                gate: SyncGate::new(parties),
+                writers_left: AtomicUsize::new(0),
+                split_done: AtomicBool::new(false),
+                append_done: [AtomicBool::new(false), AtomicBool::new(false)],
+            }
+        }
+
+        fn reset_round(&self) {
+            self.split_done.store(false, Ordering::Relaxed);
+            self.append_done[0].store(false, Ordering::Relaxed);
+            self.append_done[1].store(false, Ordering::Relaxed);
+            self.writers_left.store(3, Ordering::Relaxed);
+        }
+    }
+
     fn spin_skew(round: usize, slot: usize, slots: usize) {
         let iters = if round % slots == slot {
             SKEWS[(round / slots) % SKEWS.len()]
@@ -634,21 +659,29 @@ mod chain_split_races {
 
     fn assert_valid_truncated(
         scores: &BTreeMap<u32, u32>,
-        workers: [u32; 6],
+        [w0, w1, w2, w3, w4, w5]: [u32; 6],
+        split_done: bool,
         round: usize,
         label: &str,
     ) {
-        let [w0, w1, w2, w3, w4, w5] = workers;
         assert_eq!(
             scores.len(),
             6,
             "round {round} {label}: all workers present"
         );
-        assert!(
-            matches!(scores.get(&w0), Some(1 | 2)),
-            "round {round} {label}: unexpected splitter score {:?}",
-            scores.get(&w0)
-        );
+        if split_done {
+            assert_eq!(
+                scores.get(&w0),
+                Some(&1),
+                "round {round} {label}: completed split regressed splitter score"
+            );
+        } else {
+            assert!(
+                matches!(scores.get(&w0), Some(1 | 2)),
+                "round {round} {label}: unexpected splitter score {:?}",
+                scores.get(&w0)
+            );
+        }
         assert_ne!(
             scores.get(&w1),
             Some(&3),
@@ -668,29 +701,43 @@ mod chain_split_races {
 
     fn assert_valid_full(
         scores: &BTreeMap<u32, u32>,
-        splitter: u32,
-        tail_owner: u32,
-        other_appender: u32,
-        prefixes: [u32; 3],
+        [splitter, tail_owner, other_appender, w3, w4, w5]: [u32; 6],
+        split_done: bool,
+        tail_done: bool,
         round: usize,
         label: &str,
     ) {
-        let [w3, w4, w5] = prefixes;
         assert_eq!(
             scores.len(),
             6,
             "round {round} {label}: all workers present"
         );
-        assert!(
-            matches!(scores.get(&splitter), Some(1 | 4)),
-            "round {round} {label}: unexpected splitter score {:?}",
-            scores.get(&splitter)
-        );
-        assert!(
-            matches!(scores.get(&tail_owner), Some(4 | 5)),
-            "round {round} {label}: unexpected tail owner score {:?}",
-            scores.get(&tail_owner)
-        );
+        if split_done {
+            assert_eq!(
+                scores.get(&splitter),
+                Some(&1),
+                "round {round} {label}: completed split regressed splitter score"
+            );
+        } else {
+            assert!(
+                matches!(scores.get(&splitter), Some(1 | 4)),
+                "round {round} {label}: unexpected splitter score {:?}",
+                scores.get(&splitter)
+            );
+        }
+        if tail_done {
+            assert_eq!(
+                scores.get(&tail_owner),
+                Some(&5),
+                "round {round} {label}: completed append regressed tail owner score"
+            );
+        } else {
+            assert!(
+                matches!(scores.get(&tail_owner), Some(4 | 5)),
+                "round {round} {label}: unexpected tail owner score {:?}",
+                scores.get(&tail_owner)
+            );
+        }
         assert_eq!(
             scores.get(&other_appender),
             Some(&4),
@@ -704,66 +751,66 @@ mod chain_split_races {
     fn build_contended_reference(workers: [u32; 6], case: &ContendedCase) -> ReferenceIndexer {
         let [w0, w1, w2, w3, w4, w5] = workers;
         let mut reference = ReferenceIndexer::new();
-        assert!(reference
+        reference
             .apply_stored(w0, &case.blocks_c[..4], None)
-            .is_ok());
+            .expect("reference stores w0 base chain");
         reference.apply_removed(w0, &[case.blocks_c[1].seq_hash]);
-        assert!(reference
+        reference
             .apply_stored(w1, &case.blocks_c[..4], None)
-            .is_ok());
-        assert!(reference
+            .expect("reference stores w1 base chain");
+        reference
             .apply_stored(w1, &case.blocks_c[4..5], Some(case.blocks_c[3].seq_hash))
-            .is_ok());
-        assert!(reference
+            .expect("reference appends w1 tail");
+        reference
             .apply_stored(w2, &case.blocks_d[..4], None)
-            .is_ok());
-        assert!(reference
+            .expect("reference stores w2 base chain");
+        reference
             .apply_stored(w2, &case.blocks_d[4..5], Some(case.blocks_d[3].seq_hash))
-            .is_ok());
-        assert!(reference
+            .expect("reference appends w2 tail");
+        reference
             .apply_stored(w3, &case.blocks_c[..1], None)
-            .is_ok());
-        assert!(reference
+            .expect("reference stores w3 prefix");
+        reference
             .apply_stored(w4, &case.blocks_c[..2], None)
-            .is_ok());
-        assert!(reference
+            .expect("reference stores w4 prefix");
+        reference
             .apply_stored(w5, &case.blocks_c[..3], None)
-            .is_ok());
+            .expect("reference stores w5 prefix");
         reference
     }
 
     fn run_contended_appender(
         index: &ChainIndex,
-        gate: &SyncGate,
-        writers_left: &AtomicUsize,
+        sync: &RoundSync,
         worker: u32,
-        skew_slot: usize,
+        appender_slot: usize,
         cases: &[ContendedCase],
         pick_blocks: fn(&ContendedCase) -> &[StoredBlock],
     ) {
-        let _guard = AbortOnPanic(gate);
+        let _guard = AbortOnPanic(&sync.gate);
         let mut map = ChainBlockMap::default();
         for (round, case) in cases.iter().enumerate() {
             let blocks = pick_blocks(case);
-            if !gate.wait() {
+            if !sync.gate.wait() {
                 return;
             }
-            assert!(index
+            index
                 .apply_stored(worker, &blocks[..4], None, &mut map)
-                .is_ok());
-            if !gate.wait() {
+                .expect("appender stores shared 4-block leaf");
+            if !sync.gate.wait() {
                 return;
             }
-            spin_skew(round, skew_slot, 3);
-            assert!(index
+            spin_skew(round, appender_slot + 1, 3);
+            index
                 .apply_stored(worker, &blocks[4..5], Some(blocks[3].seq_hash), &mut map)
-                .is_ok());
-            writers_left.fetch_sub(1, Ordering::Release);
-            if !gate.wait() || !gate.wait() {
+                .expect("appender appends tail block during split race");
+            sync.append_done[appender_slot].store(true, Ordering::Release);
+            sync.writers_left.fetch_sub(1, Ordering::Release);
+            if !sync.gate.wait() || !sync.gate.wait() {
                 return;
             }
             index.apply_cleared(worker, &mut map);
-            if !gate.wait() {
+            if !sync.gate.wait() {
                 return;
             }
         }
@@ -775,16 +822,15 @@ mod chain_split_races {
         let w0 = index.intern_worker("w0").expect("worker 0");
         let w1 = index.intern_worker("w1").expect("worker 1");
 
-        let single_cases: Vec<SplitAppendCase> = (0..SINGLE_ROUNDS)
-            .map(|round| SplitAppendCase::new(1 + round as u64))
-            .collect();
-        let batch_cases: Vec<Vec<SplitAppendCase>> = (0..BATCH_ROUNDS)
-            .map(|batch| {
-                let base = 10_000 + (batch * BATCH_SIZE) as u64;
-                (0..BATCH_SIZE)
-                    .map(|item| SplitAppendCase::new(base + item as u64))
-                    .collect()
-            })
+        let batch_cases = (0..BATCH_ROUNDS).map(|batch| {
+            let base = 10_000 + (batch * BATCH_SIZE) as u64;
+            (0..BATCH_SIZE)
+                .map(|item| SplitAppendCase::new(base + item as u64))
+                .collect()
+        });
+        let rounds: Vec<Vec<SplitAppendCase>> = (0..SINGLE_ROUNDS)
+            .map(|round| vec![SplitAppendCase::new(1 + round as u64)])
+            .chain(batch_cases)
             .collect();
 
         let gate = SyncGate::new(2);
@@ -793,41 +839,16 @@ mod chain_split_races {
             scope.spawn(|| {
                 let _guard = AbortOnPanic(&gate);
                 let mut map0 = ChainBlockMap::default();
-                for (round, case) in single_cases.iter().enumerate() {
-                    assert!(index
-                        .apply_stored(w0, &case.blocks[..4], None, &mut map0)
-                        .is_ok());
+                for (round, batch) in rounds.iter().enumerate() {
+                    for case in batch {
+                        index
+                            .apply_stored(w0, &case.blocks[..4], None, &mut map0)
+                            .expect("splitter stores 4-block leaf");
+                    }
                     if !gate.wait() || !gate.wait() {
                         return;
                     }
                     spin_skew(round, 1, 2);
-                    index.apply_removed(w0, &[case.blocks[1].seq_hash], &mut map0);
-                    if !gate.wait() {
-                        return;
-                    }
-                    let label = format!("single round {round}");
-                    assert_split_append_case(&index, case, w0, w1, &label);
-                    assert_eq!(index.worker_block_count(w0), 3, "{label}: w0 block count");
-                    assert_eq!(index.worker_block_count(w1), 5, "{label}: w1 block count");
-                    if !gate.wait() {
-                        return;
-                    }
-                    index.apply_cleared(w0, &mut map0);
-                    if !gate.wait() {
-                        return;
-                    }
-                }
-
-                for (batch_idx, batch) in batch_cases.iter().enumerate() {
-                    for case in batch {
-                        assert!(index
-                            .apply_stored(w0, &case.blocks[..4], None, &mut map0)
-                            .is_ok());
-                    }
-                    if !gate.wait() || !gate.wait() {
-                        return;
-                    }
-                    spin_skew(batch_idx, 1, 2);
                     for case in batch {
                         index.apply_removed(w0, &[case.blocks[1].seq_hash], &mut map0);
                     }
@@ -835,11 +856,19 @@ mod chain_split_races {
                         return;
                     }
                     for (item, case) in batch.iter().enumerate() {
-                        let label = format!("batch {batch_idx} item {item}");
+                        let label = format!("round {round} item {item}");
                         assert_split_append_case(&index, case, w0, w1, &label);
                     }
-                    assert_eq!(index.worker_block_count(w0), 3 * BATCH_SIZE);
-                    assert_eq!(index.worker_block_count(w1), 5 * BATCH_SIZE);
+                    assert_eq!(
+                        index.worker_block_count(w0),
+                        3 * batch.len(),
+                        "round {round}: w0 block count"
+                    );
+                    assert_eq!(
+                        index.worker_block_count(w1),
+                        5 * batch.len(),
+                        "round {round}: w1 block count"
+                    );
                     if !gate.wait() {
                         return;
                     }
@@ -853,57 +882,29 @@ mod chain_split_races {
             scope.spawn(|| {
                 let _guard = AbortOnPanic(&gate);
                 let mut map1 = ChainBlockMap::default();
-                for (round, case) in single_cases.iter().enumerate() {
+                for (round, batch) in rounds.iter().enumerate() {
                     if !gate.wait() {
                         return;
                     }
                     // Shared leaf run with no child table forces the append onto the locked walk path.
-                    assert!(index
-                        .apply_stored(w1, &case.blocks[..4], None, &mut map1)
-                        .is_ok());
+                    for case in batch {
+                        index
+                            .apply_stored(w1, &case.blocks[..4], None, &mut map1)
+                            .expect("appender stores shared 4-block leaf");
+                    }
                     if !gate.wait() {
                         return;
                     }
                     spin_skew(round, 0, 2);
-                    assert!(index
-                        .apply_stored(
-                            w1,
-                            &case.blocks[4..5],
-                            Some(case.blocks[3].seq_hash),
-                            &mut map1
-                        )
-                        .is_ok());
-                    if !gate.wait() || !gate.wait() {
-                        return;
-                    }
-                    index.apply_cleared(w1, &mut map1);
-                    if !gate.wait() {
-                        return;
-                    }
-                }
-
-                for (batch_idx, batch) in batch_cases.iter().enumerate() {
-                    if !gate.wait() {
-                        return;
-                    }
                     for case in batch {
-                        assert!(index
-                            .apply_stored(w1, &case.blocks[..4], None, &mut map1)
-                            .is_ok());
-                    }
-                    if !gate.wait() {
-                        return;
-                    }
-                    spin_skew(batch_idx, 0, 2);
-                    for case in batch {
-                        assert!(index
+                        index
                             .apply_stored(
                                 w1,
                                 &case.blocks[4..5],
                                 Some(case.blocks[3].seq_hash),
                                 &mut map1,
                             )
-                            .is_ok());
+                            .expect("appender appends tail block during split race");
                     }
                     if !gate.wait() || !gate.wait() {
                         return;
@@ -929,50 +930,48 @@ mod chain_split_races {
         let w4 = index.intern_worker("w4").expect("worker 4");
         let w5 = index.intern_worker("w5").expect("worker 5");
         let workers = [w0, w1, w2, w3, w4, w5];
-        let prefixes = [w3, w4, w5];
         let early_expected: BTreeMap<u32, u32> = workers.into_iter().map(|w| (w, 1)).collect();
 
         let cases: Vec<ContendedCase> = (0..CONTENDED_ROUNDS)
             .map(|round| ContendedCase::new(50_000 + round as u64))
             .collect();
 
-        let gate = SyncGate::new(4);
-        let writers_left = AtomicUsize::new(0);
-        let reader_lookups = AtomicUsize::new(0);
+        let sync = RoundSync::new(4);
 
         thread::scope(|scope| {
-            let _scope_guard = AbortOnPanic(&gate);
+            let _scope_guard = AbortOnPanic(&sync.gate);
             scope.spawn(|| {
-                let _guard = AbortOnPanic(&gate);
+                let _guard = AbortOnPanic(&sync.gate);
                 let mut map0 = ChainBlockMap::default();
                 let mut map3 = ChainBlockMap::default();
                 let mut map4 = ChainBlockMap::default();
                 let mut map5 = ChainBlockMap::default();
 
                 for (round, case) in cases.iter().enumerate() {
-                    assert!(index
+                    index
                         .apply_stored(w0, &case.blocks_c[..4], None, &mut map0)
-                        .is_ok());
-                    assert!(index
+                        .expect("splitter stores 4-block leaf");
+                    index
                         .apply_stored(w3, &case.blocks_c[..1], None, &mut map3)
-                        .is_ok());
-                    assert!(index
+                        .expect("setup stores w3 1-block prefix");
+                    index
                         .apply_stored(w4, &case.blocks_c[..2], None, &mut map4)
-                        .is_ok());
-                    assert!(index
+                        .expect("setup stores w4 2-block prefix");
+                    index
                         .apply_stored(w5, &case.blocks_c[..3], None, &mut map5)
-                        .is_ok());
+                        .expect("setup stores w5 3-block prefix");
                     if round == 0 {
                         assert_eq!(index.stats().runs_live, 1);
                     }
-                    writers_left.store(3, Ordering::Relaxed);
-                    if !gate.wait() || !gate.wait() {
+                    sync.reset_round();
+                    if !sync.gate.wait() || !sync.gate.wait() {
                         return;
                     }
                     spin_skew(round, 0, 3);
                     index.apply_removed(w0, &[case.blocks_c[1].seq_hash], &mut map0);
-                    writers_left.fetch_sub(1, Ordering::Release);
-                    if !gate.wait() {
+                    sync.split_done.store(true, Ordering::Release);
+                    sync.writers_left.fetch_sub(1, Ordering::Release);
+                    if !sync.gate.wait() {
                         return;
                     }
 
@@ -1001,64 +1000,94 @@ mod chain_split_races {
                             "round {round}: worker {worker} block count"
                         );
                     }
-                    if !gate.wait() {
+                    if !sync.gate.wait() {
                         return;
                     }
                     index.apply_cleared(w0, &mut map0);
                     index.apply_cleared(w3, &mut map3);
                     index.apply_cleared(w4, &mut map4);
                     index.apply_cleared(w5, &mut map5);
-                    if !gate.wait() {
+                    if !sync.gate.wait() {
                         return;
                     }
                 }
             });
 
             scope.spawn(|| {
-                run_contended_appender(&index, &gate, &writers_left, w1, 1, &cases, |case| {
-                    &case.blocks_c
-                });
+                run_contended_appender(&index, &sync, w1, 0, &cases, |case| &case.blocks_c);
             });
 
             scope.spawn(|| {
-                run_contended_appender(&index, &gate, &writers_left, w2, 2, &cases, |case| {
-                    &case.blocks_d
-                });
+                run_contended_appender(&index, &sync, w2, 1, &cases, |case| &case.blocks_d);
             });
 
             scope.spawn(|| {
-                let _guard = AbortOnPanic(&gate);
+                let _guard = AbortOnPanic(&sync.gate);
                 for (round, case) in cases.iter().enumerate() {
-                    if !gate.wait() || !gate.wait() {
+                    if !sync.gate.wait() || !sync.gate.wait() {
                         return;
                     }
                     loop {
+                        if sync.gate.is_aborted() {
+                            break;
+                        }
+                        let done = sync.writers_left.load(Ordering::Acquire) == 0;
+                        let split_finished = sync.split_done.load(Ordering::Acquire);
                         let trunc_c = scores_of(&index, &case.truncated_c, false);
-                        assert_valid_truncated(&trunc_c, workers, round, "truncated_c");
+                        assert_valid_truncated(
+                            &trunc_c,
+                            workers,
+                            split_finished,
+                            round,
+                            "truncated_c",
+                        );
+                        let split_finished = sync.split_done.load(Ordering::Acquire);
                         let trunc_d = scores_of(&index, &case.truncated_d, false);
-                        assert_valid_truncated(&trunc_d, workers, round, "truncated_d");
+                        assert_valid_truncated(
+                            &trunc_d,
+                            workers,
+                            split_finished,
+                            round,
+                            "truncated_d",
+                        );
+                        let split_finished = sync.split_done.load(Ordering::Acquire);
+                        let tail_c_finished = sync.append_done[0].load(Ordering::Acquire);
                         let full_c = scores_of(&index, &case.full_c, false);
-                        assert_valid_full(&full_c, w0, w1, w2, prefixes, round, "full_c");
+                        assert_valid_full(
+                            &full_c,
+                            [w0, w1, w2, w3, w4, w5],
+                            split_finished,
+                            tail_c_finished,
+                            round,
+                            "full_c",
+                        );
+                        let split_finished = sync.split_done.load(Ordering::Acquire);
+                        let tail_d_finished = sync.append_done[1].load(Ordering::Acquire);
                         let full_d = scores_of(&index, &case.full_d, false);
-                        assert_valid_full(&full_d, w0, w2, w1, prefixes, round, "full_d");
+                        assert_valid_full(
+                            &full_d,
+                            [w0, w2, w1, w3, w4, w5],
+                            split_finished,
+                            tail_d_finished,
+                            round,
+                            "full_d",
+                        );
                         assert_eq!(
                             scores_of(&index, &case.full_c, true),
                             early_expected,
                             "round {round}: early-exit scores"
                         );
-                        reader_lookups.fetch_add(5, Ordering::Relaxed);
-                        if writers_left.load(Ordering::Acquire) == 0 || gate.is_aborted() {
+                        if done {
                             break;
                         }
                     }
-                    if !gate.wait() || !gate.wait() || !gate.wait() {
+                    if !sync.gate.wait() || !sync.gate.wait() || !sync.gate.wait() {
                         return;
                     }
                 }
             });
         });
 
-        assert!(reader_lookups.load(Ordering::Relaxed) >= CONTENDED_ROUNDS * 5);
         assert!(index.is_empty());
     }
 }

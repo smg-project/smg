@@ -11,6 +11,8 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
+#[cfg(feature = "workflow")]
+use bitflags::bitflags;
 use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
@@ -18,7 +20,10 @@ use tokio::{
     time,
 };
 
-use super::{metadata::http_route_url, running_window::ReportedWindow};
+use super::{
+    metadata::http_route_url,
+    running_window::{ReportedWindow, WindowSource},
+};
 pub use super::{
     metadata::WorkerMetadata,
     running_window::{running_window, WINDOW_LABELS},
@@ -375,16 +380,35 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// estimate otherwise. The PD admission gate uses it as the decode
     /// side's admission bound.
     fn max_running_requests(&self) -> Option<u16> {
-        self.metadata().running_window
+        self.metadata()
+            .running_window
+            .or_else(|| self.reported_window().and_then(WindowSource::get))
     }
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
-    fn record_running_window(&self, _load: &WorkerLoadResponse) {}
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        if self.metadata().running_window.is_none() {
+            if let Some(source) = self.reported_window() {
+                source.record(load);
+            }
+        }
+    }
+
+    /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
+    /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
+    /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
+        None
+    }
 
     /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
-    /// event says.
+    /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
+    /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        None
+        if self.metadata().running_window.is_some() {
+            return None;
+        }
+        self.reported_window().map(WindowSource::moves)
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
@@ -536,9 +560,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// An implementation that answers `true` moves the process's word
-    /// ([`published_word`](crate::runtime::published_word)) at every change of this answer: a
-    /// caller keeps a `true` for as long as the word stands.
+    /// Returns `false` by default for a worker that publishes no routing state. Pool-level
+    /// availability checks read [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary), which
+    /// tracks [`BasicWorker`] lists only; overriding this method on a custom `Worker` does not
+    /// make its pool stand.
     fn published_available(&self) -> bool {
         false
     }
@@ -926,6 +951,44 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+#[cfg(feature = "workflow")]
+bitflags! {
+    /// Card fields supplied by the operator at registration; label updates keep them pinned.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct ExplicitCardFields: u16 {
+        const MODEL_TYPE = 1 << 0;
+        const MODEL_VISION = 1 << 1;
+        const HF_MODEL_TYPE = 1 << 2;
+        const ARCHITECTURES = 1 << 3;
+        const ID2LABEL = 1 << 4;
+        const NUM_LABELS = 1 << 5;
+        const CONTEXT_LENGTH = 1 << 6;
+        const TOKENIZER_PATH = 1 << 7;
+        const TOOL_PARSER = 1 << 8;
+        const REASONING_PARSER = 1 << 9;
+    }
+}
+
+#[cfg(feature = "workflow")]
+impl ExplicitCardFields {
+    pub(crate) fn from_operator_card(card: &ModelCard) -> Self {
+        let mut fields = Self::MODEL_TYPE;
+        fields.set(Self::MODEL_VISION, card.model_type.supports_vision());
+        fields.set(Self::HF_MODEL_TYPE, card.hf_model_type.is_some());
+        fields.set(Self::ARCHITECTURES, !card.architectures.is_empty());
+        fields.set(Self::ID2LABEL, !card.id2label.is_empty());
+        fields.set(
+            Self::NUM_LABELS,
+            !card.id2label.is_empty() || card.num_labels > 0,
+        );
+        fields.set(Self::CONTEXT_LENGTH, card.context_length.is_some());
+        fields.set(Self::TOKENIZER_PATH, card.tokenizer_path.is_some());
+        fields.set(Self::TOOL_PARSER, card.tool_parser.is_some());
+        fields.set(Self::REASONING_PARSER, card.reasoning_parser.is_some());
+        fields
+    }
+}
+
 struct ActiveCards {
     models: Arc<WorkerModels>,
     index: FxHashMap<String, usize>,
@@ -1027,10 +1090,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
-    /// Operator's raw card from registration (before labels completed it);
-    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
-    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
-    pub(crate) operator_card: Option<Arc<ModelCard>>,
+    /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
+    /// and replaced on registration.
+    #[cfg(feature = "workflow")]
+    pub(crate) explicit_card_fields: ExplicitCardFields,
 }
 
 impl Clone for BasicWorker {
@@ -1062,7 +1125,8 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
-            operator_card: self.operator_card.clone(),
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: self.explicit_card_fields,
         }
     }
 }
@@ -1195,14 +1259,15 @@ impl BasicWorker {
     }
 
     #[inline]
-    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+    fn breaker_state(&self, rt: &Arc<WorkerRuntime>) -> CircuitState {
         let breaker = self.circuit_breaker.load();
         let state = breaker.peek_state();
         if state == CircuitState::Open {
             return self.breaker_state_when_open(rt, breaker);
         }
         drop(breaker);
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(rt, false);
         }
         state
@@ -1214,13 +1279,15 @@ impl BasicWorker {
     #[inline(never)]
     fn breaker_state_when_open(
         &self,
-        rt: &WorkerRuntime,
+        rt: &Arc<WorkerRuntime>,
         breaker: Guard<Arc<CircuitBreaker>>,
     ) -> CircuitState {
         let (state, transitioned) = breaker.state_with_transition();
         drop(breaker);
         if transitioned
-            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+            || (state != CircuitState::Open
+                && rt.published_state() & BREAKER_OPEN_BIT != 0
+                && !self.superseded.load(Ordering::Acquire))
         {
             self.publish_state_under(rt, false);
         }
@@ -1230,33 +1297,40 @@ impl BasicWorker {
     // Kept out of line so `routing_state` and `is_available` do not spill registers on the
     // `AVAILABLE_CODE` fast path.
     #[inline(never)]
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+    fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
         self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
-    fn publish_state_under(&self, rt: &WorkerRuntime, forget_previous: bool) {
-        let _publish = rt.publish_lock();
+    fn publish_state_under(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) {
+        let notify = {
+            let _publish = rt.publish_lock();
+            self.publish_state_locked(rt, forget_previous)
+        };
+        rt.notify_or_defer_readiness(usize::from(notify));
+    }
+
+    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
         if self.superseded.load(Ordering::Acquire) {
-            rt.mark_published_stale();
-            return;
+            return rt
+                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+                .1;
         }
         if forget_previous {
-            rt.swap_published_state(0);
+            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
+        let (status, stall) = (rt.status(), rt.stall_reason());
         let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
-        let index = routing_state_series(
-            rt.status(),
-            rt.is_overloaded(),
-            rt.stall_reason(),
-            circuit_open,
-        );
+        let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
-        let previous = rt.swap_published_state(code) & SERIES_MASK;
+        let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
+        let (prev, notify) =
+            rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        let previous = prev & SERIES_MASK;
         if previous == series {
-            return;
+            return notify;
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
         Metrics::set_worker_state(self.url(), state, reason, true);
@@ -1264,6 +1338,7 @@ impl BasicWorker {
             let (state, reason) = ROUTING_STATE_SERIES[left];
             Metrics::set_worker_state(self.url(), state, reason, false);
         }
+        notify
     }
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
@@ -1292,13 +1367,20 @@ impl BasicWorker {
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
     /// key whose address moved reads another engine. A gRPC channel also
-    /// retains its key and live policy, which can belong to another registry.
+    /// retains its key, live policy, and TLS connector (adopted only from the same `Arc`).
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
+        let different_tls = match (&self.engine_connector, &other.engine_connector) {
+            // A channel keeps the CA, client identity and SNI it was dialled
+            // with, so only the same connector hands it on.
+            (Some(a), Some(b)) if a.supports_tls() || b.supports_tls() => !Arc::ptr_eq(a, b),
+            (Some(c), None) | (None, Some(c)) => c.supports_tls(),
+            _ => false,
+        };
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
@@ -1306,6 +1388,7 @@ impl BasicWorker {
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
                 && (self.api_key() != other.api_key()
                     || self.http_client_policy_guard().is_some()
+                    || different_tls
                     || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
         {
@@ -1625,19 +1708,11 @@ impl Worker for BasicWorker {
         self.runtime.load().enable_load_timeline();
     }
 
-    fn max_running_requests(&self) -> Option<u16> {
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
         self.metadata
             .running_window
-            .or_else(|| self.reported_window.get())
-    }
-
-    fn record_running_window(&self, load: &WorkerLoadResponse) {
-        self.reported_window.record(load);
-    }
-
-    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        let labelled = self.metadata.running_window.is_some();
-        (!labelled).then(|| self.reported_window.moves())
+            .is_none()
+            .then(|| self.reported_window.source())
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
@@ -1797,7 +1872,8 @@ impl Worker for BasicWorker {
         }
         breaker.clear_failure_streak();
         let rt = self.runtime.load();
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(&rt, false);
         }
         false

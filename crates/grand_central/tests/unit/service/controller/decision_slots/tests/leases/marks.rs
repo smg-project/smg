@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn the_id_at_a_terms_mark_says_the_word_once_its_answer_is_handed_over() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let (words, go) = heard(&bed);
     assert_eq!(u64::from(TERM_MARK) * 4, 3 << 32);
     bed.store.spend_ids(u32::MAX - TERM_MARK + 2);
@@ -28,7 +28,7 @@ async fn the_id_at_a_terms_mark_says_the_word_once_its_answer_is_handed_over() {
 
 #[tokio::test]
 async fn an_id_past_a_terms_mark_says_the_word_the_marks_own_never_said() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let (words, go) = heard(&bed);
     for _ in 0..8 {
         go.send(()).expect("the decider holds the other end");
@@ -48,7 +48,7 @@ async fn an_id_past_a_terms_mark_says_the_word_the_marks_own_never_said() {
 
 #[tokio::test]
 async fn two_terms_in_a_row_each_say_the_word_at_their_mark() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let (words, go) = heard(&bed);
     let taken = bed.script.taken;
     for term in 1..=2 {
@@ -72,7 +72,7 @@ async fn two_terms_in_a_row_each_say_the_word_at_their_mark() {
 
 #[tokio::test]
 async fn the_mark_of_the_last_term_says_no_word() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let (words, go) = heard(&bed);
     go.send(()).expect("the decider holds the other end");
     let (last, taken) = (TERM_CEILING - 1, bed.script.taken);

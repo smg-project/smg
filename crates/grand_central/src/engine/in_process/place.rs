@@ -57,7 +57,7 @@ use crate::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
             TokenKey,
         },
-        framework::{admission::FIRST, AloneAsks, DecodeOrigin, Lent},
+        framework::{admission::FIRST, AloneAsks, LeftTurn, Lent, PairTurns},
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
@@ -266,6 +266,14 @@ impl RequestMaker for Made<'_, '_> {
         self.request.prompt.entry?.token_key(page)
     }
 
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        self.request.prompt.entry?.prefill_token_key(page)
+    }
+
+    fn event_seed(&self) -> u64 {
+        self.request.prompt.seeds.event
+    }
+
     fn text_key(&self) -> Option<TextKey<'_>> {
         self.request.prompt.entry?.text_key()
     }
@@ -392,6 +400,19 @@ pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     }
 }
 
+pub(super) fn picked_local<'d>(
+    own: Loaded<'_, '_>,
+    decision: &'d Decision,
+) -> Result<&'d Pick, Unplaced> {
+    let answer = picked(decision);
+    if let (Decision::Shed(shed), Err(unplaced)) = (decision, answer) {
+        if shed.reason == ShedReason::Saturated && unplaced.refusal().is_none() {
+            super::refusal::note_overload_block(own, shed.trace.profile);
+        }
+    }
+    answer
+}
+
 fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -446,12 +467,15 @@ pub(super) fn walk_naming_side<'a>(
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
-    unsent: Option<(&mut Option<PairSide>, Option<Option<DecodeOrigin>>)>,
+    unsent: Option<(&mut Option<PairSide>, Option<PairTurns>)>,
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    let pick = picked_own(&decided.decision)?;
+    let pick = match &decided.decision {
+        Decision::Shed(_) => picked_local(engine, &decided.decision)?,
+        other => picked_own(other)?,
+    };
     let mut failed = [[None; 2]; MAX_TARGETS];
     let mut ask = || {
         for (index, target) in pick.targets.iter().enumerate() {
@@ -474,9 +498,9 @@ pub(super) fn walk_naming_side<'a>(
         ask()
     };
     let Some((index, (worker, decode))) = held else {
-        let origin = unsent
+        let turns = unsent
             .as_ref()
-            .and_then(|&(_, origin)| origin.unwrap_or_else(super::pair::decode_turn));
+            .and_then(|&(_, turns)| turns.or_else(super::pair::pair_turns));
         give_up(engine.object, decided, later, now);
         // A target that lost its decode alone had a prefill that could be sent to.
         let mut decode_alone = false;
@@ -494,11 +518,25 @@ pub(super) fn walk_naming_side<'a>(
             } else {
                 PairSide::Prefill
             });
+            let (prefill_turn, decode_turn) = turns.unwrap_or_default();
             let lost = pick.targets.iter().zip(failed).find_map(|(target, ids)| {
                 matches!(ids, [Some(_), None])
                     .then(|| target.pair.map(|p| (target.position, p.decode_position)))?
             });
-            Lent::leave(lost.zip(origin));
+            let lost = lost
+                .zip(decode_turn)
+                .map(|(places, origin)| LeftTurn::Decode(places, origin))
+                .or_else(|| {
+                    let place = pick.targets.first()?.position;
+                    let all_decodes = pick
+                        .targets
+                        .iter()
+                        .zip(failed)
+                        .all(|(_, ids)| matches!(ids, [None, Some(_)]));
+                    let origin = all_decodes.then_some(prefill_turn).flatten()?;
+                    Some(LeftTurn::Prefill(place, origin))
+                });
+            Lent::leave(lost);
         }
         return Ok(None);
     };
@@ -756,6 +794,7 @@ impl InProcess {
                 engine: self,
                 reason,
                 name: emptied_by,
+                kept: request.refusal_block_kept,
             })
         } else {
             None

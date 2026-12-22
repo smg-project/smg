@@ -1702,15 +1702,14 @@ pub struct LoadLimitMetric {
     /// The value's name: a field of a worker's load report (`load.`), a
     /// count of the engine's own sends (`sent.`), or a signal the document
     /// declares, written `signal.<name>`. A load limit names a value once.
-    /// A load limit of the `single` role takes two names more:
-    /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
-    /// and a request at its estimate of that) and `sent.in_flight` (every
-    /// worker load guard the host holds on that worker, under a host that
-    /// says `counting_worker_load`). A load limit of the `prefill` or
-    /// `decode` role takes `sent.uncached_tokens` too in a host's own
-    /// process, where `pd-pair` and `epd` bindings alone name its admission:
-    /// the standalone service refuses it there. A decode worker prefills
-    /// nothing, so `sent.uncached_tokens` reads whole tokens in that role.
+    /// A load limit of the `single` or `prefill` role takes
+    /// `candidate.in_flight` (every worker load guard the host holds on that
+    /// worker, under a host that says `counting_worker_load`). `single` also
+    /// takes `sent.uncached_tokens` (a send counts at the prompt left to
+    /// prefill, and a request at its estimate of that). `prefill` and
+    /// `decode` take `sent.uncached_tokens` where `pd-pair` and `epd`
+    /// bindings alone name its admission. A decode worker prefills nothing,
+    /// so `sent.uncached_tokens` reads whole tokens in that role.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most
     /// 1e15 (default 1).
@@ -1818,8 +1817,9 @@ pub struct AdmissionLoadLimit {
     #[schemars(with = "CapacityOrWindow")]
     pub limit: Option<Capacity>,
     /// What is measured against the limit: one metric or more, summed as
-    /// `has-room` sums its values, whatever the order of the list. No value
-    /// of a request or of a candidate is read, and no value is named twice.
+    /// `has-room` sums its values, whatever the order of the list. No request
+    /// value is read, only `candidate.in_flight` of a candidate, and no value
+    /// is named twice.
     #[serde(default = "AdmissionLoadLimit::no_metrics")]
     #[schemars(extend("minItems" = 1))]
     pub metrics: Vec<LoadLimitMetric>,
@@ -1902,11 +1902,11 @@ impl AdmissionLoadLimit {
 
     /// The requests in flight on a worker, as the host counts them on the
     /// worker object (`Worker::load`): one of a load limit's own metrics,
-    /// read in the `single` role alone under a host that says it counts
+    /// read in the `single` and `prefill` roles under a host that says it counts
     /// worker load (`StageRegistry::counting_worker_load`). Unlike
     /// `sent.requests`, a load report does not clear it: each request
     /// counts from its guard's creation until that guard drops.
-    pub(crate) const IN_FLIGHT: &'static str = "sent.in_flight";
+    pub(crate) const IN_FLIGHT: &'static str = "candidate.in_flight";
 
     /// The worker's own running window, as a load limit's `limit`.
     pub(crate) const RUNNING_WINDOW: &'static str = "load.max_running";
@@ -2109,12 +2109,11 @@ pub enum QueuePreemptible {
     Always,
 }
 
-/// One queue of an admission's scheduler: the tickets of one priority and
-/// of every number under it, down to the next queue, and the share of the
-/// load limits that the bands under them leave free. A request's priority
-/// picks its queue and plays no part behind that: the queue's `order` says
-/// which of its waiting tickets goes next. A queue that states its `size`
-/// and its `timeout_ms` alone reserves nothing, does not age and is `fifo`.
+/// One queue of an admission's scheduler: the tickets of one priority and every
+/// number under it down to the next queue, and the `limit_percent` of each load
+/// limit they may fill. Priority picks the queue and plays no part inside it:
+/// `order` picks the next ticket. Stating `size` and `timeout_ms` alone reads
+/// every load limit whole, does not age, and is `fifo`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2146,15 +2145,18 @@ pub struct AdmissionQueue {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u32", extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of each worker's ceiling that lower bands leave free unless starved.
-    /// From 0 to under 1 (default 0). The shares must total less than 1. Only a queue
-    /// with a band below it can reserve a share.
-    #[serde(default, skip_serializing_if = "is_default")]
-    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
-    pub reserved_share: f64,
+    /// The queue's own ceiling: the percent of each worker's ceiling under
+    /// which requests of this queue pass, except for a starved ticket. Whole
+    /// number from 1 to 100 (default 100), at most the queue above it.
+    #[serde(
+        default = "AdmissionQueue::whole_limit",
+        skip_serializing_if = "AdmissionQueue::reads_the_whole_limit"
+    )]
+    #[schemars(extend("minimum" = 1, "maximum" = 100))]
+    pub limit_percent: u8,
     /// After this many milliseconds, the first waiting ticket goes ahead of higher
-    /// bands when a worker has room. It can use the worker's whole ceiling. From 1
-    /// to under the queue's `timeout_ms`. Omit this field to disable ageing.
+    /// bands when a worker has room. It can use the worker's whole ceiling,
+    /// ignoring `limit_percent`. From 1 to under the queue's `timeout_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
@@ -2186,6 +2188,28 @@ pub struct AdmissionQueue {
     /// sets `can_preempt: true` gives a startup warning. The spec still loads.
     #[serde(default, skip_serializing_if = "is_default")]
     pub preemptible: QueuePreemptible,
+    /// Removed: a queue states its own ceiling as `limit_percent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) reserved_share: Option<Written>,
+}
+
+impl AdmissionQueue {
+    pub(crate) const LIMIT_PERCENT: &'static str = "limit_percent";
+
+    pub(crate) const WHOLE_LIMIT: u8 = 100;
+
+    const fn whole_limit() -> u8 {
+        Self::WHOLE_LIMIT
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    const fn reads_the_whole_limit(percent: &u8) -> bool {
+        *percent == Self::WHOLE_LIMIT
+    }
 }
 
 /// What a queue's `priority` takes, as its read says where it refuses.
@@ -2353,7 +2377,8 @@ pub struct Admission {
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
     /// Optional queues for an admission with load limits; when written, each
-    /// non-`encode` role under `load_limits` needs a `sent.` metric.
+    /// non-`encode` role under `load_limits` needs a `sent.` metric, or
+    /// `candidate.in_flight` on `single` or `prefill`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

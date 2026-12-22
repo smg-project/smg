@@ -229,6 +229,7 @@ struct WorkerSubscription<'a, S: KvEventSink> {
     model_id: &'a str,
     load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
     wake: Option<&'a Arc<tokio::sync::Notify>>,
+    avail: &'a parking_lot::Mutex<()>,
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -288,10 +289,10 @@ async fn subscribe_with_deadline(
 pub(super) struct Rounds;
 
 impl Rounds {
-    async fn remove_from_sink<S>(sink: Arc<S>, id: S::Id, worker_url: &str) -> usize
-    where
-        S: KvEventSink + 'static,
-    {
+    pub(super) async fn run_sink_removal(
+        worker_url: &str,
+        f: impl FnOnce() -> usize + Send + 'static,
+    ) -> usize {
         let Ok(permit) = SINK_REMOVAL_PERMITS.acquire().await else {
             error!(
                 worker_url = %Endpoint::redacted_str(worker_url),
@@ -301,7 +302,7 @@ impl Rounds {
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            sink.removed_count(id)
+            f()
         })
         .await;
 
@@ -330,7 +331,7 @@ impl Rounds {
     /// runs once the sink has heard it, ahead of any loads fallback.
     #[expect(
         clippy::too_many_arguments,
-        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, and the freed call"
+        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, freed, and availability"
     )]
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
@@ -342,6 +343,7 @@ impl Rounds {
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         backoff: &mut Backoff,
         freed: impl FnOnce(usize),
+        avail: &parking_lot::Mutex<()>,
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -362,6 +364,7 @@ impl Rounds {
             model_id: &model_id,
             load_sink: load_sink.as_ref(),
             wake: wake.as_ref(),
+            avail,
         };
 
         // A panic inside a round is held until the sink has heard that the worker left, so its
@@ -375,8 +378,16 @@ impl Rounds {
         .catch_unwind()
         .await;
         let events = feed.is_some();
+        if events && matches!(ended, Ok(Round::Unsupported | Round::RelayFailed)) {
+            Self::set_unavailable(&worker_url, &roster, avail, true);
+        }
         if let Some((sink, id)) = feed {
-            let released = Self::remove_from_sink(sink, id, &worker_url).await;
+            let retained = roster.load_full();
+            let released = Self::run_sink_removal(&worker_url, move || {
+                let _retained = retained;
+                sink.removed_count(id)
+            })
+            .await;
             freed(released);
         }
         let end = match ended {
@@ -384,6 +395,9 @@ impl Rounds {
             Err(panic) => std::panic::resume_unwind(panic),
         };
         if !events {
+            if matches!(end, Round::Unsupported) {
+                liveness::retire_stream_stalls(roster.load().all());
+            }
             return false;
         }
         let retry_loads = match end {
@@ -391,7 +405,6 @@ impl Rounds {
             Round::RelayFailed => false,
             _ => return false,
         };
-        Self::set_unavailable(&worker, &worker_url, true);
         if load_sink.is_some() {
             let loads = WorkerSubscription::<S> {
                 worker: &worker,
@@ -401,27 +414,51 @@ impl Rounds {
                 model_id: &model_id,
                 load_sink: load_sink.as_ref(),
                 wake: wake.as_ref(),
+                avail,
             };
             if retry_loads {
                 backoff.reset();
             }
-            return matches!(
-                Self::rounds_to_end(&loads, shutdown_rx, backoff, retry_loads).await,
-                Round::Backoff
-            );
+            let end = Self::rounds_to_end(&loads, shutdown_rx, backoff, retry_loads).await;
+            if matches!(end, Round::Unsupported) {
+                liveness::retire_stream_stalls(loads.roster.load().all());
+            }
+            return matches!(end, Round::Backoff);
         }
         if !retry_loads && !sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
             drain_contact(wake.as_ref());
             backoff.grow();
             return true;
         }
+        if retry_loads {
+            liveness::retire_stream_stalls(roster.load().all());
+        }
         false
     }
 
-    fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
-        Metrics::set_kv_events_unavailable(worker_url, unavailable);
-        if let Some(state) = worker.runtime_state() {
-            state.set_kv_events_unavailable(unavailable);
+    fn set_unavailable(
+        worker_url: &str,
+        roster: &Arc<ArcSwap<EngineRoster>>,
+        avail: &parking_lot::Mutex<()>,
+        unavailable: bool,
+    ) {
+        let val = f64::from(u8::from(unavailable));
+        let _guard = avail.lock();
+        let snap = roster.load();
+        for (m, gauge) in snap.members() {
+            let hit = match m.runtime_state() {
+                Some(s) if s.kv_event_totals().is_some_and(|t| t.events_subscribed) => {
+                    s.set_kv_events_unavailable(unavailable);
+                    true
+                }
+                None if m.url() == worker_url => true,
+                _ => false,
+            };
+            if hit {
+                if let Some(g) = gauge {
+                    g.set(val);
+                }
+            }
         }
     }
 
@@ -581,7 +618,7 @@ impl Rounds {
                 // its first message would retry at the initial delay; both wait for a delivered
                 // batch or record.
                 if let Role::Index { sink, id } = sub.role {
-                    Self::set_unavailable(sub.worker, worker_url, false);
+                    Self::set_unavailable(worker_url, &sub.roster, sub.avail, false);
                     sink.reconnected(id);
                 }
                 if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
@@ -947,22 +984,31 @@ pub fn batch_rank(batch: &KvEventBatch) -> Option<u16> {
 }
 
 /// The steps of one batch past which the sink admits it in a blocking
-/// section of the runtime, a step an event and a step a block the event
-/// names. A sink walks a batch in one synchronous call that takes time by
-/// its steps: past this count the tasks queued on the thread go on on
-/// another thread meanwhile.
+/// section of the runtime: one per event, named block, and stored token id.
+/// Past this count, queued tasks move to another thread while `admit` runs.
 const BLOCKING_ADMIT_STEPS: usize = 32_768;
 
 fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
     let mut steps = 0_usize;
     batch.events.iter().any(|event| {
-        let blocks = match &event.data {
-            Some(kv_cache_event::Data::Stored(stored)) => stored.blocks.len(),
-            Some(kv_cache_event::Data::Removed(removed)) => removed.block_hashes.len(),
-            Some(kv_cache_event::Data::Cleared(_)) | None => 0,
-        };
-        steps = steps.saturating_add(1).saturating_add(blocks);
-        steps > limit
+        steps = steps.saturating_add(1);
+        match &event.data {
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                steps = steps.saturating_add(stored.blocks.len());
+                if steps > limit {
+                    return true;
+                }
+                stored.blocks.iter().any(|block| {
+                    steps = steps.saturating_add(block.token_ids.len());
+                    steps > limit
+                })
+            }
+            Some(kv_cache_event::Data::Removed(removed)) => {
+                steps = steps.saturating_add(removed.block_hashes.len());
+                steps > limit
+            }
+            Some(kv_cache_event::Data::Cleared(_)) | None => steps > limit,
+        }
     })
 }
 
@@ -1075,6 +1121,7 @@ mod tests {
                 None,
                 &mut backoff,
                 |_| {},
+                &parking_lot::Mutex::new(()),
             )
             .await;
         });
@@ -1312,6 +1359,7 @@ mod tests {
                 model_id: "m",
                 load_sink: None,
                 wake: wake.as_ref(),
+                avail: &parking_lot::Mutex::new(()),
             };
             let mut snapshot = None;
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1423,6 +1471,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: wake.as_ref(),
+            avail: &parking_lot::Mutex::new(()),
         };
         let mut snapshot = None;
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1512,6 +1561,7 @@ mod tests {
                 model_id: "m",
                 load_sink: None,
                 wake: None,
+                avail: &parking_lot::Mutex::new(()),
             };
             let (_keep, mut shutdown_rx) = oneshot::channel();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
@@ -1682,6 +1732,7 @@ mod tests {
     fn said_subscription<'a>(
         worker: &'a Arc<dyn Worker>,
         sink: &'a Said,
+        avail: &'a parking_lot::Mutex<()>,
     ) -> WorkerSubscription<'a, Said> {
         WorkerSubscription {
             worker,
@@ -1691,6 +1742,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail,
         }
     }
 
@@ -1701,7 +1753,8 @@ mod tests {
             applied: 41,
             ..Said::default()
         };
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         let request = async {
@@ -1756,6 +1809,7 @@ mod tests {
                 None,
                 &mut backoff,
                 |_| {},
+                &parking_lot::Mutex::new(()),
             )
             .await;
         });
@@ -1803,7 +1857,8 @@ mod tests {
                 .build(),
         );
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         let removal = async {
@@ -1862,7 +1917,8 @@ mod tests {
         for (script, expected, again) in scripts {
             let (worker, _engine) = connected(Script::Stream(script));
             let sink = Said::default();
-            let sub = said_subscription(&worker, &sink);
+            let avail = parking_lot::Mutex::new(());
+            let sub = said_subscription(&worker, &sink, &avail);
             let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
             let round =
                 Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -1881,7 +1937,8 @@ mod tests {
         }
 
         let sink = Arc::new(Said::default());
-        Rounds::remove_from_sink(Arc::clone(&sink), 7, "grpc://w1:9000").await;
+        let sink_bg = Arc::clone(&sink);
+        Rounds::run_sink_removal("grpc://w1:9000", move || sink_bg.removed_count(7)).await;
         assert_eq!(sink.calls(), ["removed 7"]);
     }
 
@@ -1891,7 +1948,10 @@ mod tests {
             removed_panics: true,
             ..Said::default()
         });
-        assert_eq!(Rounds::remove_from_sink(sink, 7, "grpc://w1:9000").await, 1);
+        assert_eq!(
+            Rounds::run_sink_removal("grpc://w1:9000", move || sink.removed_count(7)).await,
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1912,7 +1972,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 2)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -1952,7 +2013,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 1)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         backoff.grow();
@@ -1985,7 +2047,8 @@ mod tests {
         let expired = Status::out_of_range("the replay cursor expired");
         let (worker, _engine) = connected(Script::Refuse(expired));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         backoff.grow();
@@ -2012,7 +2075,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0, 3)), Ok(chunk(7, 0, 2)), Ok(chunk(8, 1, 2))];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2088,7 +2152,8 @@ mod tests {
         ];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2127,19 +2192,37 @@ mod tests {
         assert_eq!(counted, Some(2.0), "{body}");
     }
 
-    /// One batch of one stored event that names `blocks` blocks.
-    fn one_event_batch(blocks: usize) -> KvEventBatch {
+    fn one_event_batch_with_tokens(
+        blocks: usize,
+        tokens_per_block: usize,
+        snapshot: bool,
+    ) -> KvEventBatch {
+        let block = common::KvBlock {
+            token_ids: vec![1; tokens_per_block],
+            ..Default::default()
+        };
         KvEventBatch {
             sequence_number: 1,
             events: vec![common::KvCacheEvent {
                 event_id: 1,
                 data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                    blocks: vec![common::KvBlock::default(); blocks],
+                    blocks: vec![block; blocks],
                     ..Default::default()
                 })),
             }],
+            snapshot: snapshot.then_some(KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: blocks as u64,
+                unknown_before: 0,
+            }),
             ..Default::default()
         }
+    }
+
+    /// One batch of one stored event that names `blocks` tokenless blocks.
+    fn one_event_batch(blocks: usize) -> KvEventBatch {
+        one_event_batch_with_tokens(blocks, 0, false)
     }
 
     /// The event stream `client` answers a subscription with.
@@ -2161,8 +2244,51 @@ mod tests {
         stream
     }
 
-    /// The steps of a batch are its events and the blocks they store or
-    /// remove.
+    /// Returns whether a task ran while `sink.admit` held the call for `batch`.
+    async fn admit_ran_meanwhile(batch: KvEventBatch, wait: Duration, label: &str) -> bool {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
+        let stream = event_stream(&client).await;
+        // Inside `admit` the sink spawns a task and waits for its answer.
+        // The one worker thread is the sink's, so the task answers only
+        // from a thread the runtime handed the tasks to.
+        let ran_meanwhile = Arc::new(AtomicBool::new(false));
+        let sink = Said {
+            in_admit: Some(Box::new({
+                let ran_meanwhile = Arc::clone(&ran_meanwhile);
+                move || {
+                    let (answer, answered) = mpsc::channel();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the task answers the sink, which waits for it"
+                    )]
+                    tokio::spawn(async move { answer.send(()).ok() });
+                    let ran = answered.recv_timeout(wait).is_ok();
+                    ran_meanwhile.store(ran, Ordering::SeqCst);
+                }
+            })),
+            ..Said::default()
+        };
+        // The drain is a task of the worker thread, as in a host.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case awaits the task to its end"
+        )]
+        let drain = tokio::spawn(async move {
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await
+        });
+        assert!(
+            matches!(drain.await, Ok(StreamResult::Ended)),
+            "{label}: the stream ends"
+        );
+        ran_meanwhile.load(Ordering::SeqCst)
+    }
+
+    /// Steps of a tokenless batch: its events and stored or removed blocks.
     #[test]
     fn the_steps_of_a_batch_are_its_events_and_the_blocks_they_name() {
         let mut batch = one_event_batch(3);
@@ -2177,6 +2303,85 @@ mod tests {
         // Three events, three stored blocks and two removed ones.
         assert!(takes_more_steps_than(&batch, 7));
         assert!(!takes_more_steps_than(&batch, 8));
+
+        let removed_only = KvEventBatch {
+            sequence_number: 2,
+            events: vec![common::KvCacheEvent {
+                event_id: 1,
+                data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                    block_hashes: vec![1, 2],
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        assert!(takes_more_steps_than(&removed_only, 1));
+        assert!(takes_more_steps_than(&removed_only, 2));
+        assert!(!takes_more_steps_than(&removed_only, 3));
+    }
+
+    #[test]
+    fn the_steps_of_a_batch_include_stored_token_ids() {
+        let mut batch = KvEventBatch {
+            sequence_number: 1,
+            events: vec![
+                common::KvCacheEvent {
+                    event_id: 1,
+                    data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                        blocks: vec![
+                            common::KvBlock {
+                                token_ids: vec![1, 2, 3],
+                                ..Default::default()
+                            },
+                            common::KvBlock {
+                                token_ids: vec![4, 5],
+                                ..Default::default()
+                            },
+                            common::KvBlock::default(),
+                        ],
+                        ..Default::default()
+                    })),
+                },
+                common::KvCacheEvent {
+                    event_id: 2,
+                    data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                        block_hashes: vec![6, 7],
+                        ..Default::default()
+                    })),
+                },
+                common::KvCacheEvent {
+                    event_id: 3,
+                    data: Some(kv_cache_event::Data::Stored(
+                        common::KvBlocksStored::default(),
+                    )),
+                },
+            ],
+            ..Default::default()
+        };
+        // Three events, three stored blocks, five token ids, two removed blocks = 13 steps.
+        assert!(takes_more_steps_than(&batch, 12));
+        assert!(!takes_more_steps_than(&batch, 13));
+
+        batch.events.push(common::KvCacheEvent {
+            event_id: 4,
+            data: Some(kv_cache_event::Data::Stored(
+                common::KvBlocksStored::default(),
+            )),
+        });
+        assert!(takes_more_steps_than(&batch, 13));
+        assert!(!takes_more_steps_than(&batch, 14));
+
+        let small_live = one_event_batch_with_tokens(8, 16, false);
+        assert!(!takes_more_steps_than(&small_live, BLOCKING_ADMIT_STEPS));
+
+        let wide_chunk = one_event_batch_with_tokens(32, 1_152, true);
+        assert!(takes_more_steps_than(&wide_chunk, BLOCKING_ADMIT_STEPS));
+
+        // Exact token boundary on one stored event with one block (1 + 1 + tokens).
+        let at_limit = one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 2, true);
+        let past_limit = one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 1, true);
+        assert!(!takes_more_steps_than(&at_limit, BLOCKING_ADMIT_STEPS));
+        assert!(takes_more_steps_than(&past_limit, BLOCKING_ADMIT_STEPS));
     }
 
     /// A batch past [`BLOCKING_ADMIT_STEPS`] is admitted in a blocking
@@ -2185,55 +2390,60 @@ mod tests {
     /// task runs meanwhile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_task_runs_while_a_batch_past_the_count_is_admitted() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-
         // An event is one step and each of its blocks one more.
         for (blocks, wait, meanwhile) in [
             (BLOCKING_ADMIT_STEPS - 1, Duration::from_millis(100), false),
             (BLOCKING_ADMIT_STEPS, Duration::from_secs(10), true),
         ] {
-            let (_worker, client) = connected(Script::Stream(vec![Ok(one_event_batch(blocks))]));
-            let stream = event_stream(&client).await;
-            // Inside `admit` the sink spawns a task and waits for its answer.
-            // The one worker thread is the sink's, so the task answers only
-            // from a thread the runtime handed the tasks to.
-            let ran_meanwhile = Arc::new(AtomicBool::new(false));
-            let sink = Said {
-                in_admit: Some(Box::new({
-                    let ran_meanwhile = Arc::clone(&ran_meanwhile);
-                    move || {
-                        let (answer, answered) = mpsc::channel();
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "the task answers the sink, which waits for it"
-                        )]
-                        tokio::spawn(async move { answer.send(()).ok() });
-                        let ran = answered.recv_timeout(wait).is_ok();
-                        ran_meanwhile.store(ran, Ordering::SeqCst);
-                    }
-                })),
-                ..Said::default()
-            };
-            // The drain is a task of the worker thread, as in a host.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the case awaits the task to its end"
-            )]
-            let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {})
-                    .await
-            });
-            assert!(
-                matches!(drain.await, Ok(StreamResult::Ended)),
-                "{blocks} blocks: the stream ends"
-            );
+            let label = format!("{blocks} blocks");
+            let ran = admit_ran_meanwhile(one_event_batch(blocks), wait, &label).await;
             assert_eq!(
-                ran_meanwhile.load(Ordering::SeqCst),
-                meanwhile,
-                "{blocks} blocks: whether a task ran while the sink held the call"
+                ran, meanwhile,
+                "{label}: whether a task ran while the sink held the call"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn batch_admission_path_for_live_block_heavy_and_token_heavy_batches() {
+        let cases = [
+            (
+                "small live batch (8 blocks x 16 tokens)",
+                one_event_batch_with_tokens(8, 16, false),
+                Duration::from_millis(100),
+                false,
+            ),
+            (
+                "snapshot chunk heavy in blocks",
+                one_event_batch_with_tokens(BLOCKING_ADMIT_STEPS, 0, true),
+                Duration::from_secs(10),
+                true,
+            ),
+            (
+                "snapshot chunk at exact token limit (1 block x limit-2 tokens)",
+                one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 2, true),
+                Duration::from_millis(100),
+                false,
+            ),
+            (
+                "snapshot chunk heavy in tokens (32 blocks x 1,152 tokens)",
+                one_event_batch_with_tokens(32, 1_152, true),
+                Duration::from_secs(10),
+                true,
+            ),
+            (
+                "snapshot chunk just past token limit (1 block x limit-1 tokens)",
+                one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 1, true),
+                Duration::from_secs(10),
+                true,
+            ),
+        ];
+
+        for (label, batch, wait, expected_off_thread) in cases {
+            let ran = admit_ran_meanwhile(batch, wait, label).await;
+            assert_eq!(
+                ran, expected_off_thread,
+                "{label}: whether a task ran while the sink held the call"
             );
         }
     }
@@ -2269,7 +2479,8 @@ mod tests {
         ];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2568,6 +2779,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let mut backoff = Backoff::new();
         let (_leave, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2610,6 +2822,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         monitor.flush_pushed_for_test();
@@ -2689,6 +2902,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&weak_sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2717,6 +2931,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2768,6 +2983,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
 
         for rank in 0..4_i32 {
@@ -2840,6 +3056,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&shared_weak),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let load = EngineLoad {
             running_requests: 3,
@@ -2892,6 +3109,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
 
         let drain_one = |batch: KvEventBatch| async {

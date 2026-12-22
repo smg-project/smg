@@ -64,8 +64,8 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 `--identity-as-told` lists the listeners that accept the name a caller gives, with no check.
 Use it on a loopback address, or behind a proxy or service mesh that checks callers first.
-A listener outside that list refuses calls that need a name unless mutual TLS identifies the standby.
-A gateway presents no certificate, so add `gateway` to `--identity-as-told` for your gateways.
+A listener outside that list refuses calls that need a name unless a client CA enables mutual TLS.
+Omit any listener with a client CA from `--identity-as-told`, and give gateways `--grand-central-client-cert-path` and `--grand-central-client-key-path` for mutual TLS.
 
 Each start needs exactly one source of the spec: `--spec-file` or `--spec-store`.
 
@@ -153,16 +153,15 @@ What else changes on the gateway:
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
   Where another worker can serve, it tells the controller, which stops giving it that worker while the breaker stays open.
-- The gateway gives the controller a name: the value of `HOSTNAME`, a dash and its listen port.
-  With no `HOSTNAME` it makes up a random name.
+- Under mutual TLS, the gateway's name is its client certificate subject; otherwise `<HOSTNAME>-<port>` (or a random name with no `HOSTNAME`).
   It logs the name once at its start.
-  Two gateways with one name keep ending each other's connection to the controller.
+- Two gateways with one name—including replicas sharing one client certificate subject—keep ending each other's connection to the controller.
 - Run one live gateway under a name: with a second one, the controller can lose count of the requests that the first still runs.
 
 By default the gateway connects to the controller without TLS.
 With `--grand-central-ca-cert-path PATH` it uses TLS: it trusts only that root certificate, and checks the controller's certificate against the address's host.
-Start the controller with `--tls-cert` and `--tls-key` in that case.
-List the gateway listener in the controller's `--identity-as-told` in both cases.
+Start the controller with `--tls-cert` and `--tls-key` in that case, and add `--gateway-client-ca` with gateway `--grand-central-client-cert-path` and `--grand-central-client-key-path` for mutual TLS.
+List the gateway listener in `--identity-as-told` only when it has no `--gateway-client-ca`.
 
 ### Move a running gateway under the controller
 
@@ -416,17 +415,15 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
-| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding, and beside `override: allowed`. It takes the field on a `single` binding whose `override` is `locked`. |
-| Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
+| Use `override: allowed` beside `match.uncached_tokens` | A controller refuses `override: allowed` on a binding that matches by `match.uncached_tokens` and on a later binding that can take the same request. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` role. It takes the name in the `single` role. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
 | Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
 | Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
-| Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
+| Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
 | Route to a gRPC engine requiring an API key | Discovery cannot share the key with gateways. It refuses the registration. A worker registered through `RegisterWorker` gets no key, including for cache events. |

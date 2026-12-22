@@ -44,7 +44,7 @@ use crate::{
     },
     chat_template::{
         load_chat_template_from_file, ChatTemplateContentFormat, ChatTemplateParams,
-        ChatTemplateState, ConfigChatTemplates, ThinkingKeyName, ThinkingToggle,
+        ChatTemplateState, ConfigChatTemplates, ThinkingKeyName, ThinkingToggle, WideOwnedMessage,
     },
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
@@ -54,7 +54,7 @@ use crate::{
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
-    native::{Added, AddedTokens, NativeEncoder},
+    native::{Added, AddedTokens, ControlMatcher, NativeEncoder},
     python_chat::PythonChatRenderer,
     token_text::{TokenTextStream, TokenTextTable},
     traits::{
@@ -681,7 +681,7 @@ struct EncoderCore {
     /// for a vocabulary without added tokens. It tells whether the flat
     /// encode of a prompt rendered by segments would cut out exactly the
     /// renderer's control tokens.
-    added: OnceLock<Option<AddedTokens>>,
+    added: OnceLock<Option<Box<ControlMatcher>>>,
     /// `tokenizer` without its added vocabulary, built on first use: the
     /// plain segments the direct path declines are encoded by it, every
     /// spelling in them as text.
@@ -866,8 +866,7 @@ impl EncoderCore {
         (!kept.is_empty()).then(|| kept.into_boxed_slice())
     }
 
-    /// The matcher over the added vocabulary, built on first use.
-    fn added(&self) -> Option<&AddedTokens> {
+    fn control_matcher(&self) -> Option<&ControlMatcher> {
         self.added
             .get_or_init(|| {
                 let added: Vec<Added> = self
@@ -877,12 +876,19 @@ impl EncoderCore {
                     .iter()
                     .map(|(content, &id)| Added::plain(content.clone(), id))
                     .collect();
-                AddedTokens::build(&added).unwrap_or_else(|declined| {
-                    debug!(%declined, "no matcher over the added tokens; prompts rendered by segments are encoded by segments");
-                    None
-                })
+                ControlMatcher::build(&added)
+                    .unwrap_or_else(|declined| {
+                        debug!(%declined, "no matcher over the added tokens; prompts rendered by segments are encoded by segments");
+                        None
+                    })
+                    .map(Box::new)
             })
-            .as_ref()
+            .as_deref()
+    }
+
+    /// The matcher over the added vocabulary, built on first use.
+    fn added(&self) -> Option<&AddedTokens> {
+        self.control_matcher().map(ControlMatcher::added)
     }
 
     /// Whether the pipeline matches an added token after normalization: an
@@ -915,12 +921,12 @@ impl EncoderCore {
     /// segment encode and the text can be encoded as text, through every
     /// path and cache a flat encode takes. False when another added-token
     /// spelling occurs in the text (one a client typed), or a control is no
-    /// added token of this vocabulary. The matcher reads the raw text: the
-    /// answer holds for a pipeline that matches no added token after
-    /// normalization ([`Self::matches_after_normalization`]).
+    /// added token of this vocabulary. Reads raw text: callers must rule out
+    /// normalized added tokens ([`Self::matches_after_normalization`]) and
+    /// flagged controls ([`Self::has_flagged_control`]) first.
     fn flat_encode_is_segment_encode(&self, text: &str, controls: &[Range<usize>]) -> bool {
-        match self.added() {
-            Some(added) => added.ranges(text).eq(controls.iter().cloned()),
+        match self.control_matcher() {
+            Some(matcher) => matcher.ranges_equal(text, controls),
             None => controls.is_empty(),
         }
     }
@@ -956,6 +962,24 @@ impl EncoderCore {
                     t.lstrip || t.rstrip || t.single_word || (check_normalized && t.normalized)
                 })
         })
+    }
+
+    #[inline]
+    fn can_encode_from_text(
+        &self,
+        text: &str,
+        controls: &[Range<usize>],
+        check_normalized: bool,
+        kept: Option<&[u32]>,
+    ) -> bool {
+        !self.matches_after_normalization()
+            && !self.has_flagged_control(text, controls, check_normalized)
+            && match kept {
+                Some(kept) => self
+                    .added()
+                    .is_some_and(|added| marks::flat_encode_keeps(added, kept, text, controls)),
+                None => self.flat_encode_is_segment_encode(text, controls),
+            }
     }
 
     /// The ids of a prompt rendered by segments: each control segment as
@@ -2814,20 +2838,15 @@ impl HuggingFaceTokenizer {
             .then(|| deepseek_v31::messages_with_tools_block(&messages, params.tools))
             .flatten();
         let messages = with_block.map_or(messages, Cow::Owned);
-        self.chat_template.apply_messages(messages, params)
+        self.chat_template
+            .apply_messages(messages, params, WideOwnedMessage::Lazy)
     }
 
-    /// The Jinja renderer of a plain checkpoint and the GLM renderer encode
-    /// from their text. A renderer with an encoder of its own, and the Jinja
-    /// renderer of a checkpoint with `structural_controls`, render their
-    /// control tokens marked (see `encoders::marks`) and the prompt is
-    /// encoded by segments, so that a control-token spelling typed in a
-    /// message stays text: as text all the same when the flat encode would
-    /// cut out exactly the renderer's control tokens (the ids are then the
-    /// same, and the text takes every path and cache a flat encode takes),
-    /// else as a deferred encode of the segments.
-    /// Messages the caller handed over go to the Jinja renderer and the V4.1
-    /// encoder as their own; every other renderer reads them borrowed.
+    /// Plain Jinja and GLM renderers encode from their flat text. Inkling2
+    /// emits typed segments and DeepSeek V3.2 emits flat text with control
+    /// spans directly; marked Jinja, DeepSeek V4, and DeepSeek V4.1 render
+    /// marked control tokens (`encoders::marks`) and select `FromText` or
+    /// `Deferred` segment encoding so request text cannot forge a control.
     fn apply_with_encoding(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -2847,6 +2866,9 @@ impl HuggingFaceTokenizer {
             Renderer::Glm53(template) => self.apply_glm53(&messages, params, template)?,
             Renderer::Inkling2 => {
                 return self.apply_inkling2_with_encoding(&messages, params, assistant_prefix)
+            }
+            Renderer::DeepseekV32 => {
+                return self.apply_deepseek_v32_with_encoding(&messages, &params, assistant_prefix)
             }
             _ => return self.apply_marked_with_encoding(messages, params, assistant_prefix, &[]),
         };
@@ -4093,7 +4115,7 @@ impl Decoder for HuggingFaceTokenizer {
     }
 }
 
-/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V3.2/V4.1.
+/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V4.1.
 enum MarkedPrompt {
     Owned(String),
     Scratch(crate::encoders::PromptScratchHold),
@@ -4120,8 +4142,8 @@ impl MarkedPrompt {
 }
 
 impl HuggingFaceTokenizer {
-    /// The prompt of a renderer with an encoder of its own, its control
-    /// tokens marked (see `encoders::marks`); the Jinja renderer has none.
+    /// Marked prompt for marked Jinja, DeepSeek V4, and DeepSeek V4.1
+    /// (DeepSeek V3.2 emits control spans directly).
     fn render_marked(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4142,16 +4164,56 @@ impl HuggingFaceTokenizer {
             Renderer::Jinja if self.chat_template.marked() => self
                 .apply_jinja_with_controls(messages, params, control_spans)
                 .map(|(marked, continued)| (MarkedPrompt::Owned(marked), continued)),
-            Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
-                "the Jinja, GLM and Inkling2 renderers render no marked prompt",
+            Renderer::Jinja
+            | Renderer::Glm53(_)
+            | Renderer::Inkling2
+            | Renderer::DeepseekV32 => Err(Error::msg(
+                "the Jinja, GLM, Inkling2 and DeepSeek V3.2 renderers render no marked prompt here",
             )),
-            Renderer::DeepseekV32 => apply_deepseek_v32(&messages, &params)
-                .map(|hold| (MarkedPrompt::Scratch(hold), false)),
             Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params)
                 .map(|marked| (MarkedPrompt::Owned(marked), false)),
             Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
                 .map(|hold| (MarkedPrompt::Scratch(hold), false)),
         }
+    }
+
+    /// Direct-span path for DeepSeek V3.2; kept out of line so
+    /// `apply_with_encoding`'s prologue stays small for other renderers.
+    #[inline(never)]
+    fn apply_deepseek_v32_with_encoding(
+        &self,
+        messages: &[serde_json::Value],
+        params: &ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> Result<ChatTemplateOutput> {
+        // V3.2 writes the header inside user/developer/tool renders before any
+        // trailing system text, so the final message's role decides.
+        let (mut spans, last_is_assistant) =
+            apply_deepseek_v32_spans(messages, params, assistant_prefix.map_or(0, str::len))?;
+        if let Some(prefix) = assistant_prefix {
+            // Request text: a mark a client wrote into it is no mark.
+            spans.push_str(&marks::strip(prefix));
+        }
+        let encoding =
+            if self
+                .core
+                .can_encode_from_text(spans.text(), spans.controls(), false, None)
+            {
+                PromptEncoding::FromText
+            } else {
+                let segments = marks::segments_from_spans(spans.text(), spans.controls());
+                let core = Arc::clone(&self.core);
+                PromptEncoding::Deferred(EncodeJob::new(move || {
+                    core.encode_segments(&segments).map(Encoding::Plain)
+                }))
+            };
+        Ok(ChatTemplateOutput {
+            text: spans.into_text(),
+            encoding,
+            unbilled_prompt_tokens: 0,
+            continued_final_message: false,
+            generation_prompt: !last_is_assistant,
+        })
     }
 
     /// The prompt of a renderer with an encoder of its own, encoded by
@@ -4168,24 +4230,20 @@ impl HuggingFaceTokenizer {
         // the V4.1 encoder alone, on a trailing assistant message, when the
         // request asks (`wo_eos`; V4 closes it with EOS); the header read from
         // the marked render for V4 and V4.1 (their encoders' final transition,
-        // after their own preprocessing), and from the final message's role
-        // for V3.2, which writes the header inside every user, developer and
-        // tool-result render, before any trailing system text.
+        // after their own preprocessing).
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
             && continues_final_assistant_message(&messages, &params);
-        let last_is_assistant = final_message_is_assistant(&messages);
         let (mut marked, continued_by_template) =
             self.render_marked_with_controls(messages, params, control_spans)?;
         let continued_final_message = continued_by_encoder || continued_by_template;
         let generation_prompt = match self.renderer {
-            Renderer::DeepseekV32 => !last_is_assistant,
             Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
             Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
             // No marked prompt: `render_marked` refused above.
-            Renderer::Glm53(_) | Renderer::Inkling2 => false,
+            Renderer::DeepseekV32 | Renderer::Glm53(_) | Renderer::Inkling2 => false,
         };
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
@@ -4202,19 +4260,12 @@ impl HuggingFaceTokenizer {
             .filter(|_| matches!(self.renderer, Renderer::Jinja));
         // The matchers read the raw text: under a pipeline that matches an
         // added token after normalization the prompt is encoded by segments.
-        let flat_encode_is_segment_encode = !self.core.matches_after_normalization()
-            && !self.core.has_flagged_control(
-                &text,
-                &controls,
-                matches!(self.renderer, Renderer::Jinja),
-            )
-            && match kept {
-                Some(kept) => self
-                    .core
-                    .added()
-                    .is_some_and(|added| marks::flat_encode_keeps(added, kept, &text, &controls)),
-                None => self.core.flat_encode_is_segment_encode(&text, &controls),
-            };
+        let flat_encode_is_segment_encode = self.core.can_encode_from_text(
+            &text,
+            &controls,
+            matches!(self.renderer, Renderer::Jinja),
+            kept,
+        );
         let encoding = if flat_encode_is_segment_encode {
             PromptEncoding::FromText
         } else {
@@ -4393,6 +4444,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 .iter()
                 .map(inkling2::Segment::text)
                 .collect()),
+            Renderer::DeepseekV32 => {
+                apply_deepseek_v32_spans(messages, &params, 0).map(|(spans, _)| spans.into_text())
+            }
             _ => self
                 .render_marked(Cow::Borrowed(messages), params)
                 .map(|(marked, _)| marks::strip(&marked).into_owned()),
@@ -4694,18 +4748,21 @@ fn explicit_thinking(params: &ChatTemplateParams) -> Option<bool> {
     explicit_thinking_kwarg(params).or(params.thinking)
 }
 
-/// Per DeepSeek's encoding README, preserve all reasoning when a system
-/// message declares `tools`; otherwise drop earlier reasoning. (The shims read
-/// the list with the developer role as written, as the engine's renderers
-/// hand it to their tokenizer wrappers, and a request's tools ride on the
-/// system message [`inject_tools_and_response_format`] attaches them to.)
-fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
-    !messages.iter().any(|m| {
-        m.get("role").and_then(|r| r.as_str()) == Some("system")
-            && m.get("tools")
-                .and_then(|t| t.as_array())
-                .is_some_and(|arr| !arr.is_empty())
-    })
+/// Per DeepSeek's encoding README, preserve all reasoning when request-level
+/// `tools` are non-empty or a system message declares `tools`; otherwise drop
+/// earlier reasoning. `deepseek_v32::render_into` enforces the same guard on
+/// borrowed `request_tools`.
+fn resolve_drop_thinking(
+    messages: &[serde_json::Value],
+    request_tools: Option<&[serde_json::Value]>,
+) -> bool {
+    request_tools.is_none_or(<[_]>::is_empty)
+        && !messages.iter().any(|m| {
+            m.get("role").and_then(|r| r.as_str()) == Some("system")
+                && m.get("tools")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|arr| !arr.is_empty())
+        })
 }
 /// The request's `response_format` (the gateway's `template_kwargs` entry) as
 /// the DeepSeek V4 and V4.1 encoders read one: a JSON schema's own `schema`,
@@ -4726,14 +4783,11 @@ fn deepseek_response_format(
     truthy(&schema).then_some(schema)
 }
 
-/// Attach `tools`, and the request's response format where one is given (V4
-/// alone gives one), to a leading system message (an empty one put first when
-/// the conversation does not open with one) so the V3.2/V4 encoder renders
-/// the tools block, and V4's then the `## Response Format:` block, there. Mirrors the wrapper step in
+/// Attach `tools` and the request's `response_format` to a leading system
+/// message (an empty one put first when needed), mirroring the wrapper step in
 /// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving
-/// path, which put the tools there; DeepSeek's API writes the response format
-/// after them. Returns `None` when no rewrite is needed so callers can pass
-/// the input slice directly in the common path.
+/// path, for `apply_deepseek_v4` (V3.2 does it inside `deepseek_v32::render_into`).
+/// Returns `None` when no rewrite is needed so callers borrow the input slice.
 fn inject_tools_and_response_format(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
@@ -4762,30 +4816,32 @@ fn inject_tools_and_response_format(
     Some(owned)
 }
 
-fn apply_deepseek_v32(
+fn apply_deepseek_v32_spans(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
-) -> Result<crate::encoders::PromptScratchHold> {
-    // A developer message reaches the encoder as written, as the engine's
-    // renderer hands it to its tokenizer wrapper (no developer-to-system
-    // rewrite on this path): the encoder renders it as a user turn under a
-    // heading. The request's tools ride on the system message the wrapper
-    // step attaches them to.
-    // No response format: DeepSeek's API, whose prompt the format follows,
-    // does not serve V3.2.
-    let owned = inject_tools_and_response_format(messages, params.tools, None);
-    let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
-    let prepended = msgs.len().saturating_sub(messages.len());
+    prefix_reserve: usize,
+) -> Result<(marks::SpanPrompt, bool)> {
+    // Request tools ride on the leading system turn inside `render_spans`
+    // without cloning; no request `response_format` because DeepSeek's API,
+    // whose prompt that block follows, does not serve V3.2.
+    let request_tools = params.tools.filter(|tools| !tools.is_empty());
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: resolve_drop_thinking(msgs),
+        drop_thinking: resolve_drop_thinking(messages, request_tools),
     };
-    deepseek_v32::render_messages(msgs, thinking_mode, &encode_params).map_err(|e| match e {
+    deepseek_v32::render_spans(
+        messages,
+        request_tools,
+        thinking_mode,
+        &encode_params,
+        prefix_reserve,
+    )
+    .map_err(|e| match e {
         deepseek_v32::DsEncodingError::InvalidToolMessages { index, context } => {
             Error::new(crate::chat_template::IndexedMessageError {
                 prefix: "DeepSeek V3.2 encode failed",
-                index: index.saturating_sub(prepended),
+                index,
                 context,
             })
         }
@@ -4863,7 +4919,7 @@ fn apply_deepseek_v4(
         deepseek_response_format(params, false),
     );
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
-    let drop_thinking = resolve_drop_thinking(msgs);
+    let drop_thinking = resolve_drop_thinking(msgs, None);
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
     // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,

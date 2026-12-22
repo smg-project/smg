@@ -10,7 +10,9 @@ use std::sync::{
 #[cfg(feature = "in-process")]
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::runtime::PoolRoutingSummary;
+use smg_worker::runtime::{DecodeMembers, PoolRoutingSummary};
+#[cfg(feature = "controller")]
+use smg_worker::UNKNOWN_MODEL_ID;
 use smg_worker::{
     identity::basic::Worker,
     registry::{Generation, PublishedModelAlias},
@@ -24,7 +26,8 @@ use crate::engine::{FixedFacts, LentList, ListCell, Role};
 /// The registry constructs a generation under its guard: take no lock there. With `in-process`
 /// the worker crate builds role summaries without blocking, and [`Members::of`] cuts lists, facts
 /// and reach before publication from row data staged on the writer thread (lazy fallback for stray
-/// writes and [`Members::of_fleet`]). [`Generation::again`] shares summaries and an initialized cut.
+/// writes and uncarried [`Members::of_fleet`]; under `controller`, [`Generation::of_model`] and
+/// carried [`Members::of_fleet`] cut and seed rings). [`Members::again`] shares summaries and cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
@@ -63,17 +66,27 @@ impl Generation for Members {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         let this = Self::uninitialized(members);
         #[cfg(feature = "in-process")]
-        if let Some(stated) = staged_for(&this.members) {
-            let _ = this.by_role.set(this.with_cells(this.cut(&stated)));
-        }
+        this.init_staged(None);
         this
+    }
+
+    #[cfg(feature = "controller")]
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        let this = Self::uninitialized(Arc::clone(members));
+        this.init_staged(Some(model_id));
+        Some(this)
     }
 
     fn of_fleet(
         members: &Arc<[Arc<dyn Worker>]>,
         _: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
-        Some(Self::uninitialized(Arc::clone(members)))
+        let this = Self::uninitialized(Arc::clone(members));
+        #[cfg(feature = "controller")]
+        if CARRY_RINGS.with(|c| !c.borrow().strong.is_empty()) {
+            this.init_staged(None);
+        }
+        Some(this)
     }
 
     fn again(&self) -> Self {
@@ -90,6 +103,10 @@ impl Generation for Members {
         }
     }
 
+    fn again_model(&self, _: &str) -> Option<Self> {
+        None
+    }
+
     fn again_fleet(&self, _: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
         None
     }
@@ -104,6 +121,94 @@ impl Generation for Members {
 pub(super) struct Staged {
     pub(super) by_object: FxHashMap<usize, (Weak<dyn Worker>, Stated)>,
     unstated: u64,
+}
+
+#[cfg(feature = "controller")]
+#[derive(Default)]
+pub(super) struct CarriedRings {
+    pub(super) strong: FxHashMap<(usize, u64), Vec<Arc<MembersRing>>>,
+    weak: FxHashMap<(usize, u64), Vec<Weak<MembersRing>>>,
+    last: FxHashMap<String, Weak<MembersRing>>,
+}
+
+#[cfg(feature = "controller")]
+impl CarriedRings {
+    pub(super) fn find(&self, k: (usize, u64), l: &[LentList<'_>; 4]) -> Option<Arc<MembersRing>> {
+        let same = |r: &&Arc<MembersRing>| r.same_workers(l);
+        self.strong.get(&k)?.iter().find(same).cloned()
+    }
+
+    fn seed(&mut self, model: Option<&str>, by_role: &ByRole) {
+        if self.strong.is_empty() {
+            return;
+        }
+        let l = std::array::from_fn(|at| by_role.lent(at));
+        let k = MembersRing::lists_key(&l);
+        if k.0 == 0 {
+            return;
+        }
+        let ring = self.find(k, &l).unwrap_or_else(|| {
+            let mut hit = None;
+            if self.weak.get_mut(&k).is_some_and(|b| {
+                b.retain(|w| {
+                    let Some(r) = w.upgrade() else { return false };
+                    hit = hit.take().or_else(|| r.same_workers(&l).then_some(r));
+                    true
+                });
+                b.is_empty()
+            }) {
+                self.weak.remove(&k);
+            }
+            hit.unwrap_or_else(|| {
+                let prev = model.and_then(|m| self.last.get(m)).and_then(Weak::upgrade);
+                let before = prev.as_ref().filter(|r| r.carry_within(k.0));
+                let ring = MembersRing::carry_or_over(l, before);
+                self.weak.entry(k).or_default().push(Arc::downgrade(&ring));
+                ring
+            })
+        });
+        if let Some(m) = model {
+            if let Some(s) = self.last.get_mut(m) {
+                *s = Arc::downgrade(&ring);
+            } else {
+                self.last.insert(m.to_owned(), Arc::downgrade(&ring));
+            }
+        }
+        let _ = by_role.cut.ring.set(ring);
+    }
+
+    pub(super) fn record(&mut self, ring: &Arc<MembersRing>, add: bool, model: Option<&str>) {
+        let mut kept = None;
+        if add {
+            let b = self.strong.entry(ring.key()).or_default();
+            let same = |k: &&Arc<MembersRing>| Arc::ptr_eq(k, ring) || k.same_ring(ring);
+            match b.iter().find(same) {
+                Some(k) => kept = model.map(|_| Arc::downgrade(k)),
+                None => b.push(Arc::clone(ring)),
+            }
+        }
+        if let Some(m) = model {
+            self.last
+                .insert(m.to_owned(), kept.unwrap_or_else(|| Arc::downgrade(ring)));
+        }
+    }
+
+    pub(super) fn stage(self) -> CarryRingsGuard {
+        CarryRingsGuard(CARRY_RINGS.with(|c| c.replace(self)))
+    }
+}
+
+#[cfg(feature = "controller")]
+thread_local! {
+    static CARRY_RINGS: RefCell<CarriedRings> = RefCell::new(CarriedRings::default());
+}
+#[cfg(feature = "controller")]
+pub(super) struct CarryRingsGuard(CarriedRings);
+#[cfg(feature = "controller")]
+impl Drop for CarryRingsGuard {
+    fn drop(&mut self) {
+        CARRY_RINGS.with(|c| c.replace(std::mem::take(&mut self.0)));
+    }
 }
 
 #[cfg(feature = "in-process")]
@@ -185,6 +290,7 @@ pub(super) struct Cut {
     workers: [Arc<[Arc<dyn Worker>]>; 4],
     facts: [Box<[FixedFacts]>; 4],
     reach: [ListReach; 4],
+    decode_members: DecodeMembers,
     /// Indirection keeps the cell at two words while weak references retain the allocation.
     ring: OnceLock<Arc<MembersRing>>,
     pairs: pairs::PairSets,
@@ -220,7 +326,13 @@ impl Members {
     fn with_cells(&self, cut: Arc<Cut>) -> ByRole {
         let cells = std::array::from_fn(|at| {
             let whole = |summary: &&Arc<PoolRoutingSummary>| summary.len() == cut.workers[at].len();
-            ListCell::with_summary(self.summaries[at].as_ref().filter(whole).cloned())
+            let summary = self.summaries[at].as_ref().filter(whole).cloned();
+            let decode_members = if at == place(Role::Decode) {
+                cut.decode_members
+            } else {
+                DecodeMembers::default()
+            };
+            ListCell::with_members(summary, decode_members)
         });
         ByRole { cut, cells }
     }
@@ -261,6 +373,20 @@ impl Members {
         &self.cut_or_init(state).reach[place(role)]
     }
 
+    fn init_staged(&self, model: Option<&str>) {
+        if let Some(stated) = staged_for(&self.members) {
+            let by_role = self.with_cells(self.cut(&stated));
+            #[cfg(not(feature = "controller"))]
+            let _ = model;
+            #[cfg(feature = "controller")]
+            if model != Some(UNKNOWN_MODEL_ID) {
+                // The `unknown` index entry: `generation_of` sends its decisions to the fleet ring.
+                CARRY_RINGS.with(|c| c.borrow_mut().seed(model, &by_role));
+            }
+            let _ = self.by_role.set(by_role);
+        }
+    }
+
     /// Only the initializer calls `before` for a ring the host kept from an earlier generation.
     pub(super) fn ring(
         &self,
@@ -275,9 +401,30 @@ impl Members {
         by_role.cut.ring.get_or_init(laid)
     }
 
+    #[cfg(feature = "controller")]
+    pub(super) fn warm_ring(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+        build: impl FnOnce([LentList<'_>; 4]) -> Arc<MembersRing>,
+    ) -> &Arc<MembersRing> {
+        let r = self.by_role_or_init(state);
+        let f = || build(std::array::from_fn(|i| r.lent(i)));
+        r.cut.ring.get_or_init(f)
+    }
+
     #[cfg(test)]
     pub(super) fn is_cut(&self) -> bool {
         self.by_role.get().is_some()
+    }
+
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn ring_weak(&self) -> Option<Weak<MembersRing>> {
+        Some(Arc::downgrade(self.by_role.get()?.cut.ring.get()?))
+    }
+
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn take_ring_counts() -> [usize; 3] {
+        ring::take_ring_counts()
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
@@ -286,11 +433,15 @@ impl Members {
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
         let mut reach: [Vec<Reach>; 4] = Default::default();
+        let mut decode_members = DecodeMembers::default();
         for (member, stated) in self.members.iter().zip(stated) {
             let Some(stated) = stated else {
                 continue;
             };
             let at = place(Role::from(*member.worker_type()));
+            if at == place(Role::Decode) {
+                decode_members.add_worker(member.as_ref());
+            }
             workers[at].push(Arc::clone(member));
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
@@ -299,6 +450,7 @@ impl Members {
             workers: workers.map(Into::into),
             facts: facts.map(Into::into),
             reach: reach.map(ListReach::new),
+            decode_members,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
             encode: OnceLock::new(),
