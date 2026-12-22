@@ -3342,6 +3342,7 @@ async fn install_handshake_relay_reconciles_offsets_and_rejects_ambiguous_fallba
                 max_model_len: 8,
                 matches_string_stops: false,
                 processes_media: false,
+                reports_cache_hits: false,
             },
             false,
         )
