@@ -64,7 +64,8 @@ the input ids. `GetTokenizer` streams a recorded fetch or `--tokenizer-bundle`
 (only production tokenizer files and `.tiktoken`/`.jinja`/`.model` suffixes),
 and otherwise returns `unimplemented` along with LoRA RPCs. `--advertised-tokenizer-path`
 overrides the path reported in `GetModelInfo` while keeping `--tokenizer` for
-worker-local tokenization. The
+worker-local tokenization (the start refuses it with `--grpc-wire trtllm`, whose
+`GetModelInfo` states no tokenizer path). The
 TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`, which has no
 admin fan-out RPCs: its `HealthCheck` answers the status `OK`, its server info
 one width of each parallel kind, and its `Embed` answers `unimplemented`, as
