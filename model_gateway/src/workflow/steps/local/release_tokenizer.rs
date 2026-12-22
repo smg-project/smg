@@ -194,9 +194,9 @@ impl ReleaseTokenizerStep {
 
     /// Recheck after a worker load publishes or a put-back finds or restores an entry.
     /// The last worker may have left during the load or lock wait, before removal could
-    /// see the entry. Under the per-name lock, the loader records each new worker-loaded ID
-    /// in `worker_loaded_tokenizers` before publishing the name. This puts the ownership
-    /// record in place before [`Self::release`] can remove the published entry.
+    /// see the entry. A worker load records each new ID in `worker_loaded_tokenizers` only when
+    /// post-publication validation commits, then runs this recheck so an unserved committed entry
+    /// is still released.
     pub(crate) fn release_if_unserved(app_context: &Arc<AppContext>, model_id: &str) {
         let workers = &app_context.worker_registry;
         if workers.contains_canonical_model(model_id) {

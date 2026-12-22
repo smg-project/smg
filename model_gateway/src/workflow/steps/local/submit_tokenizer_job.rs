@@ -4,7 +4,9 @@ use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
 use openai_protocol::UNKNOWN_MODEL_ID;
 use smg_worker::{
-    identity::basic::ConnectionMode, registry::worker_model_ids, workflow::WorkerKind,
+    identity::basic::{ConnectionMode, Worker},
+    registry::worker_model_ids,
+    workflow::WorkerKind,
 };
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -169,6 +171,37 @@ pub(crate) fn tokenizer_source<'a>(
         .or_else(|| router_model_path.filter(usable))
         .or_else(|| label("model_id"))
         .or_else(|| fallback_model_id.filter(|id| !id.trim().is_empty() && *id != UNKNOWN_MODEL_ID))
+}
+
+/// An imported worker's card template is a path on its owner's node: it wins only where the
+/// file stands here too, else this node's `--chat-template` comes first.
+pub(crate) async fn worker_chat_template(
+    app_context: &AppContext,
+    model_id: &str,
+    worker: &dyn Worker,
+    imported: bool,
+) -> Option<String> {
+    let card = worker
+        .metadata()
+        .spec
+        .models
+        .find(model_id)
+        .and_then(|card| card.chat_template.clone())
+        .or_else(|| {
+            worker
+                .models()
+                .into_iter()
+                .find(|card| card.id == model_id)
+                .and_then(|card| card.chat_template)
+        });
+    if imported {
+        match card {
+            Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
+            card => app_context.router_config.chat_template.clone().or(card),
+        }
+    } else {
+        card.or_else(|| app_context.router_config.chat_template.clone())
+    }
 }
 
 #[cfg(test)]

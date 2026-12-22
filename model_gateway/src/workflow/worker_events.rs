@@ -18,7 +18,7 @@ use tracing::{info, warn};
 use super::{
     job_queue::Job,
     steps::local::{
-        submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+        submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source, worker_chat_template},
         ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
     },
     tokenizer_registration::{
@@ -172,7 +172,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
 /// Whether no workflow here registered the worker: a mesh peer's import, and
 /// every worker of a gateway under a controller, whose list alone writes the
 /// registry.
-fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
+pub(crate) fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
     context.follows_controller()
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }
@@ -203,6 +203,10 @@ async fn load_tokenizer_of_import(
 ) {
     if !worker.connection_mode().uses_grpc_pipeline()
         || !registered_by_no_workflow(context, worker_id)
+        || !context
+            .worker_registry
+            .get(worker_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, worker))
     {
         return;
     }
@@ -210,21 +214,32 @@ async fn load_tokenizer_of_import(
         return;
     };
     let spec = &worker.metadata().spec;
-    // The card's template is a path on the owner's node: it is the model's own
-    // where the file stands here too; where not, this node's template is first.
     let cards = worker.models();
     for model_id in worker_model_ids(worker) {
-        if context.tokenizer_registry.contains(&model_id) {
+        if context
+            .tokenizer_load_failures
+            .has_committed_tokenizer(&context.tokenizer_registry, &model_id)
+        {
             continue;
         }
         let card = cards.iter().find(|c| c.id == model_id);
-        let tpl = match card.and_then(|c| c.chat_template.clone()) {
-            Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
-            card => context.router_config.chat_template.clone().or(card),
-        };
+        let tpl = worker_chat_template(context, &model_id, worker.as_ref(), true).await;
         let fb = card.map(|_| model_id.as_str());
         if matches!(mode, ImportLoadMode::ReadyRecovery)
             && !is_standing_ready_import(context, worker_id, worker)
+        {
+            continue;
+        }
+        if !context
+            .worker_registry
+            .get(worker_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, worker))
+        {
+            return;
+        }
+        if context
+            .tokenizer_load_failures
+            .has_committed_tokenizer(&context.tokenizer_registry, &model_id)
         {
             continue;
         }
@@ -247,6 +262,7 @@ async fn load_tokenizer_of_import(
             (ImportLoadMode::ReadyRecovery, Some(src)) => context
                 .tokenizer_load_failures
                 .should_submit_ready_recovery(
+                    &context.tokenizer_registry,
                     &model_id,
                     PendingReadyRecovery {
                         worker_id: worker_id.clone(),

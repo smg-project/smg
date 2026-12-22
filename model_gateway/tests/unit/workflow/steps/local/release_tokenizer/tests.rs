@@ -1253,7 +1253,7 @@ async fn cancelled_restore_preserves_queued_ready_recovery_on_terminal_failure()
     assert!(
         !app_context
             .tokenizer_load_failures
-            .should_submit_ready_recovery("m", rec.clone()),
+            .should_submit_ready_recovery(&app_context.tokenizer_registry, "m", rec.clone()),
         "Ready event arriving during an active restore guard queues behind it"
     );
     drop(restore);
@@ -1338,7 +1338,7 @@ async fn release_reserves_restore_only_on_successful_take_under_model_lock() {
                 started_tx.send(()).unwrap();
                 let submit = ctx_thread
                     .tokenizer_load_failures
-                    .should_submit_ready_recovery("m", rec_thread);
+                    .should_submit_ready_recovery(&ctx_thread.tokenizer_registry, "m", rec_thread);
                 done_tx.send(submit).unwrap();
             }));
             started_rx.recv().unwrap();
@@ -1385,7 +1385,7 @@ async fn release_reserves_restore_only_on_successful_take_under_model_lock() {
     );
     assert!(app_context
         .tokenizer_load_failures
-        .should_submit_ready_recovery("m", rec));
+        .should_submit_ready_recovery(&app_context.tokenizer_registry, "m", rec));
 
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let id2 = app_context.tokenizer_registry.get_by_name("m").unwrap().id;

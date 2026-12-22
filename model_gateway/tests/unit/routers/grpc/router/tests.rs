@@ -15,7 +15,7 @@ use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::json;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto as ts};
 use smg_worker::{
-    identity::basic::{BasicWorker, ConnectionMode, RuntimeType},
+    identity::basic::{BasicWorker, ConnectionMode, RuntimeType, Worker},
     jobs::WorkerJobAsker,
     worker::WorkerModels,
     workflow::WorkerKind,
@@ -621,6 +621,13 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
     // The worker registers again, this time with a tokenizer to load.
     let tokenizer_dir = hello_tokenizer_dir();
     let path = tokenizer_dir.path().to_str().expect("utf-8 path");
+    let worker = Arc::new(
+        BasicWorkerBuilder::from_spec((*worker.metadata.spec).clone())
+            .health_config(worker.metadata.health_config.clone())
+            .label("tokenizer_path", path)
+            .build(),
+    );
+    ctx.worker_registry.register_or_replace(worker.clone());
     let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", path)]);
     SubmitTokenizerJobStep
         .execute(&mut step)
@@ -680,9 +687,10 @@ async fn submit_tokenizer_job_loads_every_advertised_card_with_per_card_chat_tem
         BasicWorkerBuilder::new("grpc://worker-multi:30000")
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Grpc)
+            .label("tokenizer_path", path)
             .models(vec![
-                ModelCard::new("card-a").with_chat_template(worker_tpl_str),
-                ModelCard::new("card-b").with_chat_template(worker_tpl_str),
+                ModelCard::new("card-a").with_chat_template(cfg_tpl_str),
+                ModelCard::new("card-b"),
             ])
             .health_config(HealthCheckConfig {
                 disable_health_check: true,
@@ -690,6 +698,10 @@ async fn submit_tokenizer_job_loads_every_advertised_card_with_per_card_chat_tem
             })
             .build(),
     );
+    worker.set_models(vec![
+        ModelCard::new("card-a").with_chat_template(worker_tpl_str),
+        ModelCard::new("card-b").with_chat_template(worker_tpl_str),
+    ]);
     ctx.worker_registry
         .register(worker.clone())
         .expect("register multi-card worker");
@@ -708,6 +720,7 @@ async fn submit_tokenizer_job_loads_every_advertised_card_with_per_card_chat_tem
         BasicWorkerBuilder::new("grpc://worker-default-tpl:30000")
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Grpc)
+            .label("tokenizer_path", path)
             .models(vec![ModelCard::new("card-c"), ModelCard::new("card-d")])
             .health_config(HealthCheckConfig {
                 disable_health_check: true,

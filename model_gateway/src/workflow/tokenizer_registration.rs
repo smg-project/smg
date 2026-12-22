@@ -4,6 +4,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
+    ops::ControlFlow,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
-    registry::WorkerId,
+    registry::{Generation, WorkerId},
     worker::{EngineDial, WorkerStatus},
 };
 use tokio::sync::mpsc;
@@ -35,6 +36,7 @@ use wfaas::{
 use super::{
     data::{require_app_context, TokenizerWorkflowData},
     tokenizer_shares::{self, FilesRead},
+    worker_events::registered_by_no_workflow,
 };
 use crate::{
     app_context::AppContext,
@@ -49,7 +51,10 @@ use crate::{
             },
         },
     },
-    workflow::steps::local::ReleaseTokenizerStep,
+    workflow::steps::local::{
+        submit_tokenizer_job::{tokenizer_source, worker_chat_template},
+        ReleaseTokenizerStep,
+    },
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +171,7 @@ struct ModelLoadState {
     pending_failure: Option<TokenizerLoadFailure>,
     handoff_job_id: Option<String>,
     deferred_error: Option<String>,
+    provisional_id: Option<String>,
     active_candidates: HashMap<String, TokenizerCandidate>,
     pending_recoveries: VecDeque<PendingReadyRecovery>,
 }
@@ -173,6 +179,12 @@ struct ModelLoadState {
 impl ModelLoadState {
     fn has_active(&self) -> bool {
         self.in_flight > 0 || self.pending_restores > 0
+    }
+
+    fn has_committed(&self, registry: &TokenizerRegistry, model: &str) -> bool {
+        registry
+            .get_by_name(model)
+            .is_some_and(|entry| self.provisional_id.as_deref() != Some(entry.id.as_str()))
     }
 
     fn is_removed(&self) -> bool {
@@ -313,12 +325,31 @@ impl Drop for PendingRestoreGuard {
     }
 }
 
+struct LoadGateCleanup<'a> {
+    locks: &'a DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    key: String,
+}
+
+impl Drop for LoadGateCleanup<'_> {
+    fn drop(&mut self) {
+        self.locks
+            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
+struct LoadGateGuard<'a> {
+    // Dropped first so the mutex releases before cleanup checks `Arc::strong_count`.
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+    _cleanup: LoadGateCleanup<'a>,
+}
+
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
 /// With autoload enabled, requests for a served model missing its tokenizer get a retry hint
 /// unless a [`TokenizerLoadFailure`] is recorded.
 #[derive(Debug, Default)]
 pub struct TokenizerLoadFailures {
     by_model: DashMap<String, ModelLoadState>,
+    load_gates: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     deferred_recoveries: Mutex<Option<mpsc::UnboundedSender<DeferredReadyRecovery>>>,
 }
 
@@ -388,6 +419,67 @@ impl TokenizerLoadFailures {
             state.removed_during_flight = false;
         }
         state.active_candidates.insert(job_id.to_owned(), cand);
+    }
+
+    fn update_active_candidate(&self, model: &str, job_id: &str, cand: TokenizerCandidate) {
+        if let Some(mut state) = self.by_model.get_mut(model) {
+            if let Some(slot) = state.active_candidates.get_mut(job_id) {
+                *slot = cand;
+            }
+        }
+    }
+
+    fn mark_provisional(&self, model: &str, id: &str) {
+        self.by_model
+            .entry(model.to_owned())
+            .or_default()
+            .provisional_id = Some(id.to_owned());
+    }
+
+    fn commit_provisional(&self, registry: &TokenizerRegistry, model: &str, id: &str) {
+        if let Some(mut state) = self.by_model.get_mut(model) {
+            if state.provisional_id.as_deref() == Some(id) {
+                state.provisional_id = None;
+                if registry
+                    .get_by_name(model)
+                    .is_some_and(|entry| entry.id == id)
+                {
+                    state.pending_recoveries.clear();
+                }
+            }
+        }
+        self.forget_if_blank(model);
+    }
+
+    fn rollback_provisional(&self, registry: &TokenizerRegistry, model: &str, id: &str) -> bool {
+        let removed = match self.by_model.get_mut(model) {
+            Some(mut state) => {
+                let removed = registry.remove_if_id(model, id).is_some();
+                if state.provisional_id.as_deref() == Some(id) {
+                    state.provisional_id = None;
+                }
+                removed
+            }
+            None => registry.remove_if_id(model, id).is_some(),
+        };
+        self.forget_if_blank(model);
+        removed
+    }
+
+    pub(crate) fn has_committed_tokenizer(
+        &self,
+        registry: &TokenizerRegistry,
+        model: &str,
+    ) -> bool {
+        let Some(entry) = registry.get_by_name(model) else {
+            return false;
+        };
+        if let Some(state) = self.by_model.get(model) {
+            return state.has_committed(registry, model);
+        }
+        registry
+            .get_by_name(model)
+            .is_some_and(|now| now.id == entry.id)
     }
 
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
@@ -482,7 +574,7 @@ impl TokenizerLoadFailures {
             state.handoff_job_id = None;
             state.in_flight = state.in_flight.saturating_sub(1);
         }
-        if !state.has_active() {
+        if !state.has_active() && state.provisional_id.is_none() {
             entry.remove();
             return true;
         }
@@ -519,20 +611,21 @@ impl TokenizerLoadFailures {
         })
     }
 
-    /// Return `true` to submit immediately; if a load or restore is active, remember `recovery`
-    /// under lock.
+    /// Return `true` to submit immediately; if a load, restore, or provisional publication is
+    /// active, remember `recovery` under lock.
     pub(crate) fn should_submit_ready_recovery(
         &self,
+        registry: &TokenizerRegistry,
         model: &str,
         recovery: PendingReadyRecovery,
     ) -> bool {
         let Some(mut s) = self.by_model.get_mut(model) else {
-            return true;
+            return !self.has_committed_tokenizer(registry, model);
         };
-        if s.is_removed() {
+        if s.has_committed(registry, model) || s.is_removed() {
             return false;
         }
-        if !s.has_active() {
+        if !s.has_active() && s.provisional_id.is_none() {
             return true;
         }
         s.pending_recoveries.retain(|r| r.worker.strong_count() > 0);
@@ -591,7 +684,7 @@ impl TokenizerLoadFailures {
         if matches!(kind, CompletionKind::RestoreCancel) && s.has_active() {
             return;
         }
-        let published = registry.contains(model);
+        let published = s.has_committed(registry, model);
         let removed = s.is_removed();
         if published {
             s.failure = None;
@@ -669,7 +762,7 @@ impl TokenizerLoadFailures {
                 s.note_pending_failure(TokenizerLoadFailure::Failed(error.to_owned()));
                 return;
             }
-            let published = registry.contains(model);
+            let published = s.has_committed(registry, model);
             let removed = s.is_removed();
             if !published && !removed && self.try_defer_failed_load(&mut s, model, error) {
                 s.pending_failure = None;
@@ -804,7 +897,7 @@ impl TokenizerLoadFailures {
             if matches!(mode, FailedLoadMode::DeferToEvents { .. }) && s.handoff_job_id.is_some() {
                 return None;
             }
-            let published = registry.contains(model);
+            let published = s.has_committed(registry, model);
             let removed = s.is_removed();
             if !published && !removed {
                 match mode {
@@ -843,7 +936,10 @@ impl TokenizerLoadFailures {
             }
             drop(s);
             self.forget_if_blank(model);
-        } else if let Some(error) = mode.error().filter(|_| !registry.contains(model)) {
+        } else if let Some(error) = mode
+            .error()
+            .filter(|_| !self.has_committed_tokenizer(registry, model))
+        {
             if workers.contains_canonical_model(model) {
                 if self.record(model, TokenizerLoadFailure::Failed(error.to_owned())) {
                     warn_failed = Some(error.to_owned());
@@ -888,7 +984,7 @@ impl TokenizerLoadFailures {
             }
             let removed = s.is_removed();
             s.clear_flight();
-            if !registry.contains(model) && workers.contains_canonical_model(model) {
+            if !s.has_committed(registry, model) && workers.contains_canonical_model(model) {
                 let failure = if removed {
                     TokenizerLoadFailure::Removed
                 } else {
@@ -926,8 +1022,25 @@ impl TokenizerLoadFailures {
 
     fn forget_if_blank(&self, model: &str) {
         self.by_model.remove_if(model, |_, state| {
-            !state.has_active() && state.failure.is_none()
+            !state.has_active() && state.failure.is_none() && state.provisional_id.is_none()
         });
+    }
+
+    async fn lock_name(&self, name: &str) -> LoadGateGuard<'_> {
+        let cleanup = LoadGateCleanup {
+            locks: &self.load_gates,
+            key: name.to_string(),
+        };
+        let lock = self
+            .load_gates
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let permit = lock.lock_owned().await;
+        LoadGateGuard {
+            _permit: permit,
+            _cleanup: cleanup,
+        }
     }
 }
 
@@ -1023,12 +1136,21 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
             }
         );
 
-        let id = config.id.clone();
         let name = config.name.clone();
+        let for_worker = config.for_worker;
+        // Serialize loads per name across post-publish validation and rollback so a duplicate
+        // cannot observe `AlreadyExists` for a provisional tokenizer.
+        let _name_gate = app_context.tokenizer_load_failures.lock_name(&name).await;
+
+        if for_worker {
+            return execute_worker_load(&app_context, context).await;
+        }
+
+        let config = &context.data.config;
+        let id = config.id.clone();
         let source = config.source.clone();
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
-        let for_worker = config.for_worker;
         let attempt = context.attempt();
 
         let result = app_context
@@ -1041,9 +1163,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let name = name.clone();
                 let id = id.clone();
                 async move {
-                    let tokenizer = load_tokenizer(
+                    let (tokenizer, _, mm_config) = load_tokenizer(
                         &app_context,
-                        &id,
                         &name,
                         &source,
                         chat_template.as_deref(),
@@ -1051,11 +1172,9 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         attempt,
                     )
                     .await?;
-                    // Record ownership under the per-name lock before publication so readers
-                    // can identify worker-loaded entries as soon as they appear.
-                    if for_worker {
-                        app_context.worker_loaded_tokenizers.insert(id);
-                    }
+                    #[cfg(test)]
+                    tests::run_step_hook("after_load", &source).await;
+                    cache_multimodal_config(mm_config, &app_context, &id, &name);
                     Ok(tokenizer)
                 }
             })
@@ -1064,11 +1183,6 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         match result {
             Ok(outcome) => {
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
-                // Recheck after publication. If the last worker left mid-load, its removal
-                // could not release the unpublished entry.
-                if for_worker && matches!(outcome, LoadOutcome::Loaded { .. }) {
-                    ReleaseTokenizerStep::release_if_unserved(&app_context, &name);
-                }
 
                 if let Some(size) = vocab_size {
                     context.data.vocab_size = Some(size);
@@ -1091,18 +1205,355 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
+const MAX_WORKER_REVALIDATION_ROUNDS: usize = 8;
+const MAX_SNAPSHOT_RETRIES: usize = 64;
+
+type WorkerCandidate = (String, Option<String>);
+type LoadedTokenizer = (
+    Arc<dyn Tokenizer>,
+    Option<Arc<dyn Worker>>,
+    PreloadedMultimodal,
+);
+
+fn step_failed(message: impl Into<String>) -> WorkflowError {
+    WorkflowError::StepFailed {
+        step_id: StepId::new("load_tokenizer"),
+        message: message.into(),
+    }
+}
+
+#[derive(Default)]
+struct LiveModelCandidates {
+    candidates: Vec<WorkerCandidate>,
+    live_workers: Vec<Arc<dyn Worker>>,
+}
+
+impl LiveModelCandidates {
+    fn is_backed(&self, cand: &WorkerCandidate, supplier: Option<&Arc<dyn Worker>>) -> bool {
+        self.candidates.contains(cand)
+            && supplier.is_none_or(|s| self.live_workers.iter().any(|w| Arc::ptr_eq(w, s)))
+    }
+}
+
+/// `Ok` while a live canonical worker names `cand` and `supplier`, if any, is still registered.
+/// Otherwise records the snapshot in `stale` and returns an empty error that only aborts the
+/// loader.
+async fn ensure_worker_backed(
+    ctx: &AppContext,
+    model_id: &str,
+    cand: &WorkerCandidate,
+    supplier: Option<&Arc<dyn Worker>>,
+    stale: &Mutex<Option<LiveModelCandidates>>,
+) -> Result<(), String> {
+    let live = snapshot_live_candidates(ctx, model_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if live.is_backed(cand, supplier) {
+        return Ok(());
+    }
+    *stale.lock() = Some(live);
+    Err(String::new())
+}
+
+struct PublishedGuard<'a> {
+    ctx: &'a AppContext,
+    name: &'a str,
+    id: Option<String>,
+    next_id: &'a mut String,
+}
+
+impl PublishedGuard<'_> {
+    fn commit(mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        self.ctx.tokenizer_load_failures.commit_provisional(
+            &self.ctx.tokenizer_registry,
+            self.name,
+            &id,
+        );
+        // Record worker ownership only on commit so release cannot take and restore a provisional
+        // tokenizer; drop the record if an operator deleted `id` before this point.
+        self.ctx.worker_loaded_tokenizers.insert(id.clone());
+        if !self
+            .ctx
+            .tokenizer_registry
+            .get_by_id(&id)
+            .is_some_and(|e| e.name == self.name)
+        {
+            self.ctx.worker_loaded_tokenizers.remove(&id);
+        }
+    }
+
+    fn rollback(&mut self) -> bool {
+        let Some(id) = self.id.take() else {
+            return false;
+        };
+        let removed = self.ctx.tokenizer_load_failures.rollback_provisional(
+            &self.ctx.tokenizer_registry,
+            self.name,
+            &id,
+        );
+        if removed {
+            self.ctx.multimodal_config_registry.remove(&id);
+            info!(
+                model = %self.name,
+                tokenizer_id = %id,
+                "Rolled back a worker tokenizer whose post-publication revalidation failed or was cut short"
+            );
+        }
+        *self.next_id = TokenizerRegistry::generate_id();
+        removed
+    }
+}
+
+impl Drop for PublishedGuard<'_> {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
+fn finish_stale(
+    model: &str,
+    old_source: &str,
+    live: LiveModelCandidates,
+    allow_retry: bool,
+) -> WorkflowResult<ControlFlow<(), WorkerCandidate>> {
+    if let Some(next) = live.candidates.into_iter().next() {
+        if !allow_retry {
+            debug!(model = %model, old_source = %old_source, "Worker tokenizer entry left the registry before its rollback; not republishing");
+            return Ok(ControlFlow::Break(()));
+        }
+        debug!(model = %model, old_source = %old_source, new_source = %next.0, "Worker tokenizer backing changed mid-load; re-resolving");
+        Ok(ControlFlow::Continue(next))
+    } else if !live.live_workers.is_empty() {
+        Err(step_failed(format!(
+            "No live worker for model '{model}' supplies a tokenizer source"
+        )))
+    } else {
+        debug!(model = %model, "Skipping worker tokenizer publication: no live worker serves the model");
+        Ok(ControlFlow::Break(()))
+    }
+}
+
+async fn execute_worker_load(
+    app_context: &Arc<AppContext>,
+    context: &mut WorkflowContext<TokenizerWorkflowData>,
+) -> WorkflowResult<StepResult> {
+    let cfg = &context.data.config;
+    let (name, cache_config) = (cfg.name.clone(), cfg.cache_config.clone());
+    let job_id = context.data.job_id.as_deref().unwrap_or(&cfg.id).to_owned();
+    let attempt = context.attempt();
+    let mut cand = (cfg.source.clone(), cfg.chat_template_path.clone());
+
+    for _ in 0..MAX_WORKER_REVALIDATION_ROUNDS {
+        if !app_context.tokenizer_registry.contains(&name) {
+            let live = snapshot_live_candidates(app_context, &name).await?;
+            if !live.candidates.contains(&cand) {
+                if let Some(next) = live.candidates.into_iter().next() {
+                    cand = next;
+                }
+            }
+        }
+        app_context
+            .tokenizer_load_failures
+            .update_active_candidate(&name, &job_id, cand.clone());
+        #[cfg(test)]
+        tests::run_step_hook("before_lock", &cand.0).await;
+
+        let id = context.data.config.id.clone();
+        let stale = Arc::new(Mutex::new(None::<LiveModelCandidates>));
+        let supplier_slot = Arc::new(Mutex::new(None::<Arc<dyn Worker>>));
+        let result = app_context
+            .tokenizer_registry
+            .load(&id, &name, &cand.0, || {
+                let (cand, cache_cfg, ctx) =
+                    (cand.clone(), cache_config.clone(), Arc::clone(app_context));
+                let (name, id) = (name.clone(), id.clone());
+                let (stale, supplier_slot) = (Arc::clone(&stale), Arc::clone(&supplier_slot));
+                async move {
+                    ensure_worker_backed(&ctx, &name, &cand, None, &stale).await?;
+                    let res =
+                        load_tokenizer(&ctx, &name, &cand.0, cand.1.as_deref(), cache_cfg, attempt)
+                            .await;
+                    #[cfg(test)]
+                    tests::run_after_load_hook(&res, &cand.0).await;
+                    let (tokenizer, supplier, mm_config) = match res {
+                        Ok(loaded) => loaded,
+                        Err(err) => {
+                            ensure_worker_backed(&ctx, &name, &cand, None, &stale).await?;
+                            return Err(err);
+                        }
+                    };
+                    ensure_worker_backed(&ctx, &name, &cand, supplier.as_ref(), &stale).await?;
+                    *supplier_slot.lock() = supplier;
+                    cache_multimodal_config(mm_config, &ctx, &id, &name);
+                    // Mark provisional before publication so Ready recoveries stay queued and
+                    // release skips this entry until post-publication validation commits.
+                    ctx.tokenizer_load_failures.mark_provisional(&name, &id);
+                    Ok(tokenizer)
+                }
+            })
+            .await;
+
+        let (live, allow_retry) = match result {
+            Ok(outcome) => {
+                let mut rolled_back = None;
+                if let LoadOutcome::Loaded { id: ref lid } = outcome {
+                    let mut guard = PublishedGuard {
+                        ctx: app_context,
+                        name: &name,
+                        id: Some(lid.clone()),
+                        next_id: &mut context.data.config.id,
+                    };
+                    let supplier = supplier_slot.lock().take();
+                    let live = snapshot_live_candidates(app_context, &name).await?;
+                    if live.is_backed(&cand, supplier.as_ref()) {
+                        #[cfg(test)]
+                        tests::run_step_hook("before_commit", &name).await;
+                        guard.commit();
+                    } else {
+                        #[cfg(test)]
+                        tests::run_step_hook("before_rollback_remove", &cand.0).await;
+                        let removed = guard.rollback();
+                        drop(guard);
+                        let live = if removed || !app_context.tokenizer_registry.contains(&name) {
+                            let live = snapshot_live_candidates(app_context, &name).await?;
+                            (removed || !app_context.tokenizer_registry.contains(&name))
+                                .then_some(live)
+                        } else {
+                            None
+                        };
+                        let Some(live) = live else {
+                            debug!(model = %name, old_source = %cand.0, "Worker tokenizer entry left the registry before its rollback; not republishing");
+                            return Ok(StepResult::Success);
+                        };
+                        rolled_back = Some((live, removed));
+                    }
+                }
+                let Some(stale_outcome) = rolled_back else {
+                    let vocab_size =
+                        note_load_outcome(app_context, &context.data.config, &outcome)?;
+                    if matches!(outcome, LoadOutcome::Loaded { .. }) {
+                        ReleaseTokenizerStep::release_if_unserved(app_context, &name);
+                    }
+                    if let Some(size) = vocab_size {
+                        context.data.vocab_size = Some(size);
+                    }
+                    return Ok(StepResult::Success);
+                };
+                stale_outcome
+            }
+            Err(e) => match stale.lock().take() {
+                Some(live) => (live, true),
+                None => {
+                    error!("Failed to load tokenizer '{}': {}", name, e);
+                    return Err(step_failed(e.to_string()));
+                }
+            },
+        };
+        match finish_stale(&name, &cand.0, live, allow_retry)? {
+            ControlFlow::Break(()) => return Ok(StepResult::Success),
+            ControlFlow::Continue(next) => {
+                cand = next;
+                app_context.tokenizer_load_failures.update_active_candidate(
+                    &name,
+                    &job_id,
+                    cand.clone(),
+                );
+            }
+        }
+    }
+
+    warn!(model = %name, rounds = MAX_WORKER_REVALIDATION_ROUNDS, "Worker tokenizer source kept changing across revalidation rounds");
+    Err(step_failed(format!(
+        "Tokenizer source for model '{name}' changed across {MAX_WORKER_REVALIDATION_ROUNDS} revalidation rounds"
+    )))
+}
+
+async fn snapshot_live_candidates(
+    ctx: &AppContext,
+    model_id: &str,
+) -> WorkflowResult<LiveModelCandidates> {
+    for _ in 0..MAX_SNAPSHOT_RETRIES {
+        let Some(generation) = ctx.worker_registry.canonical_model_generation(model_id) else {
+            return Ok(LiveModelCandidates::default());
+        };
+        if generation.members().is_empty() {
+            return Ok(LiveModelCandidates::default());
+        }
+        let mut tiers: [Vec<(Arc<dyn Worker>, bool)>; 3] = Default::default();
+        for worker in generation.members().iter() {
+            if !worker.connection_mode().uses_grpc_pipeline() {
+                continue;
+            }
+            #[cfg(test)]
+            tests::run_step_hook("before_current_worker", worker.url()).await;
+            let Some((status, imported)) = ctx.worker_registry.with_current_worker(worker, || {
+                let imported = ctx
+                    .worker_registry
+                    .get_id_by_url(worker.url())
+                    .is_some_and(|id| registered_by_no_workflow(ctx, &id));
+                (worker.status(), imported)
+            }) else {
+                continue;
+            };
+            let tier = match status {
+                WorkerStatus::Ready => 0,
+                WorkerStatus::Pending => 1,
+                WorkerStatus::NotReady | WorkerStatus::Failed => 2,
+                WorkerStatus::Draining => continue,
+            };
+            tiers[tier].push((Arc::clone(worker), imported));
+        }
+        let cfg = &ctx.router_config;
+        let (mut candidates, mut live_workers) = (Vec::new(), Vec::new());
+        for (worker, imported) in tiers.into_iter().flatten() {
+            let fallback_model_id =
+                (imported && worker.any_model(&mut |card| card.id == model_id)).then_some(model_id);
+            if let Some(src) = tokenizer_source(
+                &worker.metadata().spec.labels,
+                cfg.tokenizer_path.as_deref(),
+                cfg.model_path.as_deref(),
+                fallback_model_id,
+            ) {
+                let tpl = worker_chat_template(ctx, model_id, worker.as_ref(), imported).await;
+                #[cfg(test)]
+                tests::run_step_hook("after_template", worker.url()).await;
+                let cand = (src.to_owned(), tpl);
+                if !candidates.contains(&cand) {
+                    candidates.push(cand);
+                }
+            }
+            live_workers.push(worker);
+        }
+        if ctx
+            .worker_registry
+            .canonical_model_generation(model_id)
+            .is_some_and(|now| Arc::ptr_eq(&generation, &now))
+        {
+            return Ok(LiveModelCandidates {
+                candidates,
+                live_workers,
+            });
+        }
+    }
+    Err(step_failed(format!(
+        "Worker membership for model '{model_id}' kept changing while snapshotting tokenizer candidates"
+    )))
+}
+
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
 /// an untrusted registration source.
 async fn load_tokenizer(
     app_context: &AppContext,
-    tokenizer_id: &str,
     model_id: &str,
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
     attempt: u32,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> Result<LoadedTokenizer, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
     let trust_remote_code = config.trust_remote_code.then(|| {
@@ -1112,38 +1563,10 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source_with_multimodal(
-        source,
-        chat_template,
-        trust_remote_code,
-    )
-    .await
+    let loaded = match load_from_source_with_multimodal(source, chat_template, trust_remote_code)
+        .await
     {
-        Ok((tokenizer, preloaded)) => {
-            match preloaded {
-                PreloadedMultimodal::Config(cfg) => {
-                    app_context
-                        .multimodal_config_registry
-                        .insert(tokenizer_id.to_string(), cfg);
-                    info!(
-                        tokenizer_id = %tokenizer_id,
-                        tokenizer_name = %model_id,
-                        "Preloaded multimodal config from tekken.json snapshot"
-                    );
-                }
-                PreloadedMultimodal::PinnedHubConfig { revision, subdir } => {
-                    app_context
-                        .multimodal_config_registry
-                        .register_pinned_hub_config(tokenizer_id.to_string(), revision, subdir);
-                }
-                PreloadedMultimodal::ConfigJsonOnly => {
-                    app_context
-                        .multimodal_config_registry
-                        .register_config_json_only(tokenizer_id.to_string());
-                }
-            }
-            tokenizer
-        }
+        Ok((tok, preloaded)) => (tok, None, preloaded),
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
         }
@@ -1153,28 +1576,28 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-            fetch_tokenizer_from_worker(
-                app_context,
-                tokenizer_id,
-                model_id,
-                chat_template,
-                attempt,
-            )
-            .await
-            .map_err(|worker_err| {
-                format!(
-                    "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                )
-            })?
+            fetch_tokenizer_from_worker(app_context, model_id, chat_template, attempt)
+                .await
+                .map_err(|worker_err| {
+                    format!(
+                        "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                    )
+                })?
         }
     };
 
-    Ok(with_optional_cache(base_tokenizer, cache_cfg))
+    Ok((with_optional_cache(loaded.0, cache_cfg), loaded.1, loaded.2))
 }
 
 enum PreloadedMultimodal {
-    Config(Arc<MultimodalModelConfig>),
-    PinnedHubConfig { revision: String, subdir: String },
+    Config {
+        config: Arc<MultimodalModelConfig>,
+        source: &'static str,
+    },
+    PinnedHubConfig {
+        revision: String,
+        subdir: String,
+    },
     ConfigJsonOnly,
 }
 
@@ -1189,8 +1612,8 @@ async fn load_from_source_with_multimodal(
     let loaded =
         load_from_source_with_config_source(source, chat_template, trust_remote_code).await?;
     let preloaded = match loaded.config_source {
-        factory::ModelConfigSource::TekkenFile(tekken_path) => {
-            PreloadedMultimodal::Config(Arc::new(
+        factory::ModelConfigSource::TekkenFile(tekken_path) => PreloadedMultimodal::Config {
+            config: Arc::new(
                 on_the_pool(move || multimodal_config_from_tekken(&tekken_path))
                     .await
                     .map_err(|e| {
@@ -1198,8 +1621,9 @@ async fn load_from_source_with_multimodal(
                             "failed to derive multimodal config from tekken.json snapshot: {e}"
                         )
                     })?,
-            ))
-        }
+            ),
+            source: "tekken.json snapshot",
+        },
         factory::ModelConfigSource::PinnedHubConfig { revision, subdir } => {
             // Lazy loading reads `snapshots/<revision>/<subdir>`, which requires a commit SHA.
             if !subdir.is_empty()
@@ -1489,11 +1913,10 @@ fn tokenizer_workers(
 
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
-    tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
     attempt: u32,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> Result<LoadedTokenizer, String> {
     let workers = tokenizer_workers(&app_context.worker_registry, model_id, attempt);
 
     if workers.is_empty() {
@@ -1531,16 +1954,8 @@ async fn fetch_tokenizer_from_worker(
             }
         };
 
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
-            Ok(tokenizer) => return Ok(tokenizer),
+        match install_bundle(app_context, bundle, chat_template_path).await {
+            Ok((tokenizer, mm_config)) => return Ok((tokenizer, Some(worker), mm_config)),
             Err(e) => {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
                 if !load_warned {
@@ -1608,39 +2023,56 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
-/// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
-/// configuration under the tokenizer ID.
+/// Unpack and parse on the blocking pool, as for local sources.
 async fn install_bundle(
     app_context: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> Result<(Arc<dyn Tokenizer>, PreloadedMultimodal), String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
     let (tokenizer, mm_config) = on_the_pool(move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await?;
-    match mm_config {
-        Some(cfg) => {
+    let preloaded = match mm_config {
+        Some(cfg) => PreloadedMultimodal::Config {
+            config: Arc::new(cfg),
+            source: "GetTokenizer bundle",
+        },
+        None => PreloadedMultimodal::ConfigJsonOnly,
+    };
+    Ok((tokenizer, preloaded))
+}
+
+fn cache_multimodal_config(
+    preloaded: PreloadedMultimodal,
+    app_context: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+) {
+    match preloaded {
+        PreloadedMultimodal::Config { config, source } => {
             app_context
                 .multimodal_config_registry
-                .insert(tokenizer_id.to_string(), Arc::new(cfg));
+                .insert(tokenizer_id.to_string(), config);
             info!(
                 tokenizer_id = %tokenizer_id,
                 tokenizer_name = %model_id,
-                "Preloaded multimodal config from GetTokenizer bundle"
+                "Preloaded multimodal config from {source}"
             );
         }
-        None => {
+        PreloadedMultimodal::PinnedHubConfig { revision, subdir } => {
+            app_context
+                .multimodal_config_registry
+                .register_pinned_hub_config(tokenizer_id.to_string(), revision, subdir);
+        }
+        PreloadedMultimodal::ConfigJsonOnly => {
             app_context
                 .multimodal_config_registry
                 .register_config_json_only(tokenizer_id.to_string());
         }
     }
-    Ok(tokenizer)
 }
 
 /// Propagate a panic to the caller so the engine ends the attempt without retrying.
@@ -1694,9 +2126,11 @@ pub fn create_tokenizer_workflow_data(
     config: TokenizerConfigRequest,
     app_context: Arc<AppContext>,
 ) -> TokenizerWorkflowData {
+    let job_id = Some(config.id.clone());
     TokenizerWorkflowData {
         config,
         vocab_size: None,
+        job_id,
         app_context: Some(app_context),
     }
 }
