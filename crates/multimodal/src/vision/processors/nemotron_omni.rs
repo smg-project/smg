@@ -937,6 +937,7 @@ mod avx2 {
     };
 
     use super::{CLIP_MEAN, CLIP_STD, PATCH_SIZE};
+    use crate::vision::rgb_runs::avx2::deinterleave16;
 
     #[multiversion::multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_resized_bf16_strip(
@@ -1098,7 +1099,7 @@ mod avx2 {
                 let Some(chunk) = row_in[col_byte..].first_chunk::<48>() else {
                     return false;
                 };
-                let chans = crate::vision::rgb_runs::avx2::deinterleave16(*chunk);
+                let chans = deinterleave16(*chunk);
                 for (c, (chan, dst_row)) in chans
                     .into_iter()
                     .zip([&mut r_rows[dy], &mut g_rows[dy], &mut b_rows[dy]])
@@ -3728,9 +3729,14 @@ mod tests {
                 } else {
                     0
                 };
+                let expected_splits = if dtype == EncoderDtype::BFloat16 {
+                    *expected_kept_splits
+                } else {
+                    0
+                };
                 assert_eq!(
                     after.whole - before.whole,
-                    *expected_kept_splits,
+                    expected_splits,
                     "{label} {dtype}: whole-row split calls"
                 );
                 assert_eq!(
@@ -4350,23 +4356,24 @@ mod tests {
             std::array::from_fn(|idx| ((idx / 3 + idx % 3 * 37) % 256) as u8);
         let mean_f = CLIP_MEAN.map(|m| m as f32);
         let std_f = CLIP_STD.map(|s| s as f32);
-        let mut want_strip = [0xA5u8; PATCH_VALUES * 4];
+        let run_bytes = PATCH_VALUES * 4;
+        let mut want_strip = vec![0xA5u8; run_bytes];
         assert!(write_kept_f32_strip_scalar(
             &all_strip,
             1,
             mean_f,
             std_f,
-            &mut want_strip.chunks_exact_mut(PATCH_VALUES * 4),
+            &mut want_strip.chunks_exact_mut(run_bytes),
         ));
         #[cfg(target_arch = "x86_64")]
         {
-            let mut got_strip = [0xA5u8; PATCH_VALUES * 4];
+            let mut got_strip = vec![0xA5u8; run_bytes];
             assert!(avx2::write_kept_f32_strip(
                 &all_strip,
                 1,
                 mean_f,
                 std_f,
-                &mut got_strip.chunks_exact_mut(PATCH_VALUES * 4),
+                &mut got_strip.chunks_exact_mut(run_bytes),
             ));
             assert_same_bytes(&got_strip, &want_strip, "kept f32 strip all 256");
         }
@@ -4449,6 +4456,204 @@ mod tests {
                     if msg == &format!("more Nemotron-H Omni patch values than the {} planned", 2 * PATCH_VALUES)),
                 "{err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn kept_f32_fused_strip_matches_scalar_at_every_byte_channel_and_lane() {
+        use crate::test_support::assert_same_bytes;
+        let mean = CLIP_MEAN.map(|m| m as f32);
+        let std = CLIP_STD.map(|s| s as f32);
+        let run_bytes = PATCH_VALUES * 4;
+        let expect_avx2 = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+
+        // Cover every byte 0..=255 in every channel at all 16 lane positions across 16 patches.
+        let cols = 16usize;
+        let width = cols * PATCH_SIZE;
+        let mut strip = vec![0_u8; PATCH_SIZE * width * 3];
+        for rot in 0..PATCH_SIZE {
+            for dy in 0..PATCH_SIZE {
+                for lane in 0..PATCH_SIZE {
+                    let base = ((dy * PATCH_SIZE + ((lane + rot) % PATCH_SIZE)) & 0xff) as u8;
+                    let off = (dy * width + rot * PATCH_SIZE + lane) * 3;
+                    strip[off] = base;
+                    strip[off + 1] = base.wrapping_add(85);
+                    strip[off + 2] = base.wrapping_add(171);
+                }
+            }
+        }
+        let mut want = vec![0xA5_u8; cols * run_bytes];
+        assert!(write_kept_f32_strip_scalar(
+            &strip,
+            cols,
+            mean,
+            std,
+            &mut want.chunks_exact_mut(run_bytes),
+        ));
+        let mut got = vec![0x5A_u8; cols * run_bytes];
+        let before = kept_f32_fused_avx2_calls();
+        #[cfg(target_arch = "x86_64")]
+        let ok = avx2::write_kept_f32_strip(
+            &strip,
+            cols,
+            mean,
+            std,
+            &mut got.chunks_exact_mut(run_bytes),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let ok = write_kept_f32_strip_scalar(
+            &strip,
+            cols,
+            mean,
+            std,
+            &mut got.chunks_exact_mut(run_bytes),
+        );
+        assert!(ok);
+        assert_eq!(
+            kept_f32_fused_avx2_calls() - before,
+            usize::from(expect_avx2)
+        );
+        assert_same_bytes(&got, &want, "kept f32 256x3x16 lanes");
+
+        // Verify exact plane slot placement (0, 1024, 2048) against direct scalar formula.
+        for rot in 0..cols {
+            let patch = &got[rot * run_bytes..(rot + 1) * run_bytes];
+            for c in 0..3 {
+                let plane = &patch[c * 1024..(c + 1) * 1024];
+                for dy in 0..PATCH_SIZE {
+                    for lane in 0..PATCH_SIZE {
+                        let px_off = (dy * width + rot * PATCH_SIZE + lane) * 3 + c;
+                        let expected =
+                            ((f32::from(strip[px_off]) / 255.0 - mean[c]) / std[c]).to_le_bytes();
+                        let out_off = (dy * PATCH_SIZE + lane) * 4;
+                        assert_eq!(
+                            &plane[out_off..out_off + 4],
+                            &expected,
+                            "slot rot={rot} c={c} dy={dy} lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // One RGB triple short of a full 16-row strip must be rejected without writing.
+        let mut short_out = vec![0xA5_u8; run_bytes];
+        #[cfg(target_arch = "x86_64")]
+        let short_ok = avx2::write_kept_f32_strip(
+            &strip[..PATCH_SIZE * PATCH_SIZE * 3 - 3],
+            1,
+            mean,
+            std,
+            &mut short_out.chunks_exact_mut(run_bytes),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let short_ok = write_kept_f32_strip_scalar(
+            &strip[..PATCH_SIZE * PATCH_SIZE * 3 - 3],
+            1,
+            mean,
+            std,
+            &mut short_out.chunks_exact_mut(run_bytes),
+        );
+        assert!(!short_ok);
+    }
+
+    #[test]
+    fn kept_f32_fused_road_skips_non_kept_and_other_dtypes_and_overwrites_dirty_pool() {
+        use crate::test_support::{assert_same_bytes, lcg_rgb_image};
+        static FUSED_DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = NemotronOmniProcessor::new();
+        let expect_avx2 = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+
+        for (w, h) in [(513_u32, 511_u32), (256, 256), (512, 500), (1, 320)] {
+            let img = lcg_rgb_image(w, h, w * 7 + h);
+            let (be, ba) = (kept_f32_entries(), kept_f32_fused_avx2_calls());
+            let _ = proc
+                .preprocess_wire(&[&img], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept_f32_entries() - be, 0, "resized {w}x{h} entries");
+            assert_eq!(
+                kept_f32_fused_avx2_calls() - ba,
+                0,
+                "resized {w}x{h} avx2 calls"
+            );
+        }
+
+        let kept_img = lcg_rgb_image(512, 512, 991);
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+            let (be, ba) = (kept_f32_entries(), kept_f32_fused_avx2_calls());
+            let _ = proc.preprocess_wire(&[&kept_img], dtype);
+            assert_eq!(kept_f32_entries() - be, 0, "{dtype:?} entries");
+            assert_eq!(kept_f32_fused_avx2_calls() - ba, 0, "{dtype:?} avx2 calls");
+        }
+
+        let reference_proc = NemotronOmniProcessor::reference(NemotronGeometry {
+            patch_size: 16,
+            downsample_ratio: 0.5,
+            image_size: 512,
+            use_thumbnail: false,
+            norm_mean: CLIP_MEAN,
+            norm_std: CLIP_STD,
+            dynamic: None,
+            video_frame_size: VideoFrameSize::Square,
+            video_temporal_patch_size: 1,
+            max_num_tiles: 4,
+        });
+        let (be, ba) = (kept_f32_entries(), kept_f32_fused_avx2_calls());
+        assert!(reference_proc
+            .preprocess_wire(&[&kept_img], EncoderDtype::Float32)
+            .is_none());
+        assert_eq!(kept_f32_entries() - be, 0);
+        assert_eq!(kept_f32_fused_avx2_calls() - ba, 0);
+
+        for (w, h) in [(512_u32, 512_u32), (640, 480)] {
+            let img = lcg_rgb_image(w, h, w * 19 + h);
+            let want = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let (be, ba) = (kept_f32_entries(), kept_f32_fused_avx2_calls());
+            buffer_pool::with_pool(&FUSED_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                assert_eq!(got.as_ptr(), dirty_ptr);
+                assert_same_bytes(&got, &want, &format!("dirty kept f32 {w}x{h}"));
+            });
+            assert_eq!(kept_f32_entries() - be, 1);
+            let strips = if expect_avx2 {
+                h as usize / PATCH_SIZE
+            } else {
+                0
+            };
+            assert_eq!(kept_f32_fused_avx2_calls() - ba, strips);
         }
     }
 
