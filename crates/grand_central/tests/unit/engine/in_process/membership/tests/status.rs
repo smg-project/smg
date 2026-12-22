@@ -62,10 +62,13 @@ fn breaker_basic_worker(url: &str) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn basic_worker_drain_and_ready_hold_and_wake_synchronously_without_upkeep() {
+    use crate::engine::in_process::task::tests::{settle, spawned};
+
     let reg = registry(2);
     let engine = enforced_engine("sent.requests");
+    let task = spawned(engine.run()).await;
 
     let list = PublishedList::new(reg.get_all().into());
     let mut first_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
@@ -93,15 +96,25 @@ async fn basic_worker_drain_and_ready_hold_and_wake_synchronously_without_upkeep
     idle.set_status(WorkerStatus::Ready);
     assert_eq!(
         wait.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "observer must not lock Tickets::file inline on the readiness transition thread"
+    );
+    settle().await;
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
-        "returning worker to Ready must wake waiting ticket synchronously without upkeep"
+        "returning worker to Ready must wake waiting ticket promptly via coalesced readiness wake without waiting for the 1s upkeep tick"
     );
     drop(placed);
+    task.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn basic_worker_breaker_and_stall_hold_and_wake_synchronously() {
+    use crate::engine::in_process::task::tests::{settle, spawned};
+
     let engine = enforced_engine("sent.requests");
+    let task = spawned(engine.run()).await;
     let w0 = breaker_basic_worker("http://cb-live-0:8000");
     let w1 = breaker_basic_worker("http://cb-live-1:8000");
     let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
@@ -127,10 +140,11 @@ async fn basic_worker_breaker_and_stall_hold_and_wake_synchronously() {
     assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
 
     idle.reset_circuit_breaker();
+    settle().await;
     assert_eq!(
         wait.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
-        "resetting breaker must wake held ticket synchronously"
+        "resetting breaker must wake held ticket promptly via coalesced readiness wake"
     );
     let mut use_turn = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
     use_turn.priority = -100;
@@ -150,12 +164,14 @@ async fn basic_worker_breaker_and_stall_hold_and_wake_synchronously() {
     assert_eq!(wait2.as_mut().poll(&mut cx), Poll::Pending);
 
     assert!(idle.set_stall(None));
+    settle().await;
     assert_eq!(
         wait2.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
-        "clearing stall must wake held ticket synchronously"
+        "clearing stall must wake held ticket promptly via coalesced readiness wake"
     );
     drop(placed);
+    task.abort();
 }
 
 #[tokio::test]
@@ -203,11 +219,308 @@ async fn custom_worker_without_runtime_reconciles_on_status_event_and_lag() {
         };
         assert!(reg.transition_status(&idle_id, status).is_some());
     }
-    drain(engine, &mut follow);
+    let lagged = match follow.events.as_mut().expect("a subscription").try_recv() {
+        Err(TryRecvError::Lagged(skipped)) => Err(RecvError::Lagged(skipped)),
+        other => panic!("expected Lagged after flooding 1,100 status events, got {other:?}"),
+    };
+    assert!(engine.tells(&mut follow, lagged));
     assert_eq!(
         wait.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
-        "Lagged recovery must reconcile custom worker back to Ready and wake waiters"
+        "Lagged recovery must reconcile custom worker back to Ready and wake waiters before retained StatusChanged events are drained"
     );
+    drain(engine, &mut follow);
     drop(placed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_recovery_does_not_grant_turn_against_expired_signal() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        load::state::one_rank_load_reqs_only,
+        worker::{NamedValue, WorkerLoadResponse},
+    };
+
+    use crate::engine::in_process::task::tests::{monitor, settle, spawned};
+
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 500 }))
+        .expect("valid signal");
+    document.signals.insert("held".to_owned(), signal);
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": 100,
+                "metrics": [{ "name": "sent.requests" }, { "name": "signal.held" }],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let w0 = ready_worker("http://sig-0:8000", MODEL);
+    let w1 = ready_worker("http://sig-1:8000", MODEL);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+
+    let report_of = |w0_held: f64, w1_held: f64| {
+        let sampled_at = Some(tokio::time::Instant::now().into_std());
+        let mk = |val: f64| {
+            let mut r = WorkerLoadResponse {
+                sampled_at,
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            r.loads[0].values = vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: val,
+                age_ms: None,
+            }];
+            r
+        };
+        HashMap::from([
+            (w0.url().to_owned(), mk(w0_held)),
+            (w1.url().to_owned(), mk(w1_held)),
+        ])
+    };
+
+    let (feed, channel) = monitor(&report_of(100.0, 0.0));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    drop(engine.place(&req).expect("w1 has fresh signal room"));
+
+    assert!(w1.set_stall(Some(StallReason::Unreachable)));
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected Held after stalling sole open worker, got {other:?}"),
+    };
+    let mut wait = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+
+    tokio::time::advance(Duration::from_millis(600)).await;
+    assert!(w1.set_stall(None));
+    settle().await;
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "readiness recovery must not grant a queued turn against an expired signal"
+    );
+
+    feed.publish(&report_of(100.0, 0.0));
+    settle().await;
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "fresh signal report after recovery must wake waiting ticket"
+    );
+    let mut use_turn = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    use_turn.priority = -100;
+    use_turn.ticket = Some(ticket);
+    drop(engine.place(&use_turn).expect("uses fresh turn"));
+
+    assert!(w1.set_stall(Some(StallReason::Unreachable)));
+    let ticket2 = match engine.place(&req) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected Held on second stall, got {other:?}"),
+    };
+    let mut wait2 = pin!(engine.turn(ticket2));
+    assert_eq!(wait2.as_mut().poll(&mut cx), Poll::Pending);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(w1.set_stall(None));
+    settle().await;
+    assert_eq!(
+        wait2.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "readiness recovery while signal is still fresh must wake waiting ticket"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_observer_does_not_lock_tickets_or_scan_unrelated_pools_inline() {
+    use crate::{
+        engine::{
+            framework::admission::on_worker_load,
+            in_process::{
+                request::Prompt,
+                task::tests::{settle, spawned},
+                tickets::tests::at_the_file,
+            },
+        },
+        tracking::lease::ReleaseReason,
+    };
+
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [
+                    { "name": "sent.in_flight" },
+                    { "name": "sent.tokens" }
+                ],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "priority": -1,
+                "size": 8,
+                "timeout_ms": 60_000,
+                "order": "first-fit",
+                "starvation_threshold_ms": 59_000
+            }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let task = spawned(engine.run()).await;
+
+    let short_cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_millis(15),
+        window_duration: Duration::from_secs(60),
+    };
+    let make_cb = |u: &str| -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(u)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .circuit_breaker_config(short_cb.clone())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let w0_a = make_cb("http://obs-a-0:8000");
+    let w1_a = make_cb("http://obs-a-1:8000");
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&w0_a), Arc::clone(&w1_a)]));
+
+    let other_model = "model-b";
+    let w_b = ready_worker("http://obs-b-0:8000", other_model);
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+
+    let ten = [1_u32; 10];
+    let eight = [1_u32; 8];
+    let five = [1_u32; 5];
+    let prompt_10 = Prompt {
+        tokens: Some(&ten),
+        ..Prompt::NONE
+    };
+    let prompt_8 = Prompt {
+        tokens: Some(&eight),
+        ..Prompt::NONE
+    };
+    let prompt_5 = Prompt {
+        tokens: Some(&five),
+        ..Prompt::NONE
+    };
+
+    // Saturate model-b, hold an oversized ticket, then free half so free == 1 while ticket_b still waits;
+    // any wake_all pass now scans model-b's sizing pool and calls w_b.load().
+    let mut req_b = PlaceRequest::of(other_model, WorkerLists::Single(list_b.lent()));
+    req_b.priority = -100;
+    req_b.prompt = prompt_5;
+    let placed_b = engine.place(&req_b).expect("first half on model-b");
+    let placed_b2 = engine.place(&req_b).expect("saturates model-b");
+    let mut req_b_wait = PlaceRequest::of(other_model, WorkerLists::Single(list_b.lent()));
+    req_b_wait.priority = -100;
+    req_b_wait.prompt = prompt_8;
+    let ticket_b = match engine.place(&req_b_wait) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-b, got {other:?}"),
+    };
+    drop(placed_b2);
+
+    // Saturate one worker on model-a, trip the idle worker's breaker, and hold a ticket on model-a.
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.priority = -100;
+    req_a.prompt = prompt_10;
+    let placed_a = engine
+        .place(&req_a)
+        .expect("saturates one worker on model-a");
+    let idle_a = if placed_a.worker.url() == w0_a.url() {
+        Arc::clone(&w1_a)
+    } else {
+        Arc::clone(&w0_a)
+    };
+    idle_a.record_circuit_breaker_outcome(false);
+    let ticket_a = match engine.place(&req_a) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-a after breaker open, got {other:?}"),
+    };
+    let mut wait_a = pin!(engine.turn(ticket_a));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(wait_a.as_mut().poll(&mut cx), Poll::Pending);
+
+    std::thread::sleep(Duration::from_millis(30));
+
+    let touched_file = Arc::new(AtomicUsize::new(0));
+    let touched_file_cb = Arc::clone(&touched_file);
+    at_the_file(move || {
+        touched_file_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let other_loads = Arc::new(AtomicUsize::new(0));
+    let other_loads_cb = Arc::clone(&other_loads);
+    let b_url = w_b.url().to_owned();
+    let _load_hook = on_worker_load(move |w| {
+        if w.url() == b_url {
+            other_loads_cb.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Routing read republishes expired Open -> HalfOpen synchronously.
+    let _ = idle_a.routing_state();
+
+    assert_eq!(
+        (
+            touched_file.load(Ordering::SeqCst),
+            other_loads.load(Ordering::SeqCst)
+        ),
+        (0, 0),
+        "WorkerReadinessObserver must not lock Tickets::file or scan unrelated model-b sized pool inline on the routing-read thread"
+    );
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "ticket wake must be dispatched asynchronously off the routing-read thread"
+    );
+
+    drop(_load_hook);
+    settle().await;
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "coalesced upkeep wake must promptly wake waiting ticket after routing read returns"
+    );
+
+    engine.give_up(ticket_b, ReleaseReason::ClientGone);
+    drop(placed_a);
+    drop(placed_b);
+    task.abort();
 }

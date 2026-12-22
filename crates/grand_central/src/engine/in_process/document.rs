@@ -740,11 +740,14 @@ impl InProcess {
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
             admitted.share_active(Arc::clone(self.bookings.get_or_init(Arc::default)));
-            if admitted.has_load_limits() {
+            if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(
                     self.in_flight_wake_id(),
                     Arc::clone(&self.in_flight_wake.0),
                 );
+            }
+            if admitted.has_load_limits() {
+                admitted.share_readiness_wake(Arc::clone(&self.readiness_wake));
             }
         }
         Self::warn_of_start(&next.spec);

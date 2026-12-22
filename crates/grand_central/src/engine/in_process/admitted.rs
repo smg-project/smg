@@ -946,10 +946,21 @@ impl InProcess {
     }
 
     pub(super) fn admitted_status_changed(&self, url: Option<&str>, now: Instant) {
-        let document = self.document.load();
+        let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            if admitted.restated_status(url, self.clock.micros(now)) {
-                self.tickets.reported(&**document, now);
+            let refreshed = admitted.refresh(&self.clock, now);
+            if admitted.restated_status(url, self.clock.micros(now)) || refreshed {
+                self.tickets.reported(&*document, now);
+            }
+        }
+    }
+
+    pub(super) fn admitted_readiness_wake(&self, now: Instant) {
+        let document = self.in_force();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            let refreshed = admitted.refresh(&self.clock, now);
+            if refreshed || admitted.takes_owed() {
+                self.tickets.reported(&*document, now);
             }
         }
     }

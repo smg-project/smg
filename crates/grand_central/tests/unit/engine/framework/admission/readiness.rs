@@ -1,8 +1,11 @@
 use std::{
+    future::Future,
+    pin::pin,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc, Arc,
     },
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -14,6 +17,7 @@ use smg_worker::{
     test_support::{no_health_check, ready_worker},
     worker::WorkerStatus,
 };
+use tokio::sync::Notify;
 
 use super::{
     load_limit, room_holding, Admitted, BandEntries, CostTerm, DispatchCredit, Hold, LoadLimitRule,
@@ -297,14 +301,9 @@ fn sized_pool_drain_closes_and_ready_reopens_and_wakes_waiters() {
         ..COUNT_ONLY
     };
     let room = room_holding(hold, |_| vec![rule], 2);
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&wakes);
-    room.admitted.share_in_flight_wake(
-        7,
-        Arc::new(move || {
-            wakes_cb.fetch_add(1, SeqCst);
-        }),
-    );
+    let notify = Arc::new(Notify::new());
+    room.admitted.share_readiness_wake(Arc::clone(&notify));
+    let mut cx = Context::from_waker(Waker::noop());
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
     room.send(&tally, 0, 8, start);
@@ -320,14 +319,17 @@ fn sized_pool_drain_closes_and_ready_reopens_and_wakes_waiters() {
         "draining worker 1 removes the sole 8-token fit immediately"
     );
     room.load_limits.waits(true);
-    assert_eq!(wakes.load(SeqCst), 0);
+    let mut wake = pin!(notify.notified());
+    assert_eq!(wake.as_mut().poll(&mut cx), Poll::Pending);
 
     room.workers[1].set_status(WorkerStatus::Ready);
     assert!(room.load_limits.fits(large, FIRST));
-    assert!(
-        wakes.load(SeqCst) >= 1,
-        "returning worker 1 to Ready must wake waiting sized-pool tickets"
+    assert_eq!(
+        wake.as_mut().poll(&mut cx),
+        Poll::Ready(()),
+        "returning worker 1 to Ready must signal coalesced readiness wake for sized-pool waiters"
     );
+    assert!(room.admitted.takes_owed());
 }
 
 #[test]
@@ -341,16 +343,8 @@ fn breaker_timeout_republish_during_restate_defers_wake_until_kept_unlocks() {
     admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
     let admitted = Arc::new(admitted);
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&wakes);
-    let admitted_cb = Arc::clone(&admitted);
-    admitted.share_in_flight_wake(
-        9,
-        Arc::new(move || {
-            admitted_cb.uses(|_| {});
-            wakes_cb.fetch_add(1, SeqCst);
-        }),
-    );
+    let notify = Arc::new(Notify::new());
+    admitted.share_readiness_wake(Arc::clone(&notify));
 
     let short_cb = CircuitBreakerConfig {
         failure_threshold: 1,
@@ -387,12 +381,16 @@ fn breaker_timeout_republish_during_restate_defers_wake_until_kept_unlocks() {
     assert!(!load_limits.open());
     load_limits.waits(true);
 
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wake = pin!(notify.notified());
+    assert_eq!(wake.as_mut().poll(&mut cx), Poll::Pending);
+
     std::thread::sleep(Duration::from_millis(30));
-    let before = wakes.load(SeqCst);
     admitted.swept(&clock, start + Duration::from_secs(1));
-    assert!(
-        wakes.load(SeqCst) > before,
-        "breaker timeout republish inside restate must not deadlock and must deliver deferred wake after kept unlocks"
+    assert_eq!(
+        wake.as_mut().poll(&mut cx),
+        Poll::Ready(()),
+        "breaker timeout republish inside restate must not deadlock and must signal readiness wake"
     );
     load_limits.waits(false);
     assert!(load_limits.open());
@@ -454,4 +452,128 @@ fn verdict_excludes_not_ready_without_marking_worker_overloaded() {
             .overloaded(Role::Single, (room.ids[0], 0)),
         Some(false)
     );
+}
+
+#[test]
+fn unready_rejudge_recrosses_racing_increments_before_ready_recovery() {
+    let mut admitted = Admitted::new(1);
+    let rule = LoadLimitRule {
+        reopen: 50,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 3.0, None)
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let worker = ready_worker("http://unready-recross:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&load_limits, 0, (&workers, &ids, None), None, &clock, start);
+
+    for _ in 0..3 {
+        worker.increment_load();
+    }
+    assert!(!load_limits.open(), "worker saturated at 3/3");
+
+    worker.set_status(WorkerStatus::Draining);
+    worker.decrement_load();
+
+    let racer = Arc::clone(&worker);
+    super::at_the_rejudge(move || {
+        racer.increment_load();
+        racer.increment_load();
+    });
+    worker.decrement_load();
+
+    worker.decrement_load();
+    worker.set_status(WorkerStatus::Ready);
+    assert!(
+        !load_limits.open(),
+        "racing increments to 3/3 during unready clear must restore overload mark so 2/3 does not reopen above 50% hysteresis"
+    );
+
+    worker.decrement_load();
+    assert!(
+        load_limits.open(),
+        "dropping to 1/3 (<= 50% reopen) must reopen room"
+    );
+}
+
+#[test]
+fn formatting_live_admitted_with_expired_breaker_does_not_deadlock_or_republish() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let admitted = Arc::new(admitted);
+    let admitted_cb = Arc::clone(&admitted);
+    admitted.share_in_flight_wake(
+        11,
+        Arc::new(move || {
+            admitted_cb.uses(|_| {});
+        }),
+    );
+    let notify = Arc::new(Notify::new());
+    admitted.share_readiness_wake(Arc::clone(&notify));
+
+    let short_cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_millis(15),
+        window_duration: Duration::from_secs(60),
+    };
+    let w1 = <BasicWorkerBuilder>::new("http://fmt-1:8000")
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .circuit_breaker_config(short_cb)
+        .build();
+    w1.set_status(WorkerStatus::Ready);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([
+        ready_worker("http://fmt-0:8000", MODEL),
+        Arc::new(w1) as Arc<dyn Worker>,
+    ]);
+    let ids: Vec<WorkerId> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&load_limits, 0, (&workers, &ids, None), None, &clock, start);
+    let lease = Lease {
+        issued_micros: clock.micros(start),
+        ..Default::default()
+    };
+    let target = Target {
+        id: ids[0],
+        ..Default::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    admitted.sent(ids[0], 0, Part::default());
+
+    workers[1].record_circuit_breaker_outcome(false);
+    assert!(!load_limits.open());
+    load_limits.waits(true);
+
+    std::thread::sleep(Duration::from_millis(30));
+    let (tx, rx) = mpsc::channel();
+    let to_fmt = Arc::clone(&admitted);
+    std::thread::spawn(move || {
+        let _ = tx.send(format!("{to_fmt:?}"));
+    });
+    let formatted = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("formatting live Admitted with expired open breaker must not deadlock");
+    assert!(
+        formatted.contains("KeptMutex"),
+        "KeptMutex Debug must be opaque"
+    );
+    assert!(
+        !load_limits.open(),
+        "formatting Admitted must not traverse workers or republish expired breakers"
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wake = pin!(notify.notified());
+    assert_eq!(wake.as_mut().poll(&mut cx), Poll::Pending);
+    load_limits.waits(false);
 }

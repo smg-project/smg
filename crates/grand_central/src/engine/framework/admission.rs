@@ -4,7 +4,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
-    ops::{Deref, DerefMut},
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
@@ -27,6 +26,7 @@ use smg_worker::{
         LoadObserverGuard, ReadinessObserverGuard, WorkerLoadObserver, WorkerReadinessObserver,
     },
 };
+use tokio::sync::Notify;
 
 use super::{
     contained,
@@ -342,6 +342,13 @@ impl LoadLimitRule {
         self.loads || !self.signals.is_empty() || by_signal
     }
 
+    fn reads_aged_signals(&self) -> bool {
+        self.signals
+            .iter()
+            .any(|(s, _)| s.max_age_micros().is_some())
+            || matches!(&self.capacity, Some(OwnLimit::Signal(s)) if s.max_age_micros().is_some())
+    }
+
     /// Restates and sends must use the same marks.
     fn marks(&self, entries: &BandEntries, level: usize, cap: f64) -> (f64, f64) {
         if cap.is_infinite() {
@@ -572,6 +579,8 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     held
 }
 
+type Owed = (AtomicBool, AtomicI32, AtomicBool);
+
 #[derive(Debug)]
 pub(crate) struct LoadLimits {
     latch: AtomicU64,
@@ -586,8 +595,9 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
-    owes: Arc<(AtomicBool, AtomicI32)>,
+    owes: Arc<Owed>,
     takes_ends: bool,
+    reads_aged_signals: bool,
     /// Pool state: 0 before first use, 1 listed empty, 2 staffed; [`UNLISTED`] bit when dropped.
     members: [AtomicU32; POOLS],
     floor: u32,
@@ -616,7 +626,7 @@ impl LoadLimits {
         bands: (i32, i32),
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
-        (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
+        (counts, owes, first): (&Arc<Counts>, &Arc<Owed>, &FirstPass),
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -661,6 +671,7 @@ impl LoadLimits {
             takes_ends: rules
                 .iter()
                 .any(|r| r.reads_dispatch_credits() && r.counts_take_ends()),
+            reads_aged_signals: rules.iter().any(LoadLimitRule::reads_aged_signals),
             members: Default::default(),
             floor,
             hold,
@@ -1518,11 +1529,13 @@ impl WorkerLoadObserver for InFlightMemberObserver {
     }
 }
 
+type Wakes<'a> = (Option<&'a InFlightWake>, Option<&'a Arc<Notify>>);
+
 #[derive(Debug)]
 struct ReadinessMemberObserver {
     since: Weak<Since>,
     worker: Weak<dyn Worker>,
-    wake: Option<InFlightWake>,
+    wake: Option<Arc<Notify>>,
 }
 
 impl WorkerReadinessObserver for ReadinessMemberObserver {
@@ -1532,103 +1545,29 @@ impl WorkerReadinessObserver for ReadinessMemberObserver {
         };
         if since.sync_readiness(&*worker) {
             if let Some(wake) = &self.wake {
-                wake_for_readiness(wake);
+                wake.notify_one();
             }
         }
     }
 }
 
-thread_local! {
-    static KEPT_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static HAS_DEFERRED_READINESS_WAKES: Cell<bool> = const { Cell::new(false) };
-    static DEFERRED_READINESS_WAKES: RefCell<Vec<InFlightWake>> = const { RefCell::new(Vec::new()) };
-}
-
-fn wake_for_readiness(wake: &InFlightWake) {
-    if KEPT_DEPTH.with(Cell::get) != 0 {
-        HAS_DEFERRED_READINESS_WAKES.with(|has| has.set(true));
-        DEFERRED_READINESS_WAKES.with(|queue| {
-            let mut queue = queue.borrow_mut();
-            if !queue.iter().any(|existing| existing.id == wake.id) {
-                queue.push(wake.clone());
-            }
-        });
-        return;
-    }
-    (wake.wake)();
-}
-
-#[cold]
-#[inline(never)]
-fn drain_deferred_readiness_wakes() {
-    let panicking = thread::panicking();
-    loop {
-        HAS_DEFERRED_READINESS_WAKES.with(|has| has.set(false));
-        let pending = DEFERRED_READINESS_WAKES.with(|queue| {
-            let mut queue = queue.borrow_mut();
-            if queue.is_empty() {
-                Vec::new()
-            } else {
-                std::mem::take(&mut *queue)
-            }
-        });
-        if pending.is_empty() || panicking {
-            return;
-        }
-        for wake in pending {
-            (wake.wake)();
-        }
-    }
-}
-
-#[derive(Debug)]
-struct KeptExitGuard;
-
-impl Drop for KeptExitGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        let should_drain = KEPT_DEPTH.with(|depth| {
-            let next = depth.get().saturating_sub(1);
-            depth.set(next);
-            next == 0 && HAS_DEFERRED_READINESS_WAKES.with(|has| has.replace(false))
-        });
-        if should_drain {
-            drain_deferred_readiness_wakes();
-        }
-    }
-}
-
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct KeptMutex(Mutex<Kept>);
 
-/// Field order unlocks `Kept` before `KeptExitGuard` drains deferred readiness wakes.
-struct KeptGuard<'a>(MutexGuard<'a, Kept>, KeptExitGuard);
+impl fmt::Debug for KeptMutex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeptMutex").finish_non_exhaustive()
+    }
+}
 
 impl KeptMutex {
-    fn lock(&self) -> KeptGuard<'_> {
-        let guard = self.0.lock();
-        KEPT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        KeptGuard(guard, KeptExitGuard)
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock()
     }
 
     #[cfg(test)]
     fn is_locked(&self) -> bool {
         self.0.is_locked()
-    }
-}
-
-impl Deref for KeptGuard<'_> {
-    type Target = Kept;
-    #[inline(always)]
-    fn deref(&self) -> &Kept {
-        &self.0
-    }
-}
-
-impl DerefMut for KeptGuard<'_> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Kept {
-        &mut self.0
     }
 }
 
@@ -1956,11 +1895,11 @@ impl Held {
     }
 
     /// Replaces the registration, returning the old one to drop after the pass publishes.
-    fn stand_as(&mut self, new: Self, key: Key, wake: Option<&InFlightWake>) -> Arc<dyn Worker> {
+    fn stand_as(&mut self, new: Self, key: Key, wakes: Wakes<'_>) -> Arc<dyn Worker> {
         let old = std::mem::replace(self, new);
         for member in old.of {
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake);
+            self.join(&member.load_limits, member.pool, key, wakes);
         }
         old.worker
     }
@@ -1970,7 +1909,7 @@ impl Held {
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (id, first): Key,
-        wake: Option<&InFlightWake>,
+        (in_flight_wake, readiness_wake): Wakes<'_>,
     ) -> bool {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
@@ -2016,7 +1955,7 @@ impl Held {
                 .map(|runtime| {
                     let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                         since: Arc::downgrade(&since),
-                        wake: wake.cloned(),
+                        wake: in_flight_wake.cloned(),
                     });
                     runtime.register_load_observer(obs)
                 });
@@ -2024,7 +1963,7 @@ impl Held {
                 let obs: Arc<dyn WorkerReadinessObserver> = Arc::new(ReadinessMemberObserver {
                     since: Arc::downgrade(&since),
                     worker: Arc::downgrade(&self.worker),
-                    wake: wake.cloned(),
+                    wake: readiness_wake.cloned(),
                 });
                 runtime.register_readiness_observer(obs)
             });
@@ -2242,7 +2181,7 @@ fn rebind_held(
     held: &mut Held,
     worker: &Arc<dyn Worker>,
     key: Key,
-    wake: Option<&InFlightWake>,
+    wakes: Wakes<'_>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> Arc<dyn Worker> {
@@ -2257,7 +2196,7 @@ fn rebind_held(
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake)
+    held.stand_as(incoming, key, wakes)
 }
 
 fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
@@ -2405,6 +2344,7 @@ pub(crate) struct Admitted {
     takes_ends: bool,
     reads_in_flight: bool,
     reads_window: bool,
+    reads_aged_signals: bool,
     listed: ArcSwap<ListedSet>,
     /// Publish additions before advancing this generation and both before reading send counts.
     /// A reader of the previous generation placed before entry. Removals leave it unchanged.
@@ -2419,8 +2359,9 @@ pub(crate) struct Admitted {
     first: OnceLock<FirstPass>,
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
-    owes: Arc<(AtomicBool, AtomicI32)>,
+    owes: Arc<Owed>,
     in_flight_wake: OnceLock<InFlightWake>,
+    readiness_wake: OnceLock<Arc<Notify>>,
 }
 
 impl Drop for Admitted {
@@ -2452,6 +2393,7 @@ impl Admitted {
             takes_ends: false,
             reads_in_flight: false,
             reads_window: false,
+            reads_aged_signals: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
             keeps: false,
@@ -2464,6 +2406,7 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
+            readiness_wake: OnceLock::new(),
         }
     }
 
@@ -2485,6 +2428,10 @@ impl Admitted {
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.in_flight_wake.set(InFlightWake { id, wake });
+    }
+
+    pub(crate) fn share_readiness_wake(&self, wake: Arc<Notify>) {
+        let _ = self.readiness_wake.set(wake);
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -2692,6 +2639,7 @@ impl Admitted {
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
+        self.reads_aged_signals |= rules.iter().any(LoadLimitRule::reads_aged_signals);
         self.keeps |= bands.0 <= bands.1 && hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
@@ -2870,7 +2818,7 @@ impl Admitted {
         let listed = keys.zip(workers.iter());
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
-        let wake = self.in_flight_wake.get();
+        let wakes = (self.in_flight_wake.get(), self.readiness_wake.get());
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -2880,7 +2828,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
-                        let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let old = rebind_held(held, worker, key, wakes, by_url, expiries);
                         sync_unobservable(unobservable, key, held);
                         deferred.0.push(old);
                     }
@@ -2892,7 +2840,7 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if held.join(load_limits, pool, key, wake) {
+            if held.join(load_limits, pool, key, wakes) {
                 mark_dirty(dirty, key, held.ranks);
             }
             if held.of.last().is_some_and(|m| m.unobservable) {
@@ -3139,7 +3087,7 @@ impl Admitted {
                             held,
                             stands,
                             *key,
-                            self.in_flight_wake.get(),
+                            (self.in_flight_wake.get(), self.readiness_wake.get()),
                             by_url,
                             expiries,
                         ));
@@ -3223,11 +3171,15 @@ impl Admitted {
             if force_all {
                 *share_changed = false;
             }
+            if is_sweep && self.reads_aged_signals {
+                self.owes.2.store(false, SeqCst);
+            }
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
-                let changed = new || force_all || (is_sweep && held.readiness_changed());
+                let changed =
+                    new || force_all || ((is_sweep || refresh) && held.readiness_changed());
                 let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);

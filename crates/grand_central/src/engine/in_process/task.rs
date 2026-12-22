@@ -164,6 +164,10 @@ impl InProcess {
         let _restated = self.held(|| self.admitted_status_changed(url, now));
     }
 
+    pub(crate) fn wake_readiness(&self, now: Instant) {
+        let _woken = self.held(|| self.admitted_readiness_wake(now));
+    }
+
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.
@@ -186,6 +190,9 @@ impl InProcess {
                     }
                 }
                 word = membership::next(members.as_mut()) => self.heard(members.as_mut(), word),
+                () = self.readiness_wake.notified() => {
+                    self.wake_readiness(time::Instant::now().into_std());
+                }
             }
         }
     }

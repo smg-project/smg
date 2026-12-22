@@ -1984,6 +1984,7 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
 
 #[tokio::test(start_paused = true)]
 async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
+    use openai_protocol::worker::WorkerStatus;
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
@@ -2065,7 +2066,9 @@ async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
         .expect("low request must enter buffering handler");
     assert_eq!(engine_lines(engine), [(1.0, 1.0)]);
 
-    assert!(registry.remove_by_url(http_url).is_some());
+    let removed_http = registry
+        .remove_by_url(http_url)
+        .expect("removed http worker");
     registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50054", "m")));
 
     tx.send(Ok(Bytes::copy_from_slice(&full_body[split..])))
@@ -2078,8 +2081,15 @@ async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
     assert_eq!(
         engine_lines(engine),
         [(0.0, 0.0)],
-        "HTTP booking must be released and removed NotReady worker excluded once wait.commit() succeeds before gRPC runs"
+        "removed NotReady HTTP worker must be excluded from load-limit usage while gRPC runs"
     );
+    removed_http.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        engine_lines(engine),
+        [(0.0, 1.0)],
+        "HTTP booking must be released once wait.commit() succeeds before gRPC runs"
+    );
+    removed_http.set_status(WorkerStatus::NotReady);
     release_grpc.notify_one();
 
     let answer = tokio::time::timeout(Duration::from_secs(5), low)

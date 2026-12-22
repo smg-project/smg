@@ -70,14 +70,16 @@ impl Admitted {
 
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
         let through = self.valid_through.load(Acquire);
-        if through == u64::MAX {
+        let forced = self.reads_aged_signals && self.owes.2.load(Acquire);
+        if !forced && through == u64::MAX {
             return false;
         }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
-        if due(through) {
+        if forced || due(through) {
             let mut kept = self.kept.lock();
-            if due(self.valid_through.load(Relaxed)) {
+            let forced = self.reads_aged_signals && self.owes.2.swap(false, SeqCst);
+            if forced || due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, None, clock, now);
             }
         }
@@ -465,6 +467,7 @@ impl Drop for PendingFree<'_> {
 struct RecheckStep {
     cleared: u64,
     added: u64,
+    ready: bool,
     deferred: bool,
 }
 
@@ -699,6 +702,13 @@ impl Since {
             return false;
         }
         let ready = read_worker_routable_contained(worker);
+        if ready && self.load_limits.reads_aged_signals && !self.load_limits.hears_no_report() {
+            let pending = self.load.over.load(SeqCst) & (RETIRED | NOT_READY) == NOT_READY;
+            if pending {
+                self.load_limits.owes.2.store(true, SeqCst);
+            }
+            return pending;
+        }
         let mut was = self.load.over.load(SeqCst);
         loop {
             if was & RETIRED != 0 {
@@ -760,7 +770,8 @@ impl Since {
             if step.deferred {
                 break;
             }
-            net_cleared = (net_cleared | step.cleared) & !step.added;
+            let cleared_ready = if step.ready { step.cleared } else { 0 };
+            net_cleared = (net_cleared | cleared_ready) & !step.added;
             let mut recrossed = 0u64;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
@@ -793,6 +804,7 @@ impl Since {
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
+                        ready: false,
                         deferred: true,
                     };
                 }
@@ -843,6 +855,7 @@ impl Since {
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
+                    ready: false,
                     deferred: false,
                 };
             }
@@ -865,12 +878,9 @@ impl Since {
                     // ordered against racing `SeqCst` increments and decrements.
                     fence(SeqCst);
                     return RecheckStep {
-                        cleared: if next & (NOT_READY | RETIRED) != 0 {
-                            0
-                        } else {
-                            cleared
-                        },
+                        cleared,
                         added,
+                        ready: next & (NOT_READY | RETIRED) == 0,
                         deferred: false,
                     };
                 }

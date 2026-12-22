@@ -127,6 +127,16 @@ impl Applied {
         self.engine.upkeep(now);
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn readiness_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.engine.readiness_wake()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn wake_readiness(&self, now: Instant) {
+        self.engine.wake_readiness(now);
+    }
+
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),

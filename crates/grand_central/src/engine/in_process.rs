@@ -215,6 +215,7 @@ pub struct InProcess {
     tickets: Arc<tickets::Tickets>,
     /// Weak references to `document` and `tickets` avoid a cycle.
     in_flight_wake: InFlightWakeFn,
+    readiness_wake: Arc<tokio::sync::Notify>,
     listings: put_out::Listings,
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
@@ -656,12 +657,16 @@ impl InProcess {
             }
         }));
         let wake_id = Arc::as_ptr(&tickets).addr();
+        let readiness_wake = Arc::new(tokio::sync::Notify::new());
         let bookings = OnceLock::new();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
             admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
-            if admitted.has_load_limits() {
+            if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
+            }
+            if admitted.has_load_limits() {
+                admitted.share_readiness_wake(Arc::clone(&readiness_wake));
             }
         }
         #[cfg(feature = "follower")]
@@ -674,6 +679,7 @@ impl InProcess {
             words: AtomicU8::new(words),
             tickets,
             in_flight_wake,
+            readiness_wake,
             listings: put_out::Listings::default(),
             document,
             telling: Mutex::new(()),
@@ -973,6 +979,11 @@ impl InProcess {
 
     pub(crate) fn in_flight_wake_id(&self) -> usize {
         Arc::as_ptr(&self.tickets).addr()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn readiness_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.readiness_wake)
     }
 
     pub(crate) fn in_flight_guard_dropped(door: &'static Self, worker: WorkerId, rank: u16) {
