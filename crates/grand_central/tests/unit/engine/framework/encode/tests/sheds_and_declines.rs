@@ -1600,3 +1600,168 @@ fn fast_path_widening_gate_reads_only_reached_encoders() {
         "2 reached encoders in read + 1 open encoder in run_profile; unreached places skipped"
     );
 }
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn closed_decode_plugin_failure_preserves_no_stage_shed_when_prefills_empty() {
+    let plugin = FailsFromScope::new(1);
+    let registry = plugin.registry();
+    let mut spec = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("pair presets");
+    spec.profiles
+        .get_mut("decode")
+        .expect("decode")
+        .filter
+        .push("fails-closed".into());
+    let pair_engine = spec.validate_in(&registry, &[]).expect("valid pair");
+
+    let mut bed = Bed::new();
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+    let (facts, pool) = bed.asked();
+    let open = Constraints::default();
+    let empty_places = Constraints {
+        places: Some(&[]),
+        ..Constraints::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let decision = pair_engine.decide_pair(
+        &facts,
+        &pool,
+        bed.pools(),
+        &empty_places,
+        &open,
+        &mut scratch,
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, framework::NO_STAGE),
+        "empty prefill places must keep NO_STAGE even after a decode plugin fails closed"
+    );
+    assert_eq!(scratch.closed_failure, Some("fails-closed"));
+    assert_eq!(plugin.opens.load(Ordering::Relaxed), 1);
+
+    plugin.opens.store(0, Ordering::Relaxed);
+    bed.prefills.clear();
+    let decision = pair_engine.decide_pair(&facts, &pool, bed.pools(), &open, &open, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, framework::NO_STAGE),
+        "empty prefill list must keep NO_STAGE for controller unproven-list Busy"
+    );
+    assert_eq!(scratch.closed_failure, Some("fails-closed"));
+
+    plugin.opens.store(0, Ordering::Relaxed);
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    let decision = pair_engine.decide_pair(&facts, &pool, bed.pools(), &open, &open, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "non-NO_STAGE shed still attributes closed decode plugin failure to the plugin"
+    );
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn unscoped_pair_decision_skips_closed_failure_guard() {
+    struct ResetSlot;
+    impl Drop for ResetSlot {
+        fn drop(&mut self) {
+            framework::CLOSED_FAILURE.set(None);
+        }
+    }
+
+    #[derive(Debug)]
+    struct ChecksSlot {
+        expected: Option<&'static str>,
+        seen: Arc<AtomicU32>,
+    }
+
+    impl framework::Filter for ChecksSlot {
+        fn name(&self) -> &'static str {
+            "checks-slot"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            assert_eq!(framework::CLOSED_FAILURE.get(), self.expected);
+            self.seen.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    let _reset = ResetSlot;
+    let bed = Bed::new();
+    let (facts, pool) = bed.asked();
+    let open = Constraints::default();
+
+    let seen = Arc::new(AtomicU32::new(0));
+    let mut unscoped = PolicySpec::pair_presets("power_of_two", "power_of_two")
+        .expect("pair presets")
+        .validate()
+        .expect("valid");
+    let decode = unscoped
+        .profiles()
+        .iter()
+        .position(|profile| profile.name == "decode")
+        .expect("decode profile");
+    own(&mut unscoped.profiles[decode])
+        .filters
+        .push(Box::new(ChecksSlot {
+            expected: Some("outer"),
+            seen: Arc::clone(&seen),
+        }));
+    refold(&mut unscoped);
+
+    framework::CLOSED_FAILURE.set(Some("outer"));
+    let mut scratch = Scratch::new();
+    scratch.closed_failure = Some("stale");
+    let decision = unscoped.decide_pair(&facts, &pool, bed.pools(), &open, &open, &mut scratch);
+    assert!(decision.pick().is_some());
+    assert!(seen.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        framework::CLOSED_FAILURE.get(),
+        Some("outer"),
+        "unscoped pair decision must not touch CLOSED_FAILURE"
+    );
+    assert_eq!(
+        scratch.closed_failure, None,
+        "unscoped pair decision still clears stale Scratch::closed_failure"
+    );
+
+    let plugin = FailsFromScope::new(u32::MAX);
+    let registry = plugin.registry();
+    let mut scoped_spec =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("pair presets");
+    scoped_spec
+        .profiles
+        .get_mut("decode")
+        .expect("decode")
+        .filter
+        .push("fails-closed".into());
+    let mut scoped = scoped_spec
+        .validate_in(&registry, &[])
+        .expect("valid scoped");
+    let decode = scoped
+        .profiles()
+        .iter()
+        .position(|profile| profile.name == "decode")
+        .expect("decode profile");
+    let scoped_seen = Arc::new(AtomicU32::new(0));
+    own(&mut scoped.profiles[decode])
+        .filters
+        .push(Box::new(ChecksSlot {
+            expected: None,
+            seen: Arc::clone(&scoped_seen),
+        }));
+    refold(&mut scoped);
+
+    framework::CLOSED_FAILURE.set(Some("outer"));
+    let decision = scoped.decide_pair(&facts, &pool, bed.pools(), &open, &open, &mut scratch);
+    assert!(decision.pick().is_some());
+    assert!(scoped_seen.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        framework::CLOSED_FAILURE.get(),
+        Some("outer"),
+        "scoped pair decision enters guard and restores outer CLOSED_FAILURE"
+    );
+}

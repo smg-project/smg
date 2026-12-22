@@ -286,22 +286,31 @@ impl Engine {
         scratch: &mut Scratch,
         room: &mut Decision,
     ) {
-        let closed = super::ClosedFailureGuard::enter();
-        self.decide_pair_body((facts, pool, pools), (cx, decode_cx), scratch, room);
-        scratch.closed_failure = closed.finish(room);
+        let mut closed = None;
+        self.decide_pair_body(
+            (facts, pool, &pools),
+            (cx, decode_cx),
+            (&mut closed, scratch),
+            room,
+        );
+        if let Some(guard) = closed {
+            scratch.closed_failure = guard.finish(room);
+        }
     }
 
+    #[inline(always)]
     fn decide_pair_body(
         &self,
-        (facts, pool, pools): (&RequestFacts<'_>, &PoolFacts<'_>, PairPools<'_>),
+        (facts, pool, pools): (&RequestFacts<'_>, &PoolFacts<'_>, &PairPools<'_>),
         (cx, decode_cx): (&Constraints<'_>, &Constraints<'_>),
-        scratch: &mut Scratch,
+        (closed, scratch): (&mut Option<super::ClosedFailureGuard>, &mut Scratch),
         room: &mut Decision,
     ) {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
         scratch.liveness_full = false;
         scratch.overload_pair = false;
+        scratch.closed_failure = None;
         #[cfg(feature = "in-process")]
         scratch.set_decode_turn(None);
         scratch.single.reset_exclusions();
@@ -355,6 +364,7 @@ impl Engine {
             *room = rows_not_written(bare, declining);
             return;
         }
+        *closed = (prefill_shown || decode_shown).then(super::ClosedFailureGuard::enter);
         let _prefill_opened =
             prefill_shown.then(|| prefill_profile.open(&prefill_facts, prefills, pool));
         let _decode_opened =
@@ -740,7 +750,7 @@ impl Engine {
                     &mut scratch.decode,
                     self.set_turns[usize::from(decode_index)],
                     #[cfg(feature = "in-process")]
-                    (&pools, class, firsts),
+                    (pools, class, firsts),
                     room,
                 );
             }

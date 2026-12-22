@@ -45,7 +45,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{HasCapacity, NotTried, RowTests},
+        filters::{NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
@@ -863,6 +863,7 @@ thread_local! {
     static SHADOW_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Failing hard `PluginFilter` name for the active decision pass on this thread, saved and
     /// restored by [`ClosedFailureGuard`] so nested decisions cannot leak into outer passes.
+    #[cfg(any(feature = "wasm", feature = "controller"))]
     static CLOSED_FAILURE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
@@ -872,19 +873,32 @@ pub(crate) fn note_closed_failure(name: &'static str) {
     CLOSED_FAILURE.set(CLOSED_FAILURE.get().or(Some(name)));
 }
 
-/// Scopes [`CLOSED_FAILURE`] to one decision pass on this thread: entering clears the slot while
-/// saving any outer pass's failure, and dropping restores the outer state (even on unwind).
+/// Scopes the thread's failing hard `PluginFilter` name to one decision pass: entering clears the
+/// slot while saving any outer pass's failure, and dropping restores the outer state (even on
+/// unwind). Compiles to a zero-sized no-op when neither `wasm` nor `controller` is enabled.
+#[cfg(any(feature = "wasm", feature = "controller"))]
 pub(super) struct ClosedFailureGuard(Option<&'static str>);
 
+#[cfg(any(feature = "wasm", feature = "controller"))]
 impl ClosedFailureGuard {
+    #[cold]
+    #[inline(never)]
     pub(super) fn enter() -> Self {
         Self(CLOSED_FAILURE.replace(None))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn finish(self, room: &mut Decision) -> Option<&'static str> {
-        let stage = CLOSED_FAILURE.replace(self.0)?;
+        let prev = self.0;
+        let stage = CLOSED_FAILURE.replace(prev);
+        std::mem::forget(self);
+        let stage = stage?;
         if let Decision::Shed(r) = room {
-            let keep = r.emptied_by == TARGET_WORKER || r.emptied_by == HasCapacity.name();
+            use crate::stages::filters::HasCapacity;
+            // Hosts read these names: a wait (`prefills_full`), a decline (`Unplaced::declined`)
+            // and the controller's empty-list `Busy` (`over_no_worker`).
+            let keep = [TARGET_WORKER, HasCapacity.name(), NO_STAGE].contains(&r.emptied_by);
             if r.reason == ShedReason::NoEndpoints && !keep {
                 r.emptied_by = stage;
             }
@@ -893,9 +907,32 @@ impl ClosedFailureGuard {
     }
 }
 
+#[cfg(any(feature = "wasm", feature = "controller"))]
 impl Drop for ClosedFailureGuard {
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         CLOSED_FAILURE.set(self.0);
+    }
+}
+
+#[cfg(not(any(feature = "wasm", feature = "controller")))]
+pub(super) struct ClosedFailureGuard;
+
+#[cfg(not(any(feature = "wasm", feature = "controller")))]
+impl ClosedFailureGuard {
+    #[inline(always)]
+    pub(super) fn enter() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the wasm/controller guard signature"
+    )]
+    pub(super) fn finish(self, _: &mut Decision) -> Option<&'static str> {
+        None
     }
 }
 
@@ -1057,6 +1094,24 @@ pub struct Scratch {
     overload_pair: bool,
     /// Failing hard `PluginFilter` name recorded by `Engine::decide_pair_into` for that pass.
     closed_failure: Option<&'static str>,
+}
+
+/// Scalar [`Scratch`] state left by one pair pass, saved before an overloaded-encoder retry and
+/// restored if the retry falls through.
+#[derive(Clone, Copy)]
+pub(super) struct PassLeft {
+    among_first: bool,
+    single_lifted: LiftedVeto,
+    found: Option<u32>,
+    sessions_found: SessionsFound,
+    decode_found: SessionsFound,
+    shed_over: Option<ShedOver>,
+    liveness_full: bool,
+    closed_failure: Option<&'static str>,
+    #[cfg(feature = "in-process")]
+    turns: PairTurns,
+    #[cfg(debug_assertions)]
+    kept_last: bool,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -2038,6 +2093,40 @@ impl Scratch {
         self.set_decode_turn(decode);
         self.single.turned = prefill.map(|o| o.profile);
         self.prefill_key = prefill.map_or(0, |o| o.set_key);
+    }
+
+    pub(super) fn pass_left(&self) -> PassLeft {
+        PassLeft {
+            among_first: self.among_first,
+            single_lifted: self.single.lifted,
+            found: self.found,
+            sessions_found: self.sessions_found,
+            decode_found: self.decode_found,
+            shed_over: self.shed_over,
+            liveness_full: self.liveness_full,
+            closed_failure: self.closed_failure,
+            #[cfg(feature = "in-process")]
+            turns: self.pair_turns(),
+            #[cfg(debug_assertions)]
+            kept_last: self.kept_last,
+        }
+    }
+
+    pub(super) fn set_pass_left(&mut self, left: PassLeft) {
+        #[cfg(feature = "in-process")]
+        self.set_pair_turns(left.turns);
+        self.among_first = left.among_first;
+        self.single.lifted = left.single_lifted;
+        self.found = left.found;
+        self.sessions_found = left.sessions_found;
+        self.decode_found = left.decode_found;
+        self.shed_over = left.shed_over;
+        self.liveness_full = left.liveness_full;
+        self.closed_failure = left.closed_failure;
+        #[cfg(debug_assertions)]
+        {
+            self.kept_last = left.kept_last;
+        }
     }
 
     /// Whether the last decision of a pair made with this scratch kept a

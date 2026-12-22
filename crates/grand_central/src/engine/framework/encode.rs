@@ -957,23 +957,12 @@ impl Engine {
             let first = *room;
             let keep_first = matches!(first, Decision::Pick(_)) || scratch.liveness_full;
             let first_claimed = matches!(&first, Decision::Pick(p) if self.withdraw(facts, p));
-            #[cfg(feature = "in-process")]
-            let turns = (keep_first && !first_claimed).then(|| scratch.pair_turns());
-            #[cfg(debug_assertions)]
-            let kept_last = scratch.kept_last;
-            let saved = (
-                scratch.among_first,
-                scratch.single.lifted,
-                scratch.found,
-                scratch.sessions_found,
-                scratch.decode_found,
-                scratch.shed_over,
-                scratch.liveness_full,
-                side.pair_under,
-            );
-            if keep_first && !first_claimed {
+            let saved = (keep_first && !first_claimed).then(|| {
+                let left = scratch.pass_left();
+                let under = side.pair_under;
                 swap_saved(&mut side.saved, scratch, &mut side.prefill_places);
-            }
+                (left, under)
+            });
             if let Some(narrowed) = admit_widened(&side.encoders, &mut side.prefill_places) {
                 widened = true;
                 let places = narrowed.then_some(&*side.prefill_places).or(oc.places);
@@ -988,35 +977,18 @@ impl Engine {
             }
             if keep_first && matches!(&*room, Decision::Shed(r) if restores_first(r, scratch)) {
                 widened = false;
-                if first_claimed {
+                if let Some((left, under)) = saved {
+                    *room = first;
+                    swap_saved(&mut side.saved, scratch, &mut side.prefill_places);
+                    scratch.set_pass_left(left);
+                    side.pair_under = under;
+                } else {
                     let holds = |at: u32| side.encoders.open().holds(class_of(at as usize));
                     let n = pools.prefills.len();
                     let places = admitted_places(&mut side.prefill_places, n, oc.places, holds);
                     let held = Constraints { places, ..*oc };
                     side.pair_under = Some([true, !every_decode]);
                     self.decide_pair_into(facts, pool, pools, &held, decode_cx, scratch, room);
-                } else {
-                    *room = first;
-                    scratch.closed_failure = None;
-                    swap_saved(&mut side.saved, scratch, &mut side.prefill_places);
-                    #[cfg(feature = "in-process")]
-                    if let Some(turns) = turns {
-                        scratch.set_pair_turns(turns);
-                    }
-                    (
-                        scratch.among_first,
-                        scratch.single.lifted,
-                        scratch.found,
-                        scratch.sessions_found,
-                        scratch.decode_found,
-                        scratch.shed_over,
-                        scratch.liveness_full,
-                        side.pair_under,
-                    ) = saved;
-                    #[cfg(debug_assertions)]
-                    {
-                        scratch.kept_last = kept_last;
-                    }
                 }
             }
         }
