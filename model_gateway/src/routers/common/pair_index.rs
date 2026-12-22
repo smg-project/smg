@@ -1,10 +1,11 @@
 use std::sync::{Arc, OnceLock};
 
-use smg_grand_central::engine::{LentList, PartnerClasses, PublishedList};
+use smg_grand_central::engine::{LentList, PairSide, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
     registry::RoutingSnapshot,
+    runtime::PoolRoutingSummary,
 };
 
 use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
@@ -151,9 +152,13 @@ impl PdPairIndex {
             });
         Self {
             wire,
-            prefill_pool,
+            prefill_pool: Arc::clone(&prefill_pool),
             decode_pool,
-            prefill: prefill.into(),
+            prefill: if prefill.len() == prefill_pool.len() {
+                prefill_pool
+            } else {
+                prefill.into()
+            },
             partners,
             refusal,
             generation,
@@ -163,6 +168,17 @@ impl PdPairIndex {
 
     pub(crate) fn generation(&self) -> &RoutingSnapshot {
         &self.generation
+    }
+
+    pub(crate) fn side_summary(&self, side: PairSide) -> Option<&PoolRoutingSummary> {
+        let (kind, pool) = match side {
+            PairSide::Prefill => (self.wire.pools().0, &self.prefill),
+            PairSide::Decode => (self.wire.pools().1, &self.decode_pool),
+            _ => return None,
+        };
+        Arc::ptr_eq(self.generation.pool(kind), pool)
+            .then(|| self.generation.pool_summary(kind).map(Arc::as_ref))
+            .flatten()
     }
 
     /// Build once per index on first use by the engine. Concurrent callers wait for initialization.

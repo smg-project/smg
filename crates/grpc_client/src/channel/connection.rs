@@ -12,8 +12,8 @@ use std::{
     io,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{fence, AtomicBool, Ordering},
+        Arc, Weak,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -24,6 +24,7 @@ use h2::{
     Ping, PingPong,
 };
 use rustls::pki_types::ServerName;
+use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -33,7 +34,7 @@ use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
-use super::{keep_alive_timeout_status, BoxError};
+use super::{keep_alive_timeout_status, BoxError, Shared};
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
 pub(super) struct TlsDial(pub(super) TlsConnector, pub(super) ServerName<'static>);
@@ -60,6 +61,7 @@ pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// h2 charges every buffered DATA frame under 256 bytes against one per-connection budget; once it
 /// is gone the client sends GOAWAY ENHANCE_YOUR_CALM, failing every RPC on the connection.
+/// Also bounds `smg_worker::kv_events::FLOW_CONTROL_LAG` (with the default 16 KiB DATA frame).
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
@@ -68,6 +70,9 @@ pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
+
+// `open` leaves HTTP/2 max frame size at the 16 KiB protocol default.
+const _: () = assert!(STREAM_WINDOW as u64 + 16 * 1024 <= smg_worker::kv_events::FLOW_CONTROL_LAG);
 
 pub(super) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
@@ -91,6 +96,9 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
+    pub(super) confirmed: AtomicBool,
+    pub(super) closed: AtomicBool,
+    pub(super) failed_reported: AtomicBool,
 }
 
 impl End {
@@ -225,6 +233,7 @@ pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
     tls: Option<&TlsDial>,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -250,11 +259,11 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, Some(deadline)).await
+            connect_io(stream, peer, Some(deadline), owner).await
         })
         .await;
     }
-    connect_io(socket, peer, None).await
+    connect_io(socket, peer, None, owner).await
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -300,6 +309,7 @@ pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
     verify_by: Option<Instant>,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -339,6 +349,11 @@ where
             }
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
+        ended.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if let Some(shared) = owner.and_then(|w| w.upgrade()) {
+            shared.notify(Some(&ended), TransportState::Failed);
+        }
     });
     Ok(Connection { requests, end })
 }
@@ -348,6 +363,7 @@ pub(super) async fn connect_with<F, Fut, IO>(
     connector: &F,
     peer: &str,
     timeout: Duration,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError>
 where
     F: Fn() -> Fut + Sync,
@@ -356,7 +372,7 @@ where
 {
     tokio::time::timeout(timeout, async {
         let io = connector().await.map_err(|e| DialFailure::at(&peer, &e))?;
-        connect_io(io, peer.to_owned(), None).await
+        connect_io(io, peer.to_owned(), None, owner).await
     })
     .await
     .map_err(|_| DialFailure::timed_out(&peer, timeout))?

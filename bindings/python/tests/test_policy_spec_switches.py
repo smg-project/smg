@@ -119,12 +119,13 @@ def test_the_print_is_the_document_alone(printed):
 
 
 @pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
-def test_printed_load_limits_reopen_at_their_limit_at_any_poll_interval(capfd, interval_ms):
+def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, interval_ms):
     router = _Router(worker_urls=[], print_policy_spec=True, load_monitor_interval_ms=interval_ms)
     router.start()
     document = yaml.safe_load(capfd.readouterr().out)
     limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
-    assert [limit["reopen_at_percent"] for limit in limits] == [100, 100]
+    assert len(limits) == 2
+    assert all("reopen_at_percent" not in limit for limit in limits)
 
 
 def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
