@@ -3,6 +3,8 @@
 //! This module provides functionality to apply chat templates to messages,
 //! similar to HuggingFace transformers' apply_chat_template method.
 
+mod lower;
+
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -1043,7 +1045,15 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
-    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
+    let emit_lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
+    let slice_lowered = lower::materialize_indexed_slices_from_ast(&template, &ast);
+    let lowered = match (emit_lowered, slice_lowered) {
+        (None, slice) => slice,
+        (Some(emit_src), None) => Some(emit_src),
+        (Some(emit_src), Some(_)) => {
+            Some(lower::materialize_indexed_slices(&emit_src).into_owned())
+        }
+    };
     (
         content_format,
         think_in_prefill,
@@ -3714,7 +3724,13 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// The template is stored under the name `"chat"` using owned storage so the
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
-    let lowered = emit_split::split_emit_concats(&plain_generation_blocks(&template));
+    let plain = plain_generation_blocks(&template);
+    let emit_lowered = emit_split::split_emit_concats(&plain);
+    let base = emit_lowered.as_deref().unwrap_or(&plain);
+    let lowered = match lower::materialize_indexed_slices(base) {
+        Cow::Owned(rewritten) => Some(rewritten),
+        Cow::Borrowed(_) => emit_lowered,
+    };
     build_environment_with_lowered(template, lowered)
 }
 
