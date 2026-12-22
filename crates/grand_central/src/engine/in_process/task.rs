@@ -32,10 +32,22 @@ use crate::{
 
 const UPKEEP: Duration = Duration::from_secs(1);
 
+/// `Some(gen)` when kept for one generation's keepers; `None` when shared across generations.
+pub(super) struct KeptLoad(pub(super) Option<u64>, pub(super) Arc<LoadSnapshot>);
+
+impl KeptLoad {
+    #[inline]
+    pub(super) fn snapshot_for(&self, generation: u64) -> Option<&Arc<LoadSnapshot>> {
+        self.0
+            .is_none_or(|kept| kept == generation)
+            .then_some(&self.1)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
-    newest: ArcSwapOption<LoadSnapshot>,
+    newest: ArcSwapOption<KeptLoad>,
     has_loads: AtomicBool,
 }
 
@@ -50,18 +62,18 @@ impl fmt::Debug for Loads {
 
 impl Loads {
     #[inline]
-    pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
+    pub(super) fn newest(&self) -> Guard<Option<Arc<KeptLoad>>> {
         self.newest.load()
     }
 
     #[inline]
-    pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<LoadSnapshot>>>> {
+    pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<KeptLoad>>>> {
         (reads && self.has_loads.load(Ordering::Acquire)).then(|| self.newest.load())
     }
 
     /// Owned, so the task holds no guard while stages hear it.
     fn kept(&self) -> Option<Arc<LoadSnapshot>> {
-        self.newest.load_full()
+        self.newest.load_full().map(|kept| Arc::clone(&kept.1))
     }
 
     fn hand_over(&self, loads: LoadReceiver) {
@@ -84,16 +96,26 @@ impl Loads {
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
             self.has_loads.store(true, Ordering::Release);
-            self.newest.store(Some(newest));
+            self.newest.store(Some(Arc::new(KeptLoad(None, newest))));
         }
     }
 
+    /// `InProcess::apply` stores the new document before `Applied::next` calls `clear_kept`, and
+    /// `is_current` runs under `feed`, so a stale keep is either wiped or refused.
     #[cfg(feature = "controller")]
-    pub(super) fn keep_for(&self, is_current: impl FnOnce() -> bool, newest: &Arc<LoadSnapshot>) {
+    pub(super) fn keep_for(
+        &self,
+        generation: u64,
+        is_current: impl FnOnce() -> bool,
+        newest: &Arc<LoadSnapshot>,
+    ) {
         let _feed = self.feed.lock();
         if is_current() {
             self.has_loads.store(true, Ordering::Release);
-            self.newest.store(Some(Arc::clone(newest)));
+            self.newest.store(Some(Arc::new(KeptLoad(
+                Some(generation),
+                Arc::clone(newest),
+            ))));
         }
     }
 
@@ -108,7 +130,7 @@ impl Loads {
 
 pub(super) enum LoadsRead<'a> {
     Given(&'a Arc<LoadSnapshot>),
-    Kept(Option<Guard<Option<Arc<LoadSnapshot>>>>),
+    Kept(Option<Guard<Option<Arc<KeptLoad>>>>, u64),
 }
 
 impl LoadsRead<'_> {
@@ -116,7 +138,10 @@ impl LoadsRead<'_> {
     pub(super) fn snapshot(&self) -> Option<&Arc<LoadSnapshot>> {
         match self {
             Self::Given(given) => Some(given),
-            Self::Kept(kept) => kept.as_ref().and_then(|newest| newest.as_ref()),
+            Self::Kept(kept, generation) => kept
+                .as_ref()
+                .and_then(|newest| newest.as_deref())
+                .and_then(|kept| kept.snapshot_for(*generation)),
         }
     }
 }
@@ -260,7 +285,10 @@ impl Loaded<'_, '_> {
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {
             Some(given) => LoadsRead::Given(given),
-            None => LoadsRead::Kept(self.document.reads_loads.then(|| self.loads.newest())),
+            None => LoadsRead::Kept(
+                self.document.reads_loads.then(|| self.loads.newest()),
+                self.document.spec.generation(),
+            ),
         }
     }
 }

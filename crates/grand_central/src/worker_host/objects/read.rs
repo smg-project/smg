@@ -1,7 +1,5 @@
 #[cfg(feature = "discovery")]
 use std::collections::HashSet;
-#[cfg(feature = "controller")]
-use std::sync::Arc;
 #[cfg(any(test, feature = "controller"))]
 use std::time::Instant;
 
@@ -11,8 +9,6 @@ use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::registry::Generation;
 #[cfg(any(test, feature = "controller"))]
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
-#[cfg(feature = "controller")]
-use tokio::sync::watch;
 
 use super::{Laid, Objects};
 use crate::{
@@ -126,22 +122,6 @@ impl<G: Generation> Objects<G> {
         for (&id, (_, laid)) in &self.held.read().objects {
             each(id, laid.object.as_ref());
         }
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn member_changes(&self) -> watch::Receiver<u64> {
-        self.held.read().changes.0.subscribe()
-    }
-
-    /// `each` must not read the holder or run stage code: `held` stays read-locked across calls.
-    #[cfg(feature = "controller")]
-    pub(crate) fn each_member_at(&self, mut each: impl FnMut(WorkerId, &Arc<dyn Worker>)) -> u64 {
-        let held = self.held.read();
-        let version = *held.changes.0.borrow();
-        for (&id, (_, laid)) in &held.objects {
-            each(id, &laid.object);
-        }
-        version
     }
 
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows

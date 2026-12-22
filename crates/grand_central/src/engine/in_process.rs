@@ -72,8 +72,6 @@ pub use self::document::SpecHandle;
 use self::handed::Handed;
 pub(crate) use self::loaded::Loaded;
 #[cfg(feature = "controller")]
-pub(crate) use self::membership::Joined;
-#[cfg(feature = "controller")]
 pub(crate) use self::place::target as named_worker;
 use self::{
     document::{InForce, PairBeside},
@@ -2206,7 +2204,10 @@ impl Loaded<'_, '_> {
         let records = members.records(spec, &self.clock);
         let (workers, rows) = (members.workers(), records.len());
         let kept = self.loads.newest_if(self.document.reads_loads);
-        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        let loads = kept
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .and_then(|k| k.snapshot_for(spec.generation()));
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
@@ -2237,7 +2238,10 @@ impl Loaded<'_, '_> {
             return None;
         }
         let kept = self.loads.newest_if(self.document.reads_loads);
-        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        let loads = kept
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .and_then(|k| k.snapshot_for(spec.generation()));
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();

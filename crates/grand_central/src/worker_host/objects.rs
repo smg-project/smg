@@ -37,8 +37,6 @@ use smg_worker::{
 use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
 use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
-#[cfg(feature = "controller")]
-use tokio::sync::watch;
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
@@ -147,16 +145,6 @@ enum OldLife {
     HandsOnAnew,
 }
 
-#[cfg(feature = "controller")]
-struct MemberChanges(watch::Sender<u64>);
-
-#[cfg(feature = "controller")]
-impl Default for MemberChanges {
-    fn default() -> Self {
-        Self(watch::Sender::new(1))
-    }
-}
-
 #[derive(Default)]
 struct Held {
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
@@ -168,8 +156,6 @@ struct Held {
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
-    #[cfg(feature = "controller")]
-    changes: MemberChanges,
 }
 
 impl Held {
@@ -268,15 +254,9 @@ impl Held {
             if let Some(key) = discovery_key(&stood) {
                 self.unindex_discovery(row, &key);
             }
-            #[cfg(feature = "controller")]
-            self.changes.0.send_modify(|v| *v += 1);
             return self.rows.remove(&id);
         };
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
-        #[cfg(feature = "controller")]
-        let changed = stood
-            .as_ref()
-            .is_none_or(|(_, prev)| !Arc::ptr_eq(&prev.object, &laid.object));
         if let Some((_, stood)) = &stood {
             self.by_object.remove(&place_of(&stood.object));
         }
@@ -295,10 +275,6 @@ impl Held {
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
-        #[cfg(feature = "controller")]
-        if changed {
-            self.changes.0.send_modify(|v| *v += 1);
-        }
         self.rows.insert(id, laid)
     }
 }
@@ -786,7 +762,7 @@ impl<G: Generation> Objects<G> {
     }
 
     #[cfg_attr(
-        not(any(test, feature = "follower")),
+        not(any(test, feature = "follower", feature = "controller")),
         expect(dead_code, reason = "a host under a controller reads it")
     )]
     pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {

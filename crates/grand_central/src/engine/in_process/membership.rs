@@ -126,8 +126,8 @@ struct Held {
 /// Read off the worker's object when taken, so a telling reads through no kept pointer: a host may
 /// hand an object it keeps no longer than the call.
 #[derive(Debug)]
-pub(crate) struct Joined {
-    pub(crate) address: Box<str>,
+pub(super) struct Joined {
+    pub(super) address: Box<str>,
     pub(super) role: Role,
     pub(super) dp_rank: u16,
     pub(super) ranks: usize,
@@ -135,7 +135,7 @@ pub(crate) struct Joined {
 }
 
 impl Joined {
-    pub(crate) fn of(worker: &dyn Worker) -> Self {
+    fn of(worker: &dyn Worker) -> Self {
         let spec = &worker.metadata().spec;
         Self {
             address: worker.url().into(),

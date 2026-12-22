@@ -1,5 +1,5 @@
 use std::{
-    ptr,
+    future::pending,
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -8,16 +8,19 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadReceiver, LoadSnapshot},
+    registry::event::WorkerEvent,
 };
-use tokio::sync::watch;
+use tokio::sync::{
+    broadcast::{
+        self,
+        error::{RecvError, TryRecvError},
+    },
+    watch,
+};
 
 use crate::{
-    engine::{
-        in_process::Joined,
-        records::{stated_rank, stated_ranks},
-        view::WorkerId,
-    },
-    load::SignalCells,
+    engine::records::{stated_rank, stated_ranks},
+    load::{load_report::ReportSample, SignalCells},
     stages::Lifecycle,
     store::{LeaseState, MemoryStore, Sides, StoreSnapshot},
     tracking::lease::{Outcome, Side, TransportClass},
@@ -50,6 +53,15 @@ impl FrameLoads {
     }
 }
 
+async fn next_event(
+    events: Option<&mut broadcast::Receiver<WorkerEvent>>,
+) -> Result<WorkerEvent, RecvError> {
+    match events {
+        Some(events) => events.recv().await,
+        None => pending().await,
+    }
+}
+
 /// Run one task per replica because the controller's engine lacks the gateway's channel reader.
 /// On each observed change, [`Applied::reported`](crate::store::applied::Applied::reported)
 /// lets active admission load limits reassess workers, and stages declaring
@@ -61,42 +73,38 @@ pub(crate) async fn tell_engine(
     mut channel: LoadReceiver,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut told = ToldLoads::default();
-    let (mut gens, mut members) = (store.generations(), objects.member_changes());
-    let (_, _) = (*gens.borrow_and_update(), *members.borrow_and_update());
+    let (mut told, mut gens) = (ToldLoads::default(), store.generations());
+    let _ = *gens.borrow_and_update();
     let initial = Arc::clone(&channel.borrow_and_update());
     if !initial.is_empty() {
-        store.deciding(|w| told.tell_all(w, &objects, &initial, Instant::now(), &mut members));
+        store.deciding(|w| tell(w, &objects, &initial, Instant::now()));
+        told.tell_keepers((&store, &objects, &gens), &initial, Vec::new(), false);
     }
-    let mut open = [true; 3];
+    let mut open = [true; 2];
     loop {
-        let keeps = store.with_snapshot(|w| w.spec().engine().keeps_loads());
         tokio::select! {
-            ok = channel.changed(), if open[0] => {
-                if ok.is_ok() {
-                    let newest = Arc::clone(&channel.borrow_and_update());
-                    store.deciding(|w| {
-                        told.tell_all(w, &objects, &newest, Instant::now(), &mut members);
-                    });
-                } else {
-                    open[0] = false;
-                }
-            }
-            ok = gens.changed(), if open[1] => {
-                if ok.is_ok() {
-                    let _ = *gens.borrow_and_update();
+            ok = channel.changed(), if open[0] => if ok.is_ok() {
+                let newest = Arc::clone(&channel.borrow_and_update());
+                store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
+                told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), false);
+            } else {
+                open[0] = false;
+            },
+            ok = gens.changed(), if open[1] => if ok.is_ok() {
+                let _ = *gens.borrow_and_update();
+                let newest = Arc::clone(&channel.borrow());
+                told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), false);
+            } else {
+                open[1] = false;
+            },
+            ev = next_event(told.events.as_mut()) => {
+                let mut pending = Vec::new();
+                let full = told.apply_event(ev, &objects, &mut pending);
+                if full || !pending.is_empty() {
                     let newest = Arc::clone(&channel.borrow());
-                    store.deciding(|w| told.tell_keepers(w, &objects, &newest, &mut members));
+                    told.tell_keepers((&store, &objects, &gens), &newest, pending, full);
                 } else {
-                    open[1] = false;
-                }
-            }
-            ok = members.changed(), if keeps && open[2] => {
-                if ok.is_ok() {
-                    let newest = Arc::clone(&channel.borrow());
-                    store.deciding(|w| told.tell_keepers(w, &objects, &newest, &mut members));
-                } else {
-                    open[2] = false;
+                    told.maybe_shrink();
                 }
             }
             _ = stop.wait_for(|stop| *stop) => break,
@@ -104,134 +112,185 @@ pub(crate) async fn tell_engine(
     }
 }
 
-struct ToldWorker {
-    object: Weak<dyn Worker>,
-    joined: Joined,
+fn place_of(worker: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(worker).cast::<()>().addr()
+}
+
+struct Delivered {
+    /// Keeps the allocation's address from reuse while this entry stands.
+    _object: Weak<dyn Worker>,
+    samples: Vec<ReportSample>,
     seen: u64,
 }
 
 #[derive(Default)]
 struct ToldLoads {
     generation: u64,
-    members_version: u64,
+    events: Option<broadcast::Receiver<WorkerEvent>>,
+    delivered: FxHashMap<usize, Delivered>,
     scan: u64,
-    workers: FxHashMap<WorkerId, ToldWorker>,
-    by_address: FxHashMap<Box<str>, Vec<WorkerId>>,
-    untold: Vec<WorkerId>,
     cursor: LoadCursor,
     cells: SignalCells,
 }
 
+type KeepCtx<'a> = (
+    &'a MemoryStore,
+    &'a Objects<Members>,
+    &'a watch::Receiver<u64>,
+);
+
 impl ToldLoads {
-    fn unindex(by_address: &mut FxHashMap<Box<str>, Vec<WorkerId>>, addr: &str, id: WorkerId) {
-        if let Some(ids) = by_address.get_mut(addr) {
-            ids.retain(|&stored| stored != id);
-            if ids.is_empty() {
-                by_address.remove(addr);
-            }
+    fn maybe_shrink(&mut self) {
+        let len = self.delivered.len();
+        if self.delivered.capacity() > len.saturating_mul(4).saturating_add(64) {
+            self.delivered.shrink_to(len.saturating_mul(2));
         }
     }
 
-    fn sync_members(&mut self, objects: &Objects<Members>, track_untold: bool) {
-        self.scan = self.scan.wrapping_add(1);
-        let stamp = self.scan;
-        self.members_version = objects.each_member_at(|id, worker| {
-            if let Some(existing) = self.workers.get_mut(&id) {
-                if ptr::addr_eq(existing.object.as_ptr(), Arc::as_ptr(worker)) {
-                    existing.seen = stamp;
-                    return;
-                }
-                Self::unindex(&mut self.by_address, &existing.joined.address, id);
-            }
-            let joined = Joined::of(worker.as_ref());
-            self.by_address
-                .entry(joined.address.clone())
-                .or_default()
-                .push(id);
-            let object = Arc::downgrade(worker);
-            self.workers.insert(
-                id,
-                ToldWorker {
-                    object,
-                    joined,
-                    seen: stamp,
-                },
-            );
-            if track_untold {
-                self.untold.push(id);
-            }
-        });
-        self.workers.retain(|&id, w| {
-            if w.seen != stamp {
-                Self::unindex(&mut self.by_address, &w.joined.address, id);
-            }
-            w.seen == stamp
-        });
-        if self.workers.capacity() > self.workers.len().saturating_mul(4).saturating_add(64) {
-            self.workers.shrink_to(self.workers.len().saturating_mul(2));
-            self.by_address
-                .shrink_to(self.by_address.len().saturating_mul(2));
-        }
-    }
-
-    fn tell_all(
+    fn apply_event(
         &mut self,
-        world: &StoreSnapshot,
+        ev: Result<WorkerEvent, RecvError>,
         objects: &Objects<Members>,
-        newest: &Arc<LoadSnapshot>,
-        now: Instant,
-        members: &mut watch::Receiver<u64>,
-    ) {
-        tell(world, objects, newest, now);
-        self.tell_keepers(world, objects, newest, members);
+        pending: &mut Vec<Arc<dyn Worker>>,
+    ) -> bool {
+        match ev {
+            Ok(WorkerEvent::Registered { worker, .. }) => pending.push(worker),
+            Ok(WorkerEvent::Replaced { old, new, .. }) => {
+                self.delivered.remove(&place_of(&old));
+                pending.push(new);
+            }
+            Ok(WorkerEvent::Removed { worker, .. }) => {
+                self.delivered.remove(&place_of(&worker));
+            }
+            Ok(WorkerEvent::StatusChanged { .. }) => {}
+            Err(RecvError::Lagged(_)) => {
+                self.events = Some(objects.registry().subscribe_events());
+                return true;
+            }
+            Err(RecvError::Closed) => self.events = None,
+        }
+        false
+    }
+
+    fn drain_events(
+        &mut self,
+        objects: &Objects<Members>,
+        pending: &mut Vec<Arc<dyn Worker>>,
+    ) -> bool {
+        for _ in 0..self.events.as_ref().map_or(0, broadcast::Receiver::len) {
+            let ev = match self.events.as_mut().map(broadcast::Receiver::try_recv) {
+                Some(Ok(ev)) => Ok(ev),
+                None | Some(Err(TryRecvError::Empty)) => break,
+                Some(Err(TryRecvError::Lagged(n))) => Err(RecvError::Lagged(n)),
+                Some(Err(TryRecvError::Closed)) => Err(RecvError::Closed),
+            };
+            if self.apply_event(ev, objects, pending) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn deliver_worker(
+        &mut self,
+        (store, world, objects): (&MemoryStore, &StoreSnapshot, &Objects<Members>),
+        worker: &Arc<dyn Worker>,
+        newest: &LoadSnapshot,
+        seen: Option<u64>,
+    ) -> bool {
+        let Some(id) = objects.row_standing(worker) else {
+            return true;
+        };
+        let (generation, place, mut stale_gen) =
+            (world.spec().generation(), place_of(worker), false);
+        let still_live = || {
+            store.with_snapshot(|cur| {
+                stale_gen =
+                    !world.front().still_in_force() || cur.spec().generation() != generation;
+                !stale_gen && cur.lists(id)
+            })
+        };
+        let mut fresh = Vec::new();
+        let samples = match self.delivered.get_mut(&place) {
+            Some(entry) => {
+                entry.seen = seen.unwrap_or(entry.seen);
+                &mut entry.samples
+            }
+            None => &mut fresh,
+        };
+        let ok =
+            world
+                .front()
+                .tell_load((id, worker, newest), (samples, &mut self.cells), still_live);
+        if !ok {
+            self.delivered.remove(&place);
+            return !stale_gen;
+        }
+        if !fresh.is_empty() {
+            let entry = Delivered {
+                _object: Arc::downgrade(worker),
+                samples: fresh,
+                seen: seen.unwrap_or(0),
+            };
+            self.delivered.insert(place, entry);
+        }
+        true
     }
 
     fn tell_keepers(
         &mut self,
-        world: &StoreSnapshot,
-        objects: &Objects<Members>,
+        (store, objects, gens): KeepCtx<'_>,
         newest: &Arc<LoadSnapshot>,
-        members: &mut watch::Receiver<u64>,
+        mut pending: Vec<Arc<dyn Worker>>,
+        mut full_scan: bool,
     ) {
-        if !world.spec().engine().keeps_loads() {
-            if self.generation != 0 {
-                let _ = *members.borrow_and_update();
-                *self = Self::default();
-            }
-            return;
-        }
-        let generation = world.spec().generation();
-        if self.generation != generation {
-            *self = Self {
-                generation,
-                ..Self::default()
-            };
-        }
-        if *members.borrow() != self.members_version {
-            let _ = *members.borrow_and_update();
-            self.sync_members(objects, self.cursor != LoadCursor::default());
-        }
-        let (front, cursor) = (world.front(), newest.cursor());
-        if let Some(changed) = newest.changed_since(self.cursor) {
-            let ids = self.untold.drain(..).chain(changed.flat_map(|url| {
-                self.by_address
-                    .get(url)
-                    .into_iter()
-                    .flat_map(|ids| ids.iter().copied())
-            }));
-            for id in ids {
-                if let Some(w) = self.workers.get(&id) {
-                    front.tell_load(id, &w.joined, newest, &mut self.cells);
+        store.deciding(|world| {
+            if !world.spec().engine().keeps_loads() {
+                if self.generation != 0 {
+                    *self = Self::default();
                 }
+                return;
             }
-        } else {
-            self.untold.clear();
-            for (&id, w) in &self.workers {
-                front.tell_load(id, &w.joined, newest, &mut self.cells);
+            let generation = world.spec().generation();
+            // Wait until `MemoryStore::apply_at` finishes `tell_built_new` and publishes `generation`.
+            if *gens.borrow() < generation {
+                return;
             }
-        }
-        self.cursor = cursor;
-        front.keep_loads_if_reads(newest);
+            if self.generation != generation {
+                // Subscribe before scanning so a change during the scan arrives on `events`.
+                *self = Self {
+                    generation,
+                    events: Some(objects.registry().subscribe_events()),
+                    ..Self::default()
+                };
+                full_scan = true;
+            }
+            full_scan |= self.drain_events(objects, &mut pending);
+            let (ctx, cursor) = ((store, world, objects), newest.cursor());
+            if let Some(changed) = (!full_scan)
+                .then(|| newest.changed_since(self.cursor))
+                .flatten()
+            {
+                let changed = changed.filter_map(|url| objects.registry().get_by_url(url));
+                for worker in pending.into_iter().chain(changed) {
+                    if !self.deliver_worker(ctx, &worker, newest, None) {
+                        return;
+                    }
+                }
+            } else {
+                self.scan = self.scan.wrapping_add(1);
+                let stamp = self.scan;
+                for worker in objects.registry().get_all() {
+                    if !self.deliver_worker(ctx, &worker, newest, Some(stamp)) {
+                        return;
+                    }
+                }
+                self.delivered.retain(|_, d| d.seen == stamp);
+            }
+            self.maybe_shrink();
+            self.cursor = cursor;
+            world.front().keep_loads_if_reads(newest);
+        });
     }
 }
 

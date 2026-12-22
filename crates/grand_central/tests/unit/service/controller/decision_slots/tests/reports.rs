@@ -131,7 +131,10 @@ impl KeptQueues {
 }
 
 #[derive(Debug)]
-struct KeptLoadScorer(Arc<KeptQueues>);
+struct KeptLoadScorer {
+    kept: Arc<KeptQueues>,
+    neutral: bool,
+}
 
 impl Lifecycle for KeptLoadScorer {
     fn keeps_loads(&self) -> bool {
@@ -140,12 +143,12 @@ impl Lifecycle for KeptLoadScorer {
 
     fn on_signal(&self, signal: &Signal<'_>) {
         if let Signal::Load { worker, row, .. } = *signal {
-            self.0
+            self.kept
                 .waiting
                 .lock()
                 .insert(worker, row.waiting_uncached_tokens);
-            self.0.seen.fetch_add(1, Ordering::Release);
-            self.0.notify.notify_waiters();
+            self.kept.seen.fetch_add(1, Ordering::Release);
+            self.kept.notify.notify_waiters();
         }
     }
 }
@@ -162,7 +165,11 @@ impl Scorer for KeptLoadScorer {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        let waiting = self.0.waiting.lock();
+        if self.neutral {
+            out.fill(0.0);
+            return TieBand::NORMALIZED;
+        }
+        let waiting = self.kept.waiting.lock();
         for (slot, &at) in out.iter_mut().zip(kept) {
             let id = candidates[at as usize].id;
             let tokens = waiting.get(&id).copied().unwrap_or(u32::MAX);
@@ -208,7 +215,10 @@ async fn a_controller_with_tell_engine_delivers_loads_to_keeps_loads_stage_and_d
     let shared = Arc::clone(&kept);
     catalog
         .scorer("kept-load", move || {
-            Box::new(KeptLoadScorer(Arc::clone(&shared)))
+            Box::new(KeptLoadScorer {
+                kept: Arc::clone(&shared),
+                neutral: true,
+            })
         })
         .expect("free scorer name");
     let digest = document.digest().expect("digest");
@@ -262,7 +272,10 @@ async fn a_keeps_loads_scorer_alone_routes_controller_decisions_from_told_report
     let shared = Arc::clone(&kept);
     catalog
         .scorer("kept-load", move || {
-            Box::new(KeptLoadScorer(Arc::clone(&shared)))
+            Box::new(KeptLoadScorer {
+                kept: Arc::clone(&shared),
+                neutral: false,
+            })
         })
         .expect("free scorer name");
     let digest = document.digest().expect("digest");

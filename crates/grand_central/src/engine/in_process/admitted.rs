@@ -52,7 +52,7 @@ pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: 
         return;
     }
     let newest = own.loads.newest_if(own.document.reads_loads);
-    let read = super::task::LoadsRead::Kept(newest);
+    let read = super::task::LoadsRead::Kept(newest, own.document.spec.generation());
     let place = (model, Phase::Prefill);
     encoders_asked_over(own, members, place, read.snapshot(), Instant::now());
 }
