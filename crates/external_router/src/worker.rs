@@ -376,6 +376,28 @@ fn starts_with_named_field(rest: &str) -> bool {
     valid_name && matches!(tail.first(), Some(b'=' | b':'))
 }
 
+fn named_field_boundary_before(text: &str, min_at: usize, after_punct_at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let sep = if after_punct_at > min_at && matches!(bytes[after_punct_at - 1], b',' | b';') {
+        after_punct_at - 1
+    } else if after_punct_at > min_at + 1
+        && matches!(bytes[after_punct_at - 1], b'"' | b'\'')
+        && matches!(bytes[after_punct_at - 2], b',' | b';')
+    {
+        after_punct_at - 2
+    } else {
+        return None;
+    };
+    if !starts_with_named_field(&text[sep..]) {
+        return None;
+    }
+    let mut lead = sep;
+    while lead > min_at && matches!(bytes[lead - 1], b')' | b']' | b'}' | b'>') {
+        lead -= 1;
+    }
+    (lead > min_at).then_some(lead - 1)
+}
+
 enum DelimClose {
     Closed,
     AuthorityBlocked,
@@ -467,8 +489,8 @@ fn is_closing_delim(
     let is_field = apparent_field
         && if state.in_query {
             quote_idx(close).is_some()
-                && (text.as_bytes()[at - 1] != b'='
-                    || (state.eq_close_allowed && !next_quote_continues_query(rest, close)))
+                && (text.as_bytes()[at - 1] != b'=' || state.eq_close_allowed)
+                && !next_quote_continues_query(rest, close)
                 && cache.suffix_quotes_valid(text, at + 1, close)
         } else {
             state.in_path
@@ -481,8 +503,19 @@ fn is_closing_delim(
     if is_scheme || is_field {
         return DelimClose::Closed;
     }
-    skip.1 = skip.0;
-    if !state.in_query && !state.in_path && (apparent_scheme || apparent_field) {
+    skip.1 = if allow_bare_http && !apparent_scheme && !apparent_field {
+        named_field_boundary_before(text, at + 1, skip.0).unwrap_or(skip.0)
+    } else {
+        skip.0
+    };
+    if !state.in_query
+        && !state.in_path
+        && (apparent_scheme
+            || apparent_field
+            || (allow_bare_http
+                && http_scheme_len(rest.as_bytes()).is_some()
+                && cache.has_authority_at(text, at + 1)))
+    {
         DelimClose::AuthorityBlocked
     } else {
         DelimClose::Open

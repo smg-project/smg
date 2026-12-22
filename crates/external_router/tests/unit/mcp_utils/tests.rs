@@ -1505,6 +1505,32 @@ async fn unsupported_scheme_label_matching_url_redacts_query_after_space() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+async fn unsupported_scheme_label_matching_url_redacts_embedded_credentials() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let raw = "wss://one/path,next=https:/alice:secret@two/mcp";
+    let inputs = [McpServerInput {
+        label: raw.to_string(),
+        url: Some(raw.to_string()),
+        authorization: None,
+        headers: HashMap::new(),
+        allowed_tools: None,
+    }];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("alice"));
+    assert!(!logs_contain("secret"));
+    assert!(logs_contain(
+        "label=wss://one/path,next=https://***@two/mcp"
+    ));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with unsupported scheme: wss://one/path,next=https://***@two/mcp"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
 async fn malformed_server_url_label_matching_url_redacts_query_after_space() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
     let raw = "https://my server/mcp?region=west";
@@ -1833,6 +1859,20 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
+            label: "http://127.0.0.1:1/sse?q=hello world&api_key=ssespacetok".to_string(),
+            url: Some("http://127.0.0.1:1/sse?q=hello world&api_key=ssespacetok".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://one/path,next=https:/alice:sseembedsecret@two/sse".to_string(),
+            url: Some("https://one/path,next=https:/alice:sseembedsecret@two/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
             label: "triple-slash-sse".to_string(),
             url: Some("https:///tripleslashuser:tripleslashs3cr3t@host/sse".to_string()),
             authorization: None,
@@ -1945,6 +1985,8 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "bss3cr3t",
             "skipannuser",
             "skipanns3cr3t",
+            "ssespacetok",
+            "sseembedsecret",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -2005,6 +2047,7 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "server 'https://***@host/brace-sse':",
             "server 'https://***@host/nested-sse':",
             "server 'prod https://***@host/pre-sse':",
+            "server 'http://127.0.0.1:1/sse':",
         ] {
             if !lines.iter().any(|line| {
                 line.contains("Failed to connect MCP server http://127.0.0.1:1/sse:")
@@ -2014,6 +2057,14 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
                     "missing redacted SSE label warning '{expected_server}' in {lines:?}"
                 ));
             }
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server https://one/path,next=https://***@two/sse:")
+                && line.contains("server 'https://one/path,next=https://***@two/sse':")
+        }) {
+            return Err(format!(
+                "missing embedded-credential SSE warning in {lines:?}"
+            ));
         }
         if !lines
             .iter()
@@ -2079,6 +2130,7 @@ fn connect_error_summary_matches_earliest_marker_not_nested_server_text() {
     ] {
         let shown = format_connect_error(
             &McpError::ConnectionFailed(detail.to_string()),
+            "rpc-tools",
             "rpc-tools",
         );
         assert_eq!(shown, expected, "{detail}");
@@ -2705,6 +2757,18 @@ fn redact_label_preserves_single_quoted_hosts_and_masks_merged_authority_queries
         ),
         (
             "\"https://one\",http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "url='https://o'neil@one/mcp?q=foo',tag='&api_key=test'",
+            "url='https://***@one/mcp'",
+        ),
+        (
+            "url='https://user'',env=prod@two/mcp?x=',tag='api_key=QSEC'",
+            "url='https://***@two/mcp'",
+        ),
+        (
+            "\"https://one\"http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
             "\"https://***@two/mcp",
         ),
     ] {

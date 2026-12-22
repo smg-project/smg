@@ -1033,3 +1033,79 @@ fn literal_quote_in_userinfo_preserves_following_field_and_host() {
         }
     }
 }
+
+#[test]
+fn in_query_named_field_checks_continuation_after_non_empty_value() {
+    for (raw, expected) in [
+        (
+            "url='https://o'neil@one/mcp?q=foo',tag='&api_key=test'",
+            "url='https://***@one/mcp'",
+        ),
+        (
+            "url='https://oneil@one/mcp?q=foo',tag='&api_key=test'",
+            "url='https://***@one/mcp'",
+        ),
+        (
+            "url='https://o'neil@one/mcp?q=foo',tag='&api_key=test',env='prod'",
+            "url='https://***@one/mcp',env='prod'",
+        ),
+        (
+            "url='https://o'neil@one/mcp?v=1',backup='https://two/mcp'",
+            "url='https://***@one/mcp',backup='https://two/mcp'",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["o'neil", "oneil", "api_key", "test", "v=1"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn cached_field_boundary_in_authority_blocks_later_query_close() {
+    for (raw, expected) in [
+        (
+            "url='https://user'',env=prod@two/mcp?x=',tag='api_key=QSEC'",
+            "url='https://***@two/mcp'",
+        ),
+        (
+            "url='https://user''','env'=prod@two/mcp?x=',tag='api_key=QSEC'",
+            "url='https://***@two/mcp'",
+        ),
+        (
+            "url='https://user''),env=prod@two/mcp?x=',tag='api_key=QSEC'",
+            "url='https://***@two/mcp'",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["QSEC", "api_key"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn quote_adjacent_bare_scheme_in_authority_blocks_later_query_close() {
+    for (raw, expected) in [
+        (
+            "\"https://one\"http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "'https://one'http:user:pw@two/mcp?x=','https://z/',&api_key=QSEC",
+            "'https://***@two/mcp",
+        ),
+        (
+            "\"https://alice:80\"http:\"two@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["pw", "QSEC", "api_key", "alice"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}

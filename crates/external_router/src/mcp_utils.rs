@@ -83,7 +83,7 @@ pub async fn connect_mcp_servers(
             .filter(|s| !s.is_empty())
         {
             if !is_http_server_url(server_url) {
-                let masked_url = redacted_url(server_url);
+                let masked_url = redact_server_url(server_url);
                 warn!(
                     label = %redact_skip_label(&input.label, server_url, &masked_url),
                     "Ignoring MCP server_url with unsupported scheme: {}",
@@ -100,7 +100,7 @@ pub async fn connect_mcp_servers(
             }
 
             let Ok(parsed_url) = Url::parse(server_url) else {
-                let masked_url = redacted_url(server_url);
+                let masked_url = redact_server_url(server_url);
                 warn!(
                     label = %redact_skip_label(&input.label, server_url, &masked_url),
                     "Ignoring malformed MCP server_url: {}",
@@ -163,10 +163,12 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
+                    let masked_key = redact_server_url(&server_key);
+                    let shown_label = redact_skip_label(&input.label, &server_key, &masked_key);
                     warn!(
                         "Failed to connect MCP server {}: {}",
-                        redacted_url(&server_key),
-                        format_connect_error(&err, &input.label)
+                        masked_key,
+                        format_connect_error(&err, &input.label, &shown_label)
                     );
                 }
             }
@@ -203,6 +205,13 @@ fn redact_label(label: &str) -> Cow<'_, str> {
     }
 }
 
+fn redact_server_url(url: &str) -> Cow<'_, str> {
+    match redacted_url(url) {
+        Cow::Borrowed(masked) => redact_http_urls_in_text(masked),
+        Cow::Owned(masked) => Cow::Owned(redact_http_urls_in_text(&masked).into_owned()),
+    }
+}
+
 fn redact_skip_label<'a>(label: &'a str, server_url: &str, masked_url: &'a str) -> Cow<'a, str> {
     let trimmed_url = trim_label(server_url);
     if label == server_url || (!trimmed_url.is_empty() && trim_label(label) == trimmed_url) {
@@ -212,7 +221,7 @@ fn redact_skip_label<'a>(label: &'a str, server_url: &str, masked_url: &'a str) 
     }
 }
 
-fn format_connect_error(err: &McpError, label: &str) -> String {
+fn format_connect_error(err: &McpError, label: &str, shown_label: &str) -> String {
     const HTTP_STATUS: &str = "unexpected server response: ";
     const JSON_RPC: &str = "JSON-RPC error: ";
     const MARKERS: [&str; 11] = [
@@ -277,7 +286,7 @@ fn format_connect_error(err: &McpError, label: &str) -> String {
         {
             return format!(
                 "Transport error: server '{}':{}",
-                redact_label(label),
+                shown_label,
                 redact_urls_in_text(rest)
             );
         }
