@@ -969,7 +969,15 @@ class TestParseRouterArgs:
 
         defaults = parse_router_args([])
         assert defaults.worker_overload_shed is False
-        assert defaults.zmq_startup_timeout_secs == 3600
+        assert defaults.zmq_startup_timeout_secs is None
+        assert (
+            parse_router_args(["--zmq-startup-timeout-secs", "3600"]).zmq_startup_timeout_secs
+            == 3600
+        )
+        assert (
+            _prefixed(["--router-zmq-startup-timeout-secs", "3600"]).zmq_startup_timeout_secs
+            == 3600
+        )
         assert defaults.worker_stall_secs == 2
         assert defaults.worker_wedge_secs == 3
         assert defaults.worker_stale_secs == 15

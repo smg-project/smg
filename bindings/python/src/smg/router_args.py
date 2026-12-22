@@ -858,7 +858,7 @@ class RouterArgs:
     zmq_engine_count: int | None = dataclasses.field(default=None, repr=False)
     # Seconds any one stage of a ZMQ engine's startup handshake may stay silent;
     # it alone covers the engine's init between its HELLO and its READY
-    zmq_startup_timeout_secs: int = 3600
+    zmq_startup_timeout_secs: int | None = None
 
     @staticmethod
     def add_cli_args(

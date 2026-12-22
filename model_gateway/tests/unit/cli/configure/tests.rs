@@ -246,6 +246,129 @@ fn a_controllers_address_refuses_zmq_flags_and_urls() {
     assert_eq!(in_process.zmq_startup_timeout_secs, 600);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_default_zmq_startup_timeout_is_refused_beside_controller_address() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let omitted = router_config(&line(&under)).expect("omitted ZMQ timeout passes");
+    assert_eq!(omitted.zmq_startup_timeout_secs, 3600);
+
+    let explicit = router_config(&line(
+        &[&under[..], &["--zmq-startup-timeout-secs", "3600"]].concat(),
+    ))
+    .expect_err("explicit 3600 beside controller address must be refused");
+    assert!(
+        explicit.contains("grand_central_address")
+            && explicit.contains("ZMQ")
+            && explicit.contains("--zmq-startup-timeout-secs"),
+        "{explicit}"
+    );
+
+    let off = router_config(&line(&[
+        "--grand-central-address",
+        "controller:30100",
+        "--zmq-startup-timeout-secs",
+        "3600",
+    ]))
+    .expect_err("controller without --grand-central on still reports the switch");
+    assert!(
+        off.contains("grand_central_address") && off.contains("--grand-central on"),
+        "{off}"
+    );
+
+    let in_process = router_config(&line(&[
+        "--grand-central",
+        "on",
+        "--worker-urls",
+        "ipc:///tmp/smg-zmq/engine.ipc",
+        "--zmq-startup-timeout-secs",
+        "3600",
+    ]))
+    .expect("in-process Grand Central accepts explicit 3600");
+    assert_eq!(in_process.zmq_startup_timeout_secs, 3600);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn controller_address_refuses_worker_urls_discarded_by_routing_mode() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    for flags in [
+        &[
+            "--pd-disaggregation",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--epd-disaggregation",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--epd-disaggregation",
+            "--backend",
+            "sglang",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--pd-disaggregation",
+            "--prefill",
+            "http://prefill:8000",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &["--prefill", "ipc:///tmp/smg-zmq/prefill.ipc"][..],
+        &["--encode", "tcp://127.0.0.1:5555"][..],
+        &["--decode", "ipc:///tmp/smg-zmq/decode.ipc"][..],
+    ] {
+        let refused = router_config(&line(&[&under[..], flags].concat()))
+            .expect_err("discarded ZMQ worker URL beside controller address must be refused");
+        assert!(
+            refused.contains("grand_central_address")
+                && refused.contains("ZMQ")
+                && refused.contains("ipc:// or tcp:// worker URL"),
+            "{flags:?}: {refused}"
+        );
+    }
+
+    let http_discarded = router_config(&line(
+        &[
+            &under[..],
+            &["--pd-disaggregation", "--worker-urls", "http://worker:8000"],
+        ]
+        .concat(),
+    ))
+    .expect_err("discarded HTTP worker URL beside controller address must be refused");
+    assert!(
+        http_discarded.contains("grand_central_address")
+            && http_discarded.contains("--worker-urls")
+            && !http_discarded.contains("ZMQ"),
+        "{http_discarded}"
+    );
+}
+
 #[test]
 fn the_controller_answer_wait_reaches_both_configurations() {
     let flag = "--grand-central-answer-wait-ms";

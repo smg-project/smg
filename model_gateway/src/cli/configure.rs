@@ -985,32 +985,7 @@ impl CliArgs {
     /// In the order the flags list them (encode, prefill, decode for the disaggregated modes): the
     /// first url that declares a wire protocol decides the connection mode.
     fn startup_worker_urls(mode: &RoutingMode) -> Vec<String> {
-        match mode {
-            RoutingMode::Regular { worker_urls }
-            | RoutingMode::OpenAI { worker_urls }
-            | RoutingMode::Anthropic { worker_urls }
-            | RoutingMode::Gemini { worker_urls } => worker_urls.clone(),
-            RoutingMode::PrefillDecode {
-                prefill_urls,
-                decode_urls,
-                ..
-            } => prefill_urls
-                .iter()
-                .map(|(url, _)| url.clone())
-                .chain(decode_urls.iter().cloned())
-                .collect(),
-            RoutingMode::EncodePrefillDecode {
-                encode_urls,
-                prefill_urls,
-                decode_urls,
-                ..
-            } => encode_urls
-                .iter()
-                .chain(prefill_urls.iter())
-                .map(|(url, _)| url.clone())
-                .chain(decode_urls.iter().cloned())
-                .collect(),
-        }
+        mode.urls().map(str::to_owned).collect()
     }
 
     /// Over ZMQ the EngineCore handshake carries no engine identity, so the runtime cannot be
@@ -1147,6 +1122,18 @@ impl CliArgs {
         self.validate_flag_formats()?;
         self.warn_ignored_companions(&prefill_urls, &encode_urls);
 
+        let supplied_worker_urls = if self.routing.grand_central_address.is_some() {
+            self.routing
+                .worker_urls
+                .iter()
+                .chain(encode_urls.iter().map(|(url, _)| url))
+                .chain(prefill_urls.iter().map(|(url, _)| url))
+                .chain(self.workers.decode.iter())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mode = self.routing_mode(prefill_urls, encode_urls);
         let routing = self.routing_part(mode)?;
         let metrics = Some(MetricsConfig {
@@ -1186,7 +1173,8 @@ impl CliArgs {
             .prefill_engine_count(self.routing.prefill_engine_count)
             .decode_engine_count(self.routing.decode_engine_count)
             .encode_engine_count(self.routing.encode_engine_count)
-            .zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
+            .maybe_zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
+            .supplied_worker_urls(supplied_worker_urls)
             .host(&self.routing.host)
             .port(self.routing.port)
             .pd_readiness(self.pd_readiness_config())

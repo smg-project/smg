@@ -1305,6 +1305,35 @@ impl RoutingMode {
         }
     }
 
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        let (first, second, third) = match self {
+            RoutingMode::Regular { worker_urls }
+            | RoutingMode::OpenAI { worker_urls }
+            | RoutingMode::Anthropic { worker_urls }
+            | RoutingMode::Gemini { worker_urls } => (&[][..], &[][..], worker_urls.as_slice()),
+            RoutingMode::PrefillDecode {
+                prefill_urls,
+                decode_urls,
+                ..
+            } => (&[][..], prefill_urls.as_slice(), decode_urls.as_slice()),
+            RoutingMode::EncodePrefillDecode {
+                encode_urls,
+                prefill_urls,
+                decode_urls,
+                ..
+            } => (
+                encode_urls.as_slice(),
+                prefill_urls.as_slice(),
+                decode_urls.as_slice(),
+            ),
+        };
+        first
+            .iter()
+            .chain(second)
+            .map(|(url, _)| url.as_str())
+            .chain(third.iter().map(String::as_str))
+    }
+
     /// Get the effective prefill policy for PD mode
     /// Falls back to the main policy if no specific prefill policy is set
     pub fn get_prefill_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {

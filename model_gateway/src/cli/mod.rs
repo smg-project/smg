@@ -33,7 +33,6 @@ use crate::{
         DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
         DEFAULT_HEALTH_CHECK_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
         DEFAULT_HEALTH_FAILURE_THRESHOLD, DEFAULT_HEALTH_SUCCESS_THRESHOLD,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -363,10 +362,10 @@ struct RoutingArgs {
     /// engine and sees nothing from it beside the wire, so this alone must
     /// cover the engine's whole init between its HELLO and its READY (weights,
     /// KV-cache profiling, graph capture). An engine says HELLO once and READY
-    /// once: a bound shorter than its init strands it, so err generously.
-    /// --worker-startup-timeout-secs bounds registration. Refused beside --grand-central-address.
-    #[arg(long, default_value_t = DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS, help_heading = "Worker Configuration")]
-    zmq_startup_timeout_secs: u64,
+    /// once: a shorter bound strands it, so err generously. --worker-startup-timeout-secs bounds
+    /// registration, not this. Defaults to 3600; refused beside --grand-central-address.
+    #[arg(long, help_heading = "Worker Configuration")]
+    zmq_startup_timeout_secs: Option<u64>,
 
     /// Speak HTTP/2 to workers via prior knowledge (h2c on cleartext) on all
     /// engine-directed connections — request dispatch and health/probe traffic

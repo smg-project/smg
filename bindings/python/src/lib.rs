@@ -778,7 +778,7 @@ struct Router {
     zmq_engine_count: Option<usize>,
     /// Seconds any one stage of a ZMQ engine's startup handshake may stay
     /// silent; it alone covers the engine's init between HELLO and READY.
-    zmq_startup_timeout_secs: u64,
+    zmq_startup_timeout_secs: Option<u64>,
     // Derived from the URL lists; not a parameter.
     connection_mode: ConnectionMode,
 }
@@ -1467,6 +1467,17 @@ impl Router {
         };
 
         let grand_central = self.parse_grand_central()?;
+        let supplied_worker_urls = if self.grand_central_address.is_some() {
+            self.worker_urls
+                .iter()
+                .chain(self.encode_urls.iter().flatten().map(|(url, _)| url))
+                .chain(self.prefill_urls.iter().flatten().map(|(url, _)| url))
+                .chain(self.decode_urls.iter().flatten())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         routing
             .host(&self.host)
@@ -1481,7 +1492,8 @@ impl Router {
             .prefill_engine_count(self.prefill_engine_count)
             .decode_engine_count(self.decode_engine_count)
             .encode_engine_count(self.encode_engine_count)
-            .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
+            .maybe_zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
+            .supplied_worker_urls(supplied_worker_urls)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
             .grpc_request_timeout_secs(self.grpc_request_timeout_secs)
@@ -1907,7 +1919,7 @@ impl Router {
         worker_warmup_thin_ratio = 0.5,
         worker_wedge_secs = 3,
         zmq_engine_count = None,
-        zmq_startup_timeout_secs = 3600,
+        zmq_startup_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     /// Store launcher settings; configuration validation runs before the server starts.
@@ -2162,7 +2174,7 @@ impl Router {
         worker_warmup_thin_ratio: f32,
         worker_wedge_secs: u64,
         zmq_engine_count: Option<usize>,
-        zmq_startup_timeout_secs: u64,
+        zmq_startup_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         if service_discovery && discovery.is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(

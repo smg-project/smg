@@ -460,6 +460,30 @@ mod followed_here {
         ConfigValidator::validate(&config)
             .expect("in-process Grand Central accepts ZMQ worker configuration");
     }
+
+    #[test]
+    fn builder_refuses_explicit_default_zmq_startup_timeout_beside_controller() {
+        let omitted = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(ADDRESS))
+            .build()
+            .expect("omitted zmq_startup_timeout_secs passes");
+        assert_eq!(omitted.zmq_startup_timeout_secs, 3600);
+
+        let explicit = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(ADDRESS))
+            .zmq_startup_timeout_secs(3600)
+            .build()
+            .expect_err("explicit 3600 beside controller address must be refused")
+            .to_string();
+        assert!(
+            explicit.contains("grand_central_address")
+                && explicit.contains("ZMQ")
+                && explicit.contains("--zmq-startup-timeout-secs"),
+            "{explicit}"
+        );
+    }
 }
 
 #[test]

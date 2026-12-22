@@ -356,37 +356,20 @@ pub fn available_cpus() -> usize {
 }
 
 fn has_zmq_worker_url(mode: &RoutingMode) -> bool {
-    let is_zmq = |url: &str| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq);
-    match mode {
-        RoutingMode::Regular { worker_urls }
-        | RoutingMode::OpenAI { worker_urls }
-        | RoutingMode::Anthropic { worker_urls }
-        | RoutingMode::Gemini { worker_urls } => worker_urls.iter().any(|url| is_zmq(url)),
-        RoutingMode::PrefillDecode {
-            prefill_urls,
-            decode_urls,
-            ..
-        } => {
-            prefill_urls.iter().any(|(url, _)| is_zmq(url))
-                || decode_urls.iter().any(|url| is_zmq(url))
-        }
-        RoutingMode::EncodePrefillDecode {
-            encode_urls,
-            prefill_urls,
-            decode_urls,
-            ..
-        } => {
-            encode_urls
-                .iter()
-                .chain(prefill_urls)
-                .any(|(url, _)| is_zmq(url))
-                || decode_urls.iter().any(|url| is_zmq(url))
-        }
-    }
+    mode.urls()
+        .any(|url| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq))
 }
 
-fn zmq_config_setting(config: &RouterConfig) -> Option<&'static str> {
-    if has_zmq_worker_url(&config.mode) {
+fn zmq_config_setting(
+    config: &RouterConfig,
+    supplied_worker_urls: &[String],
+    explicit_zmq_startup_timeout: bool,
+) -> Option<&'static str> {
+    if has_zmq_worker_url(&config.mode)
+        || supplied_worker_urls
+            .iter()
+            .any(|url| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq))
+    {
         Some("ipc:// or tcp:// worker URL")
     } else if config.connection_mode == ConnectionMode::Zmq {
         Some("connection_mode = zmq")
@@ -394,7 +377,9 @@ fn zmq_config_setting(config: &RouterConfig) -> Option<&'static str> {
         Some("--zmq-engine-count")
     } else if config.decode_zmq_engine_count.is_some() {
         Some("--decode-zmq-engine-count")
-    } else if config.zmq_startup_timeout_secs != DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS {
+    } else if explicit_zmq_startup_timeout
+        || config.zmq_startup_timeout_secs != DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS
+    {
         Some("--zmq-startup-timeout-secs")
     } else {
         None
@@ -459,19 +444,44 @@ impl ConfigValidator {
     /// Run these checks first in [`Self::validate`] and alone for `--print-policy-spec` on
     /// a routing-only configuration. They read no files. Startup checks the Consul address
     /// and environment when it resolves discovery settings.
+    #[cfg(test)]
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_routing_with_inputs(config, &[], false)
+    }
+
+    pub(crate) fn validate_routing_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         Self::validate_routing_shapes(config)?;
         Self::validate_overload_thresholds(config)?;
         Self::validate_tenant_resolution(config)?;
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;
         }
-        Self::validate_compatibility(config)
+        Self::validate_compatibility_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )
     }
 
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_with_inputs(config, &[], false)
+    }
+
+    pub(crate) fn validate_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         // Refuses an unloaded spec path before validate_scheduler_beside_a_waiting_pair reads it.
-        Self::validate_routing(config)?;
+        Self::validate_routing_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )?;
         Self::validate_server_settings(config)?;
         Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
@@ -1930,6 +1940,14 @@ impl ConfigValidator {
     }
 
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_grand_central_address_with_inputs(config, &[], false)
+    }
+
+    fn validate_grand_central_address_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         if !bounds::CONTROLLER_ANSWER_WAIT_MS.contains(&config.grand_central_answer_wait_ms) {
             return Err(ConfigError::invalid_value(
                 "grand_central_answer_wait_ms",
@@ -1993,7 +2011,9 @@ impl ConfigValidator {
                 return refuse(&format!("the address is {shape}"));
             }
         }
-        if let Some(setting) = zmq_config_setting(config) {
+        if let Some(setting) =
+            zmq_config_setting(config, supplied_worker_urls, explicit_zmq_startup_timeout)
+        {
             return refuse(&format!(
                 "a controller does not serve host-local ZMQ workers ({setting}): \
                  remove --grand-central-address to run ZMQ workers on a standalone gateway \
@@ -2001,7 +2021,7 @@ impl ConfigValidator {
                  workers at the controller"
             ));
         }
-        if config.mode.worker_count() != 0 {
+        if config.mode.worker_count() != 0 || !supplied_worker_urls.is_empty() {
             return refuse(
                 "the controller supplies the workers: remove --worker-urls, --encode, --prefill and --decode",
             );
@@ -2053,9 +2073,22 @@ impl ConfigValidator {
         })
     }
 
+    #[cfg(test)]
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_compatibility_with_inputs(config, &[], false)
+    }
+
+    fn validate_compatibility_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
-        Self::validate_grand_central_address(config)?;
+        Self::validate_grand_central_address_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )?;
 
         let has_service_discovery = config.discovery.is_some();
         let invalid_decode_policy = match &config.mode {

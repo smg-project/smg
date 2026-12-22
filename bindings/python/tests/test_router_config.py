@@ -972,3 +972,69 @@ class TestTheRouterRefusesWhatTheCliRefuses:
         )
         with pytest.raises(ValueError, match=re.escape(refusal)):
             self.router(encode_policy=PolicyType.CacheAware, port=0).start()
+
+
+class TestGrandCentralAddressZmqRefusal:
+    """Explicit ZMQ flags (including the default 3600 timeout) and worker URLs
+    supplied beside a controller address are refused before routing-mode filtering."""
+
+    def test_explicit_default_zmq_startup_timeout_is_refused_while_omission_passes(self):
+        from smg.router import Router
+
+        with pytest.raises(ValueError, match="--zmq-startup-timeout-secs"):
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    zmq_startup_timeout_secs=3600,
+                    port=0,
+                )
+            ).start()
+
+        with pytest.raises(ValueError, match=re.escape("Invalid value for field 'port'")) as info:
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    port=0,
+                )
+            ).start()
+        assert "grand_central_address" not in str(info.value)
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"pd_disaggregation": True, "worker_urls": ["ipc:///tmp/engine.ipc"]},
+            {"epd_disaggregation": True, "worker_urls": ["ipc:///tmp/engine.ipc"]},
+            {"prefill_urls": [("ipc:///tmp/prefill.ipc", None)]},
+            {"encode_urls": [("tcp://127.0.0.1:5555", None)]},
+            {"decode_urls": ["ipc:///tmp/decode.ipc"]},
+        ],
+    )
+    def test_discarded_zmq_worker_urls_are_refused_under_controller_address(self, extra):
+        from smg.router import Router
+
+        with pytest.raises(ValueError, match=re.escape("ipc:// or tcp:// worker URL")):
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    port=0,
+                    **extra,
+                )
+            ).start()
+
+    def test_discarded_http_worker_url_is_refused_under_controller_address(self):
+        from smg.router import Router
+
+        with pytest.raises(ValueError, match="--worker-urls") as info:
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    pd_disaggregation=True,
+                    worker_urls=["http://worker:8000"],
+                    port=0,
+                )
+            ).start()
+        assert "ZMQ" not in str(info.value)

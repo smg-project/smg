@@ -516,20 +516,27 @@ class Router:
         for field in _DISCOVERY_FIELDS:
             del args_dict[field]
         args_dict.update(_discovery_arguments(args))
-        if args.pd_disaggregation or args.epd_disaggregation:
+        keep_for_controller = args.grand_central_address is not None
+        if not keep_for_controller and (args.pd_disaggregation or args.epd_disaggregation):
             args_dict["worker_urls"] = []
         args_dict["policy"] = policy_from_str(args_dict["policy"])
         args_dict["encode_urls"] = (
-            args_dict["encode_urls"] if args_dict["epd_disaggregation"] else None
+            args_dict["encode_urls"]
+            if args_dict["epd_disaggregation"] or (keep_for_controller and args_dict["encode_urls"])
+            else None
         )
         args_dict["prefill_urls"] = (
             args_dict["prefill_urls"]
-            if args_dict["pd_disaggregation"] or args_dict["epd_disaggregation"]
+            if args_dict["pd_disaggregation"]
+            or args_dict["epd_disaggregation"]
+            or (keep_for_controller and args_dict["prefill_urls"])
             else None
         )
         args_dict["decode_urls"] = (
             args_dict["decode_urls"]
-            if args_dict["pd_disaggregation"] or args_dict["epd_disaggregation"]
+            if args_dict["pd_disaggregation"]
+            or args_dict["epd_disaggregation"]
+            or (keep_for_controller and args_dict["decode_urls"])
             else None
         )
         args_dict["encode_policy"] = policy_from_str(args_dict["encode_policy"])
