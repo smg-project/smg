@@ -65,6 +65,7 @@ pub struct Engine {
     json_answer: bool,
     past_the_end: bool,
     passed_the_stop: bool,
+    stop_tail: String,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
     /// ([`Format::handed_calls`]), made at its first text under `json_answer` alone.
@@ -403,6 +404,7 @@ impl Engine {
             json_answer: false,
             past_the_end: false,
             passed_the_stop: false,
+            stop_tail: String::new(),
             quoted: Quoted::default(),
             handed: None,
         };
@@ -428,7 +430,8 @@ impl Engine {
         self
     }
 
-    /// Emits framing-state text as content instead of dropping it when `ignore_eos` runs past end-of-turn.
+    /// Framing text after a stop token of the table ([`Format::stop_tokens`]) is content, not
+    /// dropped: the output runs on past the model's stop (`ignore_eos`).
     #[must_use]
     pub fn past_the_end(mut self) -> Self {
         self.past_the_end = true;
@@ -767,6 +770,21 @@ impl Engine {
             self.end_stay(out);
             if self.passed_the_stop {
                 out.push_content(self.tokens.text(text));
+            } else if self.past_the_end {
+                if let Some(end) = self.scan_extra_stop(&text) {
+                    out.push(Event::Dropped {
+                        text: self.tokens.text(part(&text, 0..end)),
+                        why: DropReason::Wrapper,
+                    });
+                    if end < text.len() {
+                        out.push_content(self.tokens.text(part(&text, end..text.len())));
+                    }
+                } else {
+                    out.push(Event::Dropped {
+                        text: self.tokens.text(text),
+                        why: DropReason::Wrapper,
+                    });
+                }
             } else {
                 out.push(Event::Dropped {
                     text: self.tokens.text(text),
@@ -774,6 +792,9 @@ impl Engine {
                 });
             }
             return;
+        }
+        if self.past_the_end && !self.passed_the_stop && !self.quoted() {
+            let _ = self.scan_extra_stop(&text);
         }
         match self.emits() {
             Emits::Content | Emits::Reasoning if self.format.is_trimmed(self.state) => {
@@ -1186,9 +1207,16 @@ impl Engine {
             });
             return;
         }
-        if self.past_the_end && self.format.is_stop_token(self.format.terminal_text(index)) {
+        let is_stop =
+            self.past_the_end && self.format.is_stop_token(self.format.terminal_text(index));
+        self.terminal_step(index, out);
+        if is_stop {
             self.passed_the_stop = true;
+            self.stop_tail.clear();
         }
+    }
+
+    fn terminal_step(&mut self, index: usize, out: &mut Events) {
         let Some(next) = self
             .format
             .next_after_text(self.state, index, self.stay.begun)
@@ -1232,6 +1260,70 @@ impl Engine {
             return;
         }
         self.take_row(index, next, None, out);
+    }
+
+    fn scan_extra_stop(&mut self, text: &str) -> Option<usize> {
+        let stops = self.format.extra_stop_tokens();
+        if stops.is_empty() || text.is_empty() {
+            return None;
+        }
+        let max_len = stops.iter().map(String::len).max().unwrap_or(0);
+        let tail_len = self.stop_tail.len();
+        let mut earliest: Option<usize> = None;
+
+        if tail_len > 0 {
+            let mut prefix_end = text.len().min(max_len.saturating_sub(1));
+            while prefix_end < text.len() && !text.is_char_boundary(prefix_end) {
+                prefix_end += 1;
+            }
+            let mut combined = String::with_capacity(tail_len + prefix_end);
+            combined.push_str(&self.stop_tail);
+            combined.push_str(&text[..prefix_end]);
+            for stop in stops {
+                if let Some(pos) = combined.find(stop.as_str()) {
+                    let end = pos + stop.len();
+                    if end > tail_len {
+                        let in_text = end - tail_len;
+                        earliest = Some(earliest.map_or(in_text, |cur| cur.min(in_text)));
+                    }
+                }
+            }
+        }
+
+        for stop in stops {
+            if let Some(pos) = text.find(stop.as_str()) {
+                let end = pos + stop.len();
+                earliest = Some(earliest.map_or(end, |cur| cur.min(end)));
+            }
+        }
+
+        if let Some(end) = earliest {
+            self.passed_the_stop = true;
+            self.stop_tail.clear();
+            return Some(end);
+        }
+
+        let keep = max_len.saturating_sub(1);
+        if keep > 0 {
+            if text.len() >= keep {
+                let mut start = text.len() - keep;
+                while start < text.len() && !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                self.stop_tail.clear();
+                self.stop_tail.push_str(&text[start..]);
+            } else {
+                self.stop_tail.push_str(text);
+                if self.stop_tail.len() > keep {
+                    let mut start = self.stop_tail.len() - keep;
+                    while start < self.stop_tail.len() && !self.stop_tail.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    self.stop_tail.drain(..start);
+                }
+            }
+        }
+        None
     }
 
     #[inline(never)]
@@ -1285,6 +1377,7 @@ impl Engine {
                 });
             }
         }
+        self.stop_tail.clear();
         self.enter_with(next, call, out);
         if shown && !self.format.is_trimmed(next) {
             self.stay.begun = true;

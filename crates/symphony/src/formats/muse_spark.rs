@@ -829,5 +829,48 @@ mod tests {
             content(&kept),
             "Sunny.<|start|>user<|message|>Follow-up<|eot|> trailing"
         );
+
+        let tool_turn = concat!(
+            " to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Paris</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let tool_only = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &[tool_turn],
+            EngineFinish::Length,
+        );
+        assert_eq!(
+            calls(&tool_only),
+            vec![("get_weather".to_string(), value!({"city": "Paris"}))]
+        );
+        assert_eq!(content(&tool_only), "");
+
+        let tool_continued = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &[tool_turn, "trailing"],
+            EngineFinish::Length,
+        );
+        assert_eq!(
+            calls(&tool_continued),
+            vec![("get_weather".to_string(), value!({"city": "Paris"}))]
+        );
+        assert_eq!(content(&tool_continued), "trailing");
+
+        for end_of_text in [
+            vec![" to=user<|message|>Sunny.<|eom|><|end_of_text|>tail"],
+            vec![" to=user<|message|>Sunny.<|eom|><|end_of_", "text|>tail"],
+        ] {
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared()).past_the_end(),
+                PROMPT,
+                &end_of_text,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), "Sunny.tail", "{end_of_text:?}");
+        }
     }
 }

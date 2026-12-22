@@ -299,6 +299,7 @@ pub struct Format {
     unopened: Option<Unopened>,
     structural_tokens: Vec<String>,
     stop_tokens: Vec<String>,
+    extra_stop_tokens: Vec<String>,
     engine_stops: Vec<(String, u32)>,
     values: Values,
     thinks_first: bool,
@@ -396,6 +397,7 @@ impl Format {
             unopened: None,
             structural_tokens: Vec::new(),
             stop_tokens: Vec::new(),
+            extra_stop_tokens: Vec::new(),
             engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
@@ -583,7 +585,8 @@ impl Format {
     }
 
     /// Marks `state`, a content or wrapper state, as text the template discards: every byte of it,
-    /// held bytes included, is `Dropped { Wrapper }` at every finish.
+    /// held bytes included, is `Dropped { Wrapper }` at every finish, except after a stop token
+    /// under [`Engine::past_the_end`](crate::Engine::past_the_end).
     #[must_use]
     pub fn framing(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -615,17 +618,22 @@ impl Format {
         self
     }
 
-    /// The texts among `stops` (the model's end-of-sequence and stop tokens) that are terminals of
-    /// the table, each kept once in the order given; other texts are not kept. The terminals must
-    /// already be in the table. Parsing does not change, since the stop decoder hides these
-    /// tokens; [`Self::is_stop_token`] tells a constraint derived from the table which closing
-    /// terminals the model's stop writes.
+    /// Records the model's end-of-sequence and stop tokens in the order given: terminal stops
+    /// feed [`Self::is_stop_token`] for grammar constraints, and all declared stops mark the
+    /// end-of-turn boundary when [`Engine::past_the_end`](crate::Engine::past_the_end) is enabled.
     #[must_use]
     pub fn stop_tokens<'t>(mut self, stops: impl IntoIterator<Item = &'t str>) -> Self {
         for stop in stops {
+            if stop.is_empty() {
+                continue;
+            }
             let terminal = self.terminals.iter().any(|terminal| terminal.text == stop);
-            if terminal && !self.stop_tokens.iter().any(|known| known == stop) {
-                self.stop_tokens.push(stop.to_string());
+            if terminal {
+                if !self.stop_tokens.iter().any(|known| known == stop) {
+                    self.stop_tokens.push(stop.to_string());
+                }
+            } else if !self.extra_stop_tokens.iter().any(|known| known == stop) {
+                self.extra_stop_tokens.push(stop.to_string());
             }
         }
         self
@@ -639,6 +647,10 @@ impl Format {
 
     pub(crate) fn stop_token_texts(&self) -> &[String] {
         &self.stop_tokens
+    }
+
+    pub(crate) fn extra_stop_tokens(&self) -> &[String] {
+        &self.extra_stop_tokens
     }
 
     #[must_use]
