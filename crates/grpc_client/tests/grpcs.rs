@@ -950,9 +950,13 @@ where
     tokio::select! {
         biased;
         ready = tokio::time::timeout(connect_timeout, ping_seen) => {
-            ready
+            if ready
                 .expect("peer timed out waiting for HTTP/2 ping")
-                .expect("peer task exited before receiving HTTP/2 ping");
+                .is_err()
+            {
+                let output = tokio::time::timeout(connect_timeout, &mut *dial).await;
+                panic!("peer failed before reading the client's PING; dial: {output:?}");
+            }
             tokio::time::pause();
             tokio::time::advance(connect_timeout + Duration::from_secs(1)).await;
             let output = tokio::time::timeout(Duration::from_secs(1), dial)
@@ -1025,8 +1029,8 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
     let url = format!("grpcs://{addr}");
     let ping_timeout = Duration::from_secs(5);
     assert!(
-        ping_timeout < DEFAULT_CONNECT_TIMEOUT,
-        "test timeout must stay below DEFAULT_CONNECT_TIMEOUT so hardcoded defaults fail"
+        ping_timeout + Duration::from_secs(2) < DEFAULT_CONNECT_TIMEOUT,
+        "ping_timeout + 2s must stay below DEFAULT_CONNECT_TIMEOUT so hardcoded defaults fail"
     );
     let ch = connect_channel_with_tls(
         &url,
