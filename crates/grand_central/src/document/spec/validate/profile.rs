@@ -937,8 +937,7 @@ pub(super) fn check_profile(
         sent.touched = false;
         let filter = match filtered(entry, name, &at, index, from, settings, &mut sent)? {
             Filtered::Built(filter) => {
-                sizes_sends |=
-                    filter.sizes_leases() || (sent.touched && filter.needs().prompt_size);
+                sizes_sends |= sent.touched && filter.needs().prompt_size;
                 filter
             }
             Filtered::Typed(stage) => {

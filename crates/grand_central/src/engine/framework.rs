@@ -146,6 +146,11 @@ pub trait Filter: Any + Send + Sync + Debug {
         false
     }
 
+    #[doc(hidden)]
+    fn sizes_leases_when(&self, _forwarded: &dyn Fn(usize) -> bool) -> bool {
+        self.sizes_leases()
+    }
+
     /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
         None
@@ -418,6 +423,9 @@ pub trait Scorer: Lifecycle + Debug {
     fn sizes_leases(&self) -> bool {
         self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
     }
+
+    #[doc(hidden)]
+    fn forwarded_lease_plugins(&self, _visit: &mut dyn FnMut(usize)) {}
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -603,6 +611,9 @@ pub trait Picker: Lifecycle + Debug {
     fn sizes_leases(&self) -> bool {
         self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
     }
+
+    #[doc(hidden)]
+    fn forwarded_lease_plugins(&self, _visit: &mut dyn FnMut(usize)) {}
 
     /// As [`Scorer::reads_request`], for a picker: whether it reads a fact of the request it picks
     /// for beside the request's seed and the decision's instant.

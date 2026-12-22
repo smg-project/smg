@@ -87,9 +87,30 @@ impl Engine {
         generation: u64,
         needs: Needs,
     ) -> Self {
+        let mut forwarded = Vec::new();
+        for profile in &build.profiles {
+            for weighted in &profile.scorers {
+                weighted
+                    .scorer
+                    .forwarded_lease_plugins(&mut |id| forwarded.push(id));
+            }
+            profile
+                .picker
+                .forwarded_lease_plugins(&mut |id| forwarded.push(id));
+        }
+        let has = |id: usize| forwarded.contains(&id);
+        let mut profile_sizes_sends = build.profile_sizes_sends;
+        for (profile, sizes) in build.profiles.iter().zip(&mut profile_sizes_sends) {
+            if !*sizes {
+                *sizes = profile
+                    .filters
+                    .iter()
+                    .any(|filter| filter.sizes_leases_when(&has));
+            }
+        }
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
         engine.sent_credits = build.sent_credits;
-        engine.profile_sizes_sends = build.profile_sizes_sends.into_boxed_slice();
+        engine.profile_sizes_sends = profile_sizes_sends.into_boxed_slice();
         engine.count_sends();
         engine.made_by_a_catalog();
         engine.leave_unasked(&build.sent_of);

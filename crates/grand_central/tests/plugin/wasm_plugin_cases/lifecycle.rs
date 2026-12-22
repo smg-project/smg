@@ -896,3 +896,70 @@ fn wasm_plugin_dispatched_only_sizes_prefill_sends() {
         );
     }
 }
+
+#[test]
+fn wasm_direct_filter_only_does_not_size_prefill_sends() {
+    use smg_grand_central::{
+        document::PolicySpec, engine::Filter, plugins::wasm::WasmFilter, stages::StageRegistry,
+    };
+
+    let runtime = runtime();
+    let mut cfg = spec("adapter", guest::record_guest(), mode::KEEP_EVEN);
+    cfg.needs.prompt_size = true;
+    cfg.observes = EventSet::of([EventKind::Issued]);
+    let plugin = loaded(&runtime, cfg);
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        let mut stages = StageRegistry::builtin();
+        stages
+            .filter("adapter", {
+                let plugin = Arc::clone(&plugin);
+                move || -> Box<dyn Filter> { Box::new(WasmFilter::new(plugin.bind(), None)) }
+            })
+            .expect("a free name");
+        let filter_only = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","adapter"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"pick":"round-robin"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&filter_only).expect("valid policy spec");
+        assert!(
+            !doc.validate_in(&stages, &[])
+                .expect("spec validates")
+                .sizes_prefill_sends(),
+            "direct WasmFilter alone must not size prefill sends ({prefill}, {decode})"
+        );
+
+        let mut stages = StageRegistry::builtin();
+        stages.plugin(&plugin).expect("a free name");
+        let with_scorer = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plugins":{{"adapter":{{}}}},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","adapter"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"score":["adapter"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&with_scorer).expect("valid policy spec");
+        assert!(
+            doc.validate_in(&stages, &[])
+                .expect("spec validates")
+                .sizes_prefill_sends(),
+            "WasmFilter paired with WasmScorer on same plugin must size prefill sends ({prefill}, {decode})"
+        );
+    }
+}

@@ -51,6 +51,9 @@ pub trait BoundPlugin: DecisionScope + 'static {
     fn sizes_leases(&self) -> bool {
         self.needs().prompt_size && self.observes().intersects(EventSet::LEASE)
     }
+    fn plugin_id(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
     /// `true` for the first scorer or picker made through one binder, so an event reaches the
     /// plugin once at most through them.
     fn take_observer(&self) -> bool;
@@ -282,11 +285,17 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
     }
 
     fn sizes_leases(&self) -> bool {
-        self.bound.sizes_leases()
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.sizes_leases())
+    }
+
+    fn sizes_leases_when(&self, forwarded: &dyn Fn(usize) -> bool) -> bool {
+        (self.bound.sizes_leases() && forwarded(self.bound.plugin_id()))
             || self
                 .fallback
                 .as_ref()
-                .is_some_and(|fallback| fallback.sizes_leases())
+                .is_some_and(|fallback| fallback.sizes_leases_when(forwarded))
     }
 
     fn retain(
@@ -375,6 +384,15 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
                 .fallback
                 .as_ref()
                 .is_some_and(|fallback| fallback.sizes_leases())
+    }
+
+    fn forwarded_lease_plugins(&self, visit: &mut dyn FnMut(usize)) {
+        if self.forwards.observes.intersects(EventSet::LEASE) {
+            visit(self.bound.plugin_id());
+        }
+        if let Some(fallback) = &self.fallback {
+            fallback.forwarded_lease_plugins(visit);
+        }
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -491,6 +509,15 @@ impl<B: BoundPlugin> Picker for PluginPicker<B> {
                 .fallback
                 .as_ref()
                 .is_some_and(|fallback| fallback.sizes_leases())
+    }
+
+    fn forwarded_lease_plugins(&self, visit: &mut dyn FnMut(usize)) {
+        if self.forwards.observes.intersects(EventSet::LEASE) {
+            visit(self.bound.plugin_id());
+        }
+        if let Some(fallback) = &self.fallback {
+            fallback.forwarded_lease_plugins(visit);
+        }
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {

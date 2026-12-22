@@ -970,6 +970,10 @@ impl BoundPlugin for PluginBinding {
         self.needs().prompt_size && self.observes().contains(EventKind::Issued)
     }
 
+    fn plugin_id(&self) -> usize {
+        Arc::as_ptr(&self.plugin) as usize
+    }
+
     fn take_observer(&self) -> bool {
         PluginBinding::take_observer(self)
     }
