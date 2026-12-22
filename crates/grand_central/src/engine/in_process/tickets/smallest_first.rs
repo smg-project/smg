@@ -9,7 +9,10 @@ use super::{
     order::{Asks, Chooses, Key, Look, Order, REACH},
     Room, Ticket,
 };
-use crate::engine::framework::admission::Part;
+use crate::engine::framework::admission::{BandEntries, Part};
+
+/// Smallest-first turns allowed between consecutive aged turns in one band.
+pub(super) const INTERLEAVE_TURNS: u8 = 3;
 
 /// Read off the part alone, so a ticket kept across a pushed document keeps the size of its filing.
 #[inline]
@@ -22,7 +25,11 @@ pub(super) const fn size(part: Part) -> u32 {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct BySize(BTreeSet<(Reverse<i32>, u32, u64)>);
+pub(super) struct BySize(
+    BTreeSet<(Reverse<i32>, u32, u64)>,
+    [(i32, u8); BandEntries::MOST],
+    u8,
+);
 
 impl BySize {
     pub(super) fn joins(&mut self, band: i32, part: Part, id: u64) {
@@ -43,6 +50,9 @@ impl BySize {
         if let Some(key) = key {
             self.0.remove(&key);
         }
+        if self.0.is_empty() {
+            self.2 = 0;
+        }
     }
 
     #[inline(always)]
@@ -59,6 +69,43 @@ impl BySize {
         self.0.contains(&(band, size(part), id))
     }
 
+    pub(super) fn credit_interleave(&mut self, band: i32) {
+        let next = self.0.range((Reverse(band), 0, 0)..).next();
+        if next.is_some_and(|&(of, ..)| of == Reverse(band)) {
+            self.set_interleave(band, INTERLEAVE_TURNS);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn interleave_left(&self, band: i32) -> u8 {
+        let slice = self.1.get(..usize::from(self.2)).unwrap_or_default();
+        slice
+            .iter()
+            .find(|&&(b, _)| b == band)
+            .map_or(0, |&(_, n)| n)
+    }
+
+    #[inline(always)]
+    pub(super) fn set_interleave(&mut self, band: i32, left: u8) {
+        let len = usize::from(self.2);
+        let slice = self.1.get(..len).unwrap_or_default();
+        if let Some(at) = slice.iter().position(|&(b, _)| b == band) {
+            if left > 0 {
+                if let Some(slot) = self.1.get_mut(at) {
+                    slot.1 = left;
+                }
+            } else {
+                self.1.swap(at, len - 1);
+                self.2 -= 1;
+            }
+        } else if left > 0 {
+            if let Some(slot) = self.1.get_mut(len) {
+                *slot = (band, left);
+                self.2 += 1;
+            }
+        }
+    }
+
     /// A ticket that stands ahead of one that waited longer is not filed here, so the band's
     /// earliest ticket answers for the band's ages ([`Order::first_by_size`]).
     pub(super) fn filed_again(
@@ -68,6 +115,7 @@ impl BySize {
         record: impl Fn(u64) -> Option<(Part, Instant)>,
     ) {
         self.0.clear();
+        self.2 = 0;
         let mut behind: Option<(i32, Instant)> = None;
         for (band, id) in waiting {
             let Some((part, issued)) = record(id) else {
@@ -90,6 +138,15 @@ impl BySize {
             }
             *kept = id;
             held += 1;
+        }
+        held
+    }
+
+    pub(super) fn read_smaller(&self, band: i32, head: u32, reach: &mut [u64; REACH]) -> usize {
+        let run = (Reverse(band), 0, 0)..(Reverse(band), head, 0);
+        let mut held = 0;
+        for (kept, &(_, _, id)) in reach.iter_mut().zip(self.0.range(run)) {
+            (*kept, held) = (id, held + 1);
         }
         held
     }

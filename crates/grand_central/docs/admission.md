@@ -1296,8 +1296,13 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Where a ticket took its turn the pass runs again, over the 32 smallest that then wait.
 
 - A starved ticket is found in the order of arrival, as under every order.
-  While the queue's earliest ticket waited half of `timeout_ms` or is not filed by size, no pass by size runs, and it goes by arrival.
+  While the queue's earliest ticket is not filed by size, no pass by size runs, and it goes by arrival.
   Behind a first ticket filed by size, no ticket has waited longer.
+
+- After each starved or half-timeout turn at a `smallest-first` queue's head, up to 3 strictly smaller tickets may go before the next arrival-order turn.
+  Where no smaller ticket fits or the budget hits zero, the head goes next.
+  Where a higher band waits or arrives, only smaller tickets that are also starved may interleave ahead of it.
+  When the queue's earliest ticket is below both bounds, the interleave budget resets to zero.
 
 - Behind the turn by arrival of a ticket that held the pass back, the pass by size runs again in the same turn.
 
