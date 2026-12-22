@@ -1676,6 +1676,9 @@ impl WorkerRuntime {
         self.pushed_loads.store(true, Ordering::Relaxed);
     }
 
+    /// Called only from `liveness::on_load_report_on`, under `liveness_lock` and after its
+    /// superseded check: the stall fences compare this seq under that lock, against accepted
+    /// pushed reports alone.
     pub(crate) fn note_pushed_load_report(&self) {
         self.load_record_seq.fetch_add(1, Ordering::Release);
     }

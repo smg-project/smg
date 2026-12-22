@@ -90,6 +90,13 @@ impl LoadOutcome {
         }
         self
     }
+
+    pub(super) fn with_pushed(mut self) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.has_pushed = true;
+        }
+        self
+    }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -222,6 +229,7 @@ pub(super) struct Reading {
     retained_window: Option<u32>,
     window_incomplete: bool,
     window_transient: bool,
+    has_pushed: bool,
     state: SampleState,
     busy: bool,
     replayed: bool,
@@ -234,6 +242,7 @@ pub(super) struct Reading {
 impl Reading {
     fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
+        let has_pushed = load.source == LoadReportSource::Events;
         let mut window = WindowAccumulator::default();
         let (busy, n, lo) = load
             .current_ranks()
@@ -264,6 +273,7 @@ impl Reading {
             retained_window: running_window,
             window_incomplete,
             window_transient: false,
+            has_pushed,
             state,
             busy: state == SampleState::Live && busy,
             replayed: false,
@@ -347,12 +357,16 @@ impl Reading {
         self.measure_decode_with_models(worker, counts, Arc::from(models));
     }
 
-    fn inherit_window(&mut self, earlier: Option<u32>) {
+    fn inherit_window(&mut self, earlier: Option<u32>) -> bool {
         if self.window_incomplete {
             self.running_window = earlier;
             self.retained_window = earlier;
+            earlier.is_some()
         } else if self.window_transient {
             self.retained_window = earlier;
+            earlier.is_some()
+        } else {
+            false
         }
     }
 
@@ -995,6 +1009,14 @@ impl LoadSnapshot {
         self.update_for(worker)?.sample()
     }
 
+    pub(super) fn sample_has_pushed(&self, worker: &Arc<dyn Worker>) -> Option<bool> {
+        self.entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker.as_ref()))
+            .and_then(|entry| entry.sample.as_ref())
+            .map(|sample| sample.has_pushed)
+    }
+
     /// The latest publication for `worker`'s registration, a withdrawal by an answer that omitted
     /// its rank included; `None` when the snapshot holds nothing from that registration.
     pub fn update_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadUpdate<'_>> {
@@ -1478,7 +1500,9 @@ impl<G: Generation> LoadState<G> {
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
-                        report.inherit_window(earlier.retained_window);
+                        if report.inherit_window(earlier.retained_window) {
+                            report.has_pushed |= earlier.has_pushed;
+                        }
                     }
                     if let Some(models) = registered_models {
                         report.measure_decode_with_models(
