@@ -624,6 +624,19 @@ fn store_ok(tables: &KvTables, row: WorkerId, seq: u64, hs: &[u64]) {
     assert_eq!(stored_chain(tables, row, seq, hs), BatchOutcome::Applied);
 }
 
+fn remove_keys(tables: &KvTables, row: WorkerId, seq: u64, keys: &[SequenceHash]) {
+    let facts = BatchFacts {
+        sequence: seq,
+        ..BatchFacts::default()
+    };
+    let outcome = tables.admit_through(row, 0, facts, &mut |lane| {
+        let mut map = std::mem::take(lane.map());
+        lane.removed(keys, &mut map);
+        *lane.map() = map;
+    });
+    assert_eq!(outcome, BatchOutcome::Applied);
+}
+
 fn clear_lane(tables: &KvTables, row: WorkerId, seq: u64) {
     let facts = BatchFacts {
         sequence: seq,
@@ -644,33 +657,16 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
     let (bed, rows, index, n0, n8) = two_shard_bed("h", 9);
     assert!(!index.holds_a_block());
 
-    let remove_one = |row: WorkerId, seq: u64, stored_seq: u64, content: u64| {
-        let facts = BatchFacts {
-            sequence: seq,
-            ..BatchFacts::default()
-        };
-        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
-            let mut map = std::mem::take(lane.map());
-            lane.removed(&[SequenceHash(1_000 * stored_seq + content)], &mut map);
-            *lane.map() = map;
-        });
-        assert_eq!(outcome, BatchOutcome::Applied);
-    };
-
-    let store = |row: WorkerId, seq: u64, hs: &[u64]| {
-        assert_eq!(
-            stored_chain(&bed.tables, row, seq, hs),
-            BatchOutcome::Applied
-        );
-    };
-    store(rows[0], 1, &[11, 22]);
-    assert!(index.holds_a_block());
-    store(rows[0], 2, &[33]);
-    assert!(index.holds_a_block());
-    remove_one(rows[0], 3, 1, 22);
-    assert!(index.holds_a_block());
-    remove_one(rows[0], 4, 2, 33);
-    assert!(index.holds_a_block());
+    let rm1 = |r, s, k, c| remove_keys(&bed.tables, r, s, &[SequenceHash(1_000 * k + c)]);
+    let st = |r, s, hs: &[u64]| store_ok(&bed.tables, r, s, hs);
+    for (seq, hs) in [(1, &[11u64, 22][..]), (2, &[33][..])] {
+        st(rows[0], seq, hs);
+        assert!(index.holds_a_block());
+    }
+    for (seq, k, c) in [(3, 1, 22), (4, 2, 33)] {
+        rm1(rows[0], seq, k, c);
+        assert!(index.holds_a_block());
+    }
 
     struct Stop<'a>(&'a AtomicBool);
     impl Drop for Stop<'_> {
@@ -679,9 +675,7 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
         }
     }
 
-    let started = Barrier::new(2);
-    let done = AtomicBool::new(false);
-    let reads = AtomicUsize::new(0);
+    let (started, done, reads) = (Barrier::new(2), AtomicBool::new(false), AtomicUsize::new(0));
     let (mut seq0, mut seq8) = (4u64, 0u64);
     std::thread::scope(|scope| {
         let _stop = Stop(&done);
@@ -697,23 +691,18 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
         });
         started.wait();
         for _ in 0..500 {
-            seq8 += 1;
-            store(rows[8], seq8, &[44]);
-            seq0 += 1;
+            (seq8, seq0) = (seq8 + 1, seq0 + 1);
+            st(rows[8], seq8, &[44]);
             clear_lane(&bed.tables, rows[0], seq0);
-            seq0 += 1;
-            store(rows[0], seq0, &[11]);
-            seq8 += 1;
-            remove_one(rows[8], seq8, seq8 - 1, 44);
+            (seq0, seq8) = (seq0 + 1, seq8 + 1);
+            st(rows[0], seq0, &[11]);
+            rm1(rows[8], seq8, seq8 - 1, 44);
         }
     });
-    assert!(reads.load(Ordering::Relaxed) > 0);
-    assert!(index.holds_a_block());
+    assert!(reads.load(Ordering::Relaxed) > 0 && index.holds_a_block());
 
-    let started = Barrier::new(3);
-    let done = AtomicBool::new(false);
-    let concurrent_reads = AtomicUsize::new(0);
-    let turn = AtomicUsize::new(0);
+    let (started, done) = (Barrier::new(3), AtomicBool::new(false));
+    let (concurrent_reads, turn) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let wait_turn = |want: usize| -> bool {
         while !done.load(Ordering::Acquire) && turn.load(Ordering::Acquire) != want {
             std::hint::spin_loop();
@@ -730,14 +719,14 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
                     break;
                 }
                 seq8 += 1;
-                store(rows[8], seq8, &[44]);
+                st(rows[8], seq8, &[44]);
                 assert!(index.worker_blocks(n8) > 0);
                 turn.store(step * 3 + 1, Ordering::Release);
                 if !wait_turn(step * 3 + 2) {
                     break;
                 }
                 seq8 += 1;
-                remove_one(rows[8], seq8, seq8 - 1, 44);
+                rm1(rows[8], seq8, seq8 - 1, 44);
                 turn.store((step + 1) * 3, Ordering::Release);
             }
         });
@@ -757,29 +746,24 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
             if !wait_turn(step * 3 + 1) {
                 break;
             }
-            seq0 += 1;
-            clear_lane(&bed.tables, rows[0], seq0);
-            seq0 += 1;
-            store(rows[0], seq0, &[11]);
+            clear_lane(&bed.tables, rows[0], seq0 + 1);
+            st(rows[0], seq0 + 2, &[11]);
+            seq0 += 2;
             assert!(index.worker_blocks(n0) > 0);
             turn.store(step * 3 + 2, Ordering::Release);
         }
         let _ = wait_turn(200 * 3);
     });
-    assert!(concurrent_reads.load(Ordering::Relaxed) > 0);
-    assert!(index.holds_a_block());
+    assert!(concurrent_reads.load(Ordering::Relaxed) > 0 && index.holds_a_block());
 
     seq0 += 1;
-    remove_one(rows[0], seq0, seq0 - 1, 11);
+    rm1(rows[0], seq0, seq0 - 1, 11);
     assert!(!index.holds_a_block());
     seq0 += 1;
-    remove_one(rows[0], seq0, 99, 99);
-    assert!(!index.holds_a_block());
+    rm1(rows[0], seq0, 99, 99);
     bed.leaves(rows[1]);
     assert!(!index.holds_a_block());
-
-    seq8 += 1;
-    store(rows[8], seq8, &[55]);
+    st(rows[8], seq8 + 1, &[55]);
     assert!(index.holds_a_block());
     bed.leaves(rows[8]);
     assert!(!index.holds_a_block());
@@ -839,8 +823,23 @@ fn run_gated_rounds<S>(
     mut reader_step: impl FnMut() + Send,
 ) {
     use std::sync::mpsc;
+
+    struct ClearHook<'a>(bool, &'a AtomicBool);
+    impl Drop for ClearHook<'_> {
+        fn drop(&mut self) {
+            if !self.1.load(Ordering::Acquire) {
+                if self.0 {
+                    overlap::on_after_shard_probe(|_| {});
+                } else {
+                    overlap::on_sharded_scan(|| {});
+                }
+            }
+        }
+    }
+
     let (gate_tx, gate_rx) = mpsc::sync_channel::<mpsc::SyncSender<()>>(0);
     let reads = AtomicUsize::new(0);
+    let reads_ref = &reads;
     run_coordinated_rounds(
         rounds,
         state,
@@ -852,10 +851,13 @@ fn run_gated_rounds<S>(
             let _ = done_tx.send(());
         },
         cleanup,
-        |_| {
-            let tx = gate_tx.clone();
+        move |_| {
+            let fired = Arc::new(AtomicBool::new(false));
+            let _clear = ClearHook(after_probe, &fired);
+            let (tx, fired_hook) = (gate_tx.clone(), Arc::clone(&fired));
             let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
             let fire = move || {
+                fired_hook.store(true, Ordering::Release);
                 if tx.send(done_tx).is_ok() {
                     let _ = done_rx.recv();
                 }
@@ -869,7 +871,8 @@ fn run_gated_rounds<S>(
                 overlap::on_sharded_scan(fire);
             }
             reader_step();
-            reads.fetch_add(1, Ordering::Relaxed);
+            assert!(fired.load(Ordering::Acquire), "gated hook did not fire");
+            reads_ref.fetch_add(1, Ordering::Relaxed);
         },
     );
     assert_eq!(reads.load(Ordering::Relaxed), rounds);
@@ -884,18 +887,7 @@ fn cross_shard_prefix_handoff_never_false_misses() {
     store_ok(&bed.tables, rows[9], 1, &[88]);
     store_ok(&bed.tables, rows[0], 1, &[11, 22]);
 
-    let admit_rm = |row: WorkerId, seq: u64, keys: &[SequenceHash]| {
-        let facts = BatchFacts {
-            sequence: seq,
-            ..BatchFacts::default()
-        };
-        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
-            let mut map = std::mem::take(lane.map());
-            lane.removed(keys, &mut map);
-            *lane.map() = map;
-        });
-        assert_eq!(outcome, BatchOutcome::Applied);
-    };
+    let admit_rm = |row, seq, keys: &[SequenceHash]| remove_keys(&bed.tables, row, seq, keys);
     let remove_pair = |row, seq, s| {
         admit_rm(
             row,
@@ -1049,7 +1041,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         single_calls += 1;
         (0, false)
     });
-    assert_eq!((r.is_empty(), single_calls), (true, 1));
+    assert_eq!((r.is_empty(), single_calls), (true, 0));
     let r = sharded_deepest(&index, &groups, &[11, 22], &both, 4, |_| {
         tick += 1;
         (tick, false)
@@ -1246,71 +1238,57 @@ fn discarded_passes_do_not_consume_rng_and_hits_bound_retries() {
 #[test]
 fn first_store_publishes_holds_only_after_worker_credit() {
     let (bed, rows, index, n0, _n8) = two_shard_bed("c", 9);
-
     let mut seq = 0u64;
     assert!(!index.holds_a_block() && index.worker_blocks(n0) == 0);
     run_coordinated_rounds(
         1_000,
         &mut seq,
-        |seq, _| {
-            *seq += 1;
-            store_ok(&bed.tables, rows[0], *seq, &[11, 22, 33, 44]);
+        |s, _| {
+            *s += 1;
+            store_ok(&bed.tables, rows[0], *s, &[11, 22, 33, 44]);
         },
-        |seq, _| {
-            *seq += 1;
-            clear_lane(&bed.tables, rows[0], *seq);
+        |s, _| {
+            *s += 1;
+            clear_lane(&bed.tables, rows[0], *s);
             assert!(!index.holds_a_block() && index.worker_blocks(n0) == 0);
         },
-        |round_done| {
-            while !index.holds_a_block() && !round_done.load(Ordering::Acquire) {
+        |done| {
+            while !index.holds_a_block() && !done.load(Ordering::Acquire) {
                 std::hint::spin_loop();
             }
-            if index.holds_a_block() {
-                assert!(
-                    index.worker_blocks(n0) > 0,
-                    "holds_a_block became true before worker was credited"
-                );
-            }
+            assert!(!index.holds_a_block() || index.worker_blocks(n0) > 0);
         },
     );
 
-    // Debit transition: once the sole worker's block count reads zero, holds_a_block is false.
     seq += 1;
     store_ok(&bed.tables, rows[0], seq, &[11, 22]);
     run_coordinated_rounds(
         1_000,
         &mut seq,
-        |seq, _| {
-            *seq += 1;
-            clear_lane(&bed.tables, rows[0], *seq);
+        |s, _| {
+            *s += 1;
+            clear_lane(&bed.tables, rows[0], *s);
         },
-        |seq, round| {
-            if round + 1 < 1_000 {
-                *seq += 1;
-                store_ok(&bed.tables, rows[0], *seq, &[11, 22]);
+        |s, r| {
+            if r + 1 < 1_000 {
+                *s += 1;
+                store_ok(&bed.tables, rows[0], *s, &[11, 22]);
             }
         },
-        |round_done| {
-            while index.worker_blocks(n0) != 0 && !round_done.load(Ordering::Acquire) {
+        |done| {
+            while index.worker_blocks(n0) != 0 && !done.load(Ordering::Acquire) {
                 std::hint::spin_loop();
             }
-            if index.worker_blocks(n0) == 0 {
-                assert!(
-                    !index.holds_a_block(),
-                    "holds_a_block stayed true after sole worker debited to zero"
-                );
-            }
+            assert!(index.worker_blocks(n0) != 0 || !index.holds_a_block());
         },
     );
 
-    // Multi-worker credit/debit transitions keep holds_a_block accurate across shards.
     seq += 1;
     store_ok(&bed.tables, rows[0], seq, &[11, 22]);
     assert!(index.holds_a_block());
     store_ok(&bed.tables, rows[8], 1, &[33]);
     assert!(index.holds_a_block());
-    seq += 1;
-    clear_lane(&bed.tables, rows[0], seq);
+    clear_lane(&bed.tables, rows[0], seq + 1);
     assert!(index.holds_a_block());
     clear_lane(&bed.tables, rows[8], 2);
     assert!(!index.holds_a_block());
@@ -1501,60 +1479,52 @@ fn tied_three_index() -> ShardedChainIndex {
 
 #[test]
 fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
-    let index = tied_three_index();
-    let single = [0b11u64, 0];
-    let groups = Arc::new(GroupViews::new());
-    let draw_cap1 = |within: &[u64],
-                     first: u32,
-                     gen_fn: &mut dyn FnMut(usize) -> (u64, bool)|
-     -> (Vec<(u32, u32)>, usize) {
+    let (index, single, groups) = (
+        tied_three_index(),
+        [0b11u64, 0],
+        Arc::new(GroupViews::new()),
+    );
+    let draw1 = |w: &[u64], first: u32, g: &mut dyn FnMut(usize) -> (u64, bool)| {
         let mut seq = [first, 1 - first].into_iter();
-        let (asked, kept) = sharded_asked(&index, &groups, &[11, 22], within, 1, gen_fn, |n| {
+        let (a, k) = sharded_asked(&index, &groups, &[11, 22], w, 1, g, |n| {
             assert_eq!(n, 2);
             seq.next().expect("draw")
         });
-        (kept, asked.len())
+        (k, a.len())
     };
-
-    // Single-shard tied lookup with empty or unrelated group views draws exactly once.
     for with_group in [false, true] {
         if with_group {
             let _ = groups.get_or_create(9);
         } else {
             groups.remove(9);
         }
-        for (first, expected) in [(0u32, (0, 2)), (1u32, (1, 2))] {
+        for (first, exp) in [(0u32, (0, 2)), (1u32, (1, 2))] {
             let mut gen_calls = 0usize;
-            let (kept, draws) = draw_cap1(&single, first, &mut |_| {
+            let (k, d) = draw1(&single, first, &mut |_| {
                 gen_calls += 1;
                 (0, false)
             });
-            assert_eq!(
-                (gen_calls, draws, kept),
-                (usize::from(!with_group), 1, vec![expected])
-            );
+            assert_eq!((gen_calls, d, k), (0, 1, vec![exp]));
         }
     }
     groups.remove(9);
 
-    // Deterministic single-shard discard: insert unrelated view after pruning is chosen.
-    for (first, expected) in [(0u32, (0, 2)), (1u32, (1, 2))] {
+    for (first, exp) in [(0u32, (0, 2)), (1u32, (1, 2))] {
         assert!(groups.is_empty());
         let g = Arc::clone(&groups);
         overlap::on_sharded_scan(move || {
             let _ = g.get_or_create(9);
         });
         let mut gen_calls = 0usize;
-        let (kept, draws) = draw_cap1(&single, first, &mut |_| {
+        let (k, d) = draw1(&single, first, &mut |_| {
             gen_calls += 1;
             (0, false)
         });
-        assert!(!groups.is_empty(), "hook must install group view mid-pass");
-        assert_eq!((gen_calls, draws, kept), (1, 1, vec![expected]));
+        assert!(!groups.is_empty());
+        assert_eq!((gen_calls, d, k), (0, 1, vec![exp]));
         groups.remove(9);
     }
 
-    // Coordinated concurrent single-shard discard across threads guarantees every round discards.
     run_gated_rounds(
         40,
         false,
@@ -1566,70 +1536,54 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
             groups.remove(9);
             assert!(groups.is_empty());
         },
-        || {
-            let (kept, draws) = draw_cap1(&single, 0, &mut |_| (0, false));
-            assert_eq!(draws, 1, "discarded single-shard pass must not consume RNG");
-            assert_eq!(kept, [(0, 2)]);
-        },
+        || assert_eq!(draw1(&single, 0, &mut |_| (0, false)), (vec![(0, 2)], 1)),
     );
 
-    // Deterministic multi-shard equivalent: unrelated group view appears during pass 1.
-    let both = [1u64, 0, 1u64, 0];
-    let mut g_calls = 0usize;
-    let (kept, draws) = draw_cap1(&both, 0, &mut |shard| {
+    let (both, mut g_calls) = ([1u64, 0, 1u64, 0], 0usize);
+    let (k, d) = draw1(&both, 0, &mut |s| {
         g_calls += 1;
-        if g_calls == 3 && shard == 0 {
+        if g_calls == 3 && s == 0 {
             let _ = groups.get_or_create(9);
         }
-        (u64::from(g_calls >= 3 && shard == 0), false)
+        (u64::from(g_calls >= 3 && s == 0), false)
     });
-    assert_eq!((draws, kept), (1, vec![(0, 2)]));
+    assert_eq!((d, k), (1, vec![(0, 2)]));
 }
 
 #[test]
 fn transient_group_view_preserves_seeded_cap2_winners() {
     const HOLDERS_STREAM: u64 = 0x3c6e_f372_fe94_f82b;
-    let index = tied_three_index();
-    let groups = Arc::new(GroupViews::new());
-    let run = |hashes: &[u64],
-               within: &[u64],
-               cap: usize,
-               gen_fn: &mut dyn FnMut(usize) -> (u64, bool)| {
-        let mut draw = crate::Draw::new(3 ^ HOLDERS_STREAM);
-        let mut draws = Vec::new();
-        let (_, kept) = sharded_asked(&index, &groups, hashes, within, cap, gen_fn, |n| {
-            let pick = ((u128::from(draw.next_u64()) * u128::from(n)) >> 64) as u32;
-            draws.push((n, pick));
-            pick
+    let (index, groups) = (tied_three_index(), Arc::new(GroupViews::new()));
+    let run = |hs: &[u64], w: &[u64], cap, g: &mut dyn FnMut(usize) -> (u64, bool)| {
+        let (mut draw, mut draws) = (crate::Draw::new(3 ^ HOLDERS_STREAM), Vec::new());
+        let (_, k) = sharded_asked(&index, &groups, hs, w, cap, g, |n| {
+            let p = ((u128::from(draw.next_u64()) * u128::from(n)) >> 64) as u32;
+            draws.push((n, p));
+            p
         });
-        (kept, draws)
+        (k, draws)
     };
     let three = [0b11u64, 0, 1u64, 0];
-    let (baseline, base_draws) = run(&[11, 22], &three, 2, &mut |_| (0, false));
-    assert_eq!(base_draws, [(3, 2), (2, 0)]);
-    assert_eq!(baseline, [(128, 2), (0, 2)]);
+    let baseline = run(&[11, 22], &three, 2, &mut |_| (0, false));
+    assert_eq!(baseline, (vec![(128, 2), (0, 2)], vec![(3, 2), (2, 0)]));
 
     let g_hook = Arc::clone(&groups);
     overlap::on_sharded_scan(move || {
         let _ = g_hook.get_or_create(9);
     });
     let mut g_calls = 0usize;
-    let (raced, raced_draws) = run(&[11, 22], &three, 2, &mut |_| {
+    let raced = run(&[11, 22], &three, 2, &mut |_| {
         g_calls += 1;
         if g_calls == 3 {
-            assert!(!groups.is_empty(), "transient view must trigger restart");
+            assert!(!groups.is_empty());
             groups.remove(9);
         }
-        (0, false)
+        (u64::from(g_calls >= 3), false)
     });
-    assert_eq!(g_calls, 6);
-    assert_eq!((raced, raced_draws), (baseline.clone(), base_draws.clone()));
+    assert_eq!((g_calls, raced), (6, baseline.clone()));
 
     let _ = groups.get_or_create(9);
-    assert_eq!(
-        run(&[11, 22], &three, 2, &mut |_| (0, false)),
-        (baseline, base_draws)
-    );
+    assert_eq!(run(&[11, 22], &three, 2, &mut |_| (0, false)), baseline);
 
     let w129 = index.intern_worker_in(1, "w129").expect("w129");
     put(&index, w129, &[11, 22, 33], None, &mut ChainBlockMap::new());
@@ -1637,27 +1591,32 @@ fn transient_group_view_preserves_seeded_cap2_winners() {
     let mixed_unpruned = run(&[11, 22, 33], &four, 3, &mut |_| (0, false)).0;
     groups.remove(9);
     let mixed_pruned = run(&[11, 22, 33], &four, 3, &mut |_| (0, false)).0;
-    assert_eq!(mixed_pruned, [(129, 3), (128, 2), (0, 2)]);
-    assert_eq!(mixed_unpruned, mixed_pruned);
+    assert_eq!(
+        (mixed_pruned, mixed_unpruned),
+        (
+            vec![(129, 3), (128, 2), (0, 2)],
+            vec![(129, 3), (128, 2), (0, 2)]
+        )
+    );
 }
 
 #[test]
 fn appearing_group_view_respects_16_pass_bound_on_early_and_final_passes() {
-    let index = ShardedChainIndex::new(2, 128);
-    let w0 = index.intern_worker_in(0, "w0").expect("w0");
-    let w128 = index.intern_worker_in(1, "w128").expect("w128");
-    put(&index, w0, &[11, 22, 33], None, &mut ChainBlockMap::new());
-    put(&index, w128, &[11, 22], None, &mut ChainBlockMap::new());
+    let (index, w0, w128, mut m0, mut m1) = two_shard_index();
+    put(&index, w0, &[11, 22, 33], None, &mut m0);
+    put(&index, w128, &[11, 22], None, &mut m1);
     let both = [1u64, 0, 1u64, 0];
 
-    for trigger_call in [0usize, 30, 32] {
-        let groups = Arc::new(GroupViews::new());
-        if trigger_call == 0 {
-            let g = Arc::clone(&groups);
+    for trig in [0usize, 30, 32] {
+        let (groups, mut calls) = (Arc::new(GroupViews::new()), 0usize);
+        let arm = |g: &Arc<GroupViews>| {
+            let g = Arc::clone(g);
             overlap::on_sharded_scan(move || add_state_cap(&g, 0, &[11, 22, 33], &[11]));
+        };
+        if trig == 0 {
+            arm(&groups);
         }
-        let mut calls = 0usize;
-        let (asked, kept) = sharded_asked(
+        let (a, k) = sharded_asked(
             &index,
             &groups,
             &[11, 22, 33],
@@ -1665,19 +1624,14 @@ fn appearing_group_view_respects_16_pass_bound_on_early_and_final_passes() {
             1,
             |_| {
                 calls += 1;
-                if trigger_call != 0 && calls == trigger_call {
-                    let g = Arc::clone(&groups);
-                    overlap::on_sharded_scan(move || add_state_cap(&g, 0, &[11, 22, 33], &[11]));
+                if trig != 0 && calls == trig {
+                    arm(&groups);
                 }
                 (0, true)
             },
             |_| 0,
         );
-        assert_eq!(
-            (calls, asked.len(), kept),
-            (2 + 2 * 15, 0, vec![(128, 2)]),
-            "trigger_call={trigger_call}"
-        );
+        assert_eq!((calls, a.len(), k), (32, 0, vec![(128, 2)]), "trig={trig}");
     }
 }
 
@@ -1687,12 +1641,10 @@ fn pick_shard_follows_band_and_least_loaded_order() {
 
     let live_with = |counts: [usize; INDEX_SHARDS]| {
         let mut live = [0u64; INDEX_WORKERS / 64];
-        for (shard, count) in counts.into_iter().enumerate() {
-            let base = shard * WORDS_PER_SHARD;
-            let lo = count.min(64);
-            let hi = count.saturating_sub(64);
-            live[base] = if lo == 64 { u64::MAX } else { (1u64 << lo) - 1 };
-            live[base + 1] = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
+        let mask = |n: usize| if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        for (s, c) in counts.into_iter().enumerate() {
+            (live[s * WORDS_PER_SHARD], live[s * WORDS_PER_SHARD + 1]) =
+                (mask(c.min(64)), mask(c.saturating_sub(64)));
         }
         live
     };
@@ -1720,37 +1672,27 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
     use crate::worker_host::kv_tables::{to_sharded, DenseSharded};
 
     let sharded = DenseSharded::new_for_test();
-    let w0 = sharded.intern_worker("w0").expect("w0");
-    let mut map = ChainBlockMap::new();
-    assert_eq!(
-        (sharded.is_empty(), sharded.shard_gen(0)),
-        (true, (0, false))
+    let (w0, mut map) = (
+        sharded.intern_worker("w0").expect("w0"),
+        ChainBlockMap::new(),
     );
-
     let st = || (sharded.is_empty(), sharded.shard_gen(0));
+    let put_d = |w, hs: &[u64], m: &mut ChainBlockMap| {
+        let blks: Vec<_> = hs.iter().map(|&h| blk(h)).collect();
+        sharded.apply_stored(w, &blks, None, m).expect("store");
+    };
+    assert_eq!(st(), (true, (0, false)));
     sharded.apply_removed(w0, &[SequenceHash(9)], &mut map);
     sharded.apply_cleared(w0, &mut map);
-    sharded
-        .apply_stored(w0, &[], None, &mut map)
-        .expect("empty");
+    put_d(w0, &[], &mut map);
     assert_eq!(st(), (true, (0, false)));
-
-    sharded
-        .apply_stored(w0, &[blk(1)], None, &mut map)
-        .expect("1");
+    put_d(w0, &[1], &mut map);
     assert_eq!(st(), (false, (1, false)));
-
-    sharded
-        .apply_stored(w0, &[blk(2)], None, &mut map)
-        .expect("2");
-    assert_eq!(sharded.shard_gen(0), (2, false));
-
+    put_d(w0, &[2], &mut map);
     sharded.apply_removed(w0, &[SequenceHash(999)], &mut map);
     assert_eq!(sharded.shard_gen(0), (2, false));
-
     sharded.apply_removed(w0, &[SequenceHash(2)], &mut map);
     assert_eq!(st(), (false, (3, false)));
-
     sharded.apply_removed(w0, &[SequenceHash(1)], &mut map);
     assert!(sharded.is_empty() && map.is_empty() && map.capacity() > 0);
     assert_eq!(sharded.shard_gen(0), (4, false));
@@ -1761,9 +1703,7 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
     );
 
     let refused = sharded.apply_stored(w0, &[blk(3)], Some(SequenceHash(7)), &mut map);
-    assert!(matches!(refused, Err(ApplyError::WorkerNotTracked)) && sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), (4, false));
-
+    assert!(matches!(refused, Err(ApplyError::WorkerNotTracked)) && st() == (true, (4, false)));
     let id0 = to_sharded(w0).expect("sharded id");
     sharded.bump_gen(id0, || {
         assert_eq!(st(), (true, (4, true)));
@@ -1774,16 +1714,14 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
     sharded.apply_cleared(w0, &mut map);
     assert_eq!((st(), map.capacity()), ((true, (6, false)), 0));
 
-    let mut w8 = 0;
-    for at in 1..=8 {
-        w8 = sharded.intern_worker(&format!("w{at}")).expect("interned");
-    }
+    let w8 = (1..=8)
+        .map(|at| sharded.intern_worker(&format!("w{at}")).expect("interned"))
+        .last()
+        .expect("w8");
     assert!((128..256).contains(&w8), "the ninth worker opens shard 1");
     let mut map8 = ChainBlockMap::new();
-    for hash in [4, 5] {
-        sharded
-            .apply_stored(w8, &[blk(hash)], None, &mut map8)
-            .expect("s1");
+    for h in [4, 5] {
+        put_d(w8, &[h], &mut map8);
     }
     let ((g0, b0), (g1, b1)) = (sharded.shard_gen(0), sharded.shard_gen(1));
     assert_eq!((b0, b1, g1), (false, false, 2));
@@ -1802,7 +1740,7 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
 }
 
 #[test]
-fn multi_shard_word_level_tie_selection_matches_dense_order_and_falls_back_cleanly() {
+fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
     let (empty_g, unrel_g) = (GroupViews::new(), GroupViews::new());
     let _ = unrel_g.get_or_create(999);
     let q = |idx: &ShardedChainIndex,
@@ -1830,13 +1768,12 @@ fn multi_shard_word_level_tie_selection_matches_dense_order_and_falls_back_clean
     assert_eq!(
         q(&full, &empty_g, &[11, 22], &all, 2, &mut |_| seq
             .next()
-            .expect("draw")),
+            .expect("d")),
         (vec![1024, 1023], vec![(513, 2), (514, 2)])
     );
     for s in [0usize, 2, 4, 6] {
         let (id, m) = &mut maps[s * 128];
-        full.apply_stored(*id, &[blk(33)], Some(SequenceHash(22)), m)
-            .expect("extend");
+        put(&full, *id, &[33], Some(22), m);
     }
     let (ap, mut kp) = q(&full, &empty_g, &[11, 22, 33], &all, 6, &mut |n| n - 1);
     let (au, mut ku) = q(&full, &unrel_g, &[11, 22, 33], &all, 6, &mut |n| n - 1);
@@ -1844,10 +1781,9 @@ fn multi_shard_word_level_tie_selection_matches_dense_order_and_falls_back_clean
         (&ap, &kp[4..], &ku[4..]),
         (&vec![1020, 1019], &[(1023, 2), (1022, 2)][..], &kp[4..])
     );
-    assert_eq!(ap, au);
     kp.sort_unstable();
     ku.sort_unstable();
-    assert_eq!(kp, ku);
+    assert_eq!((ap, kp), (au, ku));
 
     // 2. Mixed exact shards (0 and 2) with a clean-tie shard (1) at cap 3.
     let mixed = ShardedChainIndex::new(3, 128);
@@ -1860,10 +1796,10 @@ fn multi_shard_word_level_tie_selection_matches_dense_order_and_falls_back_clean
         assert_eq!(
             q(&mixed, &empty_g, &[11, 22], &mask3, 3, &mut |_| i1
                 .next()
-                .expect("draw")),
+                .expect("d")),
             q(&mixed, &unrel_g, &[11, 22], &mask3, 3, &mut |_| i2
                 .next()
-                .expect("draw"))
+                .expect("d"))
         );
     }
 
@@ -1896,100 +1832,155 @@ fn multi_shard_word_level_tie_selection_matches_dense_order_and_falls_back_clean
         }
     }
 
-    // 4. Phase 2 extraction falls back to Pass 1's validated sample when shard_gen moves.
+    // 4. Drawn ranks resolve from Pass 1's snapshot even if shard 1 mutates during draw.
     let fb = ShardedChainIndex::new(2, 128);
     let _ = fill_shard(&fb, 0, 10, &[blk(11), blk(22)]);
     let mut s1_maps = fill_shard(&fb, 1, 10, &[blk(11), blk(22)]);
-    let fb_mask = [(1u64 << 10) - 1, 0, (1u64 << 10) - 1, 0];
-    let mut gen_calls = 0usize;
+    let (fb_mask, mut gen_calls) = ([(1u64 << 10) - 1, 0, (1u64 << 10) - 1, 0], 0usize);
     let (asked, kept) = sharded_asked(
         &fb,
         &empty_g,
         &[11, 22],
         &fb_mask,
         1,
-        |s| {
+        |_| {
             gen_calls += 1;
-            if gen_calls == 5 && s == 1 {
-                s1_maps
-                    .iter_mut()
-                    .for_each(|(id, m)| fb.apply_cleared(*id, m));
-                return (1, false);
-            }
             (0, false)
         },
-        |_| 15,
+        |_| {
+            s1_maps
+                .iter_mut()
+                .for_each(|(id, m)| fb.apply_cleared(*id, m));
+            15
+        },
     );
-    assert_eq!((gen_calls, asked, kept), (5, vec![20], vec![(128, 2)]));
-}
+    assert_eq!((gen_calls, asked, kept), (4, vec![20], vec![(133, 2)]));
 
-#[test]
-fn probe_shard_cap2_floor_keeps_all_whole_word_winners_past_partial_draws() {
-    let idx = ShardedChainIndex::new(2, 128);
-    let _ = fill_shard(&idx, 0, 4, &[blk(11), blk(22), blk(33)]);
+    // 5. Whole-word winners at cap 4 stay intact past partial holders.
+    let cap4 = ShardedChainIndex::new(2, 128);
+    let _ = fill_shard(&cap4, 0, 4, &[blk(11), blk(22), blk(33)]);
     for i in 4..10 {
-        let id = idx.intern_worker_in(0, &format!("p-{i}")).expect("intern");
+        let id = cap4.intern_worker_in(0, &format!("p-{i}")).expect("intern");
         let hs: &[u64] = if i < 6 { &[11] } else { &[11, 22] };
-        put(&idx, id, hs, None, &mut ChainBlockMap::new());
+        put(&cap4, id, hs, None, &mut ChainBlockMap::new());
     }
-    let (empty_g, unrel_g, mask) = (GroupViews::new(), GroupViews::new(), [(1u64 << 10) - 1, 0]);
-    let _ = unrel_g.get_or_create(999);
-    let run = |g: &GroupViews| {
-        let (a, mut k) = sharded_asked(&idx, g, &[11, 22, 33], &mask, 4, |_| (0, false), |_| 0);
+    let m10 = [(1u64 << 10) - 1, 0];
+    for g in [&empty_g, &unrel_g] {
+        let (a, mut k) = q(&cap4, g, &[11, 22, 33], &m10, 4, &mut |_| 0);
         k.sort_unstable();
-        (a, k)
-    };
-    let expected = (vec![], vec![(0, 3), (1, 3), (2, 3), (3, 3)]);
-    assert_eq!(run(&empty_g), expected);
-    assert_eq!(run(&unrel_g), expected);
+        assert_eq!((a, k), (vec![], vec![(0, 3), (1, 3), (2, 3), (3, 3)]));
+    }
 }
 
 #[test]
-fn single_shard_phase2_validates_shard_gen_on_concurrent_eviction() {
+fn single_shard_tie_draws_ignore_unrelated_writes_growth_and_gated_panics() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
     use crate::worker_host::kv_tables::DenseSharded;
 
-    let sharded = DenseSharded::new_for_test();
-    let mut maps: Vec<_> = (0..6)
-        .map(|i| {
-            let (w, mut m) = (
-                sharded.intern_worker(&format!("s-{i}")).expect("w"),
-                ChainBlockMap::new(),
-            );
-            sharded
-                .apply_stored(w, &[blk(11), blk(22)], None, &mut m)
-                .expect("store");
-            (w, m)
-        })
-        .collect();
+    const HOLDERS_STREAM: u64 = 0x3c6e_f372_fe94_f82b;
+    let seed3 = |n: u32| {
+        let mut draw = crate::Draw::new(3 ^ HOLDERS_STREAM);
+        ((u128::from(draw.next_u64()) * u128::from(n)) >> 64) as u32
+    };
+    let (sharded, empty_g) = (DenseSharded::new_for_test(), GroupViews::new());
+    let mut maps = Vec::new();
+    for i in 0..6 {
+        let (w, mut m) = (
+            sharded.intern_worker(&format!("s-{i}")).expect("w"),
+            ChainBlockMap::new(),
+        );
+        sharded
+            .apply_stored(w, &[blk(11), blk(22)], None, &mut m)
+            .expect("store");
+        maps.push((w, m));
+    }
+    let ask = |hs: &[u64], w: &[u64], cap, p: &mut dyn FnMut(u32) -> u32| {
+        let mut g = 0usize;
+        let (a, k) = sharded_asked(
+            &sharded.index,
+            &empty_g,
+            hs,
+            w,
+            cap,
+            |s| {
+                g += 1;
+                sharded.shard_gen(s)
+            },
+            p,
+        );
+        (g, a, k)
+    };
     let (w0, ref mut m0) = maps[0];
+
+    // Unrelated write during draw still returns seed 3's rank-2 pick (worker 2) with 0 gen reads.
+    let res = ask(&[11, 22], &[0b111, 0], 1, &mut |n| {
+        sharded.apply_stored(w0, &[blk(999)], None, m0).expect("u");
+        seed3(n)
+    });
+    assert_eq!(res, (0, vec![3], vec![(2, 2)]));
+
     sharded
         .apply_stored(w0, &[blk(33)], Some(SequenceHash(22)), m0)
         .expect("ext");
-
-    let (empty_g, single) = (GroupViews::new(), [(1u64 << 6) - 1, 0]);
-    let run = |on_draw: &mut dyn FnMut() -> u32| {
-        let mut gen_calls = 0usize;
-        let gen_fn = |s| {
-            gen_calls += 1;
-            sharded.shard_gen(s)
-        };
-        let (asked, kept) = sharded_asked(
-            &sharded.index,
-            &empty_g,
-            &[11, 22, 33],
-            &single,
-            2,
-            gen_fn,
-            |_| on_draw(),
-        );
-        (gen_calls, asked, kept)
-    };
-    assert_eq!(run(&mut || 2), (2, vec![5], vec![(0, 3), (3, 2)]));
-    assert_eq!(
-        run(&mut || {
-            sharded.apply_removed(w0, &[SequenceHash(33)], m0);
+    for evict in [false, true] {
+        let res = ask(&[11, 22, 33], &[(1u64 << 6) - 1, 0], 2, &mut |_| {
+            if evict {
+                sharded.apply_removed(w0, &[SequenceHash(33)], m0);
+            }
             2
-        }),
-        (2, vec![5], vec![(0, 3), (1, 2)])
-    );
+        });
+        assert_eq!(res, (0, vec![5], vec![(0, 3), (3, 2)]));
+    }
+
+    // Growing single-shard tie [2, 3] -> [1, 2, 3] -> [0, 1, 2, 3]: seed 3 always selects 3.
+    for (w, m) in &mut maps[..2] {
+        sharded.apply_cleared(*w, m);
+    }
+    let (reads, s_ref, g_ref) = (AtomicUsize::new(0), &sharded, &empty_g);
+    let r_ref = &reads;
+    let grow = |ms: &mut Vec<(u32, ChainBlockMap)>, _: usize| {
+        for i in [1usize, 0] {
+            let (w, ref mut m) = ms[i];
+            s_ref
+                .apply_stored(w, &[blk(11), blk(22)], None, m)
+                .expect("grow");
+        }
+    };
+    let shrink = |ms: &mut Vec<(u32, ChainBlockMap)>, _: usize| {
+        for i in [0usize, 1] {
+            let (w, ref mut m) = ms[i];
+            s_ref.apply_cleared(w, m);
+        }
+    };
+    run_coordinated_rounds(200, &mut maps, grow, shrink, move |done| {
+        while !done.load(Ordering::Acquire) {
+            let (_, k) = sharded_asked(
+                &s_ref.index,
+                g_ref,
+                &[11, 22],
+                &[0b1111, 0],
+                1,
+                |_| (0, false),
+                seed3,
+            );
+            assert_eq!(k, [(3, 2)]);
+            r_ref.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    assert!(reads.load(Ordering::Relaxed) > 0);
+
+    // Gated harness unwinds cleanly on unfired hook or failed shard assertion instead of hanging.
+    let (idx, _, w1, _, mut m1) = two_shard_index();
+    put(&idx, w1, &[11], None, &mut m1);
+    for (after, hit) in [(false, false), (true, true)] {
+        let step = || {
+            if hit {
+                let _ = sharded_deepest(&idx, &empty_g, &[11], &[0, 0, 1, 0], 1, |_| (0, false));
+            }
+        };
+        let f =
+            AssertUnwindSafe(|| run_gated_rounds(1, after, &mut (), |(), _| {}, |(), _| {}, step));
+        assert!(catch_unwind(f).is_err());
+    }
 }

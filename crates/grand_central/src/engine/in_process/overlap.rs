@@ -175,40 +175,6 @@ pub fn deepest_within_groups(
 #[cfg(feature = "controller")]
 thread_local! {
     static SHARD_BUF: Cell<Vec<(u32, u32)>> = const { Cell::new(Vec::new()) };
-    static SHARD_RANKS: Cell<Vec<(u8, u32, usize)>> = const { Cell::new(Vec::new()) };
-}
-
-#[cfg(feature = "controller")]
-fn probe_shard(
-    shard: &ChainIndex,
-    (hashes, slice, base, cap): (&[u64], &[u64], u32, usize),
-    buf: &mut Vec<(u32, u32)>,
-    kept: &mut Vec<(u32, u32)>,
-) -> (u32, u32, u32) {
-    let (mut draws, mut first, mut prev, mut max_u, mut step) = (0usize, 0u32, 0u32, 0u32, true);
-    let mut track = |n: u32| {
-        step &= draws == 0 || n + 1 == prev;
-        first = if draws == 0 { n } else { first };
-        (prev, max_u, draws) = (n, max_u.max(n), draws + 1);
-        0
-    };
-    shard.deepest_into(hashes, |h| *h, slice, cap, &mut track, buf);
-    let mut tie = (0, 0, 0);
-    if draws > 0 {
-        let d = buf.iter().map(|x| x.1).min().unwrap_or(0);
-        let above = buf.iter().filter(|x| x.1 > d).count();
-        if draws == cap.saturating_sub(above) && step && first as usize > cap.saturating_add(1) {
-            tie = (d, first, above as u32);
-        } else {
-            let cap2 = (above + max_u as usize + 1).max(cap).min(slice.len() * 64);
-            shard.deepest_into(hashes, |h| *h, slice, cap2, |_| 0, buf);
-            if buf.iter().filter(|x| x.1 >= d).count() >= cap {
-                buf.retain(|x| x.1 >= d);
-            }
-        }
-    }
-    kept.extend(buf.iter().map(|&(w, d)| (base + w, d)));
-    tie
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -275,38 +241,31 @@ pub(crate) fn deepest_sharded_within_groups(
         kept.clear();
         return;
     }
-    let (multi, mut gens) = (!within_mask.is_power_of_two(), [0u64; 64]);
-    let (mut can_prune, mut attempt, mut ties) = (groups.is_empty(), 0usize, [(0, 0, 0); 64]);
-    if multi || can_prune {
+    let (multi, mut gens, mut attempt) = (!within_mask.is_power_of_two(), [0u64; 64], 0usize);
+    if multi {
         load_gens(&mut gens, within_mask, &mut shard_gen);
     }
     let mut buf = SHARD_BUF.try_with(Cell::take).unwrap_or_default();
     loop {
-        let use_top = can_prune && attempt < 15 && groups.is_empty();
         #[cfg(test)]
         if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
             hook();
         }
-        kept.clear();
+        buf.clear();
         let mut mask = within_mask;
         while mask != 0 {
             let s = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let (shard, base) = (index.shard(s), s * words_per_shard);
-            ties[s] = (0, 0, 0);
             if !shard.is_empty() {
                 let slice = &within[base..(base + words_per_shard).min(within.len())];
                 let base_id = (base * 64) as u32;
-                if use_top {
-                    ties[s] = probe_shard(shard, (hashes, slice, base_id, cap), &mut buf, kept);
-                } else {
-                    let mut hit = |l, d| {
-                        if is_set(slice, l as usize) {
-                            kept.push((base_id + l, d));
-                        }
-                    };
-                    shard.score_into(hashes, |h| *h, false, &mut hit);
-                }
+                let mut hit = |l, d| {
+                    if is_set(slice, l as usize) {
+                        buf.push((base_id + l, d));
+                    }
+                };
+                shard.score_into(hashes, |h| *h, false, &mut hit);
             }
             #[cfg(test)]
             if let Some(hook) = SHARD_PROBE_HOOK.with(|held| held.borrow_mut().take()) {
@@ -315,87 +274,22 @@ pub(crate) fn deepest_sharded_within_groups(
         }
         attempt += 1;
         if !groups.is_empty() {
-            if use_top {
-                can_prune = false;
-                if multi {
-                    load_gens(&mut gens, within_mask, &mut shard_gen);
-                }
-                continue;
-            }
-            let g = Some(groups);
-            keep_within_groups(g, hashes, block_size, usize::MAX, &mut |_| 0, kept);
+            keep_within_groups(
+                Some(groups),
+                hashes,
+                block_size,
+                usize::MAX,
+                &mut |_| 0,
+                &mut buf,
+            );
         }
         if !multi || attempt >= 16 || !load_gens(&mut gens, within_mask, &mut shard_gen) {
             break;
         }
     }
-    let d_star = ties.iter().map(|t| t.0).max().unwrap_or(0);
-    let above_g = kept.iter().filter(|x| x.1 > d_star).count();
-    if d_star == 0 || above_g >= cap {
-        keep_deepest(kept, cap, below);
-    } else {
-        buf.clear();
-        buf.extend(kept.iter().copied().filter(|x| x.1 == d_star));
-        kept.retain(|x| x.1 > d_star);
-        buf.sort_unstable_by_key(|x| x.0);
-        let (mut pos, mut avail, mut total, mut cur) = ([0usize; 64], [0u32; 64], 0u32, 0usize);
-        let mut m = within_mask;
-        while m != 0 {
-            let s = m.trailing_zeros() as usize;
-            m &= m - 1;
-            pos[s] = cur;
-            let hi = (s as u32 + 1).saturating_mul((words_per_shard * 64) as u32);
-            cur += buf[cur..].partition_point(|x| x.0 < hi);
-            avail[s] = (cur - pos[s]) as u32;
-            if ties[s].0 == d_star {
-                avail[s] = ties[s].1;
-            }
-            total += avail[s];
-        }
-        let (mut ranks, mut nonzero) = (SHARD_RANKS.try_with(Cell::take).unwrap_or_default(), 0u64);
-        ranks.clear();
-        for _ in 0..cap - above_g {
-            let (mut pick, mut m) = (below(total).min(total - 1), within_mask);
-            total -= 1;
-            while m != 0 {
-                let s = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if pick >= avail[s] {
-                    pick -= avail[s];
-                    continue;
-                }
-                avail[s] -= 1;
-                if ties[s].0 == d_star {
-                    ranks.push((s as u8, pick, kept.len()));
-                    nonzero |= u64::from(pick != 0) << s;
-                    kept.push(buf[pos[s] + (ties[s].1 - 1 - avail[s]) as usize]);
-                } else {
-                    let p = pos[s] + pick as usize;
-                    kept.push(buf[p]);
-                    buf.copy_within(p + 1..pos[s] + avail[s] as usize + 1, p);
-                }
-                break;
-            }
-        }
-        while nonzero != 0 {
-            let s = nonzero.trailing_zeros() as usize;
-            nonzero &= nonzero - 1;
-            let (base, above, sh) = (s * words_per_shard, ties[s].2 as usize, index.shard(s));
-            let slice = &within[base..(base + words_per_shard).min(within.len())];
-            let mut it = ranks.iter().filter(|r| r.0 as usize == s).map(|r| r.1);
-            let mut f = |_| it.next().unwrap_or(0);
-            sh.deepest_into(hashes, |h| *h, slice, cap, &mut f, &mut buf);
-            let ok = !load_gens(&mut gens, 1u64 << s, &mut shard_gen);
-            let end = above + (ties[s].1 - avail[s]) as usize;
-            let same = |b: &[(u32, u32)]| b.iter().all(|x| x.1 == d_star);
-            if ok && buf.get(above..end).is_some_and(same) {
-                for (k, &(_, _, slot)) in ranks.iter().filter(|r| r.0 as usize == s).enumerate() {
-                    kept[slot] = ((base * 64) as u32 + buf[above + k].0, d_star);
-                }
-            }
-        }
-        let _ = SHARD_RANKS.try_with(|cell| cell.set(ranks));
-    }
+    keep_deepest(&mut buf, cap, below);
+    kept.clear();
+    kept.extend_from_slice(&buf);
     let _ = SHARD_BUF.try_with(|cell| cell.set(buf));
 }
 
