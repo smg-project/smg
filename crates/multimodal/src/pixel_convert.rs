@@ -170,6 +170,75 @@ pub(crate) mod patch_grid_probe {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod f16_affine_probe {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    use std::cell::Cell;
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        {
+            CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        {
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod f32_bcast_run_probe {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    use std::cell::Cell;
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            CALLS.with(Cell::get)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            0
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum WireWriter {
     Half {
@@ -2656,12 +2725,16 @@ pub(crate) mod avx2 {
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     #[target_feature(enable = "avx2,fma,f16c")]
     fn write_f16_affine_fma_f16c(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+        #[cfg(test)]
+        super::f16_affine_probe::record();
         write_f16_affine_body!(dst, src, slope, intercept, fma_op);
     }
 
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     #[target_feature(enable = "avx2,f16c")]
     fn write_f16_affine_avx2_f16c(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+        #[cfg(test)]
+        super::f16_affine_probe::record();
         write_f16_affine_body!(dst, src, slope, intercept, mul_add_op);
     }
 
@@ -3722,11 +3795,15 @@ pub(crate) mod avx2 {
 
     #[target_feature(enable = "avx2,fma")]
     fn f32_bcast_run_fma(d: &mut [u8], s: &[u8], sl: f32, ic: f32) {
+        #[cfg(all(test, not(target_feature = "avx2")))]
+        super::f32_bcast_run_probe::record();
         write_f32_broadcast_run_body!(d, s, sl, ic, fma_op);
     }
 
     #[target_feature(enable = "avx2")]
     fn f32_bcast_run_avx2(d: &mut [u8], s: &[u8], sl: f32, ic: f32) {
+        #[cfg(all(test, not(target_feature = "avx2")))]
+        super::f32_bcast_run_probe::record();
         write_f32_broadcast_run_body!(d, s, sl, ic, mul_add_op);
     }
 
@@ -3739,6 +3816,24 @@ pub(crate) mod avx2 {
                 *o = f32_broadcast_scalar(v, slope, intercept);
             }
         );
+    }
+
+    #[cfg(all(test, not(target_feature = "avx2")))]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_f32_broadcast_run_nofma_for_test(
+        dst: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => f32_bcast_run_avx2(dst, src, slope, intercept),
+            _ => {
+                for (o, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                    *o = f32_broadcast_scalar(v, slope, intercept);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -6210,6 +6305,300 @@ pub(crate) mod tests {
                         assert!(guard[off + len * 2..].iter().all(|&b| b == 0xA5));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn write_f16_affine_matches_scalar_across_lengths_guards_and_mismatched_slices() {
+        let before_probe = f16_affine_probe::count();
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        assert_eq!(f16_affine_probe::count() - before_probe, 0);
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        {
+            // Three normalizations with offset != divisor and non-unit scale.
+            let cases = [
+                (
+                    "clip_r",
+                    1.0_f32 / 255.0,
+                    0.481_454_66_f32,
+                    0.268_629_54_f32,
+                ),
+                ("clip_g", 1.0_f32 / 255.0, 0.457_827_5_f32, 0.261_302_6_f32),
+                ("scaled", 0.5_f32 / 255.0, 0.37_f32, 0.61_f32),
+            ];
+            let use_fma = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("f16c")
+                && std::arch::is_x86_feature_detected!("fma");
+            let expect_avx2 = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("f16c");
+
+            for (name, scale, offset, divisor) in cases {
+                let recip = 1.0_f32 / divisor;
+                let (slope, intercept) = (scale * recip, -offset * recip);
+                for n in 0..=300_usize {
+                    let src: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+                    let want_disp: Vec<u8> = src
+                        .iter()
+                        .flat_map(|&b| {
+                            let val = if use_fma {
+                                f32::from(b).mul_add(slope, intercept)
+                            } else {
+                                f32::from(b) * slope + intercept
+                            };
+                            f32_to_f16_bits(val).to_le_bytes()
+                        })
+                        .collect();
+                    let mut want_sep = vec![0u8; n * 2];
+                    avx2::write_f16_affine_scalar(&mut want_sep, &src, slope, intercept);
+
+                    for off in 0..4_usize {
+                        let mut guarded = vec![0x5a_u8; off + n * 2 + 68];
+                        avx2::write_f16_affine(
+                            &mut guarded[off..off + n * 2],
+                            &src,
+                            slope,
+                            intercept,
+                        );
+                        assert!(
+                            guarded[..off].iter().all(|&b| b == 0x5a),
+                            "write_f16_affine prefix guard {name} len={n} off={off}"
+                        );
+                        assert_eq!(
+                            &guarded[off..off + n * 2],
+                            want_disp.as_slice(),
+                            "write_f16_affine parity {name} len={n} off={off}"
+                        );
+                        assert!(
+                            guarded[off + n * 2..].iter().all(|&b| b == 0x5a),
+                            "write_f16_affine suffix guard {name} len={n} off={off}"
+                        );
+
+                        let mut slack = vec![0x5a_u8; off + n * 2 + 68];
+                        avx2::write_f16_affine(&mut slack[off..], &src, slope, intercept);
+                        assert!(
+                            slack[..off].iter().all(|&b| b == 0x5a),
+                            "write_f16_affine slack prefix {name} len={n} off={off}"
+                        );
+                        assert_eq!(
+                            &slack[off..off + n * 2],
+                            want_disp.as_slice(),
+                            "write_f16_affine slack parity {name} len={n} off={off}"
+                        );
+                        assert!(
+                            slack[off + n * 2..].iter().all(|&b| b == 0x5a),
+                            "write_f16_affine slack suffix {name} len={n} off={off}"
+                        );
+
+                        let mut nofma = vec![0x5a_u8; off + n * 2 + 68];
+                        avx2::write_f16_affine_nofma_for_test(
+                            &mut nofma[off..off + n * 2],
+                            &src,
+                            slope,
+                            intercept,
+                        );
+                        assert!(
+                            nofma[..off].iter().all(|&b| b == 0x5a),
+                            "write_f16_affine_nofma prefix {name} len={n} off={off}"
+                        );
+                        assert_eq!(
+                            &nofma[off..off + n * 2],
+                            want_sep.as_slice(),
+                            "write_f16_affine_nofma parity {name} len={n} off={off}"
+                        );
+                        assert!(
+                            nofma[off + n * 2..].iter().all(|&b| b == 0x5a),
+                            "write_f16_affine_nofma suffix {name} len={n} off={off}"
+                        );
+                    }
+                }
+
+                for (src_len, dst_len) in [
+                    (1_usize, 3_usize),
+                    (1, 60),
+                    (1, 68),
+                    (16, 30),
+                    (17, 2),
+                    (17, 30),
+                    (33, 62),
+                    (37, 70),
+                ] {
+                    let src: Vec<u8> = (0..src_len).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                    let mut got = vec![0x5a_u8; dst_len];
+                    avx2::write_f16_affine(&mut got, &src, slope, intercept);
+                    let mut want = vec![0x5a_u8; dst_len];
+                    let elems = src_len.min(dst_len / 2);
+                    for (i, &b) in src[..elems].iter().enumerate() {
+                        let val = if use_fma {
+                            f32::from(b).mul_add(slope, intercept)
+                        } else {
+                            f32::from(b) * slope + intercept
+                        };
+                        want[i * 2..i * 2 + 2].copy_from_slice(&f32_to_f16_bits(val).to_le_bytes());
+                    }
+                    assert_eq!(
+                        got, want,
+                        "write_f16_affine mismatched {name} src_len={src_len} dst_len={dst_len}"
+                    );
+                }
+            }
+            let probe_delta = f16_affine_probe::count() - before_probe;
+            if expect_avx2 {
+                assert!(
+                    probe_delta > 0,
+                    "AVX2+F16C host must execute write_f16_affine AVX2 kernel, not scalar fallback"
+                );
+            } else {
+                assert_eq!(probe_delta, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn write_f32_broadcast_run_matches_scalar_across_lengths_guards_and_mismatched_slices() {
+        let before_probe = f32_bcast_run_probe::count();
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(f32_bcast_run_probe::count() - before_probe, 0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Three normalizations with offset != divisor and non-unit scale.
+            let bcast_div = (((255_u32 * 0x0101_0101) >> 2) + 1) as f32;
+            let cases = [
+                ("half_asym", 1.0_f32 / 255.0, 0.5_f32, 0.3_f32),
+                (
+                    "clip_r",
+                    1.0_f32 / 255.0,
+                    0.481_454_66_f32,
+                    0.268_629_54_f32,
+                ),
+                ("scaled", 0.75_f32 / 255.0, 0.37_f32, 0.61_f32),
+            ];
+            let expect_avx2 =
+                cfg!(not(target_feature = "avx2")) && std::arch::is_x86_feature_detected!("avx2");
+            let use_fma = expect_avx2 && std::arch::is_x86_feature_detected!("fma");
+
+            for (name, scale, offset, divisor) in cases {
+                let slope = (scale * 255.0) / (divisor * bcast_div);
+                let intercept = -offset / divisor;
+                let scalar_word = |b: u8, fma: bool| -> [u8; 4] {
+                    let f = (((u32::from(b) * 0x0101_0101) >> 2) + 1) as f32;
+                    let v = if fma {
+                        f.mul_add(slope, intercept)
+                    } else {
+                        f * slope + intercept
+                    };
+                    v.to_le_bytes()
+                };
+                for n in 0..=300_usize {
+                    let src: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+                    let want_disp: Vec<u8> =
+                        src.iter().flat_map(|&b| scalar_word(b, use_fma)).collect();
+                    let want_sep: Vec<u8> =
+                        src.iter().flat_map(|&b| scalar_word(b, false)).collect();
+
+                    for off in 0..4_usize {
+                        let mut guarded = vec![0x5a_u8; off + n * 4 + 68];
+                        avx2::write_f32_broadcast_run(
+                            &mut guarded[off..off + n * 4],
+                            &src,
+                            slope,
+                            intercept,
+                        );
+                        assert!(
+                            guarded[..off].iter().all(|&b| b == 0x5a),
+                            "write_f32_broadcast_run prefix {name} len={n} off={off}"
+                        );
+                        assert_eq!(
+                            &guarded[off..off + n * 4],
+                            want_disp.as_slice(),
+                            "write_f32_broadcast_run parity {name} len={n} off={off}"
+                        );
+                        assert!(
+                            guarded[off + n * 4..].iter().all(|&b| b == 0x5a),
+                            "write_f32_broadcast_run suffix {name} len={n} off={off}"
+                        );
+
+                        let mut slack = vec![0x5a_u8; off + n * 4 + 68];
+                        avx2::write_f32_broadcast_run(&mut slack[off..], &src, slope, intercept);
+                        assert!(
+                            slack[..off].iter().all(|&b| b == 0x5a),
+                            "write_f32_broadcast_run slack prefix {name} len={n} off={off}"
+                        );
+                        assert_eq!(
+                            &slack[off..off + n * 4],
+                            want_disp.as_slice(),
+                            "write_f32_broadcast_run slack parity {name} len={n} off={off}"
+                        );
+                        assert!(
+                            slack[off + n * 4..].iter().all(|&b| b == 0x5a),
+                            "write_f32_broadcast_run slack suffix {name} len={n} off={off}"
+                        );
+
+                        #[cfg(not(target_feature = "avx2"))]
+                        {
+                            let mut nofma = vec![0x5a_u8; off + n * 4 + 68];
+                            avx2::write_f32_broadcast_run_nofma_for_test(
+                                &mut nofma[off..off + n * 4],
+                                &src,
+                                slope,
+                                intercept,
+                            );
+                            assert!(
+                                nofma[..off].iter().all(|&b| b == 0x5a),
+                                "write_f32_broadcast_run_nofma prefix {name} len={n} off={off}"
+                            );
+                            assert_eq!(
+                                &nofma[off..off + n * 4],
+                                want_sep.as_slice(),
+                                "write_f32_broadcast_run_nofma parity {name} len={n} off={off}"
+                            );
+                            assert!(
+                                nofma[off + n * 4..].iter().all(|&b| b == 0x5a),
+                                "write_f32_broadcast_run_nofma suffix {name} len={n} off={off}"
+                            );
+                        }
+                        #[cfg(target_feature = "avx2")]
+                        let _ = &want_sep;
+                    }
+                }
+
+                for (src_len, dst_len) in [
+                    (1_usize, 7_usize),
+                    (1, 60),
+                    (1, 132),
+                    (16, 60),
+                    (17, 4),
+                    (33, 124),
+                    (37, 70),
+                ] {
+                    let src: Vec<u8> = (0..src_len).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                    let mut got = vec![0x5a_u8; dst_len];
+                    avx2::write_f32_broadcast_run(&mut got, &src, slope, intercept);
+                    let mut want = vec![0x5a_u8; dst_len];
+                    let elems = src_len.min(dst_len / 4);
+                    for (i, &b) in src[..elems].iter().enumerate() {
+                        want[i * 4..i * 4 + 4].copy_from_slice(&scalar_word(b, use_fma));
+                    }
+                    assert_eq!(
+                        got, want,
+                        "write_f32_broadcast_run mismatched {name} src_len={src_len} dst_len={dst_len}"
+                    );
+                }
+            }
+            let probe_delta = f32_bcast_run_probe::count() - before_probe;
+            if expect_avx2 {
+                assert!(
+                    probe_delta > 0,
+                    "AVX2 host must execute write_f32_broadcast_run AVX2 kernel, not scalar fallback"
+                );
+            } else {
+                assert_eq!(probe_delta, 0);
             }
         }
     }
