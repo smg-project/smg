@@ -396,22 +396,23 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, requests as f64])
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn added_on(&self, load: &WorkerLoad) -> f64 {
-        self.added_live(load, ReadMode::Admit)
+        self.added_live(load, ReadMode::Admit, 0)
     }
 
     fn added_for_usage(&self, load: &WorkerLoad, state: &AtomicU8) -> f64 {
-        self.added_live(load, ReadMode::Usage(state))
+        self.added_live(load, ReadMode::Usage(state), 0)
     }
 
     #[inline(always)]
-    fn added_live(&self, load: &WorkerLoad, mode: ReadMode<'_>) -> f64 {
+    fn added_live(&self, load: &WorkerLoad, mode: ReadMode<'_>, in_flight_offset: i64) -> f64 {
         let (requests, tokens, left) = load.on.read();
         let in_flight = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            live_count(load.read_in_flight(mode))
+            live_count_offset(load.read_in_flight(mode), in_flight_offset)
         };
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
@@ -448,7 +449,7 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
     ) -> ((f64, f64), f64) {
-        self.live_with(load, turn, held, stated, None)
+        self.live_with(load, turn, held, stated, None, 0)
     }
 
     fn live_with(
@@ -458,19 +459,16 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
         deferred: Option<&mut worker::DeferredPanics>,
+        in_flight_offset: i64,
     ) -> ((f64, f64), f64) {
+        let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
         let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            let added = match deferred {
-                Some(deferred) => self.added_live(load, ReadMode::AdmitDeferred(deferred)),
-                None => self.added_on(load),
-            };
-            return (held, added);
+            return (held, self.added_live(load, mode, in_flight_offset));
         };
         let in_f = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
-            live_count(load.read_in_flight(mode))
+            live_count_offset(load.read_in_flight(mode), in_flight_offset)
         };
         let added = self.weighed_units([r, t, l, in_f]);
         ((stated.reported(), 0.0), added)
@@ -1256,6 +1254,15 @@ fn live_count(count: i64) -> f64 {
         f64::INFINITY
     } else {
         count as f64
+    }
+}
+
+#[inline(always)]
+fn live_count_offset(count: i64, offset: i64) -> f64 {
+    if count == i64::MAX {
+        f64::INFINITY
+    } else {
+        count.saturating_sub(offset).max(0) as f64
     }
 }
 

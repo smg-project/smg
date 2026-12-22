@@ -4,6 +4,7 @@ use std::{
     any::Any,
     hint,
     panic::{catch_unwind, AssertUnwindSafe},
+    ptr,
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
@@ -60,8 +61,7 @@ impl DecodeDiscount<'_> {
                 .load
                 .live_worker
                 .as_ref()
-                .and_then(Weak::upgrade)
-                .is_some_and(|live| Arc::ptr_eq(&live, worker)),
+                .is_some_and(|live| ptr::addr_eq(Weak::as_ptr(live), Arc::as_ptr(worker))),
             Some(AheadDiscount::Key(target)) => target == key,
             None => false,
         }
@@ -322,31 +322,11 @@ impl Verdicts<'_> {
                 }
                 #[cfg(test)]
                 super::run_the_discounted_read_step();
-                let raw = member.load.in_flight();
-                if raw == i64::MAX {
-                    if member.load.load_panicked.load(SeqCst) {
-                        member.stabilize(false);
-                        return true;
-                    }
-                    if member.load.restating.load(SeqCst) == turn {
-                        return true;
-                    }
-                    continue;
+                let (held_use, added) = rule.live_with(&member.load, turn, held, stated, None, 1);
+                if added == f64::INFINITY && member.load.load_panicked.load(SeqCst) {
+                    member.stabilize(false);
+                    return true;
                 }
-                let in_f = raw.saturating_sub(1).max(0) as f64;
-                let (held_use, added) = match rule.live_units(&member.load, turn, held.1) {
-                    Some([r, t, l]) => (
-                        (stated.reported(), 0.0),
-                        rule.weighed_units([r, t, l, in_f]),
-                    ),
-                    None => {
-                        let (r, t, l) = member.load.on.read();
-                        (
-                            held,
-                            rule.weighed_units([r as f64, t as f64, l as f64, in_f]),
-                        )
-                    }
-                };
                 if member.load.restating.load(SeqCst) == turn {
                     let (over, back) = rule.marks(entries, level, cap);
                     let overloaded = if word & over_bit(at, level) != 0 {
@@ -1013,7 +993,7 @@ impl Since {
                     continue;
                 }
                 let live = if rule.reads_sends() {
-                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred))
+                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred), 0)
                 } else {
                     (held, 0.0)
                 };
@@ -1219,6 +1199,7 @@ impl Since {
                         held,
                         stated,
                         room_guard.is_some().then_some(&mut *deferred),
+                        0,
                     )
                 } else {
                     (held, 0.0)
