@@ -4,7 +4,7 @@
 #[cfg(feature = "controller")]
 use std::any::Any;
 #[cfg(feature = "in-process")]
-use std::any::TypeId;
+use std::{any::TypeId, sync::Weak};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -14,7 +14,7 @@ use std::{
             AtomicBool, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
-        Arc, OnceLock, Weak,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -23,11 +23,6 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
-#[cfg(any(
-    feature = "controller",
-    all(feature = "in-process", feature = "follower")
-))]
-use smg_worker::UNKNOWN_MODEL_ID;
 use smg_worker::{
     connection::{
         engine::EngineConnector,
@@ -35,11 +30,13 @@ use smg_worker::{
     },
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::{BasicWorker, Worker},
-    registry::{worker_model_ids, Generation, WorkerId as ObjectId, WorkerRegistry},
+    registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
 #[cfg(feature = "in-process")]
 use smg_worker::{labels, worker::WorkerType};
+#[cfg(feature = "controller")]
+use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
@@ -121,36 +118,8 @@ struct Laid {
     object: Arc<dyn Worker>,
     count: Arc<dyn HostCount>,
     since: Arc<Since>,
-    /// Predecessor replaced during a multi-row reconcile: a lent list still holding it was
-    /// published mid-reconcile (replacements bypass `batch_membership` at `registry.rs:2591`).
-    #[cfg_attr(
-        not(all(feature = "in-process", feature = "follower")),
-        expect(dead_code, reason = "read by a following gateway's placement")
-    )]
-    replaced: Option<Weak<dyn Worker>>,
     #[cfg(feature = "in-process")]
     stated: Stated,
-}
-
-#[cfg(all(feature = "in-process", feature = "follower"))]
-pub(crate) struct ReconcileEntry {
-    pub(crate) worker: Arc<dyn Worker>,
-    pub(crate) replaced: Option<Weak<dyn Worker>>,
-    pub(crate) in_flight: bool,
-}
-
-#[derive(Default)]
-struct Reconcile {
-    #[cfg_attr(
-        not(all(feature = "in-process", feature = "follower")),
-        expect(dead_code, reason = "read by a following gateway's placement")
-    )]
-    pending: FxHashMap<WorkerId, Arc<dyn Worker>>,
-    #[cfg_attr(
-        not(all(feature = "in-process", feature = "follower")),
-        expect(dead_code, reason = "read by a following gateway's placement")
-    )]
-    partial_lists: Vec<Weak<[Arc<dyn Worker>]>>,
 }
 
 #[cfg(feature = "follower")]
@@ -392,8 +361,6 @@ pub struct Objects<G> {
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
     leaving: AtomicU32,
-    /// Leaf lock: tracks rows being laid and intermediate list generations during multi-row reconcile.
-    reconcile: RwLock<Reconcile>,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
     /// Held across the registry's write (`StagedGuard`): take it with no `held` or registry lock
@@ -469,7 +436,6 @@ impl<G: Generation> Objects<G> {
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
             leaving: AtomicU32::new(0),
-            reconcile: RwLock::new(Reconcile::default()),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -553,49 +519,6 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn leaving(&self) -> bool {
         self.leaving.load(Acquire) != 0
-    }
-
-    #[cfg(all(feature = "in-process", feature = "follower"))]
-    pub(crate) fn reconcile_entry(&self, row: WorkerId) -> Option<ReconcileEntry> {
-        if let Some(worker) = self.reconcile.read().pending.get(&row) {
-            return Some(ReconcileEntry {
-                worker: Arc::clone(worker),
-                replaced: None,
-                in_flight: true,
-            });
-        }
-        self.held
-            .read()
-            .objects
-            .get(&row)
-            .map(|(_, laid)| ReconcileEntry {
-                worker: Arc::clone(&laid.object),
-                replaced: laid.replaced.clone(),
-                in_flight: false,
-            })
-    }
-
-    #[cfg(all(feature = "in-process", feature = "follower"))]
-    pub(crate) fn is_partial_list(&self, list: &Arc<[Arc<dyn Worker>]>) -> bool {
-        self.reconcile.read().partial_lists.iter().any(|weak| {
-            weak.upgrade()
-                .is_some_and(|partial| Arc::ptr_eq(&partial, list))
-        })
-    }
-
-    #[cfg(all(feature = "in-process", feature = "follower"))]
-    pub(crate) fn in_generation(&self, model: &str, worker: &Arc<dyn Worker>) -> bool {
-        if model == UNKNOWN_MODEL_ID {
-            return self
-                .registry
-                .get_by_url(worker.url())
-                .is_some_and(|listed| Arc::ptr_eq(&listed, worker));
-        }
-        self.registry.model_generation(model).is_some_and(|gen| {
-            gen.members()
-                .iter()
-                .any(|listed| Arc::ptr_eq(listed, worker))
-        })
     }
 
     /// Give every object the holder builds `connector`, which makes the object's engine connection.
@@ -730,7 +653,7 @@ impl<G: Generation> Objects<G> {
                 models: stood.models.clone(),
                 ..RowRemainder::of(&row)
             };
-            self.put_beside(&row, self.build_again(&row), beside, OldLife::Ends, None);
+            self.put_beside(&row, self.build_again(&row), beside, OldLife::Ends);
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
         }
@@ -1012,15 +935,12 @@ impl<G: Generation> Objects<G> {
 
     fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>, old: OldLife) {
         let mut seen = FxHashSet::default();
-        let mut keep = vec![false; rows.len()];
-        for (at, row) in rows.iter().enumerate().rev() {
-            keep[at] = seen.insert(row.id);
-        }
-        let rows: Vec<&WorkerRow> = rows
+        let mut rows: Vec<&WorkerRow> = rows
             .iter()
-            .zip(keep)
-            .filter_map(|(row, last)| last.then_some(row))
+            .rev()
+            .filter(|row| seen.insert(row.id))
             .collect();
+        rows.reverse();
         let taken: HashSet<&str> = if gone.is_empty() {
             HashSet::new()
         } else {
@@ -1030,69 +950,30 @@ impl<G: Generation> Objects<G> {
             .iter()
             .map(|row| (!self.stands(row)).then(|| self.build(row)))
             .collect();
-        let laid = built.iter().filter(|w| w.is_some()).count();
-        let multi = laid > 1;
-        let olds: Vec<Option<Arc<dyn Worker>>> = if multi {
-            rows.iter()
-                .zip(&built)
-                .map(|(row, w)| {
-                    (w.is_some() && self.dials_row(row.facts.reachable_from))
-                        .then(|| self.registry.get_by_url(&row.facts.key))
-                        .flatten()
-                })
-                .collect()
-        } else {
-            vec![None; rows.len()]
-        };
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
-        struct ClearReconcile<'a>(&'a RwLock<Reconcile>);
-        impl Drop for ClearReconcile<'_> {
-            fn drop(&mut self) {
-                let mut state = self.0.write();
-                state.pending.clear();
-                state.partial_lists.retain(|w| w.strong_count() > 0);
-            }
-        }
-        let _guard = multi.then(|| {
-            let mut state = self.reconcile.write();
-            state.partial_lists.retain(|w| w.strong_count() > 0);
-            for (row, worker) in rows.iter().zip(&built) {
-                if let Some(worker) = worker {
-                    if self.dials_row(row.facts.reachable_from) {
-                        state.pending.insert(row.id, Arc::clone(worker));
-                    }
-                }
-            }
-            ClearReconcile(&self.reconcile)
-        });
+        let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
+        let mutations = built.iter().filter(|w| w.is_some()).count();
+        let count = gone.len() + replaced.len() + mutations;
         #[cfg(feature = "in-process")]
         let _outgoing = self.hold_outgoing();
-        let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
-            let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
-
+        let _staged = self.registry.batch_membership_atomic(count, || {
             for id in gone {
                 self.end(id);
             }
-            let mut laid_done = 0;
-            for ((row, worker), old_w) in rows.iter().zip(built).zip(olds) {
+            #[cfg(all(test, feature = "in-process", feature = "follower"))]
+            let mut laid_done = 0usize;
+            for (row, worker) in rows.iter().zip(built) {
                 if let Some(worker) = worker {
-                    laid_done += 1;
-                    let dialed = self.dials_row(row.facts.reachable_from);
-                    let prev = old_w.as_ref().map(Arc::downgrade);
-                    self.put_as(row, Arc::clone(&worker), old, prev);
-                    if multi && laid_done < laid && dialed {
-                        let mut state = self.reconcile.write();
-                        state
-                            .partial_lists
-                            .push(Arc::downgrade(self.registry.global_generation().members()));
-                        for model in worker_model_ids(&worker) {
-                            if let Some(gen) = self.registry.canonical_model_generation(&model) {
-                                state.partial_lists.push(Arc::downgrade(gen.members()));
+                    self.put(row, worker, old);
+                    #[cfg(all(test, feature = "in-process", feature = "follower"))]
+                    {
+                        laid_done += 1;
+                        RECONCILE_PUT.with(|s| {
+                            if let Some(hook) = s.borrow_mut().as_mut() {
+                                hook(laid_done);
                             }
-                        }
+                        });
                     }
-                    #[cfg(test)]
-                    run_reconcile_put();
                 } else if self.remade(row) {
                     self.restate(row);
                 }
@@ -1100,12 +981,12 @@ impl<G: Generation> Objects<G> {
             for id in replaced {
                 self.end(id);
             }
-            // Keep staged row data live through `MembershipBatch::drop`'s fleet publication.
-            #[cfg(feature = "controller")]
+            // Keep staged row data live through atomic batch flush and fleet publication.
+            #[cfg(feature = "in-process")]
             {
                 self.enter_staged(None, None)
             }
-            #[cfg(not(feature = "controller"))]
+            #[cfg(not(feature = "in-process"))]
             {
                 None::<()>
             }
@@ -1257,21 +1138,11 @@ impl<G: Generation> Objects<G> {
     }
 
     fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
-        self.put_as(row, object, old, None);
-    }
-
-    fn put_as(
-        &self,
-        row: &WorkerRow,
-        object: Arc<dyn Worker>,
-        old: OldLife,
-        replaced: Option<Weak<dyn Worker>>,
-    ) {
         // Read off the object as built: behind the registry's write it
         // reads the status it was handed.
         let anew = old == OldLife::HandsOn && object.status() == ObjectStatus::Pending;
         let old = if anew { OldLife::HandsOnAnew } else { old };
-        self.put_beside(row, object, RowRemainder::of(row), old, replaced);
+        self.put_beside(row, object, RowRemainder::of(row), old);
     }
 
     fn put_beside(
@@ -1280,7 +1151,6 @@ impl<G: Generation> Objects<G> {
         object: Arc<dyn Worker>,
         beside: RowRemainder,
         old: OldLife,
-        replaced: Option<Weak<dyn Worker>>,
     ) {
         #[cfg(feature = "in-process")]
         let _outgoing = self.hold_outgoing();
@@ -1327,7 +1197,6 @@ impl<G: Generation> Objects<G> {
             object: Arc::clone(&object),
             count: host_count::of(&object),
             since,
-            replaced: replaced.clone(),
             #[cfg(feature = "in-process")]
             stated,
         };
@@ -1349,7 +1218,6 @@ impl<G: Generation> Objects<G> {
                 object: Arc::clone(&object),
                 count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
                 since: Arc::clone(&laid.since),
-                replaced,
                 #[cfg(feature = "in-process")]
                 stated: laid.stated,
             };
@@ -1418,7 +1286,6 @@ impl<G: Generation> Objects<G> {
             count: host_count::of(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
-            replaced: None,
             #[cfg(feature = "in-process")]
             stated,
         };
@@ -1933,6 +1800,15 @@ pub(crate) fn take_remainders_calls() -> usize {
     REMAINDERS_CALLS.with(|calls| calls.replace(0))
 }
 
+#[cfg(all(test, feature = "in-process", feature = "follower"))]
+type ReconcilePutHook = Box<dyn FnMut(usize)>;
+
+#[cfg(all(test, feature = "in-process", feature = "follower"))]
+thread_local! {
+    static RECONCILE_PUT: std::cell::RefCell<Option<ReconcilePutHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(all(test, feature = "in-process"))]
 thread_local! {
     static FIXED_FACTS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1949,6 +1825,18 @@ impl<G> Objects<G> {
 
     pub(super) fn staged_len(&self) -> usize {
         self.staged.lock().by_object.len()
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn on_reconcile_put_for_test(hook: impl FnMut(usize) + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RECONCILE_PUT.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        RECONCILE_PUT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
     }
 
     #[cfg(feature = "controller")]
@@ -1971,27 +1859,6 @@ impl<G> Objects<G> {
     #[cfg(feature = "controller")]
     pub(crate) fn ring_cache_contains(&self, model: &str) -> bool {
         self.rings.lock().iter().any(|(kept, _)| &**kept == model)
-    }
-}
-
-#[cfg(test)]
-impl<G> Objects<G> {
-    pub(crate) fn on_reconcile_put(step: impl FnOnce() + 'static) {
-        RECONCILE_PUT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static RECONCILE_PUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn run_reconcile_put() {
-    let step = RECONCILE_PUT.with(|slot| slot.borrow_mut().take());
-    if let Some(step) = step {
-        step();
     }
 }
 

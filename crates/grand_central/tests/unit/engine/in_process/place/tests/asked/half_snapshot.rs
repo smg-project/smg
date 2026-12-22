@@ -3,17 +3,37 @@ use std::{sync::mpsc, thread, time::Instant};
 use smg_worker::{worker::WorkerStatus as ObjectStatus, UNKNOWN_MODEL_ID};
 
 use super::*;
-use crate::store::{Position, StoreCheckpoint, WorkerRow, WorkerStatus};
+use crate::{
+    engine::Role,
+    store::{Position, StoreCheckpoint, WorkerRow, WorkerStatus},
+};
 
 fn snapshot_row(at: usize, id: u64, labels: &[(&str, &str)]) -> WorkerRow {
-    let key = format!("http://worker-{at}:8000");
+    snapshot_row_with(at, id, MODEL, Role::Single, WireModes::HTTP, labels)
+}
+
+fn snapshot_row_with(
+    at: usize,
+    id: u64,
+    model: &str,
+    role: Role,
+    wire_modes: WireModes,
+    labels: &[(&str, &str)],
+) -> WorkerRow {
+    let scheme = match wire_modes {
+        WireModes::GRPC => "grpc",
+        WireModes::ZMQ => "zmq",
+        _ => "http",
+    };
+    let key = format!("{scheme}://worker-{at}:8000");
     let mut facts = WorkerFacts {
         key: key.clone(),
         engine: key,
         incarnation: 2,
-        models: vec![MODEL.to_owned()],
+        role,
+        models: vec![model.to_owned()],
         dp_size: 1,
-        wire_modes: WireModes::HTTP,
+        wire_modes,
         reachable_from: Reachability::Any,
         ..WorkerFacts::default()
     };
@@ -31,12 +51,17 @@ fn snapshot_row(at: usize, id: u64, labels: &[(&str, &str)]) -> WorkerRow {
     }
 }
 
+fn pool_of(objects: &Objects<Members>, gen: &Members, role: Role) -> PublishedList {
+    PublishedList::new(Arc::clone(objects.lent(gen, role).workers))
+}
+
 #[tokio::test(start_paused = true)]
-async fn half_replaced_snapshot_does_not_funnel_primary_miss_onto_alternate() {
+async fn paused_multi_row_takeover_never_exposes_half_replaced_model_generation() {
     let mut peer = Peer::new(8);
     peer.read_hello().await;
     let host = Host::new(2, &peer);
-    let old_w0 = Arc::clone(&host.workers[0]);
+    let old0 = Arc::clone(&host.workers[0]);
+    let old1 = Arc::clone(&host.workers[1]);
 
     let (new0, new1) = (WorkerId(901), WorkerId(902));
     let cut = StoreCheckpoint {
@@ -44,29 +69,77 @@ async fn half_replaced_snapshot_does_not_funnel_primary_miss_onto_alternate() {
         epoch: 10,
         rows: vec![snapshot_row(0, new0.0, &[]), snapshot_row(1, new1.0, &[])],
     };
-    assert!(host.objects.watch_from(&host.store, cut));
+    let (_, asked_mid) = host
+        .asked(&mut peer, &host.request(), pick_of(&[new1, new0]))
+        .await;
+    let (_, asked_stale) = host
+        .asked(&mut peer, &host.request(), pick_of(&[new1, new0]))
+        .await;
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let (mid_gen, mid_gave_up, mid_profile) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 1 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx.recv().expect("reconcile paused after new0");
+
+        let mid_gen = objects
+            .registry()
+            .model_generation(MODEL)
+            .expect("model generation stands");
+        assert_eq!(mid_gen.members().len(), 2);
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old0)));
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old1)));
+
+        let mid_list = pool_of(objects, &mid_gen, Role::Single);
+        let mid_req = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(mid_list.lent()))
+        };
+        let (placed, gave_up) = asked_mid.place_saying(&mid_req);
+        let profile = placed.expect("local fallback").profile;
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (mid_gen, gave_up, profile)
+    });
+
+    assert_eq!(mid_gave_up, Some(GivenUp::NoTargetHeld));
+    assert_eq!(mid_profile, "round_robin");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+
+    let stale_list = pool_of(objects, &mid_gen, Role::Single);
+    let stale_req = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(stale_list.lent()))
+    };
+    let (placed, gave_up) = asked_stale.place_saying(&stale_req);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    assert_eq!(placed.expect("local fallback").profile, "round_robin");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+
     let laid0 = host.objects.object_of(new0).expect("new0 laid");
     let laid1 = host.objects.object_of(new1).expect("new1 laid");
     laid0.set_status(ObjectStatus::Ready);
     laid1.set_status(ObjectStatus::Ready);
 
-    let half: Arc<[Arc<dyn Worker>]> = Arc::from([old_w0, Arc::clone(&laid1)]);
-    let half_list = PublishedList::new(half);
-    let half_req = PlaceRequest {
-        request_id: Some(ID),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(half_list.lent()))
-    };
-    let (_, asked) = host
-        .asked(&mut peer, &half_req, pick_of(&[new0, new1]))
-        .await;
-    let (placed, gave_up) = asked.place_saying(&half_req);
-    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
-    let placed = placed.expect("local fallback");
-    assert_eq!(placed.profile, "round_robin");
-    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
-
-    let whole: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&laid0), Arc::clone(&laid1)]);
-    let whole_list = PublishedList::new(whole);
+    let final_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("final generation");
+    assert!(final_gen.members().iter().any(|w| Arc::ptr_eq(w, &laid0)));
+    assert!(final_gen.members().iter().any(|w| Arc::ptr_eq(w, &laid1)));
+    let whole_list = pool_of(&host.objects, &final_gen, Role::Single);
     let whole_req = PlaceRequest {
         request_id: Some(ID),
         ..PlaceRequest::of(MODEL, WorkerLists::Single(whole_list.lent()))
@@ -87,47 +160,354 @@ async fn half_replaced_snapshot_does_not_funnel_primary_miss_onto_alternate() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn non_realtime_primary_in_snapshot_still_falls_through_to_realtime_alternate() {
-    let mut peer = Peer::speaking(4, 3);
+async fn paused_multi_row_takeover_never_exposes_half_replaced_global_generation_for_wildcard() {
+    let mut peer = Peer::new(8);
     peer.read_hello().await;
-    let host = Host::new(3, &peer);
+    let host = Host::new(2, &peer);
+    let old0 = Arc::clone(&host.workers[0]);
+    let old1 = Arc::clone(&host.workers[1]);
 
-    let (new0, new1, new2) = (WorkerId(911), WorkerId(912), WorkerId(913));
+    let (new0, new1) = (WorkerId(941), WorkerId(942));
+    let cut = StoreCheckpoint {
+        at: Position { seq: 10, term: 2 },
+        epoch: 10,
+        rows: vec![snapshot_row(0, new0.0, &[]), snapshot_row(1, new1.0, &[])],
+    };
+    let (_, asked_mid) = host
+        .asked(&mut peer, &host.request(), pick_of(&[new1, new0]))
+        .await;
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let (mid_gave_up, mid_profile) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 1 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx.recv().expect("reconcile paused after new0");
+
+        let mid_fleet = objects.registry().global_generation();
+        assert_eq!(mid_fleet.members().len(), 2);
+        assert!(mid_fleet.members().iter().any(|w| Arc::ptr_eq(w, &old0)));
+        assert!(mid_fleet.members().iter().any(|w| Arc::ptr_eq(w, &old1)));
+
+        let mid_list = pool_of(objects, &mid_fleet, Role::Single);
+        let mid_req = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(UNKNOWN_MODEL_ID, WorkerLists::Single(mid_list.lent()))
+        };
+        let (placed, gave_up) = asked_mid.place_saying(&mid_req);
+        let profile = placed.expect("local fallback").profile;
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (gave_up, profile)
+    });
+
+    assert_eq!(mid_gave_up, Some(GivenUp::NoTargetHeld));
+    assert_eq!(mid_profile, "round_robin");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_pd_decode_rebuild_and_add_never_exposes_partial_decode_pool() {
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let host = Host::stating(paired(), 3, &peer, |at, stated| {
+        stated.role = if at < 2 { Role::Prefill } else { Role::Decode };
+    });
+    let old_d1 = Arc::clone(&host.workers[2]);
+    let keep_p0 = host
+        .objects
+        .row_of(&host.objects.object(host.rows[0]).expect("p0 obj"))
+        .expect("p0 row");
+    let keep_p1 = host
+        .objects
+        .row_of(&host.objects.object(host.rows[1]).expect("p1 obj"))
+        .expect("p1 row");
+    let (p0, p1) = (keep_p0.id, keep_p1.id);
+
+    let (new_d1, new_d0) = (WorkerId(961), WorkerId(962));
     let cut = StoreCheckpoint {
         at: Position { seq: 10, term: 2 },
         epoch: 10,
         rows: vec![
-            snapshot_row(0, new0.0, &[]),
-            snapshot_row(1, new1.0, &[("realtime", "true")]),
-            snapshot_row(2, new2.0, &[("realtime", "true")]),
+            keep_p0,
+            keep_p1,
+            snapshot_row_with(2, new_d1.0, MODEL, Role::Decode, WireModes::HTTP, &[]),
+            snapshot_row_with(3, new_d0.0, MODEL, Role::Decode, WireModes::HTTP, &[]),
         ],
     };
-    assert!(host.objects.watch_from(&host.store, cut));
-    let laid0 = host.objects.object_of(new0).expect("new0 laid");
-    let laid1 = host.objects.object_of(new1).expect("new1 laid");
-    let laid2 = host.objects.object_of(new2).expect("new2 laid");
-    laid0.set_status(ObjectStatus::Ready);
-    laid1.set_status(ObjectStatus::Ready);
-    laid2.set_status(ObjectStatus::Ready);
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0_u32, 1][..]]);
+    let init_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("init gen");
+    let init_prefills = pool_of(&host.objects, &init_gen, Role::Prefill);
+    let init_decodes = pool_of(&host.objects, &init_gen, Role::Decode);
+    let init_lists = PairLists::of(init_prefills.lent(), init_decodes.lent(), &classes, &Open);
+    let init_req = PairHost::request(ID, init_lists);
+    let (_, asked_mid) = host
+        .asked(
+            &mut peer,
+            &init_req,
+            pairs_of(&[(p0, new_d0), (p1, new_d1)]),
+        )
+        .await;
 
-    let realtime_only: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&laid1), Arc::clone(&laid2)]);
-    let list = PublishedList::new(realtime_only);
-    let mut req = PlaceRequest {
-        request_id: Some(ID),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
-    };
-    req.demands.realtime = true;
-    let (_, asked) = host.asked(&mut peer, &req, pick_of(&[new0, new1])).await;
-    let (placed, gave_up) = asked.place_saying(&req);
+    let objects = &host.objects;
+    let store = &host.store;
+    let (mid_gave_up, mid_profile) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 1 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx.recv().expect("reconcile paused after new_d1");
+
+        let mid_gen = objects.registry().model_generation(MODEL).expect("mid gen");
+        let mid_prefills = pool_of(objects, &mid_gen, Role::Prefill);
+        let mid_decodes = pool_of(objects, &mid_gen, Role::Decode);
+        assert_eq!(mid_decodes.lent().workers.len(), 1);
+        assert!(Arc::ptr_eq(&mid_decodes.lent().workers[0], &old_d1));
+
+        let mid_lists = PairLists::of(mid_prefills.lent(), mid_decodes.lent(), &classes, &Open);
+        let mid_req = PairHost::request(ID, mid_lists);
+        let (placed, gave_up) = asked_mid.place_saying(&mid_req);
+        let profile = placed.expect("local fallback").profile;
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (gave_up, profile)
+    });
+
+    assert_eq!(mid_gave_up, Some(GivenUp::NoTargetHeld));
+    assert_ne!(mid_profile, "controller");
+    assert_eq!(
+        report(&mut peer).await,
+        released_whole(Reason::CommitFailed)
+    );
+
+    let laid_d0 = host.objects.object_of(new_d0).expect("new_d0 laid");
+    let laid_d1 = host.objects.object_of(new_d1).expect("new_d1 laid");
+    laid_d0.set_status(ObjectStatus::Ready);
+    laid_d1.set_status(ObjectStatus::Ready);
+
+    let final_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("final gen");
+    let final_prefills = pool_of(&host.objects, &final_gen, Role::Prefill);
+    let final_decodes = pool_of(&host.objects, &final_gen, Role::Decode);
+    let final_lists = PairLists::of(final_prefills.lent(), final_decodes.lent(), &classes, &Open);
+    let final_req = PairHost::request(ID, final_lists);
+    let (_, asked_final) = host
+        .asked(
+            &mut peer,
+            &final_req,
+            pairs_of(&[(p0, new_d0), (p1, new_d1)]),
+        )
+        .await;
+    let (placed, gave_up) = asked_final.place_saying(&final_req);
     assert_eq!(gave_up, None);
-    let mut placed = placed.expect("controller realtime alternate");
+    let mut placed = placed.expect("controller pair placement");
     assert_eq!(placed.profile, "controller");
-    assert!(Arc::ptr_eq(&placed.worker, &laid1));
-    placed.sent(Side::Single);
+    assert!(Arc::ptr_eq(
+        placed.decode.as_ref().expect("decode"),
+        &laid_d0
+    ));
+    placed.sent(Side::Prefill);
     let Frame::Dispatched(sent) = report(&mut peer).await else {
         panic!("expected Dispatched");
     };
-    assert_eq!(sent.target_index, 1);
+    assert_eq!(sent.target_index, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_model_move_never_exposes_intermediate_single_worker_generation() {
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    let old_b = Arc::clone(&host.workers[0]);
+    let old_c = Arc::clone(&host.workers[1]);
+
+    let (new_b, moved_c, added_a) = (WorkerId(971), WorkerId(972), WorkerId(973));
+    let cut = StoreCheckpoint {
+        at: Position { seq: 10, term: 2 },
+        epoch: 10,
+        rows: vec![
+            snapshot_row(0, new_b.0, &[]),
+            snapshot_row_with(
+                1,
+                moved_c.0,
+                "other-model",
+                Role::Single,
+                WireModes::HTTP,
+                &[],
+            ),
+            snapshot_row(2, added_a.0, &[]),
+        ],
+    };
+    let (_, asked_mid) = host
+        .asked(&mut peer, &host.request(), pick_of(&[added_a, new_b]))
+        .await;
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let (mid_gave_up, mid_profile) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 2 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx
+            .recv()
+            .expect("reconcile paused after new_b and moved_c");
+
+        let mid_gen = objects
+            .registry()
+            .model_generation(MODEL)
+            .expect("mid model generation");
+        assert_eq!(mid_gen.members().len(), 2);
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old_b)));
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old_c)));
+        assert!(objects.registry().model_generation("other-model").is_none());
+
+        let mid_list = pool_of(objects, &mid_gen, Role::Single);
+        let mid_req = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(mid_list.lent()))
+        };
+        let (placed, gave_up) = asked_mid.place_saying(&mid_req);
+        let profile = placed.expect("local fallback").profile;
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (gave_up, profile)
+    });
+
+    assert_eq!(mid_gave_up, Some(GivenUp::NoTargetHeld));
+    assert_eq!(mid_profile, "round_robin");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+
+    let final_gen = host
+        .objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("final generation");
+    let laid_a = host.objects.object_of(added_a).expect("added_a");
+    let laid_b = host.objects.object_of(new_b).expect("new_b");
+    assert_eq!(final_gen.members().len(), 2);
+    assert!(final_gen.members().iter().any(|w| Arc::ptr_eq(w, &laid_a)));
+    assert!(final_gen.members().iter().any(|w| Arc::ptr_eq(w, &laid_b)));
+    assert_eq!(
+        host.objects
+            .registry()
+            .model_generation("other-model")
+            .expect("other-model")
+            .members()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_mixed_grpc_and_zmq_pool_rebuild_never_exposes_partial_pool() {
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let host = Host::stating(preset("round_robin"), 2, &peer, |at, stated| {
+        let (scheme, mode) = if at == 0 {
+            ("zmq", WireModes::ZMQ)
+        } else {
+            ("grpc", WireModes::GRPC)
+        };
+        let key = format!("{scheme}://worker-{at}:8000");
+        stated.key = key.clone();
+        stated.engine = key;
+        stated.wire_modes = mode;
+    });
+    let old_z = Arc::clone(&host.workers[0]);
+    let old_b = Arc::clone(&host.workers[1]);
+    let keep_z = host
+        .objects
+        .row_of(&host.objects.object(host.rows[0]).expect("z obj"))
+        .expect("z row");
+
+    let (new_b, new_a) = (WorkerId(981), WorkerId(982));
+    let cut = StoreCheckpoint {
+        at: Position { seq: 10, term: 2 },
+        epoch: 10,
+        rows: vec![
+            keep_z,
+            snapshot_row_with(1, new_b.0, MODEL, Role::Single, WireModes::GRPC, &[]),
+            snapshot_row_with(2, new_a.0, MODEL, Role::Single, WireModes::GRPC, &[]),
+        ],
+    };
+    let (_, asked_mid) = host
+        .asked(&mut peer, &host.request(), pick_of(&[new_a, new_b]))
+        .await;
+
+    let objects = &host.objects;
+    let store = &host.store;
+    let (mid_gave_up, mid_profile) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 1 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            });
+            assert!(objects.watch_from(store, cut));
+        });
+        paused_rx.recv().expect("reconcile paused after new_b");
+
+        let mid_gen = objects
+            .registry()
+            .model_generation(MODEL)
+            .expect("mid generation");
+        assert_eq!(mid_gen.members().len(), 2);
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old_z)));
+        assert!(mid_gen.members().iter().any(|w| Arc::ptr_eq(w, &old_b)));
+
+        let mid_list = pool_of(objects, &mid_gen, Role::Single);
+        let mid_req = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(mid_list.lent()))
+        };
+        let (placed, gave_up) = asked_mid.place_saying(&mid_req);
+        let profile = placed.expect("local fallback").profile;
+
+        resume_tx.send(()).expect("resume reconcile");
+        writer.join().expect("reconcile finished");
+        (gave_up, profile)
+    });
+
+    assert_eq!(mid_gave_up, Some(GivenUp::NoTargetHeld));
+    assert_eq!(mid_profile, "round_robin");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
 }
 
 #[tokio::test(start_paused = true)]
@@ -160,7 +540,6 @@ async fn unrelated_reconciliation_does_not_suppress_realtime_alternate() {
     }
     let laid1 = host.objects.object_of(rt1).expect("rt1");
     let laid2 = host.objects.object_of(rt2).expect("rt2");
-    let old4_worker = host.objects.object_of(old4).expect("old4");
     let keep_rows = [rt0, rt1, rt2]
         .iter()
         .map(|&id| {
@@ -190,15 +569,17 @@ async fn unrelated_reconciliation_does_not_suppress_realtime_alternate() {
         .asked(&mut peer, &host.request(), pick_of(&[new4, new3]))
         .await;
 
-    let (paused_tx, paused_rx) = mpsc::channel();
-    let (resume_tx, resume_rx) = mpsc::channel();
     let objects = &host.objects;
     let store = &host.store;
     let (rt_res, rt_gave_up, aff_gave_up, aff_profile) = thread::scope(|scope| {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
         let writer = scope.spawn(move || {
-            Objects::<Members>::on_reconcile_put(move || {
-                paused_tx.send(()).expect("signal paused");
-                resume_rx.recv().expect("wait resume");
+            let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                if done == 1 {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv();
+                }
             });
             assert!(objects.watch_from(store, next_cut));
         });
@@ -206,12 +587,14 @@ async fn unrelated_reconciliation_does_not_suppress_realtime_alternate() {
 
         let (rt_placed, rt_gave_up) = rt_asked.place_saying(&rt_req);
 
-        let laid3 = objects.object_of(new3).expect("new3 laid before pause");
-        laid3.set_status(ObjectStatus::Ready);
-        let half_aff = PublishedList::new(Arc::from([old4_worker, Arc::clone(&laid3)]));
+        let mid_gen = objects
+            .registry()
+            .model_generation(MODEL)
+            .expect("mid generation");
+        let aff_list = pool_of(objects, &mid_gen, Role::Single);
         let aff_req = PlaceRequest {
             request_id: Some(ID),
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(half_aff.lent()))
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(aff_list.lent()))
         };
         let (aff_placed, aff_gave_up) = aff_asked.place_saying(&aff_req);
         let aff_profile = aff_placed.expect("local fallback").profile;
@@ -275,144 +658,4 @@ async fn settled_narrowed_list_after_watch_snapshot_keeps_alternate() {
         panic!("expected Dispatched");
     };
     assert_eq!(sent.target_index, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn wildcard_request_rejects_half_replaced_snapshot_of_named_workers() {
-    let mut peer = Peer::new(4);
-    peer.read_hello().await;
-    let host = Host::new(2, &peer);
-    let old0 = Arc::clone(&host.workers[0]);
-
-    let (new0, new1) = (WorkerId(941), WorkerId(942));
-    let cut = StoreCheckpoint {
-        at: Position { seq: 10, term: 2 },
-        epoch: 10,
-        rows: vec![snapshot_row(0, new0.0, &[]), snapshot_row(1, new1.0, &[])],
-    };
-    assert!(host.objects.watch_from(&host.store, cut));
-    let laid0 = host.objects.object_of(new0).expect("new0 laid");
-    let laid1 = host.objects.object_of(new1).expect("new1 laid");
-    laid0.set_status(ObjectStatus::Ready);
-    laid1.set_status(ObjectStatus::Ready);
-
-    let half = PublishedList::new(Arc::from([old0, Arc::clone(&laid1)]));
-    let req = PlaceRequest {
-        request_id: Some(ID),
-        ..PlaceRequest::of(UNKNOWN_MODEL_ID, WorkerLists::Single(half.lent()))
-    };
-    let (_, asked) = host.asked(&mut peer, &req, pick_of(&[new0, new1])).await;
-    let (placed, gave_up) = asked.place_saying(&req);
-    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
-    assert_eq!(placed.expect("local fallback").profile, "round_robin");
-    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
-}
-
-#[tokio::test(start_paused = true)]
-async fn partial_rebuild_does_not_fall_through_past_rebuilt_alternate_to_unchanged_worker() {
-    let mut peer = Peer::new(4);
-    peer.read_hello().await;
-    let host = Host::new(3, &peer);
-    let old_a = Arc::clone(&host.workers[0]);
-    let unchanged_c = Arc::clone(&host.workers[2]);
-    let c_id = host.rows[2];
-    let row_c = host
-        .objects
-        .row_of(&host.objects.object(c_id).expect("obj"))
-        .expect("standing c");
-
-    let (new_a, new_b) = (WorkerId(951), WorkerId(952));
-    let cut = StoreCheckpoint {
-        at: Position { seq: 10, term: 2 },
-        epoch: 10,
-        rows: vec![
-            snapshot_row(0, new_a.0, &[]),
-            snapshot_row(1, new_b.0, &[]),
-            row_c,
-        ],
-    };
-    assert!(host.objects.watch_from(&host.store, cut));
-    let laid_a = host.objects.object_of(new_a).expect("new_a laid");
-    let laid_b = host.objects.object_of(new_b).expect("new_b laid");
-    laid_a.set_status(ObjectStatus::Ready);
-    laid_b.set_status(ObjectStatus::Ready);
-
-    let half = PublishedList::new(Arc::from([old_a, Arc::clone(&laid_b), unchanged_c]));
-    let req = PlaceRequest {
-        request_id: Some(ID),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(half.lent()))
-    };
-    let (_, asked) = host
-        .asked(&mut peer, &req, pick_of(&[new_a, new_b, c_id]))
-        .await;
-    let (placed, gave_up) = asked.place_saying(&req);
-    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
-    assert_eq!(placed.expect("local fallback").profile, "round_robin");
-    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
-}
-
-#[tokio::test(start_paused = true)]
-async fn pair_half_replaced_decode_snapshot_does_not_funnel_onto_alternate() {
-    let mut peer = Peer::new(8);
-    peer.read_hello().await;
-    let pair = PairHost::of(paired(), 2, 0, &peer);
-    let old_d0 = Arc::clone(pair.workers(0).1);
-
-    let (p0, p1, d0, d1) = (WorkerId(961), WorkerId(962), WorkerId(963), WorkerId(964));
-    let cut = StoreCheckpoint {
-        at: Position { seq: 10, term: 2 },
-        epoch: 10,
-        rows: vec![
-            snapshot_row(0, p0.0, &[]),
-            snapshot_row(1, p1.0, &[]),
-            snapshot_row(2, d0.0, &[]),
-            snapshot_row(3, d1.0, &[]),
-        ],
-    };
-    assert!(pair.host.objects.watch_from(&pair.host.store, cut));
-    let laid_p0 = pair.host.objects.object_of(p0).expect("p0 laid");
-    let laid_p1 = pair.host.objects.object_of(p1).expect("p1 laid");
-    let laid_d0 = pair.host.objects.object_of(d0).expect("d0 laid");
-    let laid_d1 = pair.host.objects.object_of(d1).expect("d1 laid");
-    for w in [&laid_p0, &laid_p1, &laid_d0, &laid_d1] {
-        w.set_status(ObjectStatus::Ready);
-    }
-
-    let prefills = PublishedList::new(Arc::from([Arc::clone(&laid_p0), Arc::clone(&laid_p1)]));
-    let half_decodes = PublishedList::new(Arc::from([old_d0, Arc::clone(&laid_d1)]));
-    let half_lists = PairLists::of(prefills.lent(), half_decodes.lent(), &pair.classes, &Open);
-    let half_req = PairHost::request(ID, half_lists);
-    let (_, asked) = pair
-        .host
-        .asked(&mut peer, &half_req, pairs_of(&[(p0, d0), (p1, d1)]))
-        .await;
-    let (placed, gave_up) = asked.place_saying(&half_req);
-    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
-    assert_ne!(placed.expect("local fallback").profile, "controller");
-    assert_eq!(
-        report(&mut peer).await,
-        released_whole(Reason::CommitFailed)
-    );
-
-    let full_decodes = PublishedList::new(Arc::from([Arc::clone(&laid_d0), Arc::clone(&laid_d1)]));
-    let full_lists = PairLists::of(prefills.lent(), full_decodes.lent(), &pair.classes, &Open);
-    let full_req = PairHost::request(ID, full_lists);
-    let (_, asked) = pair
-        .host
-        .asked(&mut peer, &full_req, pairs_of(&[(p0, d0), (p1, d1)]))
-        .await;
-    let (placed, gave_up) = asked.place_saying(&full_req);
-    assert_eq!(gave_up, None);
-    let mut placed = placed.expect("controller pair placement");
-    assert_eq!(placed.profile, "controller");
-    assert!(Arc::ptr_eq(&placed.worker, &laid_p0));
-    assert!(Arc::ptr_eq(
-        placed.decode.as_ref().expect("decode"),
-        &laid_d0
-    ));
-    placed.sent(Side::Prefill);
-    let Frame::Dispatched(sent) = report(&mut peer).await else {
-        panic!("expected Dispatched");
-    };
-    assert_eq!(sent.target_index, 0);
 }

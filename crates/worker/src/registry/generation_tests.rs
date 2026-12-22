@@ -2280,3 +2280,204 @@ fn of_model_receives_exact_model_index_key() {
     assert!(!Arc::ptr_eq(&c1, &c2) && Arc::ptr_eq(&c1.shared, &c2.shared));
     assert_eq!(c2.key.as_deref(), Some("m"));
 }
+
+#[test]
+fn atomic_batch_publishes_replacements_and_model_moves_once_at_end() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let old_a = ready_worker("http://a:8000", "m");
+    let old_b = ready_worker("http://b:8000", "m");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+
+    let before_builds = BUILT.get();
+    let before_model = registry.model_generation("m").expect("model m");
+    let before_fleet = registry.global_generation();
+    let new_a = ready_worker("http://a:8000", "m");
+    let new_b = ready_worker("http://b:8000", "m");
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.replace(&id_a, Arc::clone(&new_a)));
+        let mid_model = registry.model_generation("m").expect("mid model");
+        let mid_fleet = registry.global_generation();
+        assert!(Arc::ptr_eq(&mid_model, &before_model));
+        assert!(Arc::ptr_eq(&mid_fleet, &before_fleet));
+        assert_eq!(BUILT.get() - before_builds, 0);
+        assert!(registry.replace(&id_b, Arc::clone(&new_b)));
+        assert_eq!(BUILT.get() - before_builds, 0);
+    });
+    assert_eq!(BUILT.get() - before_builds, 2, "one model and one fleet");
+    let after_model = registry.model_generation("m").expect("after model");
+    let after_fleet = registry.global_generation();
+    assert_eq!(after_model.members().len(), 2);
+    assert!(after_model.members().iter().any(|w| Arc::ptr_eq(w, &new_a)));
+    assert!(after_model.members().iter().any(|w| Arc::ptr_eq(w, &new_b)));
+    assert_eq!(after_fleet.members().len(), 2);
+    assert!(after_fleet.members().iter().any(|w| Arc::ptr_eq(w, &new_a)));
+    assert!(after_fleet.members().iter().any(|w| Arc::ptr_eq(w, &new_b)));
+
+    let moved_b = ready_worker("http://b:8000", "n");
+    let rebuilt_a = ready_worker("http://a:8000", "m");
+    let added_c = ready_worker("http://c:8000", "m");
+    registry.batch_membership_atomic(3, || {
+        assert!(registry.replace(&id_a, Arc::clone(&rebuilt_a)));
+        assert!(registry.replace(&id_b, Arc::clone(&moved_b)));
+        let mid_m = registry.model_generation("m").expect("mid m");
+        assert!(Arc::ptr_eq(&mid_m, &after_model));
+        assert!(registry.model_generation("n").is_none());
+        assert!(registry.register(Arc::clone(&added_c)).is_some());
+    });
+    let final_m = registry.model_generation("m").expect("final m");
+    let final_n = registry.model_generation("n").expect("final n");
+    assert_eq!(final_m.members().len(), 2);
+    assert!(final_m.members().iter().any(|w| Arc::ptr_eq(w, &rebuilt_a)));
+    assert!(final_m.members().iter().any(|w| Arc::ptr_eq(w, &added_c)));
+    assert_eq!(final_n.members().len(), 1);
+    assert!(Arc::ptr_eq(&final_n.members()[0], &moved_b));
+
+    let refilled_n = ready_worker("http://d:8000", "n");
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.remove(&id_b).is_some());
+        assert!(Arc::ptr_eq(
+            &registry.model_generation("n").expect("still stands"),
+            &final_n
+        ));
+        assert_eq!(registry.indexed_model_count(), 2);
+        assert!(registry.register(Arc::clone(&refilled_n)).is_some());
+    });
+    let n_after = registry.model_generation("n").expect("refilled n");
+    assert_eq!(n_after.members().len(), 1);
+    assert!(Arc::ptr_eq(&n_after.members()[0], &refilled_n));
+    assert_eq!(registry.indexed_model_count(), 2);
+}
+
+#[test]
+fn atomic_batch_defers_aliases_and_serializes_concurrent_writers() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let mut events = registry.subscribe_events();
+    let w_a = worker_with_model_aliases("http://a:8000", "m", &["alias"], WorkerType::Regular);
+    let w_b = ready_worker("http://b:8000", "m");
+    let id_a = registry.register(Arc::clone(&w_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&w_b)).expect("register b");
+    while events.try_recv().is_ok() {}
+
+    let (mid_tx, mid_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let before_m = registry.model_generation("m").expect("m");
+    let before_fleet = registry.global_generation();
+
+    let writer_reg = StdArc::clone(&registry);
+    let probe_reg = StdArc::clone(&registry);
+    let other_reg = StdArc::clone(&registry);
+    let id_a_copy = id_a.clone();
+    let id_b_copy = id_b.clone();
+
+    thread::scope(|scope| {
+        let batch = scope.spawn(move || {
+            writer_reg.batch_membership_atomic(3, || {
+                let rep_a = worker_with_model_aliases(
+                    "http://a:8000",
+                    "n",
+                    &["alias"],
+                    WorkerType::Regular,
+                );
+                assert!(writer_reg.replace(&id_a_copy, rep_a));
+                assert_eq!(
+                    writer_reg.resolve_model_alias("alias").as_deref(),
+                    Some("m")
+                );
+                mid_tx.send(()).expect("signal mid batch");
+                go_rx.recv_timeout(Duration::from_secs(10)).expect("resume");
+                assert!(writer_reg.remove(&id_b_copy).is_some());
+                assert!(writer_reg
+                    .register(ready_worker("http://c:8000", "n"))
+                    .is_some());
+            });
+        });
+
+        mid_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("paused");
+        assert!(Arc::ptr_eq(
+            &registry.model_generation("m").expect("m"),
+            &before_m
+        ));
+        assert!(Arc::ptr_eq(&registry.global_generation(), &before_fleet));
+
+        let status = scope.spawn(move || {
+            probe_reg
+                .transition_status(&id_b, WorkerStatus::NotReady)
+                .expect("status transition");
+        });
+        status.join().expect("status finished without blocking");
+        assert!(
+            Arc::ptr_eq(&registry.global_generation(), &before_fleet),
+            "status transition must not prematurely publish atomic batch"
+        );
+        assert!(events.try_recv().is_err());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let concurrent = scope.spawn(move || {
+            entered_tx.send(()).expect("entered");
+            let id_d = other_reg
+                .register(ready_worker("http://d:8000", "p"))
+                .expect("register d");
+            assert!(other_reg.model_generation("p").is_some());
+            done_tx.send(id_d).expect("done");
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent writer started");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "concurrent writer waits until atomic batch finishes"
+        );
+
+        go_tx.send(()).expect("release batch");
+        batch.join().expect("batch finished");
+        let _id_d = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent writer completed");
+        concurrent.join().expect("concurrent thread joined");
+    });
+
+    assert!(registry.model_generation("m").is_none());
+    assert_eq!(
+        registry.model_generation("n").expect("n").members().len(),
+        2
+    );
+    assert_eq!(
+        registry.model_generation("p").expect("p").members().len(),
+        1
+    );
+    assert_eq!(registry.resolve_model_alias("alias").as_deref(), Some("n"));
+
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            registry
+                .register(ready_worker("http://e:8000", "q"))
+                .expect("register e");
+            panic!("simulated failure");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        registry.model_generation("q").expect("q").members().len(),
+        1
+    );
+    assert!(registry
+        .register(ready_worker("http://f:8000", "r"))
+        .is_some());
+    assert_eq!(
+        registry.model_generation("r").expect("r").members().len(),
+        1
+    );
+}
