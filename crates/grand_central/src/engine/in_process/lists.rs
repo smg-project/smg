@@ -122,10 +122,10 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
-        make: impl Fn(Option<&Arc<()>>) -> PoolMembers,
+        make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
-        let mut live: Option<&Arc<()>> = None;
+        let mut live: Option<&OnceLock<Arc<()>>> = None;
         let mut older = 0usize;
         let mut warned = false;
         loop {

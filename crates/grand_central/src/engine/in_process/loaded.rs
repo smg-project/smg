@@ -1,6 +1,9 @@
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering;
-use std::{ops::Deref, sync::Arc};
+use std::{
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 
 use smg_worker::identity::basic::Worker;
 
@@ -186,7 +189,7 @@ impl InProcess {
         &self,
         spec: &AppliedSpec,
         lent: LentList<'_>,
-        live: Option<&Arc<()>>,
+        live: Option<&OnceLock<Arc<()>>>,
     ) -> PoolMembers {
         assert!(
             lent.facts
@@ -207,8 +210,8 @@ impl InProcess {
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
         let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
-        if let Some(live) = live {
-            members.live = Arc::clone(live);
+        if let Some(live) = live.filter(|_| spec.engine().admitted().is_some()) {
+            members.live = OnceLock::from(Arc::clone(live.get_or_init(|| Arc::new(()))));
         }
         if let Some(records) = members.records.get_mut() {
             if let Some(summary) = lent.cell.summary() {
@@ -231,7 +234,7 @@ impl InProcess {
         if number == 0 {
             return None;
         }
-        let make = |live: Option<&Arc<()>>| self.made_of(spec, lent, live);
+        let make = |live: Option<&OnceLock<Arc<()>>>| self.made_of(spec, lent, live);
         Some(
             lent.cell
                 .found_or_made(number, spec.held_base(), lent.workers, make),
