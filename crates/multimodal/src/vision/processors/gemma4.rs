@@ -698,12 +698,10 @@ fn write_wire_bands<W: StripWriter>(
     pad_band.fill(0);
 }
 
-/// [`BatchEncoder::encode`] straight into the wire: the patches of one image
-/// written once in `writer`'s dtype into `band` (the padding patches as
-/// zeros after them) and its positions into `positions`; the soft-token
-/// count. The channels share one table ([`Pixels::one_table`]), so each
-/// patch's interleaved bytes convert as one run (or per patch row above
-/// `PATCH_STACK_BYTES`).
+/// [`BatchEncoder::encode`] straight into the wire: writes one image's patches in `writer`'s dtype
+/// into `band` (zero-padding trailing slots) and its positions into `positions`, returning the
+/// soft-token count. Channels share one table ([`Pixels::one_table`]), so each patch converts as
+/// one run (or per patch row above `PATCH_STACK_BYTES`).
 fn encode_wire<W: StripWriter>(
     image: &DynamicImage,
     layout: &Layout,
