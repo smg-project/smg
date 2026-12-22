@@ -3594,6 +3594,7 @@ impl RouterTrait for PDRouter {
                         Some(placement::classify_miss(
                             miss,
                             prefills.as_slice(),
+                            prefills.summary(),
                             model_id,
                             false,
                         ))
@@ -12145,44 +12146,68 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_for_a_role_that_is_down_is_marked_and_written_at_warn_within_the_allowance()
     {
+        use std::time::Duration;
+
         let errors = Arc::new(AtomicUsize::new(0));
         let refusal_lines = Arc::new(AtomicUsize::new(0));
         let _subscriber = test_subscriber(RefusalLineCounter {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let clock = placement::tests::refusal_log_clock();
         let router = create_test_pd_router();
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let allowance = usize::try_from(placement::REFUSAL_LINES_PER_SECOND).unwrap();
+        let send = || {
+            let (router, tenant) = (&router, &tenant);
+            async move {
+                let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .expect("valid chat request");
+                let response = router
+                    .route_chat(None, tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
+                    .await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    error::extract_error_code_from_response(&response),
+                    placement::NO_AVAILABLE_WORKERS_CODE
+                );
+                assert!(
+                    response.extensions().get::<ReportedRefusal>().is_some(),
+                    "the refusal is marked as reported, so the access log keeps quiet"
+                );
+            }
+        };
 
         let refusals = 5 * allowance;
         for _ in 0..refusals {
-            let chat: ChatCompletionRequest = serde_json::from_value(json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-            }))
-            .expect("valid chat request");
-            let response = router
-                .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
-                .await;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                error::extract_error_code_from_response(&response),
-                placement::NO_AVAILABLE_WORKERS_CODE
-            );
-            assert!(
-                response.extensions().get::<ReportedRefusal>().is_some(),
-                "the refusal is marked as reported, so the access log keeps quiet"
-            );
+            send().await;
         }
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance,
+            "{refusals} refusals inside one second write {allowance} lines"
+        );
+        clock.advance(placement::REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+        send().await;
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance,
+            "the allowance stays spent until the second ends"
+        );
+        clock.advance(Duration::from_millis(1));
+        send().await;
+        assert_eq!(
+            refusal_lines.load(Ordering::Relaxed),
+            allowance + 1,
+            "a new second opens a fresh allowance"
+        );
         assert_eq!(
             errors.load(Ordering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
-        );
-        assert!(
-            refusal_lines.load(Ordering::Relaxed) <= allowance,
-            "{refusals} refusals inside one second write at most {allowance} lines"
         );
     }
 
@@ -12194,6 +12219,7 @@ mod tests {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let _clock = placement::tests::refusal_log_clock();
         let router = pair_router_under(
             false,
             "http://127.0.0.1:9".to_string(),

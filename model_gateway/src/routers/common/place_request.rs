@@ -44,6 +44,7 @@ pub(crate) struct Callers {
 impl Callers {
     const TENANTS: u8 = 1;
     const SIZES: u8 = 4;
+    const OUTPUT_LIMIT: u8 = 8;
 
     pub(crate) fn from_config(config: &RouterConfig) -> Self {
         Self {
@@ -75,7 +76,8 @@ impl Callers {
         let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
-        (tenants | sizes, bands)
+        let output = u8::from(spec.reads_output_limit()) * Self::OUTPUT_LIMIT;
+        (tenants | sizes | output, bands)
     }
 
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
@@ -147,7 +149,7 @@ impl Callers {
     ) -> Option<Stated> {
         match self.asked.load(Ordering::Relaxed) {
             0 => Some(stated),
-            asked if asked & Self::SIZES != 0 => None,
+            asked if asked & (Self::SIZES | Self::OUTPUT_LIMIT) != 0 => None,
             asked => Some(Self::read(stated, asked, caller())),
         }
     }

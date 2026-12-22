@@ -359,6 +359,7 @@ struct ProbeCompletion {
     expected_revision: u64,
     launched_status: WorkerStatus,
     probe_result: WorkerResult<()>,
+    probe_contact: Option<(u64, u64)>,
     http2_downgraded: bool,
 }
 
@@ -1148,6 +1149,13 @@ fn queue_due_probes<G: Generation>(
             .cloned();
         probes.push(Box::pin(async move {
             let probe_result = worker.check_health_async().await;
+            let probe_contact = probe_result
+                .is_ok()
+                .then(|| {
+                    let contact_ms = liveness::now_ms();
+                    liveness::contact_failure_seq(&worker).map(|seq| (seq, contact_ms))
+                })
+                .flatten();
             if probe_result.is_ok() && engine_id_may_be_stale(launched_status, worker.as_ref()) {
                 let timeout =
                     Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
@@ -1166,6 +1174,7 @@ fn queue_due_probes<G: Generation>(
                 expected_revision,
                 launched_status,
                 probe_result,
+                probe_contact,
                 http2_downgraded,
             }
         }));
@@ -1187,6 +1196,7 @@ async fn apply_probe_completion<G: Generation>(
         expected_revision,
         launched_status,
         probe_result,
+        probe_contact,
         http2_downgraded,
     } = completion;
 
@@ -1210,7 +1220,26 @@ async fn apply_probe_completion<G: Generation>(
         },
     );
     if probe_ok {
-        liveness::on_probe_passed(&worker);
+        let current = registry
+            .with_current_worker(&worker, || {
+                let matches = registry
+                    .get(&worker_id)
+                    .is_some_and(|w| Arc::ptr_eq(&w, &worker))
+                    && worker.revision() == expected_revision;
+                if matches {
+                    liveness::on_probe_passed_if_seq(&worker, probe_contact);
+                }
+                matches
+            })
+            .unwrap_or(false);
+        if !current {
+            debug!(
+                worker_url = %worker.redacted_url(),
+                expected_revision,
+                "Discarding stale probe outcome after worker replacement"
+            );
+            return ProbeAnswer::Stale;
+        }
     }
 
     // The single pending worker stays out of placement until the same connected link has a worker
@@ -1888,15 +1917,26 @@ impl WorkerManager {
             .collect()
     }
 
-    fn admin_target_workers<G: Generation>(
+    /// Mask an unmatched profile target without misreading `userinfo@<digits>` as a DP rank; of the
+    /// authority-only targets, only a registered, credential-free DP base keeps its `@rank` suffix.
+    fn redact_unmatched_profile_url<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
-        url_filter: Option<&str>,
-    ) -> Vec<Arc<dyn Worker>> {
-        let workers = worker_registry.get_all();
-        match url_filter {
-            Some(url) => workers.into_iter().filter(|w| w.url() == url).collect(),
-            None => workers,
+        url: &str,
+    ) -> String {
+        let trimmed = url.trim();
+        if let Some((base, rank)) = trimmed.rsplit_once('@') {
+            let valid_rank =
+                rank.bytes().all(|b| b.is_ascii_digit()) && rank.parse::<usize>().is_ok();
+            if valid_rank && !base.contains(['?', '#']) {
+                if let Ok(base_endpoint) = Endpoint::parse_unranked(base) {
+                    if !base_endpoint.has_credentials() && worker_registry.has_ranked_dp_base(base)
+                    {
+                        return format!("{}@{rank}", base_endpoint.redacted());
+                    }
+                }
+            }
         }
+        Endpoint::redacted_str_unmatched(trimmed)
     }
 
     /// Flush the cache on every worker that takes it (a ZMQ worker without admin calls is skipped);
@@ -1915,7 +1955,10 @@ impl WorkerManager {
         for pair in ranks {
             match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
                 Ok(()) => ok.push(pair),
-                Err(e) => err.push((pair.0, e.to_string())),
+                Err(e) => {
+                    let msg = e.display_redacted(&pair.1, &pair.0);
+                    err.push((pair.0, msg));
+                }
             }
         }
         (ok, err)
@@ -1948,7 +1991,7 @@ impl WorkerManager {
                 Ok(c) => c,
                 Err(cause) => {
                     let err = engine_admin::failed(raw, "flush_cache", cause.to_string());
-                    per_rank.push((redacted.clone(), err.to_string()));
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                     continue;
                 }
             };
@@ -1977,13 +2020,13 @@ impl WorkerManager {
                     return (pairs, Vec::new());
                 }
                 Err(AdminHttpPostError::RankLocal(e)) => {
-                    let msg = e.to_string();
+                    let msg = e.display_redacted(raw, redacted);
                     tried_rank.push((client, api_key, endpoint, msg.clone()));
                     per_rank.push((redacted.clone(), msg));
                 }
                 Err(AdminHttpPostError::Terminal(e)) => {
                     Self::log_dropped_rank_errors(&per_rank);
-                    let msg = e.to_string();
+                    let msg = e.display_redacted(raw, redacted);
                     return (
                         Vec::new(),
                         pairs.into_iter().map(|(r, _)| (r, msg.clone())).collect(),
@@ -2029,7 +2072,7 @@ impl WorkerManager {
                             url: raw.clone(),
                             reason: prior_reason.clone(),
                         };
-                        per_rank.push((redacted.clone(), err.to_string()));
+                        per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                         continue;
                     }
                     if let Some((_, _, prior_status)) = tried_auth_dials
@@ -2038,7 +2081,7 @@ impl WorkerManager {
                     {
                         let err =
                             engine_admin::failed(raw, "flush_cache", prior_status.to_string());
-                        per_rank.push((redacted.clone(), err.to_string()));
+                        per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                         continue;
                     }
                 }
@@ -2060,7 +2103,7 @@ impl WorkerManager {
                             }
                         }
                     }
-                    per_rank.push((redacted.clone(), e.to_string()));
+                    per_rank.push((redacted.clone(), e.display_redacted(raw, redacted)));
                     continue;
                 }
             };
@@ -2070,14 +2113,14 @@ impl WorkerManager {
                 .find(|(c, _)| Arc::ptr_eq(c, &client))
             {
                 let err = engine_admin::failed(raw, "flush_cache", prior_status.to_string());
-                per_rank.push((redacted.clone(), err.to_string()));
+                per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                 continue;
             }
             let outcome = client.flush_cache(0.0).await;
             if let Err(ref status) = outcome {
                 if Self::is_grpc_policy_refusal(status) {
                     let err = engine_admin::failed(raw, "flush_cache", status.to_string());
-                    per_rank.push((redacted.clone(), err.to_string()));
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                     continue;
                 }
                 if matches!(
@@ -2091,7 +2134,7 @@ impl WorkerManager {
                             tried_auth_dials.push((conn, api_key, status.clone()));
                         }
                     }
-                    per_rank.push((redacted.clone(), err.to_string()));
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                     continue;
                 }
             }
@@ -2126,10 +2169,17 @@ impl WorkerManager {
                     }
                     Ok(Some(_)) => zmq_skipped += 1,
                     Ok(None) => {
-                        let err = no_backend_client(worker.url(), "flush_cache");
-                        prefailed.push((worker.redacted_url().to_string(), err.to_string()));
+                        let raw = worker.url();
+                        let redacted = worker.redacted_url().to_string();
+                        let err = no_backend_client(raw, "flush_cache");
+                        let msg = err.display_redacted(raw, &redacted);
+                        prefailed.push((redacted, msg));
                     }
-                    Err(e) => prefailed.push((worker.redacted_url().to_string(), e.to_string())),
+                    Err(e) => {
+                        let redacted = worker.redacted_url().to_string();
+                        let msg = e.display_redacted(worker.url(), &redacted);
+                        prefailed.push((redacted, msg));
+                    }
                 },
                 mode @ (ConnectionMode::Http | ConnectionMode::Grpc) => {
                     let ranked = worker.dp_rank().is_some();
@@ -2295,7 +2345,27 @@ impl WorkerManager {
         Z: Fn(Arc<dyn EngineConnection>) -> ZFut,
         ZFut: Future<Output = Result<AdminAnswer, tonic::Status>>,
     {
-        let workers = Self::admin_target_workers(worker_registry, worker_url);
+        let workers = match worker_url {
+            Some(url) => {
+                let exact = |key: &str| worker_registry.get_by_url(key).filter(|w| w.url() == key);
+                let trimmed = url.trim();
+                let Some(worker) =
+                    exact(url).or_else(|| (trimmed != url).then_some(trimmed).and_then(exact))
+                else {
+                    return ProfileResult {
+                        successful: vec![],
+                        failed: vec![],
+                        total_workers: 0,
+                        message: format!(
+                            "No worker matching url '{}'",
+                            Self::redact_unmatched_profile_url(worker_registry, trimmed)
+                        ),
+                    };
+                };
+                vec![worker]
+            }
+            None => worker_registry.get_all(),
+        };
         let total_workers = workers.len();
 
         if workers.is_empty() {
@@ -2303,12 +2373,7 @@ impl WorkerManager {
                 successful: vec![],
                 failed: vec![],
                 total_workers,
-                message: match worker_url {
-                    Some(url) => {
-                        format!("No worker matching url '{}'", Endpoint::redacted_str(url))
-                    }
-                    None => "No workers available for profiling".to_string(),
-                },
+                message: "No workers available for profiling".to_string(),
             };
         }
 

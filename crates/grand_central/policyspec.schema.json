@@ -1885,7 +1885,7 @@
           ]
         },
         "metrics": {
-          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. No request\nvalue is read, only `candidate.in_flight` of a candidate, and no value\nis named twice.",
+          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. Only\n`candidate.in_flight` of a candidate and `request.prompt_tokens` or\n`request.max_output_tokens` of a request are read, and no value is\nnamed twice.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/LoadLimitMetric"
@@ -1944,7 +1944,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), or a signal the document\ndeclares, written `signal.<name>`. A load limit names a value once.\nA load limit of the `single` or `prefill` role takes\n`candidate.in_flight` (every worker load guard the host holds on that\nworker, under a host that says `counting_worker_load`). `single` also\ntakes `sent.uncached_tokens` (a send counts at the prompt left to\nprefill, and a request at its estimate of that). `prefill` and\n`decode` take `sent.uncached_tokens` where `pd-pair` and `epd`\nbindings alone name its admission. A decode worker prefills nothing,\nso `sent.uncached_tokens` reads whole tokens in that role.",
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single` or `prefill` role takes `candidate.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name\nits admission. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
           "type": "string"
         },
         "multiplier": {
@@ -2061,7 +2061,7 @@
           "maximum": 100
         },
         "starvation_threshold_ms": {
-          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`.",
+          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.",
           "type": [
             "integer",
             "null"
@@ -2071,7 +2071,7 @@
           "maximum": 3599998
         },
         "order": {
-          "description": "The order of the queue's waiting tickets:\n`fifo`, or `first-fit`, `best-fit`, `smallest-first` or\n`tenant-fair`, each of which needs the queue's\n`starvation_threshold_ms`. Left out, it is `fifo`.",
+          "description": "The order of the queue's waiting tickets: `fifo`, `first-fit`, `best-fit`,\n`smallest-first` or `tenant-fair`. Left out, it is `fifo`.",
           "anyOf": [
             {
               "$ref": "#/$defs/QueueOrder"
@@ -2101,7 +2101,7 @@
       ]
     },
     "QueueOrder": {
-      "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
+      "description": "Higher queues go first unless a ticket has starved. Under every order but `fifo`, a ticket\nstops being passed once it waited half of `timeout_ms`, rounded up to a whole millisecond.\nWithin a queue, `first-fit` and `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",
@@ -2109,22 +2109,22 @@
           "const": "fifo"
         },
         {
-          "description": "The earliest of the queue's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
+          "description": "The earliest of the queue's first 32 tickets whose part fits goes.",
           "type": "string",
           "const": "first-fit"
         },
         {
-          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest. No ticket passes a starved one.",
+          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest.",
           "type": "string",
           "const": "best-fit"
         },
         {
-          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the\nearliest. No ticket passes a starved one.",
+          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the earliest.",
           "type": "string",
           "const": "smallest-first"
         },
         {
-          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring. No ticket passes a starved one.",
+          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring.",
           "type": "string",
           "const": "tenant-fair"
         }

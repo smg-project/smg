@@ -42,9 +42,9 @@ use crate::{
     error::{Error, Result},
     load_signal::LoadSignal,
     protocol::{
-        kv_transfer::KvTransferStats, sglang::SglangProtocol, tokenspeed::TokenSpeedProtocol,
-        trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch, EngineLoad, EngineOutput,
-        EngineProtocol, UtilityReply, WaveEvent,
+        cache_hits::CacheHits, kv_transfer::KvTransferStats, sglang::SglangProtocol,
+        tokenspeed::TokenSpeedProtocol, trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch,
+        EngineLoad, EngineOutput, EngineProtocol, UtilityReply, WaveEvent,
     },
     transport::{
         run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport, EngineId,
@@ -805,9 +805,21 @@ struct RoutingState {
     /// asked for them ([`Client::keep_kv_transfer`]): the engine reports
     /// them with its steps, the servicer logs them per interval.
     kv_transfer: HashMap<u32, KvTransferStats>,
+    /// Cached prompt tokens by source per rank since the last [`Client::take_cache_hits`].
+    cache_hits: HashMap<u32, CacheHits>,
     /// Per-rank in-flight floor, abort tracking, and idle-KV state, keyed by
     /// engine index.
     ranks: HashMap<u32, RankAccounting>,
+}
+
+impl RoutingState {
+    fn observed(&self, index: u32, received: ReceivedLoad) -> (EngineLoad, std::time::Instant) {
+        let mut load = received.load;
+        if matches!(self.ranks.get(&index), Some(r) if r.idle == Idle::Confirmed) {
+            load.active_kv_usage = Some(0.0);
+        }
+        (load, received.received_at)
+    }
 }
 
 #[cfg(test)]
@@ -986,6 +998,8 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
+    /// Set by [`Client::keep_cache_hits`]; until then the dispatcher sums no cache hits.
+    cache_hits_wanted: AtomicBool,
     /// Told at every write that may move the figures a load reader reads
     /// ([`Client::signal_loads`]); unset until a reader hands one over.
     load_signal: OnceLock<LoadSignal>,
@@ -1864,6 +1878,7 @@ impl<P: EngineProtocol> Client<P> {
             step_reports_since_ms: AtomicU64::new(0),
             steps_reported: AtomicBool::new(false),
             kv_transfer_wanted: AtomicBool::new(false),
+            cache_hits_wanted: AtomicBool::new(false),
             load_signal: OnceLock::new(),
         });
 
@@ -2034,18 +2049,20 @@ impl<P: EngineProtocol> Client<P> {
         engine_index: u32,
     ) -> Option<(EngineLoad, std::time::Instant)> {
         let routing = self.inner.routing.lock();
-        let ReceivedLoad {
-            mut load,
-            received_at,
-        } = *routing.load.get(&engine_index)?;
-        if routing
-            .ranks
-            .get(&engine_index)
-            .is_some_and(|rank| rank.idle == Idle::Confirmed)
-        {
-            load.active_kv_usage = Some(0.0);
+        Some(routing.observed(engine_index, *routing.load.get(&engine_index)?))
+    }
+
+    /// Latest load and receipt time for every reported engine, sorted by engine index.
+    pub fn engine_load_observations(&self) -> Vec<(u32, EngineLoad, std::time::Instant)> {
+        let routing = self.inner.routing.lock();
+        let mut out = Vec::with_capacity(routing.load.len());
+        for (&index, &received) in &routing.load {
+            let (load, received_at) = routing.observed(index, received);
+            out.push((index, load, received_at));
         }
-        Some((load, received_at))
+        drop(routing);
+        out.sort_unstable_by_key(|(index, _, _)| *index);
+        out
     }
 
     /// Latest reported load, receipt time, sample age, and measurement instant (`None` if cold).
@@ -2056,9 +2073,7 @@ impl<P: EngineProtocol> Client<P> {
         let now = measured_at.into_std();
         let rank = routing.ranks.get(&index);
         let idle = rank.is_some_and(|r| r.idle == Idle::Confirmed);
-        if idle {
-            received.load.active_kv_usage = Some(0.0);
-        }
+        received.load = routing.observed(index, received).0;
         let zero_while_idle = aging == IdleAging::ZeroWhileIdle;
         let age = if zero_while_idle && idle && rank.is_some_and(|r| r.inflight.is_empty()) {
             Duration::ZERO
@@ -2084,6 +2099,14 @@ impl<P: EngineProtocol> Client<P> {
             .into_iter()
             .filter(|(_, stats)| !stats.is_empty())
             .collect();
+        reports.sort_unstable_by_key(|(engine_index, _)| *engine_index);
+        reports
+    }
+
+    /// The cached prompt tokens by source each rank reported since the last call, by engine index.
+    pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
+        let taken = std::mem::take(&mut self.inner.routing.lock().cache_hits);
+        let mut reports: Vec<(u32, CacheHits)> = taken.into_iter().collect();
         reports.sort_unstable_by_key(|(engine_index, _)| *engine_index);
         reports
     }
@@ -2142,6 +2165,11 @@ impl<P: EngineProtocol> Client<P> {
     /// Keep the KV-transfer samples the engines report from now on, for [`Self::take_kv_transfer`].
     pub fn keep_kv_transfer(&self) {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Sum the cached prompt tokens by source from now on: a client nobody drains sums none.
+    pub fn keep_cache_hits(&self) {
+        self.inner.cache_hits_wanted.store(true, Ordering::Relaxed);
     }
 
     /// Tell `signal` at every write that may move the figures a load reader
@@ -2631,14 +2659,17 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let kv_transfer = batch
             .kv_transfer
             .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
+        let cache_hits = batch
+            .cache_hits
+            .filter(|_| inner.cache_hits_wanted.load(Ordering::Relaxed));
         let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
-        // Only connected engines own entries in `routing.load`, `kv_transfer`,
-        // and `ranks`, keeping every per-rank map bounded by connected ranks.
+        // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
+        // `ranks`, keeping every per-rank map bounded by connected ranks.
         let held = inner
             .engines
             .iter()
             .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
-        if batch.load.is_some() || kv_transfer.is_some() {
+        if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
             if held {
                 let mut routing = inner.routing.lock();
                 if let Some(load) = batch.load {
@@ -2663,6 +2694,13 @@ impl<P: EngineProtocol> Dispatcher<P> {
                         .entry(batch.engine_index)
                         .or_default()
                         .merge(*transfers);
+                }
+                if let Some(hits) = cache_hits {
+                    routing
+                        .cache_hits
+                        .entry(batch.engine_index)
+                        .or_default()
+                        .merge(&hits);
                 }
             } else {
                 trace!(
