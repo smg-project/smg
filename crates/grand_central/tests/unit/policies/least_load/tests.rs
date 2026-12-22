@@ -181,12 +181,7 @@ fn decode_prices_active_kv_after_credit_release() {
                 assert_eq!(scores, [0.0, 1.0]);
             }
             let mut all = [0.0; 3];
-            let reads = Cell::new(0);
-            ll.score_with(&facts, pool, &kept(3), &mut all, |row| {
-                reads.set(reads.get() + 1);
-                row.load.as_ref()
-            });
-            assert_eq!(reads.get(), 3);
+            ll.score(&facts, pool, &kept(3), &mut all);
             // Switching from complete to mixed coverage must reuse the same allocation.
             let waits = DECODE_WAITS.take();
             assert!(waits.capacity() >= workers.len());
@@ -201,12 +196,8 @@ fn decode_prices_active_kv_after_credit_release() {
                 );
             }
             if third == Some(0) {
-                pool[2].load_sampled_at_micros = 999;
-                ll.score_with(&facts, pool, &kept(3), &mut all, |row| {
-                    row.load
-                        .as_ref()
-                        .filter(|_| row.load_sampled_at_micros >= 1_000)
-                });
+                pool[2].load = None;
+                ll.score(&facts, pool, &kept(3), &mut all);
                 assert_eq!(all, [0.0, 1.0, 1.0]);
             }
             for role in [Role::Single, Role::Prefill] {
@@ -857,7 +848,7 @@ fn a_first_row_without_a_rate_drains_at_the_mean_of_the_rows_behind_it() {
     let mut scores = [0.0f32; 3];
     ll.score(&RequestFacts::default(), &pool, &kept(3), &mut scores);
     assert!(scores[1] > scores[0] && scores[0] > scores[2], "{scores:?}");
-    assert_eq!(ll.mean_rate(&pool, &kept(3), |c| c.load.as_ref()), 4_500.0);
+    assert_eq!(ll.mean_rate(&pool, &kept(3)), 4_500.0);
 }
 
 #[test]
@@ -909,10 +900,7 @@ fn a_fleet_whose_reports_state_no_rate_ranks_by_its_work() {
     let mut scores = [0.0f32; 2];
     ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
     assert_eq!(scores, [0.0, 1.0]);
-    assert_eq!(
-        ll.mean_rate(&pool, &kept(2), |c| c.load.as_ref()),
-        ll.default_throughput
-    );
+    assert_eq!(ll.mean_rate(&pool, &kept(2)), ll.default_throughput);
 }
 
 #[test]
@@ -1575,10 +1563,7 @@ fn a_row_that_waits_ties_a_rated_row_at_the_mean_summed_in_the_rows_order() {
         });
     }
     let facts = RequestFacts::default();
-    assert_eq!(
-        ll.mean_rate(&pool, &kept(7), |c| c.load.as_ref()),
-        6_291_456.0
-    );
+    assert_eq!(ll.mean_rate(&pool, &kept(7)), 6_291_456.0);
     let mut scores = [0.5f32; 7];
     let band = ll.score(&facts, &pool, &kept(7), &mut scores);
     assert_eq!(scores, [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
@@ -1677,7 +1662,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
         let mut scores = vec![0.5f32; pool.len()];
         let band = ll.score(&facts, &pool, &kept, &mut scores);
 
-        let mean = ll.mean_rate(&pool, &kept, |c| c.load.as_ref());
+        let mean = ll.mean_rate(&pool, &kept);
         let cost = |row: &Candidate| {
             row.load.as_ref().map(|report| {
                 let sent = ll.sent.read(&facts, row);
@@ -1781,7 +1766,7 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
 
     let pool = [busy, light, dark];
     assert_eq!(
-        ll.mean_rate(&pool, &kept(3), |c| c.load.as_ref()),
+        ll.mean_rate(&pool, &kept(3)),
         ll.default_throughput,
         "decode live_rate must not enter mean_rate"
     );
@@ -1877,7 +1862,7 @@ fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
 
     let pool = [busy, light];
     assert_eq!(
-        ll.mean_rate(&pool, &kept(2), |c| c.load.as_ref()),
+        ll.mean_rate(&pool, &kept(2)),
         ll.default_throughput,
         "single live_rate must not enter mean_rate"
     );
@@ -1912,10 +1897,9 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         ll: &LeastLoad,
         facts: &RequestFacts<'_>,
         pool: &[Candidate; 2],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> ([f32; 2], TieBand) {
         let mut out = [0.0f32; 2];
-        let band = ll.costs::<true>(facts, pool, &[0, 1], &[0, 1], &mut out, load);
+        let band = ll.costs::<true>(facts, pool, &[0, 1], &[0, 1], &mut out);
         (out, band)
     }
 
@@ -1952,29 +1936,7 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         let pool = [c0, c1];
         let mut pair_scores = [0.0f32; 2];
         let pair_band = ll.score(&facts, &pool, &[0, 1], &mut pair_scores);
-        let (general_scores, general_band) =
-            general_unreported_or_mixed(&ll, &facts, &pool, |c| c.load.as_ref());
-        assert_eq!((pair_scores, pair_band), (general_scores, general_band));
-    }
-    let mut stale0 = candidate(0, 2);
-    stale0.load = Some(sample_report);
-    stale0.load_sampled_at_micros = 100;
-    let mut stale1 = candidate(1, 5);
-    stale1.load = Some(sample_report);
-    stale1.load_sampled_at_micros = 500;
-    for cutoff in [600u64, 300] {
-        let pool = [stale0, stale1];
-        let mut pair_scores = [0.0f32; 2];
-        let pair_band = ll.score_with(&facts, &pool, &[0, 1], &mut pair_scores, |c| {
-            (c.load_sampled_at_micros >= cutoff)
-                .then_some(c.load.as_ref())
-                .flatten()
-        });
-        let (general_scores, general_band) = general_unreported_or_mixed(&ll, &facts, &pool, |c| {
-            (c.load_sampled_at_micros >= cutoff)
-                .then_some(c.load.as_ref())
-                .flatten()
-        });
+        let (general_scores, general_band) = general_unreported_or_mixed(&ll, &facts, &pool);
         assert_eq!((pair_scores, pair_band), (general_scores, general_band));
     }
 
@@ -2833,7 +2795,6 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         &candidates,
         &[0, 1, 2],
         &mut raw_waits,
-        |c| c.load.as_ref(),
         &sends,
         &mut walked,
     );
@@ -2887,20 +2848,14 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     credited[1].in_flight = 4;
     let mut raced_waits = [0.0f32; 3];
     let mut raced_walked = Walked::default();
-    let reads = Cell::new(0);
     ll.walk::<true, true>(
         &facts,
         &credited,
         &[0, 1, 2],
         &mut raced_waits,
-        |c| {
-            reads.set(reads.get() + 1);
-            c.load.as_ref()
-        },
         &racing,
         &mut raced_walked,
     );
-    assert_eq!(reads.get(), credited.len());
     assert_eq!(
         racing.calls.each_ref().map(Cell::get),
         [1, 1, 1],

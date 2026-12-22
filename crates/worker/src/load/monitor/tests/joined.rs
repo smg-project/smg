@@ -1785,6 +1785,83 @@ async fn a_reversed_rank_fallback_poll_replay_preserves_publication_and_cursor()
     assert_eq!(after_pub, before_pub);
     assert_eq!(after.cursor(), before_cursor);
     assert_eq!(monitor.poll_totals().rows, before_rows);
+
+    let (ph_registry, ph_monitor) = build_monitor();
+    let ph_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-rev-ph:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    ph_worker.set_status(WorkerStatus::Ready);
+    ph_registry
+        .register(Arc::clone(&ph_worker))
+        .expect("registered");
+    let ph_waiting = common::EngineLoad {
+        waiting_requests: 2,
+        waiting_uncached_tokens: Some(3_000),
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let ph_rank = common::EngineLoad {
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(0),
+        age_ms: 15,
+        ..Default::default()
+    };
+    ph_monitor.apply_pushed_load(&ph_worker, 0, &ph_waiting, received);
+    ph_monitor.apply_pushed_load(&ph_worker, 1, &ph_rank, received);
+    ph_monitor.flush_pushed();
+    let before = ph_monitor.load_snapshot();
+    assert!(before.has_placeholder_waiting());
+    let before_overlap = before
+        .overlap_ranks_for(ph_worker.as_ref())
+        .expect("overlap ranks for mixed waiting + placeholder report")
+        .to_vec();
+    assert_eq!(before_overlap.len(), 2);
+    assert_eq!(before_overlap[0].dp_rank, 0);
+    assert_eq!(before_overlap[1].dp_rank, 1);
+    let before_pub = before
+        .scored_for(ph_worker.as_ref())
+        .expect("flushed mixed push")
+        .0
+        .publication;
+    let before_cursor = before.cursor();
+    let before_rows = ph_monitor.poll_totals().rows;
+
+    let mut reversed_ph = answer_of(1, 9);
+    reversed_ph.dp_rank_count = 2;
+    reversed_ph.loads.push(answer_of(0, 8).loads.remove(0));
+    finish_poll(
+        &ph_monitor,
+        open_poll(
+            &ph_monitor,
+            std::slice::from_ref(&ph_worker),
+            asked,
+            Some(reversed_ph),
+        ),
+    )
+    .await;
+
+    let after = ph_monitor.load_snapshot();
+    let after_pub = after
+        .scored_for(ph_worker.as_ref())
+        .expect("replayed mixed push")
+        .0
+        .publication;
+    assert_eq!(after_pub, before_pub);
+    assert_eq!(after.cursor(), before_cursor);
+    assert_eq!(ph_monitor.poll_totals().rows, before_rows);
+    assert!(after.has_placeholder_waiting());
+    assert_eq!(
+        after.overlap_ranks_for(ph_worker.as_ref()),
+        Some(before_overlap.as_slice())
+    );
 }
 
 #[tokio::test(start_paused = true)]
