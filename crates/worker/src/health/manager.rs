@@ -368,7 +368,7 @@ struct LivenessProbeGate {
     worker: Weak<dyn Worker>,
     revision: u64,
     not_before: Option<tokio::time::Instant>,
-    queued: bool,
+    queued: Option<tokio::time::Instant>,
     dispatched: bool,
 }
 
@@ -378,7 +378,7 @@ impl LivenessProbeGate {
             worker: Arc::downgrade(worker),
             revision,
             not_before: None,
-            queued: false,
+            queued: None,
             dispatched: false,
         }
     }
@@ -460,7 +460,7 @@ impl LivenessProbeGates {
 
     fn clear_queued(&mut self, worker_id: &WorkerId) {
         if let Some(gate) = self.0.get_mut(worker_id) {
-            gate.queued = false;
+            gate.queued = None;
         }
     }
 
@@ -504,7 +504,7 @@ impl LivenessProbeGates {
             .unwrap_or(now);
         if next_check.bring_forward(worker_id.clone(), due) {
             self.gate_for(worker_id, &snapshot.worker, snapshot.revision)
-                .queued = true;
+                .queued = Some(due);
         }
     }
 
@@ -526,11 +526,14 @@ impl LivenessProbeGates {
         worker: &Arc<dyn Worker>,
         revision: u64,
         launched_status: WorkerStatus,
+        scheduled_due: Option<tokio::time::Instant>,
         launched_at: tokio::time::Instant,
     ) {
         let gate = self.gate_for(worker_id, worker, revision);
         gate.dispatched = true;
-        if std::mem::take(&mut gate.queued) && launched_status == WorkerStatus::Ready {
+        if std::mem::take(&mut gate.queued).is_some_and(|due| scheduled_due == Some(due))
+            && launched_status == WorkerStatus::Ready
+        {
             gate.not_before = Some(deadline_after(launched_at, timeout_gap(worker.as_ref())));
         } else if gate.not_before.is_some_and(|at| launched_at >= at) {
             gate.not_before = None;
@@ -557,7 +560,9 @@ impl LivenessProbeGates {
         }
         if ready_unreachable_probed(&snapshot, config) {
             let due = deadline_after(launched_at, timeout_gap(snapshot.worker.as_ref()));
-            let queued = next_check.bring_forward(worker_id.clone(), due);
+            let queued = next_check
+                .bring_forward(worker_id.clone(), due)
+                .then_some(due);
             let gate = self.gate_for(worker_id, &snapshot.worker, snapshot.revision);
             gate.not_before = Some(due);
             gate.queued = queued;
@@ -566,7 +571,7 @@ impl LivenessProbeGates {
         }
         let now = tokio::time::Instant::now();
         if let Some(gate) = self.0.get_mut(worker_id) {
-            if !gate.queued && gate.not_before.is_some_and(|at| now >= at) {
+            if gate.queued.is_none() && gate.not_before.is_some_and(|at| now >= at) {
                 gate.not_before = None;
             }
         }
@@ -578,7 +583,7 @@ impl LivenessProbeGates {
 
     fn retain_matching<G: Generation>(&mut self, registry: &WorkerRegistry<G>) {
         self.0.retain(|worker_id, gate| {
-            gate.queued = false;
+            gate.queued = None;
             registry
                 .snapshot_for_probe(worker_id)
                 .is_some_and(|s| gate.matches(&s.worker, s.revision))
@@ -1321,9 +1326,6 @@ fn apply_registry_event<G: Generation>(
             if new_status != WorkerStatus::Failed {
                 pending_removals.remove(&worker_id);
             }
-            if new_status != WorkerStatus::Ready {
-                liveness_gates.clear_queued(&worker_id);
-            }
             if !next_check.contains_key(&worker_id) {
                 if let Some(ProbeSnapshot {
                     worker,
@@ -1481,9 +1483,17 @@ fn queue_due_probes_with_gates<G: Generation>(
             }
         };
 
+        let scheduled_due = next_check.deadlines.get(&worker_id).copied();
         next_check.insert(worker_id.clone(), deadline_after(now, interval));
         in_flight.insert(worker_id.clone());
-        liveness_gates.on_launched(&worker_id, &worker, expected_revision, launched_status, now);
+        liveness_gates.on_launched(
+            &worker_id,
+            &worker,
+            expected_revision,
+            launched_status,
+            scheduled_due,
+            now,
+        );
         let http2_sink = http2_sink
             .filter(|_| {
                 launched_status == WorkerStatus::Ready
