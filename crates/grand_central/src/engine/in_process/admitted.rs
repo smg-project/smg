@@ -1076,7 +1076,7 @@ impl InProcess {
                 break;
             }
         }
-        if any_applied {
+        if any_applied && uncovered.is_none() {
             self.tickets.reported(&*doc, now);
         }
         drop(drops);

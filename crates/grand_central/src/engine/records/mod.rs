@@ -705,21 +705,11 @@ impl PoolRecords {
     ) -> Self {
         let lists = spec.lists();
         let mut demand_facts: Option<Box<[DemandFacts]>> = None;
-        let (mut uniform_role, mut mixed_roles) = (None, false);
         let mut fixed: Box<[Candidate]> = workers
             .iter()
             .zip(0u32..)
             .map(|(worker, position)| {
                 let spec = &worker.metadata().spec;
-                let role = stated_role(spec);
-                match uniform_role {
-                    None if !mixed_roles => uniform_role = Some(role),
-                    Some(prev) if prev != role => {
-                        uniform_role = None;
-                        mixed_roles = true;
-                    }
-                    _ => {}
-                }
                 let address = worker_id(worker.as_ref());
                 let listed = if lists.is_empty() {
                     None
@@ -749,7 +739,7 @@ impl PoolRecords {
                 Candidate {
                     position,
                     id: facts.id_or(address),
-                    role,
+                    role: stated_role(spec),
                     dp_rank: stated_rank(spec),
                     dp_size: u16::try_from(spec.dp_size.unwrap_or(1)).unwrap_or(u16::MAX),
                     wire_modes: WireModes::from(spec.connection_mode),
@@ -796,11 +786,17 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
+        let list_role = fixed.split_first().and_then(|(first, rest)| {
+            rest.iter()
+                .all(|row| row.role == first.role)
+                .then_some(first.role)
+        });
+        let regular = fixed.is_empty() || list_role == Some(Role::Single);
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
-            regular: !mixed_roles && uniform_role.is_none_or(|role| role == Role::Single),
-            list_role: uniform_role,
+            regular,
+            list_role,
             fixed,
             ids,
             demand_facts,

@@ -91,7 +91,6 @@ pub(super) fn admitted_of(
 ) -> Result<Option<Admitted>, SpecError> {
     let mut admitted = Admitted::new(spec.bindings.len());
     admitted.set_generation(spec.generation);
-    admitted.set_view_lists(ViewLists::of(&spec.view));
     let (mut any, mut reads) = (false, false);
     for (name, admission) in &spec.admissions {
         let bindings = spec.bindings.iter().enumerate();
@@ -288,10 +287,14 @@ pub(super) fn admitted_of(
         }
         any = true;
     }
+    if !any {
+        return Ok(None);
+    }
+    admitted.set_view_lists(ViewLists::of(&spec.view));
     if reads {
         admitted.name_signals(signals);
     }
-    Ok(any.then_some(admitted))
+    Ok(Some(admitted))
 }
 
 fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {

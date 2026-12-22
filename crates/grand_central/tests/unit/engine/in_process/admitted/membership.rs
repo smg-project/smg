@@ -2428,3 +2428,142 @@ fn empty_single_phase_prefill_list_preserves_prefill_role_across_refresh() {
         "empty single-phase prefill list must preserve Role::Prefill across refresh"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn upkeep_restaff_does_not_wake_fifo_before_retry_of_panicking_worker_read() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    use smg_worker::test_support::{panicking_reads_with, PANIC_ROUTING_STATE};
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry
+        .register(typed_worker(0, MODEL, WorkerType::Prefill))
+        .expect("register p0");
+    let p1_inner = typed_worker(1, MODEL, WorkerType::Prefill);
+    let mask = Arc::new(AtomicU8::new(0));
+    let mask_drop = Arc::clone(&mask);
+    let p1 = panicking_reads_with(
+        Arc::clone(&p1_inner),
+        Arc::clone(&mask),
+        Arc::new(move || mask_drop.store(0, SeqCst)),
+    );
+    registry.register(p1).expect("register p1");
+    registry
+        .register(typed_worker(2, MODEL, WorkerType::Decode))
+        .expect("register d0");
+
+    let engine = enforced(&pair_enforce_spec());
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 4), (1, 3), (2, 4), (3, 3)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen1 = registry.generation(MODEL);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let Err(Unplaced::Held(ticket)) = engine.place(&request(
+        -100,
+        0,
+        WorkerLists::Pair(PairLists::of(
+            gen1.prefill.lent(),
+            gen1.decode.lent(),
+            &classes,
+            &super::Open,
+        )),
+    )) else {
+        panic!("full decoder must hold FIFO ticket");
+    };
+    let mut fut = Box::pin(engine.turn(ticket));
+    assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
+
+    engine.sweep(now);
+    assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
+    drop(gen1);
+
+    registry
+        .register(typed_worker(3, MODEL, WorkerType::Decode))
+        .expect("register d1");
+    p1_inner.set_status(WorkerStatus::NotReady);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+
+    engine.sweep(now + Duration::from_secs(1));
+    assert_eq!(
+        mask.load(SeqCst),
+        0,
+        "p1 routing_state panic must fire during upkeep restaff and clear before retry"
+    );
+    assert_eq!(
+        poll_once(fut.as_mut()),
+        Poll::Pending,
+        "upkeep restaff must not wake FIFO ticket against stale prefill room before retry"
+    );
+
+    p1_inner.set_status(WorkerStatus::Ready);
+    engine.sweep(now + Duration::from_secs(2));
+    assert!(
+        matches!(poll_once(fut.as_mut()), Poll::Ready(Turn::Now)),
+        "subsequent upkeep must wake FIFO ticket via tickets.sweep once prefill room is ready"
+    );
+}
+
+#[test]
+fn rejected_alias_on_address_reuse_does_not_inherit_old_model_membership() {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry
+        .register(ready_worker(&url(0), MODEL))
+        .expect("register a1");
+    registry
+        .register(ready_worker(&url(1), MODEL))
+        .expect("register a2");
+
+    let engine = enforced(&single_enforce_spec(4));
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen_a = registry.generation(MODEL);
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(gen_a.single.lent())))
+            .expect("placed model-a"),
+    );
+    drop(gen_a);
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("2".into(), "0".into()));
+
+    let b_with_alias = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-b").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    b_with_alias.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::new(b_with_alias));
+    assert_eq!(
+        registry.generation(MODEL).single.workers().len(),
+        1,
+        "colliding alias must be rejected while canonical model-a stays registered"
+    );
+
+    let gen_b = registry.generation("model-b");
+    let req_b = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b.single.lent()))
+    };
+    drop(engine.place(&req_b).expect("placed model-b"));
+    drop(gen_b);
+
+    assert_eq!(
+        gauge_for(engine, MODEL, "single"),
+        ("1".into(), "0".into()),
+        "rejected alias on replacement worker must not inherit canonical model-a membership"
+    );
+    assert_eq!(
+        gauge_for(engine, "model-b", "single"),
+        ("1".into(), "0".into())
+    );
+
+    engine.upkeep(now + Duration::from_secs(1));
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "0".into()));
+}

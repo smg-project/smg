@@ -3636,8 +3636,14 @@ impl Admitted {
                                     continue;
                                 }
                                 let model = &*known[at].model;
+                                let mut has_cards = false;
+                                let serves_canonical = worker.any_model(&mut |card| {
+                                    has_cards = true;
+                                    card.id == model
+                                });
                                 if model == UNKNOWN_MODEL_ID
-                                    || worker.any_model(&mut |card| card.matches(model))
+                                    || serves_canonical
+                                    || (!has_cards && worker.model_id() == model)
                                 {
                                     rejoin.insert((at, m.pool));
                                 }
