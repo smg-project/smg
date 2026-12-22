@@ -288,30 +288,29 @@ fn may_slice_messages(template: &str) -> bool {
     let bytes = template.as_bytes();
     let needle = b"messages";
     let mut offset = 0;
-    let mut clean_until = 0;
     while let Some(rel) = memchr::memmem::find(&bytes[offset..], needle) {
         let after = offset + rel + needle.len();
         let ws = bytes[after..]
             .iter()
-            .take_while(|byte| byte.is_ascii_whitespace())
+            .take_while(|b| b.is_ascii_whitespace())
             .count();
         #[cfg(test)]
-        tests::PREFILTER_SCANNED.with(|n| n.set(n.get() + ws + 1));
+        tests::count_scan(ws + 1);
         if bytes.get(after + ws) == Some(&b'[') {
-            let inside = after + ws + 1;
-            if inside > clean_until {
-                let Some(rel_end) = memchr::memchr2(b':', b']', &bytes[inside..]) else {
-                    #[cfg(test)]
-                    tests::PREFILTER_SCANNED.with(|n| n.set(n.get() + bytes.len() - inside));
-                    return false;
-                };
+            let inside = &bytes[after + ws + 1..];
+            let Some(at) = memchr::memchr2(b':', b']', inside) else {
                 #[cfg(test)]
-                tests::PREFILTER_SCANNED.with(|n| n.set(n.get() + rel_end + 1));
-                if bytes[inside + rel_end] == b':' {
-                    return true;
-                }
-                clean_until = inside + rel_end;
+                tests::count_scan(inside.len());
+                return false;
+            };
+            #[cfg(test)]
+            tests::count_scan(at + 1);
+            if inside[at] == b':' {
+                return true;
             }
+            // Every `messages` before this `]` stops at it too: resume there.
+            offset = after + ws + 1 + at;
+            continue;
         }
         offset = after;
     }
@@ -416,6 +415,10 @@ mod tests {
 
     std::thread_local! {
         pub(super) static PREFILTER_SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count_scan(n: usize) {
+        PREFILTER_SCANNED.with(|c| c.set(c.get() + n));
     }
 
     #[test]
