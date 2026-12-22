@@ -40,10 +40,11 @@ use smg_grpc_client::{
 };
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
+    registry::WorkerId,
     test_support::RefusedAddress,
     worker::WorkerStatus,
 };
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{broadcast::error::TryRecvError, oneshot, Notify};
 use tonic::{
     transport::{Channel, Server},
     Request, Response, Status,
@@ -2070,6 +2071,28 @@ async fn status_changed_to_ready_replaces_sibling_no_source_keeps_sourceless_and
     served.expect("controller stops");
 }
 
+fn churn_worker_events_until_lagged(
+    registry: &WorkerRegistry,
+    churn_id: &WorkerId,
+    before_churn: impl FnOnce(),
+) {
+    // Exceed the 1024-slot broadcast capacity without yielding so the event task lags.
+    let mut probe = registry.subscribe_events();
+    before_churn();
+    for step in 0..1100 {
+        let next = if step % 2 == 0 {
+            WorkerStatus::NotReady
+        } else {
+            WorkerStatus::Ready
+        };
+        registry.transition_status(churn_id, next);
+    }
+    assert!(
+        matches!(probe.try_recv(), Err(TryRecvError::Lagged(_))),
+        "churn must overflow the 1024-slot event channel so the event task sees a lag walk"
+    );
+}
+
 #[tokio::test]
 async fn broadcast_lag_during_in_flight_pending_load_retries_once_for_standing_ready_worker() {
     const MODEL: &str = "/engine-only/lagged-pending-to-ready";
@@ -2132,18 +2155,10 @@ async fn broadcast_lag_during_in_flight_pending_load_retries_once_for_standing_r
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
 
-        // Emit Pending -> Ready and overflow the 1024-slot broadcast channel without yielding
-        // so the event task loses the StatusChanged event and reconciles via RecvError::Lagged.
-        app.worker_registry
-            .transition_status(&worker_id, WorkerStatus::Ready);
-        for step in 0..1100 {
-            let next = if step % 2 == 0 {
-                WorkerStatus::NotReady
-            } else {
-                WorkerStatus::Ready
-            };
-            app.worker_registry.transition_status(&churn_id, next);
-        }
+        churn_worker_events_until_lagged(&app.worker_registry, &churn_id, || {
+            app.worker_registry
+                .transition_status(&worker_id, WorkerStatus::Ready);
+        });
         wait_for_event_fence(&app, "lag-reconcile-done").await;
         assert_eq!(
             app.tokenizer_load_failures.in_flight_count(MODEL),
@@ -2243,16 +2258,10 @@ async fn broadcast_lag_during_handoff_retry_does_not_arm_third_attempt() {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
 
-        app.worker_registry
-            .transition_status(&worker_id, WorkerStatus::Ready);
-        for step in 0..1100 {
-            let next = if step % 2 == 0 {
-                WorkerStatus::NotReady
-            } else {
-                WorkerStatus::Ready
-            };
-            app.worker_registry.transition_status(&churn_id, next);
-        }
+        churn_worker_events_until_lagged(&app.worker_registry, &churn_id, || {
+            app.worker_registry
+                .transition_status(&worker_id, WorkerStatus::Ready);
+        });
         wait_for_event_fence(&app, "double-lag-1-done").await;
         assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -2264,14 +2273,7 @@ async fn broadcast_lag_during_handoff_retry_does_not_arm_third_attempt() {
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
 
-        for step in 0..1100 {
-            let next = if step % 2 == 0 {
-                WorkerStatus::NotReady
-            } else {
-                WorkerStatus::Ready
-            };
-            app.worker_registry.transition_status(&churn_id, next);
-        }
+        churn_worker_events_until_lagged(&app.worker_registry, &churn_id, || {});
         wait_for_event_fence(&app, "double-lag-2-done").await;
         assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 6);

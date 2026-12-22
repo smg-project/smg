@@ -168,7 +168,7 @@ struct ModelLoadState {
     deferred_error: Option<String>,
     active_candidates: HashMap<String, TokenizerCandidate>,
     pending_recoveries: VecDeque<PendingReadyRecovery>,
-    reconcile_armed_workers: HashSet<WorkerId>,
+    reconcile_armed_workers: HashMap<WorkerId, Weak<dyn Worker>>,
 }
 
 impl ModelLoadState {
@@ -235,7 +235,7 @@ impl ModelLoadState {
     ) -> Option<(String, TokenizerCandidate)> {
         while let Some(r) = self.pending_recoveries.pop_front() {
             if is_ready(&r) {
-                self.reconcile_armed_workers.insert(r.worker_id);
+                self.reconcile_armed_workers.insert(r.worker_id, r.worker);
                 self.pending_recoveries
                     .retain(|x| x.candidate != r.candidate);
                 let handoff_id = TokenizerRegistry::generate_id();
@@ -541,7 +541,7 @@ impl TokenizerLoadFailures {
     }
 
     /// Return `true` to submit immediately; while the same `(source, tpl)` is in flight, arm at
-    /// most one `ready_recovery` per worker per failure chain and return `false`.
+    /// most one `ready_recovery` per worker instance per failure chain and return `false`.
     pub(crate) fn should_submit_reconcile(
         &self,
         model: &str,
@@ -561,7 +561,13 @@ impl TokenizerLoadFailures {
                 .any(|(src, t)| src == source && t.as_deref() == tpl);
         if same_in_flight {
             if let Some(recovery) = ready_recovery {
-                if s.reconcile_armed_workers.insert(recovery.worker_id.clone()) {
+                let already_armed = s
+                    .reconcile_armed_workers
+                    .get(&recovery.worker_id)
+                    .is_some_and(|armed| Weak::ptr_eq(armed, &recovery.worker));
+                if !already_armed {
+                    s.reconcile_armed_workers
+                        .insert(recovery.worker_id.clone(), Weak::clone(&recovery.worker));
                     s.remember_ready_recovery(recovery);
                 }
             }

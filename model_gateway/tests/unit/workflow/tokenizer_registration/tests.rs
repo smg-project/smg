@@ -2941,3 +2941,163 @@ async fn should_submit_reconcile_caps_lag_rearming_at_one_per_worker_per_failure
         "successful load must clear consumed reconcile workers even with a sibling job in flight"
     );
 }
+
+#[test]
+fn should_submit_reconcile_refreshes_replacement_instance_without_rearming_same_instance() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let url = "grpc://replace-rec:30000";
+    let (worker_id, original) = register_ready_grpc_worker(&workers, url, "m");
+    let cand = ("/src/m".to_owned(), None);
+    let rec_orig = PendingReadyRecovery {
+        worker_id: worker_id.clone(),
+        worker: Arc::downgrade(&original),
+        candidate: cand.clone(),
+    };
+    let is_standing_ready = |r: &PendingReadyRecovery| {
+        r.worker.upgrade().is_some_and(|w| {
+            workers
+                .get(&r.worker_id)
+                .is_some_and(|s| Arc::ptr_eq(&s, &w) && s.status() == WorkerStatus::Ready)
+        })
+    };
+
+    failures.load_started_job("m", "j-1", cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec_orig)));
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Pending)
+            .build(),
+    );
+    assert!(workers.replace(&worker_id, Arc::clone(&replacement)));
+    drop(original);
+    assert_eq!(
+        workers.get(&worker_id).map(|w| w.status()),
+        Some(WorkerStatus::Ready),
+        "replace inherits Ready under the same WorkerId"
+    );
+
+    let rec_repl = PendingReadyRecovery {
+        worker_id: worker_id.clone(),
+        worker: Arc::downgrade(&replacement),
+        candidate: cand.clone(),
+    };
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec_repl.clone())));
+    let (h1, h1_cand) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-1"),
+            "fail-1",
+            is_standing_ready,
+        )
+        .expect("reconcile after replacement with same WorkerId must refresh pending recovery");
+    assert_eq!(h1_cand, cand);
+
+    failures.load_started_job("m", &h1, cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec_repl)));
+    assert!(
+        failures
+            .finish_failed_load(
+                &registry,
+                &workers,
+                "m",
+                Some(&h1),
+                "fail-2",
+                is_standing_ready,
+            )
+            .is_none(),
+        "same replacement instance must not re-arm its consumed retry"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("fail-2".to_owned()))
+    );
+
+    // Also verify replacement refreshes even if another worker pruned the dead Weak slot first.
+    let (sib_id, sib_worker) =
+        register_ready_grpc_worker(&workers, "grpc://replace-sib:30000", "m");
+    let rec_before_prune = PendingReadyRecovery {
+        worker_id: worker_id.clone(),
+        worker: Arc::downgrade(&replacement),
+        candidate: cand.clone(),
+    };
+    failures.load_started_job("m", "j-2", cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec_before_prune)));
+
+    let replacement2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Pending)
+            .build(),
+    );
+    assert!(workers.replace(&worker_id, Arc::clone(&replacement2)));
+    drop(replacement);
+    let rec_sib = PendingReadyRecovery {
+        worker_id: sib_id.clone(),
+        worker: Arc::downgrade(&sib_worker),
+        candidate: cand.clone(),
+    };
+    assert!(!failures.should_submit_ready_recovery("m", rec_sib));
+    workers.remove(&sib_id);
+
+    let rec_repl2 = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&replacement2),
+        candidate: cand.clone(),
+    };
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec_repl2)));
+    let (_h2, h2_cand) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-2"),
+            "fail-3",
+            is_standing_ready,
+        )
+        .expect("replacement must still arm after a sibling pruned the dead prior Weak");
+    assert_eq!(h2_cand, cand);
+}
+
+#[test]
+fn delivered_ready_handoff_blocks_lag_rearming_for_same_worker() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (w1, worker1) = register_ready_grpc_worker(&workers, "grpc://delivered-lag:30000", "m");
+    let cand = ("/src/m".to_owned(), None);
+    let rec1 = PendingReadyRecovery {
+        worker_id: w1,
+        worker: Arc::downgrade(&worker1),
+        candidate: cand.clone(),
+    };
+
+    failures.load_started_job("m", "j-1", cand.clone());
+    assert!(!failures.should_submit_ready_recovery("m", rec1.clone()));
+    let (h1, h1_cand) = failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-1"), "fail-1", |_| true)
+        .expect("delivered Ready must queue one retry");
+    assert_eq!(h1_cand, cand);
+
+    failures.load_started_job("m", &h1, cand);
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec1)));
+    assert!(
+        failures
+            .finish_failed_load(&registry, &workers, "m", Some(&h1), "fail-2", |_| true)
+            .is_none(),
+        "a lag walk during the handoff a delivered Ready consumed must not arm another retry"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("fail-2".to_owned()))
+    );
+}
