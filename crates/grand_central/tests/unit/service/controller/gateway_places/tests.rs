@@ -1107,6 +1107,161 @@ fn host_local_subset_hint_zero_and_foreign_wire_slots_stay_distinct() {
     assert_eq!((foreign_list.merges(), foreign_list.takes_calls()), (0, 0));
 }
 
+#[test]
+fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
+    let store = MemoryStore::new();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let upsert = |name: &str, model: &str, reach: Reach| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            wire_modes: reach.wires,
+            reachable_from: reach.from,
+            ..WorkerFacts::default()
+        };
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("the store takes the write");
+    };
+    upsert("a-http", MODEL, any(HTTP));
+    upsert("a-grpc", MODEL, any(GRPC));
+    upsert("b-grpc", "model-b", any(GRPC));
+
+    let model_gen = objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("model generation");
+    let model_reach = objects.reach(&model_gen, Role::Single);
+    assert!(
+        model_reach.published_wire_slice(None, HTTP).is_some(),
+        "per-model generation must pre-build HTTP wire slice at publication"
+    );
+    assert!(
+        model_reach.published_wire_slice(None, GRPC).is_some(),
+        "per-model generation must pre-build gRPC wire slice at publication"
+    );
+    assert_eq!(model_reach.wire_builds(), 1);
+
+    let fleet = objects.registry().global_generation();
+    let fleet_lent = objects.lent(&fleet, Role::Single);
+    let fleet_reach = objects.reach(&fleet, Role::Single);
+    let mut buffers = GatewayPlaces::default();
+    assert_eq!(
+        Answer::from(buffers.taken(fleet_reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    assert_eq!(
+        fleet_reach.published_wire_slice(None, HTTP),
+        None,
+        "unfiltered wildcard fleet cut must not build HTTP wire slice"
+    );
+    assert_eq!(
+        fleet_reach.published_wire_slice(None, GRPC),
+        None,
+        "unfiltered wildcard fleet cut must not build gRPC wire slice"
+    );
+    assert_eq!(
+        (fleet_reach.wire_builds(), fleet_reach.takes_calls()),
+        (0, 0)
+    );
+
+    let expected_http: Vec<u32> = (0_u32..)
+        .zip(fleet_lent.workers.iter())
+        .filter(|(_, w)| w.url().contains("a-http"))
+        .map(|(p, _)| p)
+        .collect();
+    let expected_grpc: Vec<u32> = (0_u32..)
+        .zip(fleet_lent.workers.iter())
+        .filter(|(_, w)| w.url().contains("grpc"))
+        .map(|(p, _)| p)
+        .collect();
+    let http_ptr = {
+        let Taken::Held(h) = buffers.taken(fleet_reach, stating(ASKER, HTTP), std::iter::empty())
+        else {
+            panic!("expected narrowed HTTP wildcard slice");
+        };
+        let slice = h.places.expect("narrowed HTTP");
+        assert_eq!(slice, expected_http.as_slice());
+        slice.as_ptr()
+    };
+    let Taken::Held(http_again) =
+        buffers.taken(fleet_reach, stating(OTHER, HTTP), std::iter::empty())
+    else {
+        panic!("expected cached HTTP wildcard slice");
+    };
+    assert!(ptr::eq(
+        http_again.places.expect("narrowed HTTP").as_ptr(),
+        http_ptr
+    ));
+    assert_eq!(
+        Answer::from(buffers.taken(fleet_reach, stating(ASKER, GRPC), std::iter::empty())),
+        held(Some(&expected_grpc), &[], &[])
+    );
+    assert_eq!(
+        (fleet_reach.wire_builds(), fleet_reach.takes_calls()),
+        (1, 0)
+    );
+
+    // Host-local mixed-wire fleet: unfiltered wildcard asks (owner and foreign) build zero slices.
+    upsert("local-http", MODEL, local(ASKER, HTTP));
+    upsert("local-grpc", "model-b", local(ASKER, GRPC));
+    let local_fleet = objects.registry().global_generation();
+    let local_lent = objects.lent(&local_fleet, Role::Single);
+    let local_reach = objects.reach(&local_fleet, Role::Single);
+    assert_eq!(
+        Answer::from(buffers.taken(local_reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    let expected_any: Vec<u32> = (0_u32..)
+        .zip(local_lent.workers.iter())
+        .filter(|(_, w)| !w.url().contains("local-"))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        Answer::from(buffers.taken(local_reach, plain(OTHER), std::iter::empty())),
+        held(Some(&expected_any), &[], &[])
+    );
+    assert_eq!(local_reach.published_wire_slice(None, HTTP), None);
+    assert_eq!(local_reach.published_wire_slice(None, GRPC), None);
+    assert_eq!(local_reach.published_wire_slice(Some(ASKER), HTTP), None);
+    assert_eq!(local_reach.published_wire_slice(Some(ASKER), GRPC), None);
+    assert_eq!(local_reach.wire_builds(), 0);
+
+    let expected_local_http: Vec<u32> = (0_u32..)
+        .zip(local_lent.workers.iter())
+        .filter(|(_, w)| w.url().contains("-http"))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        Answer::from(buffers.taken(local_reach, stating(ASKER, HTTP), std::iter::empty())),
+        held(Some(&expected_local_http), &[], &[])
+    );
+    assert_eq!(
+        (local_reach.wire_builds(), local_reach.takes_calls()),
+        (2, 0)
+    );
+
+    // Off-path fleet warming pre-builds wire slices before any wildcard request.
+    upsert("c-http", "model-c", any(HTTP));
+    objects.warm_rings();
+    let warmed = objects.registry().global_generation();
+    let warmed_reach = objects.reach(&warmed, Role::Single);
+    assert!(
+        warmed_reach.published_wire_slice(None, HTTP).is_some(),
+        "warmed fleet generation must pre-build HTTP wire slice off-path"
+    );
+    assert!(
+        warmed_reach.published_wire_slice(None, GRPC).is_some(),
+        "warmed fleet generation must pre-build gRPC wire slice off-path"
+    );
+    assert!(warmed_reach.wire_builds() >= 1);
+}
+
 #[derive(Clone, Copy)]
 enum Road {
     Decision,

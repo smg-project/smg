@@ -263,13 +263,13 @@ impl Joins {
     ) -> Option<&Kept> {
         let join = self.joins.get(&(gateway, list.ids.as_ptr().addr() | tag))?;
         let held = join.run == vetoes.address() && ptr::eq(join.of.as_ptr(), Arc::as_ptr(list.of));
-        let _ = places;
         debug_assert!(
             !held
                 || join.kept
                     == vetoes.kept_among(list.ids, |p| {
                         places.is_none_or(|places| places.binary_search(&p).is_ok())
-                    })
+                    }),
+            "a held join equals one made now"
         );
         held.then_some(&join.kept)
     }

@@ -653,7 +653,7 @@ fn warm_mixed_wire_veto_join_skips_per_request_reach_takes() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "assertion failed")]
+#[should_panic(expected = "a held join equals one made now")]
 fn held_debug_assert_catches_mismatched_join_places() {
     let (store, ids) = fleet(4);
     let t0 = Instant::now();

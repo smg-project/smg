@@ -160,3 +160,92 @@ fn a_decode_call_that_states_the_wildcard_is_decided_over_every_decode() {
     assert_eq!(named(UNKNOWN_MODEL_ID), every);
     assert_eq!(named(PAIRED), BTreeSet::from([(held, decodes[0])]));
 }
+
+#[test]
+fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let http_a = ready(&store, &objects, "a0", MODEL, Role::Single, WireModes::HTTP);
+    let grpc_a = ready(&store, &objects, "a1", MODEL, Role::Single, WireModes::GRPC);
+    let grpc_b = ready(
+        &store,
+        &objects,
+        "b0",
+        SECOND,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+
+    let model_gen = objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("model generation");
+    let model_reach = objects.reach(&model_gen, Role::Single);
+    assert!(
+        model_reach
+            .published_wire_slice(None, WireModes::HTTP)
+            .is_some(),
+        "per-model generation must pre-build HTTP slice at publication"
+    );
+    assert!(
+        model_reach
+            .published_wire_slice(None, WireModes::GRPC)
+            .is_some(),
+        "per-model generation must pre-build gRPC slice at publication"
+    );
+    assert_eq!(model_reach.wire_builds(), 1);
+
+    let now = Instant::now();
+    let answer = served(
+        &store,
+        &objects,
+        frame_for(UNKNOWN_MODEL_ID, 1, 1),
+        GATEWAY,
+        (now, now),
+        None,
+    );
+    assert!(
+        matches!(answer, Decision::Pick(_)),
+        "unfiltered wildcard must pick from the fleet: {answer:?}"
+    );
+    let fleet = objects.registry().global_generation();
+    let fleet_reach = objects.reach(&fleet, Role::Single);
+    assert_eq!(
+        fleet_reach.published_wire_slice(None, WireModes::HTTP),
+        None,
+        "first unfiltered wildcard decision must build zero HTTP wire slices"
+    );
+    assert_eq!(
+        fleet_reach.published_wire_slice(None, WireModes::GRPC),
+        None,
+        "first unfiltered wildcard decision must build zero gRPC wire slices"
+    );
+    assert_eq!(
+        (fleet_reach.wire_builds(), fleet_reach.takes_calls()),
+        (0, 0)
+    );
+
+    let with_wires = |n: u8, wires: WireModes| {
+        let mut frame = frame_for(UNKNOWN_MODEL_ID, n, u64::from(n));
+        frame.constraints = Some(proto::Constraints {
+            wire_modes: u32::from(wires.bits()),
+            ..proto::Constraints::default()
+        });
+        frame
+    };
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::HTTP)),
+        BTreeSet::from([http_a])
+    );
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::GRPC)),
+        BTreeSet::from([grpc_a, grpc_b])
+    );
+    assert_eq!(
+        (fleet_reach.wire_builds(), fleet_reach.takes_calls()),
+        (1, 0)
+    );
+}

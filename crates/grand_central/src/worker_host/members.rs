@@ -336,7 +336,7 @@ impl Members {
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &ByRole {
         self.by_role
-            .get_or_init(|| self.with_cells(self.cut(&state(&self.members))))
+            .get_or_init(|| self.with_cells(self.cut(&state(&self.members), false)))
     }
 
     #[inline]
@@ -368,7 +368,7 @@ impl Members {
 
     fn init_staged(&self, model: Option<&str>) {
         if let Some(stated) = staged_for(&self.members) {
-            let by_role = self.with_cells(self.cut(&stated));
+            let by_role = self.with_cells(self.cut(&stated, true));
             #[cfg(not(feature = "controller"))]
             let _ = model;
             #[cfg(feature = "controller")]
@@ -400,7 +400,9 @@ impl Members {
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
         build: impl FnOnce([LentList<'_>; 4]) -> Arc<MembersRing>,
     ) -> &Arc<MembersRing> {
-        let r = self.by_role_or_init(state);
+        let r = self
+            .by_role
+            .get_or_init(|| self.with_cells(self.cut(&state(&self.members), true)));
         let f = || build(std::array::from_fn(|i| r.lent(i)));
         r.cut.ring.get_or_init(f)
     }
@@ -421,7 +423,7 @@ impl Members {
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
-    fn cut(&self, stated: &[Option<Stated>]) -> Arc<Cut> {
+    fn cut(&self, stated: &[Option<Stated>], eager_wires: bool) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
@@ -438,7 +440,7 @@ impl Members {
         Arc::new(Cut {
             workers: workers.map(Into::into),
             facts: facts.map(Into::into),
-            reach: reach.map(ListReach::new),
+            reach: reach.map(|r| ListReach::with_wire_index(r, eager_wires)),
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
             encode: OnceLock::new(),
