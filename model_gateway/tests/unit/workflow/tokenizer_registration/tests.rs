@@ -39,7 +39,7 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
-    let workers = tokenizer_workers(&registry, "m");
+    let workers = tokenizer_workers(&registry, "m", 1);
     let statuses: Vec<_> = workers.iter().map(|worker| worker.status()).collect();
     assert_eq!(statuses, [Ready, Pending]);
 }
@@ -494,7 +494,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, 1)
         .await
         .err()
         .expect("no worker serves a tokenizer");
@@ -1039,6 +1039,7 @@ struct CountingTokenizerEngine {
     expected_api_key: Option<String>,
     /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
     never_answers: Option<mpsc::UnboundedSender<()>>,
+    recorded_id: Option<(usize, mpsc::UnboundedSender<usize>)>,
 }
 
 #[tonic::async_trait]
@@ -1125,6 +1126,9 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
         request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((id, tx)) = &self.recorded_id {
+            let _ = tx.send(*id);
+        }
         if let Some(asked) = &self.never_answers {
             let _ = asked.send(());
             return std::future::pending().await;
@@ -1165,6 +1169,7 @@ async fn spawn_tokenizer_engine(
         bundle,
         expected_api_key,
         never_answers: None,
+        recorded_id: None,
     })
     .await
 }
@@ -1204,6 +1209,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
             bundle: Some(Arc::clone(&bundle)),
             expected_api_key: None,
             never_answers: (status == Ready).then(|| asked.clone()),
+            recorded_id: None,
         })
         .await;
         servers.push(server);
@@ -1220,7 +1226,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
     let app_context = app_context(workers);
 
     let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
-    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None);
+    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None, 1);
     tokio::pin!(fetch);
     for worker in 1..=3 {
         tokio::select! {
@@ -1274,7 +1280,7 @@ fn dp_ranks_of_one_engine_deduplicate_to_one_tokenizer_worker_preserving_ready_p
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", 1);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| (worker.base_url().to_owned(), worker.status()))
@@ -1326,7 +1332,7 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
         .build();
     workers.register(Arc::new(serving_worker)).unwrap();
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, 1)
         .await
         .expect("failover to second engine should succeed");
 
@@ -1360,7 +1366,7 @@ fn dp_ranks_with_distinct_runtime_or_api_key_remain_separate_tokenizer_workers()
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", 1);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| {
@@ -1411,7 +1417,7 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, 1)
         .await
         .expect("failover to rank with valid key should succeed");
 
@@ -1419,4 +1425,267 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
 
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+struct RetryTestEvents {
+    retrying: mpsc::UnboundedSender<u32>,
+    terminal: mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl wfaas::EventSubscriber for RetryTestEvents {
+    async fn on_event(&self, event: &wfaas::WorkflowEvent) {
+        match event {
+            wfaas::WorkflowEvent::StepRetrying { attempt, .. } => {
+                let _ = self.retrying.send(*attempt);
+            }
+            wfaas::WorkflowEvent::WorkflowCompleted { .. }
+            | wfaas::WorkflowEvent::WorkflowFailed { .. }
+            | wfaas::WorkflowEvent::WorkflowCancelled { .. } => {
+                let _ = self.terminal.send(());
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn run_retry_rotation_scenario(
+    worker_specs: &[(WorkerStatus, bool)],
+    healthy_index: usize,
+) -> (
+    wfaas::WorkflowState<TokenizerWorkflowData>,
+    Arc<AppContext>,
+    Vec<usize>,
+) {
+    let dir = test_support::tokenizer_dir();
+    let bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+    let (stalled_tx, _stalled_rx) = mpsc::unbounded_channel();
+    let workers = WorkerRegistry::new();
+    let mut servers = Vec::new();
+    for (idx, &(status, stalled)) in worker_specs.iter().enumerate() {
+        let (addr, server) = serve(CountingTokenizerEngine {
+            calls: Arc::clone(&calls),
+            bundle: (!stalled).then(|| Arc::clone(&bundle)),
+            expected_api_key: None,
+            never_answers: stalled.then(|| stalled_tx.clone()),
+            recorded_id: Some((idx, asked_tx.clone())),
+        })
+        .await;
+        servers.push(server);
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(status)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let app_context = app_context(workers);
+    let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
+    let step_timeout = bound * 3 - Duration::from_secs(5);
+    let backoff = Duration::from_secs(10);
+    let engine: wfaas::WorkflowEngine<TokenizerWorkflowData> = wfaas::WorkflowEngine::new();
+    let (retrying_tx, mut retrying_rx) = mpsc::unbounded_channel();
+    let (terminal_tx, mut terminal_rx) = mpsc::unbounded_channel();
+    engine
+        .event_bus()
+        .subscribe(Arc::new(RetryTestEvents {
+            retrying: retrying_tx,
+            terminal: terminal_tx,
+        }))
+        .await;
+    let workflow = WorkflowDefinition::new("tokenizer_retry_test", "Tokenizer Retry Test")
+        .add_step(
+            StepDefinition::new(
+                "load_tokenizer",
+                "Load Tokenizer",
+                Arc::new(LoadTokenizerStep),
+            )
+            .with_retry(RetryPolicy {
+                max_attempts: 3,
+                backoff: BackoffStrategy::Fixed(backoff),
+            })
+            .with_timeout(step_timeout)
+            .with_failure_action(FailureAction::FailWorkflow),
+        );
+    engine.register_workflow(workflow).unwrap();
+
+    let req = request("m", std::path::Path::new("/no/such/tokenizer"));
+    let instance_id = engine
+        .start_workflow(
+            wfaas::WorkflowId::new("tokenizer_retry_test"),
+            create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+        )
+        .await
+        .unwrap();
+
+    let mut asked_order = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(()) = terminal_rx.recv() => break,
+            Some(_next_attempt) = retrying_rx.recv() => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(6)).await;
+                tokio::time::resume();
+            }
+            Some(idx) = asked_rx.recv() => {
+                asked_order.push(idx);
+                if idx != healthy_index {
+                    tokio::time::pause();
+                    tokio::time::advance(bound + Duration::from_millis(50)).await;
+                    tokio::time::resume();
+                }
+            }
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("workflow stalled after asking workers {asked_order:?}");
+            }
+        }
+    }
+
+    let state = engine.get_status(instance_id).await.unwrap();
+    for server in servers {
+        server.abort();
+    }
+    (state, app_context, asked_order)
+}
+
+#[tokio::test]
+async fn retry_attempts_rotate_past_stalled_workers_to_reach_healthy_worker() {
+    use WorkerStatus::Ready;
+
+    let mut specs = vec![(Ready, true); 9];
+    specs.push((Ready, false));
+    let (state, app_context, asked_order) = run_retry_rotation_scenario(&specs, 9).await;
+
+    assert_eq!(
+        state.status,
+        wfaas::WorkflowStatus::Completed,
+        "expected retry rotation to reach worker 9, asked: {asked_order:?}"
+    );
+    assert_eq!(asked_order, vec![0, 1, 2, 4, 5, 6, 7, 8, 9]);
+    let tokenizer = app_context
+        .tokenizer_registry
+        .get("m")
+        .expect("tokenizer registered after retry rotation");
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+}
+
+#[tokio::test]
+async fn retry_attempts_keep_ready_workers_ahead_of_pending_workers_end_to_end() {
+    use WorkerStatus::{Pending, Ready};
+
+    let specs = vec![
+        (Ready, true),
+        (Ready, true),
+        (Pending, true),
+        (Pending, false),
+    ];
+    let (state, app_context, asked_order) = run_retry_rotation_scenario(&specs, 3).await;
+
+    assert_eq!(
+        state.status,
+        wfaas::WorkflowStatus::Completed,
+        "expected retry rotation to reach pending worker 3, asked: {asked_order:?}"
+    );
+    assert_eq!(asked_order, vec![0, 1, 2, 1, 0, 3]);
+    let tokenizer = app_context
+        .tokenizer_registry
+        .get("m")
+        .expect("tokenizer registered from rotated pending worker");
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+}
+
+#[test]
+fn tokenizer_workers_rotates_ready_and_pending_independently_preserving_priority() {
+    use WorkerStatus::{Pending, Ready};
+
+    let workers = WorkerRegistry::new();
+    for rank in 0..4 {
+        let status = if rank == 0 { Pending } else { Ready };
+        let worker = BasicWorkerBuilder::new("grpc://ready-0:30000")
+            .dp_config(rank, 4)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(status)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+    for i in 1..10 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://ready-{i}:30000"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+    for i in 0..4 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://pending-{i}:30000"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(Pending)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let urls = |attempt| -> Vec<String> {
+        let list = tokenizer_workers(&workers, "m", attempt);
+        let ready_prefix = list.iter().take_while(|w| w.status() == Ready).count();
+        assert_eq!(
+            ready_prefix, 10,
+            "ready workers precede pending on attempt {attempt}"
+        );
+        assert!(list[10..].iter().all(|w| w.status() == Pending));
+        list.iter().map(|w| w.base_url().to_owned()).collect()
+    };
+
+    let expected_a1: Vec<String> = (0..10)
+        .map(|i| format!("grpc://ready-{i}:30000"))
+        .chain((0..4).map(|i| format!("grpc://pending-{i}:30000")))
+        .collect();
+    assert_eq!(urls(0), expected_a1);
+    assert_eq!(urls(1), expected_a1);
+
+    let expected_a2: Vec<String> = (4..10)
+        .chain(0..4)
+        .map(|i| format!("grpc://ready-{i}:30000"))
+        .chain(
+            [2, 3, 0, 1]
+                .into_iter()
+                .map(|i| format!("grpc://pending-{i}:30000")),
+        )
+        .collect();
+    assert_eq!(urls(2), expected_a2);
+
+    let expected_a3: Vec<String> = (7..10)
+        .chain(0..7)
+        .map(|i| format!("grpc://ready-{i}:30000"))
+        .chain(
+            [3, 0, 1, 2]
+                .into_iter()
+                .map(|i| format!("grpc://pending-{i}:30000")),
+        )
+        .collect();
+    assert_eq!(urls(3), expected_a3);
+
+    assert_eq!(worker_rotation_offset(0, 2, 3), 0);
+    assert_eq!(worker_rotation_offset(1, 2, 3), 0);
+    assert_eq!(worker_rotation_offset(2, 1, 3), 0);
+    assert_eq!(worker_rotation_offset(2, 2, 3), 1);
+    assert_eq!(worker_rotation_offset(2, 3, 3), 0);
+    assert_eq!(worker_rotation_offset(10, u32::MAX, 3), 7);
 }
