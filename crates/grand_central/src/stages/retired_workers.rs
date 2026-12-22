@@ -124,13 +124,89 @@ impl PoolPlaces {
     }
 }
 
+#[inline(always)]
+fn is_live(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < RETIRED_WORKER_TTL
+}
+
+#[inline(always)]
+fn bit_set(words: &[u64], pos: u32) -> bool {
+    words
+        .get((pos >> 6) as usize)
+        .is_some_and(|&w| (w >> (pos & 63)) & 1 != 0)
+}
+
+#[derive(Debug)]
+struct EligibleWindow {
+    expired_max: Option<Instant>,
+    live_min: Option<Instant>,
+    rows: Box<[u32]>,
+}
+
+impl EligibleWindow {
+    #[inline(always)]
+    fn valid_at(&self, now: Instant) -> bool {
+        self.expired_max.is_none_or(|at| !is_live(at, now))
+            && self.live_min.is_none_or(|at| is_live(at, now))
+    }
+}
+
+#[derive(Debug)]
+struct MixedAge {
+    times: Box<[Instant]>,
+    cached: ArcSwapOption<EligibleWindow>,
+    refresh_lock: Mutex<()>,
+}
+
+impl MixedAge {
+    #[cold]
+    #[inline(never)]
+    fn refresh(&self, words: &[u64], now: Instant) -> Arc<EligibleWindow> {
+        let _guard = self.refresh_lock.lock();
+        let current = self.cached.load_full();
+        if let Some(win) = current.as_ref().filter(|w| w.valid_at(now)) {
+            return Arc::clone(win);
+        }
+        let mut rows = Vec::with_capacity(self.times.len());
+        let (mut expired_max, mut live_min): (Option<Instant>, Option<Instant>) = (None, None);
+        for (pos, &at) in self.times.iter().enumerate() {
+            let pos = pos as u32;
+            if !bit_set(words, pos) {
+                rows.push(pos);
+                continue;
+            }
+            #[cfg(test)]
+            tests::record_time_read();
+            if is_live(at, now) {
+                live_min = Some(live_min.map_or(at, |m| m.min(at)));
+            } else {
+                expired_max = Some(expired_max.map_or(at, |m| m.max(at)));
+                rows.push(pos);
+            }
+        }
+        let next = Arc::new(EligibleWindow {
+            expired_max,
+            live_min,
+            rows: rows.into_boxed_slice(),
+        });
+        if current
+            .as_deref()
+            .is_none_or(|cur| cur.expired_max <= next.expired_max)
+        {
+            self.cached.store(Some(Arc::clone(&next)));
+        }
+        next
+    }
+}
+
 #[derive(Clone, Debug)]
 enum PoolMask {
     One(u32, WorkerId, Instant),
     Few(Arc<[(u32, WorkerId, Instant)]>),
     Bits {
         words: Arc<[u64]>,
-        times: Option<Arc<[Instant]>>,
+        eligible: Arc<[u32]>,
+        mixed: Option<Arc<MixedAge>>,
         oldest: Instant,
         newest: Instant,
     },
@@ -162,18 +238,29 @@ impl PoolMask {
                 words[(pos >> 6) as usize] |= 1u64 << (pos & 63);
             }
         }
-        let times = (oldest < newest).then(|| {
+        let mut eligible = Vec::with_capacity((len as usize).saturating_sub(n));
+        for pos in 0..len {
+            if !bit_set(&words, pos) {
+                eligible.push(pos);
+            }
+        }
+        let mixed = (oldest < newest).then(|| {
             let mut times = vec![oldest; len as usize];
             for (&pos, &(_, at)) in hits {
                 if let Some(slot) = times.get_mut(pos as usize) {
                     *slot = at;
                 }
             }
-            times.into()
+            Arc::new(MixedAge {
+                times: times.into_boxed_slice(),
+                cached: ArcSwapOption::empty(),
+                refresh_lock: Mutex::new(()),
+            })
         });
         Some(Self::Bits {
             words: words.into(),
-            times,
+            eligible: eligible.into(),
+            mixed,
             oldest,
             newest,
         })
@@ -371,25 +458,39 @@ impl RetiredFence {
 #[derive(Clone, Copy)]
 pub(crate) struct BitsMask<'a> {
     words: &'a [u64],
-    aged: Option<(&'a [Instant], Instant)>,
+    eligible: &'a [u32],
+    aged: Option<(&'a MixedAge, Instant)>,
 }
 
 impl BitsMask<'_> {
     #[inline(always)]
     pub(crate) fn contains(self, pos: u32) -> bool {
-        if !self
-            .words
-            .get((pos >> 6) as usize)
-            .is_some_and(|&w| (w >> (pos & 63)) & 1 != 0)
-        {
+        if !bit_set(self.words, pos) {
             return false;
         }
-        let Some((times, now)) = self.aged else {
+        let Some((mixed, now)) = self.aged else {
             return true;
         };
-        times
+        #[cfg(test)]
+        tests::record_time_read();
+        mixed
+            .times
             .get(pos as usize)
-            .is_some_and(|&at| now.saturating_duration_since(at) < RETIRED_WORKER_TTL)
+            .is_some_and(|&at| is_live(at, now))
+    }
+
+    #[inline]
+    pub(crate) fn with_eligible(self, f: impl FnOnce(&[u32])) {
+        let Some((mixed, now)) = self.aged else {
+            return f(self.eligible);
+        };
+        let guard = mixed.cached.load();
+        if let Some(win) = guard.as_deref().filter(|w| w.valid_at(now)) {
+            return f(&win.rows);
+        }
+        drop(guard);
+        let win = mixed.refresh(self.words, now);
+        f(&win.rows);
     }
 }
 
@@ -470,16 +571,23 @@ impl LiveFence {
                 }
                 PoolMask::Bits {
                     words,
-                    times,
+                    eligible,
+                    mixed,
                     oldest,
                     newest,
                 } => {
-                    if live_at(*newest) {
-                        let aged = times
+                    if rows.len() != places.len() {
+                        ResolveOutcome::Scan
+                    } else if live_at(*newest) {
+                        let aged = mixed
                             .as_deref()
                             .filter(|_| !live_at(*oldest))
-                            .map(|t| (t, self.1));
-                        ResolveOutcome::Bits(BitsMask { words, aged })
+                            .map(|m| (m, self.1));
+                        ResolveOutcome::Bits(BitsMask {
+                            words,
+                            eligible,
+                            aged,
+                        })
                     } else {
                         ResolveOutcome::Hits
                     }

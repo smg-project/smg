@@ -1065,3 +1065,196 @@ fn half_hard_skips_overload_name_scan_when_not_reaching_has_capacity() {
         "Half::hard must not scan filter names before reaching HasCapacity"
     );
 }
+
+#[test]
+fn mixed_age_bits_seed_plain_caches_eligible_rows_across_expiry_boundaries() {
+    use std::time::Instant;
+
+    use crate::stages::retired_workers::{
+        tests::take_time_reads, PoolPlaces, RetiredFence, RETIRED_WORKER_TTL,
+    };
+
+    let rows: Vec<Candidate> = (0..16).map(|i| candidate(i, i + 1)).collect();
+    let places = PoolPlaces::of_candidates(&rows);
+    let rows12: Vec<Candidate> = (0..12).map(|i| candidate(i, i + 1)).collect();
+    let places12 = PoolPlaces::of_candidates(&rows12);
+    let fence = Arc::new(RetiredFence::default());
+    fence.register_pool(&places);
+    fence.register_pool(&places12);
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(3);
+    let t2 = t0 + Duration::from_secs(6);
+    let t3 = t0 + Duration::from_secs(8);
+    fence.edit(true, |w| {
+        for r in &rows[0..4] {
+            w.retire(r.id, t0);
+        }
+        for r in &rows[4..8] {
+            w.retire(r.id, t1);
+        }
+        for r in &rows[8..12] {
+            w.retire(r.id, t2);
+        }
+        w.retire(WorkerId(999_999), t3);
+    });
+
+    let active_of = |live| {
+        let mut active = ActiveFences::default();
+        active.0 = Some(("consistent_hashing", live));
+        active
+    };
+
+    let seed_at = |at: Instant,
+                   pool_places: &PoolPlaces,
+                   pool_rows: &[Candidate]|
+     -> (Option<&'static str>, Vec<u32>, usize) {
+        let live = fence
+            .load_live_with(|| {}, || at)
+            .expect("fence remains live");
+        let active = active_of(live);
+        let retired = active.resolve(Some(pool_places), pool_rows);
+        assert!(retired.seeds_omitted(), "expected precomputed Bits mask");
+        let mut buf = Buffers::default();
+        let _ = take_time_reads();
+        let veto = retired.seed_plain(pool_rows.len() as u32, &mut buf);
+        (veto, buf.kept, take_time_reads())
+    };
+
+    // Wave 0 (all 12 pool retirements live): precomputed on membership write, zero time reads.
+    let (veto, kept, reads) = seed_at(t3, &places, &rows);
+    assert_eq!(veto, None);
+    assert_eq!(kept, vec![12, 13, 14, 15]);
+    assert_eq!(
+        reads, 0,
+        "all-live Bits seed_plain must read zero timestamps"
+    );
+
+    // Wave 0 on 12-row all-retired pool empties cleanly with zero time reads.
+    let (veto, kept, reads) = seed_at(t3, &places12, &rows12);
+    assert_eq!(veto, Some("consistent_hashing"));
+    assert!(kept.is_empty());
+    assert_eq!(reads, 0);
+
+    // Wave 1 (0..4 expired, 4..12 live): first call refreshes once; repeated calls read 0 timestamps.
+    let w1_expected = vec![0, 1, 2, 3, 12, 13, 14, 15];
+    let (veto, kept, _) = seed_at(t0 + RETIRED_WORKER_TTL, &places, &rows);
+    assert_eq!(veto, None);
+    assert_eq!(kept, w1_expected);
+
+    for delta_ms in [50, 250, 500] {
+        let (veto, kept, reads) = seed_at(
+            t0 + RETIRED_WORKER_TTL + Duration::from_millis(delta_ms),
+            &places,
+            &rows,
+        );
+        assert_eq!(veto, None);
+        assert_eq!(kept, w1_expected);
+        assert_eq!(
+            reads, 0,
+            "cached mixed-age seed_plain must read zero timestamps on repeated requests"
+        );
+    }
+
+    // Concurrent readers in Wave 1 share the cached slice with zero timestamp reads.
+    std::thread::scope(|s| {
+        for i in 0..4u64 {
+            let fence = Arc::clone(&fence);
+            let places = &places;
+            let rows = &rows;
+            let expected = &w1_expected;
+            s.spawn(move || {
+                let at = t0 + RETIRED_WORKER_TTL + Duration::from_millis(100 + i * 10);
+                let live = fence.load_live_with(|| {}, || at).expect("live");
+                let active = active_of(live);
+                let retired = active.resolve(Some(places), rows);
+                let mut buf = Buffers::default();
+                let _ = take_time_reads();
+                assert_eq!(retired.seed_plain(rows.len() as u32, &mut buf), None);
+                assert_eq!(&buf.kept, expected);
+                assert_eq!(take_time_reads(), 0);
+            });
+        }
+    });
+
+    // Large prune (> INDEX_CAP) in Wave 1 reuses cached eligible rows with zero timestamp reads,
+    // while bounded contains still validates exact per-row TTL.
+    {
+        let at = t0 + RETIRED_WORKER_TTL + Duration::from_millis(200);
+        let live = fence.load_live_with(|| {}, || at).expect("live");
+        let active = active_of(live);
+        let retired = active.resolve(Some(&places), &rows);
+        let mut buf = Buffers::default();
+        buf.keep_rows(0..rows.len() as u32);
+        let _ = take_time_reads();
+        assert_eq!(retired.prune(&rows, &mut buf), None);
+        assert_eq!(buf.kept, w1_expected);
+        assert_eq!(
+            take_time_reads(),
+            0,
+            "large mixed-age prune must reuse cached eligible rows with zero timestamp reads"
+        );
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(retired.contains_row(row), (4..12).contains(&i));
+        }
+    }
+
+    // Wave 1 on 12-row pool: refreshes to 0..4, then repeats with zero timestamp reads.
+    let (veto, kept, _) = seed_at(t0 + RETIRED_WORKER_TTL, &places12, &rows12);
+    assert_eq!(veto, None);
+    assert_eq!(kept, vec![0, 1, 2, 3]);
+    let (veto, kept, reads) = seed_at(
+        t0 + RETIRED_WORKER_TTL + Duration::from_millis(50),
+        &places12,
+        &rows12,
+    );
+    assert_eq!(veto, None);
+    assert_eq!(kept, vec![0, 1, 2, 3]);
+    assert_eq!(reads, 0);
+
+    // Wave 2 (0..8 expired, 8..12 live): refreshes across expiry boundary, then reads 0 timestamps.
+    let w2_expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15];
+    let (veto, kept, _) = seed_at(t1 + RETIRED_WORKER_TTL, &places, &rows);
+    assert_eq!(veto, None);
+    assert_eq!(kept, w2_expected);
+    let (veto, kept, reads) = seed_at(
+        t1 + RETIRED_WORKER_TTL + Duration::from_millis(100),
+        &places,
+        &rows,
+    );
+    assert_eq!(veto, None);
+    assert_eq!(kept, w2_expected);
+    assert_eq!(
+        reads, 0,
+        "cached Wave 2 seed_plain must read zero timestamps"
+    );
+
+    // Out-of-order earlier timestamp still returns exact Wave 1 rows without clobbering Wave 2 cache.
+    let (veto, kept, _) = seed_at(
+        t0 + RETIRED_WORKER_TTL + Duration::from_millis(300),
+        &places,
+        &rows,
+    );
+    assert_eq!(veto, None);
+    assert_eq!(kept, w1_expected);
+    let (veto, kept, reads) = seed_at(
+        t1 + RETIRED_WORKER_TTL + Duration::from_millis(200),
+        &places,
+        &rows,
+    );
+    assert_eq!(veto, None);
+    assert_eq!(kept, w2_expected);
+    assert_eq!(
+        reads, 0,
+        "earlier out-of-order timestamp must not evict cached newer expiry window"
+    );
+
+    // Wave 3 (all 12 pool retirements expired while t3 keeps fence live): resolves to None.
+    let live = fence
+        .load_live_with(|| {}, || t2 + RETIRED_WORKER_TTL)
+        .expect("unrelated t3 retirement keeps fence live");
+    let active = active_of(live);
+    let _ = take_time_reads();
+    assert!(active.resolve(Some(&places), &rows).is_empty());
+    assert_eq!(take_time_reads(), 0);
+}
