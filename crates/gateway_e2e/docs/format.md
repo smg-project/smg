@@ -140,7 +140,7 @@ A worker that a `restart` or a `replace` starts again answers as serving, and a 
 `health` under `controller` is not supported yet.
 
 **`fault`** arms or clears a request fault hook on a realistic mock worker via `POST /admin/fault/{worker}/fail`: `fault: { worker: bad, status: 503, count: 1 }`.
-Takes `worker` (required; must run with `--engine realistic` and be running), `status` (`0` alone to clear, `0` with positive `stall_ms` to stall and then serve, or `400..=599`), `count` (`>= 1`; omitted keeps the fault armed until cleared), `after_tokens` (cuts a stream after K tokens; needs `status` or `finish: error`), `finish` (`error`), and `stall_ms` (positive when it is the only action).
+Takes `worker` (required; must run with `--engine realistic` and be running), `status` (`0` alone to clear, `0` with positive `stall_ms` to stall and then serve, or `400..=599`), `count` (`>= 1`; omitted keeps the fault armed until cleared), `after_tokens` (cuts a stream after K tokens; needs `status` or `finish: error`; refused when positive on a `prefill` or `encode` worker, which has no output to cut and fails at once), `finish` (`error`), and `stall_ms` (positive when it is the only action).
 
 **`join`** starts a worker declared `joins: later` and registers it (via `POST /workers` on every gateway, or via the controller's discovery manifest under `controller`), waiting until every gateway lists it as healthy (and ready over gRPC): `join: b`.
 At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
