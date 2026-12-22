@@ -2423,13 +2423,14 @@ They cover the class, a load limit's number in a spec, missing reports, a gatewa
 11. A full hold.
     Recommended: it refuses each new request that would take a ticket, and puts no ticket out.
 
-12. An admission's fields: `load_limits` and `share`, and the hold's words `mode`, `priority`, `timeout_ms`, `size` and `retry_after_s`, which decision 57 placed under `scheduler` and its queues.
+12. An admission's fields: `load_limits` and `share`, and the hold's words `priority`, `timeout_ms`, `size` and `retry_after_s`, which decision 57 placed under `scheduler` and its queues.
     Recommended: as [The spec](#the-spec) lists them.
 
-13. Each default: `mode: count-only`, `headroom_percent: 0`, `reopen_at_percent: 90` and `share: auto`.
+13. Each default: `headroom_percent: 0`, `reopen_at_percent: 90` and `share: auto`.
     Recommended: these.
     The longest wait, a queue's size and the retry range have none: they are an operator's promises.
     Since decision 57 a queue's range has none either: a queue that states no `priority` takes every band.
+    Since #11269 a written `scheduler` has no `mode`: it always enforces.
 
 14. The HTTP answer of a full hold and of a wait that ran out.
     Recommended: 429 with `Retry-After`, under two codes: `policy_hold_full` and `policy_hold_timeout`.
