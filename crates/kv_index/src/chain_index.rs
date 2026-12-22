@@ -32,31 +32,25 @@
 //!   open-addressing table (linear probing, tombstones, rebuilt at 3/4 load).
 //!
 //! Engine hashes: the index trusts the engine's parent pointers and block identities. Maps are
-//! per worker, so one engine reusing a hash cannot corrupt another worker's view. The index carries
-//! one engine hash per distinct block (the first holder's) in an array parallel to the content
-//! hashes. The engine hash is a chain hash (of the parent's hash and the block's content), so a
-//! store walk matches a run by one engine hash at the end of its window (`match_run`); the
-//! content hash at the landing is still checked, and a store that fails it
-//! (`landing_mismatches`) is placed by content, block by block. A worker whose engine names the
-//! same content by other hashes (`engine_conflicts` in the stats) is matched by content too; its
-//! own hashes key its lane map.
+//! per worker, so one engine reusing a hash cannot corrupt another worker's view. Runs store only
+//! content hashes, and store walks match runs directly by content (`match_run`); each worker's
+//! own engine hashes key its lane map.
 //!
 //! The index assumes one engine hash per worker per (parent, content) position. A second name
-//! for a position the worker holds (a twin) is filed onto that position and counted, not stored
-//! twice: the worker still scores the position, but once the first name is removed the position
-//! goes with it while the second name is still in the lane map, and a store under that name cuts
-//! the run at the parent and goes on after it (`store_in_run`). The reference indexer keeps a
-//! position until its last name goes, so under twins the index holds at most what the reference
-//! holds and never scores a worker above it (the exactness suite's twins test). The normalizer
-//! guarantees one name per position for vLLM, whose hash is the chain hash, so the count stays
-//! zero in the gateway. A lane-map slot carries its key, so a probe is settled in the map with
-//! no read into the index per block.
+//! for a position the worker holds (a twin) is filed onto that position and counted in
+//! `engine_conflicts`, not stored twice: the worker still scores the position, but once the first
+//! name is removed the position goes with it while the second name is still in the lane map, and a
+//! store under that name cuts the run at the parent and goes on after it (`store_in_run`). The
+//! reference indexer keeps a position until its last name goes, so under twins the index holds at
+//! most what the reference holds and never scores a worker above it (the exactness suite's twins
+//! test). The normalizer guarantees one name per position for vLLM, whose hash is the chain hash,
+//! so the count stays zero in the gateway. A lane-map slot carries its key, so a probe is settled
+//! in the map with no read into the index per block.
 //!
-//! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
-//! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
-//! one header word if the pair fits a chunk, else two: 16 bytes/block full, about
-//! 22 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
-//! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
+//! Memory: a chain's content hashes sit in one array of 8-byte words shared by every worker
+//! holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind one header
+//! word: 8 bytes/block full, plus a 44-byte run header, the coverage words and a child table per
+//! branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
 //! taken: `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
 //!
@@ -94,7 +88,6 @@ use crate::{
 };
 
 mod arena;
-mod pair;
 mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]
@@ -102,7 +95,6 @@ pub(crate) mod tests;
 mod walk;
 
 use arena::*;
-use pair::*;
 use slab::*;
 
 const ROOT_SHARDS: u32 = 64;
@@ -202,7 +194,6 @@ pub struct ChainIndex {
     distinct_blocks: Box<[CachePadded<AtomicIsize>]>,
     engine_conflicts: AtomicUsize,
     cap_refusals: AtomicUsize,
-    landing_mismatches: AtomicUsize,
     moved_hashes: AtomicUsize,
     splits_branch: AtomicUsize,
     splits_hole: AtomicUsize,
@@ -239,7 +230,7 @@ enum Walk {
 struct AtCap;
 
 enum Plan {
-    Skip(usize, usize),
+    Skip(usize),
     Descend(u32, u32),
     InsertAt(usize),
     Lock,
@@ -266,7 +257,7 @@ struct Placed {
     offset: u32,
     start: usize,
     count: usize,
-    conflicts: usize,
+    already_held: usize,
 }
 
 enum InlineTwo<T: Copy> {
@@ -334,14 +325,6 @@ impl<T: Copy> InlineTwo<T> {
     }
 }
 
-fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
-    stored
-        .iter()
-        .zip(engines)
-        .filter(|(block, slot)| block.seq_hash.0 != slot.load(Ordering::Relaxed))
-        .count()
-}
-
 struct Removal {
     run: u32,
     generation: Option<u32>,
@@ -373,7 +356,6 @@ impl ChainIndex {
                     Window {
                         block: NONE,
                         base: 0,
-                        engine: NONE,
                         len: 0,
                         children: NONE,
                         partials: NONE,
@@ -400,7 +382,6 @@ impl ChainIndex {
                 .collect(),
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
-            landing_mismatches: AtomicUsize::new(0),
             moved_hashes: AtomicUsize::new(0),
             splits_branch: AtomicUsize::new(0),
             splits_hole: AtomicUsize::new(0),
@@ -832,19 +813,17 @@ impl ChainIndex {
     fn kill(&self, run_id: u32, meta: &mut RunMeta) {
         let (run, writer) = self.slab.run_and_writer(run_id);
         let block = run.block.load(Ordering::Relaxed);
-        let engine = writer.engine.load(Ordering::Relaxed);
         let partials = run.partials.load(Ordering::Relaxed);
         let forwards = writer.forwards.load(Ordering::Relaxed);
         run.begin_update();
         run.block.store(NONE, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
-        writer.engine.store(NONE, Ordering::Relaxed);
         run.len.store(0, Ordering::Relaxed);
         run.children.store(NONE, Ordering::Relaxed);
         run.partials.store(NONE, Ordering::Relaxed);
         writer.forwards.store(NONE, Ordering::Relaxed);
         run.end_update();
-        self.arena.pair_release(block, engine);
+        self.arena.array_release(block);
         self.arena.free_partials(partials);
         self.arena.free_table(forwards);
         meta.dead = true;
@@ -1024,7 +1003,6 @@ impl ChainIndex {
         let len = run.len();
         debug_assert!(at > 0 && at < len, "split inside the run: 0 < {at} < {len}");
         let block = run.block.load(Ordering::Relaxed);
-        let engine = writer.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed);
         let children = run.children.load(Ordering::Relaxed);
         let partials = self
@@ -1074,7 +1052,6 @@ impl ChainIndex {
                     Window {
                         block,
                         base: base + at as u32,
-                        engine,
                         len: (len - at) as u32,
                         children,
                         partials,
@@ -1262,6 +1239,24 @@ impl ChainIndex {
         }
     }
 
+    fn insert_range(
+        &self,
+        range: &[StoredBlock],
+        first: BlockRef,
+        map: &mut ChainBlockMap,
+        moved: &mut Vec<BlockRef>,
+    ) {
+        map.insert_run(
+            range.iter().map(|stored| stored.seq_hash),
+            first,
+            |old, new| {
+                if !self.forwards_to(old, new) {
+                    moved.push(old);
+                }
+            },
+        );
+    }
+
     /// An unmoved block's new place is on the forwarding chain from its old one; comparing the two
     /// resolved ends races with a split and releases the real holding.
     fn write_placements(
@@ -1278,19 +1273,27 @@ impl ChainIndex {
                 offset: placed.offset,
             };
             let range = &blocks[placed.start..placed.start + placed.count];
-            if placed.conflicts > 0 {
-                self.engine_conflicts
-                    .fetch_add(placed.conflicts, Ordering::Relaxed);
+            let held = placed.already_held;
+            if held == 0 {
+                self.insert_range(range, first, map, &mut moved);
+                continue;
             }
-            map.insert_run(
-                range.iter().map(|stored| stored.seq_hash),
-                first,
-                |old, new| {
-                    if !self.forwards_to(old, new) {
-                        moved.push(old);
-                    }
-                },
-            );
+            let (held_part, new_part) = range.split_at(held);
+            let before_len = map.len();
+            let before_moved = moved.len();
+            self.insert_range(held_part, first, map, &mut moved);
+            let conflicts = (map.len() - before_len) + (moved.len() - before_moved);
+            if conflicts > 0 {
+                self.engine_conflicts
+                    .fetch_add(conflicts, Ordering::Relaxed);
+            }
+            if !new_part.is_empty() {
+                let next = BlockRef {
+                    run: placed.run,
+                    offset: placed.offset + held as u32,
+                };
+                self.insert_range(new_part, next, map, &mut moved);
+            }
         }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
@@ -1327,8 +1330,8 @@ impl ChainIndex {
         let mut remaining = blocks;
         let mut force_lock = false;
         loop {
-            let (run, writer) = self.slab.run_and_writer(run_id);
-            let (window, version) = run.snapshot_full(writer);
+            let run = self.slab.run(run_id);
+            let (window, version) = run.snapshot();
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
                 return Walk::Restart;
             }
@@ -1344,15 +1347,23 @@ impl ChainIndex {
                 let held = self.held_in(run_id, &window, worker);
                 if held < offset {
                     Plan::Lock
+                } else if held == offset {
+                    let data = window.block + window.base + offset as u32;
+                    if offset > 0
+                        && remaining[0].content_hash.0
+                            != self.arena.word(data).load(Ordering::Relaxed)
+                    {
+                        self.plan_child(&window, offset, remaining[0].content_hash.0)
+                    } else {
+                        Plan::Lock
+                    }
                 } else {
                     let data = window.block + window.base + offset as u32;
-                    let hashes = self.arena.words(data, len - offset);
-                    let engines = self
-                        .arena
-                        .words(window.engine + window.base + offset as u32, len - offset);
-                    let (matched, conflicts) = self.match_run(hashes, engines, remaining, false);
+                    let scan = (held - offset).saturating_add(1).min(len - offset);
+                    let hashes = self.arena.words(data, scan);
+                    let matched = Self::match_run(hashes, remaining);
                     if matched > 0 && offset + matched <= held {
-                        Plan::Skip(matched, conflicts)
+                        Plan::Skip(matched)
                     } else if matched == 0 && offset > 0 {
                         self.plan_child(&window, offset, remaining[0].content_hash.0)
                     } else {
@@ -1371,11 +1382,10 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     }
                     let head = remaining[0].content_hash.0;
-                    // Nothing is published until pair and run are taken: at the end of the arena
+                    // Nothing is published until array and run are taken: at the end of the arena
                     // or the slab the store is declined as at a cap, with what it took given back.
-                    let Some((block, engine)) = self.arena.alloc_pair(
+                    let Some(block) = self.arena.alloc_array(
                         remaining.iter().map(|stored| stored.content_hash.0),
-                        remaining.iter().map(|stored| stored.seq_hash.0),
                         capacity_for(remaining.len()),
                     ) else {
                         return Walk::AtCap(0);
@@ -1386,14 +1396,13 @@ impl ChainIndex {
                         Window {
                             block,
                             base: 0,
-                            engine,
                             len: remaining.len() as u32,
                             children: NONE,
                             partials: NONE,
                             forwards: NONE,
                         },
                     ) else {
-                        self.arena.pair_release(block, engine);
+                        self.arena.array_release(block);
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
@@ -1404,7 +1413,7 @@ impl ChainIndex {
                                 offset: 0,
                                 start: block_start,
                                 count: remaining.len(),
-                                conflicts: 0,
+                                already_held: 0,
                             });
                             self.credit(worker, remaining.len());
                             self.distinct_add(worker, remaining.len());
@@ -1426,13 +1435,13 @@ impl ChainIndex {
                         }
                     }
                 }
-                Plan::Skip(matched, conflicts) => {
+                Plan::Skip(matched) => {
                     pending.push(Placed {
                         run: run_id,
                         offset: offset as u32,
                         start: block_start,
                         count: matched,
-                        conflicts,
+                        already_held: matched,
                     });
                     if matched == remaining.len() {
                         return Walk::Done;
@@ -1446,7 +1455,7 @@ impl ChainIndex {
                     offset = 0;
                 }
                 Plan::Lock => {
-                    let mut meta = writer.meta.lock();
+                    let mut meta = self.slab.writer(run_id).meta.lock();
                     if meta.dead || run.generation() != expected || offset > run.len() {
                         return Walk::Restart;
                     }
@@ -1505,57 +1514,36 @@ impl ChainIndex {
         }
     }
 
-    /// An engine hash is a chain hash, so the match is decided by the engine hash at the window's
-    /// end, bisecting on a mismatch; content checks fall back to per-block compare.
-    fn match_run(
-        &self,
-        contents: &[AtomicU64],
-        engines: &[AtomicU64],
-        remaining: &[StoredBlock],
-        count: bool,
-    ) -> (usize, usize) {
-        let window = remaining.len().min(contents.len()).min(engines.len());
-        if window == 0 {
-            return (0, 0);
-        }
-        let engine_eq = |at: usize| remaining[at].seq_hash.0 == engines[at].load(Ordering::Relaxed);
-        let content_eq =
-            |at: usize| remaining[at].content_hash.0 == contents[at].load(Ordering::Relaxed);
-        let matched = if engine_eq(window - 1) {
-            window
-        } else {
-            let (mut low, mut high) = (0usize, window - 1);
-            while low < high {
-                let mid = low + (high - low) / 2;
-                if engine_eq(mid) {
-                    low = mid + 1;
-                } else {
-                    high = mid;
-                }
+    fn match_run(contents: &[AtomicU64], remaining: &[StoredBlock]) -> usize {
+        let window = remaining.len().min(contents.len());
+        let (r_chunks, r_tail) = remaining[..window].as_chunks::<4>();
+        let (c_chunks, c_tail) = contents[..window].as_chunks::<4>();
+        let mut matched = 0;
+        for (r, c) in r_chunks.iter().zip(c_chunks) {
+            if r[0].content_hash.0 != c[0].load(Ordering::Relaxed) {
+                return matched;
             }
-            low
-        };
-        let landing_holds = matched == 0 || content_eq(matched - 1);
-        let same_content_after = matched < window && content_eq(matched);
-        if landing_holds && !same_content_after {
-            return (matched, 0);
+            if r[1].content_hash.0 != c[1].load(Ordering::Relaxed) {
+                return matched + 1;
+            }
+            if r[2].content_hash.0 != c[2].load(Ordering::Relaxed) {
+                return matched + 2;
+            }
+            if r[3].content_hash.0 != c[3].load(Ordering::Relaxed) {
+                return matched + 3;
+            }
+            matched += 4;
         }
-        if !landing_holds && count {
-            self.landing_mismatches.fetch_add(1, Ordering::Relaxed);
-        }
-        let matched = remaining
-            .iter()
-            .zip(contents)
-            .take_while(|(stored, slot)| stored.content_hash.0 == slot.load(Ordering::Relaxed))
-            .count();
-        (
-            matched,
-            engine_conflicts(&remaining[..matched], &engines[..matched]),
-        )
+        matched
+            + r_tail
+                .iter()
+                .zip(c_tail)
+                .take_while(|(stored, slot)| stored.content_hash.0 == slot.load(Ordering::Relaxed))
+                .count()
     }
 
     #[inline]
-    fn held_in(&self, run_id: u32, window: &Window, worker: u32) -> usize {
+    fn held_in(&self, run_id: u32, window: &ReadWindow, worker: u32) -> usize {
         if has(self.slab.coverage(run_id), worker) {
             window.len as usize
         } else {
@@ -1565,7 +1553,7 @@ impl ChainIndex {
         }
     }
 
-    fn plan_child(&self, window: &Window, offset: usize, head: u64) -> Plan {
+    fn plan_child(&self, window: &ReadWindow, offset: usize, head: u64) -> Plan {
         match self
             .arena
             .table_find(window.children, self.child_key(offset, head))
@@ -1590,7 +1578,7 @@ impl ChainIndex {
         block_start: usize,
         pending: &mut PendingRuns,
     ) -> InRun<'b> {
-        let (run, writer) = self.slab.run_and_writer(run_id);
+        let run = self.slab.run(run_id);
         let len = run.len();
         if offset >= len {
             return InRun::Continue(remaining);
@@ -1610,10 +1598,7 @@ impl ChainIndex {
         let data = run.block.load(Ordering::Relaxed) + base;
         let available = len - offset;
         let hashes = self.arena.words(data, available);
-        let engines = self
-            .arena
-            .words(writer.engine.load(Ordering::Relaxed) + base, available);
-        let (matched, conflicts) = self.match_run(hashes, engines, remaining, true);
+        let matched = Self::match_run(hashes, remaining);
         let reach = offset + matched;
         let diverges = matched < available && matched < remaining.len();
         let before = self.held_len(run_id);
@@ -1629,7 +1614,7 @@ impl ChainIndex {
             offset: offset as u32,
             start: block_start,
             count: matched,
-            conflicts,
+            already_held: (held - offset).min(matched),
         });
         if matched == remaining.len() {
             self.cap_prefix_holders(run_id, meta);
@@ -1672,17 +1657,16 @@ impl ChainIndex {
             && writer.forwards.load(Ordering::Relaxed) == NONE
             && covered_only_by(coverage, worker, self.coverage_words());
         let (target, first) = if own_leaf {
-            self.append(run, writer, remaining)?;
+            self.append(run, remaining)?;
             (run_id, len)
         } else {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
-            let (block, engine) = self
+            let block = self
                 .arena
-                .alloc_pair(
+                .alloc_array(
                     remaining.iter().map(|stored| stored.content_hash.0),
-                    remaining.iter().map(|stored| stored.seq_hash.0),
                     capacity_for(remaining.len()),
                 )
                 .ok_or(AtCap)?;
@@ -1692,14 +1676,13 @@ impl ChainIndex {
                 Window {
                     block,
                     base: 0,
-                    engine,
                     len: remaining.len() as u32,
                     children: NONE,
                     partials: NONE,
                     forwards: NONE,
                 },
             ) else {
-                self.arena.pair_release(block, engine);
+                self.arena.array_release(block);
                 return Err(AtCap);
             };
             set(self.slab.coverage(new_id), worker);
@@ -1721,16 +1704,15 @@ impl ChainIndex {
             offset: first as u32,
             start: block_start,
             count: remaining.len(),
-            conflicts: 0,
+            already_held: 0,
         });
         self.credit(worker, remaining.len());
         self.distinct_add(worker, remaining.len());
         Ok(None)
     }
 
-    fn append(&self, run: &Run, writer: &RunWriter, blocks: &[StoredBlock]) -> Result<(), AtCap> {
+    fn append(&self, run: &Run, blocks: &[StoredBlock]) -> Result<(), AtCap> {
         let block = run.block.load(Ordering::Relaxed);
-        let engine = writer.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed) as usize;
         let len = run.len();
         let header = self.arena.array_header(block);
@@ -1746,10 +1728,6 @@ impl ChainIndex {
             for (slot, stored) in slots.iter().zip(blocks) {
                 slot.store(stored.content_hash.0, Ordering::Release);
             }
-            let slots = self.arena.words(engine + end as u32, blocks.len());
-            for (slot, stored) in slots.iter().zip(blocks) {
-                slot.store(stored.seq_hash.0, Ordering::Release);
-            }
             run.len
                 .store((len + blocks.len()) as u32, Ordering::Release);
             return Ok(());
@@ -1759,17 +1737,12 @@ impl ChainIndex {
         }
         let grown = len + blocks.len();
         let standing = self.arena.words(block + base as u32, len);
-        let standing_engines = self.arena.words(engine + base as u32, len);
-        let (new_block, new_engine) = self
+        let new_block = self
             .arena
-            .alloc_pair(
+            .alloc_array(
                 (0..grown).map(|at| match standing.get(at) {
                     Some(slot) => slot.load(Ordering::Relaxed),
                     None => blocks[at - len].content_hash.0,
-                }),
-                (0..grown).map(|at| match standing_engines.get(at) {
-                    Some(slot) => slot.load(Ordering::Relaxed),
-                    None => blocks[at - len].seq_hash.0,
                 }),
                 capacity_for(grown),
             )
@@ -1777,10 +1750,9 @@ impl ChainIndex {
         run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
-        writer.engine.store(new_engine, Ordering::Relaxed);
         run.len.store(grown as u32, Ordering::Release);
         run.end_update();
-        self.arena.pair_release(block, engine);
+        self.arena.array_release(block);
         Ok(())
     }
 
@@ -2104,7 +2076,6 @@ impl ChainIndex {
             slab_bytes: self.slab.chunk_bytes(),
             engine_conflicts: self.engine_conflicts.load(Ordering::Relaxed),
             cap_refusals: self.cap_refusals.load(Ordering::Relaxed),
-            landing_mismatches: self.landing_mismatches.load(Ordering::Relaxed),
             moved_hashes: self.moved_hashes.load(Ordering::Relaxed),
             splits_by_branch: self.splits_branch.load(Ordering::Relaxed),
             splits_by_hole: self.splits_hole.load(Ordering::Relaxed),

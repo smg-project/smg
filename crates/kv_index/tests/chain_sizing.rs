@@ -17,7 +17,7 @@ const ARRAY_HEADER_WORDS: usize = 1;
 const TABLE_HEADER_WORDS: usize = 2;
 const WORD_BYTES: usize = size_of::<u64>();
 const ARENA_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-const HALF_CHUNK_BLOCKS: usize = 1 << 18;
+const HALF_CHUNK_BLOCKS: usize = 1 << 19;
 
 fn chain_blocks(stream: u32, len: usize) -> Vec<StoredBlock> {
     let contents: Vec<ContentHash> = (0..len)
@@ -292,8 +292,8 @@ fn chain_block_map_keeps_exact_three_quarter_load_capacity_on_batch_store() {
     assert_eq!(index.worker_block_count(w2), 25);
 }
 
-const fn hash_pair_bytes(capacity_words: usize) -> usize {
-    (ARRAY_HEADER_WORDS + 2 * capacity_words) * WORD_BYTES
+const fn hash_array_bytes(capacity_words: usize) -> usize {
+    (ARRAY_HEADER_WORDS + capacity_words) * WORD_BYTES
 }
 
 const fn table_bytes(slots: usize) -> usize {
@@ -315,11 +315,11 @@ fn fine_class_28_word_hash_arrays_recycle_and_bound_in_place_appends() {
     let w = index.intern_worker("w0").unwrap();
     let mut map = ChainBlockMap::default();
 
-    // 25 blocks take one shared-header pair of fine class 5 (28 words per side, 57 words total).
+    // 25 blocks take one content array of fine class 5 (28 words + 1 header word).
     let first = chain_blocks(1, 25);
     index.apply_stored(w, &first, None, &mut map).unwrap();
     let at_25 = index.stats().arena_bytes;
-    assert_eq!(at_25 - empty, table_bytes(2) + hash_pair_bytes(28));
+    assert_eq!(at_25 - empty, table_bytes(2) + hash_array_bytes(28));
 
     index.apply_cleared(w, &mut map);
     assert!(index.is_empty());
@@ -340,8 +340,8 @@ fn fine_class_28_word_hash_arrays_recycle_and_bound_in_place_appends() {
     index
         .apply_stored(w, &second[28..29], Some(second[27].seq_hash), &mut map)
         .unwrap();
-    assert_eq!(index.stats().arena_bytes, at_25 + hash_pair_bytes(32));
-    assert_eq!(index.stats().arena_free_bytes, hash_pair_bytes(28));
+    assert_eq!(index.stats().arena_bytes, at_25 + hash_array_bytes(32));
+    assert_eq!(index.stats().arena_free_bytes, hash_array_bytes(28));
     assert_eq!(
         index
             .find_matches(&query_hashes(&second), false)
@@ -434,14 +434,14 @@ fn hash_array_recycling_preserves_freed_arrays_past_fit_span() {
         let small = chain_blocks(stream_base + 1, small_len);
         index.apply_stored(w, &small, None, &mut map).unwrap();
         let after_small = index.stats().arena_bytes;
-        assert_eq!(after_small, before + hash_pair_bytes(small_cap));
-        assert_eq!(index.stats().arena_free_bytes, hash_pair_bytes(large_cap));
+        assert_eq!(after_small, before + hash_array_bytes(small_cap));
+        assert_eq!(index.stats().arena_free_bytes, hash_array_bytes(large_cap));
 
         index.apply_cleared(w, &mut map);
         let large_again = chain_blocks(stream_base + 2, large_len);
         index.apply_stored(w, &large_again, None, &mut map).unwrap();
         assert_eq!(index.stats().arena_bytes, after_small);
-        assert_eq!(index.stats().arena_free_bytes, hash_pair_bytes(small_cap));
+        assert_eq!(index.stats().arena_free_bytes, hash_array_bytes(small_cap));
         assert_eq!(
             index
                 .find_matches(&query_hashes(&large_again), false)
@@ -590,8 +590,7 @@ fn arena_chunk_bytes_starts_at_zero_and_steps_by_whole_chunks() {
     assert!(index.is_empty());
     assert_eq!(index.stats().arena_chunk_bytes, ARENA_CHUNK_BYTES);
 
-    // Two runs of 2^18 blocks need at least 8 MiB combined for content and sequence hashes,
-    // crossing into a second retained chunk while the first run still fits in chunk 0.
+    // Two runs of 2^19 blocks exceed one 8 MiB chunk while the first run fits in chunk 0.
     let first_large = synthetic_run(1_000_000, HALF_CHUNK_BLOCKS);
     index
         .apply_stored(worker, &first_large, None, &mut map)

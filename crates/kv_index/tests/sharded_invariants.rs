@@ -20,7 +20,7 @@ fn chain(stream: u64, len: usize) -> Vec<ContentHash> {
     (0..len).map(|pos| content(stream, pos)).collect()
 }
 
-fn stats_fields(stats: &ChainIndexStats) -> [(&'static str, usize); 20] {
+fn stats_fields(stats: &ChainIndexStats) -> [(&'static str, usize); 19] {
     let ChainIndexStats {
         runs_allocated,
         runs_free,
@@ -33,7 +33,7 @@ fn stats_fields(stats: &ChainIndexStats) -> [(&'static str, usize); 20] {
         slab_bytes,
         engine_conflicts,
         cap_refusals,
-        landing_mismatches,
+        landing_mismatches: _,
         moved_hashes,
         splits_by_branch: _,
         splits_by_hole,
@@ -57,7 +57,6 @@ fn stats_fields(stats: &ChainIndexStats) -> [(&'static str, usize); 20] {
         ("slab_bytes", slab_bytes),
         ("engine_conflicts", engine_conflicts),
         ("cap_refusals", cap_refusals),
-        ("landing_mismatches", landing_mismatches),
         ("moved_hashes", moved_hashes),
         ("splits_by_hole", splits_by_hole),
         ("splits_by_mid_run_store", splits_by_mid_run_store),
@@ -73,6 +72,7 @@ fn assert_stats_eq(left: &ChainIndexStats, right: &ChainIndexStats) {
     assert_eq!(stats_fields(left), stats_fields(right));
     assert_eq!(left.max_partials, right.max_partials);
     assert_eq!(left.splits_by_branch, right.splits_by_branch);
+    assert_eq!(left.landing_mismatches, right.landing_mismatches);
 }
 
 #[test]
@@ -470,7 +470,7 @@ fn populate_shard_with_all_live_counters(
             .expect("store under twin parent");
     }
 
-    // 5. Engine conflicts: same content under different seq_hashes across two workers.
+    // 5. Engine conflicts: same content under different seq_hashes on the same worker (twins).
     for _ in 0..workload.engine_conflict_pairs {
         let s = alloc_stream();
         let conflict_contents = chain(s, 2);
@@ -489,7 +489,7 @@ fn populate_shard_with_all_live_counters(
             .apply_stored(workers[0], &conflict_a, None, &mut maps[0])
             .expect("store conflict base");
         index
-            .apply_stored(workers[1], &conflict_b, None, &mut maps[1])
+            .apply_stored(workers[0], &conflict_b, None, &mut maps[0])
             .expect("store conflicting seq_hashes");
     }
 
@@ -640,6 +640,9 @@ fn stats_sums_all_live_counters_and_bytes_across_shards() {
     assert_eq!(total.splits_by_branch, 0);
     assert_eq!(per_shard[0].splits_by_branch, 0);
     assert_eq!(per_shard[1].splits_by_branch, 0);
+    assert_eq!(total.landing_mismatches, 0);
+    assert_eq!(per_shard[0].landing_mismatches, 0);
+    assert_eq!(per_shard[1].landing_mismatches, 0);
     assert_eq!(
         total.max_partials,
         per_shard[0].max_partials.max(per_shard[1].max_partials)

@@ -36,7 +36,6 @@ pub(super) struct WordArena {
     /// Words one allocation may take (a chunk); a larger table or array is refused, which the grow
     /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
-    /// Single-array free lists `[..ARRAY_CLASSES]`, pair lists `[ARRAY_CLASSES..]` (`pair.rs`).
     pub(super) free_arrays: Vec<SegQueue<u32>>,
     pub(super) free_tables: Vec<SegQueue<u32>>,
     pub(super) free_partials: Vec<SegQueue<u32>>,
@@ -52,7 +51,7 @@ impl WordArena {
             dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
             next: AtomicU64::new(1),
             cap_words: WORD_CHUNK,
-            free_arrays: (0..2 * ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
+            free_arrays: (0..ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
             free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             #[cfg(test)]
@@ -145,7 +144,8 @@ impl WordArena {
 
     /// Words sitting in free lists.
     pub(super) fn free_words(&self) -> usize {
-        let arrays: usize = self.free_arrays[..ARRAY_CLASSES]
+        let arrays: usize = self
+            .free_arrays
             .iter()
             .enumerate()
             .map(|(class, list)| list.len() * (class_capacity(class) + 1))
@@ -162,7 +162,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (2 + (MIN_TABLE_SLOTS << class)))
             .sum();
-        arrays + self.free_pair_words() + tables + partials
+        arrays + tables + partials
     }
 
     pub(super) fn alloc_array(
@@ -195,11 +195,12 @@ impl WordArena {
         self.word(data - 1)
     }
 
+    #[cfg(test)]
     pub(super) fn array_capacity(&self, data: u32) -> usize {
         class_capacity(unpack_array(self.array_header(data).load(Ordering::Relaxed)).1)
     }
 
-    /// One more run shares this array (and its pair's engine array).
+    /// One more run shares this array.
     pub(super) fn array_retain(&self, data: u32) {
         self.array_header(data)
             .fetch_add(ARRAY_REF_ONE, Ordering::Relaxed);
@@ -690,4 +691,52 @@ impl WordArena {
         }
         Some(grown)
     }
+}
+
+const CLASS_CAPACITY: [u32; 256] = {
+    let mut table = [WORD_CHUNK as u32; 256];
+    let mut class = 0;
+    while class < ARRAY_CLASSES {
+        table[class] = if class < FINE_ARRAY_CLASSES {
+            4 * (class + 2)
+        } else if class < SMALL_ARRAY_CLASSES {
+            8 * (class - FINE_ARRAY_CLASSES + 5)
+        } else {
+            let above = class - SMALL_ARRAY_CLASSES;
+            let low = 1usize << (7 + above / 4);
+            low + (above % 4 + 1) * (low / 4)
+        } as u32;
+        class += 1;
+    }
+    table
+};
+
+#[inline]
+pub(super) fn class_capacity(class: usize) -> usize {
+    CLASS_CAPACITY[class & 0xFF] as usize
+}
+
+pub(super) const ARRAY_USED_MASK: u64 = (1 << 20) - 1;
+const ARRAY_CLASS_SHIFT: u32 = 20;
+pub(super) const ARRAY_REF_SHIFT: u32 = 28;
+pub(super) const ARRAY_REF_ONE: u64 = 1u64 << ARRAY_REF_SHIFT;
+
+const _: () = assert!(WORD_CHUNK == 1 << 20);
+const _: () = assert!(ARRAY_CLASSES <= 256);
+const _: () = assert!((RUN_DIR * RUN_CHUNK) as u64 <= (u64::MAX >> ARRAY_REF_SHIFT));
+
+#[inline]
+pub(super) fn pack_array(used: u32, class: usize, refs: u64) -> u64 {
+    debug_assert!(u64::from(used) <= ARRAY_USED_MASK);
+    debug_assert!(class < ARRAY_CLASSES);
+    debug_assert!(refs <= (u64::MAX >> ARRAY_REF_SHIFT));
+    (refs << ARRAY_REF_SHIFT) + ((class as u64) << ARRAY_CLASS_SHIFT) + u64::from(used)
+}
+
+#[inline]
+pub(super) fn unpack_array(header: u64) -> (u32, usize) {
+    (
+        (header & ARRAY_USED_MASK) as u32,
+        (header >> ARRAY_CLASS_SHIFT) as u8 as usize,
+    )
 }
