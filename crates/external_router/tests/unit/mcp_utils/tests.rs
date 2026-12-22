@@ -1472,6 +1472,85 @@ async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+async fn unsupported_scheme_label_matching_url_redacts_query_after_space() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let raw = "wss://my server/mcp?region=west";
+    let inputs = [
+        McpServerInput {
+            label: raw.to_string(),
+            url: Some(raw.to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: " wss://other server/mcp?token=topsecret ".to_string(),
+            url: Some("wss://other server/mcp?token=topsecret".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("region=west"));
+    assert!(!logs_contain("topsecret"));
+    assert!(logs_contain("label=<redacted-url>"));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with unsupported scheme: <redacted-url>"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn malformed_server_url_label_matching_url_redacts_query_after_space() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let raw = "https://my server/mcp?region=west";
+    let backslash_raw = "http://127.0.0.1\\alice:pwsecret@my server/mcp?region=east";
+    let inputs = [
+        McpServerInput {
+            label: raw.to_string(),
+            url: Some(raw.to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: " https://other server/mcp?token=topsecret ".to_string(),
+            url: Some("https://other server/mcp?token=topsecret".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: backslash_raw.to_string(),
+            url: Some(backslash_raw.to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("region=west"));
+    assert!(!logs_contain("topsecret"));
+    assert!(!logs_contain("pwsecret"));
+    assert!(!logs_contain("region=east"));
+    assert!(logs_contain("label=<redacted-url>"));
+    assert!(logs_contain(
+        "Ignoring malformed MCP server_url: <redacted-url>"
+    ));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
 async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_log() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
     let refused = crate::test_support::RefusedAddress::reserve();
@@ -2619,6 +2698,10 @@ fn redact_label_preserves_single_quoted_hosts_and_masks_merged_authority_queries
         (
             "`https://one`,http:user:pw@two/mcp?`,tag='api_key=QSEC",
             "`https://***@two/mcp",
+        ),
+        (
+            "url='https://o'neil@one/mcp?v=1',backup='https://two/mcp'",
+            "url='https://***@one/mcp',backup='https://two/mcp'",
         ),
         (
             "\"https://one\",http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",

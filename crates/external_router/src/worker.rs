@@ -376,6 +376,12 @@ fn starts_with_named_field(rest: &str) -> bool {
     valid_name && matches!(tail.first(), Some(b'=' | b':'))
 }
 
+enum DelimClose {
+    Closed,
+    AuthorityBlocked,
+    Open,
+}
+
 fn is_closing_delim(
     text: &str,
     at: usize,
@@ -384,10 +390,10 @@ fn is_closing_delim(
     state: DelimState,
     skip: &mut (usize, usize),
     cache: &mut ScanCache,
-) -> bool {
+) -> DelimClose {
     let rest = &text[at + 1..];
     if state.in_query && quote_idx(close).is_some() && rest.as_bytes().first() == Some(&close) {
-        return false;
+        return DelimClose::Open;
     }
     if at >= skip.0 {
         let after = if allow_bare_http {
@@ -396,18 +402,18 @@ fn is_closing_delim(
             rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\''])
         };
         let Some(next) = after.chars().next() else {
-            return true;
+            return DelimClose::Closed;
         };
         if next.is_whitespace()
             || next.is_control()
             || (!allow_bare_http && matches!(next, '"' | '<' | '>'))
         {
-            return true;
+            return DelimClose::Closed;
         }
         skip.0 = text.len() - after.len();
     }
     if state.nested || at < skip.1 {
-        return false;
+        return DelimClose::Open;
     }
     let after_punct = &text[skip.0..];
     let had_punct = after_punct.len() != rest.len();
@@ -428,8 +434,8 @@ fn is_closing_delim(
         quote => quote,
     };
     let next_open = text.as_bytes()[text.len() - after_open.len() - 1];
-    let is_scheme = (had_punct || after_open.len() != after_punct.len())
-        && next_is_url
+    let apparent_scheme = (had_punct || after_open.len() != after_punct.len()) && next_is_url;
+    let is_scheme = apparent_scheme
         && (state.in_query
             || state.in_path
             || !if !state.invalid_host
@@ -457,9 +463,8 @@ fn is_closing_delim(
                     && cache.suffix_quotes_valid(text, at + 1, close)
                     && cache.suffix_quotes_valid(text, at + 1, next_open)
             });
-    let is_field = allow_bare_http
-        && !next_is_url
-        && starts_with_named_field(rest)
+    let apparent_field = allow_bare_http && !next_is_url && starts_with_named_field(rest);
+    let is_field = apparent_field
         && if state.in_query {
             quote_idx(close).is_some()
                 && (text.as_bytes()[at - 1] != b'='
@@ -474,10 +479,14 @@ fn is_closing_delim(
                 }
         };
     if is_scheme || is_field {
-        return true;
+        return DelimClose::Closed;
     }
     skip.1 = skip.0;
-    false
+    if !state.in_query && !state.in_path && (apparent_scheme || apparent_field) {
+        DelimClose::AuthorityBlocked
+    } else {
+        DelimClose::Open
+    }
 }
 
 fn url_span_end(
@@ -521,7 +530,7 @@ fn url_span_end(
     let (mut in_brackets, mut in_port, mut invalid_host, mut query_param_state) =
         (false, false, false, 0u8);
     let (mut port, mut port_digits, mut has_host) = (0u16, false, false);
-    // A wrapper closer kept inside the authority cannot bound the query that follows.
+    // A wrapper boundary merged into the authority cannot bound the query that follows.
     let mut closer_in_authority = false;
     for (offset, ch) in text[after_prefix..].char_indices() {
         let at = after_prefix + offset;
@@ -539,7 +548,7 @@ fn url_span_end(
                     depth -= 1;
                     false
                 } else {
-                    let closed = is_closing_delim(
+                    let closed = match is_closing_delim(
                         text,
                         at,
                         close,
@@ -553,8 +562,14 @@ fn url_span_end(
                         },
                         &mut skip,
                         cache,
-                    );
-                    closer_in_authority |= !closed && !in_query && !in_path;
+                    ) {
+                        DelimClose::Closed => true,
+                        DelimClose::AuthorityBlocked => {
+                            closer_in_authority = true;
+                            false
+                        }
+                        DelimClose::Open => false,
+                    };
                     if !closed
                         && in_query
                         && open.is_none()

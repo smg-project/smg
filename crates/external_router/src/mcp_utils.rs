@@ -83,26 +83,28 @@ pub async fn connect_mcp_servers(
             .filter(|s| !s.is_empty())
         {
             if !is_http_server_url(server_url) {
+                let masked_url = redacted_url(server_url);
                 warn!(
-                    label = %redact_label(&input.label),
+                    label = %redact_skip_label(&input.label, server_url, &masked_url),
                     "Ignoring MCP server_url with unsupported scheme: {}",
-                    redacted_url(server_url)
+                    masked_url
                 );
                 continue;
             }
             if backslash_hides_userinfo(server_url) {
                 warn!(
-                    label = %redact_label(&input.label),
+                    label = %redact_skip_label(&input.label, server_url, "<redacted-url>"),
                     "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>"
                 );
                 continue;
             }
 
             let Ok(parsed_url) = Url::parse(server_url) else {
+                let masked_url = redacted_url(server_url);
                 warn!(
-                    label = %redact_label(&input.label),
+                    label = %redact_skip_label(&input.label, server_url, &masked_url),
                     "Ignoring malformed MCP server_url: {}",
-                    redacted_url(server_url)
+                    masked_url
                 );
                 continue;
             };
@@ -190,11 +192,23 @@ pub async fn connect_mcp_servers(
     mcp_servers
 }
 
+fn trim_label(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control())
+}
+
 fn redact_label(label: &str) -> Cow<'_, str> {
-    let trimmed = label.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control());
-    match redact_http_urls_in_text(trimmed) {
+    match redact_http_urls_in_text(trim_label(label)) {
         Cow::Owned(masked) => Cow::Owned(masked),
         Cow::Borrowed(_) => Cow::Borrowed(label),
+    }
+}
+
+fn redact_skip_label<'a>(label: &'a str, server_url: &str, masked_url: &'a str) -> Cow<'a, str> {
+    let trimmed_url = trim_label(server_url);
+    if label == server_url || (!trimmed_url.is_empty() && trim_label(label) == trimmed_url) {
+        Cow::Borrowed(masked_url)
+    } else {
+        redact_label(label)
     }
 }
 

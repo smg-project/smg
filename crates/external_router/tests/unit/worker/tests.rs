@@ -1005,3 +1005,31 @@ fn closer_held_in_authority_cannot_close_later_query() {
         }
     }
 }
+
+#[test]
+fn literal_quote_in_userinfo_preserves_following_field_and_host() {
+    for (raw, expected) in [
+        (
+            "url='https://o'neil@one/mcp?v=1',backup='https://two/mcp'",
+            "url='https://***@one/mcp',backup='https://two/mcp'",
+        ),
+        (
+            "['https://o'neil@one/mcp?v=1','https://two/mcp']",
+            "['https://***@one/mcp','https://two/mcp']",
+        ),
+        (
+            "url='https://o'neil:pw@one/mcp?v=1',backup='http:bob@two/mcp'",
+            "url='https://***@one/mcp',backup='http://***@two/mcp'",
+        ),
+        (
+            "url='https://user',env=prod@two/mcp?x=',tag='api_key=QSEC'",
+            "url='https://***@two/mcp'",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["o'neil", "pw", "bob", "v=1", "QSEC", "api_key"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
