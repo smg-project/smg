@@ -3518,14 +3518,20 @@ fn hash_only_group_store_retains_learned_kind_for_fresh_snapshot_subscriber() {
     for batch in &batches[..3] {
         live_state.apply(batch);
     }
-    let snapshot: Vec<_> = SnapshotChunks::at(live_state.snapshot(), 3, 3.0, 0).collect();
+    let cut = batches[2].sequence_number;
+    let snapshot: Vec<_> = SnapshotChunks::at(live_state.snapshot(), cut, 3.0, 0).collect();
+    let live_tail: Vec<_> = batches
+        .iter()
+        .filter(|batch| batch.sequence_number > cut)
+        .collect();
+    assert_eq!(live_tail.len(), 2);
 
     // Fresh worker mirroring `smg_worker::kv_events::apply` (`GroupsShown` + tokenless drop on Main).
     let mut non_main_groups = FxHashSet::default();
     let mut main_copies: FxHashMap<i64, u32> = FxHashMap::default();
     let mut group_copies: FxHashMap<(u32, i64), u32> = FxHashMap::default();
     let mut tokenless_main = 0u64;
-    for batch in snapshot.iter().chain(&batches[3..]) {
+    for batch in snapshot.iter().chain(live_tail.iter().copied()) {
         for ev in &batch.events {
             if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
                 if let (Some(kind), Some(g)) = (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
@@ -3590,7 +3596,7 @@ fn hash_only_group_store_retains_learned_kind_for_fresh_snapshot_subscriber() {
     assert_eq!(group_copies.get(&(2, 1)).copied().unwrap_or(0), 0);
 
     let mut snap_state = LiveState::new();
-    for batch in snapshot.iter().chain(&batches[3..]) {
+    for batch in snapshot.iter().chain(live_tail.iter().copied()) {
         snap_state.apply(batch);
     }
     assert_eq!(snap_state.copies(Some(0), KvCacheTier::Device, 1), 1);
@@ -3759,4 +3765,318 @@ fn exhausted_era_prunes_shadow_window_entries_for_other_groups() {
         "stale window shadow entries leaked: len={}",
         entry.windows.len()
     );
+}
+
+#[test]
+fn rejected_group_store_does_not_overwrite_advertised_sliding_window() {
+    let window_g2 = with(
+        with(window(&[9], None, &[5, 6, 7, 8]), "group_idx", json!(2)),
+        "kv_cache_spec_sliding_window",
+        json!(128),
+    );
+    let bad_self_ref_window_zero = with(
+        with(window(&[7], Some(7), &[1, 2, 3, 4]), "group_idx", json!(2)),
+        "kv_cache_spec_sliding_window",
+        json!(0),
+    );
+    let bad_placeholder_window_zero = with(
+        with(window(&[], None, &[]), "group_idx", json!(2)),
+        "kv_cache_spec_sliding_window",
+        json!(0),
+    );
+    let bad_malformed_window_zero = with(
+        with(
+            with(window(&[8], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+            "kv_cache_spec_sliding_window",
+            json!(0),
+        ),
+        "parent_block_hash",
+        json!("bad"),
+    );
+    let bad_self_ref_main_on_g2 = with(store(&[6], Some(6), &[1, 2, 3, 4]), "group_idx", json!(2));
+    let kindless_g2 = with(
+        with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![store(&[1], None, &[1, 2, 3, 4]), window_g2]),
+        one(vec![bad_self_ref_window_zero]),
+        one(vec![kindless_g2.clone()]),
+        one(vec![bad_placeholder_window_zero]),
+        one(vec![bad_malformed_window_zero]),
+        one(vec![bad_self_ref_main_on_g2]),
+        one(vec![kindless_g2]),
+    ]);
+
+    assert!(batches[1].events.is_empty());
+    assert_eq!(batches[2].events.len(), 1);
+    assert!(batches[3].events.is_empty());
+    assert!(batches[4].events.is_empty());
+    assert!(batches[5].events.is_empty());
+    assert_eq!(batches[6].events.len(), 1);
+    for idx in [2, 6] {
+        let kindless = stored(&batches[idx].events[0]);
+        assert!(kindless.blocks[0].token_ids.is_empty());
+        assert_eq!(
+            kindless.kv_cache_spec_kind.as_deref(),
+            Some("sliding_window")
+        );
+        assert_eq!(kindless.kv_cache_spec_sliding_window, Some(128));
+    }
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::SelfReferencingHashes), 2);
+    assert_eq!(counts.dropped(DropReason::Placeholder), 1);
+    assert_eq!(counts.dropped(DropReason::Malformed), 1);
+}
+
+#[test]
+fn nameless_non_main_hash_verification_preserves_namespaces_across_cap() {
+    use crate::engine_hash::{sglang_chain, sglang_salt_seed};
+
+    let tokens_a: Vec<u32> = (0..(258 * 4)).collect();
+    let chain_a = sglang_chain(&tokens_a, 4, Some(&sglang_salt_seed("tenant-a")));
+    let hashes_a: Vec<i64> = chain_a.iter().map(|&(_, h)| h).collect();
+
+    let nameless_257 = with(
+        with(
+            window(&hashes_a[..257], None, &tokens_a[..(257 * 4)]),
+            "group_idx",
+            Value::Null,
+        ),
+        "cache_salt",
+        json!("tenant-a"),
+    );
+    let child_of_257 = with(
+        with(
+            store(
+                &[hashes_a[257]],
+                Some(hashes_a[256]),
+                &tokens_a[(257 * 4)..],
+            ),
+            "group_idx",
+            Value::Null,
+        ),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+
+    let tokens_b: Vec<u32> = (10_000..(10_000 + 258 * 4)).collect();
+    let chain_b = sglang_chain(&tokens_b, 4, Some(&sglang_salt_seed("tenant-b")));
+    let hashes_b: Vec<i64> = chain_b.iter().map(|&(_, h)| h).collect();
+
+    let nameless_root_b = with(
+        with(
+            window(&[hashes_b[0]], None, &tokens_b[..4]),
+            "group_idx",
+            Value::Null,
+        ),
+        "cache_salt",
+        json!("tenant-b"),
+    );
+    let nameless_256_child_b = with(
+        window(
+            &hashes_b[1..257],
+            Some(hashes_b[0]),
+            &tokens_b[4..(257 * 4)],
+        ),
+        "group_idx",
+        Value::Null,
+    );
+    let final_child_b = with(
+        with(
+            store(
+                &[hashes_b[257]],
+                Some(hashes_b[256]),
+                &tokens_b[(257 * 4)..],
+            ),
+            "group_idx",
+            Value::Null,
+        ),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+    let b0 = normalize(&mut normalizer, one(vec![nameless_257]), 0, &mut event_id);
+    let b1 = normalize(&mut normalizer, one(vec![child_of_257]), 1, &mut event_id);
+    let b2 = normalize(
+        &mut normalizer,
+        one(vec![nameless_root_b]),
+        2,
+        &mut event_id,
+    );
+    let b3 = normalize(
+        &mut normalizer,
+        one(vec![nameless_256_child_b]),
+        3,
+        &mut event_id,
+    );
+    let b4 = normalize(&mut normalizer, one(vec![final_child_b]), 4, &mut event_id);
+
+    assert_eq!(b0.events.len(), 1);
+    assert_eq!(
+        stored(&b1.events[0]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    assert_eq!(b2.events.len(), 1);
+    assert_eq!(
+        stored(&b3.events[0]).cache_salt.as_deref(),
+        Some("tenant-b")
+    );
+    assert_eq!(
+        stored(&b4.events[0]).cache_salt.as_deref(),
+        Some("tenant-b")
+    );
+    let counts = normalizer.counts();
+    assert_eq!(
+        (
+            counts.hash_checked,
+            counts.hash_mismatch,
+            counts.hash_unverifiable
+        ),
+        (258 * 2, 0, 0)
+    );
+}
+
+#[test]
+fn window_only_switch_to_main_preserves_nameless_parent_metadata() {
+    use crate::engine_hash::{sglang_chain, sglang_salt_seed};
+
+    let win_chain = sglang_chain(&[9, 9, 9, 9], 4, None);
+    let win_hash = win_chain[0].1;
+    let chain = sglang_chain(
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        4,
+        Some(&sglang_salt_seed("tenant-a")),
+    );
+    let (root, child) = (chain[0].1, chain[1].1);
+
+    let grouped_window = with(
+        window(&[win_hash], None, &[9, 9, 9, 9]),
+        "group_idx",
+        json!(2),
+    );
+    let nameless_salted = with(
+        with(
+            window(&[root], None, &[1, 2, 3, 4]),
+            "group_idx",
+            Value::Null,
+        ),
+        "cache_salt",
+        json!("tenant-a"),
+    );
+    let kindless_child = with(
+        with(
+            store(&[child], Some(root), &[5, 6, 7, 8]),
+            "group_idx",
+            Value::Null,
+        ),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+    let _ = normalize(&mut normalizer, one(vec![grouped_window]), 0, &mut event_id);
+    let _ = normalize(
+        &mut normalizer,
+        one(vec![nameless_salted]),
+        1,
+        &mut event_id,
+    );
+    let b2 = normalize(&mut normalizer, one(vec![kindless_child]), 2, &mut event_id);
+
+    assert_eq!(
+        stored(&b2.events[0]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    let counts = normalizer.counts();
+    assert_eq!(
+        (
+            counts.hash_checked,
+            counts.hash_mismatch,
+            counts.hash_unverifiable
+        ),
+        (3, 0, 0)
+    );
+    let rank_state = &normalizer.ranks[&0];
+    assert!(rank_state.window_forwarded.is_empty());
+    let tier = &rank_state.tiers[&(KvCacheTier::Device as i32)];
+    assert!(!tier.copies.contains_key(&win_hash));
+    assert_eq!(tier.copies.get(&child).copied(), Some(1));
+}
+
+#[test]
+fn repeated_nameless_store_preserves_namespace_when_parent_gone() {
+    let salted_main = with(
+        with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", Value::Null),
+        "extra_keys",
+        json!([["tenant-a"]]),
+    );
+    let nameless_b = with(
+        window(&[2], Some(1), &[5, 6, 7, 8]),
+        "group_idx",
+        Value::Null,
+    );
+    let kindless_c = with(
+        with(
+            store(&[3], Some(2), &[9, 10, 11, 12]),
+            "group_idx",
+            Value::Null,
+        ),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+
+    let lora_salted_main = with(
+        with(
+            with(store(&[10], None, &[1, 2, 3, 4]), "group_idx", Value::Null),
+            "lora_name",
+            json!("lora-1"),
+        ),
+        "cache_salt",
+        json!("tenant-b"),
+    );
+    let nameless_lora_b = with(
+        with(
+            window(&[11], Some(10), &[5, 6, 7, 8]),
+            "group_idx",
+            Value::Null,
+        ),
+        "lora_name",
+        json!("lora-1"),
+    );
+    let kindless_lora_c = with(
+        with(
+            store(&[12], Some(11), &[9, 10, 11, 12]),
+            "group_idx",
+            Value::Null,
+        ),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+
+    let (batches, _) = normalize_all(vec![
+        one(vec![salted_main]),
+        one(vec![nameless_b.clone()]),
+        one(vec![with(remove(&[1]), "group_idx", Value::Null)]),
+        one(vec![nameless_b]),
+        one(vec![kindless_c]),
+        one(vec![lora_salted_main]),
+        one(vec![nameless_lora_b.clone()]),
+        one(vec![with(remove(&[10]), "group_idx", Value::Null)]),
+        one(vec![nameless_lora_b]),
+        one(vec![kindless_lora_c]),
+    ]);
+
+    assert_eq!(
+        stored(&batches[4].events[0]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    let child_lora = stored(&batches[9].events[0]);
+    assert_eq!(child_lora.lora_name.as_deref(), Some("lora-1"));
+    assert_eq!(child_lora.cache_salt.as_deref(), Some("tenant-b"));
 }

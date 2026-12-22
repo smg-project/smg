@@ -811,48 +811,46 @@ impl Namespace {
 const KINDLESS_GROUPS_CAP: usize = COPIES_CAP as usize * 2;
 const NAMELESS_PARENT_CAP: usize = 256;
 
-#[derive(Clone, Default)]
-struct ParentMeta {
-    namespace: Option<Arc<Namespace>>,
-    digest: Option<Digest32>,
-}
-
-#[derive(Default)]
-struct NamelessParents {
-    entries: FxHashMap<i64, (u64, ParentMeta)>,
+struct BoundedCache<V> {
+    entries: FxHashMap<i64, (u64, V)>,
     order: VecDeque<(i64, u64)>,
     next_gen: u64,
 }
 
-impl NamelessParents {
+impl<V> Default for BoundedCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            order: VecDeque::new(),
+            next_gen: 0,
+        }
+    }
+}
+
+impl<V> BoundedCache<V> {
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    fn get(&self, hash: i64) -> Option<&ParentMeta> {
-        self.entries.get(&hash).map(|(_, meta)| meta)
+    fn get(&self, hash: i64) -> Option<&V> {
+        self.entries.get(&hash).map(|(_, value)| value)
     }
 
     fn remove(&mut self, hash: i64) {
         self.entries.remove(&hash);
+        if self.entries.is_empty() {
+            self.order.clear();
+        }
     }
 
-    fn upsert(&mut self, hash: i64, update: impl FnOnce(&mut ParentMeta)) {
-        if let Some((_, meta)) = self.entries.get_mut(&hash) {
-            update(meta);
-            if meta.namespace.is_none() && meta.digest.is_none() {
-                self.entries.remove(&hash);
-            }
-            return;
-        }
-        let mut meta = ParentMeta::default();
-        update(&mut meta);
-        if meta.namespace.is_none() && meta.digest.is_none() {
+    fn insert(&mut self, hash: i64, value: V) {
+        if let Some((_, cur)) = self.entries.get_mut(&hash) {
+            *cur = value;
             return;
         }
         self.next_gen = self.next_gen.wrapping_add(1);
         let generation = self.next_gen;
-        self.entries.insert(hash, (generation, meta));
+        self.entries.insert(hash, (generation, value));
         self.order.push_back((hash, generation));
         while self.entries.len() > NAMELESS_PARENT_CAP {
             let Some((old_hash, old_gen)) = self.order.pop_front() else {
@@ -873,14 +871,6 @@ impl NamelessParents {
                     .is_some_and(|&(cur_gen, _)| cur_gen == g)
             });
         }
-    }
-
-    fn set_namespace(&mut self, hash: i64, namespace: Option<Arc<Namespace>>) {
-        self.upsert(hash, |meta| meta.namespace = namespace);
-    }
-
-    fn set_digest(&mut self, hash: i64, digest: Digest32) {
-        self.upsert(hash, |meta| meta.digest = Some(digest));
     }
 }
 
@@ -953,27 +943,40 @@ struct TierState {
     namespaces: FxHashMap<i64, Arc<Namespace>>,
     digests: FxHashMap<i64, Digest32>,
     kindless_copies: FxHashMap<i64, KindlessEntry>,
-    nameless_parents: NamelessParents,
+    nameless_namespaces: BoundedCache<Arc<Namespace>>,
+    nameless_digests: BoundedCache<Digest32>,
 }
 
 impl TierState {
+    fn clear_physical(&mut self) {
+        self.copies.clear();
+        self.namespaces.clear();
+        self.digests.clear();
+        self.kindless_copies.clear();
+    }
+
+    fn has_nameless_parents(&self) -> bool {
+        !self.nameless_namespaces.is_empty() || !self.nameless_digests.is_empty()
+    }
+
+    /// `namespaces` and `digests` hold only hashes in `copies`, so with no nameless parent they
+    /// answer alone.
     fn parent_namespace(&self, hash: i64) -> Option<&Arc<Namespace>> {
-        if self.copies.contains_key(&hash) {
+        if self.nameless_namespaces.is_empty() || self.copies.contains_key(&hash) {
             self.namespaces.get(&hash)
         } else {
-            self.nameless_parents
-                .get(hash)
-                .and_then(|meta| meta.namespace.as_ref())
+            self.nameless_namespaces.get(hash)
         }
     }
 
     fn parent_digest(&self, hash: i64) -> Option<Digest32> {
-        if self.copies.contains_key(&hash) {
+        if self.nameless_digests.is_empty() || self.copies.contains_key(&hash) {
             self.digests.get(&hash).copied()
         } else {
-            self.nameless_parents.get(hash).and_then(|meta| meta.digest)
+            self.nameless_digests.get(hash).copied()
         }
     }
+
     fn add_copy(&mut self, group: u32, hash: i64, max_copies: u8, explicit: bool) {
         if max_copies == 0 || (explicit && !self.kindless_copies.contains_key(&hash)) {
             return;
@@ -1142,24 +1145,13 @@ impl TierState {
 const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
 const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
-enum GroupKind {
-    Main,
-    NonMain {
-        kind: Cow<'static, str>,
-        sliding_window: Option<u32>,
-    },
-}
-
-impl GroupKind {
-    fn is_main(&self) -> bool {
-        matches!(self, Self::Main)
-    }
-}
-
 #[derive(Default)]
 struct RankState {
     tiers: FxHashMap<i32, TierState>,
-    groups: FxHashMap<u32, GroupKind>,
+    groups: FxHashMap<u32, bool>,
+    /// Advertised non-main `(kind, sliding_window)`, committed only after validation so rejected
+    /// stores cannot overwrite the spec stamped onto kind-less group stores.
+    advertised_specs: FxHashMap<u32, (Cow<'static, str>, Option<u32>)>,
     /// Non-main groups whose kind no forwarded store has named yet. The gateway reads their
     /// kind-less events as main, so `admit` drops them until `advertise_group` runs.
     suppressed_groups: FxHashSet<u32>,
@@ -1172,14 +1164,17 @@ struct RankState {
 
 impl RankState {
     fn main_seen(&self) -> bool {
-        self.main_shown || self.groups.values().any(GroupKind::is_main)
+        self.main_shown || self.groups.values().any(|&main| main)
     }
 
     fn show_main(&mut self) {
         self.main_shown = true;
         if self.window_signal {
             self.window_signal = false;
-            self.tiers.clear();
+            self.tiers.retain(|_, tier| {
+                tier.clear_physical();
+                tier.has_nameless_parents()
+            });
             self.window_forwarded.clear();
         }
     }
@@ -1312,7 +1307,7 @@ fn local_tier(tail: &EventTail) -> Option<KvCacheTier> {
     .flatten()
 }
 
-fn valid_store_blocks(s: &WireStored, check_alignment: bool) -> bool {
+fn valid_store_blocks(seen: &mut FxHashSet<i64>, s: &WireStored, check_alignment: bool) -> bool {
     if local_tier(&s.tail).is_none() || s.block_hashes.is_empty() {
         return false;
     }
@@ -1330,17 +1325,21 @@ fn valid_store_blocks(s: &WireStored, check_alignment: bool) -> bool {
             return false;
         }
     }
-    let mut seen = FxHashSet::<i64>::from_iter(s.parent_block_hash.map(|p| p.0));
+    seen.clear();
+    if let Some(parent) = s.parent_block_hash {
+        seen.insert(parent.0);
+    }
     s.block_hashes.iter().all(|h| seen.insert(h.0))
 }
 
 /// Whether `admit` then `normalize_stored` or `forward_group_stored` forwards this store; keep in step.
 fn valid_non_main_store(
+    seen: &mut FxHashSet<i64>,
     s: &WireStored,
     main_seen: bool,
 ) -> Option<(Cow<'static, str>, Option<u32>)> {
     let kind = s.tail.kv_cache_spec_kind.as_ref()?;
-    (!MAIN_ATTENTION_KINDS.contains(&kind.as_ref()) && valid_store_blocks(s, !main_seen))
+    (!MAIN_ATTENTION_KINDS.contains(&kind.as_ref()) && valid_store_blocks(seen, s, !main_seen))
         .then(|| (kind.clone(), s.tail.kv_cache_spec_sliding_window))
 }
 
@@ -1357,8 +1356,8 @@ pub(crate) fn names_main(kind: Option<&str>, group_idx: Option<u32>) -> bool {
     }
 }
 
-fn valid_main_store(s: &WireStored) -> bool {
-    is_main_store(&s.tail) && valid_store_blocks(s, true)
+fn valid_main_store(seen: &mut FxHashSet<i64>, s: &WireStored) -> bool {
+    is_main_store(&s.tail) && valid_store_blocks(seen, s, true)
 }
 
 impl Normalizer {
@@ -1420,7 +1419,7 @@ impl Normalizer {
             .group_idx
             .filter(|_| r.tail.kv_cache_spec_kind.is_none())?;
         let state = self.ranks.get_mut(&rank)?;
-        if !matches!(state.groups.get(&g), Some(GroupKind::NonMain { .. }))
+        if state.groups.get(&g) != Some(&false)
             || (state.suppressed_groups.contains(&g) && !kinds.contains_key(&g))
             || state.tiers.values().all(|t| t.kindless_copies.is_empty())
         {
@@ -1454,50 +1453,61 @@ impl Normalizer {
             .and_then(|s| s.tiers.get_mut(&(tier as i32)))
     }
 
-    fn record_group(&mut self, rank: i32, tail: &EventTail, allow_main: bool) {
-        let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_ref()) else {
+    fn record_group(&mut self, rank: i32, tail: &EventTail, stored: Option<&WireStored>) {
+        let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_deref()) else {
             return;
         };
-        let main = MAIN_ATTENTION_KINDS.contains(&kind.as_ref());
-        if (main && !allow_main)
-            || is_residency_agent(tail.ownership.as_deref())
+        let main = MAIN_ATTENTION_KINDS.contains(&kind);
+        if is_residency_agent(tail.ownership.as_deref())
             || locality_of(tail.locality.as_deref()).is_err()
         {
             return;
         }
-        let state = self.ranks.entry(rank).or_default();
         if main {
-            state.groups.insert(group, GroupKind::Main);
-            state.suppressed_groups.remove(&group);
-        } else {
-            match state.groups.entry(group) {
-                Entry::Vacant(entry) => {
-                    entry.insert(GroupKind::NonMain {
-                        kind: kind.clone(),
-                        sliding_window: tail.kv_cache_spec_sliding_window,
-                    });
-                    state.suppressed_groups.insert(group);
-                }
-                Entry::Occupied(mut entry) => {
-                    if let GroupKind::NonMain {
-                        kind: prev_kind,
-                        sliding_window,
-                    } = entry.get_mut()
-                    {
-                        if prev_kind == kind {
-                            *sliding_window = sliding_window.or(tail.kv_cache_spec_sliding_window);
-                        }
-                    }
-                }
+            if self
+                .ranks
+                .get(&rank)
+                .is_some_and(|state| state.groups.get(&group) == Some(&true))
+            {
+                return;
             }
+            if !stored.is_some_and(|s| valid_store_blocks(&mut self.seen, s, true)) {
+                return;
+            }
+            let state = self.ranks.entry(rank).or_default();
+            state.groups.insert(group, true);
+            state.suppressed_groups.remove(&group);
+            return;
+        }
+        let state = self.ranks.entry(rank).or_default();
+        if let Entry::Vacant(entry) = state.groups.entry(group) {
+            entry.insert(false);
+            state.suppressed_groups.insert(group);
         }
     }
 
     fn advertise_group(&mut self, rank: i32, tail: &EventTail) {
-        if tail.kv_cache_spec_kind.is_some() {
-            if let (Some(group), Some(state)) = (tail.group_idx, self.ranks.get_mut(&rank)) {
-                state.suppressed_groups.remove(&group);
-            }
+        let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_ref()) else {
+            return;
+        };
+        let state = self.ranks.entry(rank).or_default();
+        state.suppressed_groups.remove(&group);
+        if MAIN_ATTENTION_KINDS.contains(&kind.as_ref()) {
+            state.groups.insert(group, true);
+            state.advertised_specs.remove(&group);
+        } else {
+            let prev_window = state
+                .advertised_specs
+                .get(&group)
+                .filter(|(prev_kind, _)| prev_kind == kind)
+                .and_then(|(_, window)| *window);
+            state.advertised_specs.insert(
+                group,
+                (
+                    kind.clone(),
+                    tail.kv_cache_spec_sliding_window.or(prev_window),
+                ),
+            );
         }
     }
 
@@ -1513,16 +1523,17 @@ impl Normalizer {
         let rank = batch.dp_rank.unwrap_or(-1);
         for event in &batch.events {
             match event {
-                WireEvent::BlockStored(stored) => self.record_group(rank, &stored.tail, true),
-                WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, false),
+                WireEvent::BlockStored(stored) => {
+                    self.record_group(rank, &stored.tail, Some(stored));
+                }
+                WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, None),
                 _ => {}
             }
         }
         if !self.ranks.get(&rank).is_some_and(|s| s.main_shown)
-            && batch
-                .events
-                .iter()
-                .any(|e| matches!(e, WireEvent::BlockStored(s) if valid_main_store(s)))
+            && batch.events.iter().any(
+                |e| matches!(e, WireEvent::BlockStored(s) if valid_main_store(&mut self.seen, s)),
+            )
         {
             self.ranks.entry(rank).or_default().show_main();
         }
@@ -1543,7 +1554,7 @@ impl Normalizer {
                 if !state.suppressed_groups.contains(&g) {
                     continue;
                 }
-                if let Some((kind, win)) = valid_non_main_store(s, main_seen) {
+                if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
                     kinds.insert(g, (kind, win));
                 } else if s.tail.kv_cache_spec_kind.is_none() {
                     if let Some((kind, win)) = kinds.get(&g) {
@@ -1604,7 +1615,7 @@ impl Normalizer {
             | WireEvent::MalformedStored { field, .. }
             | WireEvent::MalformedRemoved { field, .. } => {
                 if let WireEvent::MalformedStored { tail, .. } = event {
-                    self.record_group(rank, &tail, false);
+                    self.record_group(rank, &tail, None);
                 }
                 debug!(event_id, field, "KV event field unreadable");
                 return Err(self.drop(DropReason::Malformed, event_id));
@@ -1645,51 +1656,23 @@ impl Normalizer {
         let mut lane = Lane::Main;
         if let Some(group) = tail.group_idx {
             let state = self.ranks.entry(rank).or_default();
-            let main = match tail.kv_cache_spec_kind.as_ref() {
+            let main = match tail.kv_cache_spec_kind.as_deref() {
                 Some(kind) => {
-                    let main = MAIN_ATTENTION_KINDS.contains(&kind.as_ref());
-                    if learn_group {
-                        if main {
-                            state.groups.insert(group, GroupKind::Main);
-                            state.suppressed_groups.remove(&group);
-                        } else {
-                            let prev = state.groups.get(&group);
-                            let was_non_main = matches!(prev, Some(GroupKind::NonMain { .. }));
-                            let prev_window = match prev {
-                                Some(GroupKind::NonMain {
-                                    kind: prev_kind,
-                                    sliding_window,
-                                }) if prev_kind == kind => *sliding_window,
-                                _ => None,
-                            };
-                            state.groups.insert(
-                                group,
-                                GroupKind::NonMain {
-                                    kind: kind.clone(),
-                                    sliding_window: tail
-                                        .kv_cache_spec_sliding_window
-                                        .or(prev_window),
-                                },
-                            );
-                            if !was_non_main {
-                                state.suppressed_groups.insert(group);
-                            }
-                        }
+                    let main = MAIN_ATTENTION_KINDS.contains(&kind);
+                    if learn_group && !main && state.groups.insert(group, false) != Some(false) {
+                        state.suppressed_groups.insert(group);
                     }
                     main
                 }
                 // Unknown groups default to main for compatibility with single-group publishers.
-                None => state.groups.get(&group).is_none_or(GroupKind::is_main),
+                None => state.groups.get(&group).copied().unwrap_or(true),
             };
             if !main {
                 let suppressed = state.suppressed_groups.contains(&group);
                 if learn_group && tail.kv_cache_spec_kind.is_none() && suppressed {
                     return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
                 }
-                lane = if !learn_group
-                    && (suppressed
-                        || !matches!(state.groups.get(&group), Some(GroupKind::NonMain { .. })))
-                {
+                lane = if !learn_group && (suppressed || state.groups.get(&group) != Some(&false)) {
                     Lane::Suppressed
                 } else if state.main_seen() {
                     Lane::Group
@@ -1788,12 +1771,9 @@ impl Normalizer {
         self.advertise_group(rank, &stored.tail);
         let mut tail = stored.tail;
         if tail.kv_cache_spec_kind.is_none() {
-            if let Some(GroupKind::NonMain {
-                kind,
-                sliding_window,
-            }) = tail
+            if let Some((kind, sliding_window)) = tail
                 .group_idx
-                .and_then(|g| self.ranks.get(&rank)?.groups.get(&g))
+                .and_then(|g| self.ranks.get(&rank)?.advertised_specs.get(&g))
             {
                 tail.kv_cache_spec_kind = Some(kind.clone());
                 tail.kv_cache_spec_sliding_window =
@@ -1898,7 +1878,7 @@ impl Normalizer {
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
         if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
-            && (!blocks_state.namespaces.is_empty() || !blocks_state.nameless_parents.is_empty())
+            && (!blocks_state.namespaces.is_empty() || !blocks_state.nameless_namespaces.is_empty())
         {
             if let Some(parent) = stored
                 .parent_block_hash
@@ -1914,6 +1894,16 @@ impl Normalizer {
         }
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
         if track_copies {
+            if !blocks_state.nameless_namespaces.is_empty() {
+                for hash in &stored.block_hashes {
+                    blocks_state.nameless_namespaces.remove(hash.0);
+                }
+            }
+            if !blocks_state.nameless_digests.is_empty() {
+                for hash in &stored.block_hashes {
+                    blocks_state.nameless_digests.remove(hash.0);
+                }
+            }
             let explicit_main = stored.tail.kv_cache_spec_kind.is_some();
             let main_group = (!window_only
                 && (!explicit_main || !blocks_state.kindless_copies.is_empty()))
@@ -1921,9 +1911,6 @@ impl Normalizer {
             .flatten();
             let mut all_seen = true;
             for hash in &stored.block_hashes {
-                if !blocks_state.nameless_parents.is_empty() {
-                    blocks_state.nameless_parents.remove(hash.0);
-                }
                 match blocks_state.copies.get_mut(&hash.0) {
                     Some(copies) => {
                         *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
@@ -1957,11 +1944,44 @@ impl Normalizer {
                 self.counts.duplicate_stores += 1;
             }
         } else {
+            let parent_unresolved = stored.parent_block_hash.is_some_and(|parent| {
+                !blocks_state.copies.contains_key(&parent.0)
+                    && blocks_state.nameless_namespaces.get(parent.0).is_none()
+            });
             for hash in &stored.block_hashes {
-                if !blocks_state.copies.contains_key(&hash.0) {
-                    blocks_state
-                        .nameless_parents
-                        .set_namespace(hash.0, stored_namespace.clone());
+                if blocks_state.copies.contains_key(&hash.0) {
+                    continue;
+                }
+                match &stored_namespace {
+                    Some(ns) => {
+                        let merged = if parent_unresolved
+                            && (ns.lora_name.is_none() || ns.cache_salt.is_none())
+                        {
+                            blocks_state
+                                .nameless_namespaces
+                                .get(hash.0)
+                                .map(|existing| {
+                                    Arc::new(Namespace {
+                                        lora_name: ns
+                                            .lora_name
+                                            .clone()
+                                            .or_else(|| existing.lora_name.clone()),
+                                        cache_salt: ns
+                                            .cache_salt
+                                            .clone()
+                                            .or_else(|| existing.cache_salt.clone()),
+                                    })
+                                })
+                                .unwrap_or_else(|| Arc::clone(ns))
+                        } else {
+                            Arc::clone(ns)
+                        };
+                        blocks_state.nameless_namespaces.insert(hash.0, merged);
+                    }
+                    None if !parent_unresolved => {
+                        blocks_state.nameless_namespaces.remove(hash.0);
+                    }
+                    None => {}
                 }
             }
         }
@@ -2073,8 +2093,13 @@ impl Normalizer {
                         let remaining = *copies;
                         blocks_state.cap_kindless(hash, remaining);
                     }
-                } else if !blocks_state.nameless_parents.is_empty() {
-                    blocks_state.nameless_parents.remove(hash);
+                } else {
+                    if !blocks_state.nameless_namespaces.is_empty() {
+                        blocks_state.nameless_namespaces.remove(hash);
+                    }
+                    if !blocks_state.nameless_digests.is_empty() {
+                        blocks_state.nameless_digests.remove(hash);
+                    }
                 }
             };
             match lane {
@@ -2208,7 +2233,7 @@ fn verify_hashes(
                 records.digests.insert(hash.0, digest);
             }
         } else if !records.copies.contains_key(&hash.0) {
-            records.nameless_parents.set_digest(hash.0, digest);
+            records.nameless_digests.insert(hash.0, digest);
         }
         prior = Some(digest);
     }

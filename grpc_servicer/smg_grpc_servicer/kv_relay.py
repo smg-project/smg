@@ -491,7 +491,13 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
 
 
 class _RankState:
-    __slots__ = ("tiers", "groups", "kindless_copies", "nameless_parents")
+    __slots__ = (
+        "tiers",
+        "groups",
+        "kindless_copies",
+        "nameless_namespaces",
+        "nameless_digests",
+    )
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -505,32 +511,40 @@ class _RankState:
         self.groups: dict[int, bool] = {}
         # (tier, hash) -> [[prefix_budget, sealed, {group: [kindless, explicit]}], ...]
         self.kindless_copies: dict[tuple[int, int], list[list]] = {}
-        # tier -> hash -> (namespace or None, digest or None) for nameless non-main stores
-        self.nameless_parents: dict[
-            int, dict[int, tuple[tuple[str | None, str | None] | None, bytes | None]]
-        ] = {}
+        # tier -> hash -> namespace / digest for nameless non-main stores (independent FIFO caps)
+        self.nameless_namespaces: dict[int, dict[int, tuple[str | None, str | None]]] = {}
+        self.nameless_digests: dict[int, dict[int, bytes]] = {}
 
     def set_nameless_namespace(
-        self, tier: int, block_hash: int, namespace: tuple[str | None, str | None] | None
+        self,
+        tier: int,
+        block_hash: int,
+        namespace: tuple[str | None, str | None] | None,
+        preserve_existing: bool = False,
     ) -> None:
-        tier_map = self.nameless_parents.get(tier)
-        existing = tier_map.get(block_hash) if tier_map is not None else None
-        digest = existing[1] if existing is not None else None
-        if namespace is None and digest is None:
+        tier_map = self.nameless_namespaces.get(tier)
+        if preserve_existing and tier_map is not None:
+            existing = tier_map.get(block_hash)
+            if existing is not None:
+                if namespace is None:
+                    return
+                namespace = (
+                    namespace[0] if namespace[0] is not None else existing[0],
+                    namespace[1] if namespace[1] is not None else existing[1],
+                )
+        if namespace is None:
             if tier_map is not None:
                 tier_map.pop(block_hash, None)
             return
         if tier_map is None:
-            tier_map = self.nameless_parents.setdefault(tier, {})
-        tier_map[block_hash] = (namespace, digest)
+            tier_map = self.nameless_namespaces.setdefault(tier, {})
+        tier_map[block_hash] = namespace
         if len(tier_map) > NAMELESS_PARENT_CAP:
             del tier_map[next(iter(tier_map))]
 
     def set_nameless_digest(self, tier: int, block_hash: int, digest: bytes) -> None:
-        tier_map = self.nameless_parents.setdefault(tier, {})
-        existing = tier_map.get(block_hash)
-        namespace = existing[0] if existing is not None else None
-        tier_map[block_hash] = (namespace, digest)
+        tier_map = self.nameless_digests.setdefault(tier, {})
+        tier_map[block_hash] = digest
         if len(tier_map) > NAMELESS_PARENT_CAP:
             del tier_map[next(iter(tier_map))]
 
@@ -798,23 +812,32 @@ class Normalizer:
         )
         rank_state = self.ranks.setdefault(rank, _RankState())
         blocks_state = rank_state.tiers.setdefault(tier, {})
-        nameless_tier = rank_state.nameless_parents.get(tier)
+        nameless_ns_tier = rank_state.nameless_namespaces.get(tier)
+        parent_unresolved = False
         if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
             parent = blocks_state.get(event.parent_block_hash)
             if parent is not None:
                 parent_ns = parent[0]
             else:
-                nameless = nameless_tier.get(event.parent_block_hash) if nameless_tier else None
-                parent_ns = nameless[0] if nameless is not None else None
+                parent_ns = (
+                    nameless_ns_tier.get(event.parent_block_hash) if nameless_ns_tier else None
+                )
+                if parent_ns is None:
+                    parent_unresolved = True
             if parent_ns is not None:
                 lora_name = lora_name if lora_name is not None else parent_ns[0]
                 cache_salt = cache_salt if cache_salt is not None else parent_ns[1]
         namespace = (lora_name, cache_salt)
         if track_copies:
+            if nameless_ns_tier:
+                for block_hash in event.block_hashes:
+                    nameless_ns_tier.pop(block_hash, None)
+            nameless_digest_tier = rank_state.nameless_digests.get(tier)
+            if nameless_digest_tier:
+                for block_hash in event.block_hashes:
+                    nameless_digest_tier.pop(block_hash, None)
             all_seen = True
             for block_hash in event.block_hashes:
-                if nameless_tier:
-                    nameless_tier.pop(block_hash, None)
                 record = blocks_state.get(block_hash)
                 if record is None:
                     all_seen = False
@@ -839,7 +862,9 @@ class Normalizer:
             stored_ns = namespace if (lora_name is not None or cache_salt is not None) else None
             for block_hash in event.block_hashes:
                 if block_hash not in blocks_state:
-                    rank_state.set_nameless_namespace(tier, block_hash, stored_ns)
+                    rank_state.set_nameless_namespace(
+                        tier, block_hash, stored_ns, preserve_existing=parent_unresolved
+                    )
         if self.hash_check is not None:
             self._verify_hashes(
                 rank_state, tier, blocks_state, event, width, lora_name, cache_salt, track_copies
@@ -902,14 +927,17 @@ class Normalizer:
                 state.take_main(tier, event.group_idx, block_hash)
         if state is not None:
             blocks_state = state.tiers.get(tier)
-            nameless_tier = state.nameless_parents.get(tier)
-            if blocks_state or nameless_tier:
+            nameless_ns = state.nameless_namespaces.get(tier)
+            nameless_digests = state.nameless_digests.get(tier)
+            if blocks_state or nameless_ns or nameless_digests:
                 # One physical copy goes; the record goes with the last.
                 for block_hash in block_hashes:
                     record = blocks_state.get(block_hash) if blocks_state is not None else None
                     if record is None or blocks_state is None:
-                        if nameless_tier:
-                            nameless_tier.pop(block_hash, None)
+                        if nameless_ns:
+                            nameless_ns.pop(block_hash, None)
+                        if nameless_digests:
+                            nameless_digests.pop(block_hash, None)
                         continue
                     if record[2] <= 1:
                         del blocks_state[block_hash]
@@ -950,14 +978,13 @@ class Normalizer:
         children can chain on them."""
         check = self.hash_check
         blocks = len(event.block_hashes)
-        nameless_tier = rank_state.nameless_parents.get(tier)
+        nameless_digests = rank_state.nameless_digests.get(tier)
         if event.parent_block_hash is not None:
             record = blocks_state.get(event.parent_block_hash)
             if record is not None:
                 prior = record[1]
             else:
-                nameless = nameless_tier.get(event.parent_block_hash) if nameless_tier else None
-                prior = nameless[1] if nameless is not None else None
+                prior = nameless_digests.get(event.parent_block_hash) if nameless_digests else None
             if prior is None:
                 self.counts.hash_unverifiable += blocks
                 return

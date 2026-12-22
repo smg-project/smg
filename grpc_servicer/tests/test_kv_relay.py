@@ -1800,6 +1800,118 @@ def test_nameless_non_main_store_runs_hash_check_without_overwriting_resident_di
     assert (child + 1) not in tier_blocks
 
 
+def test_nameless_non_main_hash_verification_preserves_namespaces_across_cap():
+    tokens_a = list(range(258 * 4))
+    chain_a = kv_relay.sglang_chain(tokens_a, 4, kv_relay.sglang_salt_seed("tenant-a"))
+    hashes_a = [h for _, h in chain_a]
+
+    tokens_b = list(range(10_000, 10_000 + 258 * 4))
+    chain_b = kv_relay.sglang_chain(tokens_b, 4, kv_relay.sglang_salt_seed("tenant-b"))
+    hashes_b = [h for _, h in chain_b]
+
+    normalizer = kv_relay.Normalizer(hash_check="sglang")
+    b0 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store(
+                        hashes_a[:257],
+                        tokens_a[: 257 * 4],
+                        kv_cache_spec_kind="sliding_window",
+                        cache_salt="tenant-a",
+                    )
+                ]
+            )
+        ),
+        1,
+    )
+    b1 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([hashes_a[257]], tokens_a[257 * 4 :], parent_block_hash=hashes_a[256])])
+        ),
+        2,
+    )
+    b2 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store(
+                        [hashes_b[0]],
+                        tokens_b[:4],
+                        kv_cache_spec_kind="sliding_window",
+                        cache_salt="tenant-b",
+                    )
+                ]
+            )
+        ),
+        3,
+    )
+    b3 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store(
+                        hashes_b[1:257],
+                        tokens_b[4 : 257 * 4],
+                        parent_block_hash=hashes_b[0],
+                        kv_cache_spec_kind="sliding_window",
+                    )
+                ]
+            )
+        ),
+        4,
+    )
+    b4 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([hashes_b[257]], tokens_b[257 * 4 :], parent_block_hash=hashes_b[256])])
+        ),
+        5,
+    )
+
+    assert len(b0.events) == 1
+    assert b1.events[0].stored.cache_salt == "tenant-a"
+    assert len(b2.events) == 1
+    assert b3.events[0].stored.cache_salt == "tenant-b"
+    assert b4.events[0].stored.cache_salt == "tenant-b"
+    counts = normalizer.counts
+    assert (counts.hash_checked, counts.hash_mismatch, counts.hash_unverifiable) == (258 * 2, 0, 0)
+
+
+def test_repeated_nameless_store_preserves_namespace_when_parent_gone():
+    nameless_b = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        kv_cache_spec_kind="sliding_window",
+    )
+    nameless_lora_b = _store(
+        [11],
+        [5, 6, 7, 8],
+        parent_block_hash=10,
+        kv_cache_spec_kind="sliding_window",
+        lora_name="lora-1",
+    )
+    batches, _ = _normalize(
+        [
+            _batch([_store([1], [1, 2, 3, 4], extra_keys=[["tenant-a"]])]),
+            _batch([nameless_b]),
+            _batch([{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"}]),
+            _batch([nameless_b]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=2)]),
+            _batch([_store([10], [1, 2, 3, 4], lora_name="lora-1", cache_salt="tenant-b")]),
+            _batch([nameless_lora_b]),
+            _batch([{"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU"}]),
+            _batch([nameless_lora_b]),
+            _batch([_store([12], [9, 10, 11, 12], parent_block_hash=11)]),
+        ]
+    )
+
+    assert batches[4].events[0].stored.cache_salt == "tenant-a"
+    child_lora = batches[9].events[0].stored
+    assert child_lora.lora_name == "lora-1"
+    assert child_lora.cache_salt == "tenant-b"
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
