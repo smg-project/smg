@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 
 use super::{ID_KEPT, KEYS_LEFT, PIN_GENERATION, UNANSWERED};
@@ -559,30 +559,41 @@ pub(super) fn ended(frame: &gateway_frame::Frame) -> Option<(u64, Side)> {
 
 #[derive(Debug, Default)]
 pub(super) struct Unanswered {
-    pub(super) ids: FxHashSet<Id>,
-    pub(super) oldest_first: VecDeque<Id>,
+    pub(super) ids: FxHashMap<Id, u64>,
+    pub(super) oldest_first: VecDeque<(u64, Id)>,
+    next_seq: u64,
 }
 
 impl Unanswered {
     pub(super) fn keep(&mut self, id: &Id) {
-        if !self.ids.insert(id.clone()) {
+        if self.ids.contains_key(id) {
             return;
         }
-        if self.oldest_first.len() == UNANSWERED {
-            if let Some(oldest) = self.oldest_first.pop_front() {
+        while self.ids.len() >= UNANSWERED {
+            let Some((seq, oldest)) = self.oldest_first.pop_front() else {
+                break;
+            };
+            if self.ids.get(&oldest) == Some(&seq) {
                 self.ids.remove(&oldest);
             }
         }
-        self.oldest_first.push_back(id.clone());
+        self.next_seq += 1;
+        self.ids.insert(id.clone(), self.next_seq);
+        self.oldest_first.push_back((self.next_seq, id.clone()));
+        if self.oldest_first.len() > 2 * UNANSWERED {
+            self.oldest_first
+                .retain(|(seq, id)| self.ids.get(id) == Some(seq));
+        }
     }
 
     pub(super) fn forget(&mut self, id: &[u8]) {
-        if self.ids.remove(id) {
-            self.oldest_first.retain(|kept| kept.as_slice() != id);
+        self.ids.remove(id);
+        if self.ids.is_empty() {
+            self.oldest_first.clear();
         }
     }
 
     pub(super) fn contains(&self, id: &Id) -> bool {
-        self.ids.contains(id)
+        self.ids.contains_key(id)
     }
 }

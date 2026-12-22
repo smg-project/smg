@@ -4,12 +4,15 @@ use std::{
     iter::once,
     mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     thread::panicking,
     time::Duration,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -56,7 +59,7 @@ const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
 
-const UNANSWERED: usize = 4_096;
+const UNANSWERED: usize = 16_384;
 
 const ID_KEPT: usize = 48;
 
@@ -526,6 +529,7 @@ struct State {
     ended: Option<Arc<Error>>,
     cut: usize,
     session: u64,
+    current: Arc<AtomicU64>,
     welcome: Arc<Welcome>,
     // 0 until a frame of the controller states a count, and 1 where no controller is to state one.
     gateways: u32,
@@ -548,8 +552,9 @@ struct State {
     tickets: FxHashMap<u64, Filed>,
     unfiled: VecDeque<(u64, Instant)>,
     unfiled_until: Option<Instant>,
-    turned: Vec<(u64, Instant)>,
+    turned: FxHashMap<u64, Instant>,
     gone: VecDeque<u64>,
+    gone_ids: FxHashSet<u64>,
     roomless: BTreeSet<u64>,
 }
 
@@ -713,23 +718,47 @@ impl State {
             .is_some_and(|gateways| mem::replace(&mut self.gateways, gateways) != gateways)
     }
 
+    fn sync_current(&self) {
+        let on = self.open.is_some() || self.seated.is_some();
+        self.current
+            .store(if on { self.session } else { 0 }, Ordering::Release);
+    }
+
+    fn prune_turned(&mut self, now: Instant) {
+        self.turned
+            .retain(|_, came| now.saturating_duration_since(*came) < DISPATCH_TTL);
+    }
+
     /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
     fn turn(&mut self, id: u64, now: Instant, wakes: &mut Wakes) -> bool {
         if let Some(filed) = self.tickets.get_mut(&id) {
             filed.turned |= !wakes.mark(&filed.waiter);
             return true;
         }
-        if self.gone.contains(&id) {
+        if self.gone_ids.contains(&id) {
             return true;
         }
-        let fresh =
-            |(_, came): &(u64, Instant)| now.saturating_duration_since(*came) < DISPATCH_TTL;
-        self.turned.retain(fresh);
-        let room = self.turned.len() < TURNS;
-        if room {
-            self.turned.push((id, now));
+        if let Some(came) = self.turned.get_mut(&id) {
+            *came = now;
+            return true;
         }
-        room
+        if self.turned.len() >= TURNS {
+            return false;
+        }
+        self.turned.insert(id, now);
+        true
+    }
+
+    fn remember_gone(&mut self, id: u64) {
+        if self.gone_ids.insert(id) {
+            self.gone.push_back(id);
+        }
+        while self.gone.len() > TURNS {
+            let Some(evicted) = self.gone.pop_front() else {
+                break;
+            };
+            self.gone_ids.remove(&evicted);
+        }
     }
 
     /// Lowest ticket first, as a new leader holds no ticket until asked.
@@ -743,10 +772,7 @@ impl State {
     }
 
     fn files(&mut self, id: u64, waiter: &Arc<Waiter>) -> bool {
-        let early = self.turned.iter().position(|(turn, _)| *turn == id);
-        if let Some(early) = early {
-            self.turned.swap_remove(early);
-        }
+        let early = self.turned.remove(&id);
         let filed = Filed {
             waiter: Arc::clone(waiter),
             turned: false,
@@ -782,13 +808,14 @@ impl State {
         self.unfiled.push_back((id, until));
     }
 
-    fn is_current(&self, session: u64) -> bool {
-        self.session == session && (self.open.is_some() || self.seated.is_some())
-    }
-
     /// Takes the open session's queues and waiters for the caller to drop outside the lock.
     fn close(&mut self, why: Error) -> Option<Open> {
+        self.open.as_ref()?;
+        self.current.store(0, Ordering::Release);
         let mut open = self.open.take()?;
+        #[cfg(test)]
+        tests::run_at_the_close();
+        self.turned.clear();
         self.hand_back(open.unread.as_mut(), &mut open.retired);
         self.refused(&why);
         self.ended = Some(Arc::new(why));
