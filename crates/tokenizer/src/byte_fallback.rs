@@ -329,6 +329,67 @@ impl PieceTable {
         out
     }
 
+    /// Renders `ids` alongside per-byte `(start_tok, end_tok)` ownership ranges.
+    pub(crate) fn render_tracked(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+    ) -> (String, Vec<(u32, u32)>) {
+        let mut out = String::with_capacity(ids.len() * 4);
+        let mut owners = Vec::with_capacity(ids.len() * 4);
+        let mut run_bytes = Vec::new();
+        let mut run_owners = Vec::new();
+        for (tok_idx, &id) in ids.iter().enumerate() {
+            let own = (tok_idx as u32, (tok_idx + 1) as u32);
+            let entry = self.entry(id);
+            let flag = entry.flag();
+            if flag == BYTE {
+                run_bytes.push(entry.byte_value());
+                run_owners.push(own);
+            } else if (skip_special_tokens && flag >= SPECIAL_PLAIN)
+                || (!skip_special_tokens && flag == ABSENT)
+            {
+                continue;
+            } else if !skip_special_tokens && flag >= SPECIAL_PLAIN {
+                let text = self.text_of(entry);
+                if let Some(byte) = byte_token(text) {
+                    run_bytes.push(byte);
+                    run_owners.push(own);
+                } else {
+                    crate::tracked_decode::close_byte_run_into(
+                        &mut run_bytes,
+                        &mut run_owners,
+                        &mut out,
+                        &mut owners,
+                    );
+                    out.push_str(text);
+                    owners.extend(std::iter::repeat_n(own, text.len()));
+                }
+            } else {
+                crate::tracked_decode::close_byte_run_into(
+                    &mut run_bytes,
+                    &mut run_owners,
+                    &mut out,
+                    &mut owners,
+                );
+                let text = self.text_of(entry);
+                out.push_str(text);
+                owners.extend(std::iter::repeat_n(own, text.len()));
+            }
+        }
+        crate::tracked_decode::close_byte_run_into(
+            &mut run_bytes,
+            &mut run_owners,
+            &mut out,
+            &mut owners,
+        );
+        if self.strips_leading_space && out.starts_with(' ') {
+            out.remove(0);
+            owners.remove(0);
+        }
+        (out, owners)
+    }
+
     /// `run` is left empty and holds the bytes of a byte run until it closes.
     pub(crate) fn render_into(
         &self,
@@ -727,20 +788,27 @@ impl ByteFallbackStream {
         self.mismatches += u32::from(step.prefix_mismatch);
         let mut prior = 0;
         if step.appended {
-            let flush = crate::sequence::WindowFlush {
-                anchor: &w.saved_ids[..w.saved_prefix_index],
-                old_prefix: &w.saved_prefix,
-                flushed_tokens: &w.saved_ids[w.saved_prefix_index..],
-                emitted: &out[before..],
-                skip_special_tokens: skip,
-            };
-            let mut resolver =
-                crate::sequence::WindowOffsetResolver::new(self.tokenizer.as_ref(), &flush);
-            prior = resolver.offset(pending_before, false);
-            for (s, e) in marks.drain(..) {
-                let start = resolver.offset(s, false);
-                let end = resolver.offset(e, true).max(start);
-                resolved.push(start..end);
+            let emitted = &out[before..];
+            let single_char = emitted
+                .chars()
+                .next()
+                .is_some_and(|c| c.len_utf8() == emitted.len());
+            if !marks.is_empty() || !single_char {
+                let flush = crate::sequence::WindowFlush {
+                    ids: &w.saved_ids,
+                    prefix_index: w.saved_prefix_index,
+                    old_prefix: &w.saved_prefix,
+                    emitted,
+                    skip_special_tokens: skip,
+                };
+                prior = crate::sequence::resolve_window_marks(
+                    self.tokenizer.as_ref(),
+                    &flush,
+                    None,
+                    pending_before,
+                    marks,
+                    resolved,
+                );
             }
             w.clear_saved();
         } else if w.prefix_index == w.token_ids.len() {
@@ -801,25 +869,21 @@ impl ByteFallbackStream {
         }
         let text = step.into_text();
         if !marks.is_empty() {
-            let anchor = &w.saved_ids[..w.saved_prefix_index];
-            let pending = &w.saved_ids[w.saved_prefix_index..];
-            let trimmed = self
-                .tokenizer
-                .finish_trimmed_len(anchor, pending, !seeded, skip);
             let flush = crate::sequence::WindowFlush {
-                anchor,
+                ids: &w.saved_ids,
+                prefix_index: w.saved_prefix_index,
                 old_prefix: &w.saved_prefix,
-                flushed_tokens: &pending[..trimmed],
                 emitted: &text,
                 skip_special_tokens: skip,
             };
-            let mut resolver =
-                crate::sequence::WindowOffsetResolver::new(self.tokenizer.as_ref(), &flush);
-            for (s, e) in marks.drain(..) {
-                let start = resolver.offset(s, false);
-                let end = resolver.offset(e, true).max(start);
-                resolved.push(start..end);
-            }
+            crate::sequence::resolve_window_marks(
+                self.tokenizer.as_ref(),
+                &flush,
+                Some(!seeded),
+                0,
+                marks,
+                resolved,
+            );
         }
         w.clear_saved();
         let non_empty = !text.is_empty();

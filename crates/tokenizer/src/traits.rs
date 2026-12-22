@@ -842,45 +842,26 @@ pub trait Decoder: Send + Sync {
         self.incremental_decoder(skip_special_tokens)
     }
 
-    /// Raw byte value of a ByteFallback byte token (`<0xHH>`), returning `None` when skipped.
-    fn byte_fallback_byte(&self, _token_id: TokenIdType, _skip_special_tokens: bool) -> Option<u8> {
-        None
-    }
-
-    /// Whether `token_id` participates in a ByteFallback byte run (`<0xHH>` byte, skipped special
-    /// token, or absent vocabulary ID that does not break an open run).
-    fn is_byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
-        self.byte_fallback_byte(token_id, skip_special_tokens)
-            .is_some()
-    }
-
-    /// Length of `pending` retained after end-of-stream truncation of an incomplete trailing
-    /// character (matching `finish_decode` / `finish_unseeded_decode`).
-    fn finish_trimmed_len(
-        &self,
-        _anchor: &[TokenIdType],
-        pending: &[TokenIdType],
-        _unseeded: bool,
-        _skip_special_tokens: bool,
-    ) -> usize {
-        pending.len()
-    }
-
-    /// Decodes `ids` (whose first `prefix_index` tokens already emitted `prefix`) and returns only
-    /// the remainder after `prefix`, matching `decode_step_into`'s prefix-recovery rules.
-    fn window_remainder(
+    /// Returns one `(start_tok, end_tok)` half-open pending-token owner range per byte of
+    /// `emitted` (for `ids[prefix_index..]`), or `None` to fall back to prefix-diff resolution.
+    fn decode_window_owners(
         &self,
         ids: &[TokenIdType],
-        _prefix_index: usize,
+        prefix_index: usize,
         prefix: &str,
+        emitted: &str,
         skip_special_tokens: bool,
-    ) -> Result<String> {
-        let decoded = self.decode(ids, skip_special_tokens)?;
-        let mut split_at = prefix.len().min(decoded.len());
-        while !decoded.is_char_boundary(split_at) && split_at > 0 {
-            split_at -= 1;
-        }
-        Ok(decoded[split_at..].to_string())
+        finish: Option<bool>,
+    ) -> Option<Vec<(u32, u32)>> {
+        let _ = (
+            ids,
+            prefix_index,
+            prefix,
+            emitted,
+            skip_special_tokens,
+            finish,
+        );
+        None
     }
 }
 

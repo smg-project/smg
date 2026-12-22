@@ -357,35 +357,23 @@ impl Decoder for CachedTokenizer {
         self.inner.uses_byte_fallback()
     }
 
-    fn byte_fallback_byte(&self, token_id: TokenIdType, skip_special_tokens: bool) -> Option<u8> {
-        self.inner.byte_fallback_byte(token_id, skip_special_tokens)
-    }
-
-    fn is_byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
-        self.inner
-            .is_byte_fallback_piece(token_id, skip_special_tokens)
-    }
-
-    fn finish_trimmed_len(
-        &self,
-        anchor: &[TokenIdType],
-        pending: &[TokenIdType],
-        unseeded: bool,
-        skip_special_tokens: bool,
-    ) -> usize {
-        self.inner
-            .finish_trimmed_len(anchor, pending, unseeded, skip_special_tokens)
-    }
-
-    fn window_remainder(
+    fn decode_window_owners(
         &self,
         ids: &[TokenIdType],
         prefix_index: usize,
         prefix: &str,
+        emitted: &str,
         skip_special_tokens: bool,
-    ) -> Result<String> {
-        self.inner
-            .window_remainder(ids, prefix_index, prefix, skip_special_tokens)
+        finish: Option<bool>,
+    ) -> Option<Vec<(u32, u32)>> {
+        self.inner.decode_window_owners(
+            ids,
+            prefix_index,
+            prefix,
+            emitted,
+            skip_special_tokens,
+            finish,
+        )
     }
 
     fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {

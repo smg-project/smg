@@ -1418,32 +1418,23 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         fn uses_byte_fallback(&self) -> bool {
             self.inner.uses_byte_fallback()
         }
-        fn byte_fallback_byte(&self, token_id: u32, skip_special_tokens: bool) -> Option<u8> {
-            self.inner.byte_fallback_byte(token_id, skip_special_tokens)
-        }
-        fn is_byte_fallback_piece(&self, token_id: u32, skip_special_tokens: bool) -> bool {
-            self.inner
-                .is_byte_fallback_piece(token_id, skip_special_tokens)
-        }
-        fn finish_trimmed_len(
-            &self,
-            anchor: &[u32],
-            pending: &[u32],
-            unseeded: bool,
-            skip_special_tokens: bool,
-        ) -> usize {
-            self.inner
-                .finish_trimmed_len(anchor, pending, unseeded, skip_special_tokens)
-        }
-        fn window_remainder(
+        fn decode_window_owners(
             &self,
             ids: &[u32],
             prefix_index: usize,
             prefix: &str,
+            emitted: &str,
             skip_special_tokens: bool,
-        ) -> anyhow::Result<String> {
-            self.inner
-                .window_remainder(ids, prefix_index, prefix, skip_special_tokens)
+            finish: Option<bool>,
+        ) -> Option<Vec<(u32, u32)>> {
+            self.inner.decode_window_owners(
+                ids,
+                prefix_index,
+                prefix,
+                emitted,
+                skip_special_tokens,
+                finish,
+            )
         }
         fn decode_step_reporting(
             &self,
@@ -1799,10 +1790,56 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         },
         "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
     });
+    let strip_x_bf_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": bf_vocab},
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+                {"type": "Strip", "content": "x", "start": 0, "stop": 1}
+            ]
+        }
+    });
+    let repl_fffd_bf_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": bf_vocab},
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+                {"type": "Replace", "pattern": {"String": "\u{FFFD}"}, "content": "ok\u{FFFD}"}
+            ]
+        }
+    });
+    let del_bl_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {
+            "type": "BPE",
+            "vocab": {"\u{00C3}": 0, "\u{00A9}\u{00C3}\u{00B1}": 3},
+            "merges": []
+        },
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                {"type": "Fuse"},
+                {"type": "Replace", "pattern": {"String": "é"}, "content": ""}
+            ]
+        }
+    });
     for (def, eos_id, ids, expected) in [
         (&strip_bf_def, 196u32, vec![33u32, 196, 170, 260], "de"),
         (&seq_bl_def, 0, vec![0, 3], "h"),
         (&gap_bf_def, 70, vec![70, 71, 2, 72, 1], "x"),
+        (&strip_x_bf_def, 121, vec![121, 98], "a"),
+        (&repl_fffd_bf_def, 129, vec![129, 260], "de"),
+        (&del_bl_def, 0, vec![0, 3], "ñ"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let tok_path = dir.path().join("tokenizer.json");

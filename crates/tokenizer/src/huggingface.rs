@@ -4094,50 +4094,97 @@ impl Decoder for HuggingFaceTokenizer {
         (self.sequence_stream)(self, skip_special_tokens)
     }
 
-    fn byte_fallback_byte(&self, token_id: TokenIdType, skip_special_tokens: bool) -> Option<u8> {
-        if self.skipped_in_window(token_id, skip_special_tokens) {
-            None
-        } else {
-            self.byte_fallback_value(token_id)
-        }
-    }
-
-    fn is_byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
-        self.byte_fallback_value(token_id).is_some()
-            || self.skipped_in_window(token_id, skip_special_tokens)
-    }
-
-    fn finish_trimmed_len(
-        &self,
-        anchor: &[TokenIdType],
-        pending: &[TokenIdType],
-        unseeded: bool,
-        skip_special_tokens: bool,
-    ) -> usize {
-        if !self.has_byte_fallback {
-            return pending.len();
-        }
-        let through_stages = (unseeded && self.end_reads_through_stages)
-            .then(|| self.cut_tail_through_stages(pending, anchor, skip_special_tokens))
-            .flatten();
-        let cut = through_stages.unwrap_or_else(|| self.cut_tail(pending, skip_special_tokens));
-        pending.len().saturating_sub(cut)
-    }
-
-    fn window_remainder(
+    fn decode_window_owners(
         &self,
         ids: &[TokenIdType],
         prefix_index: usize,
         prefix: &str,
+        emitted: &str,
         skip_special_tokens: bool,
-    ) -> Result<String> {
-        let decoded = self.decode(ids, skip_special_tokens)?;
-        if let Some(rest) = decoded.strip_prefix(prefix) {
-            return Ok(rest.to_string());
+        finish: Option<bool>,
+    ) -> Option<Vec<(u32, u32)>> {
+        let held = prefix_index.min(ids.len());
+        let active_ids = match finish {
+            Some(unseeded) if self.has_byte_fallback => {
+                let pending = &ids[held..];
+                let through_stages = (unseeded && self.end_reads_through_stages)
+                    .then(|| {
+                        self.cut_tail_through_stages(pending, &ids[..held], skip_special_tokens)
+                    })
+                    .flatten();
+                let cut =
+                    through_stages.unwrap_or_else(|| self.cut_tail(pending, skip_special_tokens));
+                &ids[..ids.len() - cut]
+            }
+            _ => ids,
+        };
+        let seeded_prefix;
+        let prefix = if prefix.is_empty() && held > 0 {
+            seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
+            seeded_prefix.as_str()
+        } else {
+            prefix
+        };
+        let (full_text, full_owners) = if let Some(table) = &self.pieces {
+            table.render_tracked(active_ids, skip_special_tokens)
+        } else {
+            let added = self.core.tokenizer.get_added_vocabulary();
+            let mut pieces = Vec::with_capacity(active_ids.len());
+            for (tok_idx, &id) in active_ids.iter().enumerate() {
+                let Some(token) = self.core.pipeline().id_to_token(id) else {
+                    continue;
+                };
+                if skip_special_tokens && added.is_special_token(&token) {
+                    continue;
+                }
+                let idx = u32::try_from(tok_idx).ok()?;
+                pieces.push(crate::tracked_decode::TrackedPiece::new(
+                    token,
+                    (idx, idx + 1),
+                ));
+            }
+            crate::tracked_decode::decode_chain_tracked(
+                self.core.tokenizer.get_decoder(),
+                pieces,
+                finish.is_some(),
+            )?
+        };
+        let skip_bytes = if full_text.starts_with(prefix) {
+            prefix.len()
+        } else {
+            let run_start = self
+                .streamed_run_start(active_ids, held, skip_special_tokens, prefix)
+                .ok()?;
+            let (rest, _) = remainder_after_rewrite(&full_text, prefix, run_start);
+            full_text.len() - rest.len()
+        };
+        if &full_text[skip_bytes..] == emitted {
+            let base = u32::try_from(held).ok()?;
+            return Some(
+                full_owners[skip_bytes..]
+                    .iter()
+                    .map(|&(s, e)| (s.saturating_sub(base), e.saturating_sub(base)))
+                    .collect(),
+            );
         }
-        let run_start = self.streamed_run_start(ids, prefix_index, skip_special_tokens, prefix)?;
-        let (rest, _) = remainder_after_rewrite(&decoded, prefix, run_start);
-        Ok(rest)
+        if self.has_byte_fallback && emitted.len().is_multiple_of(3) {
+            let (chunks, _) = emitted.as_bytes().as_chunks::<3>();
+            if chunks.iter().all(|c| *c == [0xEF, 0xBF, 0xBD]) {
+                let mut owners = Vec::with_capacity(emitted.len());
+                for (offset, &id) in active_ids[held..].iter().enumerate() {
+                    if !self.skipped_in_window(id, skip_special_tokens)
+                        && self.byte_fallback_value(id).is_some()
+                    {
+                        let idx = u32::try_from(offset).ok()?;
+                        owners.extend(std::iter::repeat_n((idx, idx + 1), 3));
+                    }
+                }
+                if owners.len() == emitted.len() {
+                    return Some(owners);
+                }
+            }
+        }
+        None
     }
 
     fn finish_decode(

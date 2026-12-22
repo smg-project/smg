@@ -2291,5 +2291,158 @@ mod tests {
             dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
             vec![0..3]
         );
+
+        // 7. Trailing Strip("x", 0, 1): [121 ('x', EOS), 98 ('a')] -> "xa", stop 0..1.
+        let mut strip_x_vocab = serde_json::Map::new();
+        strip_x_vocab.insert("[UNK]".into(), serde_json::json!(0));
+        for byte in 0u32..=255 {
+            strip_x_vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 1));
+        }
+        strip_x_vocab.insert("\u{FFFD}".into(), serde_json::json!(257));
+        strip_x_vocab.insert("de".into(), serde_json::json!(260));
+        let strip_x_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": strip_x_vocab},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": "x", "start": 0, "stop": 1}
+                ]
+            }
+        });
+        let strip_x_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            strip_x_file.path(),
+            serde_json::to_vec(&strip_x_def).unwrap(),
+        )
+        .unwrap();
+        let strip_x_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(strip_x_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(strip_x_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [121u32, 98].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "xa");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..1]
+        );
+
+        // 8. Post-Fuse Replace("\u{FFFD}", "ok\u{FFFD}"): [129 (EOS), 260] -> "ok\u{FFFD}de", stop 0..5.
+        let repl_fffd_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": strip_x_vocab},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"String": "\u{FFFD}"}, "content": "ok\u{FFFD}"}
+                ]
+            }
+        });
+        let repl_fffd_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            repl_fffd_file.path(),
+            serde_json::to_vec(&repl_fffd_def).unwrap(),
+        )
+        .unwrap();
+        let repl_fffd_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(repl_fffd_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(repl_fffd_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [129u32, 260].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "ok\u{FFFD}de");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..5]
+        );
+
+        // 9. ByteLevel + Fuse + Replace("é", ""): [0 (EOS), 3] -> "ñ", stop 0..0.
+        let bl_del_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "BPE",
+                "vocab": {"\u{00C3}": 0, "\u{00A9}\u{00C3}\u{00B1}": 3},
+                "merges": []
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"String": "é"}, "content": ""}
+                ]
+            }
+        });
+        let bl_del_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bl_del_file.path(), serde_json::to_vec(&bl_del_def).unwrap()).unwrap();
+        let bl_del_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(bl_del_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(bl_del_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [0u32, 3].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "ñ");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..0]
+        );
+
+        // 10. Repeated [129, 257] x 4096 + [260] resolves in one linear pass without quadratic memory.
+        let linear_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": strip_x_vocab},
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+        });
+        let linear_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(linear_file.path(), serde_json::to_vec(&linear_def).unwrap()).unwrap();
+        let linear_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(linear_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(linear_tok.clone(), StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for _ in 0..4096 {
+            dec.process_token_into_tracking(129, &mut out, false, None)
+                .unwrap();
+            dec.process_token_into_tracking(257, &mut out, false, None)
+                .unwrap();
+        }
+        let (_, prior) = dec
+            .process_token_into_tracking(260, &mut out, false, None)
+            .unwrap();
+        assert_eq!(out.len(), 4096 * 6 + 2);
+        assert_eq!(prior, 4096 * 6);
+
+        // 11. Single-char CJK ByteFallback flush without marks returns prior == 0 on fast path.
+        let mut dec = StopSequenceDecoder::new(linear_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        let mut prior = 0;
+        for &id in &[0xE4u32 + 1, 0xB8 + 1, 0xAD + 1] {
+            let (_, p) = dec
+                .process_token_into_tracking(id, &mut out, false, None)
+                .unwrap();
+            prior = p;
+        }
+        assert_eq!(out, "中");
+        assert_eq!(prior, 0);
     }
 }

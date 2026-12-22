@@ -763,6 +763,35 @@ pub(crate) fn push_token_bytes(token: &str, out: &mut Vec<u8>) {
     }
 }
 
+/// Like [`push_token_bytes`], preserving each byte's token ownership range.
+pub(crate) fn push_token_bytes_with_owners(
+    token: &str,
+    token_owners: &[(u32, u32)],
+    out: &mut Vec<u8>,
+    out_owners: &mut Vec<(u32, u32)>,
+) {
+    let start = out.len();
+    for (byte_off, ch) in token.char_indices() {
+        let mapped = usize::try_from(u32::from(ch))
+            .ok()
+            .filter(|&code| code < ALPHABET_END)
+            .and_then(|code| CHAR_BYTES[code]);
+        match mapped {
+            Some(byte) => {
+                out.push(byte);
+                out_owners.push(token_owners[byte_off]);
+            }
+            None => {
+                out.truncate(start);
+                out_owners.truncate(start);
+                out.extend_from_slice(token.as_bytes());
+                out_owners.extend_from_slice(token_owners);
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum UnknownId {
     Drop,
