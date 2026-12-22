@@ -5239,15 +5239,105 @@ fn public_insert_preserves_generation_on_identical_ref_and_unversioned_entries_n
     assert_eq!(scores(&index, &[u]), vec![(w, 1)]);
     assert!(map.get_tracked(unv).is_some());
 
-    assert!(map.remove(unv).is_some());
+    let u_ref = map.remove(unv).expect("remove unv directly");
     assert_eq!(map.tracked_gen_count(), map.len());
+    map.insert(SequenceHash(0x8606), u_ref);
 
     let hy_ref = map.remove(hy).expect("remove hy directly");
     map.insert(unv, hy_ref);
     index.apply_cleared(w, &mut map);
     assert!(map.is_empty());
     assert!(!map.is_tracked());
-    assert_eq!(scores(&index, &[y]), vec![(w, 1)]);
+    assert_eq!(scores(&index, &[y]), vec![]);
+    assert_eq!(scores(&index, &[u]), vec![]);
+    assert_eq!(index.worker_block_count(w), 0);
+}
+
+#[test]
+fn remove_worker_clears_unversioned_entries_before_reusing_worker_id() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let v = index.intern_worker("v").expect("v");
+    let (mut mw, mut mv) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let x = content(132, 0);
+    let y = content(133, 0);
+    let z = content(134, 0);
+    let h1 = SequenceHash(0x8801);
+    let h2 = SequenceHash(0x8802);
+    let hy = SequenceHash(0x8803);
+    let hz = SequenceHash(0x8804);
+    let unv_live = SequenceHash(0x8805);
+    let unv_other = SequenceHash(0x8806);
+
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: h1,
+                content_hash: x,
+            }],
+            None,
+            &mut mw,
+        )
+        .expect("h1");
+    let slot = mw.get(h1).expect("h1 ref").run;
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: h2,
+                content_hash: x,
+            }],
+            None,
+            &mut mw,
+        )
+        .expect("h2");
+    assert!(mw.is_tracked());
+    index.apply_removed(w, &[h1], &mut mw);
+
+    index
+        .apply_stored(
+            v,
+            &[StoredBlock {
+                seq_hash: hz,
+                content_hash: z,
+            }],
+            None,
+            &mut mv,
+        )
+        .expect("v recycles slot");
+    let hz_ref = mv.get(hz).expect("hz ref");
+    assert_eq!(hz_ref.run, slot);
+
+    index
+        .apply_stored(
+            w,
+            &[StoredBlock {
+                seq_hash: hy,
+                content_hash: y,
+            }],
+            None,
+            &mut mw,
+        )
+        .expect("w stores y");
+    let hy_ref = mw.remove(hy).expect("remove hy directly");
+    mw.insert(unv_live, hy_ref);
+    mw.insert(unv_other, hz_ref);
+    assert_eq!(mw.get_tracked(unv_live), None);
+    assert_eq!(mw.get_tracked(unv_other), None);
+
+    index.remove_worker(w, mw);
+    assert_eq!(scores(&index, &[y]), vec![]);
+    assert_eq!(scores(&index, &[z]), vec![(v, 1)]);
+    assert_eq!(index.worker_block_count(w), 0);
+    assert_eq!(index.worker_block_count(v), 1);
+
+    let reused = index.intern_worker("w_reused").expect("reused");
+    assert_eq!(reused, w);
+    assert_eq!(scores(&index, &[y]), vec![]);
+    assert_eq!(scores(&index, &[z]), vec![(v, 1)]);
+    assert_eq!(index.worker_block_count(reused), 0);
 }
 
 #[test]

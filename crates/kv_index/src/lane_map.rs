@@ -5,7 +5,7 @@
 //! `(run, offset)` into `u32` (widening to `BlockRef` past compact bounds), linear probing,
 //! doubling at 3/4 load, backward-shift deletion, and prefetching in batches.
 
-use rustc_hash::FxHashMap;
+use std::collections::HashMap;
 
 use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
@@ -16,7 +16,7 @@ pub struct BlockRef {
     pub offset: u32,
 }
 
-/// A block location with an optional hop-0 generation check (`None` only on untracked maps).
+/// A block location with an optional hop-0 generation check (`None` when unchecked).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrackedRef {
     pub(crate) at: BlockRef,
@@ -67,6 +67,7 @@ impl Val for BlockRef {
 
 type Slots<'a, V> = (&'a mut [u64], &'a mut [V]);
 type State<'a> = (&'a mut Option<BlockRef>, &'a mut usize, u32, u64);
+type Gens = HashMap<SequenceHash, u32, keyed::KeyedHash>;
 
 #[cold]
 #[inline(never)]
@@ -96,8 +97,8 @@ pub struct ChainBlockMap {
     key_xor: u64,
     /// Per-key run generations, allocated lazily once a worker creates a twin. Every index write
     /// into a tracked map records a generation; keys lacking one (written via public `insert`)
-    /// are skipped by tracked lookups, removals, and worker drops rather than acting as wildcards.
-    gens: Option<Box<FxHashMap<SequenceHash, u32>>>,
+    /// are skipped by tracked lookups and removals, while worker drops visit them unchecked.
+    gens: Option<Box<Gens>>,
 }
 
 impl Default for ChainBlockMap {
@@ -224,14 +225,13 @@ impl ChainBlockMap {
     #[inline(never)]
     pub(crate) fn track_generations(&mut self, mut gen_of: impl FnMut(u32) -> u32) {
         debug_assert!(self.gens.is_none());
-        let gens: FxHashMap<SequenceHash, u32> =
-            self.iter().map(|(key, at)| (key, gen_of(at.run))).collect();
+        let gens: Gens = self.iter().map(|(key, at)| (key, gen_of(at.run))).collect();
         self.gens = Some(Box::new(gens));
     }
 
     #[cold]
     #[inline(never)]
-    fn clear_gen(gens: &mut FxHashMap<SequenceHash, u32>, key: SequenceHash) {
+    fn clear_gen(gens: &mut Gens, key: SequenceHash) {
         gens.remove(&key);
     }
 
@@ -289,7 +289,7 @@ impl ChainBlockMap {
     /// Insert or replace; the previous location when the key was present.
     ///
     /// On a tracked map, an identical `BlockRef` preserves the key's generation; changing it
-    /// clears the generation so the unversioned entry is skipped rather than unchecked at hop 0.
+    /// clears the generation so tracked lookups and removals skip it rather than checking nothing.
     #[inline]
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
         let old = self.insert_slot(key, at);
@@ -613,18 +613,13 @@ impl ChainBlockMap {
 
     pub(crate) fn tracked_places(&self) -> impl Iterator<Item = TrackedRef> + '_ {
         let gens = self.gens.as_deref();
-        self.iter().filter_map(move |(key, at)| match gens {
-            None => Some(TrackedRef::new(at, None)),
-            Some(g) => g
-                .get(&key)
-                .copied()
-                .map(|gen_id| TrackedRef::new(at, Some(gen_id))),
-        })
+        self.iter()
+            .map(move |(key, at)| TrackedRef::new(at, gens.and_then(|g| g.get(&key).copied())))
     }
 
     #[cfg(test)]
     pub(crate) fn tracked_gen_count(&self) -> usize {
-        self.gens.as_deref().map_or(0, FxHashMap::len)
+        self.gens.as_deref().map_or(0, HashMap::len)
     }
 }
 

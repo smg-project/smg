@@ -874,6 +874,15 @@ fn twins_replay_seed_49755_does_not_skip_stale_twin_prefix() {
 }
 
 #[test]
+fn twins_replay_seed_22180_keeps_restored_prefix_on_stale_twin_removal() {
+    let harness = run_twins_seed(22180, 500, "twins regression seed 22180");
+    assert!(
+        harness.production.stats().engine_conflicts > 0,
+        "twins regression seed 22180: the corpus produced no twin"
+    );
+}
+
+#[test]
 fn twins_never_panic_and_never_overstate_the_reference() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
     let seeds = env_or("KV_INDEX_WILD_SEEDS", 6);
@@ -886,4 +895,53 @@ fn twins_never_panic_and_never_overstate_the_reference() {
             "{label}: the corpus produced no twin"
         );
     }
+}
+
+/// Reduced from `KV_INDEX_EXACTNESS_SEED=424242`: `a` stores a block and a twin, removes the
+/// first hash, re-stores it after `b` stores another block, and removes the twin. The block
+/// stays under the first hash, so both indexers must score `a` as 1.
+#[test]
+fn a_twin_removed_after_its_block_was_stored_again_keeps_the_block() {
+    let production = ChainIndex::new();
+    let mut reference = ReferenceIndexer::new();
+    let a = production.intern_worker("http://a:8000").unwrap();
+    let b = production.intern_worker("http://b:8000").unwrap();
+    let (mut map_a, mut map_b) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let query = vec![content(1, 0)];
+    let block = blocks_of(&query);
+    let twin = [StoredBlock {
+        seq_hash: SequenceHash(block[0].seq_hash.0 ^ 0x7777_0000_0000_0001),
+        content_hash: block[0].content_hash,
+    }];
+    let other = blocks_of(&[content(2, 0)]);
+    production
+        .apply_stored(a, &block, None, &mut map_a)
+        .unwrap();
+    reference.apply_stored(a, &block, None).unwrap();
+    production.apply_stored(a, &twin, None, &mut map_a).unwrap();
+    reference.apply_stored(a, &twin, None).unwrap();
+    production.apply_removed(a, &[block[0].seq_hash], &mut map_a);
+    reference.apply_removed(a, &[block[0].seq_hash]);
+    production
+        .apply_stored(b, &other, None, &mut map_b)
+        .unwrap();
+    reference.apply_stored(b, &other, None).unwrap();
+    production
+        .apply_stored(a, &block, None, &mut map_a)
+        .unwrap();
+    reference.apply_stored(a, &block, None).unwrap();
+    production.apply_removed(a, &[twin[0].seq_hash], &mut map_a);
+    reference.apply_removed(a, &[twin[0].seq_hash]);
+
+    let produced: BTreeMap<u32, u32> = production
+        .find_matches(&query, false)
+        .scores
+        .into_iter()
+        .collect();
+    assert!(reference
+        .blocks()
+        .iter()
+        .any(|held| held.0 == a && held.2 == query[0]));
+    assert_eq!(produced.get(&a), Some(&1));
+    assert_eq!(produced, reference.find_matches(&query));
 }
