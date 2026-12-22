@@ -792,7 +792,8 @@ impl Drop for DropPayload {
 /// Test wrapper in six modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
 /// `routing_state`, `published_available` false), [`counting_url_reads`] (counts `url`),
 /// [`count_worker_reads`] (counts `routing_state`/`published_available`/`load`),
-/// [`counting_overload_reads`], [`without_overload_setter`], and [`panicking_reads`]/`_with`.
+/// [`counting_overload_reads`] (hides `runtime_state`; counts `is_overloaded`, answers `true`),
+/// [`without_overload_setter`] (`set_overloaded` answers `false`) and [`panicking_reads`]/`_with`.
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
