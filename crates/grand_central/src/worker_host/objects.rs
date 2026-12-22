@@ -361,7 +361,7 @@ pub struct Objects<G> {
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
     leaving: AtomicU32,
-    /// Even when quiescent, odd during a registry membership write (`put_beside`, `end`).
+    /// Even when quiescent, odd during a registry membership write (`reconcile`, `put_beside`, `end`).
     #[cfg(feature = "controller")]
     list_revision: AtomicU64,
     #[cfg(feature = "in-process")]
@@ -961,6 +961,8 @@ impl<G: Generation> Objects<G> {
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
         #[cfg(feature = "in-process")]
         let _outgoing = self.hold_outgoing();
+        #[cfg(feature = "controller")]
+        let _bump = ListBump::enter(&self.list_revision);
         let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
             let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
 
@@ -1161,6 +1163,8 @@ impl<G: Generation> Objects<G> {
     ) {
         #[cfg(feature = "in-process")]
         let _outgoing = self.hold_outgoing();
+        #[cfg(feature = "controller")]
+        let _bump = ListBump::enter(&self.list_revision);
         // The id first, then the entry, then the registry's write: its event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
@@ -1213,8 +1217,6 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
-        #[cfg(feature = "controller")]
-        let _bump = ListBump::enter(&self.list_revision);
         let standing = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
@@ -1303,20 +1305,25 @@ impl<G: Generation> Objects<G> {
 }
 
 #[cfg(feature = "controller")]
-struct ListBump<'a>(&'a AtomicU64);
+struct ListBump<'a>(Option<&'a AtomicU64>);
 
 #[cfg(feature = "controller")]
 impl<'a> ListBump<'a> {
     fn enter(rev: &'a AtomicU64) -> Self {
+        if rev.load(Acquire) & 1 != 0 {
+            return Self(None);
+        }
         rev.fetch_add(1, SeqCst);
-        Self(rev)
+        Self(Some(rev))
     }
 }
 
 #[cfg(feature = "controller")]
 impl Drop for ListBump<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Release);
+        if let Some(rev) = self.0 {
+            rev.fetch_add(1, Release);
+        }
     }
 }
 

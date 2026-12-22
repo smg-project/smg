@@ -2860,3 +2860,320 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
         .expect("one task")
         .expect("tell_engine stopped");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_loads_wildcard_decision_with_outgoing_worker_cannot_score_undelivered_snapshot() {
+    use smg_worker::UNKNOWN_MODEL_ID;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::view::WireModes,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+        store::{MembershipChange, Registrant, WorkerFacts},
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    let i_ref = Arc::clone(&inbox);
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&i_ref),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://out0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://out1:8000", Role::Single, 0, 1, 1);
+    let a_obj = objects.object_of(w0).expect("w0 A handle");
+    let w1_obj = objects.object_of(w1).expect("w1 handle");
+    let w0_obj_id = objects.object(w0).expect("w0 object id");
+    // High in-flight load on w0 ensures least-load picks w1 when no kept snapshot is read.
+    for _ in 0..10 {
+        a_obj.increment_load();
+    }
+
+    let old_world = store.snapshot();
+    let before_replace = objects.registry().global_generation();
+    assert!(
+        !before_replace.is_cut(),
+        "wildcard fleet must start uncut so the decision exercises the outgoing fallback"
+    );
+    let rev_before = objects.list_revision();
+    assert_eq!(rev_before & 1, 0, "quiescent list_revision must be even");
+
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let decide_wildcard = |world: &StoreSnapshot, req_id: u8| {
+        let req = Checked::new(frame_for(UNKNOWN_MODEL_ID, req_id, u64::from(req_id)))
+            .expect("checked wildcard frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let empty = Arc::new(LoadSnapshot::default());
+        let (decision, _) =
+            frame_decision::decide(&store, world, &objects, &taken, &mut frames, &empty, &own)
+                .expect("wildcard decision succeeds");
+        decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id
+    };
+
+    // Pause same-URL incarnation replacement right after `held.leave(w0)` on `self.unstage`.
+    let staged_guard = objects.lock_staged_for_test();
+    let r_store = Arc::clone(&store);
+    let r_objects = Arc::clone(&objects);
+    let replace = std::thread::spawn(move || {
+        r_objects.upsert(
+            &r_store,
+            WorkerFacts {
+                key: "http://out0:8000".to_owned(),
+                engine: "http://out0:8000".to_owned(),
+                incarnation: 2,
+                role: Role::Single,
+                wire_modes: WireModes::HTTP,
+                models: vec!["m".to_owned()],
+                dp_rank: 0,
+                dp_size: 1,
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+    });
+
+    let leave_deadline = Instant::now() + Duration::from_secs(5);
+    while objects.standing(&w0_obj_id).is_some() {
+        assert!(
+            Instant::now() < leave_deadline,
+            "replacement writer did not leave outgoing row in time"
+        );
+        std::thread::yield_now();
+    }
+    assert!(objects.row_standing_revision(&a_obj).is_none());
+    assert!(
+        Arc::ptr_eq(&objects.registry().global_generation(), &before_replace),
+        "registry fleet publication must still be paused on staged lock"
+    );
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://out0:8000".to_owned(),
+                load_report(t0, 0, 10.0, 0, None),
+            ),
+            (
+                "http://out1:8000".to_owned(),
+                load_report(t0, 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://out0:8000" => Some(Arc::clone(&a_obj)),
+            "http://out1:8000" => Some(Arc::clone(&w1_obj)),
+            _ => None,
+        },
+    );
+    tx.send_replace(s1);
+    let _ = tokio::time::timeout(Duration::from_millis(80), inbox.wait_for_len(1)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let picked = decide_wildcard(&old_world, 1);
+    assert_eq!(
+        objects.unstated(),
+        0,
+        "wildcard fleet cut must resolve the outgoing worker through outgoing fallback"
+    );
+    assert!(
+        !inbox.events.lock().iter().any(|ev| ev.worker == w0),
+        "keeper must not have received w0's report after held.leave"
+    );
+    assert_ne!(
+        picked, w0,
+        "wildcard decision holding old world with outgoing worker must not score untold load snapshot"
+    );
+    assert_ne!(
+        objects.list_revision() & 1,
+        0,
+        "list_revision must remain odd from held.leave through registry publication"
+    );
+
+    drop(staged_guard);
+    let w_new = match replace.join().expect("replace writer") {
+        Some(MembershipChange::Replaced { old, new }) => {
+            assert_eq!(old, w0);
+            new
+        }
+        other => panic!("expected replacement, got {other:?}"),
+    };
+    let rev_after = objects.list_revision();
+    assert_eq!(rev_after & 1, 0, "list_revision must return even after put");
+    assert!(rev_after > rev_before, "list_revision must advance");
+
+    let new_row = objects.read_row(w_new).expect("replacement row");
+    objects.connect_row(&store, w_new, new_row.revision);
+    let b_obj = objects.object_of(w_new).expect("replacement B handle");
+    let s2 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://out0:8000".to_owned(),
+                load_report(t0 + Duration::from_millis(10), 0, 10.0, 0, None),
+            ),
+            (
+                "http://out1:8000".to_owned(),
+                load_report(t0 + Duration::from_millis(10), 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://out0:8000" => Some(Arc::clone(&b_obj)),
+            "http://out1:8000" => Some(Arc::clone(&w1_obj)),
+            _ => None,
+        },
+    );
+    tx.send_replace(s2);
+    let deadline = TokioInstant::now() + Duration::from_secs(2);
+    loop {
+        let evs = tokio::time::timeout_at(deadline, inbox.wait_for_len(1))
+            .await
+            .expect("replacement B report delivered");
+        if evs.iter().any(|ev| ev.worker == w_new) {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let current_world = store.snapshot();
+    assert_eq!(
+        decide_wildcard(&current_world, 2),
+        w_new,
+        "wildcard decision after replacement reads B's delivered load report"
+    );
+
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped");
+}
+
+#[test]
+fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes() {
+    use std::sync::mpsc;
+
+    use crate::service::controller::decision_slots::tests::holder;
+
+    let leader_store = Arc::new(MemoryStore::new());
+    let leader = holder(&leader_store);
+    let w0 = register_worker(
+        &leader_store,
+        &leader,
+        "http://rec0:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+    let _w1 = register_worker(
+        &leader_store,
+        &leader,
+        "http://rec1:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+
+    let standby_store = Arc::new(MemoryStore::new());
+    let standby = holder(&standby_store);
+    assert!(standby.restore_from(&standby_store, leader.checkpoint(&leader_store)));
+
+    let w0_rev = leader.read_row(w0).expect("leader w0").revision;
+    assert!(leader.remove(&leader_store, w0, w0_rev).is_some());
+    let cut = leader.checkpoint(&leader_store);
+
+    let before = standby.registry().global_generation();
+    let w0_obj_id = standby.object(w0).expect("standby w0 object id");
+    let rev_before = standby.list_revision();
+    assert_eq!(rev_before & 1, 0);
+
+    let (ended_tx, ended_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let s_store = Arc::clone(&standby_store);
+    let s_objects = Arc::clone(&standby);
+    let restore = std::thread::spawn(move || {
+        let _hook = Objects::<Members>::on_after_end_for_test(move |id| {
+            if id == w0 {
+                let _ = ended_tx.send(());
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume after staged lock");
+            }
+        });
+        s_objects.restore_from(&s_store, cut)
+    });
+
+    ended_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reconcile ended w0");
+    let staged_guard = standby.lock_staged_for_test();
+    resume_tx.send(()).expect("resume reconcile past end(w0)");
+
+    // Give `end(w0)` time to return and block at `reconcile`'s trailing `enter_staged`.
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(standby.standing(&w0_obj_id).is_none());
+    assert!(
+        Arc::ptr_eq(&standby.registry().global_generation(), &before),
+        "batched reconcile must still defer fleet publication until MembershipBatch drops"
+    );
+    assert_ne!(
+        standby.list_revision() & 1,
+        0,
+        "list_revision must remain odd after end(w0) returns until batched fleet publication finishes"
+    );
+
+    drop(staged_guard);
+    assert!(restore.join().expect("restore thread"));
+    let rev_after = standby.list_revision();
+    assert_eq!(rev_after & 1, 0);
+    assert!(rev_after > rev_before);
+}

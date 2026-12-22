@@ -221,9 +221,9 @@ impl ToldLoads {
         worker: &Arc<dyn Worker>,
         newest: &LoadSnapshot,
         seen: Option<u64>,
-    ) -> bool {
+    ) -> Deliver {
         let Some(standing) = objects.row_standing_revision(worker) else {
-            return true;
+            return Deliver::Ok;
         };
         let (id, revision) = (standing.row, standing.revision);
         #[cfg(test)]
@@ -253,7 +253,11 @@ impl ToldLoads {
                 .tell_load((id, worker, newest), (samples, &mut self.cells), still_live);
         if !ok {
             self.delivered.remove(&place);
-            return !stale_gen;
+            return if stale_gen {
+                Deliver::StaleGen
+            } else {
+                Deliver::Retry
+            };
         }
         if !fresh.is_empty() {
             let entry = Delivered {
@@ -263,7 +267,7 @@ impl ToldLoads {
             };
             self.delivered.insert(place, entry);
         }
-        true
+        Deliver::Ok
     }
 
     /// Returns `false` when a concurrent worker-list write prevented keeping the snapshot and
@@ -313,16 +317,20 @@ impl ToldLoads {
                 {
                     let changed = changed.filter_map(|url| objects.registry().get_by_url(url));
                     for worker in pending.drain(..).chain(changed) {
-                        if !self.deliver_worker(ctx, &worker, newest, None) {
-                            return true;
+                        match self.deliver_worker(ctx, &worker, newest, None) {
+                            Deliver::Ok => {}
+                            Deliver::StaleGen => return true,
+                            Deliver::Retry => return false,
                         }
                     }
                 } else {
                     self.scan = self.scan.wrapping_add(1);
                     let stamp = self.scan;
                     for worker in objects.registry().get_all() {
-                        if !self.deliver_worker(ctx, &worker, newest, Some(stamp)) {
-                            return true;
+                        match self.deliver_worker(ctx, &worker, newest, Some(stamp)) {
+                            Deliver::Ok => {}
+                            Deliver::StaleGen => return true,
+                            Deliver::Retry => return false,
                         }
                     }
                     self.delivered.retain(|_, d| d.seen == stamp);
@@ -340,6 +348,13 @@ impl ToldLoads {
             false
         })
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Deliver {
+    Ok,
+    StaleGen,
+    Retry,
 }
 
 fn sample_at(w: &StoreSnapshot, min: usize, c: Option<(usize, Instant)>) -> u64 {
