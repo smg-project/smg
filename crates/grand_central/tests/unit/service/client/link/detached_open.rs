@@ -1,74 +1,9 @@
-use std::{
-    any::Any,
-    panic::{catch_unwind, panic_any, AssertUnwindSafe},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    task::Wake,
-};
+use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 use super::*;
-
-struct PanicWaker {
-    msg: &'static str,
-    ran: AtomicBool,
-}
-
-impl Wake for PanicWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.ran.store(true, Ordering::SeqCst);
-        panic_any(self.msg);
-    }
-}
-
-fn panic_waker(msg: &'static str) -> (Arc<PanicWaker>, Waker) {
-    let state = Arc::new(PanicWaker {
-        msg,
-        ran: AtomicBool::new(false),
-    });
-    let waker = Waker::from(Arc::clone(&state));
-    (state, waker)
-}
-
-struct HookWaker<F: Fn() + Send + Sync> {
-    ran: AtomicBool,
-    f: F,
-}
-
-impl<F: Fn() + Send + Sync + 'static> Wake for HookWaker<F> {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.ran.store(true, Ordering::SeqCst);
-        (self.f)();
-    }
-}
-
-fn hook_waker<F: Fn() + Send + Sync + 'static>(f: F) -> (Arc<HookWaker<F>>, Waker) {
-    let state = Arc::new(HookWaker {
-        ran: AtomicBool::new(false),
-        f,
-    });
-    let waker = Waker::from(Arc::clone(&state));
-    (state, waker)
-}
-
-fn panic_str(payload: &(dyn Any + Send)) -> Option<&str> {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-}
 
 fn poll_dyn<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
@@ -205,7 +140,7 @@ async fn seat_redial_over_open_contains_pending_and_stop_panics_and_unseats_new_
     let (new_stop_waker, new_stop_raw) = panic_waker("new seated stop panic");
     let link_for_hook = link.clone();
     let new_stop_slot = Arc::clone(&new_stop_wait);
-    let (old_ask_waker, old_ask_raw) = hook_waker(move || {
+    let (old_ask_waker, old_ask_raw) = fn_waker(move || {
         // `Shared::seat` already installed the new session's `stopped` watch before dropping
         // `before`, so `session_end()` observes the newly seated session.
         let mut stopped = link_for_hook.session_end();

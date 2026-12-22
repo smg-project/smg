@@ -1097,6 +1097,7 @@ impl Open {
         }
     }
 
+    /// [`Self::drop_contained`] without the resume: the caller resumes the panic left in `first`.
     pub(super) fn drop_into(self, first: &mut Option<Box<dyn Any + Send>>) {
         let Self {
             stub,
