@@ -650,6 +650,59 @@ fn kept_f32_fused_avx2_calls() -> usize {
     KEPT_F32_FUSED_AVX2_CALLS.get()
 }
 
+const KEPT_F32_PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 4;
+const KEPT_F32_ROW_BYTES: usize = PATCH_SIZE * 4;
+
+#[inline(always)]
+fn kept_f32_strip_stride(strip: &[u8], cols: usize) -> Option<usize> {
+    let row_bytes_in = cols.checked_mul(PATCH_SIZE * 3).filter(|&n| n > 0)?;
+    let strip_bytes = row_bytes_in.checked_mul(PATCH_SIZE)?;
+    (strip.len() == strip_bytes).then_some(row_bytes_in)
+}
+
+#[inline(always)]
+fn kept_f32_patch_planes<'a>(
+    runs: &mut std::slice::ChunksExactMut<'a, u8>,
+) -> Option<[&'a mut [[u8; KEPT_F32_ROW_BYTES]; PATCH_SIZE]; 3]> {
+    let run = runs.next()?;
+    let [p_r, p_g, p_b] = run.get_mut(..3 * KEPT_F32_PLANE_BYTES).and_then(|r| {
+        r.as_chunks_mut::<KEPT_F32_PLANE_BYTES>()
+            .0
+            .first_chunk_mut::<3>()
+    })?;
+    let r = p_r
+        .as_chunks_mut::<KEPT_F32_ROW_BYTES>()
+        .0
+        .first_chunk_mut::<PATCH_SIZE>()?;
+    let g = p_g
+        .as_chunks_mut::<KEPT_F32_ROW_BYTES>()
+        .0
+        .first_chunk_mut::<PATCH_SIZE>()?;
+    let b = p_b
+        .as_chunks_mut::<KEPT_F32_ROW_BYTES>()
+        .0
+        .first_chunk_mut::<PATCH_SIZE>()?;
+    Some([r, g, b])
+}
+
+#[inline]
+fn write_kept_f32_strip(
+    strip: &[u8],
+    cols: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        avx2::write_kept_f32_strip(strip, cols, mean, std, runs)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        write_kept_f32_strip_scalar(strip, cols, mean, std, runs)
+    }
+}
+
 fn write_kept_f32_strip_scalar(
     strip: &[u8],
     cols: usize,
@@ -657,38 +710,39 @@ fn write_kept_f32_strip_scalar(
     std: [f32; 3],
     runs: &mut std::slice::ChunksExactMut<'_, u8>,
 ) -> bool {
-    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 4;
-    const ROW_BYTES: usize = PATCH_SIZE * 4;
-    let row_bytes_in = cols * PATCH_SIZE * 3;
-    let Some(strip_rows) = strip.get(..PATCH_SIZE * row_bytes_in) else {
+    let Some(row_bytes_in) = kept_f32_strip_stride(strip, cols) else {
         return false;
     };
     for j in 0..cols {
-        let Some(run) = runs.next() else {
+        let Some([r_rows, g_rows, b_rows]) = kept_f32_patch_planes(runs) else {
             return false;
         };
-        let Some([p_r, p_g, p_b]) = run
-            .get_mut(..3 * PLANE_BYTES)
-            .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
-        else {
-            return false;
-        };
-        let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
-        let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
-        let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
         let col_byte = j * PATCH_SIZE * 3;
-        for (dy, row_in) in strip_rows.chunks_exact(row_bytes_in).enumerate() {
-            let Some(chunk) = row_in[col_byte..].first_chunk::<48>() else {
+        for (dy, row_in) in strip
+            .chunks_exact(row_bytes_in)
+            .take(PATCH_SIZE)
+            .enumerate()
+        {
+            let Some(chunk) = row_in.get(col_byte..).and_then(|s| s.first_chunk::<48>()) else {
                 return false;
             };
-            let pixels = chunk.as_chunks::<3>().0;
+            let Some(px16) = chunk.as_chunks::<3>().0.first_chunk::<PATCH_SIZE>() else {
+                return false;
+            };
             for (c, dst_row) in [&mut r_rows[dy], &mut g_rows[dy], &mut b_rows[dy]]
                 .into_iter()
                 .enumerate()
             {
                 let (m, s) = (mean[c], std[c]);
-                for (out, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
-                    *out = ((f32::from(px[c]) / 255.0 - m) / s).to_le_bytes();
+                let Some(dst_cells) = dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .first_chunk_mut::<PATCH_SIZE>()
+                else {
+                    return false;
+                };
+                for i in 0..PATCH_SIZE {
+                    dst_cells[i] = ((f32::from(px16[i][c]) / 255.0 - m) / s).to_le_bytes();
                 }
             }
         }
@@ -706,21 +760,31 @@ fn write_kept_f32_patches(
 ) -> Result<(), TransformError> {
     #[cfg(test)]
     KEPT_F32_ENTRIES.set(KEPT_F32_ENTRIES.get() + 1);
-    debug_assert_eq!(width, cols * PATCH_SIZE);
-    debug_assert_eq!(height % PATCH_SIZE, 0);
+    if width == 0 || width != cols.saturating_mul(PATCH_SIZE) || !height.is_multiple_of(PATCH_SIZE)
+    {
+        return Err(TransformError::ShapeError(format!(
+            "kept Nemotron-H Omni grid {width}x{height} disagrees with {cols} patch columns"
+        )));
+    }
+    let Some(strip_bytes) = width.checked_mul(PATCH_SIZE * 3) else {
+        return Err(TransformError::ShapeError(format!(
+            "kept Nemotron-H Omni strip width {width} overflows"
+        )));
+    };
     torch_bicubic_source(raw, width, height)?;
     let mean = CLIP_MEAN.map(|m| m as f32);
     let std = CLIP_STD.map(|s| s as f32);
-    for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
-        #[cfg(target_arch = "x86_64")]
-        let ok = avx2::write_kept_f32_strip(strip, cols, mean, std, runs);
-        #[cfg(not(target_arch = "x86_64"))]
-        let ok = write_kept_f32_strip_scalar(strip, cols, mean, std, runs);
-        if !ok {
+    let mut off: usize = 0;
+    while let Some(end) = off.checked_add(strip_bytes) {
+        let Some(strip) = raw.get(off..end) else {
+            break;
+        };
+        if !write_kept_f32_strip(strip, cols, mean, std, runs) {
             return Err(TransformError::ShapeError(format!(
                 "more Nemotron-H Omni patch values than the {planned_values} planned"
             )));
         }
+        off = end;
     }
     Ok(())
 }
@@ -1062,6 +1126,8 @@ mod avx2 {
         )
     }
 
+    /// Keeps exact `(v / 255.0 - mean) / std` divisions because reciprocal and FMA forms change
+    /// `f32` bits on CLIP normalization; `float16` stays on `write_kept_half_patches` (bandwidth-bound).
     #[target_feature(enable = "avx2")]
     fn write_kept_f32_strip_avx2(
         strip: &[u8],
@@ -1072,48 +1138,51 @@ mod avx2 {
     ) -> bool {
         #[cfg(test)]
         super::KEPT_F32_FUSED_AVX2_CALLS.set(super::KEPT_F32_FUSED_AVX2_CALLS.get() + 1);
-        const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 4;
-        const ROW_BYTES: usize = PATCH_SIZE * 4;
-        let row_bytes_in = cols * PATCH_SIZE * 3;
-        let Some(strip_rows) = strip.get(..PATCH_SIZE * row_bytes_in) else {
+        let Some(row_bytes_in) = super::kept_f32_strip_stride(strip, cols) else {
             return false;
         };
-        let inv_scale = _mm256_set1_ps(255.0);
-        let vmean = mean.map(|m| _mm256_set1_ps(m));
-        let vstd = std.map(|s| _mm256_set1_ps(s));
+        let byte_max = _mm256_set1_ps(255.0);
+        let vmean = [
+            _mm256_set1_ps(mean[0]),
+            _mm256_set1_ps(mean[1]),
+            _mm256_set1_ps(mean[2]),
+        ];
+        let vstd = [
+            _mm256_set1_ps(std[0]),
+            _mm256_set1_ps(std[1]),
+            _mm256_set1_ps(std[2]),
+        ];
         for j in 0..cols {
-            let Some(run) = runs.next() else {
+            let Some([r_rows, g_rows, b_rows]) = super::kept_f32_patch_planes(runs) else {
                 return false;
             };
-            let Some([p_r, p_g, p_b]) = run
-                .get_mut(..3 * PLANE_BYTES)
-                .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
-            else {
-                return false;
-            };
-            let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
-            let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
-            let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
             let col_byte = j * PATCH_SIZE * 3;
-            for (dy, row_in) in strip_rows.chunks_exact(row_bytes_in).enumerate() {
-                let Some(chunk) = row_in[col_byte..].first_chunk::<48>() else {
+            for (dy, row_in) in strip
+                .chunks_exact(row_bytes_in)
+                .take(PATCH_SIZE)
+                .enumerate()
+            {
+                let Some(chunk) = row_in.get(col_byte..).and_then(|s| s.first_chunk::<48>()) else {
                     return false;
                 };
-                let chans = deinterleave16(*chunk);
-                for (c, (chan, dst_row)) in chans
-                    .into_iter()
-                    .zip([&mut r_rows[dy], &mut g_rows[dy], &mut b_rows[dy]])
-                    .enumerate()
+                let [r, g, b] = deinterleave16(*chunk);
+                for (c, (chan, dst_row)) in [
+                    (r, &mut r_rows[dy]),
+                    (g, &mut g_rows[dy]),
+                    (b, &mut b_rows[dy]),
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     let raw: __m128i = bytemuck::must_cast(chan);
                     let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw));
                     let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(raw)));
                     let n0 = _mm256_div_ps(
-                        _mm256_sub_ps(_mm256_div_ps(lo, inv_scale), vmean[c]),
+                        _mm256_sub_ps(_mm256_div_ps(lo, byte_max), vmean[c]),
                         vstd[c],
                     );
                     let n1 = _mm256_div_ps(
-                        _mm256_sub_ps(_mm256_div_ps(hi, inv_scale), vmean[c]),
+                        _mm256_sub_ps(_mm256_div_ps(hi, byte_max), vmean[c]),
                         vstd[c],
                     );
                     let (d0, d1) = dst_row.split_at_mut(32);
