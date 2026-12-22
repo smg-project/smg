@@ -44,7 +44,6 @@ use crate::{
     bed,
     expect::strip_route,
     files,
-    invariants::rate_limit::flag_value,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
     script::{open::LAST_EVENTS, CHAT},
     suite,
@@ -779,11 +778,10 @@ impl Cell {
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
                 Step::Health(health) => known(&health.worker).with_context(at)?,
                 Step::Fault(fault) => {
-                    let real = self.workers.iter().any(|w| {
-                        w.name == fault.worker
-                            && flag_value(&w.args, "--engine") == Some("realistic")
-                    });
-                    fault.check(&known, real).with_context(at)?;
+                    let worker = self.workers.iter().find(|w| w.name == fault.worker);
+                    let real = worker.is_some_and(Worker::is_realistic);
+                    let role = worker.map_or(Role::Single, Worker::role);
+                    fault.check(&known, real, role).with_context(at)?;
                 }
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {

@@ -100,7 +100,7 @@ fn a_health_step_names_a_running_worker_of_either_wire() {
 fn fault_step_validates_fields_and_builds_query() {
     let ok = |yaml: &str| -> FaultStep {
         let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
-        step.check(&|_| Ok(()), true).unwrap();
+        step.check(&|_| Ok(()), true, Role::Single).unwrap();
         step
     };
     assert_eq!(
@@ -121,22 +121,63 @@ fn fault_step_validates_fields_and_builds_query() {
     );
     assert_eq!(ok("{ worker: a, status: 0 }").query(), "status=0");
 
-    let bad = |yaml: &str, realistic: bool, want: &str| {
+    let bad = |yaml: &str, realistic: bool, role: Role, want: &str| {
         let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
-        let err = format!("{:#}", step.check(&|_| Ok(()), realistic).unwrap_err());
+        let err = format!(
+            "{:#}",
+            step.check(&|_| Ok(()), realistic, role).unwrap_err()
+        );
         assert!(err.contains(want), "{yaml}: {err}");
     };
-    bad("{ worker: a, status: 503 }", false, "--engine realistic");
-    bad("{ worker: a, status: 200 }", true, "400..=599");
-    bad("{ worker: a, status: 503, count: 0 }", true, "at least 1");
-    bad("{ worker: a, finish: abort }", true, "must be `error`");
+    bad(
+        "{ worker: a, status: 503 }",
+        false,
+        Role::Single,
+        "--engine realistic",
+    );
+    bad(
+        "{ worker: a, status: 200 }",
+        true,
+        Role::Single,
+        "400..=599",
+    );
+    bad(
+        "{ worker: a, status: 503, count: 0 }",
+        true,
+        Role::Single,
+        "at least 1",
+    );
+    bad(
+        "{ worker: a, finish: abort }",
+        true,
+        Role::Single,
+        "must be `error`",
+    );
     bad(
         "{ worker: a, after_tokens: 2 }",
         true,
+        Role::Single,
         "needs `status` or `finish`",
     );
-    bad("{ worker: a }", true, "sets no action");
-    bad("{ worker: a, status: 0, count: 1 }", true, "clear takes no");
+    bad(
+        "{ worker: a, status: 503, after_tokens: 2 }",
+        true,
+        Role::Encode,
+        "cannot be positive on `encode` workers",
+    );
+    bad(
+        "{ worker: a, finish: error, after_tokens: 1 }",
+        true,
+        Role::Prefill,
+        "cannot be positive on `prefill` workers",
+    );
+    bad("{ worker: a }", true, Role::Single, "sets no action");
+    bad(
+        "{ worker: a, status: 0, count: 1 }",
+        true,
+        Role::Single,
+        "clear takes no",
+    );
 }
 
 #[test]
@@ -147,7 +188,10 @@ fn fault_step_rejects_zero_stall_and_non_explicit_clears() {
         ("{ worker: a, status: 0, stall_ms: 0 }", "clear takes no"),
     ] {
         let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
-        let err = format!("{:#}", step.check(&|_| Ok(()), true).unwrap_err());
+        let err = format!(
+            "{:#}",
+            step.check(&|_| Ok(()), true, Role::Single).unwrap_err()
+        );
         assert!(err.contains(want), "{yaml}: {err}");
     }
     for yaml in [
@@ -155,6 +199,6 @@ fn fault_step_rejects_zero_stall_and_non_explicit_clears() {
         "{ worker: a, status: 503, stall_ms: 0 }",
     ] {
         let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
-        step.check(&|_| Ok(()), true).unwrap();
+        step.check(&|_| Ok(()), true, Role::Single).unwrap();
     }
 }

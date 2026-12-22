@@ -4913,3 +4913,96 @@ expect: [{ answers: { of: one, status: 200 } }]
 ";
     parse(ok_vllm).unwrap();
 }
+
+#[test]
+fn fault_load_check_rejects_flag_value_shaped_engine_arg() {
+    let cell_with = |args: &str| {
+        format!(
+            "shows: Fault CLI check.\n\
+             workers: [{{ name: a, args: [{args}] }}]\n\
+             script:\n\
+               - fault: {{ worker: a, status: 503, count: 1 }}\n\
+               - send: {{ as: one }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        )
+    };
+    for args in [
+        "--model, --engine=realistic",
+        "--engine=realistic",
+        "--model, --engine, realistic",
+    ] {
+        let got = refusal(&cell_with(args));
+        assert!(
+            got.contains("`fault` requires `--engine realistic`"),
+            "{args}: {got}"
+        );
+    }
+}
+
+#[test]
+fn fault_load_check_accepts_realistic_after_flag_named_model() {
+    let text = "\
+shows: Fault CLI check with flag-shaped model name.
+workers: [{ name: a, args: [--model, --engine, --engine, realistic] }]
+script:
+  - fault: { worker: a, status: 503, count: 1 }
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    parse(text).unwrap();
+}
+
+#[test]
+fn fault_after_tokens_rejected_on_encode_and_prefill_workers() {
+    let epd = |fault: &str| {
+        format!(
+            "shows: EPD fault validation.\n\
+             workers:\n\
+               - {{ name: enc, wire: grpc, role: encode, args: [--engine, realistic] }}\n\
+               - {{ name: pre, wire: grpc, role: prefill, args: [--engine, realistic] }}\n\
+               - {{ name: dec, wire: grpc, role: decode, args: [--engine, realistic] }}\n\
+             script:\n\
+               - fault: {fault}\n\
+               - send: {{ as: one }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        )
+    };
+    for (fault, role) in [
+        ("{ worker: enc, status: 503, after_tokens: 2 }", "encode"),
+        ("{ worker: enc, finish: error, after_tokens: 1 }", "encode"),
+        ("{ worker: pre, status: 503, after_tokens: 2 }", "prefill"),
+        ("{ worker: pre, finish: error, after_tokens: 1 }", "prefill"),
+    ] {
+        let got = refusal(&epd(fault));
+        assert!(
+            got.contains("`fault.after_tokens`") && got.contains(role),
+            "{fault}: {got}"
+        );
+    }
+    for fault in [
+        "{ worker: enc, status: 503, count: 1 }",
+        "{ worker: enc, status: 503, after_tokens: 0 }",
+        "{ worker: pre, status: 503, count: 1 }",
+        "{ worker: pre, status: 503, after_tokens: 0 }",
+        "{ worker: dec, status: 500, after_tokens: 2, count: 1 }",
+        "{ worker: dec, finish: error, after_tokens: 2 }",
+    ] {
+        parse(&epd(fault)).unwrap_or_else(|e| panic!("{fault}: {e:#}"));
+    }
+
+    let pd = "\
+shows: PD prefill fault validation.
+workers:
+  - { name: pre, role: prefill, args: [--engine, realistic] }
+  - { name: dec, role: decode, args: [--engine, realistic] }
+script:
+  - fault: { worker: pre, status: 503, after_tokens: 2 }
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let got = refusal(pd);
+    assert!(
+        got.contains("`fault.after_tokens`") && got.contains("prefill"),
+        "{got}"
+    );
+}

@@ -5,7 +5,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound};
+use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound, Role};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
@@ -622,7 +622,12 @@ pub struct FaultStep {
 }
 
 impl FaultStep {
-    pub(crate) fn check(&self, known: &impl Fn(&str) -> Result<()>, realistic: bool) -> Result<()> {
+    pub(crate) fn check(
+        &self,
+        known: &impl Fn(&str) -> Result<()>,
+        realistic: bool,
+        role: Role,
+    ) -> Result<()> {
         known(&self.worker)?;
         let (st, stall, fin) = (
             self.status.unwrap_or(0),
@@ -642,6 +647,12 @@ impl FaultStep {
         );
         let ok_after = self.after_tokens.is_none() || st != 0 || fin.is_some();
         ensure!(ok_after, "`fault.after_tokens` needs `status` or `finish`");
+        ensure!(
+            !(self.after_tokens.is_some_and(|n| n > 0)
+                && matches!(role, Role::Encode | Role::Prefill)),
+            "`fault.after_tokens` cannot be positive on `{}` workers",
+            role.as_str()
+        );
         let any = self.status.is_some() || stall > 0 || fin.is_some();
         ensure!(any, "`fault` sets no action");
         let ok_clr = !clr
