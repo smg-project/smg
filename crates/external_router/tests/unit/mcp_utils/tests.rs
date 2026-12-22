@@ -1438,6 +1438,13 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
+            label: "prod https:/presseu:presses3cr3t@host/pre-sse".to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
             label: "triple-slash-sse".to_string(),
             url: Some("https:///tripleslashuser:tripleslashs3cr3t@host/sse".to_string()),
             authorization: None,
@@ -1529,6 +1536,8 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "nesteduser",
             "p{nested}w",
             "nestedtok",
+            "presseu",
+            "presses3cr3t",
             "filter",
             "tripleslashuser",
             "tripleslashs3cr3t",
@@ -1607,6 +1616,7 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "server 'https://***@host/sse':",
             "server 'https://***@host/brace-sse':",
             "server 'https://***@host/nested-sse':",
+            "server 'prod https://***@host/pre-sse':",
         ] {
             if !lines.iter().any(|line| {
                 line.contains("Failed to connect MCP server http://127.0.0.1:1/sse:")
@@ -1786,6 +1796,55 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "`https://host/mcp?x=`&api_key=btsecret`".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://token@tools.example:8443, prod".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "(https://token@tools.example:8443), prod".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "prod https:/preuser:pres3cr3t@host/pre".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "[prod] https://wrapuser:p{wrap}w@host/wrap".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "(https:/parenuser:parens3cr3t@host:8443)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/pair1:p1s3cr3t@h1/a,https:/pair2:p2s3cr3t@h2/b".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
@@ -1815,6 +1874,17 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "anns3cr3t",
             "annbraceuser",
             "ann{brace}s3cr3t",
+            "btsecret",
+            "preuser",
+            "pres3cr3t",
+            "wrapuser",
+            "p{wrap}w",
+            "parenuser",
+            "parens3cr3t",
+            "pair1",
+            "p1s3cr3t",
+            "pair2",
+            "p2s3cr3t",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1834,6 +1904,13 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "Ignoring MCP tool 'https://***@tools.example:8443 (prod)': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'https://***@host/sse (prod)': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'https://***@host/brace (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '`https://host/mcp`': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@tools.example:8443, prod': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '(https://***@tools.example:8443), prod': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'prod https://***@host/pre': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '[prod] https://***@host/wrap': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '(https://***@host:8443)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@h1/a,https://***@h2/b': no server_url and no connected MCP server of that name",
         ] {
             if !lines.iter().any(|line| line.contains(expected)) {
                 return Err(format!("missing expected warning '{expected}' in {lines:?}"));
@@ -1841,6 +1918,64 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn annotated_url_label_preserves_host_with_trailing_punctuation() {
+    for (raw, expected) in [
+        (
+            "https://token@tools.example:8443, prod",
+            "https://***@tools.example:8443, prod",
+        ),
+        (
+            "(https://token@tools.example:8443), prod",
+            "(https://***@tools.example:8443), prod",
+        ),
+        (
+            "(see https://token@tools.example:8443)",
+            "(see https://***@tools.example:8443)",
+        ),
+        (
+            "https://token@tools.example:8443; prod",
+            "https://***@tools.example:8443; prod",
+        ),
+    ] {
+        assert_eq!(redact_label(raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn prefixed_and_wrapped_url_labels_are_redacted() {
+    for (raw, expected) in [
+        (
+            "prod https:/preuser:pres3cr3t@host/pre",
+            "prod https://***@host/pre",
+        ),
+        (
+            "[prod] https://wrapuser:p{wrap}w@host/wrap",
+            "[prod] https://***@host/wrap",
+        ),
+        (
+            "(https:/parenuser:parens3cr3t@host:8443)",
+            "(https://***@host:8443)",
+        ),
+        (
+            "https:/pair1:p1s3cr3t@h1/a,https:/pair2:p2s3cr3t@h2/b",
+            "https://***@h1/a,https://***@h2/b",
+        ),
+        (
+            "`https://host/mcp?x=`&api_key=btsecret`",
+            "`https://host/mcp`",
+        ),
+        (
+            "`https:/btuser:bts3cr3t@host/mcp?x=`&api_key=btsecret`",
+            "`https://***@host/mcp`",
+        ),
+        ("  team  ", "  team  "),
+        ("team:prod@v2", "team:prod@v2"),
+    ] {
+        assert_eq!(redact_label(raw), expected, "{raw}");
+    }
 }
 
 #[tokio::test]

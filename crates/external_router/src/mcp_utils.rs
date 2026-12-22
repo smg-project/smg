@@ -18,7 +18,9 @@ use crate::{
         self, apply_hosted_tool_overrides, extract_hosted_tool_overrides, FormatRegistry,
         ResponseFormat,
     },
-    worker::{backslash_hides_userinfo, redact_urls_in_text, redacted_url},
+    worker::{
+        backslash_hides_userinfo, redact_http_urls_in_text, redact_urls_in_text, redacted_url,
+    },
 };
 
 /// Default maximum tool loop iterations (safety limit).
@@ -163,19 +165,8 @@ pub async fn connect_mcp_servers(
 fn redact_label(label: &str) -> Cow<'_, str> {
     let redacted = redact_urls_in_text(label);
     let trimmed = redacted.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control());
-    let head_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    let (head, tail) = trimmed.split_at(head_len);
-    let bytes = head.as_bytes();
-    let is_http = bytes
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"http:"))
-        || bytes
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"https:"));
-    if is_http {
-        if let Cow::Owned(masked) = redacted_url(head) {
-            return Cow::Owned(masked + tail);
-        }
+    if let Cow::Owned(masked) = redact_http_urls_in_text(trimmed) {
+        return Cow::Owned(masked);
     }
     redacted
 }

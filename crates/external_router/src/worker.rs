@@ -166,11 +166,13 @@ pub(crate) fn redacted_url(url: &str) -> Cow<'_, str> {
     Cow::Owned(masked)
 }
 
+fn is_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"+-.".contains(&b)
+}
+
 fn scheme_start_before(bytes: &[u8], limit: usize, sep: usize) -> Option<usize> {
     let mut start = sep;
-    while start > limit
-        && (bytes[start - 1].is_ascii_alphanumeric() || b"+-.".contains(&bytes[start - 1]))
-    {
+    while start > limit && is_scheme_byte(bytes[start - 1]) {
         start -= 1;
     }
     while start < sep && !bytes[start].is_ascii_alphabetic() {
@@ -179,25 +181,86 @@ fn scheme_start_before(bytes: &[u8], limit: usize, sep: usize) -> Option<usize> 
     (start < sep).then_some(start)
 }
 
-fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
+fn starts_with_scheme(bytes: &[u8]) -> bool {
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let len = bytes.iter().take_while(|&&b| is_scheme_byte(b)).count();
+    bytes[len..].starts_with(b"://")
+}
+
+fn http_scheme_len(bytes: &[u8]) -> Option<usize> {
+    [&b"https:"[..], b"http:"].into_iter().find_map(|scheme| {
+        bytes
+            .get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+            .then_some(scheme.len())
+    })
+}
+
+fn is_closing_backtick(text: &str, at: usize, allow_bare_http: bool) -> bool {
+    let rest = &text[at + 1..];
+    let after_punct = rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\'']);
+    let had_punct = after_punct.len() != rest.len();
+    let Some(next) = after_punct.chars().next() else {
+        return true;
+    };
+    if next.is_whitespace() || next.is_control() || matches!(next, '"' | '<' | '>') {
+        return true;
+    }
+    let after_open = after_punct
+        .strip_prefix(['(', '[', '{'])
+        .unwrap_or(after_punct);
+    let after_open = after_open.strip_prefix(['`', '\'']).unwrap_or(after_open);
+    if !(had_punct || after_open.len() != after_punct.len()) {
+        return false;
+    }
+    let next_bytes = after_open.as_bytes();
+    starts_with_scheme(next_bytes) || (allow_bare_http && http_scheme_len(next_bytes).is_some())
+}
+
+fn url_span_end(
+    text: &str,
+    scheme_start: usize,
+    after_prefix: usize,
+    allow_bare_http: bool,
+) -> usize {
     let bytes = text.as_bytes();
     let prev = scheme_start.checked_sub(1).map(|i| bytes[i]);
     let (mut end, mut in_query) = (text.len(), false);
-    for (offset, ch) in text[after_sep..].char_indices() {
-        let at = after_sep + offset;
+    for (offset, ch) in text[after_prefix..].char_indices() {
+        let at = after_prefix + offset;
         in_query |= matches!(ch, '?' | '#');
         let hard_end = ch.is_whitespace()
             || ch.is_control()
             || matches!(ch, '"' | '<' | '>')
-            || (ch == '`' && (!in_query || prev == Some(b'`')))
-            || (!in_query && matches!(ch, '{' | '}'));
+            || (ch == '`'
+                && if prev == Some(b'`') {
+                    is_closing_backtick(text, at, allow_bare_http)
+                } else {
+                    !allow_bare_http && !in_query
+                })
+            || (!allow_bare_http && !in_query && matches!(ch, '{' | '}'));
         if hard_end {
             end = at;
             break;
         }
-        if !in_query && bytes[at..].starts_with(b"://") {
-            if let Some(next) = scheme_start_before(bytes, after_sep, at) {
-                end = next;
+        if !in_query {
+            if bytes[at..].starts_with(b"://") {
+                if let Some(next) = scheme_start_before(bytes, after_prefix, at) {
+                    end = next;
+                    break;
+                }
+            }
+            if allow_bare_http
+                && at > after_prefix
+                && matches!(
+                    bytes[at - 1],
+                    b',' | b';' | b'`' | b'(' | b'[' | b'{' | b'\''
+                )
+                && http_scheme_len(&bytes[at..]).is_some()
+            {
+                end = at;
                 break;
             }
         }
@@ -207,10 +270,10 @@ fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
         return end;
     }
 
-    while end > after_sep && matches!(bytes[end - 1], b',' | b'.' | b';' | b':') {
+    while end > after_prefix && matches!(bytes[end - 1], b',' | b'.' | b';' | b':') {
         end -= 1;
     }
-    if end > after_sep {
+    if end > after_prefix {
         let last = bytes[end - 1];
         let drop_close = match prev {
             Some(b'(') => last == b')',
@@ -237,21 +300,31 @@ fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
     end
 }
 
-/// Mask userinfo and drop query/fragment from every `<scheme>://` URL embedded in `text`,
-/// borrowing `text` when nothing changes.
-pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
+fn next_url_prefix(text: &str, mut pos: usize, allow_bare_http: bool) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
+    if allow_bare_http {
+        return (pos..bytes.len()).find_map(|at| {
+            (at == 0 || !is_scheme_byte(bytes[at - 1]))
+                .then(|| http_scheme_len(&bytes[at..]).map(|len| (at, at + len)))
+                .flatten()
+        });
+    }
+    while let Some(rel) = text[pos..].find("://") {
+        let sep = pos + rel;
+        if let Some(start) = scheme_start_before(bytes, pos, sep) {
+            return Some((start, sep + 3));
+        }
+        pos = sep + 3;
+    }
+    None
+}
+
+fn redact_text_urls(text: &str, allow_bare_http: bool) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let (mut copied, mut search) = (0, 0);
 
-    while let Some(rel) = text[search..].find("://") {
-        let sep = search + rel;
-        let Some(scheme_start) = scheme_start_before(bytes, search, sep) else {
-            search = sep + 3;
-            continue;
-        };
-
-        let url_end = url_span_end(text, scheme_start, sep + 3);
+    while let Some((scheme_start, after_prefix)) = next_url_prefix(text, search, allow_bare_http) {
+        let url_end = url_span_end(text, scheme_start, after_prefix, allow_bare_http);
         if let Cow::Owned(masked) = redacted_url(&text[scheme_start..url_end]) {
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
             buf.push_str(&text[copied..scheme_start]);
@@ -265,6 +338,16 @@ pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
         buf.push_str(&text[copied..]);
         Cow::Owned(buf)
     })
+}
+
+/// Mask userinfo and drop query/fragment from every `<scheme>://` URL embedded in `text`,
+/// borrowing `text` when nothing changes.
+pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
+    redact_text_urls(text, false)
+}
+
+pub(crate) fn redact_http_urls_in_text(text: &str) -> Cow<'_, str> {
+    redact_text_urls(text, true)
 }
 
 #[cfg(test)]
