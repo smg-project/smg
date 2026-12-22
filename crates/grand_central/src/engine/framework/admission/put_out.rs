@@ -335,6 +335,7 @@ impl Listed {
         Part {
             tokens: (word >> 32) as u32,
             uncached: word as u32,
+            output: 0,
         }
     }
 
@@ -805,7 +806,10 @@ impl LoadLimits {
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
             let over = word & over_bit(at, level) != 0;
             let sized = asked.filter(|_| rule.pool == pool);
-            if !rule.reads_sends() || !over && sized.is_none() {
+            if !rule.reads_sends() {
+                return sized.is_none_or(|p| rule.room_for(level, stated, (p.tokens, p.output)));
+            }
+            if !over && sized.is_none() {
                 return true;
             }
             let (whole, cap) = stated.read();
@@ -866,6 +870,14 @@ impl LoadLimits {
             let back_credit = credit * self.report_weight(held, added);
             let back = self.is_back(marks, held, added, back_credit);
             let takes = sized.is_none_or(|part| {
+                let req = rule.request_terms.load_of(part.tokens, part.output);
+                if req > 0.0 {
+                    let (load, bound, _) = self.own_sides(marks.0, held, added);
+                    let scaled = load + req * self.report_weight(held, added);
+                    if super::reaches(scaled, bound, back_credit) {
+                        return false;
+                    }
+                }
                 let part = rule.added(self.counted(pool, part));
                 if fits(part, cap, 0.0) {
                     fits(held.0 + added + part, marks.0, credit)
@@ -916,7 +928,11 @@ impl LoadLimits {
         } else {
             0
         };
-        let part = Listed::packed(Part { tokens, uncached });
+        let part = Listed::packed(Part {
+            tokens,
+            uncached,
+            output: 0,
+        });
         listed.parts.store(part, Relaxed);
         listed.sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);

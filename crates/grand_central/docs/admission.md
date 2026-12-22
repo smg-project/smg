@@ -326,8 +326,8 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 - On a decode pool's load limit a request's part is one request and its whole prompt: the context that a decode worker holds.
   A decode's send counts whole under the credit's rule.
 
-- No load limit reads output tokens.
-  Nobody knows an answer's length at a decision, and the request's own bound, `request.max_output_tokens`, would hold a pool idle.
+- A send counts no output tokens: nobody knows an answer's length at a decision.
+  A load limit may still name `request.max_output_tokens` to test whether a worker has room for the request's own bound.
 
 - Output is counted at a request's end, where a limit reads it.
 
@@ -370,8 +370,12 @@ The scheduler uses only those that count sends.
 ### The values and the pool
 
 - **Which values.**
-  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` (on `single` and `prefill`) and a declared `signal.<name>`.
+  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` (on `single` and `prefill`), a declared `signal.<name>`, `request.prompt_tokens` and `request.max_output_tokens` (paired with at least one worker metric or signal limit).
   There is no second vocabulary.
+
+- **Request values.**
+  `request.prompt_tokens` and `request.max_output_tokens` are judged per request against each worker's published remaining room without latching its standing overload mark, never count as persistent sends, are omitted from the load-limit gauges, and enter `first-fit` and `best-fit` queue fit and ranking.
+  A request with no `max_tokens` counts zero output tokens.
 
 - **Which pool.**
   A pool is the workers of one side of a plan, for one model.
@@ -439,7 +443,7 @@ The scheduler uses only those that count sends.
 
 - **The running window as a limit.**
   `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
-  A positive reported window applies at any age.
+  A complete report's positive window applies at any age.
   Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies.
 
 - **A worker that states no window is counted and not bound.**
@@ -451,7 +455,7 @@ The scheduler uses only those that count sends.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
-  A worker that is registered at a controller with `max_running` and no such label states no window until its first report, and again while it holds none.
+  A worker that is registered at a controller with `max_running` and no such label states no window until its first complete report, and again while it holds none.
   Write the window as a label to bind the worker from its registration on.
 
 - **A label states one number for the whole worker.**
@@ -462,9 +466,11 @@ The scheduler uses only those that count sends.
   A label above 65,535 reads as 65,535.
   A label of zero, or one that is no number, states no window.
 
-- **A report of some ranks states their sum.**
-  A report that lists some of a worker's ranks alone states the windows and the running requests of those ranks.
-  The worker is held to them until a report lists every rank.
+- **A partial report keeps the last complete window.**
+  A partial, excluded-rank, or mixed-window report still states those ranks' running requests.
+  Its window stays the last complete window, else the registration label.
+  A complete all-zero report or restart clears it.
+  A report that lists a worker's old and new rank IDs together, while its ranks are renumbered, states a window for itself alone: later partial reports keep the window from before.
 
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
@@ -571,7 +577,7 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A request adds to a load limit what its send adds to the load limit's `sent.` metrics or `candidate.in_flight`: one request, and its prompt's tokens.
   [A request's size](#a-requests-size) proposes a metric on which both are the prompt left to prefill.
 
-- **An arrival checks capacity without testing the request's size.**
+- **Without a `request.` metric, an arrival checks capacity without testing the request's size.**
   A held request keeps its size.
   Until the ticket starves, `first-fit` and `best-fit` check it against one worker's remaining capacity in each pool ([the order inside a band](#the-order-inside-a-band)).
 
@@ -2559,7 +2565,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, with its rows lent to the profile's stages as they are.
     A request that is not held pays nothing new.
 
-49. A decode pool's load limit sizes a request at its whole prompt, and no load limit reads output tokens.
+49. A decode pool's load limit sizes a request at its whole prompt, and without a `request.` metric, no load limit reads output tokens.
     Recommended: yes.
     Output is counted at a request's end, by a limit.
 

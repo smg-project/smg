@@ -26,6 +26,7 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         worker: (WorkerId(id), 0, 1),
         report_at: AtomicU64::new(0),
         load_panicked: AtomicBool::new(false),
+        room_lock: None,
     })
 }
 

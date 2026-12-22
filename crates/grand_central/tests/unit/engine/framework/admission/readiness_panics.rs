@@ -1162,10 +1162,12 @@ async fn mid_read_withdrawal_does_not_let_sized_ticket_book_when_no_worker_fits(
     let two_tokens = Part {
         tokens: 2,
         uncached: 0,
+        output: 0,
     };
     let one_token = Part {
         tokens: 1,
         uncached: 0,
+        output: 0,
     };
 
     for queue_order in [QueueOrder::FirstFit, QueueOrder::BestFit] {
@@ -1668,6 +1670,7 @@ async fn withdrawal_does_not_recount_completed_sends_on_independent_send_limit()
             Part {
                 tokens: 4,
                 uncached: 0,
+                output: 0,
             },
         );
         tally.send_ended(0, (id_a, 0), &lease4, Side::Single, 0);
@@ -1688,6 +1691,7 @@ async fn withdrawal_does_not_recount_completed_sends_on_independent_send_limit()
                     Part {
                         tokens: 6,
                         uncached: 0,
+                        output: 0,
                     },
                     FIRST,
                     &target,
