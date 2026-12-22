@@ -2153,22 +2153,31 @@ fn deepseek_v41_direct_and_fallback_agree_on_all_continuation_and_merge_shapes()
                             direct_b.generation_prompt, fb_b.generation_prompt,
                             "{tag}: generation_prompt"
                         );
-                        let want_cont = cont
-                            && marks::without_marks(std::slice::from_ref(final_msg))[0]
+                        let ends_with_assistant =
+                            marks::without_marks(std::slice::from_ref(final_msg))[0]
                                 .get("role")
                                 .and_then(Value::as_str)
                                 == Some("assistant");
+                        let want_cont = cont && ends_with_assistant;
                         assert_eq!(
                             direct_b.continued_final_message, want_cont,
                             "{tag}: want_cont"
                         );
-                        if want_cont {
-                            assert!(
-                                !direct_b.text.ends_with("<｜end▁of▁sentence｜>"),
-                                "{tag}: continued assistant must omit EOS"
+                        let direct_text = direct_b.text.clone();
+                        let direct_ids = ids_of(&v41, direct_b);
+                        let eos_id = v41.token_to_id("<｜end▁of▁sentence｜>").expect("eos id");
+                        if ends_with_assistant {
+                            assert_eq!(
+                                direct_text.ends_with("<｜end▁of▁sentence｜>"),
+                                !cont,
+                                "{tag}: normalized assistant ending must keep trailing EOS iff cont is false"
+                            );
+                            assert_eq!(
+                                direct_ids.last().copied() == Some(eos_id),
+                                !cont,
+                                "{tag}: trailing EOS token id must match !cont"
                             );
                         }
-                        let direct_ids = ids_of(&v41, direct_b);
                         assert_eq!(direct_ids, ids_of(&v41, fb_b), "{tag}: borrowed ids");
                         assert_eq!(
                             direct_ids,
