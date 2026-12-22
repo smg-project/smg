@@ -1344,3 +1344,192 @@ fn warm_rings_builds_no_wire_index_on_staged_fleet() {
         (0, 0, 0)
     );
 }
+
+#[test]
+fn paused_relabel_and_replace_publication_builds_zero_wire_indexes() {
+    use std::{collections::BTreeMap, thread};
+
+    use crate::store::{MembershipChange, WorkerPatch};
+
+    let store = MemoryStore::new();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let upsert = |name: &str, model: &str, reach: Reach, incarnation: u64| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation,
+            role: Role::Single,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            wire_modes: reach.wires,
+            reachable_from: reach.from,
+            ..WorkerFacts::default()
+        };
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("the store takes the write")
+    };
+    upsert("a-http", MODEL, any(HTTP), 1);
+    upsert("b-http", "model-b", any(HTTP), 1);
+    upsert("a-grpc", MODEL, any(GRPC), 1);
+    upsert("b-grpc", "model-b", any(GRPC), 1);
+    upsert("local-http", MODEL, local(ASKER, HTTP), 1);
+    upsert("local-grpc", "model-b", local(ASKER, GRPC), 1);
+
+    let target_url = "http://a-http:8000";
+    let row = objects.read_row_under(target_url).expect("target row");
+    let object_id = objects.object(row.id).expect("target object id");
+    let old_rev = row.revision;
+    let before_relabel = objects.registry().global_generation();
+    assert!(!before_relabel.is_cut(), "uncarried fleet starts uncut");
+    let expected_total = before_relabel.members().len();
+    let mut buffers = GatewayPlaces::default();
+
+    let assert_paused_zero_builds =
+        |paused_fleet: &Arc<Members>, buffers: &mut GatewayPlaces, label: &str| {
+            let unstated_before = objects.unstated();
+            let _ = ListReach::take_wire_index_builds();
+            let _ = Members::take_staged_reach_misses();
+            let first_gen = objects
+                .ready_generation(Arc::clone(paused_fleet), || {
+                    Some(objects.registry().global_generation())
+                })
+                .expect("paused fleet generation for unfiltered ask");
+            assert!(Arc::ptr_eq(&first_gen, paused_fleet));
+            let first_lent = objects.lent(&first_gen, Role::Single);
+            let first_reach = objects.reach(&first_gen, Role::Single);
+            assert_eq!(
+                Answer::from(buffers.taken(first_reach, plain(ASKER), std::iter::empty())),
+                held(None, &[], &[])
+            );
+            let unfiltered_builds = ListReach::take_wire_index_builds();
+
+            let second_gen = objects
+                .ready_generation(Arc::clone(paused_fleet), || {
+                    Some(objects.registry().global_generation())
+                })
+                .expect("paused fleet generation for HTTP ask");
+            assert!(Arc::ptr_eq(&second_gen, paused_fleet));
+            let second_lent = objects.lent(&second_gen, Role::Single);
+            let second_reach = objects.reach(&second_gen, Role::Single);
+            let expected_http: Vec<u32> = (0_u32..)
+                .zip(second_lent.workers.iter())
+                .filter(|(_, w)| w.url().contains("-http"))
+                .map(|(p, _)| p)
+                .collect();
+            assert_eq!(
+                Answer::from(buffers.taken(second_reach, stating(ASKER, HTTP), std::iter::empty())),
+                held(Some(&expected_http), &[], &[])
+            );
+            let filtered_builds = ListReach::take_wire_index_builds();
+            assert_eq!(
+                (
+                    unfiltered_builds,
+                    filtered_builds,
+                    Members::take_staged_reach_misses(),
+                    objects.unstated() - unstated_before,
+                    first_lent.workers.len(),
+                    second_reach.takes_calls(),
+                ),
+                (0, 0, 0, 0, expected_total, 0),
+                "{label}: paused publication must keep staged reach and build zero wire indexes"
+            );
+            assert!(first_lent.workers.iter().any(|w| w.url() == target_url));
+        };
+
+    // Pause relabel publication between held.replace and registry.register_or_replace.
+    thread::scope(|scope| {
+        let staged_guard = objects.lock_staged_for_test();
+        let writer = scope.spawn(|| {
+            let patch = WorkerPatch {
+                labels: Some(BTreeMap::from([("tier".to_owned(), "canary".to_owned())])),
+                ..WorkerPatch::default()
+            };
+            objects.patch(&store, row.id, patch, old_rev)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !objects
+            .standing(&object_id)
+            .is_some_and(|standing| standing.revision > old_rev)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "relabel writer did not replace held row in time"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            Arc::ptr_eq(&objects.registry().global_generation(), &before_relabel),
+            "registry publication must still be paused on staged lock"
+        );
+
+        assert_paused_zero_builds(&before_relabel, &mut buffers, "relabel");
+
+        drop(staged_guard);
+        assert_eq!(
+            writer.join().expect("relabel writer"),
+            Some(MembershipChange::Relabelled { id: row.id })
+        );
+    });
+
+    let after_relabel = objects.registry().global_generation();
+    assert!(!Arc::ptr_eq(&after_relabel, &before_relabel));
+    assert!(
+        !after_relabel.is_cut(),
+        "newly published relabeled fleet starts uncut"
+    );
+
+    // Pause incarnation replacement between held.leave and registry.register_or_replace.
+    thread::scope(|scope| {
+        let staged_guard = objects.lock_staged_for_test();
+        let writer = scope.spawn(|| upsert("a-http", MODEL, any(HTTP), 2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while objects.standing(&object_id).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "replace writer did not drop outgoing held row in time"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            Arc::ptr_eq(&objects.registry().global_generation(), &after_relabel),
+            "registry publication must still be paused on staged lock"
+        );
+
+        assert_paused_zero_builds(&after_relabel, &mut buffers, "replace");
+
+        drop(staged_guard);
+        assert!(matches!(
+            writer.join().expect("replace writer"),
+            MembershipChange::Replaced { old, .. } if old == row.id
+        ));
+    });
+
+    let after_replace = objects.registry().global_generation();
+    assert!(!Arc::ptr_eq(&after_replace, &after_relabel));
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    let final_gen = objects
+        .ready_generation(Arc::clone(&after_replace), || {
+            Some(objects.registry().global_generation())
+        })
+        .expect("published fleet generation");
+    let final_reach = objects.reach(&final_gen, Role::Single);
+    assert_eq!(
+        Answer::from(buffers.taken(final_reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    assert!(matches!(
+        buffers.taken(final_reach, stating(ASKER, HTTP), std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            final_reach.takes_calls()
+        ),
+        (0, 0, 0)
+    );
+}

@@ -48,6 +48,8 @@ pub struct Members {
 struct ByRole {
     cut: Arc<Cut>,
     cells: [ListCell; 4],
+    #[cfg(feature = "controller")]
+    staged: bool,
 }
 
 impl Members {
@@ -380,6 +382,8 @@ enum PendingSource {
 pub(super) struct PendingCut {
     source: PendingSource,
     missed: u64,
+    #[cfg(debug_assertions)]
+    members: usize,
 }
 
 #[cfg(feature = "controller")]
@@ -420,6 +424,11 @@ impl Members {
     /// `cut` with an empty cell a role. A role's cell carries the role's summary where the
     /// cut left no member of the role out: the summary is then of the list's own workers.
     fn with_cells(&self, cut: Arc<Cut>) -> ByRole {
+        #[cfg(feature = "controller")]
+        let staged = self.staged_reach.as_ref().map_or_else(
+            || cut.reach.iter().all(ListReach::is_staged),
+            |pre| Arc::ptr_eq(pre, &cut.reach),
+        );
         let cells = std::array::from_fn(|at| {
             let whole = |summary: &&Arc<PoolRoutingSummary>| summary.len() == cut.workers[at].len();
             let summary = self.summaries[at].as_ref().filter(whole).cloned();
@@ -430,7 +439,17 @@ impl Members {
             };
             ListCell::with_members(summary, decode_members)
         });
-        ByRole { cut, cells }
+        ByRole {
+            cut,
+            cells,
+            #[cfg(feature = "controller")]
+            staged,
+        }
+    }
+
+    #[cfg(all(feature = "controller", debug_assertions))]
+    fn members_addr(&self) -> usize {
+        Arc::as_ptr(&self.members).cast::<()>().addr()
     }
 
     #[cfg(feature = "controller")]
@@ -482,19 +501,9 @@ impl Members {
     }
 
     #[cfg(feature = "controller")]
-    fn has_staged_reach(&self, by_role: &ByRole) -> bool {
-        self.staged_reach.as_ref().map_or_else(
-            || by_role.cut.reach.iter().all(ListReach::is_staged),
-            |pre| Arc::ptr_eq(pre, &by_role.cut.reach),
-        )
-    }
-
-    #[cfg(feature = "controller")]
     #[inline]
     pub(super) fn is_staged_cut(&self) -> bool {
-        self.by_role
-            .get()
-            .is_some_and(|by_role| self.has_staged_reach(by_role))
+        self.by_role.get().is_some_and(|by_role| by_role.staged)
     }
 
     #[cfg(feature = "controller")]
@@ -504,7 +513,7 @@ impl Members {
         on_commit: impl FnOnce(u64),
     ) -> StagedCut {
         let staged_status = |by_role: &ByRole| {
-            if self.has_staged_reach(by_role) {
+            if by_role.staged {
                 StagedCut::Ready
             } else {
                 StagedCut::Miss(None)
@@ -519,7 +528,7 @@ impl Members {
         let Some(staged) = self.staged_reach.as_ref() else {
             return StagedCut::Miss(None);
         };
-        let installed = {
+        let (built, missed, by_role) = {
             let _init = self.cut_init.lock();
             if let Some(by_role) = self.by_role.get() {
                 return staged_status(by_role);
@@ -539,6 +548,8 @@ impl Members {
                 return StagedCut::Miss(Some(PendingCut {
                     source: PendingSource::Stated(stated),
                     missed,
+                    #[cfg(debug_assertions)]
+                    members: self.members_addr(),
                 }));
             }
             let parts = self.cut_parts(&stated);
@@ -546,39 +557,54 @@ impl Members {
                 return StagedCut::Miss(Some(PendingCut {
                     source: PendingSource::Parts(Box::new(parts)),
                     missed,
+                    #[cfg(debug_assertions)]
+                    members: self.members_addr(),
                 }));
             }
-            let cut = parts.into_cut(|_| Arc::clone(staged));
-            (self.by_role.set(self.with_cells(cut)).is_ok(), missed)
+            let mut built = false;
+            let by_role = self.by_role.get_or_init(|| {
+                built = true;
+                self.with_cells(parts.into_cut(|_| Arc::clone(staged)))
+            });
+            (built, missed, by_role)
         };
-        debug_assert!(installed.0, "cut_init serializes by_role initialization");
-        if installed.0 {
-            on_commit(installed.1);
+        debug_assert!(built, "cut_init serializes by_role initialization");
+        if built {
+            on_commit(missed);
             return StagedCut::Ready;
         }
-        self.by_role
-            .get()
-            .map_or(StagedCut::Miss(None), staged_status)
+        staged_status(by_role)
     }
 
+    /// Only for a `PendingCut` this generation's own `try_cut_staged` returned: one from another
+    /// generation would lend workers this one does not hold.
     #[cfg(feature = "controller")]
     pub(super) fn commit_fallback_cut(&self, pending: PendingCut, on_commit: impl FnOnce(u64)) {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            pending.members,
+            self.members_addr(),
+            "PendingCut must match the generation that built it"
+        );
         if self.by_role.get().is_some() {
             return;
         }
-        let installed = {
+        let mut built = false;
+        {
             let _init = self.cut_init.lock();
             if self.by_role.get().is_some() {
                 return;
             }
-            let parts = match pending.source {
-                PendingSource::Stated(stated) => self.cut_parts(&stated),
-                PendingSource::Parts(parts) => *parts,
-            };
-            let cut = parts.into_cut(|reach| self.lazy_reach(reach));
-            self.by_role.set(self.with_cells(cut)).is_ok()
-        };
-        if installed {
+            let _ = self.by_role.get_or_init(|| {
+                built = true;
+                let parts = match pending.source {
+                    PendingSource::Stated(stated) => self.cut_parts(&stated),
+                    PendingSource::Parts(parts) => *parts,
+                };
+                self.with_cells(parts.into_cut(|reach| self.lazy_reach(reach)))
+            });
+        }
+        if built {
             on_commit(pending.missed);
         }
     }

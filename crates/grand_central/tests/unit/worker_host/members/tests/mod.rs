@@ -1203,9 +1203,9 @@ fn same_generation_staging_mismatch_fallback_looks_up_fleet_once() {
     let stale_fleet = replica.objects.registry().global_generation();
     assert!(!stale_fleet.is_cut(), "uncarried fleet starts uncut");
 
-    // Replacing SINGLE_1 drops the old worker's by_object entry, mirroring the window between
-    // held.replace and registry publication when reload still returns the same uncut generation.
-    replica.write(SINGLE_1, Role::Single, true);
+    // Removing SINGLE_1 publishes a new fleet before dropping its by_object entry, leaving
+    // stale_fleet uncut so a reload returning stale_fleet exercises the single-lookup fallback.
+    replica.remove(SINGLE_1);
     let current_fleet = replica.objects.registry().global_generation();
     assert!(!Arc::ptr_eq(&stale_fleet, &current_fleet));
 
@@ -1249,8 +1249,9 @@ fn same_generation_staging_mismatch_fallback_looks_up_fleet_once() {
         .expect("recovered staged generation");
     assert!(Arc::ptr_eq(&recovered, &current_fleet));
     assert!(recovered.is_staged_cut());
+    assert!(recovered.again().is_staged_cut());
     let current_lent = replica.objects.lent(&recovered, Role::Single);
-    assert_eq!(current_lent.workers.len(), 2);
+    assert_eq!(current_lent.workers.len(), 1);
     assert_eq!(take_fixed_facts_calls(), 1);
     assert_eq!(Members::take_staged_reach_misses(), 0);
 }
@@ -1482,6 +1483,7 @@ fn same_count_reach_mismatch_retains_cut_parts_for_fallback() {
     assert_eq!(Members::take_staged_reach_misses(), 1);
     assert!(fleet.is_cut());
     assert!(!fleet.is_staged_cut());
+    assert!(!fleet.again().is_staged_cut());
     let no_lookup = |_: &[Arc<dyn Worker>]| panic!("already cut");
     assert_eq!(
         fleet.reach(Role::Single, no_lookup).workers(),
@@ -1491,6 +1493,26 @@ fn same_count_reach_mismatch_retains_cut_parts_for_fallback() {
         fleet.reach(Role::Prefill, no_lookup).workers(),
         &[any_reach]
     );
+}
+
+#[cfg(all(feature = "controller", debug_assertions))]
+#[test]
+#[should_panic(expected = "PendingCut must match the generation that built it")]
+fn commit_fallback_cut_rejects_pending_cut_from_other_generation() {
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    let gen_a = replica.objects.registry().global_generation();
+    replica.write(SINGLE_1, Role::Single, false);
+    let gen_b = replica.objects.registry().global_generation();
+    assert!(!Arc::ptr_eq(&gen_a, &gen_b));
+
+    let StagedCut::Miss(Some(pending)) = gen_a.try_cut_staged(
+        |members| (vec![None; members.len()].into_boxed_slice(), 1),
+        |_| panic!("mismatch must not commit"),
+    ) else {
+        panic!("expected PendingCut from gen_a");
+    };
+    gen_b.commit_fallback_cut(pending, |_| {});
 }
 
 mod encode;
