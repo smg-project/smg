@@ -1870,18 +1870,84 @@ pub(crate) mod tests {
             0,
         )
         .unwrap();
+        let prep_over_render = PreparedTools::new(boundary_tools);
+        assert!(prep_over_render.precharge_budget_for_test(pre_over));
+        let builds_before = prep_over_render.native_builds();
+        assert_eq!(builds_before, 0);
         for pass in ["cold", "warm"] {
             let (got_sp, _) = render_spans(
                 &msgs,
-                Some(prep_over.tools()),
-                Some(&prep_over),
+                Some(prep_over_render.tools()),
+                Some(&prep_over_render),
                 ThinkingMode::Chat,
                 &ep,
                 0,
             )
             .unwrap();
             assert_eq!(got_sp.text(), want_sp.text(), "over-budget render {pass}");
-            assert!(!prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+            assert_eq!(
+                prep_over_render.native_builds(),
+                builds_before + 1,
+                "over-budget render build count {pass}"
+            );
+            assert!(!prep_over_render.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+            assert_eq!(prep_over_render.budget_used(), pre_over);
+        }
+
+        // Per-slot 128 KiB limit checked before TojsonBudget: exact limit kept,
+        // one byte over and 200 KiB single-tool rejected with 0 B budget charged.
+        use crate::chat_template::MAX_NATIVE_TOOLS_TEXT_BYTES;
+        let sized_tool = |desc_len: usize| -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "sized",
+                    "description": "z".repeat(desc_len),
+                    "parameters": {"type": "object"}
+                }
+            })]
+        };
+        let overhead = render_request_tools_schemas(&sized_tool(0)).len();
+        let at_slot_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead);
+        let at_slot_want = render_request_tools_schemas(&at_slot_tools);
+        assert_eq!(at_slot_want.len(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+        let prep_at_slot = PreparedTools::new(at_slot_tools);
+        let got_at_slot = prep_at_slot
+            .native_tools_text(prep_at_slot.tools(), NativeToolsFormat::DeepseekSchemas)
+            .unwrap();
+        assert!(matches!(got_at_slot, Cow::Borrowed(_)));
+        assert_eq!(&*got_at_slot, at_slot_want);
+        assert!(prep_at_slot.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert_eq!(prep_at_slot.budget_used(), MAX_NATIVE_TOOLS_TEXT_BYTES);
+
+        for (label, extra) in [
+            ("one_over_slot", MAX_NATIVE_TOOLS_TEXT_BYTES - overhead + 1),
+            ("200kib_tool", 200 * 1024),
+        ] {
+            let big_tools = sized_tool(extra);
+            let big_want = render_request_tools_schemas(&big_tools);
+            assert!(big_want.len() > MAX_NATIVE_TOOLS_TEXT_BYTES, "{label}");
+            let prep_big = PreparedTools::new(big_tools);
+            let got_cold = prep_big
+                .native_tools_text(prep_big.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert!(matches!(got_cold, Cow::Owned(_)), "{label} cold");
+            assert_eq!(&*got_cold, big_want, "{label} cold text");
+            assert!(
+                !prep_big.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                "{label} must not retain oversized schema"
+            );
+            assert_eq!(
+                prep_big.budget_used(),
+                0,
+                "{label} must check slot limit before charging TojsonBudget"
+            );
+            let got_warm = prep_big
+                .native_tools_text(prep_big.tools(), NativeToolsFormat::DeepseekSchemas)
+                .unwrap();
+            assert!(matches!(got_warm, Cow::Owned(_)), "{label} warm");
+            assert_eq!(&*got_warm, big_want, "{label} warm text");
+            assert_eq!(prep_big.budget_used(), 0, "{label} warm budget_used");
         }
     }
 
