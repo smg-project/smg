@@ -3,9 +3,9 @@
 use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
-    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    number_not_counted, pair_sides, places, reason_of, rows_not_written, run_pair_side,
+    run_profile_joined, run_side, shed, target_missed, undecided, vetoed, written, AllVetoed,
+    Count, Engine, Filter, Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -345,9 +345,7 @@ impl Engine {
         };
         debug_assert_sides_held(entry.labels, [(prefills, cx), (decodes, decode_cx)]);
         let (binding, vetoed) = (&entry.binding, entry.vetoed);
-        let canary = entry.canary.as_ref().filter(|canary| canary.takes(facts));
-        let sides = canary.map_or_else(|| live_sides(binding), |canary| canary.sides());
-        let ([prefill_index, decode_index], canary) = (sides, canary.is_some());
+        let ([prefill_index, decode_index], canary) = pair_sides(entry, facts);
         let (Some(prefill_profile), Some(decode_profile)) =
             (self.planned(prefill_index), self.planned(decode_index))
         else {

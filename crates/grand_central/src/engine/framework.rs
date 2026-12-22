@@ -5405,6 +5405,12 @@ fn live_sides(binding: &Binding) -> [u16; 2] {
     [prefill, binding.decode_profile.unwrap_or(prefill)]
 }
 
+fn pair_sides(entry: &Entry, facts: &RequestFacts<'_>) -> ([u16; 2], bool) {
+    let canary = entry.canary.as_ref().filter(|canary| canary.takes(facts));
+    let sides = canary.map_or_else(|| live_sides(&entry.binding), |canary| canary.sides());
+    (sides, canary.is_some())
+}
+
 fn held_to<'l>(lives: &'l [u16; 2], side: PairSide, facts: &RequestFacts<'_>) -> &'l [u16] {
     match facts.decode_ring_positions {
         Some(_) => std::slice::from_ref(&lives[side.index()]),

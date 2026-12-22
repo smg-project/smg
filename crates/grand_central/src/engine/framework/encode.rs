@@ -951,20 +951,16 @@ impl Engine {
             Some(narrowed)
         };
         let mut over_admits = false;
-        let mut any_closed = false;
+        let mut any_over = false;
         if !every_prefill {
             let whole = pools.prefills.len();
-            let track = lift
-                && side.encoders.can_widen()
+            let widens = lift && side.encoders.can_widen();
+            let track = widens
                 && cfg!(any(feature = "wasm", feature = "controller"))
-                && {
-                    let canary = entry.canary.as_ref().filter(|c| c.takes(facts));
-                    let sides =
-                        canary.map_or_else(|| super::live_sides(&entry.binding), |c| c.sides());
-                    sides
-                        .into_iter()
-                        .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()))
-                };
+                && super::pair_sides(entry, facts)
+                    .0
+                    .into_iter()
+                    .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()));
             let deferred = track && side.encoders.has_deferred();
             side.prefill_places.clear();
             let visit = |at: u32| {
@@ -972,7 +968,7 @@ impl Engine {
                 if side.encoders.open().holds(c) {
                     side.prefill_places.push(at);
                 } else {
-                    any_closed = true;
+                    any_over = any_over || (widens && side.encoders.over_holds(c));
                     if side.prefill_places.is_empty()
                         && track
                         && (!over_admits || deferred)
@@ -1000,7 +996,7 @@ impl Engine {
                 false
             };
             if held_off {
-                widened = lift && side.encoders.can_widen() && widen(&mut side.encoders);
+                widened = any_over && widen(&mut side.encoders);
                 let Some(narrowed) = widened
                     .then(|| admit_widened(&side.encoders, &mut side.prefill_places))
                     .flatten()
@@ -1040,7 +1036,7 @@ impl Engine {
         // Which sides this pass held to its places, for the side shadows an entry reads behind the
         // pass ([`Scratch::beside_encode_pair`]). The last pass to reach this line owns the scratch.
         side.pair_under = Some([prefill_narrowed, !every_decode]);
-        let may_widen = lift && !widened && any_closed && side.encoders.can_widen();
+        let may_widen = lift && !widened && any_over && side.encoders.can_widen();
         scratch.want_overload_pair = may_widen;
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
         scratch.want_overload_pair = false;

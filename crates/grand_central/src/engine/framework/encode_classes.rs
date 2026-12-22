@@ -431,18 +431,23 @@ impl EncoderClasses {
         self.has_deferred
     }
 
+    /// Whether `read` recorded an overloaded encoder of `class` outside `open()`.
+    pub(super) fn over_holds(&self, class: u32) -> bool {
+        if (class as usize / 64) < self.open.words().len() {
+            self.over_dense && self.over.has(class)
+        } else {
+            self.far_states.get(&class) == Some(&false)
+        }
+    }
+
     /// Whether widening serves `class` when every recorded encoder is verified. With deferred
     /// filters it returns `false`, queues `class` in `far_over` for `admits_matched_deferred`, and
     /// clears `over`/`far_states`; do not read them or `serves_widened` before `widen_overloaded`.
     pub(super) fn note_over_match(&mut self, class: u32) -> bool {
-        let dense = (class as usize / 64) < self.open.words().len();
         if !self.has_deferred {
-            return if dense {
-                self.over_dense && self.over.has(class)
-            } else {
-                self.far_states.get(&class) == Some(&false)
-            };
+            return self.over_holds(class);
         }
+        let dense = (class as usize / 64) < self.open.words().len();
         let matched = if dense {
             self.over_dense && self.over.remove(class)
         } else {

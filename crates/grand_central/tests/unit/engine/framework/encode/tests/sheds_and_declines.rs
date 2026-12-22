@@ -2266,8 +2266,8 @@ fn restricted_prefill_places_served_by_open_encoder_skip_widening() {
             "counts-lifted-prefix"
         }
 
-        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, cx: &Constraints<'_>) -> bool {
-            if cx.overload_lifted {
+        fn keep(&self, facts: &RequestFacts<'_>, _: &Candidate, cx: &Constraints<'_>) -> bool {
+            if cx.overload_lifted && facts.session_key.is_none() {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
             true
@@ -2293,8 +2293,12 @@ fn restricted_prefill_places_served_by_open_encoder_skip_widening() {
     bed.facts = vec![pushing(1), pushing(2), pushing(2), pushing(2), pushing(2)];
     let mut stalled_prefill = row(1, Role::Prefill, 1, 0);
     stalled_prefill.health.stalled = true;
-    bed.prefills = vec![row(0, Role::Prefill, 1, 0), stalled_prefill];
-    bed.prefill_classes = vec![2, 1];
+    bed.prefills = vec![
+        row(0, Role::Prefill, 1, 0),
+        stalled_prefill,
+        row(2, Role::Prefill, 1, 0),
+    ];
+    bed.prefill_classes = vec![2, 1, 0];
     bed.decodes = vec![row(0, Role::Decode, 1, 0)];
 
     let (facts, _) = bed.asked();
@@ -2318,6 +2322,48 @@ fn restricted_prefill_places_served_by_open_encoder_skip_widening() {
         lifted_asks.load(Ordering::Relaxed),
         0,
         "restricted prefill places already served by an open encoder must skip widening and prefix rechecks"
+    );
+
+    let stalled_and_unserved = Constraints {
+        places: Some(&[1, 2]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&stalled_and_unserved, &open, &open],
+    );
+    let pick = decision
+        .pick()
+        .expect("stalled prefill 1 still picked with class-0 prefill allowed");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        0,
+        "class-0 prefill outside open encoders must not trigger widening"
+    );
+
+    let only_unserved = Constraints {
+        places: Some(&[2]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&only_unserved, &open, &open],
+    );
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, PLACES));
+    assert!(placed.encoders().is_empty());
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        0,
+        "held-off class-0 prefill must not trigger widening"
     );
 
     let empty_places = Constraints {
@@ -2356,7 +2402,11 @@ fn restricted_prefill_places_served_by_open_encoder_skip_widening() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(0));
     assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
     assert!(matches!(placed.encoders()[0].position, 1..=4));
-    assert!(lifted_asks.load(Ordering::Relaxed) >= 4);
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        4,
+        "widening must re-evaluate lifted eligibility prefix once per overloaded encoder"
+    );
 }
 
 #[test]
@@ -2606,5 +2656,10 @@ fn unscoped_pair_profiles_skip_deferred_over_match_queueing() {
             "canary selecting a scoped decode profile still tracks deferred overload matches"
         );
         assert!(placed.encoders().is_empty());
+        assert_eq!(
+            plugin.opens.load(Ordering::Relaxed),
+            1,
+            "fail-closed decode plugin must not retry under widened encoders"
+        );
     }
 }
