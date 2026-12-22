@@ -20,6 +20,7 @@ use engine_zmq_client::{
         Client, EngineCoreClient, IdleAging, SglangClient, TokenSpeedClient, TrtllmClient,
     },
     protocol::{
+        cache_hits::CacheHits,
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
         sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
@@ -1788,6 +1789,16 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Receiver that turns `true` once the underlying engine connection closes terminally.
+    pub fn closed(&self) -> watch::Receiver<bool> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.closed(),
+            ZmqBackend::TokenSpeed(client) => client.closed(),
+            ZmqBackend::Sglang(client) => client.closed(),
+            ZmqBackend::Trtllm(client) => client.closed(),
+        }
+    }
+
     /// Health as an RPC-shaped response, derived from local liveness.
     pub fn health_check(&self) -> vllm::HealthCheckResponse {
         let alive = self.is_alive();
@@ -2141,9 +2152,9 @@ impl ZmqEngineClient {
     }
 
     /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
-    /// when no such engine has reported.
+    /// when the connection is closed or no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        self.has_engine(dp_rank)
+        (self.is_alive() && self.has_engine(dp_rank))
             .then(|| self.relay_load(dp_rank))
             .flatten()
     }
@@ -2164,8 +2175,11 @@ impl ZmqEngineClient {
 
     /// Reported load of the engine at `dp_rank` (resolved through TokenSpeed's handshake rank table
     /// on TokenSpeed) paired with its receipt time, sample age, and measurement instant, its
-    /// prefill work left as sampled for the reader to decay; `None` if unknown or cold.
+    /// prefill work left as sampled for the reader to decay; `None` if closed, unknown, or cold.
     pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
+        if !self.is_alive() {
+            return None;
+        }
         let aging = if self.has_load_heartbeat() {
             IdleAging::FromLastBatch
         } else {
@@ -2199,6 +2213,9 @@ impl ZmqEngineClient {
     /// [`Self::rank_load`] for the rank a pin reaches, resolved on TokenSpeed through the handshake
     /// rank table.
     pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
+        if !self.is_alive() {
+            return None;
+        }
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return self.rank_load(dp_rank);
         };
@@ -2285,6 +2302,26 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.take_kv_transfer(),
             ZmqBackend::Sglang(client) => client.take_kv_transfer(),
             ZmqBackend::Trtllm(client) => client.take_kv_transfer(),
+        }
+    }
+
+    /// [`Client::keep_cache_hits`].
+    pub fn keep_cache_hits(&self) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.keep_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.keep_cache_hits(),
+            ZmqBackend::Sglang(client) => client.keep_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.keep_cache_hits(),
+        }
+    }
+
+    /// [`Client::take_cache_hits`]; empty on a wire that carries none.
+    pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.take_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.take_cache_hits(),
+            ZmqBackend::Sglang(client) => client.take_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.take_cache_hits(),
         }
     }
 
@@ -5227,6 +5264,58 @@ mod tests {
                 "drained rank should forward zero active KV usage"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rank_loads_clear_after_terminal_engine_disconnect() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+            ENGINE_CORE_DEAD_SENTINEL,
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let stats = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 4,
+                num_waiting_reqs: 2,
+                kv_cache_usage: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&stats).unwrap())])
+            .await
+            .expect("send stats");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.rank_load(0).is_none() {
+            assert!(Instant::now() < deadline, "stats recorded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(client.rank_load_by_rank(0).is_some());
+        assert!(client.rank_load_sample_by_rank(0).is_some());
+        assert_eq!(client.get_loads().loads.len(), 1);
+
+        engine
+            .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+            .await
+            .expect("send dead sentinel");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.is_alive() {
+            assert!(Instant::now() < deadline, "client closes");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(client.rank_load(0).is_none());
+        assert!(client.rank_load_by_rank(0).is_none());
+        assert!(client.rank_load_sample_by_rank(0).is_none());
+        assert!(client.get_loads().loads.is_empty());
+        assert!(client.rank_loads_by_rank().loads.is_empty());
     }
 
     #[tokio::test]

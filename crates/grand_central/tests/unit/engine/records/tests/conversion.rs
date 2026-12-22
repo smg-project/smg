@@ -431,3 +431,58 @@ fn pool_records_propagates_load_publication_across_direct_and_cached_writes() {
         [0, 0]
     );
 }
+
+#[tokio::test]
+async fn pool_cells_date_buffered_burst_signals_by_receipt_freshness() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    };
+
+    let spec = by_signals(true);
+    let clock = DecisionClock::new();
+    let workers = fleet(1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&workers[0]))
+        .expect("a free address");
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let burst_start = Instant::now();
+    let received_at = burst_start + Duration::from_secs(2);
+    let record = EngineLoad {
+        running_requests: 1,
+        num_used_tokens: Some(200),
+        max_total_num_tokens: Some(1_000),
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&workers[0], 0, &record, received_at, burst_start);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+
+    let live = Live::at(spec.engine(), &clock, received_at, Some(&loads), None);
+    let held_cells = pool.cells(&workers, &live).expect("signal cells");
+    let row = held_cells
+        .cells()
+        .expect("cells")
+        .row(0)
+        .expect("worker 0 row");
+    let min_expected = clock.micros(received_at - Duration::from_millis(50));
+    assert!(
+        row[0].sampled_at_micros >= min_expected && row[1].sampled_at_micros >= min_expected,
+        "scoring signal cells must use receipt freshness, not 2s-old burst anchor: \
+         cap={}, used={}, min_expected={min_expected}",
+        row[0].sampled_at_micros,
+        row[1].sampled_at_micros
+    );
+}
