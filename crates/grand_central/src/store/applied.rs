@@ -8,6 +8,8 @@ use std::{ops::Deref, time::Instant};
 use smg_worker::load::state::LoadSnapshot;
 #[cfg(feature = "controller")]
 use tokio::sync::watch;
+#[cfg(feature = "in-process")]
+use tokio::sync::Notify;
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
@@ -169,6 +171,24 @@ impl Applied {
     )]
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         self.engine.reported(loads, now);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's task awaits it")
+    )]
+    pub(crate) fn ticket_wake(&self) -> Arc<Notify> {
+        self.engine.ticket_wake()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's task asks it")
+    )]
+    pub(crate) fn wake_tickets(&self, now: Instant) {
+        self.engine.wake_tickets(now);
     }
 
     #[cfg(feature = "in-process")]
