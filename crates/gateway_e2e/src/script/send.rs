@@ -91,6 +91,13 @@ pub(super) async fn run<'a>(
         let page = page_beside(state.open, client, bed, via).await?;
         *state.held = Some((held_so_far(&page), sent));
     }
+    if !send.open
+        && !send.at_once.together()
+        && send.to.is_none()
+        && bed.workers.iter().any(|w| w.role() == Role::Encode)
+    {
+        return run_in_turn_encodes(send, bed, client, state).await;
+    }
     let requests = requests(
         send,
         state.id_headers,
@@ -393,6 +400,17 @@ fn requests(
     client: &Client,
     receipts: &mut Receipts,
 ) -> Result<Vec<(String, RequestBuilder)>> {
+    requests_in(send, 0..send.count, id_headers, bed, client, receipts)
+}
+
+fn requests_in(
+    send: &SendStep,
+    range: std::ops::Range<u32>,
+    id_headers: &[String],
+    bed: &Bed,
+    client: &Client,
+    receipts: &mut Receipts,
+) -> Result<Vec<(String, RequestBuilder)>> {
     let (target, via) = match &send.to {
         Some(worker) => (bed.worker(worker)?.url.as_str(), None),
         None => {
@@ -423,7 +441,7 @@ fn requests(
         .flatten();
     let selects_x_request_id =
         send.to.is_none() && crate::cell::selects_request_id_header(send, id_headers);
-    let requests = (0..send.count)
+    let requests = range
         .map(|number| {
             let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
             let rid = body.get("rid").and_then(Value::as_str);
@@ -542,6 +560,54 @@ async fn in_turn(requests: Vec<(String, RequestBuilder)>, started: Instant) -> V
         answers.push(answer(id, request, started).await);
     }
     answers
+}
+
+async fn run_in_turn_encodes(
+    send: &SendStep,
+    bed: &Bed,
+    client: &Client,
+    state: &mut State<'_, '_>,
+) -> Result<()> {
+    let encoders: Vec<_> = bed
+        .workers
+        .iter()
+        .filter(|w| w.role() == Role::Encode)
+        .collect();
+    let mut prev = Vec::with_capacity(encoders.len());
+    for w in &encoders {
+        prev.push(bed.received(client, w).await?);
+    }
+    for n in 0..send.count {
+        for (id, req) in requests_in(
+            send,
+            n..n + 1,
+            state.id_headers,
+            bed,
+            client,
+            &mut state.seen.receipts,
+        )? {
+            let mut got = answer(id, req, state.started).await;
+            if got.came() {
+                if let Some(echoed) = got.headers.get(REQUEST_ID_HEADER) {
+                    state.seen.receipts.rebind(&send.name, n, echoed);
+                }
+            }
+            got.worker = served_by(&got, send, bed);
+            got.encodes_incomplete = true;
+            let list = state.seen.answers.entry(send.name.clone()).or_default();
+            let idx = list.len();
+            list.push(got);
+            let saved = &mut list[idx];
+            for (w, before) in encoders.iter().zip(&mut prev) {
+                let now = bed.received(client, w).await?;
+                let delta = now.checked_sub(*before).context("encode count fell")?;
+                *before = now;
+                saved.encodes.extend((0..delta).map(|_| w.name.clone()));
+            }
+            saved.encodes_incomplete = false;
+        }
+    }
+    Ok(())
 }
 
 async fn together(requests: Vec<(String, RequestBuilder)>, started: Instant) -> Vec<Answer> {
