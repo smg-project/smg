@@ -1071,24 +1071,38 @@ impl Placement<'_> {
                     None,
                 ),
             };
+            let counter = Arc::downgrade(&self.worker);
             let hold = target.and_then(|(door, (worker, rank), lease)| {
-                InProcess::primary_guard_added(door, worker, rank, lease)
+                InProcess::primary_guard_added(door, worker, rank, lease, counter.clone())
             });
             self.sent(self.decode.as_ref().map_or(Side::Single, |_| Side::Prefill));
             if let Some(hold) = hold {
                 return guard.keeping_with_release(Box::new(hold));
             }
             if let Some((door, (worker, rank), _)) = target {
-                return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+                return guard.keeping_with_release(Box::new(InFlightDrop::new(
+                    door,
+                    worker,
+                    rank,
+                    Some(counter),
+                )));
             }
             return guard;
         }
         let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
         if let Some((door, (worker, rank), lease)) = target {
-            if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+            let counter = Arc::downgrade(&self.worker);
+            if let Some(hold) =
+                InProcess::in_flight_guard_added(door, worker, rank, lease, Some(counter.clone()))
+            {
                 return guard.keeping_with_release(Box::new(hold));
             }
-            return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+            return guard.keeping_with_release(Box::new(InFlightDrop::new(
+                door,
+                worker,
+                rank,
+                Some(counter),
+            )));
         }
         guard
     }
@@ -1105,10 +1119,22 @@ impl Placement<'_> {
         if !unsent {
             let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
             if let Some((door, (worker, rank), lease)) = target {
-                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                let counter = Arc::downgrade(&self.worker);
+                if let Some(hold) = InProcess::in_flight_guard_added(
+                    door,
+                    worker,
+                    rank,
+                    lease,
+                    Some(counter.clone()),
+                ) {
                     return guard.keeping_with_release(Box::new(hold));
                 }
-                return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+                return guard.keeping_with_release(Box::new(InFlightDrop::new(
+                    door,
+                    worker,
+                    rank,
+                    Some(counter),
+                )));
             }
             return guard;
         }
@@ -1128,24 +1154,24 @@ impl Placement<'_> {
                 None,
             ),
         };
+        let counter = Arc::downgrade(&self.worker);
         let hold = target.and_then(|(door, (worker, rank), lease)| {
-            InProcess::primary_guard_added(door, worker, rank, lease)
+            InProcess::primary_guard_added(door, worker, rank, lease, counter.clone())
         });
-        let has_hold = hold.is_some();
-        let guard = match paired {
-            Some(state) => {
-                guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
+        match (hold, paired) {
+            (Some(hold), Some(state)) => {
+                guard.keeping_with_release(Box::new(hold.with_ahead(state)))
             }
-            None => match target {
-                Some((door, (worker, rank), _)) if !has_hold => {
-                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
-                }
-                _ => guard,
+            (Some(hold), None) => guard.keeping_with_release(Box::new(hold)),
+            (None, Some(state)) => {
+                guard.keeping_with_release(Box::new(AheadGuard::new(state, counter, target)))
+            }
+            (None, None) => match target {
+                Some((door, (worker, rank), _)) => guard.keeping_with_release(Box::new(
+                    InFlightDrop::new(door, worker, rank, Some(counter)),
+                )),
+                None => guard,
             },
-        };
-        match hold {
-            Some(hold) => guard.keeping_with_release(Box::new(hold)),
-            None => guard,
         }
     }
 

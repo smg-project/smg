@@ -1,7 +1,12 @@
 //! One side of a placed request, kept by its host from send to end; a pair's sides may share their
 //! placement behind a lock that nothing asked under decode_again may take.
 
-use std::{any::Any, fmt, sync::Arc, time::Instant};
+use std::{
+    any::Any,
+    fmt,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 #[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
@@ -184,6 +189,13 @@ impl Of {
         match self {
             Self::Whole(placement) => placement.in_flight_target(),
             Self::Shared(pair) => pair.lock().placement.in_flight_target(),
+        }
+    }
+
+    fn in_flight_worker(&self) -> Weak<dyn Worker> {
+        match self {
+            Self::Whole(placement) => Arc::downgrade(&placement.worker),
+            Self::Shared(pair) => Arc::downgrade(&pair.lock().placement.worker),
         }
     }
 
@@ -385,6 +397,13 @@ impl PlacementSide {
         }
     }
 
+    pub(super) fn in_flight_worker(&self) -> Weak<dyn Worker> {
+        match &self.kept {
+            Kept::Own(of) => of.in_flight_worker(),
+            Kept::Told(told) => told.lock().of.in_flight_worker(),
+        }
+    }
+
     /// [`Placement::in_flight_booking_key`], for an unsent single or prefill placement.
     pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
         if !matches!(self.side, Side::Single | Side::Prefill) {
@@ -546,7 +565,14 @@ impl Drop for PlacementSide {
             Kept::Own(Of::Whole(placement)) => {
                 if self.recheck_in_flight {
                     if let Some((door, (worker, rank))) = placement.in_flight_unreported_target() {
-                        InProcess::in_flight_guard_dropped(door, worker, rank);
+                        let counter = Arc::downgrade(&placement.worker);
+                        InProcess::in_flight_guard_dropped(
+                            door,
+                            worker,
+                            rank,
+                            Some(&counter),
+                            None,
+                        );
                     }
                 }
             }
@@ -562,11 +588,15 @@ impl Drop for PlacementSide {
                         && self.recheck_in_flight
                         && (!owes || pair.held_end.is_some())
                         && pair.placement.reads_in_flight())
-                    .then(|| pair.placement.in_flight_target())
+                    .then(|| {
+                        pair.placement
+                            .in_flight_target()
+                            .map(|t| (t, Arc::downgrade(&pair.placement.worker)))
+                    })
                     .flatten()
                 };
-                if let Some((door, (worker, rank), _)) = target {
-                    InProcess::in_flight_guard_dropped(door, worker, rank);
+                if let Some(((door, (worker, rank), _), counter)) = target {
+                    InProcess::in_flight_guard_dropped(door, worker, rank, Some(&counter), None);
                 }
             }
             Kept::Told(told) => {
@@ -583,11 +613,16 @@ impl Drop for PlacementSide {
                     // and no other handle holds `told`. A prefill can also defer its end for decode.
                     (prefill_live
                         || (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1)))
-                        .then(|| locked.of.in_flight_target())
+                        .then(|| {
+                            locked
+                                .of
+                                .in_flight_target()
+                                .map(|t| (t, locked.of.in_flight_worker()))
+                        })
                         .flatten()
                 };
-                if let Some((door, (worker, rank), _)) = target {
-                    InProcess::in_flight_guard_dropped(door, worker, rank);
+                if let Some(((door, (worker, rank), _), counter)) = target {
+                    InProcess::in_flight_guard_dropped(door, worker, rank, Some(&counter), None);
                 }
             }
         }
@@ -762,18 +797,34 @@ impl RequestEnd {
             .and_then(|told| {
                 let locked = told.lock();
                 matches!(locked.side, Side::Single | Side::Prefill)
-                    .then(|| locked.of.in_flight_target())
+                    .then(|| {
+                        locked
+                            .of
+                            .in_flight_target()
+                            .map(|t| (t, locked.of.in_flight_worker()))
+                    })
                     .flatten()
             })
-            .or_else(|| guard.kept_ref::<PlacementSide>()?.in_flight_target())
-            .or_else(|| guard.kept_ref::<GuardedSide>()?.side.in_flight_target());
+            .or_else(|| {
+                let side = guard.kept_ref::<PlacementSide>()?;
+                Some((side.in_flight_target()?, side.in_flight_worker()))
+            })
+            .or_else(|| {
+                let side = &guard.kept_ref::<GuardedSide>()?.side;
+                Some((side.in_flight_target()?, side.in_flight_worker()))
+            });
         let mut replica = guard.replicate();
-        if let Some((door, (worker, rank), lease)) = target {
-            let hook: Box<dyn GuardKept> =
-                match InProcess::replica_guard_added(door, worker, rank, lease) {
-                    Some(hold) => Box::new(hold),
-                    None => Box::new(InFlightDrop::new(door, worker, rank)),
-                };
+        if let Some(((door, (worker, rank), lease), counter)) = target {
+            let hook: Box<dyn GuardKept> = match InProcess::replica_guard_added(
+                door,
+                worker,
+                rank,
+                lease,
+                Some(counter.clone()),
+            ) {
+                Some(hold) => Box::new(hold),
+                None => Box::new(InFlightDrop::new(door, worker, rank, Some(counter))),
+            };
             replica = replica.keeping_with_release(hook);
         } else if let Some(drop) = guard.kept_ref::<InFlightDrop>() {
             replica = replica.keeping_with_release(Box::new(drop.replicate()));

@@ -361,6 +361,7 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, requests as f64])
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn added_on(&self, load: &WorkerLoad) -> f64 {
         self.added_live(load, ReadMode::Admit)
@@ -413,16 +414,26 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
     ) -> ((f64, f64), f64) {
-        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            return (held, self.added_on(load));
+        self.live_sampled(load, turn, held, stated).0
+    }
+
+    fn live_sampled(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+    ) -> (((f64, f64), f64), Option<i64>) {
+        let (base, [r, t, l]) = match self.live_units(load, turn, held.1) {
+            Some(units) => ((stated.reported(), 0.0), units),
+            None => {
+                let (requests, tokens, left) = load.on.read();
+                (held, [requests as f64, tokens as f64, left as f64])
+            }
         };
-        let in_f = if self.terms.in_flight == 0.0 {
-            0.0
-        } else {
-            live_count(load.in_flight())
-        };
-        let added = self.weighed_units([r, t, l, in_f]);
-        ((stated.reported(), 0.0), added)
+        let sample = (self.terms.in_flight != 0.0).then(|| load.in_flight());
+        let added = self.weighed_units([r, t, l, sample.map_or(0.0, live_count)]);
+        ((base, added), sample)
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -1044,8 +1055,8 @@ struct WorkerLoad {
     tx_epoch: AtomicU64,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
-    /// Set with `rejudge` by a recheck, never by a sized fit: only a recheck's restate end
-    /// rejudges as a release (`stabilize(true)`) and may `owe()`.
+    /// Set with `rejudge` by a release recheck, never by a sized fit or `stabilize(false)`: only
+    /// a release's restate end runs `stabilize(true)` and may `owe()`.
     rejudge_release: AtomicBool,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
@@ -1309,7 +1320,7 @@ impl WorkerLoad {
         self.restating.load(SeqCst) == turn
     }
 
-    /// [`Self::leave_to_restate`] for a sized fit: the restate's end rewakes but counts no release.
+    /// [`Self::leave_to_restate`] for a sized fit or `stabilize(false)`: rejudges without release.
     pub(super) fn leave_fit_to_restate(&self, turn: u32) -> bool {
         self.rejudge.store(true, SeqCst);
         self.restating.load(SeqCst) == turn
@@ -1452,15 +1463,21 @@ impl AheadState {
         }
     }
 
+    pub(super) fn is_member(&self, since: &Arc<Since>) -> bool {
+        Arc::ptr_eq(&self.0.member, since)
+    }
+
     /// Decrement before any completion sink. Restore the unit, due only from the last guard while
     /// the booking stays unsent and active, in the same transfer so readers cannot miss it.
-    pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
+    /// Returns `true` when this member's unit was restored or already rejudged on booking end.
+    pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) -> bool {
         let load = &self.0.member.load;
-        let ended = {
+        let (restored, ended) = {
             let _defer = defer_in_flight_observers();
+            let deferred_start = DEFERRED_IN_FLIGHT_OBSERVERS.with(|q| q.borrow().len());
             let _tx = load.begin_in_flight_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
-            if last
+            let (restored, ended) = if last
                 && self
                     .0
                     .state
@@ -1479,15 +1496,31 @@ impl AheadState {
                     // The booking ended inside the release: its unit leaves.
                     load.unsent_in_flight.fetch_sub(1, SeqCst);
                 }
-                ended
+                (true, ended)
             } else {
                 decrement();
-                false
+                (false, false)
+            };
+            if restored && !ended {
+                let member = Arc::downgrade(&self.0.member);
+                DEFERRED_IN_FLIGHT_OBSERVERS.with(|q| {
+                    let mut q = q.borrow_mut();
+                    let mut i = deferred_start;
+                    while i < q.len() {
+                        if !q[i].2 && Weak::ptr_eq(&q[i].0, &member) {
+                            q.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                });
             }
+            (restored, ended)
         };
         if ended {
             self.0.member.rejudged();
         }
+        restored
     }
 }
 
@@ -1826,7 +1859,8 @@ impl Held {
             let recheck = load.rejudge.swap(false, SeqCst);
             let release = load.rejudge_release.swap(false, SeqCst);
             let wake_recheck = (recheck || release) && sized_pool;
-            if release
+            if recheck
+                || release
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
                 cleared |= since.stabilize(release);

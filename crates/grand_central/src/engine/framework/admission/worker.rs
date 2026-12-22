@@ -465,6 +465,7 @@ struct RecheckStep {
     cleared: u64,
     added: u64,
     deferred: bool,
+    in_flight: i64,
 }
 
 impl Since {
@@ -604,12 +605,16 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
-        self.crossed_with_pending(None)
+        self.crossed_with_pending(None, None)
     }
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
+    fn crossed_with_pending(
+        &self,
+        pending: Option<&mut PendingFree<'_>>,
+        mut sampled: Option<&mut i64>,
+    ) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
@@ -623,7 +628,10 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let (held, added) = rule.live(&self.load, turn, held, stated);
+            let ((held, added), sample) = rule.live_sampled(&self.load, turn, held, stated);
+            if let (Some(out), Some(s)) = (sampled.as_deref_mut(), sample) {
+                *out = s;
+            }
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -699,30 +707,41 @@ impl Since {
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let mut deferred = false;
+        let mut sampled = i64::MAX;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut pending);
+            let step = self.rejudged_step(notify, notify_resized, &mut pending);
             notify = false;
             if step.deferred {
                 deferred = true;
                 break;
             }
+            sampled = step.in_flight;
             net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
-            if step.cleared != 0
-                && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
-            {
-                recrossed = self.crossed_with_pending(Some(&mut pending));
-                net_cleared &= !recrossed;
+            if step.cleared != 0 {
+                let on_past = self.load.on.past(&self.load.near);
+                let past = if on_past {
+                    true
+                } else if self.load.live_worker.is_some() {
+                    let live_in_flight = self.load.in_flight();
+                    sampled = live_in_flight;
+                    live_in_flight >= self.load.near.requests.load(SeqCst)
+                } else {
+                    false
+                };
+                if past {
+                    recrossed = self.crossed_with_pending(Some(&mut pending), Some(&mut sampled));
+                    net_cleared &= !recrossed;
+                }
             }
             if !live || (recrossed == 0 && step.added == 0) {
                 break;
             }
         }
         let flushed = pending.flush();
-        if notify_resized && !deferred && self.load.live_worker.is_some() {
-            self.handled_in_flight
-                .fetch_min(self.load.in_flight(), SeqCst);
+        if notify_resized && !deferred && sampled != i64::MAX {
+            self.handled_in_flight.fetch_min(sampled, SeqCst);
         }
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
@@ -732,7 +751,12 @@ impl Since {
         false
     }
 
-    fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
+    fn rejudged_step(
+        &self,
+        notify_resized: bool,
+        defer_as_release: bool,
+        pending: &mut PendingFree<'_>,
+    ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -740,17 +764,24 @@ impl Since {
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
-                if self.load.leave_to_restate(turn) {
+                let deferred = if defer_as_release {
+                    self.load.leave_to_restate(turn)
+                } else {
+                    self.load.leave_fit_to_restate(turn)
+                };
+                if deferred {
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
                         deferred: true,
+                        in_flight: i64::MAX,
                     };
                 }
                 was = self.load.over.load(SeqCst);
                 continue;
             }
             let mut next = was;
+            let mut in_flight = i64::MAX;
             let rules = load_limits.readings(&self.load);
             for (at, (rule, stated)) in rules.enumerate() {
                 let counts = was & uncounted_bit(at) == 0;
@@ -758,7 +789,10 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let (held, added) = rule.live(&self.load, turn, held, stated);
+                let ((held, added), sample) = rule.live_sampled(&self.load, turn, held, stated);
+                if let Some(s) = sample {
+                    in_flight = s;
+                }
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -795,6 +829,7 @@ impl Since {
                     cleared: 0,
                     added: 0,
                     deferred: false,
+                    in_flight,
                 };
             }
             #[cfg(test)]
@@ -819,6 +854,7 @@ impl Since {
                         cleared,
                         added,
                         deferred: false,
+                        in_flight,
                     };
                 }
                 Err(now) => was = now,

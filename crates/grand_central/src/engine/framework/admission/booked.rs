@@ -3,6 +3,7 @@
 
 use std::{
     collections::hash_map::{Entry, OccupiedEntry},
+    ptr,
     sync::{
         atomic::{
             AtomicU64,
@@ -15,6 +16,7 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use smg_worker::identity::basic::Worker;
 
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 #[cfg(feature = "controller")]
@@ -1506,11 +1508,21 @@ impl Admitted {
     }
 
     /// A member that reopens owes its waiting tickets a wake, which the caller hands on.
-    pub(crate) fn rejudge_in_flight(&self, worker: (WorkerId, u16)) {
+    pub(crate) fn rejudge_in_flight(
+        &self,
+        worker: (WorkerId, u16),
+        counter: Option<&Weak<dyn Worker>>,
+        skip: Option<&super::AheadState>,
+    ) {
         if let Some(members) = self.senders.load().get(&worker) {
             for since in &**members {
-                if since.load.live_worker.is_some() {
-                    since.rejudged();
+                if skip.is_some_and(|skip| skip.is_member(since)) {
+                    continue;
+                }
+                if let Some(live) = since.load.live_worker.as_ref() {
+                    if counter.is_none_or(|c| ptr::addr_eq(live.as_ptr(), c.as_ptr())) {
+                        since.rejudged();
+                    }
                 }
             }
         }

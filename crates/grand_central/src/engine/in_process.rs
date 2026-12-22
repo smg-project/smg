@@ -58,7 +58,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
@@ -867,7 +867,7 @@ impl InProcess {
         }
         if self.reads_in_flight.load(Ordering::Acquire) {
             let ((worker, rank), _) = sent.counted();
-            self.in_flight_released_at(&document, worker, rank);
+            self.in_flight_released_at(&document, worker, rank, None, None);
         }
     }
 
@@ -911,10 +911,13 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        counter: Weak<dyn Worker>,
     ) -> Option<GuardHold> {
         let lease = lease?;
         let (room, listed) = door.listings.guard_added(lease)?;
-        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+        Some(GuardHold::new(
+            door, room, listed, worker, rank, lease, counter,
+        ))
     }
 
     /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
@@ -925,6 +928,7 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        counter: Option<Weak<dyn Worker>>,
     ) -> Option<GuardHold> {
         if door.reads_in_flight.load(Ordering::Acquire) {
             let document = door.in_force();
@@ -941,7 +945,7 @@ impl InProcess {
                 });
             }
         }
-        Self::primary_guard_added(door, worker, rank, lease)
+        Self::primary_guard_added(door, worker, rank, lease, counter?)
     }
 
     pub(crate) fn in_flight_guard_added(
@@ -949,6 +953,7 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        counter: Option<Weak<dyn Worker>>,
     ) -> Option<GuardHold> {
         let document = door.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
@@ -968,21 +973,36 @@ impl InProcess {
         }
         let lease = lease?;
         let (room, listed) = door.listings.guard_added(lease)?;
-        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+        Some(GuardHold::new(
+            door, room, listed, worker, rank, lease, counter?,
+        ))
     }
 
     pub(crate) fn in_flight_wake_id(&self) -> usize {
         Arc::as_ptr(&self.tickets).addr()
     }
 
-    pub(crate) fn in_flight_guard_dropped(door: &'static Self, worker: WorkerId, rank: u16) {
+    pub(crate) fn in_flight_guard_dropped(
+        door: &'static Self,
+        worker: WorkerId,
+        rank: u16,
+        counter: Option<&Weak<dyn Worker>>,
+        skip: Option<&AheadState>,
+    ) {
         if !door.reads_in_flight.load(Ordering::Acquire) {
             return;
         }
-        door.in_flight_released_at(&door.in_force(), worker, rank);
+        door.in_flight_released_at(&door.in_force(), worker, rank, counter, skip);
     }
 
-    fn in_flight_released_at(&self, document: &InForce, worker: WorkerId, rank: u16) {
+    fn in_flight_released_at(
+        &self,
+        document: &InForce,
+        worker: WorkerId,
+        rank: u16,
+        counter: Option<&Weak<dyn Worker>>,
+        skip: Option<&AheadState>,
+    ) {
         let Some(admitted) = document
             .spec
             .engine()
@@ -992,7 +1012,7 @@ impl InProcess {
             return;
         };
         self.word_caught(|| {
-            admitted.rejudge_in_flight((worker, rank));
+            admitted.rejudge_in_flight((worker, rank), counter, skip);
             self.wake_owed(document);
         });
     }
@@ -2705,7 +2725,7 @@ impl DecisionEngine for InProcess {
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {
-            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
+            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank, None, None);
         }
     }
 

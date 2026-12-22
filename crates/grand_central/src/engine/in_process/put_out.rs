@@ -9,14 +9,14 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::Instant,
 };
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use smg_worker::identity::basic::GuardKept;
+use smg_worker::identity::basic::{GuardKept, Worker};
 
 #[cfg(feature = "controller")]
 use super::Loaded;
@@ -40,7 +40,7 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
             put_out::{Carried, Handoff, List, Listed},
-            suppress_in_flight_decrement, Admitted, LoadLimits, Part, DECODES, FIRST,
+            suppress_in_flight_decrement, Admitted, AheadState, LoadLimits, Part, DECODES, FIRST,
         },
         lease_events,
         view::WorkerId,
@@ -867,25 +867,49 @@ impl InProcess {
 }
 
 pub(crate) trait LoadReleased: Sync {
-    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16);
+    fn in_flight_dropped(
+        &'static self,
+        worker: WorkerId,
+        rank: u16,
+        counter: Option<&Weak<dyn Worker>>,
+    );
 
     fn in_flight_replica(&'static self, worker: WorkerId, rank: u16);
 
-    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target);
+    fn listed_guard_dropped(
+        &self,
+        room: &Arc<LoadLimits>,
+        listed: &Listed,
+        went: &Target,
+        counter: &Weak<dyn Worker>,
+        skip: Option<&AheadState>,
+    );
 
     fn in_flight_wake_id(&self) -> usize;
 }
 
 impl LoadReleased for InProcess {
-    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16) {
-        Self::in_flight_guard_dropped(self, worker, rank);
+    fn in_flight_dropped(
+        &'static self,
+        worker: WorkerId,
+        rank: u16,
+        counter: Option<&Weak<dyn Worker>>,
+    ) {
+        Self::in_flight_guard_dropped(self, worker, rank, counter, None);
     }
 
     fn in_flight_replica(&'static self, worker: WorkerId, rank: u16) {
-        let _ = Self::replica_guard_added(self, worker, rank, None);
+        let _ = Self::replica_guard_added(self, worker, rank, None, None);
     }
 
-    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
+    fn listed_guard_dropped(
+        &self,
+        room: &Arc<LoadLimits>,
+        listed: &Listed,
+        went: &Target,
+        counter: &Weak<dyn Worker>,
+        skip: Option<&AheadState>,
+    ) {
         if listed.was_put_out() {
             self.hand_evicted_room(room, listed, Some(went), listed.live_guards() == 0);
             return;
@@ -894,7 +918,7 @@ impl LoadReleased for InProcess {
         if let Some(admitted) = rooms.spec.engine().admitted() {
             let mut reopened = admitted.restated_of(went, &self.clock, now);
             if admitted.reads_in_flight() {
-                admitted.rejudge_in_flight((went.id, went.dp_rank));
+                admitted.rejudge_in_flight((went.id, went.dp_rank), Some(counter), skip);
                 reopened |= admitted.takes_owed();
             }
             if reopened {
@@ -914,11 +938,22 @@ pub(crate) struct InFlightDrop {
     door: &'static dyn LoadReleased,
     worker: WorkerId,
     rank: u16,
+    counter: Option<Weak<dyn Worker>>,
 }
 
 impl InFlightDrop {
-    pub(crate) fn new(door: &'static dyn LoadReleased, worker: WorkerId, rank: u16) -> Self {
-        Self { door, worker, rank }
+    pub(crate) fn new(
+        door: &'static dyn LoadReleased,
+        worker: WorkerId,
+        rank: u16,
+        counter: Option<Weak<dyn Worker>>,
+    ) -> Self {
+        Self {
+            door,
+            worker,
+            rank,
+            counter,
+        }
     }
 
     pub(crate) fn matches(&self, door: &dyn LoadReleased, worker: WorkerId, rank: u16) -> bool {
@@ -939,7 +974,8 @@ impl GuardKept for InFlightDrop {
 
 impl Drop for InFlightDrop {
     fn drop(&mut self) {
-        self.door.in_flight_dropped(self.worker, self.rank);
+        self.door
+            .in_flight_dropped(self.worker, self.rank, self.counter.as_ref());
     }
 }
 
@@ -948,6 +984,9 @@ pub(crate) struct GuardHold {
     room: Arc<LoadLimits>,
     listed: Arc<Listed>,
     target: Target,
+    worker: Weak<dyn Worker>,
+    ahead: Option<AheadState>,
+    restored: bool,
     lease: u64,
     released: bool,
 }
@@ -960,6 +999,7 @@ impl GuardHold {
         worker: WorkerId,
         dp_rank: u16,
         lease: u64,
+        counter: Weak<dyn Worker>,
     ) -> Self {
         Self {
             door,
@@ -970,9 +1010,21 @@ impl GuardHold {
                 dp_rank,
                 ..Target::default()
             },
+            worker: counter,
+            ahead: None,
+            restored: false,
             lease,
             released: false,
         }
+    }
+
+    pub(crate) fn with_ahead(mut self, state: AheadState) -> Self {
+        self.ahead = Some(state);
+        self
+    }
+
+    pub(crate) fn matches(&self, door: &dyn LoadReleased, worker: WorkerId, rank: u16) -> bool {
+        ptr::addr_eq(self.door, door) && self.target.id == worker && self.target.dp_rank == rank
     }
 
     pub(crate) const fn lease(&self) -> u64 {
@@ -1003,15 +1055,20 @@ impl GuardKept for GuardHold {
         // Suppress `WorkerRuntime`'s load-decrement observer while `worker.decrement_load()` runs,
         // so `GuardHold::drop` does the handoff or restate without handing a slot twice.
         let _suppress = suppress_in_flight_decrement(self.door.in_flight_wake_id());
-        decrement();
+        if let Some(ahead) = &self.ahead {
+            self.restored = ahead.release_guard(decrement);
+        } else {
+            decrement();
+        }
     }
 }
 
 impl Drop for GuardHold {
     fn drop(&mut self) {
         self.before_release();
+        let skip = self.restored.then_some(self.ahead.as_ref()).flatten();
         self.door
-            .listed_guard_dropped(&self.room, &self.listed, &self.target);
+            .listed_guard_dropped(&self.room, &self.listed, &self.target, &self.worker, skip);
     }
 }
 

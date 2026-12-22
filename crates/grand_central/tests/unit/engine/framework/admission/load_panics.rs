@@ -477,6 +477,37 @@ fn an_intermittent_load_panic_does_not_loop_stabilize_forever() {
 }
 
 #[test]
+fn a_panicking_third_read_in_stabilize_does_not_leave_an_unreadable_worker_marked_free() {
+    let (room, member, _) = single(COUNT_ONLY, vec![live(0, 1.0)], 0);
+    assert!(room.pick(1, 0, Part::default()));
+    assert!(room.overloaded(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        if calls_cb.fetch_add(1, SeqCst) == 2 {
+            panic_any("third load read panics");
+        }
+    });
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(
+        !member.load.load_panicked.load(SeqCst) || (room.overloaded(0) && !room.load_limits.open()),
+        "stabilize must never leave an unreadable worker marked free"
+    );
+    assert_eq!(
+        calls.load(SeqCst),
+        2,
+        "stabilize reuses its validated sample instead of doing an unvalidated third load read"
+    );
+    assert_eq!(
+        member.handled_in_flight.load(SeqCst),
+        0,
+        "validated sample must still update handled_in_flight"
+    );
+    assert!(!room.overloaded(0));
+    assert!(room.load_limits.open());
+}
+
+#[test]
 fn a_panicking_recheck_rechecks_over_when_a_concurrent_recheck_cleared_it() {
     let (room, member, _) = single(COUNT_ONLY, vec![live(0, 1.0)], 0);
     assert!(room.pick(1, 0, Part::default()));

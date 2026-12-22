@@ -1,38 +1,52 @@
-use std::{any::Any, ptr};
+use std::{any::Any, ptr, sync::Weak};
 
-use smg_worker::identity::basic::GuardKept;
+use smg_worker::identity::basic::{GuardKept, Worker};
 
 use crate::engine::{framework::admission::AheadState, in_process::InProcess, view::WorkerId};
 
 pub(super) trait InFlightDoor: Sync + 'static {
-    fn guard_dropped(&'static self, worker: WorkerId, rank: u16);
+    fn guard_dropped(
+        &'static self,
+        worker: WorkerId,
+        rank: u16,
+        counter: Option<&Weak<dyn Worker>>,
+        skip: Option<&AheadState>,
+    );
 }
 
 impl InFlightDoor for InProcess {
-    fn guard_dropped(&'static self, worker: WorkerId, rank: u16) {
-        InProcess::in_flight_guard_dropped(self, worker, rank);
+    fn guard_dropped(
+        &'static self,
+        worker: WorkerId,
+        rank: u16,
+        counter: Option<&Weak<dyn Worker>>,
+        skip: Option<&AheadState>,
+    ) {
+        InProcess::in_flight_guard_dropped(self, worker, rank, counter, skip);
     }
 }
 
 /// Where it is the booking's last `ahead()` guard and the booking stands unsent, its release moves
-/// the unit back ahead of any completion sink. Unless a `GuardHold` does it, its drop judges the
-/// worker's `sent.in_flight` members again and wakes the tickets it reopens.
+/// the unit back ahead of any completion sink. Its drop judges other `sent.in_flight` members on
+/// the same counter and wakes the tickets it reopens.
 pub(super) struct AheadGuard<D: InFlightDoor> {
     state: AheadState,
+    worker: Weak<dyn Worker>,
+    restored: bool,
     target: Option<(&'static D, (WorkerId, u16), Option<u64>)>,
-    has_hold: bool,
 }
 
 impl<D: InFlightDoor> AheadGuard<D> {
     pub(super) fn new(
         state: AheadState,
+        worker: Weak<dyn Worker>,
         target: Option<(&'static D, (WorkerId, u16), Option<u64>)>,
-        has_hold: bool,
     ) -> Self {
         Self {
             state,
+            worker,
+            restored: false,
             target,
-            has_hold,
         }
     }
 
@@ -48,14 +62,15 @@ impl<D: InFlightDoor> GuardKept for AheadGuard<D> {
     }
 
     fn release_with(&mut self, decrement: &mut dyn FnMut()) {
-        self.state.release_guard(decrement);
+        self.restored = self.state.release_guard(decrement);
     }
 }
 
 impl<D: InFlightDoor> Drop for AheadGuard<D> {
     fn drop(&mut self) {
-        if let (false, Some((door, (worker, rank), _))) = (self.has_hold, self.target) {
-            door.guard_dropped(worker, rank);
+        if let Some((door, (worker, rank), _)) = self.target {
+            let skip = self.restored.then_some(&self.state);
+            door.guard_dropped(worker, rank, Some(&self.worker), skip);
         }
     }
 }
