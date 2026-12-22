@@ -75,6 +75,7 @@ use crate::{
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
+            pipeline::ResponsesInputs,
             proto_wrapper::ClientGone,
             utils,
         },
@@ -99,7 +100,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         .pipeline
         .execute_chat(
             chat_request,
-            Some(message_index_map),
+            Some(ResponsesInputs(message_index_map)),
             params.headers,
             params.model_id,
             params.profile.provider,
@@ -960,7 +961,7 @@ async fn execute_tool_loop_streaming_internal(
         let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat(
             Arc::clone(&chat_request),
-            Some(Arc::clone(&input_indices)),
+            Some(ResponsesInputs(Arc::clone(&input_indices))),
             params.headers.clone(),
             params.model_id.clone(),
             params.profile.provider,

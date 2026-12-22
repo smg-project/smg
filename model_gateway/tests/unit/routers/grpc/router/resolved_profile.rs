@@ -1246,19 +1246,44 @@ async fn a_live_deepseek_alias_projects_the_typed_toggle_below_explicit_override
 }
 
 #[tokio::test]
-async fn a_live_glm53_over_an_unversioned_glm_alias_maps_chat_and_responses() {
+async fn a_live_glm53_maps_chat_and_responses_under_unversioned_and_older_names() {
     const LIVE: &str = "effort-routing-vendor/glm-5.3";
     const ALIAS: &str = "effort-routing-vendor/glm-prod";
+    const OLDER: &str = "effort-routing-vendor/glm-5.2";
     const BACKUP: &str = "effort-routing-vendor/MiniMax-M3";
     ProviderProfile::register_model_aliases([(ALIAS, BACKUP), (LIVE, BACKUP)]);
     let ctx = grpc_ctx(regular_routing_mode()).await;
     let seen = Seen::default();
-    serve(&ctx, &seen, ModelCard::new(LIVE).with_alias(ALIAS)).await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new(LIVE).with_alias(ALIAS).with_alias(OLDER),
+    )
+    .await;
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
-    assert_eq!(
-        minimal_effort_prompts(&router, &seen, ALIAS).await,
-        [[EFFORT_ID, LOW_ID]; 3].map(Vec::from)
-    );
+    for alias in [ALIAS, OLDER] {
+        assert_eq!(
+            minimal_effort_prompts(&router, &seen, alias).await,
+            [[EFFORT_ID, LOW_ID]; 3].map(Vec::from)
+        );
+        for (fields, code) in [
+            (
+                json!({"thinking":{"type":"disabled"}}),
+                "thinking_disabled_not_supported",
+            ),
+            (
+                json!({"reasoning_effort":"none"}),
+                "reasoning_effort_not_allowed",
+            ),
+        ] {
+            assert_refused_before_dispatch(
+                chat_under_alias(&router, alias, fields).await,
+                &seen,
+                code,
+            )
+            .await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1289,14 +1314,160 @@ async fn streamed_kimi_and_minimax_card_aliases_report_usage_unless_opted_out() 
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .expect("chat stream");
-            let stream = String::from_utf8_lossy(&bytes);
-            let usage = stream
-                .lines()
-                .filter_map(|line| line.strip_prefix("data: "))
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .any(|chunk| chunk["usage"].is_object());
+            let stream = std::str::from_utf8(&bytes).expect("UTF-8 event stream");
+            let (mut finished, mut done, mut usage) = (false, false, false);
+            for line in stream.lines() {
+                assert_ne!(line.trim(), "event: error", "{stream}");
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                assert!(!done, "data after [DONE]: {stream}");
+                if data == "[DONE]" {
+                    done = true;
+                    continue;
+                }
+                let chunk: serde_json::Value =
+                    serde_json::from_str(data).expect("valid chat chunk");
+                assert!(chunk.get("error").is_none(), "{stream}");
+                if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
+                    assert_eq!(reason, "stop", "{stream}");
+                    finished = true;
+                }
+                usage |= chunk["usage"].is_object();
+            }
+            assert!(finished && done, "unfinished stream: {stream}");
             assert_eq!(usage, expected, "{live}: {stream}");
             assert!(prompt_sent(&seen).is_some());
         }
+    }
+}
+
+#[tokio::test]
+async fn an_opaque_target_uses_unanimous_k3_names_not_a_k2_card_alias() {
+    const ALIAS: &str = "family-consensus/kimi-k2";
+    const LIVE: &str = "family-consensus/prod";
+    const MIXED: &str = "family-consensus/mixed";
+    const MIXED_ALIAS: &str = "family-consensus/kimi-k2-other";
+    ProviderProfile::register_model_aliases([
+        ("family-consensus/kimi-k3", LIVE),
+        ("family-consensus/kimi-k3.1", LIVE),
+        ("family-consensus/kimi-k3-other", MIXED),
+        ("family-consensus/kimi-k2-old", MIXED),
+    ]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(LIVE).with_alias(ALIAS)).await;
+    serve(&ctx, &seen, ModelCard::new(MIXED).with_alias(MIXED_ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (fields, code) in [
+        (json!({"n":2}), "n_not_allowed"),
+        (json!({"top_p":0.8}), "top_p_not_allowed"),
+        (
+            json!({"thinking":{"effort":"medium"}}),
+            "thinking_effort_invalid",
+        ),
+    ] {
+        assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
+            .await;
+    }
+    assert_eq!(
+        chat_under_alias(&router, MIXED_ALIAS, json!({"top_p":0.8}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(prompt_sent(&seen).is_some());
+}
+
+#[tokio::test]
+async fn non_flash_glm_restores_sampling_and_rejects_flash_only_values() {
+    const ALIAS: &str = "sampling-restore/glm-5.3-flash";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("sampling-restore/glm-5.3").with_alias(ALIAS),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for (fields, code) in [
+        (
+            json!({"temperature":0.7, "top_p":0.0, "top_k":42}),
+            "decimal_below_min_value",
+        ),
+        (
+            json!({"do_sample":false, "temperature":-0.5}),
+            "decimal_below_min_value",
+        ),
+        (json!({"do_sample":false, "top_k":0}), "invalid_value"),
+    ] {
+        assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
+            .await;
+    }
+    let response = chat_under_alias(
+        &router,
+        ALIAS,
+        json!({"do_sample":false, "temperature":0.7,"top_p":0.8,"top_k":42}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sp = seen
+        .lock()
+        .expect("request")
+        .take()
+        .expect("dispatch")
+        .sampling_params
+        .expect("sampling");
+    assert_eq!(
+        (sp.temperature, sp.top_p, sp.top_k),
+        (Some(0.7), Some(0.8), Some(42))
+    );
+}
+
+#[tokio::test]
+async fn responses_counts_each_success_once_and_no_internal_chat_turns() {
+    use smg_worker::test_support::assert_metric;
+    const MODEL: &str = "logical-responses/served";
+    const ALIAS: &str = "logical-responses/fast";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(MODEL).with_alias(ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for stream in [false, true] {
+        let body: ResponsesRequest =
+            validated(json!({"model":ALIAS,"input":"hello","stream":stream})).await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let response = router.route_responses(None, &tenant, body, ALIAS).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("full body");
+        assert!(prompt_sent(&seen).is_some());
+        let rendered = recorder.handle().render();
+        assert_metric(
+            &rendered,
+            "smg_router_requests_total",
+            &[
+                r#"model="logical-responses/served""#,
+                r#"endpoint="responses""#,
+                &format!("streaming=\"{stream}\""),
+            ],
+            "1",
+        );
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("smg_router_requests_total{"))
+                .count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("smg_router_request_errors_total{"),
+            "{rendered}"
+        );
     }
 }

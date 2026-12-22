@@ -84,6 +84,9 @@ use crate::{
     },
 };
 
+/// A streaming Responses turn carries the original input indices, unlike a direct Chat call.
+pub(crate) struct ResponsesInputs(pub(super) Arc<Vec<Option<usize>>>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
     Chat,
@@ -816,7 +819,7 @@ impl RequestPipeline {
         }
     }
 
-    fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
+    pub(super) fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
         Metrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
@@ -932,7 +935,7 @@ impl RequestPipeline {
     pub async fn execute_chat(
         &self,
         request: Arc<ChatCompletionRequest>,
-        message_index_map: Option<Arc<Vec<Option<usize>>>>,
+        responses_inputs: Option<ResponsesInputs>,
         headers: Option<http::HeaderMap>,
         model_id: String,
         provider: ProviderProfile,
@@ -942,14 +945,16 @@ impl RequestPipeline {
         retry_config: Option<&RetryConfig>,
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+        // The outer Responses route counts the request once, not once per tool turn.
+        let metrics_endpoint = responses_inputs.is_none().then_some(ENDPOINT);
         let run = {
             let mut ctx = Box::new(RequestContext::for_resolved_chat(
                 request, headers, model_id, provider, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            ctx.input.message_index_map = message_index_map;
-            self.run(ctx, Some(ENDPOINT), retry_config)
+            ctx.input.message_index_map = responses_inputs.map(|inputs| inputs.0);
+            self.run(ctx, metrics_endpoint, retry_config)
         };
         match run.await {
             Ok(RunOutcome::Early(response)) => response,
@@ -960,8 +965,14 @@ impl RequestPipeline {
                         Self::recorded_settlement(&dctx.response),
                     )
                     .await;
-                    self.record_duration(ENDPOINT, &dctx.model_id, start);
+                    if let Some(endpoint) = metrics_endpoint {
+                        self.record_duration(endpoint, &dctx.model_id, start);
+                    }
                     Self::routed_response(&dctx, json_response(&response))
+                }
+                Some(_) | None if metrics_endpoint.is_none() => {
+                    error!("Responses iteration produced no Chat response");
+                    error::internal_error("no_response_produced", "No Chat response produced")
                 }
                 Some(other) => self.wrong_response_type(
                     "execute_chat",

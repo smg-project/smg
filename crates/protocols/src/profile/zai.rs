@@ -59,6 +59,15 @@ pub(super) fn is_glm53(model: &str) -> bool {
     is_series(model, &GLM53_MARKERS)
 }
 
+pub(super) fn is_versioned_glm_name(model: &str) -> bool {
+    model.split('/').any(|segment| {
+        super::starts_with_ignore_ascii_case(segment, "glm")
+            && segment[3..]
+                .trim_start_matches(['-', '_'])
+                .starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
 pub(super) fn is_glm53_name(model: &str) -> bool {
     model_matches(model, &GLM53_MARKERS)
 }
@@ -82,6 +91,10 @@ pub(super) fn glm53_level(effort: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn uses_sampling_defaults(model: &str) -> bool {
+    model_matches(model, &DEFAULTS_MARKERS)
+}
+
 pub(super) fn apply_sampling_defaults(req: &mut ChatCompletionRequest) {
     req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
     req.top_p.get_or_insert(DEFAULT_TOP_P);
@@ -89,13 +102,13 @@ pub(super) fn apply_sampling_defaults(req: &mut ChatCompletionRequest) {
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let flash = is_glm53_flash(&req.model);
+    let sampling = (req.temperature, req.top_p, req.top_k);
     if (req.temperature.is_none() || req.top_p.is_none())
-        && (flash || is_series(&req.model, &DEFAULTS_MARKERS))
+        && (flash || super::served_under(&req.model, uses_sampling_defaults))
     {
         apply_sampling_defaults(req);
     }
     if flash {
-        let sampling = (req.temperature, req.top_p, req.top_k);
         apply_flash_sampling(req);
         if sampling != (req.temperature, req.top_p, req.top_k) {
             req.profile_rewrites

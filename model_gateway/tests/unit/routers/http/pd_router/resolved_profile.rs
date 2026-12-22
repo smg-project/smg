@@ -176,3 +176,37 @@ async fn an_out_of_pool_alias_cannot_replace_a_scope_refusal_with_a_k3_error() {
         .iter()
         .all(|log| log.lock().expect("requests").is_empty()));
 }
+
+#[tokio::test]
+async fn flash_sampling_is_not_reapplied_by_either_non_flash_http_route() {
+    const FLASH: &str = "http-restore/glm-5.3-flash";
+    let (single, pair, recorded) = http_workers("http-restore/glm-5.3", FLASH).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let routes: [&dyn RouterTrait; 2] = [&single, &pair];
+    for router in routes {
+        let response = send(
+            router,
+            &tenant,
+            FLASH,
+            json!({"top_p":0,"temperature":0.7,"top_k":42}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = send(
+            router,
+            &tenant,
+            FLASH,
+            json!({"do_sample":false,"temperature":0.7,"top_p":0.8,"top_k":42}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    for log in recorded {
+        let calls = log.lock().expect("worker requests");
+        assert_eq!(calls.len(), 1);
+        let body = &calls[0].1;
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["top_p"], 0.8);
+        assert_eq!(body["top_k"], 42);
+    }
+}

@@ -57,8 +57,7 @@ enum ThinkingBeforeProjection {
     Null,
 }
 
-/// Values a profile overwrote before a worker card could resolve the model. Only destructive
-/// rewrites need storage: GLM and K3 agree on the defaults for omitted sampling fields.
+/// Values a profile changed before a worker card could resolve the model.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChatProfileRewrites {
     flash_sampling: Option<(Option<f32>, Option<f32>, Option<i32>)>,
@@ -69,6 +68,45 @@ pub struct ChatProfileRewrites {
 }
 
 impl ChatProfileRewrites {
+    fn restore_sampling(
+        self,
+        req: &mut ChatCompletionRequest,
+        k3: bool,
+    ) -> Result<(), validator::ValidationError> {
+        let Some(sampling) = self.flash_sampling else {
+            return Ok(());
+        };
+        (req.temperature, req.top_p, req.top_k) = sampling;
+        if let Some(k) = req.top_k {
+            crate::sampling_params::validate_top_k_value(k)
+                .map_err(|e| crate::common::on_field(e, "top_k"))?;
+        }
+        // Ingress checked Flash's overrides, not these values. K3 applies its own stricter
+        // temperature and nucleus bounds below and keeps its vendor-specific error codes.
+        if !k3 {
+            if let Some(p) = req.top_p {
+                crate::sampling_params::validate_top_p_value(p)
+                    .map_err(|e| crate::common::on_field(e, "top_p"))?;
+            }
+            if let Some(t) = req
+                .temperature
+                .filter(|&t| !crate::chat::is_valid_temperature(t))
+            {
+                let code = if t < 0.0 {
+                    "decimal_below_min_value"
+                } else {
+                    "decimal_above_max_value"
+                };
+                return Err(crate::common::invalid_at(
+                    "temperature",
+                    code,
+                    "temperature must be between 0 and 2",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn restore_thinking(self, req: &mut ChatCompletionRequest) {
         if let (Some(before), Some(kwargs)) =
             (self.projected_thinking, &mut req.chat_template_kwargs)
@@ -246,18 +284,18 @@ fn served_under_in(
     }
 }
 
-/// Read a resolved served model's own contract names without following its outbound alias.
-fn served_model_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
-    let Some(lock) = REGISTRY.get() else {
-        return names(model);
-    };
-    let registry = lock.read().unwrap_or_else(|e| e.into_inner());
-    match registry.get(model) {
-        Some(entry) if !entry.served_contract_names().is_empty() => {
-            entry.served_contract_names().iter().all(|name| names(name))
-        }
-        _ => names(model),
+/// The live model's own registered names, never its outbound alias. They can decide a
+/// version only when all identify the same family; mixed names keep the request's reading.
+fn served_series(model: &str, family: fn(&str) -> bool, matches: fn(&str) -> bool) -> Option<bool> {
+    if family(model) {
+        return Some(matches(model));
     }
+    let registry = REGISTRY.get()?.read().unwrap_or_else(|e| e.into_inner());
+    let names = registry.get(model)?.served_contract_names();
+    if names.is_empty() || !names.iter().all(|name| family(name)) {
+        return None;
+    }
+    Some(names.iter().all(|name| matches(name)))
 }
 
 /// Provider dialect for a request, selected from the model id.
@@ -405,24 +443,40 @@ impl ProviderProfile {
         if let Some(tool_choice) = &req.tool_choice {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
+        let flash = self == Self::Zai
+            && self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
+        let k3 =
+            self == Self::Kimi && self.is_resolved_series(requested, canonical, kimi::is_k3_name);
+        if let Some(original) = req.profile_rewrites.take() {
+            if !flash {
+                original.restore_sampling(req, k3)?;
+            }
+            if canonical.is_some() {
+                original.restore_thinking(req);
+            }
+        }
         if matches!(self, Self::Kimi | Self::Minimax) {
             default_stream_usage(req);
         }
         match self {
             Self::DeepSeek if canonical.is_some() => {
-                if let Some(original) = req.profile_rewrites.take() {
-                    original.restore_thinking(req);
-                }
                 deepseek::normalize_thinking(req);
                 deepseek::validate_chat(req)
             }
             Self::Zai => {
-                let flash = self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
-                if flash || self.is_resolved_series(requested, canonical, zai::is_glm53_name) {
-                    if let Some(original) = req.profile_rewrites.take() {
-                        original.restore_thinking(req);
-                    }
+                let glm53 =
+                    flash || self.is_resolved_series(requested, canonical, zai::is_glm53_name);
+                if (req.temperature.is_none() || req.top_p.is_none())
+                    && (glm53
+                        || self.is_resolved_series(
+                            requested,
+                            canonical,
+                            zai::uses_sampling_defaults,
+                        ))
+                {
                     zai::apply_sampling_defaults(req);
+                }
+                if glm53 {
                     if flash {
                         zai::apply_flash_sampling(req);
                         zai::validate_flash_sampling(req)?;
@@ -432,17 +486,7 @@ impl ProviderProfile {
                 }
                 Ok(())
             }
-            Self::Kimi if self.is_resolved_series(requested, canonical, kimi::is_k3_name) => {
-                if let Some(original) = req.profile_rewrites.take() {
-                    if let Some(sampling) = original.flash_sampling {
-                        (req.temperature, req.top_p, req.top_k) = sampling;
-                        if let Some(k) = req.top_k {
-                            crate::sampling_params::validate_top_k_value(k)
-                                .map_err(|e| crate::common::on_field(e, "top_k"))?;
-                        }
-                    }
-                    original.restore_thinking(req);
-                }
+            Self::Kimi if k3 => {
                 kimi::apply_k3_defaults(req);
                 kimi::validate_k3(req, || {
                     self.is_resolved_series(requested, canonical, kimi::is_k31_name)
@@ -456,27 +500,20 @@ impl ProviderProfile {
         self,
         requested: &str,
         canonical: Option<&str>,
-        matches: impl Fn(&str) -> bool,
+        matches: fn(&str) -> bool,
     ) -> bool {
-        // Only the route knows which checkpoint is live. A K2 alias gets K3 rules here,
-        // and a K3.1 alias cannot give a K3 renderer a fourth effort level.
-        if let Some(served) = canonical {
-            if (self == Self::Kimi && kimi::is_k3_name(served))
-                || (self == Self::Zai && zai::is_glm53_name(served))
-            {
-                return matches(served);
-            }
-            if self == Self::Zai && served_model_under(served, zai::is_glm53_name) {
-                return served_model_under(served, matches);
-            }
-        }
-        if Self::from_model_segments(requested) == self {
-            matches(requested)
-        } else if let Some(served) = canonical {
-            served_model_under(served, matches)
-        } else {
-            served_under(requested, matches)
-        }
+        let Some(served) = canonical else {
+            return served_under(requested, matches);
+        };
+        // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
+        // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
+        let family = match self {
+            Self::Kimi => kimi::is_k3_name,
+            Self::Zai => zai::is_versioned_glm_name,
+            _ => return false,
+        };
+        served_series(served, family, matches)
+            .unwrap_or_else(|| Self::from_model_segments(requested) == self && matches(requested))
     }
 
     fn for_served_model(model: &str) -> Self {
@@ -1060,7 +1097,8 @@ fn drop_foreign_chat_extensions(
     }
 }
 
-/// Kimi and MiniMax include usage by default on streams, unless the client opts out.
+/// MiniMax ends every stream with a usage chunk. Kimi's verifier (KVV `tests/prompt_tokens`)
+/// reads usage even when `stream_options` is absent. Both honor an explicit opt-out.
 fn default_stream_usage(req: &mut ChatCompletionRequest) {
     if req.stream {
         req.stream_options
@@ -1563,6 +1601,28 @@ mod tests {
         supplied["profile_rewrites"] = serde_json::json!({"adaptive":true});
         let parsed: ChatCompletionRequest = serde_json::from_value(supplied).expect("chat request");
         assert!(parsed.profile_rewrites.is_none());
+    }
+
+    #[test]
+    fn a_flash_alias_does_not_replace_the_live_models_sampling_defaults() {
+        const ALIAS: &str = "restore-defaults/glm-5.3-flash";
+        for (target, expected) in [
+            ("restore-defaults/glm-5.2", (Some(1.0), Some(0.95))),
+            ("restore-defaults/glm-4.5", (None, None)),
+            ("restore-defaults/kimi-k2", (None, None)),
+        ] {
+            let mut req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": ALIAS, "messages":[{"role":"user", "content":"hi"}], "do_sample":false
+            }))
+            .expect("chat");
+            ProviderProfile::Zai.normalize_chat(&mut req);
+            let profile = ProviderProfile::for_resolved_model(ALIAS, Some(target));
+            profile
+                .prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                .expect("valid sampling");
+            assert_eq!((req.temperature, req.top_p), expected, "{target}");
+            assert_eq!(req.top_k, None);
+        }
     }
 
     #[test]

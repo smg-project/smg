@@ -1,4 +1,9 @@
-use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
@@ -260,12 +265,12 @@ impl GrpcRouter {
 
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         if let Some(served) = canonical.as_deref() {
-            self.check_generation_scope(
-                tenant_meta,
-                served,
-                metrics_labels::ENDPOINT_CHAT,
-                body.stream,
-            )?;
+            if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, served) {
+                const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+                self.pipeline.record_request(ENDPOINT, served, body.stream);
+                self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
+                return Err(refusal);
+            }
         }
         let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
         if let Err(err) =
@@ -382,51 +387,69 @@ impl GrpcRouter {
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
-        if !self.worker_registry.contains_canonical_model(model_id) {
-            return error::model_not_found(model_id);
-        }
-        if let Err(response) = self.check_generation_scope(
-            tenant_meta,
-            model_id,
-            metrics_labels::ENDPOINT_RESPONSES,
-            body.stream.unwrap_or(false),
-        ) {
-            return response;
-        }
-        if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
-            return error_response;
-        }
-
-        clear_unapplied_reasoning_keys(&mut body);
-        if body.background == Some(true) {
-            if responses_context.background.enabled() {
-                let request_context = smg_data_connector::current_request_context();
-                let ctx = ResponsesContext {
-                    request_context,
-                    ..responses_context.clone()
-                };
-                return self
-                    .route_background_responses(&ctx, headers, tenant_meta, body, model_id, profile)
-                    .await;
+        const ENDPOINT: &str = metrics_labels::ENDPOINT_RESPONSES;
+        let started = Instant::now();
+        self.pipeline
+            .record_request(ENDPOINT, model_id, body.stream.unwrap_or(false));
+        let response = async move {
+            if !self.worker_registry.contains_canonical_model(model_id) {
+                return error::model_not_found(model_id);
             }
-            body.background = None;
-        }
+            if let Err(response) = self.check_inference_pool_scope(tenant_meta, model_id) {
+                return response;
+            }
+            if let Some(error_response) =
+                refuse_tools_without_a_direct_caller(body.tools.as_deref())
+            {
+                return error_response;
+            }
 
-        // Read in the request task: the stream persists from a task of its own, where the
-        // middleware's task-local is gone.
-        let ctx = ResponsesContext {
-            request_context: smg_data_connector::current_request_context(),
-            ..responses_context.clone()
-        };
-        responses::route_responses(
-            &ctx,
-            Arc::new(body),
-            headers.cloned(),
-            tenant_meta.clone(),
-            model_id.to_string(),
-            profile,
-        )
-        .await
+            clear_unapplied_reasoning_keys(&mut body);
+            if body.background == Some(true) {
+                if responses_context.background.enabled() {
+                    let request_context = smg_data_connector::current_request_context();
+                    let ctx = ResponsesContext {
+                        request_context,
+                        ..responses_context.clone()
+                    };
+                    return self
+                        .route_background_responses(
+                            &ctx,
+                            headers,
+                            tenant_meta,
+                            body,
+                            model_id,
+                            profile,
+                        )
+                        .await;
+                }
+                body.background = None;
+            }
+
+            // Read in the request task: the stream persists from a task of its own, where the
+            // middleware's task-local is gone.
+            let ctx = ResponsesContext {
+                request_context: smg_data_connector::current_request_context(),
+                ..responses_context.clone()
+            };
+            responses::route_responses(
+                &ctx,
+                Arc::new(body),
+                headers.cloned(),
+                tenant_meta.clone(),
+                model_id.to_string(),
+                profile,
+            )
+            .await
+        }
+        .await;
+        if response.status().is_success() {
+            self.pipeline.record_duration(ENDPOINT, model_id, started);
+        } else {
+            self.pipeline
+                .record_error(Some(ENDPOINT), model_id, &response);
+        }
+        response
     }
 
     async fn route_background_responses(
@@ -563,21 +586,6 @@ impl GrpcRouter {
         // set, travel beside the request in `MessagesTools`.
         let tools = MessagesTools::take_from(canonical_body);
         (body, model_id_cloned, tools)
-    }
-
-    /// An early pool refusal never enters the pipeline that normally records these counters.
-    fn check_generation_scope(
-        &self,
-        tenant_meta: &TenantRequestMeta,
-        model: &str,
-        endpoint: &'static str,
-        streaming: bool,
-    ) -> Result<(), Response> {
-        self.check_inference_pool_scope(tenant_meta, model)
-            .inspect_err(|refusal| {
-                self.pipeline.record_request(endpoint, model, streaming);
-                self.pipeline.record_error(Some(endpoint), model, refusal);
-            })
     }
 
     /// Check scope before applying an alias contract or skipping `WorkerSelectionStage`
