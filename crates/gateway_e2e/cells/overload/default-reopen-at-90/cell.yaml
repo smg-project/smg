@@ -1,0 +1,32 @@
+shows: A load limit omitting reopen_at_percent stays overloaded at 750 permille (above 90 percent of 800) and reopens at 720 permille.
+
+not_under:
+  - file: not-under-reopen-100.yaml
+    why: At reopen_at_percent 100 worker a reopens at 0.75 instead of staying overloaded until 0.72.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Vary num_waiting_reqs on each report so report_read identifies that exact sample.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.8 } }
+  - until:
+      report_read: { worker: a, waiting: 1 }
+  - send: { as: over, count: 4 }
+  # 750 permille is below 800 but above the default 90 percent reopen mark (720).
+  - state_load: { worker: a, load: { num_waiting_reqs: 2, token_usage: 0.75 } }
+  - until:
+      report_read: { worker: a, waiting: 2 }
+  - send: { as: band, count: 4 }
+  # 720 permille hits the default 90 percent mark and reopens worker a.
+  - state_load: { worker: a, load: { num_waiting_reqs: 3, token_usage: 0.72 } }
+  - until:
+      report_read: { worker: a, waiting: 3 }
+  - send: { as: reopened, count: 4 }
+
+expect:
+  - answers: { of: over, status: 200, worker: { b: 4 } }
+  - answers: { of: band, status: 200, worker: { b: 4 } }
+  - answers: { of: reopened, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 2, b: 10 }

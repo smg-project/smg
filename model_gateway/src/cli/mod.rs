@@ -481,8 +481,8 @@ struct RoutingArgs {
     /// Worker overload protection is on by default. Steer away from workers at or above
     /// --worker-overload-waiting-requests or --worker-overload-token-usage.
     /// Under --grand-central each threshold becomes a load limit for every role.
-    /// Local registration drops worker overrides. A worker regains capacity as
-    /// soon as its load falls below both limits. If all workers are overloaded, the profile
+    /// Local registration drops worker overrides. An overloaded worker reopens
+    /// at 90% of each limit and below it. If all workers are overloaded, the profile
     /// picks one unless --worker-overload-shed asks for a 503.
     /// Classic routing checks each report against the gateway thresholds with
     /// per-signal WorkerSpec overrides. Without shedding it falls back to the

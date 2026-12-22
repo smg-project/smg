@@ -17,8 +17,7 @@ The spec that main reads today is on [Spec field reference](spec-field-reference
   The plan `single` has one role, `pd-pair` has `prefill` and `decode`, and `epd` has `encode` too.
 - A request's *priority* is a number: a bigger number is more urgent, and `view.priority` says how it is read.
 - A worker's *load* under a load limit is each metric times its multiplier, added up.
-- A worker is *overloaded* while its load is at or over a load limit that is not an admission's cap on requests in flight.
-  A written `reopen_at_percent` keeps it overloaded longer.
+- A worker is *overloaded* from reaching a non-cap load limit until its load falls to `reopen_at_percent` of it (90 by default) and below it.
 - A worker is *full* while it is at an admission's cap on requests in flight and is not overloaded.
   A request waits for a full worker, and no filter refuses for it.
 - To *evict* a request is to stop it at its worker, so that a more urgent one can go.
@@ -182,8 +181,8 @@ admissions:                        # at most 16
             - name: load.waiting_uncached_tokens   # required; one name of the list below
               multiplier: 1        # what one unit of the metric counts; above 0
             - name: sent.tokens    # a second metric: what the gateway sent since the worker's last report
-          reopen_at_percent: 100   # a worker that reached the limit is overloaded until its load falls to this percent of it;
-                                   # at 100, the default, it has capacity again as soon as its load is under the limit;
+          reopen_at_percent: 90    # a worker that reached the limit is overloaded until its load falls to this percent of it;
+                                   # at 100 it has capacity again as soon as its load is under the limit;
                                    # a whole number, 1 to 100
           headroom_percent: 0      # the percent of the limit kept free; a whole number, 0 to 99
       decode:
@@ -481,7 +480,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
 | `candidate.in_flight` in `single` and `prefill` alone (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight` in `decode` too, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | Under a scheduler, each listed non-`encode` role's load limits name a `sent.` name, or `candidate.in_flight` on `single` or `prefill` | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
-| `load_limits.<role>[].reopen_at_percent`, `90` by default | `reopen_at_percent`, `100` by default | The default turns. A written 90 keeps main's rest. |
 | `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
 | No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |

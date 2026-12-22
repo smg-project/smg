@@ -122,7 +122,8 @@ Otherwise each threshold becomes a load limit for every role in the plan, under 
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
 The limits use the worker's latest load record at any age.
-The worker regains capacity as soon as its load drops below the limits (`reopen_at_percent: 100`).
+An overloaded worker regains capacity at 90 percent of each limit and below it (`reopen_at_percent: 90`).
+Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below the limit.
 
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
