@@ -3174,3 +3174,114 @@ async fn a_canary_by_percent_of_its_controllers_spec_takes_a_sessions_encode_req
     let (mode, by) = (WorkerSelectionMode::EncodePrefillDecode, Draw::Share);
     Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8466)).await;
 }
+
+#[tokio::test]
+async fn a_controller_encode_decision_carries_encoder_overload_lift_beside_pair_liveness_lift() {
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::routers::common::placement::tests::{liveness_fallbacks, overload_fallbacks};
+
+    let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("the encode presets");
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    let [encoder_local, prefill_local, decode_local] = fleet(8470);
+    let encoder_id = served.tell(encoder_local.as_ref());
+    let _prefill_id = served.tell(prefill_local.as_ref());
+    let decode_id = served.tell(decode_local.as_ref());
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 3).await;
+    let engine = app.policy_registry.engine().expect("the gateway's engine");
+    until("the controller's spec in force", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+
+    let controller_worker = |id| {
+        let object = served.holder.object(id).expect("controller holds row");
+        served
+            .holder
+            .registry()
+            .get(&object)
+            .expect("controller worker stands")
+    };
+    let encoder = controller_worker(encoder_id);
+    let decode = controller_worker(decode_id);
+
+    let cases = [
+        ("pair liveness + encoder overload", true, false, true, 1, 1),
+        ("pair liveness only", true, false, false, 0, 1),
+        ("encoder overload only", false, false, true, 1, 0),
+        ("pair overload + encoder overload", false, true, true, 1, 0),
+    ];
+    for (label, decode_stalled, decode_over, encode_over, want_overload, want_liveness) in cases {
+        decode.set_stall(decode_stalled.then_some(StallReason::Wedged));
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&decode, decode_over);
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&encoder, encode_over);
+
+        let items = [vec![7]];
+        let demand = one_image(None);
+        let inputs = PlacementInputs::default();
+        let (placed, rendered) = tokio::time::timeout(WITHIN, async {
+            loop {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let pictured = || {
+                    let mut stated = EncodeStated::default();
+                    stated.media.images = 1;
+                    stated
+                };
+                let admitted = stage.admit_encode_prefill_decode_workers(
+                    MODEL,
+                    || inputs,
+                    None,
+                    &items,
+                    demand,
+                    pictured,
+                );
+                let mut admitted = std::pin::pin!(admitted);
+                let polled = std::future::poll_fn(|context| {
+                    metrics::with_local_recorder(&recorder, || admitted.as_mut().poll(context))
+                });
+                if let Ok(_held) = polled.await {
+                    let rendered = recorder.handle().render();
+                    let controller_picks = rendered
+                        .lines()
+                        .filter(|line| {
+                            line.starts_with("smg_worker_selection_total{")
+                                && line.contains("worker_type=\"prefill\"")
+                                && line.contains("policy=\"controller\"")
+                        })
+                        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                        .sum::<u64>();
+                    if controller_picks > 0 {
+                        break (controller_picks, rendered);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: timed out waiting for controller placement"));
+
+        assert_eq!(placed, 1, "{label}: expected one controller placement");
+        assert_eq!(
+            overload_fallbacks(&rendered),
+            want_overload,
+            "{label}: overload fallback count"
+        );
+        assert_eq!(
+            liveness_fallbacks(&rendered),
+            want_liveness,
+            "{label}: liveness fallback count"
+        );
+    }
+    assert!(stands(&app), "the session stood throughout");
+    served.stopped().await;
+}

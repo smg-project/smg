@@ -622,3 +622,45 @@ async fn a_worker_beside_one_of_fewer_wires_says_no_veto() {
         assert!(silent(&mut peer));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_controller_encode_liveness_and_encoder_overload_lift_reach_the_host_together() {
+    for encode_overload in [true, false] {
+        let mut peer = Peer::new(4);
+        peer.read_hello().await;
+        let pair = PairHost::with_encoders(1, 1, &peer);
+        let host = &pair.host;
+        let lists = pair.lists(&Open);
+        let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS], &[1]);
+        let keys = [Identity::NONE];
+        let items = EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        };
+        let lifted = Cell::default();
+        let request = PlaceRequest {
+            request_id: Some(ID),
+            encode: Some(items),
+            lifted_veto_kept: Some(&lifted),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        };
+        let mut told = pairs_of(&[pair.rows(0)]);
+        let Answer::Decision(decision) = &mut told else {
+            panic!("a pick is a decision");
+        };
+        decision.trace = Some(proto::Trace {
+            lifted: proto::LiftedVeto::Liveness.into(),
+            ..proto::Trace::default()
+        });
+        let mut beside = placed_on(&[pair.encoder(0).0], false);
+        beside.overload_lifted = encode_overload;
+
+        let (_, asked) = host
+            .asked_beside(&mut peer, &request, told, Some(beside))
+            .await;
+        let placement = asked.place(&request).expect("a placement");
+        assert_eq!(lifted.get(), LiftedVeto::Liveness);
+        assert_eq!(placement.encoders.overload_lifted(), encode_overload);
+        drop(placement);
+    }
+}

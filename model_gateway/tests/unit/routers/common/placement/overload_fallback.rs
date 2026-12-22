@@ -22,12 +22,16 @@ fn a_spec_counts_an_overload_fallback_once_at_selection() {
         let handle = recorder.handle();
         let select = || pick(&registry, &policies, PlacementInputs::default());
         let wedged = Some(StallReason::Wedged);
-        for (overloaded, stall) in [(true, None), (true, wedged), (false, None)] {
+        for (overloaded, stall, want_liveness) in
+            [(true, None, 0), (true, wedged, 1), (false, None, 1)]
+        {
             registry.set_worker_overloaded(worker, overloaded);
             worker.set_stall(stall);
             let selected = metrics::with_local_recorder(&recorder, select);
             assert_eq!(selected.url(), worker.url(), "{preset}");
-            assert_eq!(overload_fallbacks(&handle.render()), 1, "{preset}");
+            let rendered = handle.render();
+            assert_eq!(overload_fallbacks(&rendered), 1, "{preset}");
+            assert_eq!(liveness_fallbacks(&rendered), want_liveness, "{preset}");
         }
         assert_eq!(selections_by_policy(&handle.render()).get(preset), Some(&3));
     }

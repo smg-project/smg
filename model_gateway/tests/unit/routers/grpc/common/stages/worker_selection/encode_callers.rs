@@ -952,3 +952,70 @@ fn an_encode_overload_refusal_uses_the_encode_profiles_refusal_block() {
         overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
     );
 }
+
+#[test]
+fn epd_liveness_and_encoder_overload_fallbacks_count_independently() {
+    use smg_grand_central::document::AppliedSpec;
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::routers::common::placement::tests::{liveness_fallbacks, overload_fallbacks};
+
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9173, WorkerType::Encode, "ECCPUConnector"),
+            (9174, WorkerType::Prefill, "ECCPUConnector"),
+            (9175, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let mut spec =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    spec.generation = 1;
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, AppliedSpec::validate(&spec).expect("valid"));
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let encoder = worker_at(&registry, 9173);
+    let decode = worker_at(&registry, 9175);
+
+    let cases = [
+        ("pair liveness + encoder overload", true, false, true, 1, 1),
+        ("pair liveness only", true, false, false, 0, 1),
+        ("encoder overload only", false, false, true, 1, 0),
+        ("pair overload + encoder overload", false, true, true, 1, 0),
+    ];
+    for (label, decode_stalled, decode_over, encode_over, want_overload, want_liveness) in cases {
+        decode.set_stall(decode_stalled.then_some(StallReason::Wedged));
+        registry.set_worker_overloaded(&decode, decode_over);
+        registry.set_worker_overloaded(&encoder, encode_over);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let selected = metrics::with_local_recorder(&recorder, || {
+            stage.select_encode_prefill_decode_workers(
+                MODEL,
+                PlacementInputs::default(),
+                &[vec![1]],
+                tests::one_image(false),
+                None,
+            )
+        });
+        assert!(selected.is_ok(), "{label}: selection failed");
+        let rendered = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&rendered),
+            want_overload,
+            "{label}: overload fallback count"
+        );
+        assert_eq!(
+            liveness_fallbacks(&rendered),
+            want_liveness,
+            "{label}: liveness fallback count"
+        );
+    }
+}

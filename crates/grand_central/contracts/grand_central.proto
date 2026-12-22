@@ -1080,6 +1080,11 @@ message EncodePlaced {
   // The one key was placed in the items' stead. The answer says it: the
   // list's length does not, since one item reads the same either way.
   bool one = 2;
+  // Every compatible encoder stood over its overload thresholds and the
+  // binding steered, so the encoders were picked with the overload veto
+  // lifted. Kept beside `Decision.pick.trace.lifted` so a pair placed via the
+  // liveness lift still reports an encoder overload fallback.
+  bool overload_lifted = 3;
 }
 
 // Credit added to this Decide stream, a delta as HTTP/2's WINDOW_UPDATE:
