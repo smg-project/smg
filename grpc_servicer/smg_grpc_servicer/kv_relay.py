@@ -496,7 +496,7 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
 
 
 class _RankState:
-    __slots__ = ("tiers", "groups", "kindless_copies", "kindless_groups")
+    __slots__ = ("tiers", "groups", "kindless_copies", "kindless_groups", "kindless_budget")
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -508,64 +508,76 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
-        # group_idx -> (tier, block_hash) -> copies forwarded via unknown-group fallback
+        # group_idx -> (tier, block_hash) -> per-group fallback copy cap
         self.kindless_copies: dict[int, dict[tuple[int, int], int]] = {}
-        # (tier, block_hash) -> groups holding fallback copies (at most COPIES_CAP)
+        # (tier, block_hash) -> groups holding fallback copies
         self.kindless_groups: dict[tuple[int, int], set[int]] = {}
+        # (tier, block_hash) -> shared fallback removal budget across groups
+        self.kindless_budget: dict[tuple[int, int], int] = {}
 
     def record_kindless(self, group_idx: int, tier: int, block_hash: int) -> None:
         key = (tier, block_hash)
         bucket = self.kindless_copies.setdefault(group_idx, {})
         bucket[key] = bucket.get(key, 0) + 1
         self.kindless_groups.setdefault(key, set()).add(group_idx)
+        self.kindless_budget[key] = self.kindless_budget.get(key, 0) + 1
+
+    def _purge_kindless_key(self, key: tuple[int, int]) -> None:
+        self.kindless_budget.pop(key, None)
+        for g in self.kindless_groups.pop(key, ()):
+            bucket = self.kindless_copies[g]
+            bucket.pop(key, None)
+            if not bucket:
+                del self.kindless_copies[g]
 
     def clear_kindless_group(self, group_idx: int) -> None:
         for key in self.kindless_copies.pop(group_idx, ()):
             groups = self.kindless_groups.get(key)
-            if groups is not None:
-                groups.discard(group_idx)
-                if not groups:
-                    del self.kindless_groups[key]
-
-    def _drop_kindless(
-        self, group_idx: int, key: tuple[int, int], groups: set[int], amount: int
-    ) -> None:
-        bucket = self.kindless_copies[group_idx]
-        left = bucket[key] - amount
-        if left > 0:
-            bucket[key] = left
-        else:
-            del bucket[key]
-            if not bucket:
-                del self.kindless_copies[group_idx]
+            if groups is None:
+                continue
             groups.discard(group_idx)
+            if not groups:
+                del self.kindless_groups[key]
+                self.kindless_budget.pop(key, None)
+                continue
+            budget = self.kindless_budget[key]
+            if len(groups) < budget:
+                total = sum(self.kindless_copies[g][key] for g in groups)
+                if total < budget:
+                    self.kindless_budget[key] = total
 
     def consume_kindless(
         self, group_idx: int | None, tier: int, block_hash: int, remaining_copies: int
     ) -> None:
         key = (tier, block_hash)
-        groups = self.kindless_groups.get(key)
-        if not groups:
+        budget = self.kindless_budget.get(key)
+        if budget is None:
             return
         if remaining_copies <= 0:
-            for g in self.kindless_groups.pop(key):
-                bucket = self.kindless_copies[g]
-                bucket.pop(key, None)
-                if not bucket:
-                    del self.kindless_copies[g]
+            self._purge_kindless_key(key)
             return
+        groups = self.kindless_groups[key]
         if group_idx is not None and group_idx in groups:
-            self._drop_kindless(group_idx, key, groups, 1)
-        excess = sum(self.kindless_copies[g][key] for g in groups) - remaining_copies
-        if excess > 0:
-            for g in sorted(groups):
-                if excess <= 0:
-                    break
-                take = min(self.kindless_copies[g][key], excess)
-                self._drop_kindless(g, key, groups, take)
-                excess -= take
-        if not groups:
-            del self.kindless_groups[key]
+            bucket = self.kindless_copies[group_idx]
+            left = bucket[key] - 1
+            if left > 0:
+                bucket[key] = left
+            else:
+                del bucket[key]
+                if not bucket:
+                    del self.kindless_copies[group_idx]
+                groups.discard(group_idx)
+            budget -= 1
+        new_budget = min(budget, remaining_copies)
+        if new_budget <= 0 or not groups:
+            self._purge_kindless_key(key)
+            return
+        if new_budget < self.kindless_budget[key]:
+            self.kindless_budget[key] = new_budget
+            for g in groups:
+                bucket = self.kindless_copies[g]
+                if bucket[key] > new_budget:
+                    bucket[key] = new_budget
 
 
 class Normalizer:
@@ -679,7 +691,9 @@ class Normalizer:
                         remaining: dict[tuple[int, int], int] = {}
                         for block_hash in event.block_hashes:
                             key = (tier, block_hash)
-                            avail = remaining.get(key, bucket.get(key, 0))
+                            avail = remaining.get(key)
+                            if avail is None:
+                                avail = min(bucket.get(key, 0), state.kindless_budget.get(key, 0))
                             if avail > 0:
                                 matched.append(block_hash)
                                 remaining[key] = avail - 1
@@ -820,7 +834,7 @@ class Normalizer:
                         else:
                             remaining_copies = record[2] - 1
                             blocks_state[block_hash] = (record[0], record[1], remaining_copies)
-                if state.kindless_groups:
+                if state.kindless_budget:
                     state.consume_kindless(event.group_idx, tier, block_hash, remaining_copies)
         self.counts.forwarded_removed += 1
         return removed
