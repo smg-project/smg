@@ -4297,3 +4297,316 @@ async fn has_registration_in_flight_sees_live_registration_hidden_by_failed_upse
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!queue.has_registration_in_flight(key));
 }
+
+#[tokio::test(start_paused = true)]
+async fn delayed_registration_handed_off_after_failed_patch_does_not_promote_over_newer_live_registration(
+) {
+    let key = Work::Other("fail_a").key();
+
+    for (b_fails, clear_patch_after_b) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let b_name = if b_fails { "fail_b" } else { "b_ok" };
+        let (a_tx, a_rx) = oneshot::channel();
+        let (b_tx, b_rx) = oneshot::channel();
+        let (host, mut started, mut failed) = RaceHost::new(vec![("fail_a", a_rx), (b_name, b_rx)]);
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+        let claim_a = queue
+            .claim_status_if_idle(&Work::Other("fail_a"))
+            .expect("A claims");
+        let id_a = claim_a.claim_id;
+
+        assert_eq!(queue.submit(Work::Other(b_name)).await, Ok(()));
+        assert_eq!(next(&mut started).await, b_name);
+
+        assert_eq!(queue.submit(Work::Update("fail_patch")).await, Ok(()));
+        assert_eq!(next(&mut started).await, "fail_patch");
+        assert_eq!(next(&mut failed).await, "fail_patch");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue
+                .get_status(key)
+                .is_none_or(|st| st.job_type != "Update" || st.status != "failed")
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("failing PATCH records terminal failure");
+
+        assert_eq!(
+            queue
+                .submit_with_claim(Work::Other("fail_a"), claim_a)
+                .await,
+            Ok(true)
+        );
+        assert_eq!(next(&mut started).await, "fail_a");
+        assert_ne!(
+            queue.status_claims.slots.get(key).map(|s| s.id),
+            Some(id_a),
+            "b_fails={b_fails} clear={clear_patch_after_b}: delayed A must not install itself as slot owner over newer live B"
+        );
+
+        b_tx.send(()).unwrap();
+        if b_fails {
+            assert_eq!(next(&mut failed).await, b_name);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert!(
+            queue.claim_status_if_idle(&Work::Other("third")).is_none(),
+            "b_fails={b_fails} clear={clear_patch_after_b}: delayed A must stay guarded while still running"
+        );
+        assert_eq!(
+            queue
+                .submit_unless_registering(Work::Update("blocked_patch"))
+                .await,
+            Ok(false),
+            "b_fails={b_fails} clear={clear_patch_after_b}: submit_unless_registering must see guarded A"
+        );
+        assert!(queue.has_job_in_flight(key));
+
+        if clear_patch_after_b {
+            assert_eq!(queue.submit(Work::Update("patch_ok")).await, Ok(()));
+            assert_eq!(next(&mut started).await, "patch_ok");
+            wait_status_cleared(&queue, key).await;
+            assert!(
+                queue.claim_status_if_idle(&Work::Other("third")).is_none(),
+                "b_fails={b_fails}: guarded A must still block new registration after PATCH clears slot"
+            );
+        }
+
+        a_tx.send(()).unwrap();
+        assert_eq!(next(&mut failed).await, "fail_a");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue.has_job_in_flight(key) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("delayed A completes and releases live registration guard");
+
+        if clear_patch_after_b {
+            assert!(
+                queue.get_status(key).is_none(),
+                "b_fails={b_fails}: superseded A's late failure must not appear after newer PATCH cleared slot"
+            );
+        } else {
+            let status = queue
+                .get_status(key)
+                .expect("PATCH failure must remain visible");
+            assert_eq!(
+                (
+                    status.job_type.as_str(),
+                    status.status.as_str(),
+                    status.message.as_deref(),
+                ),
+                ("Update", "failed", Some("fail_patch create failed")),
+                "b_fails={b_fails}: superseded A's late failure must not overwrite newer PATCH failure"
+            );
+        }
+        let third = queue
+            .claim_status_if_idle(&Work::Other("third"))
+            .expect("third registration admitted once delayed A exits");
+        drop(third);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatched_label_refresh_keeps_key_in_flight_after_plain_patch_clears_slot() {
+    struct RefreshPatchHost {
+        started: mpsc::UnboundedSender<&'static str>,
+        refresh_hold: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl JobHost for RefreshPatchHost {
+        type Job = WorkerJob;
+        const NAME: &'static str = "RefreshPatchHost";
+
+        async fn execute(
+            self: &Arc<Self>,
+            job: &WorkerJob,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            let jt = job.job_type();
+            self.started.send(jt).unwrap();
+            if jt == WorkerJob::REFRESH_LABELS_TYPE {
+                let hold = self.refresh_hold.lock().unwrap().take();
+                if let Some(rx) = hold {
+                    let _ = rx.await;
+                }
+            }
+            Ok(format!("{jt} done"))
+        }
+    }
+
+    let url = "http://refresh-race:8000";
+    let (started_tx, mut started) = mpsc::unbounded_channel();
+    let (refresh_tx, refresh_rx) = oneshot::channel();
+    let host = Arc::new(RefreshPatchHost {
+        started: started_tx,
+        refresh_hold: Mutex::new(Some(refresh_rx)),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 0,
+        },
+        Arc::downgrade(&host),
+    );
+    let jobs: &dyn WorkerJobs = &*queue;
+
+    let patch = WorkerJob::Update {
+        url: url.to_string(),
+        update: Box::new(serde_json::from_str("{}").unwrap()),
+        asker: WorkerJobAsker::Api,
+    };
+    let refresh = WorkerJob::RefreshLabels {
+        url: url.to_string(),
+        asker: WorkerJobAsker::Health,
+    };
+    let removal = WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+
+    // Hold the single channel slot so plain PATCH queues first at tx.reserve(), while
+    // submit_or_defer claims the URL for refresh A before waiting behind PATCH.
+    let held = queue.tx.reserve().await.unwrap();
+    let mut patch_submit = Box::pin(queue.submit(patch));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut patch_submit)
+            .await
+            .is_err()
+    );
+    let mut refresh_submit = Box::pin(queue.submit_or_defer(refresh));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut refresh_submit)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        queue.get_status(url).as_ref().map(|s| s.job_type.as_str()),
+        Some(WorkerJob::REFRESH_LABELS_TYPE),
+        "refresh A claimed the URL before waiting for channel capacity"
+    );
+
+    // Releasing capacity lets PATCH win first, dispatcher pulls PATCH out of the channel, and
+    // refresh A then hands off beneath PATCH.
+    drop(held);
+    assert_eq!(patch_submit.await, Ok(()));
+    assert_eq!(refresh_submit.await, Ok(true));
+
+    // Allow PATCH to run and clear the slot before refresh A starts, then wait for refresh A to
+    // enter execute.
+    queue.concurrency_limit.add_permits(1);
+    assert_eq!(next(&mut started).await, WorkerJob::UPDATE_TYPE);
+    assert_eq!(next(&mut started).await, WorkerJob::REFRESH_LABELS_TYPE);
+    wait_status_cleared(&queue, url).await;
+
+    assert!(
+        jobs.job_in_flight(url),
+        "dispatched label refresh must keep key in flight after plain PATCH clears slot"
+    );
+    assert_eq!(
+        queue.submit_or_defer(removal).await,
+        Ok(false),
+        "submit_or_defer must defer behind an executing label refresh"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "deferred removal must not execute concurrently alongside label refresh"
+    );
+
+    refresh_tx.send(()).unwrap();
+    assert_eq!(next(&mut started).await, WorkerJob::REMOVAL_TYPE);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while jobs.job_in_flight(url) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("deferred removal finishes after label refresh exits");
+}
+
+#[tokio::test(start_paused = true)]
+async fn failing_removal_preserves_failure_after_successful_patch_clears_slot() {
+    let key = Work::Removal("fail_remove").key();
+
+    // Case 1: still-current removal displaced only by a successful PATCH preserves its failure.
+    let (rem_tx, rem_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("fail_remove", rem_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("fail_remove")).await,
+        Ok(true)
+    );
+    assert_eq!(next(&mut started).await, "fail_remove");
+    assert!(queue.has_job_in_flight(key));
+
+    assert_eq!(queue.submit(Work::Update("patch_ok")).await, Ok(()));
+    assert_eq!(next(&mut started).await, "patch_ok");
+    wait_status_cleared(&queue, key).await;
+    assert!(queue.has_job_in_flight(key));
+
+    rem_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "fail_remove");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue.has_job_in_flight(key) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("removal finishes and releases live guard");
+
+    let status = queue.get_status(key).expect(
+        "still-current removal failure must remain visible after successful PATCH cleared slot",
+    );
+    assert_eq!(
+        (
+            status.job_type.as_str(),
+            status.status.as_str(),
+            status.message.as_deref(),
+        ),
+        ("Removal", "failed", Some("fail_remove create failed"))
+    );
+
+    // Case 2: a removal superseded by a newer successful registration must not overwrite it.
+    let (rem_tx, rem_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("fail_remove", rem_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("fail_remove")).await,
+        Ok(true)
+    );
+    assert_eq!(next(&mut started).await, "fail_remove");
+
+    assert_eq!(queue.submit(Work::Update("patch_ok")).await, Ok(()));
+    assert_eq!(next(&mut started).await, "patch_ok");
+    wait_status_cleared(&queue, key).await;
+
+    assert_eq!(queue.submit(Work::Other("reg_ok")).await, Ok(()));
+    assert_eq!(next(&mut started).await, "reg_ok");
+    wait_status_cleared(&queue, key).await;
+
+    rem_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "fail_remove");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue.has_job_in_flight(key) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("superseded removal finishes");
+
+    assert!(
+        queue.get_status(key).is_none(),
+        "removal superseded by a newer registration must not publish failure over registration success"
+    );
+}

@@ -3916,3 +3916,138 @@ async fn delete_stops_pending_data_parallel_post_hidden_by_failed_startup_upsert
         "cancelled POST must release its base ID reservation"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn delete_removes_completed_data_parallel_post_ranks_hidden_by_failed_startup_upsert() {
+    use std::sync::Mutex;
+
+    use openai_protocol::worker::HealthCheckConfig;
+    use smg_worker::workflow::{find_workers_by_url, single_attempt};
+    use tokio::sync::oneshot;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepResult, WorkflowContext,
+        WorkflowDefinition, WorkflowStatus,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::data::WorkerWorkflowData,
+    };
+
+    let context = create_test_app_context();
+    let url = "http://dp-post-completed:8000";
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (allow_tx, allow_rx) = oneshot::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let allow_rx = Arc::new(Mutex::new(Some(allow_rx)));
+    let reg_registry = Arc::clone(&context.worker_registry);
+    let register_step = FunctionStep::new(move |_: &mut WorkflowContext<WorkerWorkflowData>| {
+        let registry = Arc::clone(&reg_registry);
+        let entered = entered_tx.lock().unwrap().take();
+        let allow = allow_rx.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = allow {
+                let _ = rx.await;
+            }
+            for rank in 0..2 {
+                let worker = Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .dp_config(rank, 2)
+                        .health_config(HealthCheckConfig {
+                            drain_settle_secs: 0,
+                            ..Default::default()
+                        })
+                        .build(),
+                );
+                registry.register(worker).expect("dp rank worker registers");
+            }
+            Ok(StepResult::Success)
+        })
+    });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test dp post completion").add_step(
+                StepDefinition::new("register", "Register DP ranks", Arc::new(register_step))
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow),
+            ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let post = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("data-parallel POST accepted");
+
+    entered_rx.await.expect("registration step started");
+    // Advance past the initial poll so wait_for_terminal_state is sleeping on its 100ms poll.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    allow_tx.send(()).unwrap();
+
+    let reg_engine = &context.workflow_engines.get().unwrap().worker_registration;
+    for _ in 0..100 {
+        let completed = reg_engine
+            .state_store()
+            .list_all()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.context.data.config.url == url && s.status == WorkflowStatus::Completed);
+        if completed && find_workers_by_url(&context.worker_registry, url).len() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        find_workers_by_url(&context.worker_registry, url).len(),
+        2,
+        "DP ranks must exist while workflow state is Completed between completion polls"
+    );
+
+    // Hide the still-live POST behind a failed startup upsert status.
+    QueueTest::record_job_completion(
+        Job::REGISTRATION_TYPE,
+        url,
+        Duration::ZERO,
+        &Err("startup upsert failed".to_string()),
+        QueueTest::state(&queue).status_map,
+    );
+    assert_eq!(
+        queue.get_status(url).as_ref().map(|s| s.status.as_str()),
+        Some("failed")
+    );
+    assert!(
+        add_worker_in_flight(&queue, url),
+        "live POST hidden behind failed startup upsert must still be in flight"
+    );
+
+    context
+        .worker_service
+        .delete_worker(post.worker_id.as_str())
+        .await
+        .expect("DELETE succeeds");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.job_in_flight(url) || QueueTest::kept_for(&queue, url) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("POST and deferred pinned removal finish");
+
+    assert!(
+        find_workers_by_url(&context.worker_registry, url).is_empty(),
+        "DELETE must enqueue pinned removal and remove completed data-parallel POST ranks instead of relying on an unread cancel mark"
+    );
+}

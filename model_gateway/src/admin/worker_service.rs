@@ -939,7 +939,10 @@ impl WorkerService {
             let cancelled = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
+            if cancelled > 0
+                && self.worker_registry.get(&worker_id).is_none()
+                && find_workers_by_url(&self.worker_registry, &url).is_empty()
+            {
                 return Ok(DeleteWorkerResult { worker_id, url });
             }
         }

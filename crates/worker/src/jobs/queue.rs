@@ -107,22 +107,50 @@ struct ClaimSlot {
     displaced: Vec<(u64, JobStatus)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LiveRemoval {
+    id: Option<u64>,
+    current: bool,
+}
+
 /// Claim slots, legacy ids, live removals (`None` while waiting for a slot, `Some(id)` once
-/// dispatched), and live post-cleanup registrations, written only under the key's `status_map`
-/// entry lock (always acquired first). Displaced claims and live registrations are sorted by id,
-/// oldest first, with displaced claims below the slot's active id.
+/// dispatched), live post-cleanup registrations, and live non-registration/non-removal jobs,
+/// written only under the key's `status_map` entry lock (always acquired first). Displaced claims
+/// and live registrations are sorted by id, oldest first, with displaced claims below the slot's
+/// active id.
 #[derive(Default)]
 struct Claims {
     slots: DashMap<String, ClaimSlot>,
     legacy: DashMap<(String, &'static str), u64>,
-    live_removals: DashMap<String, Option<u64>>,
+    live_removals: DashMap<String, LiveRemoval>,
     live_regs: DashMap<String, Vec<(u64, Option<JobStatus>)>>,
+    live_others: DashMap<String, Vec<(u64, &'static str)>>,
     next: AtomicU64,
 }
 
 impl Claims {
     fn has_live_reg(&self, url: &str) -> bool {
         self.live_regs.get(url).is_some_and(|v| !v.is_empty())
+    }
+
+    fn has_newer_live_reg(&self, url: &str, id: u64) -> bool {
+        self.live_regs
+            .get(url)
+            .is_some_and(|regs| regs.last().is_some_and(|(p, _)| *p > id))
+    }
+
+    fn has_live_other(&self, url: &str) -> bool {
+        self.live_others.get(url).is_some_and(|v| !v.is_empty())
+    }
+
+    fn has_live_other_type(&self, url: &str, job_type: &'static str) -> bool {
+        self.live_others
+            .get(url)
+            .is_some_and(|v| v.iter().any(|(_, jt)| *jt == job_type))
+    }
+
+    fn has_live_job(&self, url: &str) -> bool {
+        self.live_removals.contains_key(url) || self.has_live_reg(url) || self.has_live_other(url)
     }
 
     fn retire_regs_through(&self, url: &str, rem_id: u64) {
@@ -159,6 +187,7 @@ type StatusPair<'a> = (&'a Arc<DashMap<String, JobStatus>>, &'a Arc<Claims>);
 enum LiveKind {
     Removal(Option<u64>),
     Reg(u64),
+    Other(u64),
 }
 
 struct LiveGuard {
@@ -181,35 +210,66 @@ impl LiveGuard {
     }
 
     fn insert_removal_locked(pair: StatusPair<'_>, url: &str, id: Option<u64>) -> Self {
-        pair.1.live_removals.insert(url.to_string(), id);
+        let current = id.is_none_or(|rem_id| !pair.1.has_newer_live_reg(url, rem_id));
+        pair.1
+            .live_removals
+            .insert(url.to_string(), LiveRemoval { id, current });
         Self::new(pair, url, LiveKind::Removal(id))
     }
 
-    fn acquire_reg_locked(pair: StatusPair<'_>, url: &str, id: u64, status: JobStatus) -> Self {
+    fn acquire_reg_locked(
+        pair: StatusPair<'_>,
+        url: &str,
+        id: u64,
+        status: Option<JobStatus>,
+    ) -> Self {
+        if let Some(mut rem) = pair.1.live_removals.get_mut(url) {
+            if rem.id.is_some_and(|rem_id| rem_id < id) {
+                rem.current = false;
+            }
+        }
         let mut regs = pair.1.live_regs.entry(url.to_string()).or_default();
         match regs.binary_search_by_key(&id, |(p, _)| *p) {
-            Ok(pos) => regs[pos].1 = Some(status),
-            Err(pos) => regs.insert(pos, (id, Some(status))),
+            Ok(pos) => regs[pos].1 = status,
+            Err(pos) => regs.insert(pos, (id, status)),
         }
         drop(regs);
         Self::new(pair, url, LiveKind::Reg(id))
     }
 
-    fn is_removal(&self) -> bool {
-        matches!(self.kind, LiveKind::Removal(_))
+    fn acquire_other_locked(
+        pair: StatusPair<'_>,
+        url: &str,
+        id: u64,
+        job_type: &'static str,
+    ) -> Self {
+        let mut others = pair.1.live_others.entry(url.to_string()).or_default();
+        match others.binary_search_by_key(&id, |(p, _)| *p) {
+            Ok(pos) => others[pos].1 = job_type,
+            Err(pos) => others.insert(pos, (id, job_type)),
+        }
+        drop(others);
+        Self::new(pair, url, LiveKind::Other(id))
     }
 
     fn mark_dispatched_locked(&mut self, id: u64) {
+        let current = !self.claims.has_newer_live_reg(&self.url, id);
         self.kind = LiveKind::Removal(Some(id));
-        self.claims.live_removals.insert(self.url.clone(), Some(id));
+        self.claims.live_removals.insert(
+            self.url.clone(),
+            LiveRemoval {
+                id: Some(id),
+                current,
+            },
+        );
     }
 
     fn remove_locked(claims: &Claims, url: &str, kind: LiveKind) -> bool {
         match kind {
             LiveKind::Removal(val) => claims
                 .live_removals
-                .remove_if(url, |_, v| *v == val)
-                .is_some(),
+                .remove_if(url, |_, v| v.id == val)
+                .is_some_and(|(_, v)| v.current),
             LiveKind::Reg(id) => {
                 let mut removed = false;
                 if let Entry::Occupied(mut regs) = claims.live_regs.entry(url.to_string()) {
@@ -218,6 +278,18 @@ impl LiveGuard {
                     removed = regs.get().len() < before;
                     if regs.get().is_empty() {
                         regs.remove();
+                    }
+                }
+                removed
+            }
+            LiveKind::Other(id) => {
+                let mut removed = false;
+                if let Entry::Occupied(mut others) = claims.live_others.entry(url.to_string()) {
+                    let before = others.get().len();
+                    others.get_mut().retain(|(p, _)| *p != id);
+                    removed = others.get().len() < before;
+                    if others.get().is_empty() {
+                        others.remove();
                     }
                 }
                 removed
@@ -703,6 +775,9 @@ impl<H: JobHost> JobQueue<H> {
                 let reg = H::Job::REGISTRATION_TYPE;
                 let busy = (job_type == reg && claims.is_some_and(|c| c.has_live_reg(url)))
                     || (is_removal && claims.is_some_and(|c| c.live_removals.contains_key(url)))
+                    || (job_type != reg
+                        && !is_removal
+                        && claims.is_some_and(|c| c.has_live_other_type(url, job_type)))
                     || (legacy
                         && claims
                             .is_some_and(|c| c.legacy.contains_key(&(url.to_string(), job_type))));
@@ -908,11 +983,7 @@ impl<H: JobHost> JobQueue<H> {
         let claims = pair.map(|(_, c)| &**c);
         match status_map.entry(url.to_string()) {
             Entry::Occupied(e) if is_in_flight(e.get()) => None,
-            _ if claims
-                .is_some_and(|c| c.live_removals.contains_key(url) || c.has_live_reg(url)) =>
-            {
-                None
-            }
+            _ if claims.is_some_and(|c| c.has_live_job(url)) => None,
             entry => {
                 let (id, _guard) = Self::stamp_locked(entry, claims, job_type, false);
                 let live = if is_removal {
@@ -922,10 +993,19 @@ impl<H: JobHost> JobQueue<H> {
                         }
                     }
                     pair.map(|p| LiveGuard::insert_removal_locked(p, url, dispatched.then_some(id)))
-                } else if dispatched && job_type == H::Job::REGISTRATION_TYPE && id != 0 {
-                    pair.map(|p| {
-                        LiveGuard::acquire_reg_locked(p, url, id, JobStatus::pending(job_type, url))
-                    })
+                } else if dispatched && id != 0 {
+                    if job_type == H::Job::REGISTRATION_TYPE {
+                        pair.map(|p| {
+                            LiveGuard::acquire_reg_locked(
+                                p,
+                                url,
+                                id,
+                                Some(JobStatus::pending(job_type, url)),
+                            )
+                        })
+                    } else {
+                        pair.map(|p| LiveGuard::acquire_other_locked(p, url, id, job_type))
+                    }
                 } else {
                     None
                 };
@@ -1096,11 +1176,11 @@ impl<H: JobHost> JobQueue<H> {
     pub(super) fn has_job_in_flight(&self, url: &str) -> bool {
         let entry = self.status_map.entry(url.to_string());
         matches!(&entry, Entry::Occupied(e) if is_in_flight(e.get()))
-            || self.status_claims.live_removals.contains_key(url)
-            || self.status_claims.has_live_reg(url)
+            || self.status_claims.has_live_job(url)
     }
 
-    /// Returns whether a registration for the key is pending or executing.
+    /// Returns whether a registration for the key is pending or executing; one that a removal
+    /// claimed after it has dispatched over no longer counts, though its job may still run.
     pub fn has_registration_in_flight(&self, url: &str) -> bool {
         let entry = self.status_map.entry(url.to_string());
         matches!(
@@ -1327,12 +1407,23 @@ impl<H: JobHost> JobQueue<H> {
             return None;
         }
         let active_rem = (!is_removal)
-            .then(|| claims.and_then(|c| c.live_removals.get(url).and_then(|r| *r)))
+            .then(|| claims.and_then(|c| c.live_removals.get(url).and_then(|r| r.id)))
             .flatten();
         if let Some(id) = claim_id {
             if id != 0 && active_rem.is_some_and(|rem_id| id < rem_id) {
+                let live = (job_type != H::Job::REGISTRATION_TYPE)
+                    .then(|| pair.map(|p| LiveGuard::acquire_other_locked(p, url, id, job_type)))
+                    .flatten();
                 drop(entry);
-                return Some((id, None));
+                return Some((id, live));
+            }
+            if id != 0
+                && job_type == H::Job::REGISTRATION_TYPE
+                && claims.is_some_and(|c| c.has_newer_live_reg(url, id))
+            {
+                let live = pair.map(|p| LiveGuard::acquire_reg_locked(p, url, id, None));
+                drop(entry);
+                return Some((id, live));
             }
         }
         let (id, _guard) = match (claim_id, entry) {
@@ -1380,10 +1471,19 @@ impl<H: JobHost> JobQueue<H> {
             } else {
                 pair.map(|p| LiveGuard::insert_removal_locked(p, url, Some(id)))
             }
-        } else if job_type == H::Job::REGISTRATION_TYPE && id != 0 {
-            pair.map(|p| {
-                LiveGuard::acquire_reg_locked(p, url, id, JobStatus::pending(job_type, url))
-            })
+        } else if id != 0 {
+            if job_type == H::Job::REGISTRATION_TYPE {
+                pair.map(|p| {
+                    LiveGuard::acquire_reg_locked(
+                        p,
+                        url,
+                        id,
+                        Some(JobStatus::pending(job_type, url)),
+                    )
+                })
+            } else {
+                pair.map(|p| LiveGuard::acquire_other_locked(p, url, id, job_type))
+            }
         } else {
             None
         };
@@ -1414,14 +1514,18 @@ impl<H: JobHost> JobQueue<H> {
                 }
             }
         }
-        let is_removal = live.as_ref().is_some_and(LiveGuard::is_removal);
+        let live_kind = live.as_ref().map(|g| g.kind);
+        let is_removal = matches!(live_kind, Some(LiveKind::Removal(_)));
+        let is_reg = matches!(live_kind, Some(LiveKind::Reg(_)));
         let mut superseded = false;
+        let mut current_removal = false;
         if let Some(mut g) = live.take() {
             let released = g.release_locked();
             if let Some((c, id)) = claim {
                 if is_removal {
+                    current_removal = released;
                     c.retire_regs_through(url, id);
-                } else if released {
+                } else if is_reg && released {
                     c.supersede_older_regs(url, id);
                     superseded = true;
                 }
@@ -1496,11 +1600,24 @@ impl<H: JobHost> JobQueue<H> {
                     entry.remove();
                 }
             },
-            Entry::Vacant(entry) => {
-                if let Some(status) = status.filter(|_| claim.is_none()) {
+            Entry::Vacant(entry) => match status {
+                Some(status) if claim.is_none() => {
                     entry.insert(status);
                 }
-            }
+                Some(terminal) if current_removal && !is_in_flight(&terminal) => {
+                    if let Some((c, id)) = claim {
+                        c.slots.insert(
+                            url.to_string(),
+                            ClaimSlot {
+                                id,
+                                displaced: Vec::new(),
+                            },
+                        );
+                    }
+                    entry.insert(terminal);
+                }
+                _ => {}
+            },
         }
     }
 

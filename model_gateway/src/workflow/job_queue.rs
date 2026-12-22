@@ -263,6 +263,8 @@ pub(crate) async fn cancel_registration(
     worker_url: &str,
     worker_id: &WorkerId,
 ) -> Result<usize, String> {
+    use smg_worker::workflow::find_workers_by_url;
+
     let Some(context) = queue.host() else {
         return Err(format!(
             "Job queue shutting down: {} dropped",
@@ -270,7 +272,11 @@ pub(crate) async fn cancel_registration(
         ));
     };
     let (cancelled, upsert_running) = cancel_registration_states(&context, worker_url).await?;
-    if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
+    if cancelled > 0
+        || upsert_running
+        || !add_worker_in_flight(queue, worker_url)
+        || !find_workers_by_url(&context.worker_registry, worker_url).is_empty()
+    {
         return Ok(cancelled);
     }
     // The job may have saved its state since the listing above: a second listing catches that, and
@@ -287,6 +293,7 @@ pub(crate) async fn cancel_registration(
         || upsert_running
         || !add_worker_in_flight(queue, worker_url)
         || context.worker_registry.get_url_by_id(worker_id).as_deref() != Some(worker_url)
+        || !find_workers_by_url(&context.worker_registry, worker_url).is_empty()
     {
         queue.clear_cancel_mark(worker_id);
         return Ok(cancelled);
