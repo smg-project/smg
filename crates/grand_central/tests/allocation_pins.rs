@@ -1473,6 +1473,17 @@ mod in_process {
                 });
                 assert_eq!(calls, 0, "publishing stated {n} workers with member index");
                 assert_eq!(indexed.workers().len(), n);
+                let (pos, pos_calls) = allocations_during(|| {
+                    indexed
+                        .member_index()
+                        .expect("member index")
+                        .position_of(indexed.workers(), &indexed.workers()[n - 1])
+                });
+                assert_eq!(pos, Some(n - 1));
+                assert_eq!(
+                    pos_calls, 0,
+                    "first position_of on {n} indexed workers allocates nothing"
+                );
             }
         }
     }

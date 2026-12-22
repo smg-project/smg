@@ -369,13 +369,22 @@ impl fmt::Debug for PoolMemberIndex {
 }
 
 impl PoolMemberIndex {
-    /// Builds a pool index with its URL-fingerprint map populated up front.
+    /// Builds a pool index with both its URL-fingerprint and pointer maps populated up front.
     #[must_use]
     pub fn from_workers(workers: &Workers) -> Arc<Self> {
+        let mut by_url_fingerprint =
+            FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
+        let mut by_address = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
+        for (place, worker) in workers.iter().enumerate() {
+            by_url_fingerprint
+                .entry(url_fingerprint(worker.url()))
+                .or_insert(place);
+            by_address.entry(worker_address(worker)).or_insert(place);
+        }
         Arc::new(Self {
             workers: Arc::clone(workers),
-            by_url_fingerprint: OnceLock::from(build_url_fingerprints(workers)),
-            by_address: OnceLock::new(),
+            by_url_fingerprint: OnceLock::from(by_url_fingerprint),
+            by_address: OnceLock::from(by_address),
         })
     }
 
@@ -880,7 +889,7 @@ mod tests {
             .expect("external index");
         assert!(Arc::ptr_eq(http_idx, ext_idx));
         assert!(http_idx.by_url_fingerprint.get().is_some());
-        assert!(http_idx.by_address.get().is_none());
+        assert!(http_idx.by_address.get().is_some());
         assert!(snapshot.pool_summary(RoutingPool::HttpRegular).is_none());
         assert!(snapshot
             .pool_member_index(RoutingPool::GrpcPrefill)
@@ -907,6 +916,7 @@ mod tests {
         let rotated: Workers = Arc::from([Arc::clone(&counted_grpc), Arc::clone(&counted_ext)]);
         let lazy = PoolMemberIndex::lazy(&list);
         assert!(lazy.by_url_fingerprint.get().is_none());
+        assert!(lazy.by_address.get().is_none());
         assert_eq!(lazy.position_of(&list, &counted_grpc), Some(1));
         assert_eq!(url_reads.load(Ordering::Relaxed), 0);
         assert!(lazy.by_url_fingerprint.get().is_none());
