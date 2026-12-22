@@ -60,8 +60,12 @@ TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
 rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`
 (a run in progress refused with `success: false`, the trace file written at
 the stop). `Embed` answers on the vLLM and SGLang wires with a vector fixed by
-the input ids. The other RPCs (`GetTokenizer`, LoRA) return `unimplemented` (a
-replay answers `GetTokenizer` where its recording holds the fetch). The
+the input ids. `GetTokenizer` streams a recorded fetch or `--tokenizer-bundle`
+(only production tokenizer files and `.tiktoken`/`.jinja`/`.model` suffixes),
+and otherwise returns `unimplemented` along with LoRA RPCs. `--advertised-tokenizer-path`
+overrides the path reported in `GetModelInfo` while keeping `--tokenizer` for
+worker-local tokenization (the start refuses it with `--grpc-wire trtllm`, whose
+`GetModelInfo` states no tokenizer path). The
 TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`, which has no
 admin fan-out RPCs: its `HealthCheck` answers the status `OK`, its server info
 one width of each parallel kind, and its `Embed` answers `unimplemented`, as
@@ -336,7 +340,16 @@ experiments against it transfer to engines:
   FCFS while budget and KV room remain. A queued request whose client has gone
   (its stream closed with no abort) leaves the queue at the next pass, without
   a prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
-  that contains prefill runs prefill only.
+  that contains prefill runs prefill only. Adding `--prefill-plan-ahead true`
+  (requires `--prefill-first true`) models an engine that plans its next pass
+  while the current one runs: it fixes the next pass whenever a prefill-only
+  pass is put together or prefill work (prompts still waiting or a running
+  chunked prefill) remains when a pass is put together. Prompts already waiting
+  then remain eligible for the following pass (or it runs as a decode pass if
+  none is waiting), so prompts arriving during that pass are admitted at
+  earliest on the pass after it unless the following pass would be empty; when
+  only decode passes run and nothing waits, or while idle, arrivals are
+  admitted as before.
 - **block-level KV pool** — `--kv-blocks`/`--kv-tokens` physical blocks of
   `--block-size` tokens, keyed by content hash with reference counts; idle
   cached blocks sit in an LRU and are evicted head-first when an allocation
@@ -429,6 +442,7 @@ experiments against it transfer to engines:
 | `--prefix-cache` | true | prefix caching + KV events |
 | `--grpc-kv-events` | true | serve the gRPC subscription to KV-cache events; `false` refuses it as an engine without the call does, so a gateway hears no KV event from the process over gRPC, while the engines keep their prefix cache and the load records stay served (the ZMQ publishers are not touched) |
 | `--prefill-first` | false | SGLang-style prefill-only passes |
+| `--prefill-plan-ahead` | false | with `--prefill-first true`, fix the next pass whenever a prefill-only pass is put together or prefill work remains waiting when a pass is put together, so arrivals during that pass wait until the pass after (unless the following pass would be empty); requires `--prefill-first true` |
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
 | `--media-tokens-per-item` | 0 | prompt tokens each image, audio or video part in the content of a message of an HTTP chat or Messages request adds where the part stands among the words, in the prefill and the usage of a simulated or scripted answer (a canned answer keeps its one prompt token); set, the generate routes also take a body past 2 MiB; 0 reads the prompt by its text alone |
@@ -1104,9 +1118,10 @@ what the engine says; the file replays later with no engine behind it.
   or through the admin API is not read on any wire, and neither are the
   server arguments set there on the wire of the recording. A replay
   answers `GetTokenizer` with the recorded chunks where the info file holds
-  a fetch of its wire, unless it was started with a `--tokenizer` path
-  other than the `--model` path: then, and with no fetch recorded, the call
-  is `unimplemented` as on any mock. The fetches a replay answers share the
+  a fetch of its wire, unless it was started with `--advertised-tokenizer-path`
+  or a `--tokenizer` path other than the `--model` path: in those cases, and
+  whenever no fetch is recorded, it streams `--tokenizer-bundle` if set, or
+  returns `unimplemented` as on any mock. The fetches a replay answers share the
   one copy of the recorded bundle it keeps; each holds one chunk beside it
   at a time.
 - One recording of text requests serves all three wires: the fields the

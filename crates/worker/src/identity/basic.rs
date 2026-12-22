@@ -252,12 +252,19 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Enable bounded load-transition recording on this worker for sample-time baseline
     /// reconciliation.
-    fn enable_load_timeline(&self) {}
+    fn enable_load_timeline(&self) {
+        if let Some(runtime) = self.runtime_state() {
+            runtime.enable_load_timeline();
+        }
+    }
 
     /// `None` when unknown: timeline inactive, `start` predates retained history, or local load
     /// changed across `(start, end]`.
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
-        (start == end).then(|| self.load())
+        match self.runtime_state() {
+            Some(runtime) => runtime.load_at_window(start, end),
+            None => (start == end).then(|| self.load()),
+        }
     }
 
     fn increment_load(&self);
@@ -1316,7 +1323,7 @@ impl BasicWorker {
         }
         drop(breaker);
         if rt.published_state() & BREAKER_OPEN_BIT != 0 && self.is_active_publisher(rt) {
-            self.publish_state_under(rt, false);
+            self.publish_state_under(rt, false, None);
         }
         state
     }
@@ -1333,6 +1340,7 @@ impl BasicWorker {
         if breaker.open_window_left().is_some() {
             return CircuitState::Open;
         }
+        let in_flight = rt.begin_routing_mutation();
         let guard = rt.begin_routing_write();
         let (state, transitioned) = breaker.state_with_transition();
         drop((breaker, guard));
@@ -1341,7 +1349,7 @@ impl BasicWorker {
                 && rt.published_state() & (BREAKER_OPEN_BIT | STALE_BIT) != 0
                 && self.is_active_publisher(rt))
         {
-            self.publish_state_under(rt, false);
+            self.publish_state_under(rt, false, Some(in_flight));
         }
         state
     }
@@ -1355,11 +1363,17 @@ impl BasicWorker {
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
-    fn publish_state_under(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) {
+    fn publish_state_under(
+        &self,
+        rt: &Arc<WorkerRuntime>,
+        forget_previous: bool,
+        in_flight: Option<crate::runtime::RoutingMutationGuard>,
+    ) {
         let notify = {
             let _publish = rt.publish_lock();
             self.publish_state_locked(rt, forget_previous)
         };
+        drop(in_flight);
         rt.notify_or_defer_readiness(usize::from(notify));
     }
 
@@ -1645,7 +1659,19 @@ impl BasicWorker {
                 .store(other.engine_activity.load_full());
         }
 
-        let (prev_runtime, notify) = {
+        let other_cb = other.circuit_breaker.load_full();
+        let same_breaker = other_cb.config() == self.circuit_breaker.load().config();
+        let (prev_runtime, notify) = if !direct_handoff
+            && !same_breaker
+            && !Arc::ptr_eq(&self.runtime.load(), &shared_runtime)
+        {
+            self.publish_generation.store(0, Ordering::Release);
+            let prev_runtime = self.runtime.swap(Arc::clone(&shared_runtime));
+            if other.is_active_publisher(&shared_runtime) {
+                shared_runtime.invalidate_handle_summaries(other.handle_id, false);
+            }
+            (prev_runtime, false)
+        } else {
             let _publish = shared_runtime.publish_lock();
             let other_cb = other.circuit_breaker.load_full();
             let same_breaker = other_cb.config() == self.circuit_breaker.load().config();
@@ -1777,12 +1803,21 @@ impl BasicWorker {
         read(self.metadata.spec.models.all())
     }
 
+    fn begin_routing_mutation(&self) -> crate::runtime::RoutingMutationGuard {
+        self.runtime.load().begin_routing_mutation()
+    }
+
+    #[cfg(test)]
     fn publish_state(&self) {
-        self.publish_state_under(&self.runtime.load(), false);
+        self.publish_state_with(None);
+    }
+
+    fn publish_state_with(&self, in_flight: Option<crate::runtime::RoutingMutationGuard>) {
+        self.publish_state_under(&self.runtime.load(), false, in_flight);
     }
 
     pub(crate) fn publish_liveness_state(&self, rt: &Arc<WorkerRuntime>) {
-        self.publish_state_under(rt, false);
+        self.publish_state_under(rt, false, None);
         self.signal_liveness();
     }
 
@@ -1805,6 +1840,7 @@ impl BasicWorker {
         (overloaded, true)
     }
 
+    #[cfg(test)]
     fn write_breaker<R>(&self, guard: bool, f: impl FnOnce() -> R) -> R {
         Self::write_breaker_on(&self.runtime.load(), guard, f)
     }
@@ -1895,13 +1931,14 @@ impl BasicWorker {
     /// recorded.
     pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
         let rt = self.runtime.load();
+        let in_flight = (!success).then(|| rt.begin_routing_mutation());
         let recorded = Self::write_breaker_on(&rt, !success, || {
             breaker.record_outcome_while_closed(success)
         });
         if (recorded && breaker.peek_state() == CircuitState::Open)
             || (!success && rt.published_state() & STALE_BIT != 0 && self.is_active_publisher(&rt))
         {
-            self.publish_state_under(&rt, false);
+            self.publish_state_under(&rt, false, in_flight);
         }
         recorded
     }
@@ -2119,9 +2156,10 @@ impl Worker for BasicWorker {
     }
 
     fn set_status(&self, status: WorkerStatus) {
+        let in_flight = self.begin_routing_mutation();
         self.runtime.load().set_status(status);
         Metrics::set_worker_health(self.url(), status == WorkerStatus::Ready);
-        self.publish_state();
+        self.publish_state_with(Some(in_flight));
     }
 
     fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
@@ -2289,9 +2327,10 @@ impl Worker for BasicWorker {
     }
 
     fn set_overloaded(&self, overloaded: bool) -> bool {
+        let in_flight = self.begin_routing_mutation();
         let changed = self.runtime.load().set_overloaded(overloaded);
         if changed {
-            self.publish_state();
+            self.publish_state_with(Some(in_flight));
         }
         changed
     }
@@ -2301,9 +2340,10 @@ impl Worker for BasicWorker {
     }
 
     fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        let in_flight = self.begin_routing_mutation();
         let changed = self.runtime.load().set_stall(reason);
         if changed {
-            self.publish_state();
+            self.publish_state_with(Some(in_flight));
             self.signal_liveness();
         }
         changed
@@ -2327,22 +2367,23 @@ impl Worker for BasicWorker {
     }
 
     fn reset_circuit_breaker(&self) {
-        self.write_breaker(true, || self.circuit_breaker.load().reset());
-        self.publish_state();
+        let rt = self.runtime.load();
+        let in_flight = rt.begin_routing_mutation();
+        Self::write_breaker_on(&rt, true, || self.circuit_breaker.load().reset());
+        self.publish_state_under(&rt, false, Some(in_flight));
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
-        let breaker = self.circuit_breaker.load();
-        if self.write_breaker(true, || breaker.try_half_open()) {
-            self.publish_state();
+        let rt = self.runtime.load();
+        let g = rt.begin_routing_mutation();
+        if Self::write_breaker_on(&rt, true, || self.circuit_breaker.load().readmit()) {
+            self.publish_state_under(&rt, false, Some(g));
             return true;
         }
-        breaker.clear_failure_streak();
-        let rt = self.runtime.load();
         if rt.published_state() & (BREAKER_OPEN_BIT | STALE_BIT) != 0
             && self.is_active_publisher(&rt)
         {
-            self.publish_state_under(&rt, false);
+            self.publish_state_under(&rt, false, Some(g));
         }
         false
     }
@@ -2388,7 +2429,7 @@ impl Worker for BasicWorker {
             return true;
         }
         if code & STALE_BIT != 0 && owns_code && self.is_active_publisher(&rt) {
-            self.publish_state_under(&rt, false);
+            self.publish_state_under(&rt, false, None);
         }
         !rt.is_overloaded() && self.routing_state_slow(&rt).eligible()
     }
@@ -2430,7 +2471,7 @@ impl Worker for BasicWorker {
             };
         }
         if code & STALE_BIT != 0 && owns_code && self.is_active_publisher(&rt) {
-            self.publish_state_under(&rt, false);
+            self.publish_state_under(&rt, false, None);
         }
         self.routing_state_slow(&rt)
     }
@@ -2443,11 +2484,12 @@ impl Worker for BasicWorker {
     }
 
     fn record_circuit_breaker_outcome(&self, success: bool) {
+        let rt = self.runtime.load();
+        let in_flight = (!success).then(|| rt.begin_routing_mutation());
         let breaker = self.circuit_breaker.load();
         // The timeout's move from open to half-open belongs to the routing decision's read, not to
         // this record.
         let before = breaker.peek_state();
-        let rt = self.runtime.load();
         Self::write_breaker_on(&rt, !success, || breaker.record_outcome(success));
         let after = breaker.peek_state();
         // A record that finds the breaker open publishes too: a selection's read may have moved it
@@ -2456,7 +2498,7 @@ impl Worker for BasicWorker {
             || after == CircuitState::Open
             || (!success && rt.published_state() & STALE_BIT != 0 && self.is_active_publisher(&rt))
         {
-            self.publish_state_under(&rt, false);
+            self.publish_state_under(&rt, false, in_flight);
         }
     }
 
@@ -2469,7 +2511,7 @@ impl Worker for BasicWorker {
     }
 
     fn republish_state(&self) {
-        self.publish_state_under(&self.runtime.load(), true);
+        self.publish_state_under(&self.runtime.load(), true, None);
     }
 
     fn record_outcome(&self, status_code: u16) {

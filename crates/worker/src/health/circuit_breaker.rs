@@ -356,11 +356,15 @@ impl CircuitBreaker {
         cause: Option<&'static str>,
         step: impl FnOnce(&mut Circuit),
     ) -> (Circuit, Circuit) {
+        #[cfg(test)]
+        crate::runtime::summary_hook(16);
         let (read, left) = {
             let mut circuit = self.circuit.lock();
             let read = *circuit;
             step(&mut circuit);
             if circuit.state != read.state {
+                #[cfg(test)]
+                crate::runtime::summary_hook(17);
                 self.routing
                     .store(circuit.routing_word(), Ordering::Release);
             }
@@ -447,6 +451,18 @@ impl CircuitBreaker {
         if read.state == CircuitState::Closed {
             self.publish_counts(None);
         }
+    }
+
+    pub(crate) fn readmit(&self) -> bool {
+        let (read, _) = self.change(Some("health returned"), |circuit| match circuit.state {
+            CircuitState::Open => circuit.enter(CircuitState::HalfOpen, now_ms()),
+            CircuitState::Closed => circuit.failures = 0,
+            CircuitState::HalfOpen => {}
+        });
+        if read.state == CircuitState::Closed {
+            self.publish_counts(None);
+        }
+        read.state == CircuitState::Open
     }
 
     /// Decided again under the lock: a circuit opened again since the routing read keeps its full

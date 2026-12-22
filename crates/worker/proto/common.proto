@@ -35,6 +35,10 @@ message SubscribeKvEventsRequest {
   // by load and keeps no KV index. A servicer that predates the field
   // streams its events too; such a subscriber drops them.
   bool loads_only = 3;
+  // The subscriber takes stores in KvBlocksStored's flat form instead of
+  // blocks with token_ids. A servicer that predates the field, or does not
+  // implement it, sends blocks: the subscriber reads either, per store.
+  bool content_hashes_only = 4;
 }
 
 message KvEventBatch {
@@ -269,13 +273,26 @@ message KvBlocksStored {
   // Request context that stored the blocks (attribution only).
   optional string session_id = 10;
   // Cache namespace: LoRA adapter and cache salt the block hashes were
-  // computed under. Consumers fold them into their own content hashes.
+  // computed under. Consumers fold them into content hashes derived from
+  // `blocks`; in the flat form `content_hashes` already includes them.
   optional string lora_name = 11;
   optional string cache_salt = 12;
   // The cache groups that hold the blocks after this store, bit i for the
   // engine's group i, from a publisher that reports a boundary once for
   // every group; group_idx then names the lowest group the store is about.
   optional uint64 group_mask = 13;
+  // Flat form for content_hashes_only subscribers, sent with `blocks` empty
+  // (never mixed with non-empty `blocks`). `block_hashes` and `content_hashes`
+  // are parallel: `content_hashes[i]` is block `i`'s XXH3-64 over its
+  // `token_ids` (4 little-endian bytes each) via
+  // `kv_index::salt::content_hash_with_seed` seeded by
+  // `kv_index::salt::namespace_seed(lora_name, cache_salt)` (base
+  // `XXH3_SEED = 1337`). `content_hashes` is empty when the blocks carry no
+  // `token_ids` (a cache group's store); otherwise it matches `block_hashes`
+  // in length. `block_size` is tokens per block, 0 when unknown.
+  repeated sfixed64 block_hashes = 14;
+  repeated fixed64 content_hashes = 15;
+  uint32 block_size = 16;
 }
 
 // One entry of an engine's per-block `extra_keys`: the inputs beyond token
