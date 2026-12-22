@@ -2181,7 +2181,7 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is);
+            let (mut cleared, gained) = since.restated(was, is);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let release = load.rejudge_release.swap(false, SeqCst);
@@ -2203,7 +2203,10 @@ impl Held {
             let freed_sized_room = sized_pool
                 && freed_sized_room
                 && load_limits.counts_for_release(load.over.load(SeqCst));
-            if (cleared || freed_sized_room || (sized_pool && (wake_sized || wake_recheck)))
+            if (cleared
+                || gained
+                || freed_sized_room
+                || (sized_pool && (wake_sized || wake_recheck)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 if cleared || freed_sized_room {

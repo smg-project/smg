@@ -7292,17 +7292,16 @@ fn uncounted_member_restated_and_rejudged_never_owe_put_out_looks() {
         } else {
             drop((c1, c2));
             assert_eq!(single.workers()[0].load(), 1);
-            let (_, faults) = admitted.restated_of(&target, &engine.clock, Instant::now());
+            let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
             assert_eq!(faults, 0);
-            let owed = admitted.takes_owed();
+            assert!(
+                !admitted.takes_owed(),
+                "restated clearing an over bit on a NotReady member must not owe a wake"
+            );
             engine.tickets.reported(&wrapped, Instant::now());
             assert!(
                 looks.lock().is_empty(),
                 "restated clearing an over bit on a NotReady member must not owe a put_out look"
-            );
-            assert!(
-                !owed,
-                "restated clearing an over bit on a NotReady member must not owe a wake"
             );
             assert!(room.has_waiters());
         }
@@ -7395,4 +7394,314 @@ fn uncounted_unobservable_member_recheck_never_owes_put_out_look() {
     room.unbook(FIRST);
     let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
     drop((g_v0, v0, wait_v0));
+}
+
+#[test]
+fn fifo_waiter_wakes_when_idle_worker_joins_fresh_list_beside_not_ready_drop() {
+    use smg_worker::{test_support::without_runtime_state, worker::WorkerStatus};
+
+    use crate::{
+        engine::{framework::admission::DeferredDrops, records::worker_id},
+        tracking::Placed,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 1,
+                        "metrics": [{ "name": "candidate.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
+        ]
+    }))
+    .expect("FIFO candidate.in_flight limit 1 spec");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let raw = side("single-fifo-join", WorkerType::Regular, 2);
+    let w_a = without_runtime_state(Arc::clone(&raw[0]));
+    let w_b = Arc::clone(&raw[1]);
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&w_a)]));
+    let g_a = Placed::from(Arc::clone(&w_a)).guard(None);
+    assert_eq!(w_a.load(), 1);
+
+    let ask_a = PlaceRequest {
+        priority: -5,
+        ..PlaceRequest::of("model-a", WorkerLists::Single(list_a.lent()))
+    };
+    let Err(Unplaced::Held(h1)) = engine.place(&ask_a).map(|_| ()) else {
+        panic!("FIFO waiter h1 must queue behind classic guard on unobservable A");
+    };
+    assert!(!engine.tickets.turned_for(h1.id, "model-a", FIRST));
+
+    drop(g_a);
+    assert_eq!(w_a.load(), 0);
+    w_a.set_status(WorkerStatus::NotReady);
+
+    let list_ab = PublishedList::new(Arc::from([Arc::clone(&w_a), Arc::clone(&w_b)]));
+    let ask_ab = PlaceRequest {
+        priority: -5,
+        ..PlaceRequest::of("model-a", WorkerLists::Single(list_ab.lent()))
+    };
+    let Err(Unplaced::Held(h2)) = engine.place(&ask_ab).map(|_| ()) else {
+        panic!("second equal-priority request must queue while h1 holds the new turn");
+    };
+    assert!(
+        engine.tickets.turned_for(h1.id, "model-a", FIRST),
+        "FIFO waiter h1 must wake when idle worker B joins a fresh list beside NotReady A"
+    );
+
+    let redeemed = engine
+        .place(&PlaceRequest {
+            ticket: Some(h1),
+            ..ask_ab
+        })
+        .expect("woken FIFO waiter must place on idle B");
+    assert_eq!(redeemed.worker.url(), w_b.url());
+
+    let doc = engine.in_force();
+    let _ = engine.tickets.give_up(h2.id, &*doc, Instant::now());
+    drop(redeemed);
+
+    // Preemption side: joining idle B beside NotReady A's load drop must signal an ordinary wake
+    // without treating A's decrease as a preemption release for a parked TurnsOut head.
+    let engine = in_flight::counting_hosted(&spec);
+    let raw = side("single-fifo-join-no-rel", WorkerType::Regular, 2);
+    let w_a = without_runtime_state(Arc::clone(&raw[0]));
+    let w_b = Arc::clone(&raw[1]);
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&w_a)]));
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let ask_a = PlaceRequest {
+        priority: -5,
+        ..PlaceRequest::of("model-a", WorkerLists::Single(list_a.lent()))
+    };
+    let _ = engine.place(&PlaceRequest {
+        priority: 0,
+        ..PlaceRequest::of("model-a", WorkerLists::Single(list_a.lent()))
+    });
+    let room = doc.room("adm", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let g_a = Placed::from(Arc::clone(&w_a)).guard(None);
+    let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(faults, 0);
+    let Err(Unplaced::Held(h)) = engine.place(&ask_a).map(|_| ()) else {
+        panic!("preempting head h must queue and park in TurnsOut");
+    };
+
+    let looks = Arc::new(Mutex::new(Vec::new()));
+    let wrapped = CountingRooms {
+        inner: &doc,
+        looks: Arc::clone(&looks),
+    };
+    engine.tickets.reported(&wrapped, Instant::now());
+    assert!(looks.lock().is_empty(), "baseline must record zero looks");
+
+    drop(g_a);
+    w_a.set_status(WorkerStatus::NotReady);
+    let workers_ab: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_a), Arc::clone(&w_b)]);
+    let ids_ab = [worker_id(w_a.as_ref()), worker_id(w_b.as_ref())];
+    let mut drops = DeferredDrops::default();
+    let (woke, faults) = admitted.staffed_into(
+        &room,
+        0,
+        (&workers_ab, &ids_ab, None),
+        None,
+        (&engine.clock, Instant::now()),
+        &mut drops,
+    );
+    assert_eq!(faults, 0);
+    assert!(
+        woke,
+        "idle B becoming counted and free must signal an ordinary wake"
+    );
+    engine.tickets.reported(&wrapped, Instant::now());
+    assert!(
+        looks.lock().is_empty(),
+        "ordinary wake from idle B joining beside NotReady A's load drop must not trigger an eviction retry"
+    );
+    assert!(room.has_waiters());
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop(drops);
+}
+
+#[test]
+fn ready_member_uncounted_on_second_rule_freed_sized_room_never_owes_put_out_look() {
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::tracking::Placed;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [
+                        {
+                            "limit": 3,
+                            "reopen_at_percent": 50,
+                            "metrics": [{ "name": "candidate.in_flight" }]
+                        },
+                        {
+                            "limit": 10,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "sent.requests" }
+                            ]
+                        }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm" }
+        ]
+    }))
+    .expect("first-fit two-rule spec with required load.running signal");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let raw = side("single-freed-uncounted", WorkerType::Regular, 2);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let single = PublishedList::new(Arc::from([w0, Arc::clone(&raw[1])]));
+    let place = |at: Option<usize>, priority: i32| {
+        let url_filter = at.map(|idx| single.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-a", WorkerLists::Single(single.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    // Staff the list at unheld priority 0, then report only w1 so w0 stays Ready but uncounted
+    // on rule 1 (missing load.running).
+    drop(place(Some(1), 0).expect("initial unheld placement staffs the list"));
+    let sampled = Instant::now();
+    let mut w1_load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    w1_load.loads[0].num_running_reqs = 0;
+    w1_load.sampled_at = Some(sampled);
+    let loads =
+        LoadSnapshot::from_loads_for_test(vec![(single.workers()[1].url().to_owned(), w1_load)]);
+    engine.admitted_loads(&loads, sampled);
+
+    let (v0, wait_v0) = engine.preemptible(|| place(Some(0), -100));
+    let (mut v0, wait_v0) = (
+        v0.expect("victim v0 on Ready w0"),
+        wait_v0.expect("v0 listed"),
+    );
+    let g_v0 = v0.guard(None);
+    let c1 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+    let c2 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+    assert_eq!(single.workers()[0].load(), 3);
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(faults, 0);
+    let _ = admitted.takes_owed();
+
+    let room = doc.room("adm", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(h)) = place(None, -5).map(|_| ()) else {
+        panic!("preempting head h must queue and park in TurnsOut");
+    };
+    assert!(put_out(&wait_v0).is_none());
+
+    let looks = Arc::new(Mutex::new(Vec::new()));
+    let wrapped = CountingRooms {
+        inner: &doc,
+        looks: Arc::clone(&looks),
+    };
+    engine.tickets.reported(&wrapped, Instant::now());
+    assert!(looks.lock().is_empty(), "baseline must record zero looks");
+    assert!(room.has_waiters());
+
+    // Ready w0 drops 3 -> 2 (still > 50% reopen = 1.5), setting freed_sized_room in Held::restate.
+    // Rule 1 is still missing load.running, so counts_for_release must reject the release.
+    drop(c1);
+    assert_eq!(single.workers()[0].load(), 2);
+    let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(faults, 0);
+    assert!(
+        !admitted.takes_owed(),
+        "freed_sized_room on a Ready member uncounted on rule 1 must not owe a wake"
+    );
+    engine.tickets.reported(&wrapped, Instant::now());
+    assert!(
+        looks.lock().is_empty(),
+        "freed_sized_room on a Ready member uncounted on rule 1 must not trigger an eviction retry"
+    );
+    assert!(put_out(&wait_v0).is_none());
+    assert!(room.has_waiters());
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((c2, g_v0, v0, wait_v0));
 }
