@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, pin::pin, sync::Arc};
 
 use axum::{
     http::StatusCode,
@@ -603,6 +603,38 @@ impl IntoResponse for GetWorkerResponse {
     }
 }
 
+/// Releases a URL's reservation on drop unless disarmed after the queue accepts the job.
+struct ReservationGuard<'a> {
+    registry: &'a WorkerRegistry,
+    url: &'a str,
+    worker_id: &'a WorkerId,
+    armed: bool,
+}
+
+impl<'a> ReservationGuard<'a> {
+    fn new(registry: &'a WorkerRegistry, url: &'a str, worker_id: &'a WorkerId) -> Self {
+        Self {
+            registry,
+            url,
+            worker_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry
+                .release_reservation_if_id(self.url, self.worker_id);
+        }
+    }
+}
+
 /// Serves the admin API's worker requests: validates them, reads the registry and queues the jobs
 /// that register, update and remove workers.
 pub struct WorkerService {
@@ -725,12 +757,19 @@ impl WorkerService {
         // registered under their own URLs), adopted as it always was.
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
 
-        queue.submit_claimed(job).await.map_err(|e| {
-            // No 202 goes out, so nothing may keep this URL reserved (#1533).
-            self.worker_registry
-                .release_reservation_if_id(&worker_url, &worker_id);
-            WorkerServiceError::QueueSubmitFailed { message: e }
-        })?;
+        // Declared before the guard, so dropped after it: cancelling the slot wait releases this
+        // reservation while the claim still holds the URL, and failures never keep it (#1533).
+        let submitted = {
+            let submission = pin!(queue.submit_claimed(job));
+            let mut reservation =
+                ReservationGuard::new(&self.worker_registry, &worker_url, &worker_id);
+            let submitted = submission.await;
+            if submitted.is_ok() {
+                reservation.disarm();
+            }
+            submitted
+        };
+        submitted.map_err(|e| WorkerServiceError::QueueSubmitFailed { message: e })?;
 
         let location = format!("/workers/{}", worker_id.as_str());
 

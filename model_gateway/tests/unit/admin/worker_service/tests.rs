@@ -1564,3 +1564,297 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
         "the refusal of a PUT with another address names neither: {put}"
     );
 }
+
+fn one_slot_service() -> (
+    Arc<WorkerRegistry>,
+    Arc<crate::app_context::AppContext>,
+    Arc<JobQueue>,
+    WorkerService,
+) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 0,
+        },
+        Arc::downgrade(&context),
+    );
+    let held = Arc::new(std::sync::OnceLock::new());
+    held.set(Arc::clone(&queue)).ok();
+    let service = WorkerService::new(Arc::clone(&registry), held, RouterConfig::default());
+    (registry, context, queue, service)
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_while_awaiting_capacity_releases_claim_and_reservation() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (registry, _context, queue, service) = one_slot_service();
+    let url = "grpc://10.0.0.51:8000";
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("queue slot reserved");
+
+    let mut create = Box::pin(service.create_worker(worker_spec(url)));
+    let polled = poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx))).await;
+    assert!(
+        polled.is_pending(),
+        "create_worker must park while the queue is full"
+    );
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("pending".to_string()),
+        "claim is pending while awaiting queue capacity"
+    );
+    let cancelled_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("id is reserved while awaiting queue capacity");
+    assert_eq!(
+        registry.get_url_by_id(&cancelled_id).as_deref(),
+        Some(url),
+        "reserved id maps to url"
+    );
+
+    drop(create);
+
+    assert!(
+        queue.get_status(url).is_none(),
+        "queue claim must be released on cancellation"
+    );
+    assert!(
+        registry.get_id_by_url_or_reservation(url).is_none(),
+        "url_to_id reservation must be released on cancellation"
+    );
+    assert!(
+        registry.get_url_by_id(&cancelled_id).is_none(),
+        "cancelled worker id must no longer resolve to url"
+    );
+
+    drop(held);
+    let retry = service
+        .create_worker(worker_spec(url))
+        .await
+        .expect("retry after cancellation must succeed once capacity opens");
+    assert_ne!(
+        retry.worker_id, cancelled_id,
+        "retry must mint a fresh worker id"
+    );
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(retry.worker_id),
+        "retry keeps its own reservation"
+    );
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("pending".to_string()),
+        "retry job is queued"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_releases_reservation_before_queue_claim_drops() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+        time::{Duration, Instant},
+    };
+
+    use tokio::runtime::Handle;
+
+    let (registry, _context, queue, service) = one_slot_service();
+    let url = "grpc://10.0.0.52:8000";
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("queue slot reserved");
+
+    let mut create = Box::pin(service.create_worker(worker_spec(url)));
+    let polled = poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx))).await;
+    assert!(
+        polled.is_pending(),
+        "create_worker must park while the queue is full"
+    );
+    assert!(
+        registry.get_id_by_url_or_reservation(url).is_some(),
+        "id is reserved before cancellation"
+    );
+
+    let claim_guard = QueueTest::state(&queue)
+        .status_map
+        .get(url)
+        .expect("claim entry exists while awaiting queue capacity");
+    assert_eq!(claim_guard.status, "pending");
+
+    let handle = Handle::current();
+    let released_before_claim = std::thread::scope(|scope| {
+        let dropper = scope.spawn(move || {
+            let _enter = handle.enter();
+            drop(create);
+        });
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut released = false;
+        while Instant::now() < deadline {
+            if registry.get_id_by_url_or_reservation(url).is_none() {
+                released = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(claim_guard);
+        dropper.join().expect("drop thread must not panic");
+        released
+    });
+
+    assert!(
+        released_before_claim,
+        "reservation must be released while the queue claim is still held"
+    );
+    assert!(
+        queue.get_status(url).is_none(),
+        "queue claim is released once the drop completes"
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn cancelling_create_worker_preserves_live_worker_and_rebound_reservation() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (registry, _context, queue, service) = one_slot_service();
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("queue slot reserved");
+
+    let pre_existing_url = "grpc://10.0.0.53:8000";
+    register_worker(&registry, pre_existing_url, Some("m"));
+    let pre_existing_id = registry
+        .get_id_by_url(pre_existing_url)
+        .expect("pre-existing worker id");
+    let conflict = service
+        .create_worker(worker_spec(pre_existing_url))
+        .await
+        .expect_err("pre-existing live worker must be rejected before queueing");
+    assert!(
+        matches!(conflict, WorkerServiceError::Conflict { ref worker_id, .. } if *worker_id == pre_existing_id),
+        "expected conflict for pre-existing worker, got {conflict:?}"
+    );
+    assert_eq!(
+        registry.get_id_by_url(pre_existing_url),
+        Some(pre_existing_id),
+        "pre-existing registered worker keeps its binding"
+    );
+
+    let concurrent_url = "grpc://10.0.0.54:8000";
+    let mut create = Box::pin(service.create_worker(worker_spec(concurrent_url)));
+    let polled = poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx))).await;
+    assert!(
+        polled.is_pending(),
+        "create_worker must park while the queue is full"
+    );
+    let adopted_id = registry
+        .get_id_by_url_or_reservation(concurrent_url)
+        .expect("id reserved before concurrent registration");
+    register_worker(&registry, concurrent_url, Some("m"));
+    assert_eq!(
+        registry.get_id_by_url(concurrent_url),
+        Some(adopted_id.clone()),
+        "concurrent registration adopts the reserved id"
+    );
+
+    drop(create);
+
+    assert!(
+        queue.get_status(concurrent_url).is_none(),
+        "unsubmitted claim is released on cancellation"
+    );
+    assert_eq!(
+        registry.get_id_by_url(concurrent_url),
+        Some(adopted_id.clone()),
+        "cancelling create_worker must not unbind a live registered worker"
+    );
+    assert!(
+        registry.get(&adopted_id).is_some(),
+        "live registered worker remains present"
+    );
+
+    let rebound_url = "grpc://10.0.0.55:8000";
+    let mut create = Box::pin(service.create_worker(worker_spec(rebound_url)));
+    let polled = poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx))).await;
+    assert!(
+        polled.is_pending(),
+        "create_worker must park while the queue is full"
+    );
+    let old_id = registry
+        .get_id_by_url_or_reservation(rebound_url)
+        .expect("old reservation id");
+    register_worker(&registry, rebound_url, Some("m"));
+    assert!(
+        registry.remove(&old_id).is_some(),
+        "live worker removed so url can bind a new id"
+    );
+    let newer_id = registry.reserve_id_for_url(rebound_url);
+    assert_ne!(newer_id, old_id, "new reservation has a distinct id");
+
+    drop(create);
+
+    assert!(
+        queue.get_status(rebound_url).is_none(),
+        "unsubmitted claim is released on cancellation"
+    );
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(rebound_url),
+        Some(newer_id),
+        "cancelling create_worker must not release a newer reservation id"
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn create_worker_disarms_reservation_guard_once_queue_accepts_job() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (registry, _context, queue, service) = one_slot_service();
+    let url = "grpc://10.0.0.56:8000";
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("queue slot reserved");
+
+    let mut create = Box::pin(service.create_worker(worker_spec(url)));
+    let polled = poll_fn(|cx| Poll::Ready(create.as_mut().poll(cx))).await;
+    assert!(
+        polled.is_pending(),
+        "create_worker must park while the queue is full"
+    );
+    let reserved_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("id reserved while awaiting queue capacity");
+
+    drop(held);
+    let created = create
+        .await
+        .expect("create_worker must succeed once queue capacity opens");
+
+    assert_eq!(
+        created.worker_id, reserved_id,
+        "accepted create_worker returns the reserved id"
+    );
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(reserved_id),
+        "disarmed guard keeps reservation owned by the enqueued job"
+    );
+    assert_eq!(
+        queue.get_status(url).map(|status| status.status),
+        Some("pending".to_string()),
+        "enqueued job retains its queue status"
+    );
+}
