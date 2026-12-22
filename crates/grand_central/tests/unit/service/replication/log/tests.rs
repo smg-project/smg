@@ -985,6 +985,40 @@ fn a_take_ends_an_application_and_starts_its_term_after_the_head() {
 }
 
 #[test]
+fn a_same_term_take_that_overtakes_an_adoption_does_not_mark_it_landed() {
+    let log = Log::new(16);
+    apply(&log, at(1, 3), 1);
+    let adopting = log.adopt(at(2, 4)).expect("adopts term 4");
+    log.term_rose(4);
+    log.term_followed(at(2, 4));
+    assert_eq!(log.head(), at(2, 4));
+    assert!(
+        !adopting.landed(),
+        "local term_rose at the same position must not satisfy the follower's adoption"
+    );
+    assert_eq!(log.leads(4), Ok(()));
+    #[cfg(feature = "controller")]
+    {
+        let remote = Take {
+            holder: "remote@10.0.0.2:30100".to_owned(),
+            stamp: 11,
+        };
+        let local = Take {
+            holder: "local@10.0.0.1:30100".to_owned(),
+            stamp: 22,
+        };
+        log.note_take(4, None, true, remote);
+        assert_eq!(
+            log.place_with_take().1,
+            None,
+            "follower attribution must be rejected for a term the log leads"
+        );
+        log.note_take(4, None, false, local.clone());
+        assert_eq!(log.place_with_take().1, Some(local));
+    }
+}
+
+#[test]
 fn an_appliers_write_that_a_take_overtook_stands_as_the_stores_own() {
     for led in ["a status write", "a member", "a term's start"] {
         let log = Log::new(16);

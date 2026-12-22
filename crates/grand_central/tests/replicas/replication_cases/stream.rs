@@ -53,6 +53,7 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         let mut fresh = replicate(leader.replication, place(0, 0))
             .await
             .expect("a stream");
+        assert!(!fresh.take_verified);
         let first = fresh.batch().await;
         assert_eq!((first.first_seq, first.term), (nth(1), term));
         assert_eq!(
@@ -77,6 +78,7 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         let mut joined = replicate(leader.replication, matching.clone())
             .await
             .expect("a stream");
+        assert!(joined.take_verified);
         turn(&leader, id, 3);
         let next = joined.batch().await;
         assert_eq!((next.first_seq, next.term), (nth(6), term));
@@ -103,6 +105,7 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
             let mut stream = replicate(leader.replication, lost.clone())
                 .await
                 .expect("a stream");
+            assert!(!stream.take_verified, "{lost:?}");
             let restored = stream.restored().await.expect("a snapshot");
             let at = (restored.replication_seq, restored.replication_term);
             assert_eq!(at, (nth(6), term), "{lost:?}");

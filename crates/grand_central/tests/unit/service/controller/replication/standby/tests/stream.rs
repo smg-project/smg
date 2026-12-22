@@ -181,6 +181,7 @@ struct Scripted {
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
     copies: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
 }
 
 impl Scripted {
@@ -223,6 +224,10 @@ macro_rules! scripted {
                     let confirmed = AsciiMetadataValue::from_static("1");
                     response.metadata_mut().insert(RATE_LIMIT_COPIES, confirmed);
                 }
+                if self.verified.load(Relaxed) {
+                    let confirmed = AsciiMetadataValue::from_static("1");
+                    response.metadata_mut().insert(TAKE_VERIFIED, confirmed);
+                }
                 Ok(response)
             }
         }
@@ -251,6 +256,7 @@ pub(super) struct Bed {
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
     copies: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
     pub(super) addr: SocketAddr,
     _serving: JoinSet<Result<(), Transport>>,
 }
@@ -264,11 +270,13 @@ impl Bed {
         let names = Arc::new(Mutex::new(Vec::new()));
         let mute = Arc::new(AtomicBool::new(false));
         let copies = Arc::new(AtomicBool::new(false));
+        let verified = Arc::new(AtomicBool::new(true));
         let leader = Scripted {
             streams,
             names: Arc::clone(&names),
             mute: Arc::clone(&mute),
             copies: Arc::clone(&copies),
+            verified: Arc::clone(&verified),
         };
         let mut serving = JoinSet::new();
         serving.spawn(
@@ -281,6 +289,7 @@ impl Bed {
             names,
             mute,
             copies,
+            verified,
             addr,
             _serving: serving,
         }
@@ -288,6 +297,10 @@ impl Bed {
 
     pub(super) fn confirm_copies(&self) {
         self.copies.store(true, Relaxed);
+    }
+
+    pub(super) fn set_verified(&self, verified: bool) {
+        self.verified.store(verified, Relaxed);
     }
 
     pub(super) async fn opened(&mut self) -> Opened {
@@ -1371,7 +1384,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     let took = a.tick_with_readiness(t0 - 2 * p, true, |term, take, synced| {
         let ok = taken(&leader.0, term, synced);
         if ok {
-            leader.1.note_take(term, None, take.clone());
+            leader.1.note_take(term, None, false, take.clone());
         }
         ok
     });
@@ -1394,7 +1407,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     );
     follow(&standby.follower, &leader.1, lag.origin);
     let first_take = a.observed().expect("term 1 take").take();
-    standby.follower.log.note_take(1, None, first_take);
+    standby.follower.log.note_take(1, None, true, first_take);
     let floors = Floors::default();
     let peer = ReplicaIdentity::Stated("standby-0".to_owned());
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
@@ -1429,7 +1442,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     let took = a.tick_with_readiness(retake, true, |term, take, synced| {
         let ok = taken(&leader.0, term, synced);
         if ok {
-            leader.1.note_take(term, None, take.clone());
+            leader.1.note_take(term, None, false, take.clone());
         }
         ok
     });

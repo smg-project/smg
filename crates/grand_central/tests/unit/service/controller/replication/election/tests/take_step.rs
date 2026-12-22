@@ -122,6 +122,21 @@ fn one_step(store: &Arc<MemoryStore>, elector: &mut Elector) -> ElectionObservat
     seen
 }
 
+#[test]
+fn run_loop_records_the_acquired_take_in_the_log() {
+    let (store, log, _) = journaled_from(&LeasePlace::File(PathBuf::new()), 0);
+    let (_lease, mut elector) = candidate_after_release(1, unhurried());
+    let (standing, _) = watch::channel(ElectionObservation::default());
+    let (stop, words) = mpsc::channel();
+    stop.send(Word::Stop).expect("stop after one step");
+    let failed = StepFailures::default();
+    let _ = run_loop(&mut elector, &store, Some(&log), &standing, &words, &failed);
+    let expected = elector.observed().expect("acquired record").take();
+    let (place, recorded) = log.place_with_take();
+    assert_eq!(place.term, 2);
+    assert_eq!(recorded, Some(expected));
+}
+
 async fn retake(store: &Arc<MemoryStore>, candidate: Elector) {
     let (standing, mut seen) = watch::channel(ElectionObservation::default());
     let mut running = start(candidate, Arc::clone(store), standing).expect("the election starts");

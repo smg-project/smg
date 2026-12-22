@@ -204,3 +204,334 @@ async fn a_standby_omits_take_after_an_earlier_term_batch_and_sends_it_once_caug
         (leader.1.head(), Some(take(&holder, 99)))
     );
 }
+
+#[tokio::test]
+async fn a_first_batch_from_an_unverified_cross_term_leader_asks_for_a_snapshot_instead_of_certifying_diverged_rows(
+) {
+    for with_event in [false, true] {
+        let mut bed = Bed::new().await;
+        let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
+        let lag = standby.lag.lag();
+        let now = lag.origin;
+
+        let leader_a = journaled_from(&LeasePlace::File("shared".into()), 0);
+        leader_a.0.set_term(1);
+        leader_a.0.upsert(facts("http://alpha:8000", 1));
+        let holds_a = bed.holds("leader-a", 1);
+        let holder_a = holds_a.holder.clone();
+        standing.send_replace(holds_a);
+        let named_a = standby.shared.leader_elsewhere();
+        lag.tell(Some((&take(&holder_a, 11), 1)));
+
+        let applied = AtomicBool::new(false);
+        let stream_a = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            for entry in entries(&leader_a.1, start(&leader_a.1)) {
+                opened.says(stamped(batch(&entry), &holder_a, 11, 1)).await;
+                let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+                assert_eq!(opened.frame().await, Some(ack));
+            }
+            opened.refuses(Status::unavailable("gone")).await;
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&named_a, &applied), stream_a);
+        assert_eq!(ended.next, Next::Wait);
+        assert!(lag.synced(now));
+        let place = standby.follower.place();
+        assert_eq!(row_keys(&standby.follower), vec!["http://alpha:8000"]);
+
+        let leader_c = journaled_from(&LeasePlace::File("shared".into()), 0);
+        leader_c.0.set_term(1);
+        leader_c.0.upsert(facts("http://beta:8000", 1));
+        assert_eq!(leader_c.1.head(), place);
+        leader_c.0.set_term(2);
+        let term_start = entries(&leader_c.1, place)
+            .into_iter()
+            .next()
+            .expect("term 2 start");
+
+        let holds_c = bed.holds("leader-c", 2);
+        let holder_c = holds_c.holder.clone();
+        standing.send_replace(holds_c);
+        let named_c = standby.shared.leader_elsewhere();
+        lag.tell(Some((&take(&holder_c, 33), 2)));
+
+        // Simulate a pre-change leader in term 2 that ignores ReplicaHello take fields.
+        bed.set_verified(false);
+        let first_c = if with_event {
+            stamped(batch(&term_start), &holder_c, 33, 2)
+        } else {
+            stamped(heartbeat(place), &holder_c, 33, 2)
+        };
+        let applied_c = AtomicBool::new(false);
+        let stream_c = async {
+            let mut opened = bed.opened().await;
+            let Some(Frame::Hello(hello)) = opened.frame().await else {
+                panic!("reconnect hello");
+            };
+            assert_eq!(hello.last_applied_seq, place.seq);
+            assert_eq!(hello.last_applied_term, 1);
+            assert_eq!(hello.last_applied_acquired_at_micros, 11);
+            assert_eq!(hello.last_applied_acquired_by, holder_a);
+            opened.says(first_c).await;
+            if timeout(Duration::from_millis(500), opened.frame())
+                .await
+                .is_err()
+            {
+                opened.refuses(Status::unavailable("end")).await;
+            }
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&named_c, &applied_c), stream_c);
+        assert_eq!(
+            ended.next,
+            Next::Join,
+            "unverified cross-term leader must force snapshot (with_event={with_event})"
+        );
+        assert!(!applied_c.load(Relaxed));
+        assert!(lag.unsynced_at(now));
+        assert_eq!(
+            standby.follower.place_with_take(),
+            (place, Some(take(&holder_a, 11))),
+            "diverged rows must not be certified under leader C's take"
+        );
+        assert_eq!(row_keys(&standby.follower), vec!["http://alpha:8000"]);
+
+        let parts = parts(Arc::new(leader_c.0.checkpoint()), now);
+        let head_c = leader_c.1.head();
+        let applied_snap = AtomicBool::new(false);
+        let stream_snap = async {
+            let mut opened = bed.opened().await;
+            let Some(Frame::Hello(hello)) = opened.frame().await else {
+                panic!("snapshot hello");
+            };
+            assert_eq!(hello.last_applied_term, 0);
+            assert_eq!(hello.last_applied_acquired_at_micros, 0);
+            assert!(hello.last_applied_acquired_by.is_empty());
+            opened.says(stamped(resync(), &holder_c, 33, 2)).await;
+            for part in &parts {
+                opened.says(stamped(part.clone(), &holder_c, 33, 2)).await;
+            }
+            let ack = Frame::Ack(proto::ReplicationAck { seq: head_c.seq });
+            assert_eq!(opened.frame().await, Some(ack));
+            opened.refuses(Status::unavailable("done")).await;
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&named_c, &applied_snap), stream_snap);
+        assert_eq!(ended.next, Next::Wait);
+        assert!(lag.synced(now));
+        assert_eq!(row_keys(&standby.follower), vec!["http://beta:8000"]);
+        assert_eq!(
+            standby.follower.place_with_take(),
+            (head_c, Some(take(&holder_c, 33)))
+        );
+    }
+
+    // Converse: a verified cross-term leader resumes incrementally without a snapshot.
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
+    let lag = standby.lag.lag();
+    let now = lag.origin;
+    let leader = journaled_from(&LeasePlace::File("shared".into()), 0);
+    leader.0.set_term(1);
+    leader.0.upsert(facts("http://alpha:8000", 1));
+    let holds_a = bed.holds("leader-a", 1);
+    let holder_a = holds_a.holder.clone();
+    standing.send_replace(holds_a);
+    let named_a = standby.shared.leader_elsewhere();
+    lag.tell(Some((&take(&holder_a, 11), 1)));
+    let applied = AtomicBool::new(false);
+    let stream_a = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        for entry in entries(&leader.1, start(&leader.1)) {
+            opened.says(stamped(batch(&entry), &holder_a, 11, 1)).await;
+            let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+            assert_eq!(opened.frame().await, Some(ack));
+        }
+        opened.refuses(Status::unavailable("gone")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named_a, &applied), stream_a);
+    assert_eq!(ended.next, Next::Wait);
+    let place = standby.follower.place();
+
+    leader.0.set_term(2);
+    let term_start = entries(&leader.1, place)
+        .into_iter()
+        .next()
+        .expect("term 2 start");
+    let holds_c = bed.holds("leader-c", 2);
+    let holder_c = holds_c.holder.clone();
+    standing.send_replace(holds_c);
+    let named_c = standby.shared.leader_elsewhere();
+    lag.tell(Some((&take(&holder_c, 33), 2)));
+    let applied_c = AtomicBool::new(false);
+    let stream_c = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened
+            .says(stamped(batch(&term_start), &holder_c, 33, 2))
+            .await;
+        let ack = Frame::Ack(proto::ReplicationAck {
+            seq: term_start.at.seq,
+        });
+        assert_eq!(opened.frame().await, Some(ack));
+        opened.refuses(Status::unavailable("done")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named_c, &applied_c), stream_c);
+    assert_eq!(ended.next, Next::Wait);
+    assert!(applied_c.load(Relaxed));
+    assert!(lag.synced(now));
+    assert_eq!(
+        standby.follower.place_with_take(),
+        (term_start.at, Some(take(&holder_c, 33)))
+    );
+}
+
+#[tokio::test]
+async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snapshot_while_an_active_leader_refuses_it(
+) {
+    use crate::service::{
+        controller::{replication::election, Controller},
+        elector::{ConditionalWriteOutcome, LeaseBackend, LeaseRecord, MemoryLease},
+    };
+
+    let build = |bed: &Bed, lease: MemoryLease| {
+        let elector = Elector::new(
+            Box::new(lease),
+            "leader-a@127.0.0.1:1",
+            ElectionSettings::default(),
+        )
+        .expect("valid settings");
+        let (standing, stood) = watch::channel(ElectionObservation::default());
+        let place = LeasePlace::File("shared".into());
+        let journal = journaled_from(&place, 0);
+        let own = (Arc::clone(&journal.0), Arc::clone(&journal.1));
+        let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
+        let (side, writer) = written(stood);
+        let shared = Shared::new(
+            "leader-a".to_owned(),
+            "127.0.0.1:1".to_owned(),
+            &elector,
+            side,
+            followed(journal),
+            (Arc::new(catalog), &place),
+            1,
+        )
+        .expect("deciders start");
+        let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
+        standby.quiet = FIVE;
+        (elector, standing, standby, own)
+    };
+
+    let mut bed = Bed::new().await;
+    let mut lease = MemoryLease::new();
+    let (mut elector, standing, standby, (store_a, log_a)) = build(&bed, lease.clone());
+    let now = standby.lag.lag().origin;
+    let Ok(TickOutcome::Acquired { term }) =
+        elector.tick_with_readiness(now, true, |term, take, synced| {
+            let started = election::taken(&store_a, term, synced);
+            if started {
+                log_a.note_take(term, None, false, take.clone());
+            }
+            started
+        })
+    else {
+        panic!("leader-a acquires term 1");
+    };
+    assert_eq!(term, 1);
+    let _ = standby.follower.objects.upsert(
+        &store_a,
+        facts("http://alpha:8000", 1),
+        crate::store::Registrant::Control,
+    );
+    let head = log_a.head();
+    let mine = elector.observed().expect("held record").clone();
+
+    let leader_b = journaled_from(&LeasePlace::File("shared".into()), 0);
+    leader_b.0.set_term(1);
+    leader_b.0.upsert(facts("http://beta:8000", 1));
+    assert_eq!(leader_b.1.head(), head);
+    let parts = snapshot(&(Arc::clone(&leader_b.0), Arc::clone(&leader_b.1)), now);
+
+    // Active un-fenced leader must still refuse a snapshot at its own led term.
+    let mut staged = standby.follower.staging();
+    let (cut, told, spending) = staged
+        .take(&parts[0], now)
+        .expect("part")
+        .expect("whole cut");
+    assert_eq!(
+        standby.follower.restore(cut, told.as_ref(), spending),
+        Ok(false),
+        "active leader must not be overwritten by same-term snapshot"
+    );
+    assert_eq!(row_keys(&standby.follower), vec!["http://alpha:8000"]);
+    assert!(log_a.leads(1).is_ok());
+
+    // Now depose leader-a: leader-b takes the lease reusing term 1, closing leader-a's fence.
+    let holds_b = bed.holds("leader-b", 1);
+    let holder_b = holds_b.holder.clone();
+    let replacement = LeaseRecord {
+        holder: holder_b.clone(),
+        term: 1,
+        acquired_at_micros: mine.acquired_at_micros + 1,
+        renewed_at_micros: mine.renewed_at_micros + 1,
+        duration_ms: mine.duration_ms,
+        released_by: None,
+    };
+    assert_eq!(
+        lease.write(Some(&mine), &replacement).expect("write"),
+        ConditionalWriteOutcome::Done
+    );
+    assert!(matches!(
+        elector.tick(now + Duration::from_millis(10)),
+        Ok(TickOutcome::Lost { term: 1, .. })
+    ));
+    assert!(
+        log_a.leads(1).is_ok(),
+        "losing the lease closes the fence while leaving log leading until restore"
+    );
+
+    standing.send_replace(holds_b);
+    let lag = standby.lag.lag();
+    let take_b = take(&holder_b, replacement.acquired_at_micros);
+    lag.tell(Some((&take_b, 1)));
+    let named_b = standby.shared.leader_elsewhere();
+    let applied = AtomicBool::new(false);
+    let stream_b = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(hello)) = opened.frame().await else {
+            panic!("hello");
+        };
+        assert_eq!(
+            (hello.last_applied_seq, hello.last_applied_term),
+            (head.seq, 1)
+        );
+        assert_eq!(
+            hello.last_applied_acquired_at_micros,
+            mine.acquired_at_micros
+        );
+        assert_eq!(hello.last_applied_acquired_by, mine.holder);
+        opened
+            .says(stamped(resync(), &holder_b, take_b.stamp, 1))
+            .await;
+        for part in &parts {
+            opened
+                .says(stamped(part.clone(), &holder_b, take_b.stamp, 1))
+                .await;
+        }
+        let ack = Frame::Ack(proto::ReplicationAck { seq: head.seq });
+        assert_eq!(opened.frame().await, Some(ack));
+        opened.refuses(Status::unavailable("done")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named_b, &applied), stream_b);
+    assert_eq!(
+        ended.next,
+        Next::Wait,
+        "deposed leader must restore same-term snapshot instead of looping: {:?}",
+        ended.why
+    );
+    assert!(applied.load(Relaxed));
+    assert_eq!(row_keys(&standby.follower), vec!["http://beta:8000"]);
+    assert_eq!(standby.follower.place_with_take(), (head, Some(take_b)));
+    assert!(log_a.leads(1).is_err());
+    assert!(lag.synced(now));
+}

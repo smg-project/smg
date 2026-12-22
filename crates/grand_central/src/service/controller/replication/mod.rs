@@ -68,6 +68,8 @@ const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
 
+const TAKE_VERIFIED: &str = "x-smg-take-verified";
+
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
 const RATE_LIMIT_THROUGH: &str = "x-smg-rate-limit-through-bin";
 
@@ -254,6 +256,7 @@ impl Replication {
             headers.get_bin(RATE_LIMIT_THROUGH),
             stream_now,
         )?;
+        let take_verified = hello.last_applied_seq != 0 && matches!(feed.restore, Restore::No);
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
@@ -269,6 +272,11 @@ impl Replication {
             response
                 .metadata_mut()
                 .insert(RATE_LIMIT_COPIES, AsciiMetadataValue::from_static("1"));
+        }
+        if take_verified {
+            response
+                .metadata_mut()
+                .insert(TAKE_VERIFIED, AsciiMetadataValue::from_static("1"));
         }
         Ok(response)
     }
@@ -516,7 +524,7 @@ impl Leave {
 
 #[derive(Debug, Default)]
 struct Kept {
-    head: Mutex<Weak<StoreCheckpoint>>,
+    head: Mutex<(u64, Weak<StoreCheckpoint>)>,
     holds: Mutex<Vec<Arc<Hold>>>,
     freed: watch::Sender<()>,
 }
@@ -612,12 +620,12 @@ impl Kept {
         log: &Log,
     ) -> Arc<StoreCheckpoint> {
         let mut kept = self.head.lock();
-        let head = log.head();
-        if let Some(cut) = kept.upgrade().filter(|cut| cut.at == head) {
+        let head = log.head_and_restarts();
+        if let Some(cut) = kept.1.upgrade().filter(|cut| (cut.at, kept.0) == head) {
             return cut;
         }
-        let cut = Arc::new(objects.checkpoint(store));
-        *kept = Arc::downgrade(&cut);
+        let (restarts, cut) = log.cut_at(|| objects.checkpoint(store));
+        *kept = (restarts, Arc::downgrade(&cut));
         cut
     }
 }
@@ -770,6 +778,7 @@ const POLICY_READS: usize = 4;
 enum Why {
     Place(Position),
     Take(Position),
+    NoTake(Position),
     Backlog(u64),
     NoTerm,
     Sample,
@@ -789,6 +798,11 @@ impl fmt::Display for Why {
             Self::Take(place) => write!(
                 f,
                 "position {} under term {} was written by another take",
+                place.seq, place.term
+            ),
+            Self::NoTake(place) => write!(
+                f,
+                "position {} under term {} names no take this leader can match",
                 place.seq, place.term
             ),
             Self::Backlog(events) => write!(
@@ -875,6 +889,7 @@ impl Feed {
             JoinPlace::Held(place) => (place, Restore::No),
             JoinPlace::Missing => (place, Restore::Word(Why::Place(place))),
             JoinPlace::OtherTake => (place, Restore::Word(Why::Take(place))),
+            JoinPlace::Unvouched => (place, Restore::Word(Why::NoTake(place))),
         };
         let held = matches!(restore, Restore::No);
         Self {

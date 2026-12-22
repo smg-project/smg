@@ -14,9 +14,9 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::{
-    elector, give_up, identity, publish_end, run_loop, split_identity, start, start_term,
-    ElectionConfig, ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Pace, Running,
-    StepFailures, Word, TERMS_FROM,
+    elector, give_up, identity, publish_end, run_loop, split_identity, start_term, ElectionConfig,
+    ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Pace, Running, StepFailures,
+    Word, TERMS_FROM,
 };
 use crate::{
     service::{
@@ -28,6 +28,14 @@ use crate::{
     },
     store::{MemoryStore, Position},
 };
+
+fn start(
+    elector: Elector,
+    store: Arc<MemoryStore>,
+    standing: watch::Sender<ElectionObservation>,
+) -> std::io::Result<Running> {
+    super::start(elector, store, None, standing)
+}
 
 mod followed_term;
 mod lease_place;

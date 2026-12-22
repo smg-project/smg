@@ -2273,10 +2273,11 @@ message ReplicaHello {
   uint32 max_backlog = 4;
   // The term the event at `last_applied_seq` was written under. A leader
   // continues a standby only when its log holds `last_applied_seq` under
-  // `last_applied_term`; on another term, a position past its head, or one
+  // `last_applied_term` and fields 8 and 9 match its writer take; on another
+  // term, a different or missing take, a position past its head, or one
   // older than it retains, it answers a resync_required batch, never a
-  // continuation: two replicas that agree on a position and its term share
-  // the prefix before it. A standby restored from a snapshot stands at the
+  // continuation: agreement on position, term and writer take shares the
+  // prefix before it. A standby restored from a snapshot stands at the
   // snapshot's place under its term. A non-zero `last_applied_seq` with a
   // zero term is answered resync_required as well: a standby on which its
   // leader's event did not land states its head's number under no term, and
@@ -2289,8 +2290,9 @@ message ReplicaHello {
   // Only true permits rate_limits in events or snapshot parts.
   bool rate_limit_copies = 7;
   // Acquire stamp and holder of the take that wrote `last_applied_seq` under
-  // `last_applied_term` (matching ReplicationBatch.acquired_at_micros and
-  // acquired_by). Zero/empty when nothing was applied or from an older standby;
+  // `last_applied_term` (as ReplicationBatch.acquired_at_micros and
+  // acquired_by). Zero/empty when nothing was applied, when asking to be
+  // restored, when the standby does not know that take, or from an older build;
   // a non-zero position resumes only when both match the leader's take for it.
   uint64 last_applied_acquired_at_micros = 8;
   string last_applied_acquired_by = 9;

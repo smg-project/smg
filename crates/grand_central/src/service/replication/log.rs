@@ -78,7 +78,7 @@ pub enum NotLeading {
 /// What one reader of the watched kinds keeps between its reads ([`Log::read_if_moved`]): the state
 /// its last read reached the end of, or none.
 #[derive(Debug, Default)]
-pub struct ReadStamp(Option<u64>);
+pub struct ReadStamp(Option<u64>, Option<u64>);
 
 #[cfg(feature = "controller")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +86,7 @@ pub(crate) enum JoinPlace {
     Held(Position),
     Missing,
     OtherTake,
+    Unvouched,
 }
 
 struct Kept {
@@ -160,7 +161,7 @@ impl Kept {
             .iter()
             .rev()
             .find(|(t, _)| *t == term)
-            .map(|(_, take)| take)
+            .map(|(_, t)| t)
     }
 
     #[cfg(feature = "controller")]
@@ -239,6 +240,8 @@ struct Ring {
     adopting: Option<Position>,
     /// Wrapping count: a guard gives up the pending place only while its own was the last.
     adoptions: u32,
+    landed: Option<u32>,
+    restarts: u64,
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -338,6 +341,8 @@ impl Log {
                 head: Position::default(),
                 adopting: None,
                 adoptions: 0,
+                landed: None,
+                restarts: 0,
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -457,53 +462,6 @@ impl Log {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn note_take(&self, term: u64, floor: Option<Position>, take: Take) {
-        let mut ring = self.ring.lock();
-        if floor.is_none_or(|at| ring.watched.floor == at) {
-            ring.watched.note_take(term, take);
-        }
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn place_with_take(&self) -> (Position, Option<Take>) {
-        let ring = self.ring.lock();
-        if ring.watched.floor == ring.first && ring.head == ring.first {
-            return (Position::default(), None);
-        }
-        let take = (ring.head.term != 0).then(|| ring.watched.take_for(ring.head.term).cloned());
-        (ring.head, take.flatten())
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn join_at(
-        &self,
-        at: Position,
-        term: u64,
-        led_take: &Take,
-        stated: Option<&Take>,
-    ) -> JoinPlace {
-        let ring = self.ring.lock();
-        if at == Position::default() {
-            return if ring.watched.floor == ring.first {
-                JoinPlace::Held(ring.first)
-            } else {
-                JoinPlace::Missing
-            };
-        }
-        if at.term == 0 || !ring.continues(at) {
-            return JoinPlace::Missing;
-        }
-        let written = ring.watched.take_for(at.term).or_else(|| {
-            (at.term == term && self.leads_in(&ring, term).is_ok()).then_some(led_take)
-        });
-        if written.is_some() && written == stated {
-            JoinPlace::Held(at)
-        } else {
-            JoinPlace::OtherTake
-        }
-    }
-
-    #[cfg(feature = "controller")]
     pub(crate) fn behind(&self, at: Position) -> bool {
         let head = self.ring.lock().head;
         at.term != 0
@@ -530,7 +488,7 @@ impl Log {
         at_most: usize,
         out: &mut Vec<Entry>,
     ) -> Result<(), LogPositionLost> {
-        self.batch(after, at_most, out)?;
+        self.batch(after, &mut None, at_most, out)?;
         Ok(())
     }
 
@@ -546,19 +504,23 @@ impl Log {
             out.clear();
             return Ok(());
         }
-        stamp.0 = self.batch(after, at_most, out)?;
+        stamp.0 = self.batch(after, &mut stamp.1, at_most, out)?;
         Ok(())
     }
 
     fn batch(
         &self,
         after: Position,
+        restarts: &mut Option<u64>,
         at_most: usize,
         out: &mut Vec<Entry>,
     ) -> Result<Option<u64>, LogPositionLost> {
         out.clear();
         let at_most = at_most.min(Self::BATCH);
         let ring = self.ring.lock();
+        if *restarts.get_or_insert(ring.restarts) != ring.restarts {
+            return Err(LogPositionLost);
+        }
         let Some(mut events) = ring.after(after) else {
             return Err(LogPositionLost);
         };
@@ -629,6 +591,9 @@ impl Log {
             }
         }
         self.append(&mut ring, at, event);
+        if lands.is_some() {
+            ring.landed = Some(ring.adoptions);
+        }
         true
     }
 
@@ -659,6 +624,7 @@ impl Log {
 
     fn append(&self, ring: &mut Ring, at: Position, event: Event) {
         ring.head = at;
+        ring.landed = None;
         let entry = Entry { at, event };
         #[cfg(feature = "controller")]
         ring.watched.record_spending(&entry, |generation| {
@@ -784,9 +750,90 @@ impl Log {
         ring.watched.restart(at);
         ring.head = at;
         ring.adopting = None;
+        ring.landed = None;
+        ring.restarts = ring.restarts.wrapping_add(1);
         self.follow(&mut ring, at);
         self.moved(&ring);
         Ok(())
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Log {
+    pub(crate) const fn stamp_at(restarts: u64) -> ReadStamp {
+        ReadStamp(None, Some(restarts))
+    }
+
+    pub(crate) fn note_take(&self, term: u64, floor: Option<Position>, followed: bool, take: Take) {
+        let mut ring = self.ring.lock();
+        if (!followed || self.leads_in(&ring, term).is_err())
+            && floor.is_none_or(|at| ring.watched.floor == at)
+        {
+            ring.watched.note_take(term, take);
+        }
+    }
+
+    pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) {
+        let mut ring = self.ring.lock();
+        if self.leads_in(&ring, term).is_ok() && closed() {
+            ring.leads = false;
+        }
+    }
+
+    pub(crate) fn same_restarts(&self, stamp: &ReadStamp) -> bool {
+        stamp.1.is_none_or(|want| self.ring.lock().restarts == want)
+    }
+
+    pub(crate) fn head_and_restarts(&self) -> (Position, u64) {
+        let ring = self.ring.lock();
+        (ring.head, ring.restarts)
+    }
+
+    pub(crate) fn cut_at<T>(&self, cut: impl Fn() -> T) -> (u64, Arc<T>) {
+        loop {
+            let before = self.ring.lock().restarts;
+            let made = cut();
+            if self.ring.lock().restarts == before {
+                return (before, Arc::new(made));
+            }
+        }
+    }
+
+    pub(crate) fn place_with_take(&self) -> (Position, Option<Take>) {
+        let ring = self.ring.lock();
+        if ring.watched.floor == ring.first && ring.head == ring.first {
+            return (Position::default(), None);
+        }
+        let take = (ring.head.term != 0).then(|| ring.watched.take_for(ring.head.term).cloned());
+        (ring.head, take.flatten())
+    }
+
+    pub(crate) fn join_at(
+        &self,
+        at: Position,
+        term: u64,
+        led_take: &Take,
+        stated: Option<&Take>,
+    ) -> JoinPlace {
+        let ring = self.ring.lock();
+        if at == Position::default() {
+            return if ring.watched.floor == ring.first {
+                JoinPlace::Held(ring.first)
+            } else {
+                JoinPlace::Missing
+            };
+        }
+        if at.term == 0 || !ring.continues(at) {
+            return JoinPlace::Missing;
+        }
+        let written = ring.watched.take_for(at.term).or_else(|| {
+            (at.term == term && self.leads_in(&ring, term).is_ok()).then_some(led_take)
+        });
+        match (written, stated) {
+            (Some(written), Some(stated)) if written == stated => JoinPlace::Held(at),
+            (Some(_), Some(_)) => JoinPlace::OtherTake,
+            _ => JoinPlace::Unvouched,
+        }
     }
 }
 
@@ -803,7 +850,8 @@ pub struct AdoptionGuard<'a> {
 impl AdoptionGuard<'_> {
     /// Whether the applier's write landed: the head is the adopted position.
     pub fn landed(&self) -> bool {
-        self.log.head() == self.at
+        let ring = self.log.ring.lock();
+        ring.head == self.at && ring.landed == Some(self.nth)
     }
 
     /// Applies a leader's event that writes nothing to this store, the first position of a term:
@@ -832,6 +880,7 @@ impl AdoptionGuard<'_> {
         }
         self.log.follow(&mut ring, at);
         self.log.append(&mut ring, at, event);
+        ring.landed = Some(self.nth);
         drop(ring);
         self.log.tell();
         true

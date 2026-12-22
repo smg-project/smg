@@ -32,13 +32,13 @@ use super::{
     },
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
-    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_THROUGH,
+    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_THROUGH, TAKE_VERIFIED,
 };
 use crate::{
     document::spec::AppliedSpec,
     engine::view::fingerprint,
     service::{
-        elector::{Elector, Take},
+        elector::{Elector, Fence, Take},
         proto::{
             self, grand_central_client::GrandCentralClient, replica_frame::Frame,
             replication_event::Event as Sent,
@@ -93,6 +93,7 @@ pub(crate) struct Follower {
     generations: Option<Arc<Generations>>,
     spending: Mutex<Option<Progress>>,
     lag: Option<Arc<Lag>>,
+    fence: Option<Arc<Fence>>,
 }
 
 impl Follower {
@@ -108,6 +109,7 @@ impl Follower {
             generations: None,
             spending: Mutex::default(),
             lag: None,
+            fence: None,
         }
     }
 
@@ -160,10 +162,6 @@ impl Follower {
         }
     }
 
-    pub(crate) fn place_with_take(&self) -> (Position, Option<Take>) {
-        self.log.place_with_take()
-    }
-
     /// Under term 0 no log holds the position, so the leader answers the snapshot. The number is
     /// past zero because zero under no term means a standby that applied nothing.
     pub(crate) fn asking(&self) -> Position {
@@ -204,6 +202,11 @@ impl Follower {
             && told.is_some_and(|event| following.is_none() || event.document.is_none())
         {
             return Err(without_policy);
+        }
+        if let Some(fence) = &self.fence {
+            self.log.retire_lead(at.term, || {
+                fence.state(Instant::now()) == (None, at.term, true)
+            });
         }
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
@@ -354,7 +357,7 @@ impl Follower {
                 batch.acquired_at_micros,
                 batch.acquired_term,
             ) {
-                self.log.note_take(batch.term, None, take);
+                self.log.note_take(batch.term, None, true, take);
             }
         }
         let place = self.place();
@@ -696,19 +699,16 @@ impl StreamSync<'_> {
         }
     }
 
-    fn writer_for(&self, batch_term: u64) -> Option<&Take> {
-        self.stated
-            .as_ref()
-            .filter(|(_, acquired_term)| *acquired_term == batch_term)
-            .map(|(take, _)| take)
-    }
-
-    fn matches_position(&self, place: Position, writer: Option<&Take>) -> bool {
-        let Some(writer) = writer else {
+    fn matches_position(&self, place: Position, writer: Option<&Take>, verified: bool) -> bool {
+        if place.seq == 0 {
             return true;
-        };
-        let (stream_take, stream_term) = self.stated.as_ref().unwrap_or(&self.dialed);
-        *stream_term != place.term || stream_take.counts_for(writer)
+        }
+        match (self.stated.as_ref(), writer) {
+            (Some((stream_take, stream_term)), Some(writer)) if *stream_term == place.term => {
+                stream_take.stamp != 0 && stream_take == writer
+            }
+            _ => verified,
+        }
     }
 
     fn unread(&self, refused: Refused, landed: bool) -> Ended {
@@ -965,10 +965,11 @@ impl Standby {
         lag: LagWriter,
     ) -> Self {
         lag.follow();
-        let follower = shared
+        let mut follower = shared
             .follower()
             .through(Arc::clone(&shared.generations))
             .withdrawing(&lag);
+        follower.fence = Some(shared.lead.fence());
         Self {
             shared,
             follower,
@@ -1187,7 +1188,7 @@ impl Standby {
         let (place, hello_take) = if asks {
             (self.follower.asking(), None)
         } else {
-            self.follower.place_with_take()
+            self.follower.log.place_with_take()
         };
         let (last_applied_acquired_at_micros, last_applied_acquired_by) = hello_take
             .as_ref()
@@ -1209,15 +1210,12 @@ impl Standby {
         let mut request = self.request(frames);
         self.follower.report_spending(place, request.metadata_mut());
         let opened = client.replicate(request);
-        let mut batches = match timeout(self.quiet, opened).await {
+        let (mut batches, take_verified) = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
-                self.follower.expect_copies(
-                    opened
-                        .metadata()
-                        .get(RATE_LIMIT_COPIES)
-                        .is_some_and(|value| value == "1"),
-                );
-                opened.into_inner()
+                let has = |key| opened.metadata().get(key).is_some_and(|v| v == "1");
+                self.follower.expect_copies(has(RATE_LIMIT_COPIES));
+                let verified = has(TAKE_VERIFIED);
+                (opened.into_inner(), verified)
             }
             Ok(Err(status)) => return Ended::refused(&status, false),
             Err(_quiet) => return Ended::waits(false, self.silent("opened no stream")),
@@ -1268,12 +1266,17 @@ impl Standby {
                 let (at, rows) = (cut.at, cut.rows.len());
                 match self.follower.restore(cut, generation.as_ref(), spending) {
                     Ok(true) => {
-                        if let Some(take) = sync.writer_for(at.term) {
-                            self.follower.log.note_take(at.term, Some(at), take.clone());
+                        self.shared.feed.keep_none();
+                        if let Some((take, _)) = sync.stated.as_ref().filter(|(_, t)| *t == at.term)
+                        {
+                            self.follower
+                                .log
+                                .note_take(at.term, Some(at), true, take.clone());
                         }
                     }
                     // The rows landed alone. A redial must not vouch for the cut's spending.
                     Ok(false) if self.follower.place() == at => {
+                        self.shared.feed.keep_none();
                         return self.lost(leader, at, landed);
                     }
                     Ok(false) => return Ended::unfollowed(at, landed),
@@ -1296,9 +1299,23 @@ impl Standby {
                 }
                 if first
                     && batch.snapshot.is_none()
-                    && !sync.matches_position(place, hello_take.as_ref())
+                    && !sync.matches_position(place, hello_take.as_ref(), take_verified)
                 {
-                    return self.other_take(leader, place, landed);
+                    self.asks.store(true, Ordering::Relaxed);
+                    self.lag.asked();
+                    self.lag.forget();
+                    warn!(
+                        controller_id = %self.shared.controller_id,
+                        leader = %leader.controller_id,
+                        seq = place.seq,
+                        term = place.term,
+                        "this standby cannot verify the leader's take for its position; asking for a snapshot"
+                    );
+                    return Ended {
+                        next: Next::Join,
+                        applied: landed,
+                        why: None,
+                    };
                 }
                 match self.follower.apply(&batch, now) {
                     Ok(()) => {}
@@ -1340,24 +1357,6 @@ impl Standby {
                 self.follower.short_of_head(&self.lag, term, first);
             }
             first = false;
-        }
-    }
-
-    fn other_take(&self, leader: &Leader, at: Position, landed: bool) -> Ended {
-        self.asks.store(true, Ordering::Relaxed);
-        self.lag.asked();
-        self.lag.forget();
-        warn!(
-            controller_id = %self.shared.controller_id,
-            leader = %leader.controller_id,
-            seq = at.seq,
-            term = at.term,
-            "the leader serves another take under this standby's term; asking for a snapshot"
-        );
-        Ended {
-            next: Next::Join,
-            applied: landed,
-            why: None,
         }
     }
 

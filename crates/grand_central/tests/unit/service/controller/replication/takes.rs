@@ -10,7 +10,7 @@ fn leader_as(identity: &str) -> Leader {
     };
     store.set_term(term);
     if let Some(record) = elector.observed() {
-        log.note_take(term, None, record.take());
+        log.note_take(term, None, false, record.take());
     }
     let first_take = elector.observed().map(|record| (term, record.take()));
     Leader {
@@ -233,7 +233,7 @@ fn a_cross_term_failover_after_term_reuse_separates_matching_and_diverged_standb
         elector_c.tick_with_readiness(at_c, true, |term, take, synced| {
             let ok = election::taken(&store_c, term, synced);
             if ok {
-                log_c.note_take(term, None, take.clone());
+                log_c.note_take(term, None, false, take.clone());
             }
             ok
         })
@@ -308,13 +308,63 @@ fn a_reconnect_with_missing_or_partial_take_and_nonzero_seq_forces_a_snapshot() 
             leader.at,
         );
         assert!(
-            matches!(feed.restore, Restore::Word(Why::Take(p)) if p == head),
-            "stamp={stamp} must force snapshot, got {:?}",
+            matches!(feed.restore, Restore::Word(Why::NoTake(p)) if p == head),
+            "stamp={stamp} must force snapshot with Why::NoTake, got {:?}",
             feed.restore
         );
+        if let Restore::Word(why) = feed.restore {
+            let text = why.to_string();
+            assert!(
+                text.contains("names no take this leader can match")
+                    && !text.contains("written by another take"),
+                "unexpected restore reason: {text}"
+            );
+        }
         assert_eq!(
             source.standing.said(leader.term, STANDBY, head.seq),
             Some(false)
         );
     }
+
+    // Leader that never learned the writer of an earlier retained term also reports Why::NoTake.
+    let (store_u, log_u, feed_u) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let objects_u = holder(&store_u);
+    store_u.set_term(1);
+    let _ = objects_u.upsert(&store_u, worker("http://unknown:8000"), Registrant::Control);
+    let head_u = log_u.head();
+    let mut elector_u =
+        Elector::alone("leader-u@10.0.0.4:30100", ElectionSettings::default()).expect("valid");
+    let _ = elector_u.step_down(Some(1), leader.at);
+    let Ok(TickOutcome::Acquired { term: term_u }) =
+        elector_u.tick_with_readiness(leader.at, true, |term, take, synced| {
+            let ok = election::taken(&store_u, term, synced);
+            if ok {
+                log_u.note_take(term, None, false, take.clone());
+            }
+            ok
+        })
+    else {
+        panic!("leader-u acquires term 2");
+    };
+    let source_u = Replication::new(
+        Arc::clone(&store_u),
+        Arc::clone(&log_u),
+        elector_u.fence(),
+        objects_u,
+        Wakes::new(feed_u.moved(), watch::channel(Some(term_u)).1),
+    );
+    let unknown = joined_with(
+        &source_u,
+        STANDBY,
+        term_u,
+        head_u,
+        Some(&take),
+        0,
+        leader.at,
+    );
+    assert!(
+        matches!(unknown.restore, Restore::Word(Why::NoTake(p)) if p == head_u),
+        "unknown leader-side take must report Why::NoTake, got {:?}",
+        unknown.restore
+    );
 }

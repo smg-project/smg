@@ -209,6 +209,7 @@ struct Standby {
     frames: mpsc::Sender<proto::ReplicaFrame>,
     batches: Streaming<proto::ReplicationBatch>,
     parts: Vec<usize>,
+    take_verified: bool,
 }
 
 fn place(seq: u64, term: u64) -> proto::ReplicaHello {
@@ -231,15 +232,20 @@ async fn replicate(addr: SocketAddr, hello: proto::ReplicaHello) -> Result<Stand
         })
         .await
         .expect("the stream's own channel");
-    let batches = client(addr)
+    let opened = client(addr)
         .await
         .replicate(stated(ReceiverStream::new(sent)))
-        .await?
-        .into_inner();
+        .await?;
+    let take_verified = opened
+        .metadata()
+        .get("x-smg-take-verified")
+        .is_some_and(|v| v == "1");
+    let batches = opened.into_inner();
     Ok(Standby {
         frames,
         batches,
         parts: Vec::new(),
+        take_verified,
     })
 }
 

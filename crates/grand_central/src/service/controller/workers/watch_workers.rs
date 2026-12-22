@@ -54,6 +54,8 @@ const LOOK: Duration = Duration::from_secs(1);
 
 pub(crate) const WATCHES_MAX: usize = 4;
 
+type KeptCut = (u64, Arc<StoreCheckpoint>);
+
 #[derive(Clone, Debug)]
 pub(crate) struct Feed {
     log: Arc<Log>,
@@ -63,7 +65,7 @@ pub(crate) struct Feed {
     parked: Arc<Mutex<Parked>>,
     teller: Arc<Mutex<JoinSet<()>>>,
     unwired: Arc<Mutex<Position>>,
-    rows: Arc<Mutex<Option<Arc<StoreCheckpoint>>>>,
+    rows: Arc<Mutex<Option<KeptCut>>>,
 }
 
 impl Feed {
@@ -153,12 +155,15 @@ impl Feed {
         let Some(mut kept) = self.rows.try_lock() else {
             return;
         };
-        if kept.as_ref().is_some_and(|cut| cut.at != self.log.head()) {
+        if kept
+            .as_ref()
+            .is_some_and(|(r, cut)| (cut.at, *r) != self.log.head_and_restarts())
+        {
             *kept = None;
         }
     }
 
-    fn keep_none(&self) {
+    pub(in crate::service::controller) fn keep_none(&self) {
         *self.rows.lock() = None;
     }
 
@@ -172,21 +177,23 @@ impl Feed {
         &self,
         objects: &Objects<Members>,
         store: &MemoryStore,
-    ) -> Arc<StoreCheckpoint> {
+    ) -> (u64, Arc<StoreCheckpoint>) {
         let mut kept = self.rows.lock();
-        let head = self.log.head();
-        if let Some(cut) = kept.as_ref().filter(|cut| cut.at == head) {
-            return Arc::clone(cut);
+        let head = self.log.head_and_restarts();
+        if let Some((restarts, cut)) = kept.as_ref().filter(|(r, cut)| (cut.at, *r) == head) {
+            return (*restarts, Arc::clone(cut));
         }
-        let cut = Arc::new(objects.checkpoint(store));
-        *kept = Some(Arc::clone(&cut));
+        let cut = self.log.cut_at(|| objects.checkpoint(store));
+        *kept = Some((cut.0, Arc::clone(&cut.1)));
         cut
     }
 
     fn kept_at_head(&self) -> Option<Arc<StoreCheckpoint>> {
         let kept = self.rows.lock();
-        let head = self.log.head();
-        kept.as_ref().filter(|cut| cut.at == head).cloned()
+        let head = self.log.head_and_restarts();
+        kept.as_ref()
+            .filter(|(r, cut)| (cut.at, *r) == head)
+            .map(|(_, cut)| Arc::clone(cut))
     }
 
     fn floor(&self) -> Position {
@@ -336,7 +343,7 @@ impl Source {
         }
     }
 
-    fn rows(&self) -> Arc<StoreCheckpoint> {
+    fn rows(&self) -> KeptCut {
         self.feed.rows_at_head(&self.objects, &self.store)
     }
 }
@@ -400,6 +407,7 @@ enum At {
     Start(Start),
     Snapshot {
         cut: Arc<StoreCheckpoint>,
+        restarts: u64,
         next: usize,
     },
     Tail(Position, ReadStamp),
@@ -557,7 +565,7 @@ impl Readers {
             return Some(cut);
         }
         let shared = every || self.snapshots.let_in() > 1 || self.open();
-        shared.then(|| self.feed.rows_at_head(objects, store))
+        shared.then(|| self.feed.rows_at_head(objects, store).1)
     }
 
     /// The table's lock is given back first: a watch that opens now takes a cut of its own at
@@ -759,22 +767,32 @@ impl Watching {
                     self.at = At::Tail(place, ReadStamp::default());
                 }
                 At::Start(Start::Snapshot) => {
+                    let (restarts, cut) = self.source.rows();
                     self.at = At::Snapshot {
-                        cut: self.source.rows(),
+                        cut,
+                        restarts,
                         next: 0,
                     };
                 }
-                At::Snapshot { cut, next } => {
+                At::Snapshot {
+                    cut,
+                    restarts,
+                    next,
+                } => {
                     let (page, reached, last) = self.asked.page(cut, *next);
-                    let (at, epoch) = (cut.at, cut.epoch);
+                    let (at, epoch, restarts) = (cut.at, cut.epoch, *restarts);
                     if last {
-                        self.at = At::Tail(at, ReadStamp::default());
+                        self.at = At::Tail(at, Log::stamp_at(restarts));
                     } else {
                         *next = reached;
                     }
                     return Poll::Ready(Some(Ok(worker_wire::page(page, last, at, epoch))));
                 }
                 At::Tail(place, stamp) => {
+                    if self.seen < self.entries.len() && !self.source.feed.log.same_restarts(stamp)
+                    {
+                        return self.start_again();
+                    }
                     while let Some(entry) = self.entries.get(self.seen) {
                         self.seen += 1;
                         *place = entry.at;

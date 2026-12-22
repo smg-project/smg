@@ -478,16 +478,7 @@ pub(crate) enum FloorDelivery {
     Stopped,
 }
 
-#[cfg(test)]
 pub(crate) fn start(
-    elector: Elector,
-    store: Arc<MemoryStore>,
-    standing: watch::Sender<ElectionObservation>,
-) -> io::Result<Running> {
-    start_logged(elector, store, None, standing)
-}
-
-pub(crate) fn start_logged(
     mut elector: Elector,
     store: Arc<MemoryStore>,
     log: Option<Arc<Log>>,
@@ -502,14 +493,8 @@ pub(crate) fn start_logged(
         .name("election".to_owned())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_loop(
-                    &mut elector,
-                    &store,
-                    log.as_deref(),
-                    &standing,
-                    &heard,
-                    &counted,
-                )
+                let log = log.as_deref();
+                run_loop(&mut elector, &store, log, &standing, &heard, &counted)
             }));
             // Cleanup after unwind is safe. Release closes the fence before I/O, a stale
             // held record only fails the compare-and-swap, and the elector's locks do not poison.
@@ -612,9 +597,7 @@ fn run_loop(
         let ticked = elector.tick_with_readiness(began, ready, |term, take, synced| {
             let started = taken(store, term, synced);
             if started {
-                if let Some(log) = log {
-                    log.note_take(term, None, take.clone());
-                }
+                let _ = log.inspect(|log| log.note_take(term, None, false, take.clone()));
             }
             started
         });

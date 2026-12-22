@@ -55,6 +55,12 @@ impl Lag {
 }
 
 impl Follower {
+    pub(in crate::service::controller::replication) fn place_with_take(
+        &self,
+    ) -> (Position, Option<Take>) {
+        self.log.place_with_take()
+    }
+
     pub(in crate::service::controller::replication) fn note_restored(
         &self,
         at: Position,
@@ -66,7 +72,7 @@ impl Follower {
                 batch.acquired_at_micros,
                 batch.acquired_term,
             ) {
-                self.log.note_take(at.term, Some(at), take);
+                self.log.note_take(at.term, Some(at), true, take);
             }
         }
     }

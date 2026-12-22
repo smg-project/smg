@@ -316,7 +316,7 @@ fn a_redial_needs_a_new_baseline_after_a_term_or_policy_change() {
             leader.term = term;
             leader.store.set_term(term);
             if let Some(record) = leader.elector.observed() {
-                leader.log.note_take(term, None, record.take());
+                leader.log.note_take(term, None, false, record.take());
             }
         } else {
             let changed = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
@@ -482,7 +482,9 @@ impl Leader {
         let leader = Self::elected();
         leader.store.set_term(leader.term);
         if let Some(record) = leader.elector.observed() {
-            leader.log.note_take(leader.term, None, record.take());
+            leader
+                .log
+                .note_take(leader.term, None, false, record.take());
         }
         leader
     }
@@ -961,7 +963,7 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
         .expect("the default settings are in order");
     let fence = elector.fence();
     let (standing, _stood) = watch::channel(ElectionObservation::default());
-    let running = election::start(elector, Arc::clone(&store), standing).expect("a thread");
+    let running = election::start(elector, Arc::clone(&store), None, standing).expect("a thread");
     until("the first lead", || {
         fence.leader_term(Instant::now()) == Some(1) && store.term() == 1
     });

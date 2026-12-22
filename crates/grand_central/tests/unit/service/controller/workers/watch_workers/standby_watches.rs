@@ -81,6 +81,75 @@ async fn a_standby_that_is_restored_tells_its_watch_to_start_again() {
 }
 
 #[tokio::test]
+async fn a_same_position_restore_invalidates_cached_cuts_and_tells_live_watches_to_start_again() {
+    let leader_a = leader();
+    leader_a.register(0, 1, "model-a");
+    let standby = standby();
+    standby.follows(&leader_a);
+    let mut live = standby.watch(Start::Snapshot, &[]);
+    let first_page = next(&mut live).await;
+    let at = leader_a.head();
+    assert_eq!((first_page.seq, first_page.term), (at.seq, at.term));
+    let Some(Event::Snapshot(rows_a)) = first_page.event else {
+        panic!("initial snapshot");
+    };
+    assert_eq!(rows_a.workers.len(), 1);
+    assert_eq!(rows_a.workers[0].url, key(0));
+
+    // A second leader under the same term writes a different worker at the identical (term, seq).
+    let leader_b = leader();
+    leader_b.register(99, 1, "model-a");
+    assert_eq!(leader_b.head(), at);
+    let cut_b = leader_b.objects.checkpoint(&leader_b.store);
+    assert_eq!(cut_b.at, at);
+    let restored = standby.follower.restore(cut_b, None, Default::default());
+    assert!(matches!(restored, Ok(true)), "{restored:?}");
+
+    // While `live` is still open (keeping Readers' cache alive), GetSnapshot / new watches must
+    // see the replacement worker instead of the stale cached cut from leader A.
+    let cached = standby
+        .readers
+        .cut(true, &standby.objects, &standby.store)
+        .expect("a cut");
+    assert_eq!(
+        cached
+            .rows
+            .iter()
+            .map(|r| r.facts.key.as_str())
+            .collect::<Vec<_>>(),
+        vec![key(99).as_str()],
+        "cached cut must reflect restored replacement rows at identical (term, seq)"
+    );
+
+    let mut fresh = standby.watch(Start::Snapshot, &[]);
+    let fresh_page = next(&mut fresh).await;
+    let Some(Event::Snapshot(rows_b)) = fresh_page.event else {
+        panic!("fresh snapshot");
+    };
+    assert_eq!(
+        rows_b
+            .workers
+            .iter()
+            .map(|w| w.url.as_str())
+            .collect::<Vec<_>>(),
+        vec![key(99).as_str()],
+        "new watch must not reuse pre-restore cached cut"
+    );
+
+    // The live tail cursor from before the restore must receive SnapshotRequired.
+    let word = time::timeout(BRIEF, live.next())
+        .await
+        .expect("live watch must wake on same-position restore")
+        .expect("live watch must yield SnapshotRequired")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(live.next().await.is_none());
+}
+
+#[tokio::test]
 async fn a_standbys_watch_stands_through_its_replicas_take_and_ends_with_that_lead() {
     let leader = leader();
     leader.register(0, 1, "model-a");
