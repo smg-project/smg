@@ -461,7 +461,7 @@ impl<'a> ModelRing<'a> {
 
 static ENGINE_REFUSED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    REFUSAL_LOG_WINDOW,
     REFUSAL_LOG_MODELS,
 );
 
@@ -2203,37 +2203,49 @@ pub(crate) fn attach_refusal_reason(response: &mut Response, reason: impl Into<S
 
 pub(crate) const REFUSAL_LINES_PER_SECOND: u32 = 10;
 
+pub(crate) const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(1);
+
 pub(crate) const REFUSAL_LOG_MODELS: usize = 64;
 
-static NO_AVAILABLE_WORKERS_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+const fn refusal_log_throttle() -> KeyedLogThrottle {
+    KeyedLogThrottle::new(
+        REFUSAL_LINES_PER_SECOND,
+        REFUSAL_LOG_WINDOW,
+        REFUSAL_LOG_MODELS,
+    )
+}
 
-static MODEL_NOT_FOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+struct RefusalThrottles {
+    no_available_workers: KeyedLogThrottle,
+    model_not_found: KeyedLogThrottle,
+    no_media_ref_capable_worker: KeyedLogThrottle,
+    no_plan_bound: KeyedLogThrottle,
+    overload_shed: KeyedLogThrottle,
+}
 
-static NO_MEDIA_REF_CAPABLE_WORKER_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+impl RefusalThrottles {
+    const fn new() -> Self {
+        Self {
+            no_available_workers: refusal_log_throttle(),
+            model_not_found: refusal_log_throttle(),
+            no_media_ref_capable_worker: refusal_log_throttle(),
+            no_plan_bound: refusal_log_throttle(),
+            overload_shed: refusal_log_throttle(),
+        }
+    }
 
-static NO_PLAN_BOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+    fn get(&self, kind: Refusal) -> &KeyedLogThrottle {
+        match kind {
+            Refusal::NoAvailableWorkers => &self.no_available_workers,
+            Refusal::ModelNotFound => &self.model_not_found,
+            Refusal::NoMediaRefCapableWorker => &self.no_media_ref_capable_worker,
+            Refusal::NoPlanBound => &self.no_plan_bound,
+            Refusal::OverloadShed => &self.overload_shed,
+        }
+    }
+}
 
-static OVERLOAD_SHED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    REFUSAL_LOG_MODELS,
-);
+static REFUSAL_LOGS: RefusalThrottles = RefusalThrottles::new();
 
 #[derive(Clone, Copy)]
 pub(crate) struct RefusalSite<'a> {
@@ -2269,14 +2281,12 @@ impl Refusal {
         }
     }
 
-    fn throttle(self) -> &'static KeyedLogThrottle {
-        match self {
-            Self::NoAvailableWorkers => &NO_AVAILABLE_WORKERS_LOG,
-            Self::ModelNotFound => &MODEL_NOT_FOUND_LOG,
-            Self::NoMediaRefCapableWorker => &NO_MEDIA_REF_CAPABLE_WORKER_LOG,
-            Self::NoPlanBound => &NO_PLAN_BOUND_LOG,
-            Self::OverloadShed => &OVERLOAD_SHED_LOG,
+    fn under<R>(self, report: impl FnOnce(&KeyedLogThrottle) -> R) -> R {
+        #[cfg(test)]
+        if let Some(scope) = tests::refusal_log_scope() {
+            return report(scope.throttles.get(self));
         }
+        report(REFUSAL_LOGS.get(self))
     }
 
     fn message(self) -> &'static str {
@@ -2318,14 +2328,9 @@ pub(crate) fn report_refusal(
 ) -> Response {
     match Refusal::of(&refusal) {
         Some(kind) if refusal.extensions().get::<ReportedRefusal>().is_none() => {
-            report_refusal_under(
-                kind.throttle(),
-                registry,
-                site,
-                request_id,
-                model_id,
-                refusal,
-            )
+            kind.under(|throttle| {
+                report_refusal_under(throttle, registry, site, request_id, model_id, refusal)
+            })
         }
         _ => refusal,
     }
@@ -2342,15 +2347,17 @@ pub(crate) fn report_candidate_overload_shed(
         Some(kind @ Refusal::OverloadShed)
             if refusal.extensions().get::<ReportedRefusal>().is_none() =>
         {
-            report_refusal_with_counts(
-                kind.throttle(),
-                registry,
-                site,
-                None,
-                model_id,
-                Some(candidates),
-                refusal,
-            )
+            kind.under(|throttle| {
+                report_refusal_with_counts(
+                    throttle,
+                    registry,
+                    site,
+                    None,
+                    model_id,
+                    Some(candidates),
+                    refusal,
+                )
+            })
         }
         _ => refusal,
     }
@@ -2398,7 +2405,15 @@ fn report_refusal_with_counts(
         .pools
         .iter()
         .any(|(_, pool)| !snapshot.pool(*pool).is_empty());
-    if let Some(admitted) = throttle.admit(kind.key(model_id, registered)) {
+    let key = kind.key(model_id, registered);
+    #[cfg(not(test))]
+    let admitted = throttle.admit(key);
+    #[cfg(test)]
+    let admitted = match tests::refusal_log_now() {
+        Some(now) => throttle.admit_at(key, now),
+        None => throttle.admit(key),
+    };
+    if let Some(admitted) = admitted {
         let reason = refusal_reason(&refusal);
         // The model is the caller's text: as a string field it is written quoted, so a line break
         // in it never starts a line of its own.
