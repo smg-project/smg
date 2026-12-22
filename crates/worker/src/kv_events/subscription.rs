@@ -193,7 +193,7 @@ impl Backoff {
 }
 
 enum Role<'a, S: KvEventSink> {
-    Index { sink: &'a S, id: S::Id },
+    Index { sink: &'a Arc<S>, id: S::Id },
     Loads,
 }
 
@@ -342,6 +342,17 @@ impl Rounds {
         }
     }
 
+    async fn run_take_resync<S: KvEventSink + 'static>(
+        sink: Arc<S>,
+        id: S::Id,
+    ) -> Option<ResyncWatch> {
+        match tokio::task::spawn_blocking(move || sink.take_resync(id)).await {
+            Ok(watch) => watch,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => None,
+        }
+    }
+
     /// Main subscription loop for a single worker.
     ///
     /// With a `feed` (an events subscription: the sink and its id for the
@@ -371,10 +382,7 @@ impl Rounds {
         S: KvEventSink<Batch = KvEventBatch> + 'static,
     {
         let role = match &feed {
-            Some((sink, id)) => Role::Index {
-                sink: Arc::as_ref(sink),
-                id: *id,
-            },
+            Some((sink, id)) => Role::Index { sink, id: *id },
             None => Role::Loads,
         };
         let wake = worker.runtime_state().map(|state| state.contact_wake());
@@ -542,7 +550,7 @@ impl Rounds {
         }
     }
 
-    async fn rounds_to_end<S: KvEventSink<Batch = KvEventBatch>>(
+    async fn rounds_to_end<S: KvEventSink<Batch = KvEventBatch> + 'static>(
         sub: &WorkerSubscription<'_, S>,
         shutdown_rx: &mut oneshot::Receiver<()>,
         backoff: &mut Backoff,
@@ -571,7 +579,7 @@ impl Rounds {
         }
     }
 
-    async fn subscription_round<S: KvEventSink<Batch = KvEventBatch>>(
+    async fn subscription_round<S: KvEventSink<Batch = KvEventBatch> + 'static>(
         sub: &WorkerSubscription<'_, S>,
         backoff: &mut Backoff,
         shutdown_rx: &mut oneshot::Receiver<()>,
@@ -605,7 +613,7 @@ impl Rounds {
         };
 
         let mut resync = match sub.role {
-            Role::Index { sink, id } => sink.take_resync(id),
+            Role::Index { sink, id } => Self::run_take_resync(Arc::clone(sink), id).await,
             Role::Loads => None,
         };
         if resync.as_ref().is_some_and(|watch| watch.resynced) {
@@ -660,6 +668,10 @@ impl Rounds {
             }
             Subscribed::Contacted => return Round::Again,
             Subscribed::ResyncRequested => {
+                info!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    "KV event row requested in-place resync during subscribe, reconnecting from zero"
+                );
                 backoff.reset();
                 return Round::Again;
             }
@@ -866,7 +878,7 @@ impl Rounds {
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                     () = wait_resync(resync) => StreamResult::ResyncRequested,
                     result = Self::process_stream(
-                        stream, runtime.as_deref(), sub.worker_url, sink, id, snapshot, on_batch, on_load,
+                        stream, runtime.as_deref(), sub.worker_url, Arc::as_ref(sink), id, snapshot, on_batch, on_load,
                     ) => result,
                 }
             }
@@ -1425,7 +1437,7 @@ mod tests {
         ];
         for (which, behaviour) in behaviours.into_iter().enumerate() {
             let (worker, client) = connected(behaviour);
-            let sink = Said::default();
+            let sink = Arc::new(Said::default());
             let wake = worker.runtime_state().map(|state| state.contact_wake());
             let sub = WorkerSubscription {
                 worker: &worker,
@@ -1628,7 +1640,7 @@ mod tests {
                 builder = builder.dp_config(pinned, 8);
             }
             let worker: Arc<dyn Worker> = Arc::new(builder.build());
-            let sink = Said::default();
+            let sink = Arc::new(Said::default());
             let sub = WorkerSubscription {
                 worker: &worker,
                 worker_url: worker.url(),
@@ -1807,7 +1819,7 @@ mod tests {
 
     fn said_subscription<'a>(
         worker: &'a Arc<dyn Worker>,
-        sink: &'a Said,
+        sink: &'a Arc<Said>,
         avail: &'a parking_lot::Mutex<()>,
     ) -> WorkerSubscription<'a, Said> {
         WorkerSubscription {
@@ -1825,10 +1837,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_round_subscribes_from_the_sinks_cursor() {
         let (worker, engine) = connected(Script::Hang);
-        let sink = Said {
+        let sink = Arc::new(Said {
             applied: 41,
             ..Said::default()
-        };
+        });
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1932,7 +1944,7 @@ mod tests {
                 .engine_connector(Arc::new(NeverConnects))
                 .build(),
         );
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1992,7 +2004,7 @@ mod tests {
         ];
         for (script, expected, again) in scripts {
             let (worker, _engine) = connected(Script::Stream(script));
-            let sink = Said::default();
+            let sink = Arc::new(Said::default());
             let avail = parking_lot::Mutex::new(());
             let sub = said_subscription(&worker, &sink, &avail);
             let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2047,7 +2059,7 @@ mod tests {
         };
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 2)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2088,7 +2100,7 @@ mod tests {
         };
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 1)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2122,7 +2134,7 @@ mod tests {
     async fn an_expired_cursor_is_said_to_the_sink_and_retried_at_once() {
         let expired = Status::out_of_range("the replay cursor expired");
         let (worker, _engine) = connected(Script::Refuse(expired));
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2150,7 +2162,7 @@ mod tests {
         };
         let script = vec![Ok(chunk(6, 0, 3)), Ok(chunk(7, 0, 2)), Ok(chunk(8, 1, 2))];
         let (worker, _engine) = connected(Script::Stream(script));
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2227,7 +2239,7 @@ mod tests {
             Ok(ranked(8, None)),
         ];
         let (worker, _engine) = connected(Script::Stream(script));
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2409,7 +2421,7 @@ mod tests {
             Ok(chunk(8, None, 1)),
         ];
         let (worker, _engine) = connected(Script::Stream(script));
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let avail = parking_lot::Mutex::new(());
         let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -3031,7 +3043,7 @@ mod tests {
             })
             .collect();
 
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let sub = WorkerSubscription {
             worker: &workers[0],
             worker_url: workers[0].url(),
@@ -3104,18 +3116,21 @@ mod tests {
 
         use tokio::sync::watch;
 
+        let runtime_thread = std::thread::current().id();
+
         struct ResyncSink {
             cursor: AtomicU64,
             requested: AtomicU64,
             applied: AtomicU64,
             tx: Mutex<Option<watch::Sender<u64>>>,
+            resync_threads: Mutex<Vec<std::thread::ThreadId>>,
         }
 
         impl ResyncSink {
             fn trigger(&self) {
                 let next = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-                    let _ = tx.send(next);
+                    tx.send_replace(next);
                 }
             }
         }
@@ -3134,6 +3149,10 @@ mod tests {
             fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
 
             fn take_resync(&self, _: u8) -> Option<ResyncWatch> {
+                self.resync_threads
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::current().id());
                 let req = self.requested.load(Ordering::SeqCst);
                 let prev = self.applied.swap(req, Ordering::SeqCst);
                 let resynced = prev != req;
@@ -3164,12 +3183,13 @@ mod tests {
             fn set_block_size(&self, _: &str, _: u32) {}
         }
 
-        let (tx, _keep_rx) = watch::channel(0_u64);
+        let (tx, _) = watch::channel(0_u64);
         let sink = Arc::new(ResyncSink {
             cursor: AtomicU64::new(0),
             requested: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             tx: Mutex::new(Some(tx)),
+            resync_threads: Mutex::new(Vec::new()),
         });
         let (worker, engine) = connected(Script::Sequence(vec![
             Script::StreamOpen(vec![Ok(stored_batch(&[(1, 16)]))]),
@@ -3219,6 +3239,16 @@ mod tests {
             .await
             .expect("in-place resync reconnects immediately");
         assert_eq!(calls[1].start_sequence_number, 0);
+        {
+            let threads = sink.resync_threads.lock().unwrap();
+            assert!(threads.len() >= 2);
+            for &tid in threads.iter() {
+                assert_ne!(
+                    tid, runtime_thread,
+                    "take_resync must run on the blocking pool, not the Tokio worker thread"
+                );
+            }
+        }
 
         // Dropping the sender without advancing the revision must not trigger a spurious reconnect.
         sink.tx.lock().unwrap().take();

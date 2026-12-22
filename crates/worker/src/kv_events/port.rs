@@ -71,8 +71,13 @@ pub struct KvCursor {
 #[cfg(feature = "runtime")]
 #[derive(Debug)]
 pub struct ResyncWatch {
+    /// Revision watch; must hold `applied` when nothing is pending (even with no receiver).
+    /// Advancing past `applied` wakes the collector to reconnect; the next call must report
+    /// `resynced`.
     pub changes: watch::Receiver<u64>,
+    /// Latest resync revision already applied by the sink (a revision, not a sequence number).
     pub applied: u64,
+    /// `true` when this call applied a pending resync and already reset cursors to `0`.
     pub resynced: bool,
 }
 
@@ -103,8 +108,11 @@ pub trait KvEventSink: Send + Sync {
     /// from wherever it starts.
     fn resync(&self, id: Self::Id, rank: Option<u16>, reason: ResyncReason);
 
-    /// Prepares any pending in-place resync for `id` without freeing worker IDs and returns a
-    /// watch for future resync requests.
+    /// Applies any pending in-place resync for `id` (the collector runs this on the blocking pool
+    /// and reports no freed places) and returns a watch for future requests. When `resynced` is
+    /// `true`, cursors must already be reset before returning; once `changes` advances past
+    /// `applied`, the next call must report `resynced`. Default `None` opts out silently: wrapper
+    /// sinks must forward this method to preserve late-join resyncs.
     #[cfg(feature = "runtime")]
     fn take_resync(&self, _id: Self::Id) -> Option<ResyncWatch> {
         None

@@ -369,8 +369,7 @@ impl IndexSink {
             },
         );
         if seen {
-            state.resync_requested = state.resync_requested.wrapping_add(1);
-            let _ = row.resync_tx.send(state.resync_requested);
+            row.resync_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
         }
         (MemberEnroll::Attached, old)
     }
@@ -401,7 +400,7 @@ impl IndexSink {
         };
         let (outcome, replaced) =
             Self::attach_target(&row, &mut row.state.lock(), worker_url, dp_rank);
-        if matches!(outcome, MemberEnroll::Attached | MemberEnroll::Resync) {
+        if outcome == MemberEnroll::Attached {
             row.refused_members.lock().retain(|u| u != worker_url);
         }
         if let Some(old) = replaced {
@@ -410,21 +409,9 @@ impl IndexSink {
         outcome
     }
 
-    /// Returns `true` if `enroll_member_checked` requested a task-level restart.
-    #[cfg(test)]
-    pub(super) fn enroll_member(
-        &self,
-        engine_key: &str,
-        worker_url: &str,
-        rank: Option<usize>,
-    ) -> bool {
-        self.enroll_member_checked(engine_key, worker_url, rank) == MemberEnroll::Resync
-    }
-
     #[cfg(test)]
     pub(super) fn resync_requested(&self, id: RowId) -> u64 {
-        self.row(id)
-            .map_or(0, |row| row.state.lock().resync_requested)
+        self.row(id).map_or(0, |row| *row.resync_tx.borrow())
     }
 
     /// Drains queued members refused for capacity when `engine_key`'s carrier opened; a failed
@@ -577,10 +564,18 @@ impl KvEventSink for IndexSink {
     fn take_resync(&self, id: RowId) -> Option<ResyncWatch> {
         let row = self.row(id)?;
         let mut state = row.state.lock();
-        state.targets.as_ref()?;
-        let resynced = state.resync_applied != state.resync_requested;
+        let target_count = state.targets.as_ref()?.len();
+        let requested = *row.resync_tx.borrow();
+        let resynced = state.resync_applied != requested;
         if resynced {
-            state.resync_applied = state.resync_requested;
+            state.resync_applied = requested;
+            info!(
+                worker_url = %Endpoint::redacted_str(&row.worker_url),
+                model_id = %row.model_id,
+                targets = target_count,
+                revision = requested,
+                "Applying in-place KV event row resync"
+            );
             KvEventMonitor::reset_worker_in_place(
                 &row.index,
                 row.worker_id,

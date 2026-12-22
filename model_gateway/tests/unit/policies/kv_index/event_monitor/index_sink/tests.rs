@@ -322,13 +322,22 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
         let pending = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &urls[1], Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[1], Some(1)),
+            MemberEnroll::Attached
+        );
         let _row = sink
             .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &urls[2], Some(2)));
-        assert!(!sink.enroll_member(engine, &urls[3], Some(3)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[2], Some(2)),
+            MemberEnroll::Attached
+        );
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[3], Some(3)),
+            MemberEnroll::Attached
+        );
 
         for rank in 0..4_i32 {
             let token_base = (rank as u32 + 1) * 1_000;
@@ -410,9 +419,10 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             BatchOutcome::Applied
         );
         assert_eq!(sink.resync_requested(id), 0);
-        assert!(
-            !sink.enroll_member(engine, &urls[2], Some(2)),
-            "late re-join must not request a task-level Resync restart"
+        assert_eq!(
+            sink.enroll_member_checked(engine, &urls[2], Some(2)),
+            MemberEnroll::Attached,
+            "late re-join must attach without requesting a task-level Resync restart"
         );
         assert_eq!(
             sink.resync_requested(id),
@@ -449,7 +459,10 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
         0,
         "shared nonzero carrier must not index unranked batches"
     );
-    assert!(!sink_a.enroll_member(engine_a, &a0, Some(0)));
+    assert_eq!(
+        sink_a.enroll_member_checked(engine_a, &a0, Some(0)),
+        MemberEnroll::Attached
+    );
     assert_eq!(
         sink_a.resync_requested(_row_a.id),
         1,
@@ -469,9 +482,10 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
         admit(&sink_b, _row_b.id, &stored(1, 2_000, None)),
         BatchOutcome::Applied
     );
-    assert!(
-        !sink_b.enroll_member(engine_b, &b1, Some(1)),
-        "upper rank joining after rank-0 unranked batch needs no resync"
+    assert_eq!(
+        sink_b.enroll_member_checked(engine_b, &b1, Some(1)),
+        MemberEnroll::Attached,
+        "upper rank joining after rank-0 unranked batch attaches without resync"
     );
     assert_eq!(
         sink_b.resync_requested(_row_b.id),
@@ -491,7 +505,10 @@ fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_canno
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
     let pending = sink.prepare_engine(engine);
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
 
     let engine_guard = sink.engine_rows.lock();
     let open_handle = {
@@ -564,7 +581,10 @@ fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_b
         .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
         .expect("intern rank 0");
     let id = _row.id;
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
 
     assert_eq!(
         admit(&sink, id, &stored(5, 1_000, Some(0))),
@@ -632,8 +652,14 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
-        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
+        );
 
         // Sequence 0 (first batch on SGLang/vLLM) and sequence 1 both count as seen.
         assert_eq!(
@@ -657,13 +683,19 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
         assert!(index.worker_id(&rank1).is_none());
         assert!(index.worker_id(&rank2).is_none());
 
-        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
+        );
         assert_eq!(
             sink.resync_requested(id),
             1,
             "immediate rejoin without an intervening batch must schedule in-place resync"
         );
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
         assert_eq!(
             sink.resync_requested(id),
             2,
@@ -713,7 +745,10 @@ fn an_unranked_gap_and_ranked_zero_recovery_leave_no_stuck_sibling_degraded_gaug
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(1, 1_000, None)),
@@ -780,7 +815,10 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(5, 1_000, Some(0))),
@@ -885,9 +923,10 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
         "only rank 1's own block enters rank 1's index"
     );
 
-    assert!(
-        !sink.enroll_member(engine, &rank2, Some(2)),
-        "unseen upper rank joining a shared nonzero carrier needs no resync"
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank2, Some(2)),
+        MemberEnroll::Attached,
+        "unseen upper rank joining a shared nonzero carrier attaches without resync"
     );
     assert_eq!(
         index.worker_block_count(rank1_id),
@@ -901,7 +940,10 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
     let solo_row = sink
         .open(Arc::clone(&index), "m", &solo1, Some(1), None)
         .expect("intern standalone rank 1");
-    assert!(!sink.enroll_member(solo_engine, &solo2, Some(2)));
+    assert_eq!(
+        sink.enroll_member_checked(solo_engine, &solo2, Some(2)),
+        MemberEnroll::Unavailable
+    );
     assert!(index.worker_id(&solo2).is_none());
     assert!(sink
         .row(solo_row.id)
@@ -950,7 +992,10 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
                 received: 4
             }
         );
-        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
+        );
         sink.resync(id, Some(0), ResyncReason::OutOfRange);
         assert_eq!(
             series_value(
@@ -966,7 +1011,10 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
             Some(KvCursor::default()),
             "resync reset rank 1's cursor in place while keeping its seen entry"
         );
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
         assert_eq!(
             sink.resync_requested(id),
             1,
@@ -996,7 +1044,10 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(1, 1_000, Some(1))),
@@ -1031,7 +1082,10 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
             Some(0.0),
             "detached rank gaps must not be recorded against the carrier"
         );
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
         assert_eq!(
             sink.resync_requested(id),
             1,
@@ -1053,7 +1107,10 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
         .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
         .expect("intern rank 0");
     let id = row.id;
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
 
     assert_eq!(
         admit(&sink, id, &stored(10, 1_000, Some(0))),
@@ -1084,7 +1141,10 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
     );
     let rank1_id = index.worker_id(&rank1).unwrap();
     assert_eq!(index.worker_block_count(rank1_id), 1);
-    assert!(!sink.enroll_member(engine, &rank0, Some(0)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank0, Some(0)),
+        MemberEnroll::Attached
+    );
     assert_eq!(
         sink.resync_requested(id),
         1,
@@ -1112,7 +1172,10 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
             .open(Arc::clone(&index), "m", &rank1, Some(1), Some(pending))
             .expect("intern rank 1");
         let id = row.id;
-        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank2, Some(2)),
+            MemberEnroll::Attached
+        );
 
         assert_eq!(
             admit(&sink, id, &stored(1, 1_000, Some(1))),
@@ -1356,7 +1419,10 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
     let stale_before_open = host.enroll(&rank0, "m");
     let stale_after_open = host.enroll(&rank0, "m");
     let current = host.enroll(&rank0, "m");
-    assert!(!host.enroll_member(engine, &rank1, "m"));
+    assert_eq!(
+        host.enroll_member_checked(engine, &rank1, "m"),
+        MemberEnroll::Attached
+    );
 
     drop(stale_before_open);
     assert_eq!(
@@ -1395,7 +1461,10 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
     assert_eq!(index.worker_block_count(id1), 1);
     host.remove_member(engine, rank1.url());
     assert!(index.worker_id(rank1.url()).is_none());
-    assert!(!host.enroll_member(engine, &rank1, "m"));
+    assert_eq!(
+        host.enroll_member_checked(engine, &rank1, "m"),
+        MemberEnroll::Attached
+    );
     assert_eq!(host.sink.resync_requested(row_id), 1);
     assert!(index.worker_id(rank1.url()).is_some());
     feed.removed(row_id);
@@ -1409,7 +1478,10 @@ fn dropping_an_unopened_prepare_engine_leaves_no_pending_entry() {
     let engine = "grpc://prepare-drop:9000";
     {
         let _guard = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &format!("{engine}@1"), Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &format!("{engine}@1"), Some(1)),
+            MemberEnroll::Attached
+        );
         assert_eq!(sink.engine_rows.lock().len(), 1);
     }
     assert_eq!(
@@ -1449,7 +1521,10 @@ fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
 
         let stale_err = sink.prepare_engine(engine);
         let current_err = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         assert!(sink
             .open(
@@ -1500,7 +1575,10 @@ fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
         let stale_err_after_open = sink.prepare_engine(engine);
         let stale_ok_after_open = sink.prepare_engine(engine);
         let current_ok = sink.prepare_engine(engine);
-        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
 
         let stale_row = sink
             .open(Arc::clone(&index), "m", &rank0, Some(0), Some(stale_ok))
@@ -1595,7 +1673,10 @@ fn re_preparing_a_pending_engine_carries_over_queued_members() {
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
     let first = sink.prepare_engine(engine);
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
     let second = sink.prepare_engine(engine);
     drop(first);
 
@@ -1634,7 +1715,10 @@ fn preparing_over_an_open_row_warns_and_leaves_a_pending_reservation() {
         ),
         "prepare_engine over an Open row must leave a Pending reservation"
     );
-    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank1, Some(1)),
+        MemberEnroll::Attached
+    );
     assert!(
         index.worker_id(&rank1).is_none(),
         "member must queue on the new Pending reservation rather than attach to the displaced Open row"
@@ -1708,7 +1792,10 @@ fn superseded_shared_open_falls_back_to_standalone_row() {
 
     let stale = sink.prepare_engine(engine);
     let current = sink.prepare_engine(engine);
-    assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, &rank2, Some(2)),
+        MemberEnroll::Attached
+    );
 
     let stale_row = sink
         .open(Arc::clone(&index), "m", &rank1, Some(1), Some(stale))
@@ -1792,6 +1879,18 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
         MemberEnroll::Full,
         "live join on full index returns Full"
     );
+    let id0 = index.worker_id(&urls[0]).expect("rank 0 interned");
+    let id1 = index.worker_id(&urls[1]).expect("rank 1 interned");
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 1_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 1_500, Some(1))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(index.worker_block_count(id0), 1);
+    assert_eq!(index.worker_block_count(id1), 1);
     assert_eq!(
         admit(&sink, row.id, &stored(1, 2_000, Some(2))),
         BatchOutcome::Applied
@@ -1802,6 +1901,7 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
         MemberEnroll::Attached,
         "retry attaches without Resync teardown after other_rank batches passed"
     );
+    let id2 = index.worker_id(&urls[2]).expect("rank 2 interned");
     assert_eq!(
         sink.resync_requested(row.id),
         1,
@@ -1812,6 +1912,44 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
         .expect("shared row exposes in-place resync watch");
     assert!(watch.resynced);
     assert_eq!(watch.applied, 1);
+    assert_eq!(
+        *watch.changes.borrow(),
+        watch.applied,
+        "watch value must match applied even when request arrived with no receiver"
+    );
+    for rank in 0..3_u16 {
+        assert_eq!(
+            row.cursor(row.id, rank),
+            Some(KvCursor::default()),
+            "rank {rank} cursor reset to default"
+        );
+    }
+    for (url, wid) in [(&urls[0], id0), (&urls[1], id1), (&urls[2], id2)] {
+        assert_eq!(index.worker_id(url), Some(wid), "{url} stays interned");
+        assert_eq!(index.worker_block_count(wid), 0, "{url} blocks cleared");
+    }
+
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 3_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 3_500, Some(2))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(index.worker_block_count(id0), 1);
+    assert_eq!(index.worker_block_count(id2), 1);
+    let second = row
+        .take_resync(row.id)
+        .expect("second take_resync returns watch");
+    assert!(!second.resynced, "second take_resync is a no-op");
+    assert_eq!(second.applied, 1);
+    assert_eq!(*second.changes.borrow(), second.applied);
+    assert_eq!(index.worker_block_count(id0), 1, "rank 0 blocks kept");
+    assert_eq!(index.worker_block_count(id2), 1, "rank 2 blocks kept");
+    assert_eq!(row.cursor(row.id, 0).map(|c| c.applied), Some(1));
+    assert_eq!(row.cursor(row.id, 2).map(|c| c.applied), Some(1));
+
     index.remove_worker(fillers[1].1, Default::default());
     assert_eq!(
         sink.enroll_member_checked(engine, &urls[4], Some(4)),
@@ -1824,6 +1962,69 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
         "unseen rank schedules no additional resync"
     );
     assert_eq!(row.removed_count(row.id), 4);
+}
+
+#[test]
+fn in_place_take_resync_records_member_joined_metric_once() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-in-place-metric:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        let rank1_label = format!("worker=\"{rank1}\"");
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        let pending = sink.prepare_engine(engine);
+        let row = sink
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
+            .expect("intern rank 0");
+        assert_eq!(
+            admit(&sink, row.id, &stored(1, 1_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, row.id, &stored(1, 2_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+
+        let watch = row.take_resync(row.id).expect("shared row watch");
+        assert!(watch.resynced);
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank0_label, "reason=\"member_joined\""],
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"member_joined\""],
+            ),
+            Some(1.0)
+        );
+
+        let second = row.take_resync(row.id).expect("shared row watch");
+        assert!(!second.resynced);
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank0_label, "reason=\"member_joined\""],
+            ),
+            Some(1.0)
+        );
+    });
 }
 
 #[test]

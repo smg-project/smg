@@ -33,7 +33,6 @@ pub(super) struct WorkerStreamState {
     pub(super) rank: Option<i32>,
     pub(super) saw_unranked: bool,
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
-    pub(super) resync_requested: u64,
     pub(super) resync_applied: u64,
 }
 
@@ -432,7 +431,7 @@ impl KvEventMonitor {
         worker_url: &str,
         reason: ResyncReason,
     ) {
-        Self::reset_worker_inner(indexer, worker_id, state, worker_url, Some(reason));
+        Self::reset_worker_inner(indexer, worker_id, state, worker_url, reason.as_str());
     }
 
     pub(super) fn reset_worker_in_place(
@@ -441,7 +440,7 @@ impl KvEventMonitor {
         state: &mut WorkerStreamState,
         worker_url: &str,
     ) {
-        Self::reset_worker_inner(indexer, worker_id, state, worker_url, None);
+        Self::reset_worker_inner(indexer, worker_id, state, worker_url, "member_joined");
     }
 
     fn reset_worker_inner(
@@ -449,7 +448,7 @@ impl KvEventMonitor {
         worker_id: u32,
         state: &mut WorkerStreamState,
         worker_url: &str,
-        reason: Option<ResyncReason>,
+        reason: &'static str,
     ) {
         if let Some(targets) = &mut state.targets {
             for (&r, cursor) in &mut state.ranks {
@@ -462,9 +461,7 @@ impl KvEventMonitor {
             state.snapshot = None;
             for t in targets.values_mut() {
                 apply_cleared(t.worker_id, indexer, &mut t.index);
-                if let Some(reason) = reason {
-                    Metrics::record_kv_event_resync(&t.worker_url, reason.as_str());
-                }
+                Metrics::record_kv_event_resync(&t.worker_url, reason);
                 Metrics::set_kv_event_degraded_ranks(&t.worker_url, 0);
                 Metrics::set_kv_index_blocks(&t.worker_url, 0);
             }
@@ -477,9 +474,7 @@ impl KvEventMonitor {
         }
         state.snapshot = None;
         Metrics::record_kv_event_missed_batches(worker_url, pending);
-        if let Some(reason) = reason {
-            Metrics::record_kv_event_resync(worker_url, reason.as_str());
-        }
+        Metrics::record_kv_event_resync(worker_url, reason);
         Metrics::set_kv_event_degraded_ranks(worker_url, 0);
         Metrics::set_kv_index_blocks(worker_url, indexer.worker_block_count(worker_id));
     }

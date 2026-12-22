@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 use dashmap::DashMap;
 use kv_index::ContentHash;
 use openai_protocol::UNKNOWN_MODEL_ID;
+use smg_grand_central::engine::CacheIndex as _;
 use smg_grpc_client::common_proto::{KvCacheEvent, KvEventBatch, KvSnapshotChunk};
 use smg_worker::{
     kv_events::{
@@ -68,9 +69,9 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 #[tokio::test(start_paused = true)]
 async fn over_capacity_retry_resyncs_in_place_without_multi_engine_churn_or_missing_blocks() {
     let index = Arc::new(KvIndex::chain());
-    // Fill 1021 of 1024 worker IDs, leaving space for a0, a1, and b0 while a2 and b1 wait.
-    let mut fillers = Vec::with_capacity(1021);
-    for i in 0..1021 {
+    // Fill 1020 direct IDs + 1 live collector filler = 1021 of 1024, leaving room for a0, a1, b0.
+    let mut fillers = Vec::with_capacity(1020);
+    for i in 0..1020 {
         fillers.push(
             index
                 .intern_worker(&format!("grpc://cap-filler-{i}:9000"))
@@ -89,6 +90,16 @@ async fn over_capacity_retry_resyncs_in_place_without_multi_engine_churn_or_miss
         shared_engines: true,
     });
     let collector = KvEventCollector::new(Arc::clone(&host));
+
+    let filler_engine = ScriptedEngine::new(Script::Open);
+    let filler_w = filler_engine.worker("grpc://cap-filler-live:9000");
+    collector
+        .on_worker_added(&filler_w, SubscriptionKind::Events)
+        .await;
+    timeout(Duration::from_secs(5), filler_engine.wait_calls(1))
+        .await
+        .expect("live filler worker subscribes");
+    assert!(index.worker_id(filler_w.url()).is_some());
 
     let engine_a_url = "grpc://cap-engine-a:9000";
     let engine_a = ScriptedEngine::new(Script::Sequence(vec![
@@ -148,10 +159,9 @@ async fn over_capacity_retry_resyncs_in_place_without_multi_engine_churn_or_miss
     collector
         .on_worker_added(&a0, SubscriptionKind::Events)
         .await;
-    assert_eq!(
-        host.enroll_member_checked(engine_a_url, &a1, UNKNOWN_MODEL_ID),
-        MemberEnroll::Attached
-    );
+    collector
+        .on_worker_added(&a1, SubscriptionKind::Events)
+        .await;
     timeout(Duration::from_secs(5), engine_a.wait_calls(1))
         .await
         .expect("engine A subscribes");
@@ -170,10 +180,12 @@ async fn over_capacity_retry_resyncs_in_place_without_multi_engine_churn_or_miss
         MemberEnroll::Full,
         "a2 waits while index is at 1024-worker cap"
     );
-    assert_eq!(
-        host.enroll_member_checked(engine_b_url, &b1, UNKNOWN_MODEL_ID),
-        MemberEnroll::Full,
-        "b1 waits while index is at 1024-worker cap"
+    collector
+        .on_worker_added(&b1, SubscriptionKind::Events)
+        .await;
+    assert!(
+        index.worker_id(b1.url()).is_none(),
+        "b1 enters collector freed-place waiting set at 1024-worker cap"
     );
 
     let a0_id = index.worker_id(a0.url()).expect("a0 interned");
@@ -196,12 +208,12 @@ async fn over_capacity_retry_resyncs_in_place_without_multi_engine_churn_or_miss
     let slot_b = collector.slot_ids(b0.url()).await;
 
     index.remove_worker(fillers[0], Default::default());
-    assert_eq!(
-        host.enroll_member_checked(engine_a_url, &a2, UNKNOWN_MODEL_ID),
-        MemberEnroll::Attached,
-        "capacity retry after other_rank batches must attach and resync in place without Resync teardown"
-    );
+    collector
+        .on_worker_added(&a2, SubscriptionKind::Events)
+        .await;
     let a2_id = index.worker_id(a2.url()).expect("a2 interned");
+    let reused_after_a2 = index.numbers_reused();
+    assert_eq!(reused_after_a2, 1, "only a2 reused fillers[0]'s freed ID");
     assert_eq!(
         host.enroll_member_checked(engine_b_url, &b1, UNKNOWN_MODEL_ID),
         MemberEnroll::Full,
@@ -223,6 +235,20 @@ async fn over_capacity_retry_resyncs_in_place_without_multi_engine_churn_or_miss
     })
     .await;
 
+    assert_eq!(
+        index.numbers_reused(),
+        reused_after_a2,
+        "in-place resync must not temporarily release and re-intern worker IDs"
+    );
+    assert!(
+        index.worker_id(b1.url()).is_none(),
+        "waiting b1 must not steal an ID during engine A's in-place resync"
+    );
+    assert_eq!(
+        host.enroll_member_checked(engine_b_url, &b1, UNKNOWN_MODEL_ID),
+        MemberEnroll::Full,
+        "index stays full through engine A's snapshot recovery"
+    );
     let a2_blocks: Vec<(usize, ContentHash)> = index
         .debug_blocks()
         .into_iter()
@@ -249,25 +275,32 @@ async fn over_capacity_retry_resyncs_in_place_without_multi_engine_churn_or_miss
     assert_eq!(engine_b.calls().len(), 1, "engine B saw zero restarts");
     assert_eq!(index.worker_block_count(b0_id), 1);
 
-    index.remove_worker(fillers[1], Default::default());
-    assert_eq!(
-        host.enroll_member_checked(engine_b_url, &b1, UNKNOWN_MODEL_ID),
-        MemberEnroll::Attached,
-        "engine B capacity retry must attach and resync in place"
-    );
-    let b1_id = index.worker_id(b1.url()).expect("b1 interned");
-
+    collector.on_worker_removed(filler_w.url()).await;
     let calls_b = timeout(Duration::from_secs(5), engine_b.wait_calls(2))
         .await
-        .expect("engine B reconnects in place");
+        .expect("freed-place retry attaches b1 and reconnects engine B in place");
     assert_eq!(calls_b[1].start_sequence_number, 0);
+    let b1_id = index
+        .worker_id(b1.url())
+        .expect("b1 interned via freed-place retry");
 
     wait_until(
         "engine B history replay indexes b1 and removes b0 cleanly",
         || index.worker_block_count(b1_id) == 1 && index.worker_block_count(b0_id) == 0,
     )
     .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
+    assert_eq!(
+        index.numbers_reused(),
+        reused_after_a2 + 1,
+        "only b1 reused filler_w's freed ID; engine B resync reused none"
+    );
+    assert_eq!(
+        engine_b.calls().len(),
+        2,
+        "engine B reconnects once for its in-place resync"
+    );
     assert_eq!(
         engine_a.calls().len(),
         2,
@@ -374,6 +407,108 @@ async fn in_place_resync_cancels_in_flight_subscribe_and_coalesces_concurrent_jo
             && index.worker_block_count(r2_id) == 1
     })
     .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        engine.calls().len(),
+        3,
+        "two joins coalesce into one sequence-0 reconnect"
+    );
+
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_join_during_reconnect_backoff_resyncs_cleanly_without_stalling() {
+    let index = Arc::new(KvIndex::chain());
+    let indexers = Arc::new(DashMap::new());
+    indexers.insert(UNKNOWN_MODEL_ID.to_string(), Arc::clone(&index));
+    let block_sizes = Arc::new(DashMap::new());
+    let sink = Arc::new(IndexSink::new(Arc::clone(&block_sizes)));
+    let host = Arc::new(IndexHost {
+        indexers,
+        block_sizes,
+        sink: Arc::clone(&sink),
+        shared_engines: true,
+    });
+    let collector = KvEventCollector::new(Arc::clone(&host));
+
+    let engine_url = "grpc://cap-backoff-engine:9000";
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Stream(vec![
+            Ok(ranked_batch(1, 0, vec![stored_event(None, &[601])])),
+            Ok(ranked_batch(1, 1, vec![stored_event(None, &[701])])),
+        ]),
+        Script::StreamOpen(vec![
+            Ok(ranked_snapshot_chunk(
+                4,
+                0,
+                0,
+                2,
+                2,
+                vec![cleared_event(), stored_event(None, &[601])],
+            )),
+            Ok(ranked_snapshot_chunk(
+                5,
+                1,
+                1,
+                2,
+                2,
+                vec![stored_event(None, &[701])],
+            )),
+        ]),
+    ]));
+
+    let r0 = engine.rank_worker(engine_url, 0, 2);
+    let r1 = engine.rank_worker(engine_url, 1, 2);
+
+    collector
+        .on_worker_added(&r0, SubscriptionKind::Events)
+        .await;
+    timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("initial stream subscribes");
+    let row_id = open_row_id(&sink, engine_url).expect("engine row open");
+    let r0_id = index.worker_id(r0.url()).expect("r0 interned");
+
+    wait_until("initial stream delivers rank 0 and rank 1 batches", || {
+        index.worker_block_count(r0_id) == 1
+            && sink.cursor(row_id, 1).is_some_and(|c| c.applied == 1)
+    })
+    .await;
+    wait_until("round enters backoff sleep with no resync receiver", || {
+        sink.row(row_id)
+            .is_some_and(|row| row.resync_tx.receiver_count() == 0)
+    })
+    .await;
+    assert_eq!(engine.calls().len(), 1);
+
+    collector
+        .on_worker_added(&r1, SubscriptionKind::Events)
+        .await;
+    let r1_id = index.worker_id(r1.url()).expect("r1 interned");
+
+    let calls_result = timeout(Duration::from_secs(1), engine.wait_calls(2)).await;
+    if calls_result.is_err() {
+        collector.stop().await;
+    }
+    let calls = calls_result
+        .expect("late join during reconnect backoff must resubscribe instead of livelocking");
+    assert_eq!(
+        calls[1].start_sequence_number, 0,
+        "backoff late join must reconnect from sequence 0"
+    );
+
+    wait_until(
+        "both ranks recover snapshot blocks after backoff join",
+        || index.worker_block_count(r0_id) == 1 && index.worker_block_count(r1_id) == 1,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        engine.calls().len(),
+        2,
+        "backoff late join reconnects exactly once"
+    );
 
     collector.stop().await;
 }

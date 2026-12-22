@@ -133,7 +133,8 @@ impl KvEventHost for IndexHost {
     }
 
     fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {
-        self.enroll_member_checked(engine, worker, model) == MemberEnroll::Resync
+        let _ = self.enroll_member_checked(engine, worker, model);
+        false
     }
 
     fn enroll_member_checked(
