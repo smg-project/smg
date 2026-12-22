@@ -98,6 +98,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("48_reassign_in_both_arms_before_loop", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("49_for_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- for _ in [0] -%}{%- set v = messages -%}{%- endfor -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("50_macro_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("51_const_subscript_inside_loop_not_rewritten", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ v[0]['role'] }}{%- endfor -%}", false),
     ];
 
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
@@ -117,7 +118,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
             untouched_ok += 1;
         }
     }
-    assert_eq!((rewritten_ok, untouched_ok), (7, 43));
+    assert_eq!((rewritten_ok, untouched_ok), (7, 44));
 
     // Confirm engine scoping on cases 49 & 50: inner `set` inside `for`/`macro` does not rebind
     // outer `v`, so rendered output keeps only `messages[1:]` (omitting `system`).
