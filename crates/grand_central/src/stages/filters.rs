@@ -305,6 +305,14 @@ impl HasRoomRule {
                 .map_or_else(DispatchCounts::default, |sent| sent.pass(facts).counts(row))
         };
         let asked = self.asked(facts);
+        #[cfg(feature = "in-process")]
+        if let Some(s) = self.sent.as_ref().filter(|_| {
+            WAITING && facts.placeholder_overlap && self.terms.reconciles_placeholders()
+        }) {
+            let f = |u| within(u + s.pass(facts).sent_reconciled(facts.phase, row, &self.terms));
+            let (a, r) = (asked, row);
+            return self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(a, facts, r, || None, f);
+        }
         self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
             asked,
             facts,
@@ -330,6 +338,15 @@ impl HasRoomRule {
             .map(|sent| sent.pass(facts))
             .filter(|sends| sends.holds_any());
         match &sends {
+            #[cfg(feature = "in-process")]
+            Some(s)
+                if WAITING && facts.placeholder_overlap && self.terms.reconciles_placeholders() =>
+            {
+                let (cs, f) = (candidates, |r: &Candidate, u| {
+                    within(r, u + s.sent_reconciled(facts.phase, r, &self.terms))
+                });
+                self.rows_by::<RESIDENT, WAITING, KV_OR_RUNNING>(facts, cs, kept, |_| None, f);
+            }
             Some(sends) => self.rows_by::<RESIDENT, WAITING, KV_OR_RUNNING>(
                 facts,
                 candidates,

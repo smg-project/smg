@@ -874,6 +874,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         // The keyed entry dates the decision; a form that skips it is
         // dated here, since the lookup below reads its list by that instant.
         facts.now_micros = live.now_micros();
+        facts.placeholder_overlap = live.has_placeholder_waiting();
         None
     };
     match keyed {

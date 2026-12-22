@@ -612,6 +612,7 @@ impl<'a> PairLists<'a> {
             .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()))
             .unread(unread);
         request.facts.now_micros = live.now_micros();
+        request.facts.placeholder_overlap = live.has_placeholder_waiting();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
         let tried = if facts.tried.is_empty() {
@@ -796,6 +797,8 @@ impl<'a> PairLists<'a> {
             };
             let (decodes, decode_reported) =
                 decode_records.finish_kept((decode_workers, d_live), decodes, decode_prep);
+            let _ov_p = prefill_records.mount_overlap(Phase::Prefill, Some(workers), &live);
+            let _ov_d = decode_records.mount_overlap(Phase::Decode, Some(decode_workers), d_live);
             if keep && turns {
                 decode_records.say_whole_side(PairSide::Decode, decodes, &mut buffers.scratch);
             }

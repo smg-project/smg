@@ -1547,6 +1547,8 @@ pub struct RequestFacts<'a> {
     pub(crate) held_tokens: u32,
     /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
+    /// True when the snapshot holds a scored report mixing a placeholder rank with waiting work.
+    pub(crate) placeholder_overlap: bool,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

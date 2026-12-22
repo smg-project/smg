@@ -47,6 +47,8 @@ pub(super) fn decide(
     late: Option<&Made<'_, '_>>,
 ) -> Option<Decision> {
     facts.now_micros = live.now_micros();
+    facts.placeholder_overlap = live.has_placeholder_waiting();
+    let _ov = records.mount_overlap(facts.phase, None, live);
     let rows = ListRows {
         records,
         workers,
@@ -66,6 +68,8 @@ pub(super) fn decide_pin(
     cx: &Constraints<'_>,
 ) -> Option<Decision> {
     facts.now_micros = live.now_micros();
+    facts.placeholder_overlap = live.has_placeholder_waiting();
+    let _ov = records.mount_overlap(facts.phase, None, live);
     let rows = ListRows {
         records,
         workers,

@@ -354,6 +354,7 @@ impl EncodeLists<'_> {
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()));
         request.facts.now_micros = live.now_micros();
+        request.facts.placeholder_overlap = live.has_placeholder_waiting();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
         let [prefill_cx, decode_cx] = pair.sides_of(cx);
@@ -423,6 +424,10 @@ impl EncodeLists<'_> {
             let (decodes, _) =
                 decode_records.finish_kept((decode_workers, decode_live), decodes, decode_prep);
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
+            let _ov_p = prefill_records.mount_overlap(Phase::Prefill, Some(workers), &live);
+            let _ov_d =
+                decode_records.mount_overlap(Phase::Decode, Some(decode_workers), decode_live);
+            let _ov_e = records.mount_overlap(Phase::Encode, Some(encode_workers), encode_live);
             let limit = |at: usize| {
                 let stated = encode_workers
                     .get(at)

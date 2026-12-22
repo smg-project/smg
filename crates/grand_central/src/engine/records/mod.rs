@@ -52,7 +52,10 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{
+        load_report::{self, sampled_row, OverlapGuard, OverlapTable},
+        signal_values, ReportSignals, SignalCells, SignalColumn,
+    },
     policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
 
@@ -333,6 +336,11 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
+    #[inline(always)]
+    pub(crate) fn has_placeholder_waiting(&self) -> bool {
+        self.loads.is_some_and(|l| l.has_placeholder_waiting())
+    }
+
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
@@ -355,6 +363,12 @@ impl<'a> Live<'a> {
         let reported = self
             .loads
             .is_some_and(|loads| report_into(worker, loads, self.clock, row));
+        if let Some(loads) = self
+            .loads
+            .filter(|l| reported && l.has_placeholder_waiting())
+        {
+            load_report::record_overlap(self.role, worker.as_ref(), row, loads);
+        }
         self.stamp(row);
         reported
     }
@@ -578,6 +592,7 @@ struct Reported {
     rows: Box<[Candidate]>,
     all: bool,
     cells: SignalCells,
+    overlaps: Option<Arc<OverlapTable>>,
     /// The number these rows are known by ([`serial`]): what a thread's
     /// rows name them by where they were copied from them ([`Standing`]).
     serial: NonZeroU64,
@@ -1613,6 +1628,7 @@ impl PoolRecords {
             rows,
             all,
             cells,
+            overlaps: load_report::overlap_from_workers(workers, loads),
             serial: serial(),
         });
         self.reported.store(Some(Arc::clone(&converted)));
@@ -1649,6 +1665,25 @@ impl PoolRecords {
             singly.write_as::<false>(fixed, &mut row);
         }
         Some(row)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mount_overlap(
+        &self,
+        p: Phase,
+        ws: Option<&[Arc<dyn Worker>]>,
+        live: &Live<'_>,
+    ) -> Option<OverlapGuard> {
+        let l = live.loads.filter(|l| l.has_placeholder_waiting())?;
+        let h = self.reported.load();
+        let c = h
+            .as_deref()
+            .and_then(|r| r.is_of(l).then(|| r.overlaps.clone()));
+        Some(load_report::mount_overlap(
+            (p, live.clock.origin),
+            c,
+            (ws, l),
+        ))
     }
 
     fn write_cells(

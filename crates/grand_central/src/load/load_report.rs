@@ -1,18 +1,24 @@
 use std::{
-    iter,
+    cell::RefCell,
+    iter, mem,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use smg_worker::{
-    identity::running_window::{StatedWindow, WindowAccumulator},
+    identity::{
+        basic::Worker,
+        running_window::{StatedWindow, WindowAccumulator},
+    },
+    load::state::{LoadSnapshot, OverlapRank},
     worker::{NamedValue, WorkerLoadResponse},
 };
 
 use crate::{
     document::spec::AcrossRanks,
-    engine::view::{permille, LoadRow, Role, SignalSource},
+    engine::view::{permille, Candidate, LoadRow, Phase, Role, SignalSource},
     load::signals::SignalColumn,
+    tracking::dispatch_credit::released_through,
 };
 
 /// One worker's load row sums request and token counts and averages KV
@@ -166,6 +172,7 @@ pub(crate) enum ReportSample {
         id: i32,
         at: Option<Instant>,
         excluded: bool,
+        placeholder: bool,
     },
 }
 
@@ -185,6 +192,7 @@ pub(crate) fn report_samples(
             id: rank.dp_rank,
             at: rank.sampled_at,
             excluded: rank.verdict_excluded,
+            placeholder: rank.is_placeholder,
         })
     };
     let mut changed = true;
@@ -344,6 +352,109 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
         AcrossRanks::Max => so_far.max(next),
         AcrossRanks::Min => so_far.min(next),
     }
+}
+
+pub(crate) type OverlapCap = (u64, u64, bool);
+pub(crate) type OverlapTable = Vec<(u64, Box<[OverlapRank]>)>;
+type OverlapSlot = (Instant, Arc<OverlapTable>, bool);
+thread_local! {
+    static OVERLAP: RefCell<[Option<OverlapSlot>; 4]> = const { RefCell::new([None, None, None, None]) };
+}
+
+pub(crate) fn overlap_from_workers(
+    ws: &[Arc<dyn Worker>],
+    loads: &LoadSnapshot,
+) -> Option<Arc<OverlapTable>> {
+    if !loads.has_placeholder_waiting() {
+        return None;
+    }
+    let mut rows: OverlapTable = Vec::new();
+    for (i, w) in ws.iter().enumerate() {
+        if let Some((p, r)) = loads
+            .scored_for(w.as_ref())
+            .and_then(|(s, _)| Some((s.publication, s.overlap?)))
+        {
+            rows.resize_with(i + 1, Default::default);
+            rows[i] = (p, r.into());
+        }
+    }
+    (!rows.is_empty()).then(|| Arc::new(rows))
+}
+
+#[must_use]
+pub(crate) struct OverlapGuard(usize, Option<OverlapSlot>);
+impl Drop for OverlapGuard {
+    fn drop(&mut self) {
+        let _ = OVERLAP.try_with(|s| s.borrow_mut()[self.0] = self.1.take());
+    }
+}
+
+#[cold]
+pub(crate) fn mount_overlap(
+    (p, o): (Phase, Instant),
+    cached: Option<Option<Arc<OverlapTable>>>,
+    (ws, loads): (Option<&[Arc<dyn Worker>]>, &LoadSnapshot),
+) -> OverlapGuard {
+    let next = match (cached, ws) {
+        (Some(t), _) => t.map(|t| (o, t, false)),
+        (None, Some(w)) => overlap_from_workers(w, loads).map(|t| (o, t, false)),
+        (None, None) => Some((o, Arc::default(), true)),
+    };
+    let prev = OVERLAP.with(|s| mem::replace(&mut s.borrow_mut()[p as usize], next));
+    OverlapGuard(p as usize, prev)
+}
+
+#[cold]
+pub(crate) fn record_overlap(role: Role, w: &dyn Worker, row: &Candidate, loads: &LoadSnapshot) {
+    if let Some(r) = loads.overlap_ranks_for(w) {
+        OVERLAP.with(|s| {
+            let mut s = s.borrow_mut();
+            let i = match &s[role as usize] {
+                Some((_, _, true)) => Some(role as usize),
+                Some(_) => None,
+                None => s.iter().position(|x| x.as_ref().is_some_and(|x| x.2)),
+            };
+            if let Some((_, t, true)) = i.and_then(|i| s[i].as_mut()) {
+                let (rows, i) = (Arc::make_mut(t), row.position as usize);
+                rows.resize_with(rows.len().max(i + 1), Default::default);
+                rows[i] = (row.load_publication, r.into());
+            }
+        });
+    }
+}
+
+pub(crate) fn overlap_caps(
+    (phase, row, mean): (Phase, &Candidate, Option<u32>),
+    (delay, ttl): (u64, u64),
+) -> Option<(Vec<OverlapCap>, u64, u64)> {
+    OVERLAP.with(|s| {
+        let s = s.borrow();
+        let (o, rows, _) = s[phase as usize].as_ref()?;
+        let (_, ranks) = rows
+            .get(row.position as usize)
+            .filter(|(p, _)| *p != 0 && *p == row.load_publication)?;
+        let (mut out, mut total, mut ph) = (Vec::with_capacity(ranks.len()), 0u64, 0u64);
+        for r in ranks {
+            let cap = if r.is_placeholder || r.waiting_tokens > 0 {
+                u64::from(r.waiting_tokens)
+            } else {
+                mean.map_or(0, |m| u64::from(r.waiting_reqs) * u64::from(m))
+            };
+            if cap > 0 {
+                (ph, total) = (ph + u64::from(r.is_placeholder) * cap, total + cap);
+                let (at, d, t) = if r.is_placeholder {
+                    (r.observe_at, 0, 0)
+                } else {
+                    (r.sampled_at, delay, ttl)
+                };
+                let us =
+                    u64::try_from(at.saturating_duration_since(*o).as_micros()).unwrap_or(u64::MAX);
+                out.push((released_through(us, d, t), cap, r.is_placeholder));
+            }
+        }
+        out.sort_unstable_by_key(|c| c.0);
+        Some((out, total, ph))
+    })
 }
 
 #[cfg(test)]

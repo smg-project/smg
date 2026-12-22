@@ -611,6 +611,68 @@ impl RankCredit {
         (self.sent_behind(&held), self.estimated_behind(&held))
     }
 
+    #[cfg(feature = "in-process")]
+    #[cold]
+    pub(crate) fn read_overlap(
+        &self,
+        (rel, mean): (u64, Option<u32>),
+        caps: &mut Vec<(u64, u64, bool)>,
+        unacct: Option<(u32, u64, u32)>,
+        ec: Option<(u64, u64)>,
+    ) -> (SentCredit, u64, u64, u64, u32) {
+        let mut lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= rel {
+            self.released_through().fetch_max(rel, Ordering::SeqCst);
+            self.release_held(&mut lanes, rel);
+        }
+        let ended = ec.map_or(0, |(p, d)| {
+            let done = self.done.load(Ordering::Acquire);
+            u32::from(done >> DONE_BITS == p && self.told_delay().load(Ordering::Acquire) >= d)
+                * (done & DONE_MASK) as u32
+        });
+        let h = self.held_word();
+        let (sent, est) = (self.sent_behind(&h), self.estimated_behind(&h));
+        let mut rem = unacct.map_or(0, |(inf, k, m)| {
+            u64::from(inf).saturating_sub(k + u64::from(sent.requests)) * u64::from(m)
+        });
+        for c in caps.iter_mut().filter(|c| c.2) {
+            let t = rem.min(c.1);
+            (c.1, rem) = (c.1 - t, rem - t);
+        }
+        caps.retain(|c| c.0 > rel && c.1 > 0);
+        if caps.is_empty() || sent.requests == 0 {
+            return (sent, est, 0, rem, ended);
+        }
+        let (hi, mut buckets) = (caps[caps.len() - 1].0, vec![0u64; caps.len()]);
+        if self.folded.load(Ordering::Relaxed) != 0 {
+            let g = *self.folds.lock();
+            for f in [g.first, g.second]
+                .into_iter()
+                .filter(|f| f.stands() && f.newest_micros <= hi)
+            {
+                let w = mean.map_or(f.tokens + f.estimates, |m| {
+                    f.tokens + u64::from(f.unsized_sends) * u64::from(m)
+                });
+                buckets[caps.partition_point(|c| c.0 < f.newest_micros)] += w;
+            }
+        }
+        for &(at, sz) in lanes.iter().flat_map(|l| &l.0).filter(|&&(at, _)| at <= hi) {
+            let w = u64::from(
+                mean.filter(|_| sz.is_unsized())
+                    .unwrap_or_else(|| sz.read()),
+            );
+            buckets[caps.partition_point(|c| c.0 < at)] += w;
+        }
+        let matched = buckets
+            .iter()
+            .zip(caps.iter())
+            .fold((0, 0), |(cum, m), (&b, c)| {
+                (cum + b, (cum + b).min(m + c.1))
+            })
+            .1;
+        (sent, est, matched, rem, ended)
+    }
+
     /// Loaded with `SeqCst`; a record raises the other two words behind it and a release lowers
     /// them ahead of its `Release` subtraction, so they never count a dispatch it does not.
     #[inline(always)]

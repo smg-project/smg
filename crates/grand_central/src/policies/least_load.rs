@@ -3,6 +3,8 @@ use std::{cell::Cell, sync::Arc};
 #[cfg(feature = "in-process")]
 use smg_worker::load::state::{DecodeActiveKvMean, DecodeSlot};
 
+#[cfg(feature = "in-process")]
+use crate::load::load_report::overlap_caps;
 use crate::{
     document::spec::{Needs, ProfileSpec},
     engine::{
@@ -361,7 +363,7 @@ impl LeastLoad {
 
     /// A measured decoder keeps its KV price. Only count-based prices can deduct ended requests.
     #[inline(always)]
-    fn owed_for(
+    fn owed_for<const PH: bool>(
         &self,
         facts: &RequestFacts<'_>,
         (c, r): (&Candidate, &LoadRow),
@@ -369,6 +371,12 @@ impl LeastLoad {
         mean: f32,
         active: Option<(u32, u32)>,
     ) -> Result<f32, f32> {
+        #[cfg(feature = "in-process")]
+        if PH && facts.placeholder_overlap && !r.queue_complete && active.is_none() {
+            if let Some(o) = self.owed_placeholder((facts, c, r), entry, mean) {
+                return Ok(o);
+            }
+        }
         let sent = if active.is_some() {
             entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
         } else if let Some((since, at)) = entry {
@@ -382,6 +390,40 @@ impl LeastLoad {
             SentCredit::default()
         };
         Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    fn owed_placeholder(
+        &self,
+        (f, c, r): (&RequestFacts<'_>, &Candidate, &LoadRow),
+        entry: Option<(&RankCredit, u64)>,
+        rmean: f32,
+    ) -> Option<f32> {
+        let (inf, m) = (f.in_flight(c), self.mean_prefill_tokens);
+        let k = u64::from(r.running) + u64::from(r.queued);
+        let ttl = f.now_micros.saturating_sub(self.sent.ttl_micros);
+        let dt = (self.sent.report_delay_micros, ttl);
+        let (mut caps, mut q, ph) = overlap_caps((f.phase, c, Some(m)), dt)?;
+        let Some((s, rel)) = entry else {
+            let u = u64::from(inf).saturating_sub(k) * u64::from(m);
+            return Some((q + u.saturating_sub(ph)) as f32 + r.running as f32 * rmean);
+        };
+        let ec = Self::uses_default_rate(c.role).then_some((c.load_publication, dt.0));
+        let (sent, _, mut matched, rem, ended) =
+            s.read_overlap((rel, Some(m)), &mut caps, Some((inf, k, m)), ec);
+        let mut d_run = 0;
+        if ended > 0 && ec.is_some() {
+            let cap = (k + u64::from(sent.requests)).saturating_sub(u64::from(inf));
+            let dq = u32::from(c.role == Role::Decode && r.waiting_uncached_tokens == 0)
+                * u64::from(ended).min(cap).min(u64::from(r.queued)) as u32;
+            d_run = u64::from(ended.saturating_sub(r.queued)).min(cap - u64::from(dq)) as u32;
+            q = q.saturating_sub(u64::from(dq) * u64::from(m));
+            matched = matched.min(q);
+        }
+        let sw = sent.tokens + u64::from(sent.unsized_requests.min(sent.requests)) * u64::from(m);
+        let w = (q + rem + sw.saturating_sub(matched)) as f32;
+        Some(w + r.running.saturating_sub(d_run) as f32 * rmean)
     }
 
     #[cold]
@@ -417,8 +459,25 @@ impl LeastLoad {
         Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn walk<const SUMS: bool, const KV: bool>(
+        &self,
+        f: &RequestFacts<'_>,
+        c: &[Candidate],
+        r: &[u32],
+        o: &mut [f32],
+        s: &impl ReportedSends,
+        w: &mut Walked,
+    ) {
+        #[cfg(feature = "in-process")]
+        if f.placeholder_overlap {
+            return self.walk_as::<SUMS, KV, true>(f, c, r, o, s, w);
+        }
+        self.walk_as::<SUMS, KV, false>(f, c, r, o, s, w);
+    }
+
+    #[inline(never)]
+    fn walk_as<const SUMS: bool, const KV: bool, const PH: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -449,8 +508,7 @@ impl LeastLoad {
                         prefill_mean
                     };
                     let entry = sends.entry(c);
-                    let price =
-                        |active| self.owed_for(facts, (c, report), entry, running_mean, active);
+                    let price = |a| self.owed_for::<PH>(facts, (c, report), entry, running_mean, a);
                     let active = kv.filter(|_| c.role == Role::Decode).and_then(|view| {
                         let slot = c.decode_slot?;
                         #[cfg(feature = "in-process")]
@@ -651,7 +709,7 @@ impl LeastLoad {
         };
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-            self.owed_for(
+            self.owed_for::<true>(
                 facts,
                 (c, r),
                 sends.entry(c),

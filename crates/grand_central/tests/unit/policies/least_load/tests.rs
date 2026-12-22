@@ -1,5 +1,7 @@
 #[cfg(feature = "controller")]
 mod ended;
+#[cfg(feature = "in-process")]
+mod placeholder;
 
 use super::*;
 use crate::{

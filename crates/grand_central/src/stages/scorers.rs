@@ -746,6 +746,17 @@ impl Scorer for LeastCostWithDispatches {
             // dropped.
             let sends = self.sent.pass(facts);
             let mut bounds = CostBounds::EMPTY;
+            #[cfg(feature = "in-process")]
+            if facts.placeholder_overlap && self.cost.terms.reconciles_placeholders() {
+                let t = &self.cost.terms;
+                for (&r, c) in kept.iter().zip(costs.iter_mut()) {
+                    if let RowCost::Sum(s) = c {
+                        *s += sends.sent_reconciled(facts.phase, &candidates[r as usize], t);
+                        bounds.include(*s);
+                    }
+                }
+                return self.cost.price_and_score(out, costs, bounds, pending);
+            }
             for (&row, cost) in kept.iter().zip(costs.iter_mut()) {
                 if let RowCost::Sum(sum) = cost {
                     let sent = sends.counts(&candidates[row as usize]);
@@ -827,8 +838,14 @@ impl Scorer for LeastCostSignals {
                 };
                 let row = &candidates[i as usize];
                 if let Some(sends) = &sends {
-                    let sent = sends.counts(row);
-                    self.cost.add_sent(sum, sent);
+                    #[cfg(feature = "in-process")]
+                    if facts.placeholder_overlap && self.cost.terms.reconciles_placeholders() {
+                        *sum += sends.sent_reconciled(facts.phase, row, &self.cost.terms);
+                    } else {
+                        self.cost.add_sent(sum, sends.counts(row));
+                    }
+                    #[cfg(not(feature = "in-process"))]
+                    self.cost.add_sent(sum, sends.counts(row));
                 }
                 let (priced, whole) = signals.add(*sum, signals.row(row));
                 *sum = priced;
