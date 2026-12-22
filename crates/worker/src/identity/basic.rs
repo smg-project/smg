@@ -11,6 +11,8 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
+#[cfg(feature = "workflow")]
+use bitflags::bitflags;
 use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
@@ -18,7 +20,10 @@ use tokio::{
     time,
 };
 
-use super::{metadata::http_route_url, running_window::ReportedWindow};
+use super::{
+    metadata::http_route_url,
+    running_window::{ReportedWindow, WindowSource},
+};
 pub use super::{
     metadata::WorkerMetadata,
     running_window::{running_window, WINDOW_LABELS},
@@ -30,8 +35,8 @@ use crate::{
     connection::{
         backend_tls::PoolTlsPolicyGuard,
         engine::{
-            EngineConnection, EngineConnectionCache, EngineConnector, LoadSource, ZmqLink,
-            NO_ENGINE_CONNECTOR,
+            ConnectionSlot, EngineConnection, EngineConnectionCache, EngineConnector, LoadSource,
+            ZmqLink, NO_ENGINE_CONNECTOR,
         },
         engine_admin::{
             admin_backend_client, admin_grpc_result, admin_http_post, failed, FLUSH_HTTP_TIMEOUT,
@@ -53,11 +58,12 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, AVAILABLE_CODE, BREAKER_OPEN_BIT, ROUTING_STATE_SERIES, SERIES_MASK,
-        STALE_BIT,
+        routing_state_series, EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT,
+        ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
     },
     worker::{
-        EngineDial, ProviderType, WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
+        EngineDial, ProviderType, TransportState, TransportStateHook, WorkerInfo,
+        WorkerLoadResponse, WorkerModels, WorkerStatus,
     },
 };
 pub use crate::{
@@ -228,6 +234,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// Per-engine streaming activity counters and busy clock for this worker handle.
+    fn engine_activity(&self) -> Option<Arc<EngineActivity>> {
+        self.runtime_state().map(|rt| rt.engine_activity())
+    }
+
     /// Check if the worker is currently healthy (status == Ready).
     fn is_healthy(&self) -> bool {
         self.status() == WorkerStatus::Ready
@@ -380,16 +391,35 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// estimate otherwise. The PD admission gate uses it as the decode
     /// side's admission bound.
     fn max_running_requests(&self) -> Option<u16> {
-        self.metadata().running_window
+        self.metadata()
+            .running_window
+            .or_else(|| self.reported_window().and_then(WindowSource::get))
     }
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
-    fn record_running_window(&self, _load: &WorkerLoadResponse) {}
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        if self.metadata().running_window.is_none() {
+            if let Some(source) = self.reported_window() {
+                source.record(load);
+            }
+        }
+    }
+
+    /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
+    /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
+    /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
+        None
+    }
 
     /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
-    /// event says.
+    /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
+    /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        None
+        if self.metadata().running_window.is_some() {
+            return None;
+        }
+        self.reported_window().map(WindowSource::moves)
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
@@ -541,9 +571,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// An implementation that answers `true` moves the process's word
-    /// ([`published_word`](crate::runtime::published_word)) at every change of this answer: a
-    /// caller keeps a `true` for as long as the word stands.
+    /// Returns `false` by default for a worker that publishes no routing state. Pool-level
+    /// availability checks read [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary), which
+    /// tracks [`BasicWorker`] lists only; overriding this method on a custom `Worker` does not
+    /// make its pool stand.
     fn published_available(&self) -> bool {
         false
     }
@@ -932,6 +963,44 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+#[cfg(feature = "workflow")]
+bitflags! {
+    /// Card fields supplied by the operator at registration; label updates keep them pinned.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct ExplicitCardFields: u16 {
+        const MODEL_TYPE = 1 << 0;
+        const MODEL_VISION = 1 << 1;
+        const HF_MODEL_TYPE = 1 << 2;
+        const ARCHITECTURES = 1 << 3;
+        const ID2LABEL = 1 << 4;
+        const NUM_LABELS = 1 << 5;
+        const CONTEXT_LENGTH = 1 << 6;
+        const TOKENIZER_PATH = 1 << 7;
+        const TOOL_PARSER = 1 << 8;
+        const REASONING_PARSER = 1 << 9;
+    }
+}
+
+#[cfg(feature = "workflow")]
+impl ExplicitCardFields {
+    pub(crate) fn from_operator_card(card: &ModelCard) -> Self {
+        let mut fields = Self::MODEL_TYPE;
+        fields.set(Self::MODEL_VISION, card.model_type.supports_vision());
+        fields.set(Self::HF_MODEL_TYPE, card.hf_model_type.is_some());
+        fields.set(Self::ARCHITECTURES, !card.architectures.is_empty());
+        fields.set(Self::ID2LABEL, !card.id2label.is_empty());
+        fields.set(
+            Self::NUM_LABELS,
+            !card.id2label.is_empty() || card.num_labels > 0,
+        );
+        fields.set(Self::CONTEXT_LENGTH, card.context_length.is_some());
+        fields.set(Self::TOKENIZER_PATH, card.tokenizer_path.is_some());
+        fields.set(Self::TOOL_PARSER, card.tool_parser.is_some());
+        fields.set(Self::REASONING_PARSER, card.reasoning_parser.is_some());
+        fields
+    }
+}
+
 struct ActiveCards {
     models: Arc<WorkerModels>,
     index: FxHashMap<String, usize>,
@@ -1001,6 +1070,14 @@ pub(crate) fn next_worker_handle_id() -> u64 {
     NEXT_WORKER_HANDLE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkerLivenessGuard {
+    retired: Arc<AtomicBool>,
+    slot: ConnectionSlot,
+    breaker: Arc<CircuitBreaker>,
+    publish_generation: AtomicU64,
+}
+
 pub struct BasicWorker {
     pub(crate) handle_id: u64,
     pub(crate) breaker_id: AtomicU64,
@@ -1011,6 +1088,7 @@ pub struct BasicWorker {
     pub metadata: WorkerMetadata,
     pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
     pub runtime: ArcSwap<WorkerRuntime>,
+    pub(crate) engine_activity: ArcSwap<EngineActivity>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
     pub engine_connection: Arc<EngineConnectionCache>,
     pub engine_connector: Option<Arc<dyn EngineConnector>>,
@@ -1025,6 +1103,7 @@ pub struct BasicWorker {
     /// (a trip of a shared breaker behind a request in flight, a stall) marks
     /// the code stale, and the replacement's next read publishes it again.
     pub superseded: AtomicBool,
+    pub(crate) liveness_retired: Arc<AtomicBool>,
     /// The running window this worker's newest complete load record states.
     pub(crate) reported_window: ReportedWindow,
     /// The registry's signal sender ([`WorkerSignal`]). It wakes the
@@ -1042,10 +1121,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
-    /// Operator's raw card from registration (before labels completed it);
-    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
-    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
-    pub(crate) operator_card: Option<Arc<ModelCard>>,
+    /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
+    /// and replaced on registration.
+    #[cfg(feature = "workflow")]
+    pub(crate) explicit_card_fields: ExplicitCardFields,
 }
 
 impl Clone for BasicWorker {
@@ -1063,6 +1142,7 @@ impl Clone for BasicWorker {
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             runtime: ArcSwap::from(self.runtime.load_full()),
+            engine_activity: ArcSwap::from(self.engine_activity.load_full()),
             circuit_breaker: ArcSwap::from(circuit_breaker),
             engine_connection: Arc::clone(&self.engine_connection),
             engine_connector: self.engine_connector.clone(),
@@ -1076,12 +1156,14 @@ impl Clone for BasicWorker {
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
+            liveness_retired: Arc::new(AtomicBool::new(self.superseded.load(Ordering::Relaxed))),
             reported_window: self.reported_window.clone(),
             http_client: Arc::clone(&self.http_client),
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
-            operator_card: self.operator_card.clone(),
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: self.explicit_card_fields,
         }
     }
 }
@@ -1302,6 +1384,11 @@ impl BasicWorker {
     pub(crate) fn claim_publish_generation(&self, rt: &WorkerRuntime) {
         let generation = rt.advance_publish_generation();
         self.publish_generation.store(generation, Ordering::Release);
+        if let Some(g) = rt.liveness_guard.load().as_deref() {
+            if Arc::ptr_eq(&g.retired, &self.liveness_retired) {
+                g.publish_generation.store(generation, Ordering::Release);
+            }
+        }
     }
 
     pub(crate) fn claim_and_publish_locked(
@@ -1427,13 +1514,124 @@ impl BasicWorker {
         Some(notify)
     }
 
+    fn same_engine_identity(
+        &self,
+        connection_mode: ConnectionMode,
+        runtime_type: RuntimeType,
+        base_url: &str,
+    ) -> bool {
+        self.metadata.spec.connection_mode == connection_mode
+            && self.metadata.spec.runtime_type == runtime_type
+            && self.metadata.base_url() == base_url
+    }
+
+    fn attach_liveness_guard(&self, replace: bool) {
+        let g = Some(Arc::new(WorkerLivenessGuard {
+            retired: Arc::clone(&self.liveness_retired),
+            slot: self.engine_connection.slot_weak(),
+            breaker: self.circuit_breaker.load_full(),
+            publish_generation: AtomicU64::new(self.publish_generation.load(Ordering::Acquire)),
+        }));
+        let slot = &self.runtime.load().liveness_guard;
+        if replace {
+            slot.store(g);
+            return;
+        }
+        slot.compare_and_swap(&None::<Arc<WorkerLivenessGuard>>, g);
+    }
+
+    fn liveness_view(&self) -> Self {
+        let mut view = self.clone();
+        view.engine_connection = Arc::new(EngineConnectionCache::new(OnceCell::new()));
+        view.engine_connector = None;
+        view.completion_sink = Arc::new(std::sync::RwLock::new(None));
+        view.superseded = AtomicBool::new(false);
+        view
+    }
+
+    fn liveness_view_for_guard(&self, g: &WorkerLivenessGuard) -> Self {
+        let view = self.liveness_view();
+        let id = g.breaker.id();
+        view.circuit_breaker.store(Arc::clone(&g.breaker));
+        view.breaker_id.store(id, Ordering::Release);
+        view.publish_generation.store(
+            g.publish_generation.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        view
+    }
+
+    pub(crate) fn with_liveness_target(
+        &self,
+        rt: &WorkerRuntime,
+        worker: &Arc<dyn Worker>,
+        need_target: bool,
+        f: impl FnOnce(&Arc<dyn Worker>),
+    ) -> bool {
+        let guard = rt.liveness_guard.load();
+        if let Some(g) = guard.as_deref() {
+            if g.retired.load(Ordering::Acquire) || !self.engine_connection.slot_ptr_eq(&g.slot) {
+                return false;
+            }
+            if need_target
+                && (self.superseded.load(Ordering::Acquire)
+                    || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.breaker)
+                    || self.publish_generation.load(Ordering::Acquire)
+                        != g.publish_generation.load(Ordering::Acquire))
+            {
+                let view = self.liveness_view_for_guard(g);
+                #[cfg(test)]
+                tests::fire_liveness_guard_hook();
+                f(&(Arc::new(view) as Arc<dyn Worker>));
+                return true;
+            }
+        } else if self.liveness_retired.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(test)]
+        tests::fire_liveness_guard_hook();
+        f(worker);
+        true
+    }
+
+    fn primary_transport_hook(&self) -> TransportStateHook {
+        self.attach_liveness_guard(false);
+        let worker = Arc::new(self.liveness_view());
+        let slot = self.engine_connection.slot_weak();
+        Arc::new(move |state| {
+            let Some(g) = slot
+                .upgrade()
+                .and_then(|_| worker.runtime.load().liveness_guard.load_full())
+                .filter(|g| !g.retired.load(Ordering::Acquire) && slot.ptr_eq(&g.slot))
+            else {
+                return;
+            };
+            let target = Arc::new(worker.liveness_view_for_guard(&g)) as Arc<dyn Worker>;
+            match state {
+                TransportState::Connected => liveness::on_primary_transport_connected(&target),
+                TransportState::Failed => {
+                    liveness::on_primary_transport_failed(&target, "primary transport");
+                }
+            }
+        })
+    }
+
     pub(crate) fn inherit_shared_state_for_registry_swap(&self, other: &BasicWorker) {
         self.install_shared_state_from_basic(other, false);
     }
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker, direct_handoff: bool) {
         let shared_runtime = other.shared_runtime();
+        let same_engine = self.same_engine_identity(
+            other.metadata.spec.connection_mode,
+            other.metadata.spec.runtime_type,
+            other.metadata.base_url(),
+        );
         shared_runtime.bump_revision();
+        if same_engine {
+            self.engine_activity
+                .store(other.engine_activity.load_full());
+        }
 
         let (prev_runtime, notify) = {
             let _publish = shared_runtime.publish_lock();
@@ -1482,6 +1680,16 @@ impl BasicWorker {
         shared_runtime.notify_or_defer_readiness(usize::from(notify));
 
         self.adopt_backend_client_from(other);
+        self.attach_liveness_guard(true);
+        if !same_engine {
+            let liveness = shared_runtime.liveness_lock();
+            shared_runtime.forget_load_records();
+            shared_runtime.set_engine_stall_reported(false, &liveness);
+            if direct_handoff {
+                shared_runtime.note_engine_stall(false);
+            }
+            shared_runtime.replace_activity(self.engine_activity.load_full());
+        }
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL
@@ -1951,19 +2159,11 @@ impl Worker for BasicWorker {
         self.runtime.load().enable_load_timeline();
     }
 
-    fn max_running_requests(&self) -> Option<u16> {
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
         self.metadata
             .running_window
-            .or_else(|| self.reported_window.get())
-    }
-
-    fn record_running_window(&self, load: &WorkerLoadResponse) {
-        self.reported_window.record(load);
-    }
-
-    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        let labelled = self.metadata.running_window.is_some();
-        (!labelled).then(|| self.reported_window.moves())
+            .is_none()
+            .then(|| self.reported_window.source())
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
@@ -1972,13 +2172,13 @@ impl Worker for BasicWorker {
 
     fn increment_load(&self) {
         let runtime = self.runtime.load();
-        runtime.increment_load();
+        runtime.increment_load_on(&self.engine_activity.load());
         self.update_running_requests_metrics(&runtime);
     }
 
     fn try_increment_load(&self, max: usize) -> bool {
         let runtime = self.runtime.load();
-        let incremented = runtime.try_increment_load(max);
+        let incremented = runtime.try_increment_load_on(&self.engine_activity.load(), max);
         if incremented {
             self.update_running_requests_metrics(&runtime);
         }
@@ -1987,7 +2187,7 @@ impl Worker for BasicWorker {
 
     fn decrement_load(&self) {
         let runtime = self.runtime.load();
-        if !runtime.try_decrement_load() {
+        if !runtime.try_decrement_load_on(&self.engine_activity.load()) {
             tracing::warn!(
                 worker_url = %self.metadata.redacted_url,
                 "Attempted to decrement load counter that is already at 0"
@@ -2101,6 +2301,10 @@ impl Worker for BasicWorker {
         Some(self.runtime.load_full())
     }
 
+    fn engine_activity(&self) -> Option<Arc<EngineActivity>> {
+        Some(self.engine_activity.load_full())
+    }
+
     fn signal_connected(&self) {
         if let Some(tx) = &self.connect_signal_tx {
             let _ = tx.send(WorkerSignal::Connected(WorkerConnected {
@@ -2160,7 +2364,7 @@ impl Worker for BasicWorker {
     }
 
     fn output_silence(&self) -> Option<Duration> {
-        self.runtime.load().output_silence()
+        self.engine_activity.load().output_silence()
     }
 
     fn is_available(&self) -> bool {
@@ -2419,7 +2623,9 @@ impl Worker for BasicWorker {
                             // DP-expanded workers carry a `{base}@{rank}` URL; connect to the base
                             let connected = match &self.engine_connector {
                                 Some(connector) => {
-                                    let dial = EngineDial::for_worker(self).map_err(refused)?;
+                                    let dial = EngineDial::for_worker(self)
+                                        .map_err(refused)?
+                                        .with_transport_hook(Some(self.primary_transport_hook()));
                                     connector
                                         .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
@@ -2478,6 +2684,7 @@ impl Worker for BasicWorker {
     }
 
     fn abort_background_tasks(&self) {
+        self.liveness_retired.store(true, Ordering::Release);
         if !self.superseded.swap(true, Ordering::SeqCst) {
             self.runtime
                 .load()
@@ -2525,4 +2732,4 @@ pub fn worker_to_info(worker: &Arc<dyn Worker>) -> WorkerInfo {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

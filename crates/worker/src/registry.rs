@@ -305,6 +305,7 @@ type ModelGroupSummaries =
     DashMap<String, FxHashMap<(WorkerType, ConnectionMode), GroupSummaryEntry>, FxBuildHasher>;
 
 type WorkerIndexedModels = DashMap<usize, (Weak<dyn Worker>, FxHashSet<String>), FxBuildHasher>;
+type WorkerRegisteredModels = DashMap<usize, (Weak<dyn Worker>, Arc<[Arc<str>]>), FxBuildHasher>;
 
 fn same_worker_weak(weak: &Weak<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
     weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
@@ -388,6 +389,7 @@ pub struct WorkerRegistry<G> {
     model_group_summaries: ModelGroupSummaries,
 
     worker_indexed_models: WorkerIndexedModels,
+    worker_registered_models: WorkerRegisteredModels,
 
     indexed_models: AtomicUsize,
     fleet_models: AtomicUsize,
@@ -469,6 +471,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 capped_shards,
             ),
             worker_indexed_models: DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            ),
+            worker_registered_models: DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
             ),
@@ -1282,6 +1288,35 @@ impl<G: Generation> WorkerRegistry<G> {
         .unwrap_or_default()
     }
 
+    pub(crate) fn registered_models(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
+        let entry = self
+            .worker_registered_models
+            .get(&Arc::as_ptr(worker).addr())?;
+        let (stored, models) = entry.value();
+        same_worker_weak(stored, worker).then(|| Arc::clone(models))
+    }
+
+    fn record_registered_models<'a>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        model_ids: impl IntoIterator<Item = &'a str>,
+    ) {
+        let ptr = Arc::as_ptr(worker).addr();
+        let models: Arc<[Arc<str>]> = model_ids
+            .into_iter()
+            .filter(|id| !id.is_empty() && *id != UNKNOWN_MODEL_ID)
+            .map(Arc::from)
+            .collect();
+        self.worker_registered_models
+            .insert(ptr, (Arc::downgrade(worker), models));
+    }
+
+    fn forget_registered_models(&self, worker: &Arc<dyn Worker>) {
+        let ptr = Arc::as_ptr(worker).addr();
+        self.worker_registered_models
+            .remove_if(&ptr, |_, (stored, _)| same_worker_weak(stored, worker));
+    }
+
     fn indexed_model_ids(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[String]>> {
         self.with_indexed_models(worker, |models| {
             (!models.is_empty()).then(|| models.iter().cloned().collect())
@@ -1713,7 +1748,6 @@ impl<G: Generation> WorkerRegistry<G> {
         // Read before `new_worker` is current, so no refresh of its cards
         // falls between the fleet's read of them and the index's.
         let (new_model_ids, new_alias_claims) = registration_models(&new_worker);
-        let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let new_self_hosted = is_self_hosted(new_worker.as_ref());
 
         // Release the verdict while `old_worker` is still the current handle and before the swap,
@@ -1800,6 +1834,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 retire_engine_wedge = liveness::retire_engine_load_records(&new_worker);
             }
         };
+        self.record_registered_models(&new_worker, new_model_ids.iter().map(String::as_str));
+        let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
         *revision_floor = next_revision.max(new_worker.revision());
@@ -2660,9 +2696,10 @@ impl<G: Generation> WorkerRegistry<G> {
             self.overload_edges.fetch_add(1, Ordering::Relaxed);
             self.update_overload_counts(edge, &worker, true)
         });
-        // Record origin before the worker becomes visible: a visible worker with no origin would be
-        // treated as mesh-imported.
+        // Before the worker becomes visible: with no origin it would read as mesh-imported, and a
+        // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
+        self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
@@ -2679,6 +2716,11 @@ impl<G: Generation> WorkerRegistry<G> {
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         drop(edge);
         self.forget_emptied_overload_counts(empty);
+        if let Some(old) = &left {
+            if !Arc::ptr_eq(old, &worker) {
+                self.forget_registered_models(old);
+            }
+        }
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
@@ -3936,6 +3978,11 @@ mod overload_edge {
                     removed
                 }
             };
+            if let Some(old) = &left {
+                if !entering.as_ref().is_some_and(|w| Arc::ptr_eq(old, w)) {
+                    self.forget_registered_models(old);
+                }
+            }
             (left, update)
         }
     }

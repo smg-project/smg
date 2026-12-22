@@ -20,6 +20,17 @@ use crate::{
     worker::{HealthCheckConfig, WorkerSpec},
 };
 
+std::thread_local! {
+    pub(crate) static LIVENESS_GUARD_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn fire_liveness_guard_hook() {
+    if let Some(hook) = LIVENESS_GUARD_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 fn cb_state_gauge(rendered: &str) -> Option<f64> {
     rendered
         .lines()

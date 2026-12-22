@@ -6380,3 +6380,194 @@ async fn discarded_rank_64_load_record_does_not_preserve_predecessor_engine_stal
     );
     assert!(next.published_available());
 }
+
+#[test]
+fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedged_predecessor() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::{test_support::no_health_check, worker::RuntimeType};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-old"))
+            .build(),
+    );
+    old_worker.set_status(WorkerStatus::Ready);
+    assert!(old_worker.is_available());
+    let id = registry.register(Arc::clone(&old_worker)).unwrap();
+    let old_rt = old_worker.runtime_state().unwrap();
+    old_rt.note_load_record();
+    liveness::on_load_report(
+        &old_worker,
+        Some(&old_rt),
+        0,
+        Some(liveness::budgets().wedge),
+        true,
+        None,
+    );
+    assert_eq!(old_worker.stall_reason(), Some(StallReason::Wedged));
+    assert!(old_rt.engine_stalled());
+    assert_eq!(old_rt.tracked_load(), 0);
+    assert!(!old_worker.is_available());
+
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-new"))
+            .build(),
+    );
+
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_replace = Arc::clone(&registry);
+    let id_replace = id.clone();
+    let new_replace = Arc::clone(&new_worker);
+    let replace_thread =
+        std::thread::spawn(move || assert!(reg_replace.replace(&id_replace, new_replace)));
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before model deindex");
+
+    assert!(old_rt.engine_stalled());
+    assert_eq!(
+        registry
+            .get_workers_filtered(Some("m-old"), None, None, None, false)
+            .len(),
+        1,
+        "predecessor is still indexed under m-old during pre-deindex pause"
+    );
+
+    let base_refs = registry.mutation_lock_strong_count(&id);
+    let swept = Arc::new(AtomicBool::new(false));
+    let reg_sweep = Arc::clone(&registry);
+    let swept_flag = Arc::clone(&swept);
+    let sweep_thread = std::thread::spawn(move || {
+        sweep_liveness_once(&reg_sweep);
+        swept_flag.store(true, Ordering::Release);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !swept.load(Ordering::Acquire) && registry.mutation_lock_strong_count(&id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "liveness sweep did not queue behind paused replacement lock"
+        );
+        std::thread::yield_now();
+    }
+
+    let pre_deindex_swept = swept.load(Ordering::Acquire);
+    let pre_deindex_stall = old_worker.stall_reason();
+    let pre_deindex_available = old_worker.is_available();
+
+    resume_tx.send(()).expect("resume replacement");
+    replace_thread.join().expect("replacement completes");
+    sweep_thread.join().expect("sweep completes");
+
+    assert_eq!(
+        pre_deindex_stall,
+        Some(StallReason::Wedged),
+        "sweep during pre-deindex pause must not clear Wedged on still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_available,
+        "sweep during pre-deindex pause must not readmit still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_swept,
+        "liveness sweep must serialize behind replacement during pre-deindex pause"
+    );
+    assert!(
+        !old_rt.engine_stalled(),
+        "replacement clears retired engine_stalled after model deindex"
+    );
+    assert_eq!(
+        new_worker.stall_reason(),
+        None,
+        "completed engine-changing replacement clears retired engine-stalled Wedged"
+    );
+
+    // Pile-wedged predecessor (engine_stalled == false) drained by replacement's fresh activity:
+    // with_current_worker must still serialize sweep and skip the retired predecessor.
+    let pile_old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex-pile:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-pile-old"))
+            .build(),
+    );
+    pile_old.set_status(WorkerStatus::Ready);
+    let pile_id = registry.register(Arc::clone(&pile_old)).unwrap();
+    let pile_rt = pile_old.runtime_state().unwrap();
+    pile_old.engine_activity().unwrap().note_tracked_started();
+    pile_old.set_stall(Some(StallReason::Wedged));
+    assert!(!pile_rt.engine_stalled());
+    assert_eq!(pile_rt.tracked_load(), 1);
+
+    let pile_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex-pile:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-pile-new"))
+            .build(),
+    );
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_replace = Arc::clone(&registry);
+    let id_replace = pile_id.clone();
+    let new_replace = Arc::clone(&pile_new);
+    let replace_thread =
+        std::thread::spawn(move || assert!(reg_replace.replace(&id_replace, new_replace)));
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pile replacement paused before model deindex");
+    assert_eq!(pile_rt.tracked_load(), 0);
+
+    let base_refs = registry.mutation_lock_strong_count(&pile_id);
+    let swept = Arc::new(AtomicBool::new(false));
+    let reg_sweep = Arc::clone(&registry);
+    let swept_flag = Arc::clone(&swept);
+    let sweep_thread = std::thread::spawn(move || {
+        sweep_liveness_once(&reg_sweep);
+        swept_flag.store(true, Ordering::Release);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !swept.load(Ordering::Acquire)
+        && registry.mutation_lock_strong_count(&pile_id) <= base_refs
+    {
+        assert!(
+            Instant::now() < deadline,
+            "liveness sweep did not queue behind paused pile replacement lock"
+        );
+        std::thread::yield_now();
+    }
+    let pre_deindex_swept = swept.load(Ordering::Acquire);
+    let pre_deindex_stall = pile_old.stall_reason();
+    resume_tx.send(()).expect("resume pile replacement");
+    replace_thread.join().expect("pile replacement completes");
+    sweep_thread.join().expect("pile sweep completes");
+
+    assert!(!pre_deindex_swept);
+    assert_eq!(pre_deindex_stall, Some(StallReason::Wedged));
+    assert_eq!(
+        pile_new.stall_reason(),
+        Some(StallReason::Wedged),
+        "retired predecessor skipped by with_current_worker must not clear shared Wedged"
+    );
+
+    sweep_liveness_once(&registry);
+    assert_eq!(
+        pile_new.stall_reason(),
+        None,
+        "subsequent sweep on live drained MLX replacement clears inherited Wedged"
+    );
+}

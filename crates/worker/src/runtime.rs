@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
@@ -199,11 +199,14 @@ pub(crate) struct LivenessGuard<'a> {
 
 use crate::{
     health::circuit_breaker::CircuitBreaker,
-    identity::basic::{basic_worker, BasicWorker, Worker, WorkerRoutingKeyLoad},
+    identity::basic::{
+        basic_worker, BasicWorker, Worker, WorkerLivenessGuard, WorkerRoutingKeyLoad,
+    },
     kv_events::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
+    load::state::decode_member_tag,
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -395,6 +398,52 @@ const INVALIDATED_BIT: u64 = 1u64 << IN_FLIGHT_BITS;
 const UNREADABLE_MASK: u64 = IN_FLIGHT_MASK | INVALIDATED_BIT;
 const EPOCH_STEP: u64 = 1u64 << (IN_FLIGHT_BITS + 1);
 
+/// Order-independent membership signature over a published pool's worker handle incarnations,
+/// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeMembers {
+    count: u32,
+    xor: u64,
+    sum: u64,
+}
+
+impl DecodeMembers {
+    /// Add one worker handle's incarnation tag without reading worker fields or taking any lock.
+    #[inline]
+    pub fn add_worker(&mut self, worker: &dyn Worker) {
+        let tag = decode_member_tag(worker);
+        self.count = self.count.saturating_add(1);
+        self.xor ^= tag;
+        self.sum = self.sum.wrapping_add(tag);
+    }
+
+    /// Compute the membership signature from worker handle addresses without reading worker fields
+    /// or taking any lock.
+    #[must_use]
+    pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Self {
+        let mut members = Self::default();
+        for worker in workers {
+            members.add_worker(worker.as_ref());
+        }
+        if usize::try_from(members.count).ok() != Some(workers.len()) {
+            members.count = 0;
+        }
+        members
+    }
+
+    /// Member count, XOR, and wrapping sum of handle incarnation tags.
+    #[inline]
+    pub const fn parts(self) -> (u32, u64, u64) {
+        (self.count, self.xor, self.sum)
+    }
+
+    /// Number of pool members captured in this signature.
+    #[inline]
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+}
+
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
@@ -404,16 +453,25 @@ pub struct PoolRoutingSummary {
     counts: [AtomicUsize; 4],
     seq: AtomicU64,
     pending_init: AtomicUsize,
+    decode_members: DecodeMembers,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize) -> Arc<Self> {
+    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
+            decode_members,
         })
+    }
+
+    /// Precomputed membership signature over the worker handle incarnations in this published pool,
+    /// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+    #[inline]
+    pub const fn decode_members(&self) -> DecodeMembers {
+        self.decode_members
     }
 
     fn complete_init_step(&self) {
@@ -443,7 +501,7 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len());
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
         let mut initial = [0usize; 4];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary, 0, 0) {
@@ -468,7 +526,7 @@ impl PoolRoutingSummary {
         {
             return None;
         }
-        let summary = Self::new_empty(workers.len());
+        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
         let mut initial = [0usize; 4];
         for worker in workers {
             let basic = basic_worker(&**worker)?;
@@ -519,11 +577,31 @@ impl PoolRoutingSummary {
         self.len == 0
     }
 
+    /// True when every member of each pool is [`PublishedRouting::Available`] at one quiescent instant.
+    #[inline]
+    pub fn all_available_in<const N: usize>(pools: [&Self; N]) -> bool {
+        let mut seqs = [0u64; N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & UNREADABLE_MASK != 0 {
+                return false;
+            }
+            let avail =
+                pools[i].counts[PublishedRouting::Available as usize].load(Ordering::Relaxed);
+            summary_hook(i as u8);
+            if avail != pools[i].len {
+                return false;
+            }
+            seqs[i] = seq;
+        }
+        fence(Ordering::Acquire);
+        (0..N).all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+    }
+
     /// Returns `false` if initialization or a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
-        self.try_snapshot()
-            .is_some_and(PoolRoutingSnapshot::all_available)
+        Self::all_available_in([self])
     }
 
     /// Loads each `seq` (Acquire, rejecting in-flight) and the counts before `fence(Acquire)`, then
@@ -856,8 +934,9 @@ struct PublishedWord(AtomicU64);
 
 static PUBLISHED_WORD: PublishedWord = PublishedWord(AtomicU64::new(1));
 
-/// A caller that reads it, checks workers' published availability, and reads the same value again
-/// knows no published state changed in between.
+/// A caller that reads it before a check and reads the same value again knows no worker's
+/// published routing state changed in between. For pool-level availability without a
+/// process-wide word load, use [`PoolRoutingSummary`].
 #[inline]
 pub fn published_word() -> u64 {
     PUBLISHED_WORD.0.load(Ordering::Acquire)
@@ -929,13 +1008,18 @@ const REQUEST_ONLY_BIT: u64 = 1 << 2;
 const OVERLOADED_BIT: u64 = 1 << 3;
 /// Cleared on `Unreachable`: the transport is gone, so the next record speaks for the engine.
 const ENGINE_STALLED_BIT: u64 = 1 << 4;
-const CONTACT_EPOCH_SHIFT: u32 = 5;
+/// An uncommitted `Unreachable` in `liveness_word`, set only inside `note_contact_failure` (under
+/// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
+/// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
+const PROVISIONAL_UNREACHABLE_BIT: u64 = 1 << 5;
+const LIVENESS_EPOCH_SHIFT: u32 = 6;
 const FAILED_MS_SHIFT: u32 = 26;
-const FLAGS_MASK: u64 = (1 << CONTACT_EPOCH_SHIFT) - 1;
+const FLAGS_MASK: u64 = (1 << LIVENESS_EPOCH_SHIFT) - 1;
 const NON_FAILED_MASK: u64 = (1 << FAILED_MS_SHIFT) - 1;
-const CONTACT_EPOCH_MASK: u64 = NON_FAILED_MASK & !FLAGS_MASK;
+const LIVENESS_EPOCH_MASK: u64 = NON_FAILED_MASK & !FLAGS_MASK;
 const MAX_FAILED_MS: u64 = u64::MAX >> FAILED_MS_SHIFT;
-const KEEP_FLAGS: u64 = OVERLOADED_BIT | ENGINE_STALLED_BIT | CONTACT_EPOCH_MASK;
+const KEEP_FLAGS: u64 =
+    OVERLOADED_BIT | ENGINE_STALLED_BIT | PROVISIONAL_UNREACHABLE_BIT | LIVENESS_EPOCH_MASK;
 const ACTIVE_MASK: u64 = (1 << 20) - 1;
 const VER_STEP: u64 = 1 << 20;
 const READINESS_RETRY_BIT: u8 = 1 << 0;
@@ -1035,7 +1119,7 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    /// Packed: stall (0..2), request-only (2), overload (3), engine-stalled (4), contact_epoch (5..26), failed_ms (26..64).
+    /// Packed: stall (0..2), request-only (2), overload (3), engine-stalled (4), provisional (5), contact_epoch (6..26), failed_ms (26..64).
     liveness_word: AtomicU64,
     queued_request_failures: AtomicUsize,
     /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
@@ -1067,21 +1151,19 @@ pub struct WorkerRuntime {
     pending_summaries: ArcSwapOption<PendingSummary>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
-    last_token_ms: AtomicU64,
+    last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
+    contact_state: AtomicU64,
+    unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     engine_stall_reported: AtomicBool,
-    last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
     warmup_base_admitted_ms: AtomicU64,
     warmup_base_blocks: AtomicUsize,
     divert_until_ms: AtomicU64,
-    /// Zero while idle; the wedged rule's no-progress clock starts here, not at registration or the
-    /// last token before an idle spell.
-    busy_since_ms: AtomicU64,
-    tracked_in_flight: AtomicUsize,
-    producing_streams: AtomicUsize,
+    /// Per-engine streaming activity counters and busy clock.
+    activity: ArcSwap<EngineActivity>,
     /// One lock for the whole book: a request's end racing another's start would otherwise lose
     /// the busy interval.
     prefill: Mutex<PrefillBook>,
@@ -1095,6 +1177,104 @@ pub struct WorkerRuntime {
     readiness_observers_write: Mutex<()>,
     self_weak: OnceLock<Weak<WorkerRuntime>>,
     kv_events: OnceLock<Box<KvEventStats>>,
+    pub(crate) liveness_guard: ArcSwapOption<WorkerLivenessGuard>,
+}
+
+/// Per-engine streaming activity and busy-clock state, shared across same-engine replacements and
+/// replaced when a worker moves to a different engine identity.
+#[derive(Debug)]
+pub struct EngineActivity {
+    last_token_ms: AtomicU64,
+    busy_since_ms: AtomicU64,
+    active_requests: AtomicUsize,
+    tracked_in_flight: AtomicUsize,
+    producing_streams: AtomicUsize,
+    last_load_sample: AtomicUsize,
+}
+
+impl EngineActivity {
+    pub(crate) fn new(now_ms: u64) -> Self {
+        Self {
+            last_token_ms: AtomicU64::new(now_ms),
+            busy_since_ms: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
+            tracked_in_flight: AtomicUsize::new(0),
+            producing_streams: AtomicUsize::new(0),
+            last_load_sample: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn note_tracked_started(&self) {
+        self.note_tracked_started_at(super::health::liveness::now_ms());
+    }
+
+    pub fn note_tracked_started_at(&self, now_ms: u64) {
+        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.busy_since_ms.store(now_ms.max(1), Ordering::Relaxed);
+        }
+    }
+
+    pub fn note_tracked_ended(&self) {
+        let _ =
+            self.tracked_in_flight
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |tracked| {
+                    Some(tracked.saturating_sub(1))
+                });
+    }
+
+    pub fn note_output_started(&self) {
+        self.producing_streams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_output_ended(&self) {
+        let _ = self
+            .producing_streams
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    pub fn output_silence(&self) -> Option<Duration> {
+        (self.producing_streams.load(Ordering::Relaxed) > 0)
+            .then(|| WorkerRuntime::age_of(self.last_token_ms.load(Ordering::Relaxed)))
+    }
+
+    pub fn note_engine_progress_at(&self, now: u64) {
+        if self.last_token_ms.load(Ordering::Relaxed) < now {
+            self.last_token_ms.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn tracked_load(&self) -> usize {
+        self.tracked_in_flight.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn progress_reference_ms(&self) -> u64 {
+        self.last_token_ms
+            .load(Ordering::Relaxed)
+            .max(self.busy_since_ms.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn token_progress_age(&self) -> Duration {
+        WorkerRuntime::age_of(self.progress_reference_ms())
+    }
+
+    pub(crate) fn note_request_started(&self) {
+        if self.active_requests.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.busy_since_ms
+                .store(super::health::liveness::now_ms().max(1), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_request_ended(&self) {
+        if self
+            .active_requests
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            self.busy_since_ms.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Low on purpose: a higher prior can call a cold engine wedged on a burst of long prompts before
@@ -1104,6 +1284,26 @@ pub(crate) const COLD_PREFILL_TOKENS_PER_SEC: u64 = 10_000;
 const PREFILL_WINDOW_MS: u64 = 1_000;
 
 const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
+
+const TRANSPORT_FAILED_BIT: u64 = 1;
+const FAILURE_QUEUED_BIT: u64 = 1 << 1;
+const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT;
+const FAILURE_SEQ_SHIFT: u32 = 2;
+const FAILURE_SEQ_BITS: u32 = 31;
+const FAILURE_SEQ_STEP: u64 = 1 << FAILURE_SEQ_SHIFT;
+const FAILURE_SEQ_MASK: u64 = ((1u64 << FAILURE_SEQ_BITS) - 1) << FAILURE_SEQ_SHIFT;
+const CONTACT_EPOCH_SHIFT: u32 = FAILURE_SEQ_SHIFT + FAILURE_SEQ_BITS;
+const CONTACT_EPOCH_STEP: u64 = 1u64 << CONTACT_EPOCH_SHIFT;
+const CONTACT_EPOCH_MASK: u64 = !((1u64 << CONTACT_EPOCH_SHIFT) - 1);
+
+fn bump_failure_seq(cur: u64) -> u64 {
+    let next = (cur & FAILURE_SEQ_MASK).wrapping_add(FAILURE_SEQ_STEP) & FAILURE_SEQ_MASK;
+    (cur & !FAILURE_SEQ_MASK) | next
+}
+
+fn advance_epoch_word(cur: u64) -> u64 {
+    (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP) | (cur & FAILURE_SEQ_MASK)
+}
 
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
 /// interval and makes no sample.
@@ -1435,19 +1635,18 @@ impl WorkerRuntime {
             }),
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
-            last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
+            last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
+            contact_state: AtomicU64::new(0),
+            unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             engine_stall_reported: AtomicBool::new(false),
-            last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
             warmup_base_admitted_ms: AtomicU64::new(u64::MAX),
             warmup_base_blocks: AtomicUsize::new(0),
             divert_until_ms: AtomicU64::new(0),
-            busy_since_ms: AtomicU64::new(0),
-            tracked_in_flight: AtomicUsize::new(0),
-            producing_streams: AtomicUsize::new(0),
+            activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
             prefill: Mutex::new(PrefillBook::default()),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
@@ -1459,6 +1658,7 @@ impl WorkerRuntime {
             readiness_observers_write: Mutex::new(()),
             self_weak: OnceLock::new(),
             kv_events: OnceLock::new(),
+            liveness_guard: ArcSwapOption::empty(),
         }
     }
 
@@ -1497,6 +1697,21 @@ impl WorkerRuntime {
         indexed - base
     }
 
+    pub fn engine_activity(&self) -> Arc<EngineActivity> {
+        self.activity.load_full()
+    }
+
+    pub(crate) fn replace_activity(&self, activity: Arc<EngineActivity>) {
+        if activity.tracked_in_flight.load(Ordering::Relaxed) == 0
+            && activity.active_requests.load(Ordering::Relaxed) == 0
+        {
+            activity
+                .last_token_ms
+                .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+        }
+        self.activity.store(activity);
+    }
+
     fn update_liveness(&self, mut f: impl FnMut(u64) -> Option<u64>) -> Option<u64> {
         let w = &self.liveness_word;
         let cur = w.load(Ordering::Acquire);
@@ -1507,40 +1722,141 @@ impl WorkerRuntime {
     }
 
     pub fn note_transport_failure(&self) {
-        let now = super::health::liveness::now_ms().clamp(1, MAX_FAILED_MS) << FAILED_MS_SHIFT;
-        let _ = self.update_liveness(|old| {
-            Some((old & (NON_FAILED_MASK & !REQUEST_ONLY_BIT)) | (old & !NON_FAILED_MASK).max(now))
-        });
+        let mut since = self.unreachable_since_ms.lock();
+        self.contact_state
+            .update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                bump_failure_seq(cur) | TRANSPORT_FAILED_BIT
+            });
+        if self.liveness_word.load(Ordering::Acquire) & REQUEST_ONLY_BIT != 0 {
+            let _ = self.update_liveness(|old| Some(old & !REQUEST_ONLY_BIT));
+        }
+        if self.stall_reason() == Some(StallReason::Unreachable) {
+            *since = super::health::liveness::now_ms();
+        }
+    }
+
+    pub(crate) fn contact_failure_seq(&self) -> u64 {
+        self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK
+    }
+
+    pub(crate) fn queue_contact_failure(&self) -> u64 {
+        self.contact_state
+            .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                bump_failure_seq(cur) | FAILURE_QUEUED_BIT
+            })
+            & CONTACT_EPOCH_MASK
+    }
+
+    pub(crate) fn note_contact_failure(
+        &self,
+        stall: Duration,
+        observed_epoch: u64,
+    ) -> Option<Option<StallReason>> {
+        let mut since = self.unreachable_since_ms.lock();
+        if self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
+                    .then_some((cur & !FAILURE_QUEUED_BIT) | TRANSPORT_FAILED_BIT)
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let prev = self.stall_reason();
+        if prev == Some(StallReason::Unreachable) {
+            if self.contact_age() >= stall
+                && self.liveness_word.load(Ordering::Acquire) & REQUEST_ONLY_BIT != 0
+            {
+                let _ =
+                    self.update_liveness(|w| Some(w & !(REQUEST_ONLY_BIT | ENGINE_STALLED_BIT)));
+            }
+            *since = super::health::liveness::now_ms();
+            return None;
+        }
+        if self.contact_age() < stall {
+            return None;
+        }
+        // Hold `publish_lock` across the provisional check and commit while keeping the provisional
+        // bit private from lock-free `stall_reason()` readers.
+        let _publish = self.stall_gauge_lock();
+        self.liveness_word
+            .fetch_or(PROVISIONAL_UNREACHABLE_BIT, Ordering::Release);
+        fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeEpochCheck);
+        if self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK != observed_epoch {
+            self.liveness_word
+                .fetch_and(!PROVISIONAL_UNREACHABLE_BIT, Ordering::Release);
+            return None;
+        }
+        #[cfg(test)]
+        tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeCommit);
+        self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
+        Some(prev)
+    }
+
+    pub(crate) fn try_release_unreachable_trial(&self, trial: Duration) -> bool {
+        let mut since = self.unreachable_since_ms.lock();
+        let w = self.liveness_word.load(Ordering::Acquire);
+        if trial.is_zero()
+            || stall_of(w) != Some(StallReason::Unreachable)
+            || w & REQUEST_ONLY_BIT != 0
+            || Self::age_of(*since) < trial
+        {
+            return false;
+        }
+        self.contact_state
+            .fetch_and(!TRANSPORT_FAILED_BIT, Ordering::Release);
+        let changed = self
+            .update_liveness(|w| {
+                ((w & STALL_MASK) == UNREACH && w & REQUEST_ONLY_BIT == 0).then_some(w & KEEP_FLAGS)
+            })
+            .is_some();
+        if changed {
+            *since = u64::MAX;
+        }
+        changed
     }
 
     pub fn transport_failure_pending(&self) -> bool {
-        self.liveness_word.load(Ordering::Relaxed) > NON_FAILED_MASK
+        self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
+            || self.liveness_word.load(Ordering::Acquire) > NON_FAILED_MASK
+    }
+
+    pub(crate) fn contact_failure_active(&self) -> bool {
+        self.contact_state.load(Ordering::Acquire) & FAILURE_BITS != 0
+            || self.liveness_word.load(Ordering::Acquire) > NON_FAILED_MASK
     }
 
     pub(crate) fn monitor_failure_pending(&self) -> bool {
-        let w = self.liveness_word.load(Ordering::Acquire);
-        w > NON_FAILED_MASK && w & REQUEST_ONLY_BIT == 0
+        self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
     }
 
     pub(crate) fn promote_monitor_failure(&self) -> Option<Option<StallReason>> {
-        let clr = STALL_MASK | REQUEST_ONLY_BIT | ENGINE_STALLED_BIT;
-        let ok =
-            |w: u64| w > NON_FAILED_MASK && w & REQUEST_ONLY_BIT == 0 && w & STALL_MASK != UNREACH;
-        Some(stall_of(self.update_liveness(|w| {
-            ok(w).then_some((w & !clr) | UNREACH)
-        })?))
+        let mut since = self.unreachable_since_ms.lock();
+        if self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT == 0 {
+            return None;
+        }
+        let clr = STALL_MASK | REQUEST_ONLY_BIT | PROVISIONAL_UNREACHABLE_BIT | ENGINE_STALLED_BIT;
+        let prev = self.update_liveness(|w| {
+            let already_monitor_unreach = (w & STALL_MASK) == UNREACH && w & REQUEST_ONLY_BIT == 0;
+            (!already_monitor_unreach).then_some((w & !clr) | UNREACH)
+        })?;
+        *since = super::health::liveness::now_ms();
+        (prev & STALL_MASK != UNREACH).then(|| stall_of(prev))
     }
 
     /// Registers a queued request failure and returns the `contact_epoch` visible after it.
     /// `SeqCst` orders the increment before the epoch load so same-ms tokens stop coalescing.
     pub(crate) fn begin_request_failure(&self) -> (RequestFailureGuard<'_>, u64) {
         self.queued_request_failures.fetch_add(1, Ordering::SeqCst);
-        let epoch = self.liveness_word.load(Ordering::SeqCst) & CONTACT_EPOCH_MASK;
+        let epoch = self.liveness_word.load(Ordering::SeqCst) & LIVENESS_EPOCH_MASK;
         (RequestFailureGuard(&self.queued_request_failures), epoch)
     }
 
     pub(crate) fn contact_epoch(&self) -> u64 {
-        self.liveness_word.load(Ordering::Acquire) & CONTACT_EPOCH_MASK
+        self.liveness_word.load(Ordering::Acquire) & LIVENESS_EPOCH_MASK
     }
 
     pub(crate) fn note_request_transport_failure(
@@ -1549,22 +1865,30 @@ impl WorkerRuntime {
         contact_epoch: u64,
         _lock: &LivenessGuard<'_>,
     ) -> Option<Option<StallReason>> {
+        let mut since = self.unreachable_since_ms.lock();
         let now = now.clamp(1, MAX_FAILED_MS) << FAILED_MS_SHIFT;
+        let mon_bit = self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0;
         let prev = self.update_liveness(|w| {
-            if (w & CONTACT_EPOCH_MASK) != contact_epoch {
+            if (w & LIVENESS_EPOCH_MASK) != contact_epoch {
                 return None;
             }
-            let mon =
-                ((w & STALL_MASK) == UNREACH || w > NON_FAILED_MASK) && w & REQUEST_ONLY_BIT == 0;
+            let mon = mon_bit
+                || (((w & STALL_MASK) == UNREACH || w > NON_FAILED_MASK)
+                    && w & REQUEST_ONLY_BIT == 0);
             let ts = (w & !NON_FAILED_MASK).max(now);
             Some(
-                (w & (OVERLOADED_BIT | CONTACT_EPOCH_MASK))
+                (w & (OVERLOADED_BIT | LIVENESS_EPOCH_MASK))
                     | UNREACH
                     | (u64::from(!mon) * REQUEST_ONLY_BIT)
                     | ts,
             )
         })?;
-        (prev & STALL_MASK != UNREACH).then(|| stall_of(prev))
+        if prev & STALL_MASK == UNREACH {
+            None
+        } else {
+            *since = super::health::liveness::now_ms();
+            Some(stall_of(prev))
+        }
     }
 
     /// Callers must call [`Self::note_contact`] or [`Self::note_token_progress_at`] first:
@@ -1573,13 +1897,21 @@ impl WorkerRuntime {
         &self,
         unreachable_only: bool,
     ) -> Option<(StallReason, bool)> {
+        let mut since = self.unreachable_since_ms.lock();
         let ok = |w: u64| match stall_of(w) {
-            Some(StallReason::Unreachable) => w <= NON_FAILED_MASK,
+            Some(StallReason::Unreachable) => {
+                self.contact_state.load(Ordering::Acquire) & FAILURE_BITS == 0
+                    && w <= NON_FAILED_MASK
+            }
             Some(StallReason::Wedged) => !unreachable_only,
             None => false,
         };
         let p = self.update_liveness(|w| ok(w).then_some(w & !(STALL_MASK | REQUEST_ONLY_BIT)))?;
-        Some((stall_of(p)?, p & REQUEST_ONLY_BIT != 0))
+        let prev = stall_of(p)?;
+        if prev == StallReason::Unreachable {
+            *since = u64::MAX;
+        }
+        Some((prev, p & REQUEST_ONLY_BIT != 0))
     }
 
     fn veto_step(
@@ -1596,7 +1928,11 @@ impl WorkerRuntime {
         let age = |ms: u64| Duration::from_millis(t.saturating_sub(ms));
         if self.pushes_load_records()
             && !stale.is_zero()
-            && age(self.last_contact_ms.load(Ordering::Acquire)) >= stale
+            && age(self
+                .last_contact_ms
+                .load(Ordering::Acquire)
+                .max(self.last_sibling_contact_ms.load(Ordering::Relaxed)))
+                >= stale
         {
             return Some((w & !(REQUEST_ONLY_BIT | ENGINE_STALLED_BIT), false));
         }
@@ -1628,17 +1964,23 @@ impl WorkerRuntime {
         _lock: &LivenessGuard<'_>,
         mut on_stale: impl FnMut(),
     ) -> bool {
+        let mut since = self.unreachable_since_ms.lock();
         let mut expired = false;
-        self.update_liveness(|w| {
-            let (next, exp) = self.veto_step(w, max, stale, t)?;
-            if !exp {
-                on_stale();
-            }
-            expired = exp;
-            Some(next)
-        })
-        .is_some()
-            && expired
+        let changed = self
+            .update_liveness(|w| {
+                let (next, exp) = self.veto_step(w, max, stale, t)?;
+                if !exp {
+                    on_stale();
+                }
+                expired = exp;
+                Some(next)
+            })
+            .is_some()
+            && expired;
+        if changed {
+            *since = u64::MAX;
+        }
+        changed
     }
 
     pub(crate) fn veto_snapshot(&self) -> (bool, Option<StallReason>) {
@@ -1650,12 +1992,36 @@ impl WorkerRuntime {
         stall_of(self.liveness_word.load(Ordering::Acquire))
     }
 
+    pub(crate) fn unreachable_or_provisional(&self) -> bool {
+        let w = self.liveness_word.load(Ordering::Acquire);
+        w & PROVISIONAL_UNREACHABLE_BIT != 0 || (w & STALL_MASK) == UNREACH
+    }
+
+    pub(crate) fn has_stall_or_provisional(&self) -> bool {
+        self.liveness_word.load(Ordering::Acquire) & (STALL_MASK | PROVISIONAL_UNREACHABLE_BIT) != 0
+    }
+
+    fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
+        let next = reason.map_or(0, |r| r as u64);
+        let clr = STALL_MASK
+            | REQUEST_ONLY_BIT
+            | PROVISIONAL_UNREACHABLE_BIT
+            | (u64::from(next == UNREACH) * ENGINE_STALLED_BIT);
+        let changed = self
+            .update_liveness(|w| Some((w & !clr) | next))
+            .is_some_and(|p| p & STALL_MASK != next);
+        if !changed {
+            return false;
+        }
+        *since = (reason == Some(StallReason::Unreachable))
+            .then(super::health::liveness::now_ms)
+            .unwrap_or(u64::MAX);
+        true
+    }
+
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
-        let next = reason.map_or(0, |r| r as u64);
-        let clr = STALL_MASK | REQUEST_ONLY_BIT | (u64::from(next == UNREACH) * ENGINE_STALLED_BIT);
-        self.update_liveness(|w| Some((w & !clr) | next))
-            .is_some_and(|p| p & STALL_MASK != next)
+        self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
@@ -2471,24 +2837,57 @@ impl WorkerRuntime {
         Some(LivenessGuard { _guard, _defer })
     }
 
-    /// Advances `contact_epoch` and clears `failed_ms` in one `liveness_word` CAS so a failure
+    /// Advances `liveness_word`'s contact epoch and clears `failed_ms` in one CAS so a failure
     /// validated against an older epoch cannot commit after this contact, and a newer failure's
     /// stamp cannot be erased by it.
-    fn bump_contact_and_clear_failure(&self) {
+    fn bump_liveness_epoch_and_clear_failure(&self) {
         let _ = self
             .liveness_word
             .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
-                let next_epoch = ((w & CONTACT_EPOCH_MASK).wrapping_add(1 << CONTACT_EPOCH_SHIFT))
-                    & CONTACT_EPOCH_MASK;
+                let next_epoch = ((w & LIVENESS_EPOCH_MASK)
+                    .wrapping_add(1 << LIVENESS_EPOCH_SHIFT))
+                    & LIVENESS_EPOCH_MASK;
                 Some((w & FLAGS_MASK) | next_epoch)
             });
     }
 
+    fn bump_contact_and_clear_failure(&self) {
+        self.contact_state
+            .update(Ordering::AcqRel, Ordering::Relaxed, advance_epoch_word);
+        self.bump_liveness_epoch_and_clear_failure();
+        fence(Ordering::SeqCst);
+    }
+
     pub fn note_contact(&self) {
         self.last_contact_ms
-            .store(super::health::liveness::now_ms(), Ordering::Release);
+            .fetch_max(super::health::liveness::now_ms(), Ordering::Release);
         self.bump_contact_and_clear_failure();
         self.contact_wake.notify_one();
+    }
+
+    pub(crate) fn note_contact_if_failure_seq(
+        &self,
+        expected_failure_seq: u64,
+        contact_ms: u64,
+    ) -> bool {
+        self.last_contact_ms
+            .fetch_max(contact_ms, Ordering::Release);
+        let expected = expected_failure_seq & FAILURE_SEQ_MASK;
+        if self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & FAILURE_SEQ_MASK) == expected).then_some(advance_epoch_word(cur))
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.bump_liveness_epoch_and_clear_failure();
+        fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::fire_probe_epoch_hook();
+        self.contact_wake.notify_one();
+        true
     }
 
     pub fn note_token_progress(&self) {
@@ -2497,19 +2896,33 @@ impl WorkerRuntime {
 
     /// [`Self::note_token_progress`] at `now` on the gateway clock.
     pub fn note_token_progress_at(&self, now: u64) {
-        // Return after shared loads within the stamped ms so per-token stores do not bounce cache
-        // lines. Read `queued_request_failures` before `liveness_word` so Acquire pairs with the
-        // guard's Release decrement and cannot miss both a queued failure and its veto.
-        if self.last_token_ms.load(Ordering::Relaxed) == now
+        self.activity.load().note_engine_progress_at(now);
+        self.note_token_contact_at(now);
+    }
+
+    /// Record primary-transport contact at `now` on the gateway clock without touching engine
+    /// activity; returns after shared loads within the stamped millisecond when no failure flags
+    /// or vetoes are set.
+    pub(crate) fn note_token_contact_at(&self, now: u64) {
+        // Read `queued_request_failures` before `liveness_word` so Acquire pairs with the guard's
+        // Release decrement and cannot miss both a queued failure and its veto.
+        if self.last_contact_ms.load(Ordering::Relaxed) >= now
             && self.queued_request_failures.load(Ordering::Acquire) == 0
-            && (self.liveness_word.load(Ordering::Acquire) & (!NON_FAILED_MASK | STALL_MASK)) == 0
+            && self.contact_state.load(Ordering::Acquire) & FAILURE_BITS == 0
+            && (self.liveness_word.load(Ordering::Acquire)
+                & (!NON_FAILED_MASK | STALL_MASK | PROVISIONAL_UNREACHABLE_BIT))
+                == 0
         {
             return;
         }
-        self.last_token_ms.store(now, Ordering::Relaxed);
-        self.last_contact_ms.store(now, Ordering::Release);
+        self.last_contact_ms.fetch_max(now, Ordering::Release);
         self.bump_contact_and_clear_failure();
         self.contact_wake.notify_one();
+    }
+
+    /// Record decoded token progress without touching primary-transport contact state.
+    pub fn note_engine_progress_at(&self, now: u64) {
+        self.activity.load().note_engine_progress_at(now);
     }
 
     /// `notify_one` semantics: a contact before anyone waits is not lost.
@@ -2518,7 +2931,18 @@ impl WorkerRuntime {
     }
 
     pub fn contact_age(&self) -> Duration {
-        Self::age_of(self.last_contact_ms.load(Ordering::Relaxed))
+        Self::age_of(self.last_contact_ms.load(Ordering::Acquire))
+    }
+
+    pub fn note_sibling_contact(&self) {
+        self.last_sibling_contact_ms
+            .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn latest_contact_age(&self) -> Duration {
+        let primary = self.last_contact_ms.load(Ordering::Acquire);
+        let sibling = self.last_sibling_contact_ms.load(Ordering::Relaxed);
+        Self::age_of(primary.max(sibling))
     }
 
     pub fn note_load_record(&self) {
@@ -2604,9 +3028,7 @@ impl WorkerRuntime {
 
     /// The stamp [`Self::token_progress_age`] counts from.
     pub fn progress_reference_ms(&self) -> u64 {
-        self.last_token_ms
-            .load(Ordering::Relaxed)
-            .max(self.busy_since_ms.load(Ordering::Relaxed))
+        self.activity.load().progress_reference_ms()
     }
 
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
@@ -2706,7 +3128,10 @@ impl WorkerRuntime {
     }
 
     pub fn swap_load_sample(&self, load: usize) -> usize {
-        self.last_load_sample.swap(load, Ordering::Relaxed)
+        self.activity
+            .load()
+            .last_load_sample
+            .swap(load, Ordering::Relaxed)
     }
 
     fn age_of(stamp_ms: u64) -> Duration {
@@ -2829,28 +3254,29 @@ impl WorkerRuntime {
     }
 
     pub fn increment_load(&self) {
-        let prev = self.load_counter.fetch_add(1, Ordering::SeqCst);
+        self.increment_load_on(&self.activity.load());
+    }
+
+    pub(crate) fn increment_load_on(&self, activity: &EngineActivity) {
+        self.load_counter.fetch_add(1, Ordering::SeqCst);
         self.maybe_record_load_transition();
-        if prev == 0 {
-            self.note_busy_started();
-        }
+        activity.note_request_started();
         self.notify_load_observers(true);
     }
 
     pub fn try_increment_load(&self, max: usize) -> bool {
+        self.try_increment_load_on(&self.activity.load(), max)
+    }
+
+    pub(crate) fn try_increment_load_on(&self, activity: &EngineActivity, max: usize) -> bool {
         match self
             .load_counter
             .try_update(Ordering::SeqCst, Ordering::Acquire, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
-            Ok(0) => {
-                self.maybe_record_load_transition();
-                self.note_busy_started();
-                self.notify_load_observers(true);
-                true
-            }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                activity.note_request_started();
                 self.notify_load_observers(true);
                 true
             }
@@ -3161,67 +3587,47 @@ impl WorkerRuntime {
     }
 
     pub fn note_tracked_started(&self) {
-        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.note_busy_started();
-        }
+        self.activity.load().note_tracked_started();
     }
     /// [`Self::note_tracked_started`] at `now_ms`: the dispatch's instant, read once by the caller
     /// and shared with its prefill booking.
     pub fn note_tracked_started_at(&self, now_ms: u64) {
-        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.note_busy_started_at(now_ms);
-        }
+        self.activity.load().note_tracked_started_at(now_ms);
     }
     pub fn note_tracked_ended(&self) {
-        let _ =
-            self.tracked_in_flight
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |tracked| {
-                    Some(tracked.saturating_sub(1))
-                });
+        self.activity.load().note_tracked_ended();
     }
     pub fn tracked_load(&self) -> usize {
-        self.tracked_in_flight.load(Ordering::Relaxed)
+        self.activity.load().tracked_load()
     }
     /// A stream from this worker produced its first token or completion.
     pub fn note_output_started(&self) {
-        self.producing_streams.fetch_add(1, Ordering::Relaxed);
+        self.activity.load().note_output_started();
     }
     /// A stream that had produced output ended.
     pub fn note_output_ended(&self) {
-        let _ = self
-            .producing_streams
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            });
+        self.activity.load().note_output_ended();
     }
     /// The age of the last token or completion while a stream that produced output is still open;
     /// `None` when none is open.
     pub fn output_silence(&self) -> Option<Duration> {
-        (self.producing_streams.load(Ordering::Relaxed) > 0)
-            .then(|| Self::age_of(self.last_token_ms.load(Ordering::Relaxed)))
-    }
-    fn note_busy_started(&self) {
-        self.note_busy_started_at(super::health::liveness::now_ms());
-    }
-    fn note_busy_started_at(&self, now_ms: u64) {
-        self.busy_since_ms.store(now_ms.max(1), Ordering::Relaxed);
+        self.activity.load().output_silence()
     }
 
     /// Returns `false` if the counter was already zero.
     pub fn try_decrement_load(&self) -> bool {
+        self.try_decrement_load_on(&self.activity.load())
+    }
+
+    pub(crate) fn try_decrement_load_on(&self, activity: &EngineActivity) -> bool {
         match self
             .load_counter
             .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_sub(1)
             }) {
-            Ok(1) => {
-                self.maybe_record_load_transition();
-                self.busy_since_ms.store(0, Ordering::Relaxed);
-                self.notify_load_observers(false);
-                true
-            }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                activity.note_request_ended();
                 self.notify_load_observers(false);
                 true
             }
@@ -3372,13 +3778,75 @@ impl WorkerRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::thread;
 
     use tokio::time;
 
     use super::*;
     use crate::health::liveness::now_ms;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ProvisionalStallPoint {
+        BeforeEpochCheck,
+        BeforeCommit,
+    }
+
+    type ProvisionalStallHook = Box<dyn FnMut(ProvisionalStallPoint)>;
+
+    std::thread_local! {
+        pub(crate) static PROBE_EPOCH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+        pub(crate) static PROVISIONAL_STALL_HOOK: RefCell<Option<ProvisionalStallHook>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn fire_probe_epoch_hook() {
+        if let Some(hook) = PROBE_EPOCH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    pub(super) fn fire_provisional_stall_hook(point: ProvisionalStallPoint) {
+        let hook = PROVISIONAL_STALL_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(point);
+            PROVISIONAL_STALL_HOOK.with(|slot| {
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(hook);
+                }
+            });
+        }
+    }
+
+    impl WorkerRuntime {
+        pub(crate) fn unreachable_age(&self) -> Option<Duration> {
+            let since = *self.unreachable_since_ms.lock();
+            (since != u64::MAX).then(|| Self::age_of(since))
+        }
+
+        pub(crate) fn set_unreachable_since_for_test(&self, ms: u64) {
+            *self.unreachable_since_ms.lock() = ms;
+        }
+
+        pub(crate) fn lock_stall_for_test(&self) -> MutexGuard<'_, u64> {
+            self.unreachable_since_ms.lock()
+        }
+
+        pub(crate) fn set_progress_stamps_for_test(&self, ms: u64) {
+            let activity = self.activity.load();
+            activity.last_token_ms.store(ms, Ordering::Relaxed);
+            activity.busy_since_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_last_contact_for_test(&self, ms: u64) {
+            self.last_contact_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub(crate) fn failure_queued_for_test(&self) -> bool {
+            self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
+        }
+    }
 
     #[test]
     fn a_token_within_the_stamped_millisecond_records_nothing_new_and_keeps_the_semantics() {
@@ -3593,13 +4061,34 @@ mod tests {
     fn a_tracked_run_started_at_a_stamp_starts_the_busy_clock_there() {
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
         runtime.note_tracked_started_at(5_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 5_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            5_000
+        );
         runtime.note_tracked_started_at(6_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 5_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            5_000
+        );
         runtime.note_tracked_ended();
         runtime.note_tracked_ended();
         runtime.note_tracked_started_at(9_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 9_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            9_000
+        );
     }
 
     #[test]

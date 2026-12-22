@@ -5678,6 +5678,8 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
         }
     );
     assert!(registry.indexed_group_keys(&w1).is_empty());
+    assert!(registry.registered_models(&w1).is_none());
+    assert!(registry.registered_models(&w1_next).is_some());
     assert_eq!(
         registry.indexed_group_keys(&w1_next),
         vec![m1_prefill_grpc.clone()]
@@ -5688,6 +5690,7 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
     assert!(registry.load_group_keys().is_empty());
     assert!(registry.model_group_summaries.is_empty());
     assert!(registry.worker_indexed_models.is_empty());
+    assert!(registry.worker_registered_models.is_empty());
 }
 
 #[test]
