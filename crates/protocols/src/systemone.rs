@@ -686,7 +686,7 @@ pub(crate) mod fast_json {
             match cur.key()?.as_ref() {
                 "type" => mark(&mut seen, 1).filter(|()| cur.str_slice() == Some("noul"))?,
                 "instructions" => instructions = Some(cur.opt(&mut seen, 2, |c| content(c, 124))?),
-                "criteria" => criteria = Some(cur.opt(&mut seen, 4, |c| c.resume(125))?),
+                "criteria" => criteria = Some(cur.opt(&mut seen, 4, |c| c.resume(124))?),
                 _ => return None,
             }
             more = cur.more(b'}')?;

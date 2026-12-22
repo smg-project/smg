@@ -899,8 +899,16 @@ pub(crate) mod fast_json {
         #[inline(never)]
         fn unescape_str(&mut self) -> Option<String> {
             let rest = self.0.strip_prefix('"')?;
-            let (bytes, mut i) = (rest.as_bytes(), 0usize);
-            let mut out = String::with_capacity(rest.len().min(128));
+            let (bytes, mut i, mut end) = (rest.as_bytes(), 0usize, 0usize);
+            loop {
+                end += next_special(bytes.get(end..)?)?;
+                if *bytes.get(end)? == b'"' {
+                    break;
+                }
+                (*bytes.get(end)? == b'\\').then_some(())?;
+                end += 2;
+            }
+            let mut out = String::with_capacity(end);
             loop {
                 let p = next_special(bytes.get(i..)?)?;
                 out.push_str(rest.get(i..i + p)?);
@@ -1007,11 +1015,12 @@ pub(crate) mod fast_json {
         }
 
         #[inline(never)]
-        pub(crate) fn resume<R: Deserialize<'a>>(&mut self, lim: usize) -> Option<R> {
+        pub(crate) fn resume<R: Deserialize<'a>>(&mut self, rem: usize) -> Option<R> {
             let mut s = serde_json::Deserializer::from_str(self.0).into_iter::<R>();
             let (val, off) = (s.next()?.ok()?, s.byte_offset());
+            let lim = rem + 1;
             let over =
-                lim > 0 && off >= lim * 2 && exceeds_depth(self.0.as_bytes().get(..off)?, lim);
+                rem > 0 && off >= lim * 2 && exceeds_depth(self.0.as_bytes().get(..off)?, lim);
             self.0 = (!over).then(|| self.0.get(off..))??;
             Some(val)
         }
@@ -1023,7 +1032,7 @@ pub(crate) mod fast_json {
             let start = self.0;
             p(self).or_else(|| {
                 self.0 = start;
-                self.resume::<TaggedValue<F>>(126).map(|v| v.0)
+                self.resume::<TaggedValue<F>>(125).map(|v| v.0)
             })
         }
     }
@@ -1071,7 +1080,7 @@ pub(crate) mod fast_json {
                         mark(&mut seen, 2)?;
                         req.input = match cur.0.as_bytes().first() {
                             Some(b'"') => DecisionInput::Text(cur.str_owned()?),
-                            Some(b'[') => DecisionInput::Messages(cur.resume(127)?),
+                            Some(b'[') => DecisionInput::Messages(cur.resume(126)?),
                             _ => return None,
                         };
                     }

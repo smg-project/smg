@@ -1124,6 +1124,8 @@ fn is_fast_direct<T: 'static>() -> bool {
     let ty = std::any::TypeId::of::<T>();
     ty == std::any::TypeId::of::<crate::rerank::RerankRequest>()
         || ty == std::any::TypeId::of::<crate::tokenize::TokenizeRequest>()
+        || ty == std::any::TypeId::of::<crate::embedding::EmbeddingRequest>()
+        || ty == std::any::TypeId::of::<crate::classify::ClassifyRequest>()
         || ty == std::any::TypeId::of::<crate::decisions::DecisionsRequest>()
         || ty == std::any::TypeId::of::<crate::systemone::SystemOneRequest>()
 }
@@ -1975,8 +1977,8 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
 
 /// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`),
 /// `GenerateRequest` (in-place `wire_default` + `deserialize_into`), and
-/// `RerankRequest` / `TokenizeRequest` / `DecisionsRequest` / `SystemOneRequest` (direct `&str`
-/// fast path, fallback via `poll_stock_ready`).
+/// `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` / `ClassifyRequest` /
+/// `DecisionsRequest` / `SystemOneRequest` (`&str` fast path, fallback via `poll_stock_ready`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -1998,6 +2000,12 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
         } else if let Some(s) = any.downcast_mut::<PollRes<crate::tokenize::TokenizeRequest>>() {
             use crate::tokenize::TokenizeRequest as Tr;
             try_fill_fast_str(text, s, Tr::wire_default, Tr::try_deserialize_fast)
+        } else if let Some(s) = any.downcast_mut::<PollRes<crate::embedding::EmbeddingRequest>>() {
+            use crate::embedding::fast_json::{try_deserialize, FastReq};
+            try_fill_fast_str(text, s, FastReq::wire_default, try_deserialize)
+        } else if let Some(s) = any.downcast_mut::<PollRes<crate::classify::ClassifyRequest>>() {
+            use crate::embedding::fast_json::{try_deserialize, FastReq};
+            try_fill_fast_str(text, s, FastReq::wire_default, try_deserialize)
         } else if let Some(s) = any.downcast_mut::<PollRes<crate::decisions::DecisionsRequest>>() {
             use crate::decisions::{fast_json::FastJson, DecisionsRequest as Dr};
             try_fill_fast_str(text, s, Dr::wire_default, Dr::try_deserialize)
@@ -2071,14 +2079,12 @@ fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::decisions::DecisionsRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::systemone::SystemOneRequest>()
-    {
-        if let std::task::Poll::Ready(res) = typed_poll_direct(bytes) {
-            return res;
-        }
-        return stock(Bytes::new());
+    if is_fast_direct::<T>() {
+        let fallback = bytes.clone();
+        return match typed_poll_direct(bytes) {
+            std::task::Poll::Ready(res) => res,
+            std::task::Poll::Pending => stock(fallback),
+        };
     }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
@@ -2155,7 +2161,7 @@ pub(crate) fn validation_rejection(validation_errors: &ValidationErrors) -> Resp
 }
 
 #[cfg(feature = "axum")]
-#[inline]
+#[inline(always)]
 pub(crate) fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
     let validated = if let Some(chat) =
         (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
@@ -6676,6 +6682,399 @@ mod pool_tests {
     }
 
     #[tokio::test]
+    async fn embedding_and_classify_fast_json_match_stock_parity_and_pending_frames() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        use crate::{classify::ClassifyRequest, embedding::EmbeddingRequest};
+
+        struct ChunkedBody {
+            chunks: std::collections::VecDeque<Option<Bytes>>,
+        }
+
+        impl http_body::Body for ChunkedBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                match self.chunks.pop_front() {
+                    Some(Some(chunk)) => Poll::Ready(Some(Ok(http_body::Frame::data(chunk)))),
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    None => Poll::Ready(None),
+                }
+            }
+        }
+
+        async fn assert_parity<T>(raw: &[u8], chunked: bool)
+        where
+            T: std::fmt::Debug
+                + DeserializeOwned
+                + serde::Serialize
+                + Validate
+                + Normalizable
+                + Send
+                + 'static,
+        {
+            let body = if chunked && raw.len() >= 2 {
+                let mid = raw.len() / 2;
+                let mut chunks = std::collections::VecDeque::new();
+                chunks.push_back(Some(Bytes::copy_from_slice(&raw[..mid])));
+                chunks.push_back(None);
+                chunks.push_back(Some(Bytes::copy_from_slice(&raw[mid..])));
+                Body::new(ChunkedBody { chunks })
+            } else {
+                Body::from(Bytes::copy_from_slice(raw))
+            };
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap_or_default();
+            let fast = ValidatedJson::<T>::from_request(req, &()).await;
+            let base = stock::<T>(Bytes::copy_from_slice(raw));
+            match (fast, base) {
+                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    assert_eq!(
+                        format!("{a:?}"),
+                        format!("{b:?}"),
+                        "accepted struct mismatch on {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    assert_eq!(
+                        serde_json::to_string(&a).unwrap_or_default(),
+                        serde_json::to_string(&b).unwrap_or_default(),
+                        "accepted wire mismatch on {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(
+                        a.status(),
+                        b.status(),
+                        "status mismatch on {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    let ac = a.extensions().get::<RejectionCode>();
+                    let bc = b.extensions().get::<RejectionCode>();
+                    assert!(
+                        ac.is_some(),
+                        "missing RejectionCode extension on {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    assert_eq!(
+                        ac,
+                        bc,
+                        "RejectionCode mismatch on {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(
+                        ab,
+                        bb,
+                        "rejection body mismatch on {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (a, b) => panic!(
+                    "outcome mismatch (fast_ok={}, base_ok={}) on {:?}",
+                    a.is_ok(),
+                    b.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+        }
+
+        async fn check_fb<T>(raw: &[u8], chunked: bool, expected: usize)
+        where
+            T: std::fmt::Debug
+                + DeserializeOwned
+                + serde::Serialize
+                + Validate
+                + Normalizable
+                + Send
+                + 'static,
+        {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            assert_parity::<T>(raw, chunked).await;
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expected,
+                "fallback count mismatch (chunked={chunked}) on {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        let depth_body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 1), "]".repeat(depth - 1));
+            format!(r#"{{"model":"m","input":"hi","ext":{open}{close}}}"#)
+        };
+        let depth_ok = depth_body(127);
+        let depth_err = depth_body(128);
+        let mixed_depth = |inner: usize| -> String {
+            let (open, close) = ("[".repeat(inner), "]".repeat(inner));
+            format!(r#"{{"model":"m","input":["a",{open}{close}]}}"#)
+        };
+        let mixed_depth_ok = mixed_depth(125);
+        let mixed_depth_err = mixed_depth(126);
+        let dup_ext_ok = format!(
+            r#"{{"model":"m","input":"hi","ext":{{"a":{}{},"a":0}}}}"#,
+            "[".repeat(125),
+            "]".repeat(125)
+        );
+        let dup_ext_err = format!(
+            r#"{{"model":"m","input":"hi","ext":{{"a":{}{},"a":0}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let dup_input_err = format!(
+            r#"{{"model":"m","input":[{{"a":{}{},"a":0}}]}}"#,
+            "[".repeat(125),
+            "]".repeat(125)
+        );
+        let dup_mixed_err = format!(
+            r#"{{"model":"m","input":["x",{{"a":{}{},"a":0}}]}}"#,
+            "[".repeat(125),
+            "]".repeat(125)
+        );
+        let raw_val_sentinel = format!(
+            r#"{{"model":"m","input":"hi","ext":{{"$serde_json::private::RawValue":"{}{}"}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let flat_130_input = format!(
+            r#"{{"model":"m","input":[{}]}}"#,
+            (0..130)
+                .map(|i| format!(r#"{{"text":"item_{i}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let flat_130_ext = format!(
+            r#"{{"model":"m","input":"hi","ext":{{{}}}}}"#,
+            (0..130)
+                .map(|i| format!(r#""k{i}":{{}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+
+        let emb_cases: &[&[u8]] = &[
+            br#"{"model":"m","input":"The food was delicious and the waiter was friendly.","encoding_format":"float"}"#,
+            br#"{"\u006dod\u0065l":"m","input":"hi","\u0075ser":"u1","ext\u005fk":1}"#,
+            br#"{"\u006dod\u0065l":"a","model":"b","input":"hi"}"#,
+            br#"{"model":"m","input":["a","b","c","d",123,"e"]}"#,
+            br#"{"model":"m","input":"hi","dimension\u0073":16}"#,
+            mixed_depth_ok.as_bytes(),
+            mixed_depth_err.as_bytes(),
+            dup_ext_ok.as_bytes(),
+            dup_ext_err.as_bytes(),
+            dup_input_err.as_bytes(),
+            dup_mixed_err.as_bytes(),
+            raw_val_sentinel.as_bytes(),
+            flat_130_input.as_bytes(),
+            flat_130_ext.as_bytes(),
+            br#"{"model":"m","input":"\u+041"}"#,
+            "{\"model\":\"m\",\"input\":\"\\é\"}".as_bytes(),
+            "{\"model\":\"m\",\"input\":\"\\🚀\"}".as_bytes(),
+            br#"{"model":"m","input":"hi","encoding_format":"base64","user":"u1","dimensions":256,"rid":"r1"}"#,
+            br#"{"model":"m","input":"hi","encoding_format":null,"user":null,"dimensions":null,"rid":null}"#,
+            br#"{"model":"m","input":"hi","dimensions":1}"#,
+            br#"{"model":"m","input":"hi","dimensions":4294967295}"#,
+            br#"{"model":"m","input":"hi","dimensions":0}"#,
+            br#"{"model":"m","input":"hi","dimensions":4294967296}"#,
+            br#"{"model":"m","input":"hi","dimensions":-1}"#,
+            br#"{"model":"m","input":"hi","dimensions":01}"#,
+            br#"{"model":"m","input":"hi","dimensions":1.5}"#,
+            br#"{"model":"m","input":"hi","dimensions":1e2}"#,
+            br#"{"model":"m","input":["alpha","beta","gamma"]}"#,
+            br#"{"model":"m","input":["line1\nline2","\"quoted\" \ud83d\ude80"]}"#,
+            br#"{"model":"m","input":["a",123]}"#,
+            br#"{"model":"m","input":["a",]}"#,
+            br#"{"model":"m","input":["a" "b"]}"#,
+            br#"{"model":"m","input":[1,2,3,4]}"#,
+            br#"{"model":"m","input":[[1,2],[3,4]]}"#,
+            br#"{"model":"m","input":[{"text":"hello"},{"image":"https://example.com/a.png"}]}"#,
+            br#"{"model":"m","input":[]}"#,
+            br#"{"model":"m","input":""}"#,
+            br#"{"model":"m","input":123}"#,
+            br#"{"model":"m","input":null}"#,
+            "{\"model\":\"m\",\"input\":\"你好世界 🚀 café\",\"user\":\"üser\"}".as_bytes(),
+            br#"{"model":"gpt\u002d4","input":"line1\n\"quoted\"\t\\end \ud83d\ude80","encoding_format":"fl\u006fat","rid":"r\u0031"}"#,
+            br#"{"model":"m","input":"hi","truncate":true,"custom_a":1,"custom_b":[true,null],"custom_a":2}"#,
+            br#"  { "input" : "hi" , "model" : "m" , "dimensions" : 64 }  "#,
+            depth_ok.as_bytes(),
+            depth_err.as_bytes(),
+            b"\xff\xfe",
+            b"\xef\xbb\xbf{\"model\":\"m\",\"input\":\"hi\"}",
+            br"{broken",
+            br"{}",
+            br#"{"model":"m"}"#,
+            br#"{"input":"hi"}"#,
+            br#"{"model":null,"input":"hi"}"#,
+            br#"{"model":"m","input":"hi",}"#,
+            br#"{"model":"m","input":"hi"} trailing"#,
+            br#"{"model":"a","model":"b","input":"hi"}"#,
+            br#"{"model":"a","mod\u0065l":"b","input":"hi"}"#,
+            br#"{"model":"m","input":"a","input":"b"}"#,
+            br#"{"model":"m","input":"a","encoding_format":"float","encoding_format":null}"#,
+            br#"{"model":"m","input":"a","dimensions":8,"dimensions":16}"#,
+            b"{\"model\":\"m\",\"input\":\"a\x01b\"}",
+            br#"{"model":"m","input":"\udc00"}"#,
+            br#"{"model":"m","input":"hi","extra":1e400}"#,
+            b"\x0c{\"model\":\"m\",\"input\":\"hi\"}",
+        ];
+
+        for &raw in emb_cases {
+            assert_parity::<EmbeddingRequest>(raw, false).await;
+        }
+        for &raw in &emb_cases[..6] {
+            assert_parity::<EmbeddingRequest>(raw, true).await;
+        }
+
+        let cls_cases: &[&[u8]] = &[
+            br#"{"model":"m","input":"I loved this film."}"#,
+            br#"{"model":"m","input":"I loved this film.","encoding_format":"float"}"#,
+            br#"{"model":"m","input":"text","user":"u1","rid":"r1","priority":0}"#,
+            br#"{"model":"m","input":"text","user":null,"rid":null,"priority":null}"#,
+            br#"{"model":"m","input":"text","priority":2147483647}"#,
+            br#"{"model":"m","input":"text","priority":-2147483648}"#,
+            br#"{"model":"m","input":"text","priority":-0}"#,
+            br#"{"model":"m","input":"text","priority":2147483648}"#,
+            br#"{"model":"m","input":"text","priority":-2147483649}"#,
+            br#"{"model":"m","input":"text","priority":01}"#,
+            br#"{"model":"m","input":"text","priority":1.5}"#,
+            br#"{"model":"m","input":"text","priority":-}"#,
+            br#"{"model":"m","input":["pos","neg"]}"#,
+            br#"{"model":"m","input":[10,20,30]}"#,
+            br#"{"model":"m","input":[[1,2],[3,4]]}"#,
+            br#"{"model":"m","input":[{"text":"disallowed_on_classify"}]}"#,
+            br#"{"model":"m","input":""}"#,
+            br#"{"model":"m","input":[]}"#,
+            "{\"model\":\"m\",\"input\":\"素晴らしい映画 🎬\"}".as_bytes(),
+            br#"{"model":"m","input":"a\nb\"c\\d","rid":"r\n1"}"#,
+            br#"{"model":"m","input":"hi","extra_a":1,"extra_a":2,"extra_b":{"k":[1,false]}}"#,
+            depth_ok.as_bytes(),
+            depth_err.as_bytes(),
+            dup_ext_ok.as_bytes(),
+            dup_ext_err.as_bytes(),
+            raw_val_sentinel.as_bytes(),
+            b"\xff\xfe",
+            br"{}",
+            br#"{"model":"m"}"#,
+            br#"{"input":"hi"}"#,
+            br#"{"model":"m","input":"hi"} trailing"#,
+            br#"{"model":"a","model":"b","input":"hi"}"#,
+            br#"{"model":"a","mod\u0065l":"b","input":"hi"}"#,
+            br#"{"model":"m","input":"hi","priority":1,"priority":2}"#,
+            br#"{"model":"m","input":"\udc00"}"#,
+            b"\x0c{\"model\":\"m\",\"input\":\"hi\"}",
+        ];
+
+        for &raw in cls_cases {
+            assert_parity::<ClassifyRequest>(raw, false).await;
+        }
+        for &raw in &cls_cases[..5] {
+            assert_parity::<ClassifyRequest>(raw, true).await;
+        }
+
+        // Exercise SWAR chunk and tail escape/control-byte checks at offsets 8..=24.
+        for offset in 8..=24 {
+            let pad = "a".repeat(offset);
+            for tok in [r"\n", r#"\""#, r"\\", r"\u0041", "\x01", "\x1f"] {
+                let s_body = format!(r#"{{"model":"m","input":"{pad}{tok}z"}}"#);
+                let arr_body = format!(r#"{{"model":"m","input":["{pad}{tok}z"]}}"#);
+                let key_body = format!(r#"{{"model":"m","input":"hi","{pad}{tok}z":1}}"#);
+                assert_parity::<EmbeddingRequest>(s_body.as_bytes(), false).await;
+                assert_parity::<EmbeddingRequest>(arr_body.as_bytes(), false).await;
+                assert_parity::<EmbeddingRequest>(key_body.as_bytes(), false).await;
+            }
+        }
+
+        for &(raw, chunked, expected) in &[
+            (
+                br#"{"model":"m","input":"hello","encoding_format":"float"}"#.as_slice(),
+                false,
+                0,
+            ),
+            (
+                br#"{"model":"m","input":"hello","encoding_format":"float"}"#.as_slice(),
+                true,
+                0,
+            ),
+            (
+                br#"{"\u006dod\u0065l":"m","input":["a","b",123],"\u0075ser":"u1"}"#.as_slice(),
+                false,
+                0,
+            ),
+            (br#"{"model":"m","input":"\u+041"}"#.as_slice(), false, 1),
+            ("{\"model\":\"m\",\"input\":\"\\é\"}".as_bytes(), false, 1),
+            ("{\"model\":\"m\",\"input\":\"\\🚀\"}".as_bytes(), false, 1),
+            (b"\xff\xfe".as_slice(), false, 1),
+            (
+                br#"{"model":"m","input":"hi"} trailing"#.as_slice(),
+                true,
+                1,
+            ),
+        ] {
+            check_fb::<EmbeddingRequest>(raw, chunked, expected).await;
+        }
+        for &(raw, expected) in &[
+            (flat_130_input.as_bytes(), 0),
+            (flat_130_ext.as_bytes(), 0),
+            (depth_ok.as_bytes(), 0),
+            (depth_err.as_bytes(), 1),
+            (mixed_depth_ok.as_bytes(), 0),
+            (mixed_depth_err.as_bytes(), 1),
+            (dup_ext_ok.as_bytes(), 0),
+            (dup_ext_err.as_bytes(), 1),
+            (dup_input_err.as_bytes(), 1),
+            (dup_mixed_err.as_bytes(), 1),
+            (raw_val_sentinel.as_bytes(), 1),
+        ] {
+            check_fb::<EmbeddingRequest>(raw, false, expected).await;
+        }
+        for &(raw, chunked, expected) in &[
+            (
+                br#"{"model":"m","input":"I loved this film."}"#.as_slice(),
+                false,
+                0,
+            ),
+            (
+                br#"{"model":"m","input":"I loved this film."}"#.as_slice(),
+                true,
+                0,
+            ),
+            (
+                br#"{"model":"m","input":"I loved this film.","encoding_format":"float"}"#
+                    .as_slice(),
+                false,
+                0,
+            ),
+            (br#"{"model":"m","input":"hi",}"#.as_slice(), false, 1),
+            (
+                br#"{"model":"m","input":"hi"} trailing"#.as_slice(),
+                true,
+                1,
+            ),
+            (dup_ext_err.as_bytes(), false, 1),
+            (raw_val_sentinel.as_bytes(), false, 1),
+        ] {
+            check_fb::<ClassifyRequest>(raw, chunked, expected).await;
+        }
+    }
+
+    #[tokio::test]
     async fn decisions_and_systemone_fast_json_matches_stock_and_pending_frames() {
         use std::collections::VecDeque;
 
@@ -6900,37 +7299,66 @@ mod pool_tests {
             assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
         }
 
-        let deep_ok = format!(
-            "{{\"model\":\"m\",\"input\":\"hi\",\"questions\":[{{\"type\":\"predicate\",\"instructions\":\"ok?\"}}],\"x\":{}{}}}",
-            "[".repeat(126),
-            "]".repeat(126)
-        );
-        let deep_bad = format!(
-            "{{\"model\":\"m\",\"input\":\"hi\",\"questions\":[{{\"type\":\"predicate\",\"instructions\":\"ok?\"}}],\"x\":{}{}}}",
-            "[".repeat(127),
-            "]".repeat(127)
-        );
-        let dup_deep_bad = format!(
-            "{{\"model\":\"m\",\"input\":\"hi\",\"questions\":[{{\"type\":\"predicate\",\"instructions\":\"ok?\"}}],\"x\":{{\"a\":{}{},\"a\":1}}}}",
-            "[".repeat(126),
-            "]".repeat(126)
-        );
-        STOCK_FALLBACK_CALLS.with(|c| c.set(0));
-        let req_ok = Request::builder()
-            .method("POST")
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(Bytes::from(deep_ok.clone())))
-            .expect("request builds");
-        assert!(ValidatedJson::<DecisionsRequest>::from_request(req_ok, &())
-            .await
-            .is_ok());
-        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
-        for bad in [deep_bad, dup_deep_bad] {
+        let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let dec_depth_pairs: &[(String, String)] = &[
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{}}}"#,
+                    nest(126)
+                ),
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{}}}"#,
+                    nest(127)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{{"a":{},"a":1}}}}"#,
+                    nest(125)
+                ),
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?"}}],"x":{{"a":{},"a":1}}}}"#,
+                    nest(126)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","input":[{{"role":"user","content":"hi","x":{}}}],"questions":[{{"type":"predicate","instructions":"ok?"}}]}}"#,
+                    nest(124)
+                ),
+                format!(
+                    r#"{{"model":"m","input":[{{"role":"user","content":"hi","x":{}}}],"questions":[{{"type":"predicate","instructions":"ok?"}}]}}"#,
+                    nest(125)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?","x":{}}}]}}"#,
+                    nest(124)
+                ),
+                format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"ok?","x":{}}}]}}"#,
+                    nest(125)
+                ),
+            ),
+        ];
+        for (ok_body, bad_body) in dec_depth_pairs {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req_ok = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(ok_body.clone())))
+                .expect("request builds");
+            assert!(ValidatedJson::<DecisionsRequest>::from_request(req_ok, &())
+                .await
+                .is_ok());
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+
             STOCK_FALLBACK_CALLS.with(|c| c.set(0));
             let req_bad = Request::builder()
                 .method("POST")
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(Bytes::from(bad.clone())))
+                .body(Body::from(Bytes::from(bad_body.clone())))
                 .expect("request builds");
             let Err(fast_deep) =
                 ValidatedJson::<DecisionsRequest>::from_request(req_bad, &()).await
@@ -6938,7 +7366,69 @@ mod pool_tests {
                 panic!("depth 128 must fail");
             };
             assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
-            let Err(stock_deep) = stock::<DecisionsRequest>(Bytes::from(bad)) else {
+            let Err(stock_deep) = stock::<DecisionsRequest>(Bytes::from(bad_body.clone())) else {
+                panic!("stock depth 128 must fail");
+            };
+            assert_eq!(fast_deep.status(), stock_deep.status());
+        }
+
+        let sys_depth_pairs: &[(String, String)] = &[
+            (
+                format!(
+                    r#"{{"model":"m","state":{},"questions":{{"q":{{"type":"noul","instructions":"ok?"}}}}}}"#,
+                    nest(126)
+                ),
+                format!(
+                    r#"{{"model":"m","state":{},"questions":{{"q":{{"type":"noul","instructions":"ok?"}}}}}}"#,
+                    nest(127)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":{}}}}}}}"#,
+                    nest(124)
+                ),
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":{}}}}}}}"#,
+                    nest(125)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"ok?","criteria":{{"x":{}}}}}}}}}"#,
+                    nest(123)
+                ),
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"ok?","criteria":{{"x":{}}}}}}}}}"#,
+                    nest(124)
+                ),
+            ),
+        ];
+        for (ok_body, bad_body) in sys_depth_pairs {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req_ok = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(ok_body.clone())))
+                .expect("request builds");
+            assert!(ValidatedJson::<SystemOneRequest>::from_request(req_ok, &())
+                .await
+                .is_ok());
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let req_bad = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::from(bad_body.clone())))
+                .expect("request builds");
+            let Err(fast_deep) =
+                ValidatedJson::<SystemOneRequest>::from_request(req_bad, &()).await
+            else {
+                panic!("depth 128 must fail");
+            };
+            assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+            let Err(stock_deep) = stock::<SystemOneRequest>(Bytes::from(bad_body.clone())) else {
                 panic!("stock depth 128 must fail");
             };
             assert_eq!(fast_deep.status(), stock_deep.status());
