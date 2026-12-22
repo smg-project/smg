@@ -429,6 +429,10 @@ impl WordArena {
             return None;
         }
         let slots = slots_for(self.table_live(table) + 1);
+        let slots = match self.table_live(table) {
+            1 => 2,
+            _ => slots,
+        };
         let grown = self.alloc_table(slots)?;
         for (head, run, generation) in self.table_entries(table) {
             self.table_put(grown, head, run, generation);
@@ -446,10 +450,11 @@ impl WordArena {
     }
 
     pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> Option<u32> {
-        if entries.is_empty() {
-            return Some(NONE);
-        }
-        let table = self.table_for(entries.len())?;
+        let table = match entries.len() {
+            0 => return Some(NONE),
+            1 => self.alloc_table(1)?,
+            len => self.table_for(len)?,
+        };
         for &(key, run, generation) in entries {
             self.table_put(table, key, run, generation);
         }
@@ -471,6 +476,7 @@ impl WordArena {
     // A worker a partials table lists holds the run's blocks `[0, cutoff)` with `0 < cutoff < len`.
 
     pub(super) fn alloc_partials(&self, slots: usize) -> Option<u32> {
+        let slots = slots.max(2);
         let class = table_class(slots);
         let table = match Self::freed(&self.free_partials[class]) {
             Some(table) => table,
@@ -574,6 +580,7 @@ impl WordArena {
     // by release after the record. Same word count as a child table, so the two share free lists.
 
     pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
+        let slots = slots.max(2);
         let class = table_class(slots);
         let table = match Self::freed(&self.free_tables[class]) {
             Some(table) => table,

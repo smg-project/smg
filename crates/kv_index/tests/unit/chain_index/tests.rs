@@ -50,9 +50,10 @@ fn array_classes_round_up_and_back() {
             "classes grow: {class}"
         );
     }
-    assert_eq!(table_class(2), 0);
-    assert_eq!(table_class(4), 1);
-    assert_eq!(table_class(1024), 9);
+    assert_eq!(table_class(1), 0);
+    assert_eq!(table_class(2), 1);
+    assert_eq!(table_class(4), 2);
+    assert_eq!(table_class(1024), 10);
 }
 
 #[test]
@@ -4198,4 +4199,311 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(index.debug_blocks(), reference.blocks());
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
+}
+
+#[test]
+fn a_runs_first_child_takes_one_slot_and_grows_through_two_and_four() {
+    let index = ChainIndex::with_max_workers(8);
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m1, mut m2) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let parent = [content(81, 0), content(81, 1)];
+    let parent_blocks = blocks_of(&parent);
+    index
+        .apply_stored(w1, &parent_blocks, None, &mut m1)
+        .expect("parent w1");
+    index
+        .apply_stored(w2, &parent_blocks, None, &mut m2)
+        .expect("parent w2");
+    let (parent_id, _) = index.head_entry(parent[0].0).expect("parent run");
+    let parent_seq = parent_blocks[1].seq_hash;
+    let empty_window = index
+        .slab
+        .run(parent_id)
+        .snapshot_full(index.slab.writer(parent_id))
+        .0;
+    assert!(matches!(
+        index.plan_child(&empty_window, 2, content(81, 99).0),
+        Plan::Lock
+    ));
+
+    let child_block = |branch: u64| {
+        let c = content(82, branch as usize);
+        StoredBlock {
+            seq_hash: SequenceHash(chain_prefix_hash(parent_seq, c).0),
+            content_hash: c,
+        }
+    };
+    let one_slot_bytes = 4 * size_of::<AtomicU64>();
+    let two_slot_bytes = 6 * size_of::<AtomicU64>();
+    let pair_bytes = (1 + 2 * 8) * size_of::<AtomicU64>();
+
+    let before_first = index.stats().arena_bytes;
+    let c1 = child_block(1);
+    index
+        .apply_stored(w1, &[c1], Some(parent_seq), &mut m1)
+        .expect("first child");
+    assert_eq!(
+        index.stats().arena_bytes - before_first,
+        one_slot_bytes + pair_bytes
+    );
+    let table1 = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(table1), 1);
+    assert_eq!(index.arena.table_live(table1), 1);
+    assert_eq!(index.arena.table_dead(table1), 0);
+    let win1 = index
+        .slab
+        .run(parent_id)
+        .snapshot_full(index.slab.writer(parent_id))
+        .0;
+    assert!(matches!(
+        index.plan_child(&win1, 2, content(81, 99).0),
+        Plan::Lock
+    ));
+
+    let c2 = child_block(2);
+    index
+        .apply_stored(w1, &[c2], Some(parent_seq), &mut m1)
+        .expect("second child");
+    assert_eq!(index.stats().runs_died, 0);
+    let table2 = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(table2), 2);
+    assert_eq!(index.arena.table_live(table2), 2);
+    assert_eq!(index.arena.table_dead(table2), 0);
+    assert_eq!(index.arena.free_tables[0].len(), 1);
+    assert_eq!(index.stats().arena_free_bytes, one_slot_bytes);
+    let win2 = index
+        .slab
+        .run(parent_id)
+        .snapshot_full(index.slab.writer(parent_id))
+        .0;
+    assert!(matches!(
+        index.plan_child(&win2, 2, content(81, 99).0),
+        Plan::InsertAt(2)
+    ));
+
+    let c3 = child_block(3);
+    index
+        .apply_stored(w1, &[c3], Some(parent_seq), &mut m1)
+        .expect("third child");
+    let table3 = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(table3), 4);
+    assert_eq!(index.arena.table_live(table3), 3);
+    assert_eq!(index.arena.table_dead(table3), 0);
+    assert_eq!(index.arena.free_tables[0].len(), 1);
+    assert_eq!(index.arena.free_tables[1].len(), 1);
+    assert_eq!(
+        index.stats().arena_free_bytes,
+        one_slot_bytes + two_slot_bytes
+    );
+
+    let c4 = child_block(4);
+    index
+        .apply_stored(w1, &[c4], Some(parent_seq), &mut m1)
+        .expect("fourth child");
+    let table4 = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(table4), 4);
+    assert_eq!(index.arena.table_live(table4), 4);
+    assert_eq!(index.arena.table_dead(table4), 0);
+
+    for c in [c1, c2, c3, c4] {
+        assert_eq!(
+            scores(&index, &[parent[0], parent[1], c.content_hash]),
+            vec![(w1, 3), (w2, 2)]
+        );
+    }
+}
+
+#[test]
+fn a_one_slot_child_table_empties_to_free_list_and_reuses_without_bumping() {
+    let index = ChainIndex::with_max_workers(8);
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m1, mut m2) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let p1 = [content(83, 0), content(83, 1)];
+    let p2_head = (84..)
+        .map(|s| content(s, 0))
+        .find(|h| index.root_for(h.0) != index.root_for(p1[0].0))
+        .expect("distinct root shard");
+    let p2 = [p2_head, content(84, 1)];
+    let p1_blocks = blocks_of(&p1);
+    let p2_blocks = blocks_of(&p2);
+    for blocks in [&p1_blocks, &p2_blocks] {
+        index
+            .apply_stored(w1, blocks, None, &mut m1)
+            .expect("parent w1");
+        index
+            .apply_stored(w2, blocks, None, &mut m2)
+            .expect("parent w2");
+    }
+    let (p1_id, _) = index.head_entry(p1[0].0).expect("p1 run");
+    let (p2_id, _) = index.head_entry(p2[0].0).expect("p2 run");
+
+    let c1 = StoredBlock {
+        seq_hash: SequenceHash(chain_prefix_hash(p1_blocks[1].seq_hash, content(83, 2)).0),
+        content_hash: content(83, 2),
+    };
+    index
+        .apply_stored(w1, &[c1], Some(p1_blocks[1].seq_hash), &mut m1)
+        .expect("c1");
+    assert_eq!(
+        index
+            .arena
+            .table_slots(index.slab.run(p1_id).children.load(Ordering::Acquire)),
+        1
+    );
+    let after_first = index.stats().arena_bytes;
+
+    index.apply_removed(w1, &[c1.seq_hash], &mut m1);
+    assert_eq!(index.slab.run(p1_id).children.load(Ordering::Acquire), NONE);
+    assert_eq!(index.arena.free_tables[0].len(), 1);
+    let one_slot_bytes = 4 * size_of::<AtomicU64>();
+    let pair_bytes = (1 + 2 * 8) * size_of::<AtomicU64>();
+    assert_eq!(index.stats().arena_free_bytes, one_slot_bytes + pair_bytes);
+
+    let c2 = StoredBlock {
+        seq_hash: SequenceHash(chain_prefix_hash(p2_blocks[1].seq_hash, content(84, 2)).0),
+        content_hash: content(84, 2),
+    };
+    index
+        .apply_stored(w1, &[c2], Some(p2_blocks[1].seq_hash), &mut m1)
+        .expect("c2");
+    assert_eq!(
+        index
+            .arena
+            .table_slots(index.slab.run(p2_id).children.load(Ordering::Acquire)),
+        1
+    );
+    assert_eq!(index.stats().arena_bytes, after_first);
+    assert_eq!(index.arena.free_tables[0].len(), 0);
+    assert_eq!(index.stats().arena_free_bytes, 0);
+    assert_eq!(
+        scores(&index, &[p2[0], p2[1], c2.content_hash]),
+        vec![(w1, 3), (w2, 2)]
+    );
+
+    // A tombstoned 1-slot table refuses lock-free claims for both the same and a different key.
+    let arena = WordArena::new();
+    let table = arena.alloc_table(1).expect("1-slot");
+    assert!(matches!(
+        arena.table_claim(table, 0x11, 7, 1),
+        Claim::Inserted
+    ));
+    assert!(matches!(
+        arena.table_claim(table, 0x11, 8, 1),
+        Claim::Exists(7, 1)
+    ));
+    assert!(matches!(arena.table_claim(table, 0x22, 9, 1), Claim::Full));
+    assert_eq!(arena.table_take(table, 0x11, 7), 0);
+    assert_eq!(arena.table_dead(table), 1);
+    assert!(matches!(arena.table_claim(table, 0x11, 8, 1), Claim::Full));
+    assert!(matches!(arena.table_claim(table, 0x22, 9, 1), Claim::Full));
+    assert_eq!(arena.table_find(table, 0x11), None);
+    arena.free_table(table);
+    assert_eq!(arena.free_tables[0].len(), 1);
+    assert_eq!(arena.free_words(), 4);
+
+    index.apply_cleared(w1, &mut m1);
+    index.apply_cleared(w2, &mut m2);
+    assert!(index.is_empty());
+    let stats = index.stats();
+    assert_eq!(stats.arena_free_bytes, stats.arena_bytes - 8);
+}
+
+#[test]
+fn compacting_and_splitting_down_to_one_child_uses_a_one_slot_table() {
+    let index = ChainIndex::with_max_workers(8);
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m1, mut m2) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let parent: Vec<ContentHash> = (0..6).map(|p| content(85, p)).collect();
+    let parent_blocks = blocks_of(&parent);
+    index
+        .apply_stored(w1, &parent_blocks, None, &mut m1)
+        .expect("parent w1");
+    index
+        .apply_stored(w2, &parent_blocks, None, &mut m2)
+        .expect("parent w2");
+    let (parent_id, _) = index.head_entry(parent[0].0).expect("parent run");
+    let parent_seq = parent_blocks[5].seq_hash;
+
+    let make_child = |branch: usize| {
+        let c = content(86, branch);
+        StoredBlock {
+            seq_hash: SequenceHash(chain_prefix_hash(parent_seq, c).0),
+            content_hash: c,
+        }
+    };
+    let children: Vec<StoredBlock> = (0..4).map(make_child).collect();
+    for &c in &children {
+        index
+            .apply_stored(w1, &[c], Some(parent_seq), &mut m1)
+            .expect("child");
+    }
+    assert_eq!(
+        index
+            .arena
+            .table_slots(index.slab.run(parent_id).children.load(Ordering::Acquire)),
+        4
+    );
+
+    for &c in &children[..3] {
+        index.apply_removed(w1, &[c.seq_hash], &mut m1);
+    }
+    let compacted = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(compacted), 1);
+    assert_eq!(index.arena.table_live(compacted), 1);
+    assert_eq!(index.arena.table_dead(compacted), 0);
+
+    // Grow 1 -> 2, remove one child (1 live + 1 tombstone), then add another: stays 2 slots.
+    let c4 = make_child(4);
+    let c5 = make_child(5);
+    index
+        .apply_stored(w1, &[c4], Some(parent_seq), &mut m1)
+        .expect("c4");
+    index.apply_removed(w1, &[c4.seq_hash], &mut m1);
+    index
+        .apply_stored(w1, &[c5], Some(parent_seq), &mut m1)
+        .expect("c5");
+    let after_tomb_grow = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(after_tomb_grow), 2);
+    assert_eq!(index.arena.table_live(after_tomb_grow), 2);
+    assert_eq!(index.arena.table_dead(after_tomb_grow), 0);
+
+    // Split moves the single surviving child at offset 6 to the suffix with a 1-slot table.
+    index.apply_removed(w1, &[c5.seq_hash], &mut m1);
+    index.apply_removed(w1, &[parent_blocks[2].seq_hash], &mut m1);
+    let prefix_children = index.slab.run(parent_id).children.load(Ordering::Acquire);
+    let (suffix_id, _) = index
+        .arena
+        .table_find(prefix_children, index.child_key(3, parent[3].0))
+        .expect("suffix child");
+    let suffix_children = index.slab.run(suffix_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(suffix_children), 1);
+    assert_eq!(index.arena.table_live(suffix_children), 1);
+    let mut query = parent.clone();
+    query.push(children[3].content_hash);
+    assert_eq!(scores(&index, &query), vec![(w1, 2), (w2, 6)]);
+
+    // At the end of the arena, growing a 1-slot table for a 2nd child is declined cleanly.
+    let spare: Vec<ContentHash> = (0..2).map(|p| content(87, p)).collect();
+    let spare_blocks = blocks_of(&spare);
+    index
+        .apply_stored(w2, &spare_blocks, None, &mut m2)
+        .expect("spare");
+    let spare_seq: Vec<SequenceHash> = spare_blocks.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w2, &spare_seq, &mut m2);
+    end_the_arena_keeping_free_arrays(&index);
+    let before = index.debug_blocks();
+    assert!(matches!(
+        index.apply_stored(w1, &[make_child(6)], Some(parent_seq), &mut m1),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(index.debug_blocks(), before);
+    assert_eq!(
+        index
+            .arena
+            .table_slots(index.slab.run(suffix_id).children.load(Ordering::Acquire)),
+        1
+    );
 }

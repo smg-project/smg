@@ -129,7 +129,7 @@ const FINE_ARRAY_CLASSES: usize = 7;
 const SMALL_ARRAY_CLASSES: usize = FINE_ARRAY_CLASSES + 12;
 const ARRAY_CLASSES: usize = SMALL_ARRAY_CLASSES + 4 * 13;
 const ARRAY_FIT_SPAN: usize = 4;
-const MIN_TABLE_SLOTS: usize = 2;
+const MIN_TABLE_SLOTS: usize = 1;
 const TABLE_CLASSES: usize = 27;
 const MAX_WORDS: usize = 16;
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
@@ -1574,7 +1574,9 @@ impl ChainIndex {
                 prefetch_read(std::ptr::from_ref(self.slab.run(child)));
                 Plan::Descend(child, generation)
             }
-            None if window.children != NONE => Plan::InsertAt(offset),
+            None if window.children != NONE && self.arena.table_slots(window.children) > 1 => {
+                Plan::InsertAt(offset)
+            }
             None => Plan::Lock,
         }
     }
