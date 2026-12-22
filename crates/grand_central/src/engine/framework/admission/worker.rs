@@ -84,14 +84,15 @@ impl Admitted {
     #[inline(never)]
     fn refresh_due(&self, clock: &DecisionClock, now: Instant, at: u64) -> (bool, u64) {
         let mut payloads = DeferredPayloads::default();
-        let mut load_defer = LoadDefer::enter();
+        let mut defer = LoadDefer::enter(&mut payloads);
         let mut kept = self.kept.lock();
         let through = self.valid_through.load(Relaxed);
         let reopened = (through == 0 || at > through)
-            && self.restated(&mut kept, Update::Refresh, None, &mut payloads, clock, now);
-        load_defer.take_into(&mut payloads);
+            && self.restated(&mut kept, Update::Refresh, None, defer.sink(), clock, now);
+        let faults = defer.sink().faults;
         drop(kept);
-        (reopened, payloads.faults)
+        drop(defer);
+        (reopened, faults)
     }
 }
 

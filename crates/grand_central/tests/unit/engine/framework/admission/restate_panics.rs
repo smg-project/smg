@@ -2,10 +2,12 @@
 //! admission report read and restate passes.
 
 use std::{
+    cell::RefCell,
+    io,
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -1087,12 +1089,13 @@ fn without_runtime_state_keeps_default_routing_state_vetoes() {
     let state = wrapped.routing_state();
     assert_eq!(state.overloaded, wrapped.is_overloaded());
     assert!(
-        !state.overloaded,
-        "without_runtime_state must match Worker trait default"
+        state.overloaded,
+        "without_runtime_state forwards inner overload veto"
     );
+    assert_eq!(state.stalled, wrapped.stall_reason().is_some());
     assert!(
         !state.stalled,
-        "without_runtime_state must match Worker trait default"
+        "without_runtime_state matches inner stall veto"
     );
 }
 
@@ -2320,4 +2323,296 @@ fn post_turn_rejudge_live_load_panic_payload_drops_after_kept_unlocks() {
             .overloaded(Role::Single, (ids_b[0], 0)),
         Some(false)
     );
+}
+
+#[test]
+fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
+    struct JoinReenterOnDrop {
+        admitted: Arc<Admitted>,
+        limits: Arc<LoadLimits>,
+        workers: Arc<[Arc<dyn Worker>]>,
+        ids: [WorkerId; 1],
+        clock: Arc<DecisionClock>,
+        at: Instant,
+        cell: Arc<OnceLock<bool>>,
+        in_init: Arc<AtomicBool>,
+        armed: Arc<AtomicBool>,
+        saw_locked: Arc<AtomicBool>,
+        saw_in_init: Arc<AtomicBool>,
+        reentered: Arc<AtomicUsize>,
+    }
+
+    impl Drop for JoinReenterOnDrop {
+        fn drop(&mut self) {
+            if self.admitted.kept.is_locked() {
+                self.saw_locked.store(true, SeqCst);
+                return;
+            }
+            if self.in_init.load(SeqCst) {
+                self.saw_in_init.store(true, SeqCst);
+                return;
+            }
+            self.armed.store(false, SeqCst);
+            let mut drops = DeferredDrops::default();
+            let _ = self.cell.get_or_init(|| {
+                self.admitted
+                    .staffed_into(
+                        &self.limits,
+                        0,
+                        (&self.workers, &self.ids, None),
+                        None,
+                        (&self.clock, self.at),
+                        &mut drops,
+                    )
+                    .0
+            });
+            drop(drops);
+            self.reentered.fetch_add(1, SeqCst);
+        }
+    }
+
+    struct PanicOnNoWindow {
+        armed: Arc<AtomicBool>,
+        buf: String,
+    }
+
+    impl io::Write for PanicOnNoWindow {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("states no running window") {
+                    self.armed.store(false, SeqCst);
+                    panic_any("tracing subscriber unwind on warn_of_no_window");
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct InitGuard(Arc<AtomicBool>);
+    impl Drop for InitGuard {
+        fn drop(&mut self) {
+            self.0.store(false, SeqCst);
+        }
+    }
+
+    let mut admitted = Admitted::new(1);
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    admitted.admit("windowed", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("windowed");
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let w0 = ready_worker(&url_of(0), MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+
+    let cell: Arc<OnceLock<bool>> = Arc::new(OnceLock::new());
+    let in_init = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let saw_in_init = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_limits = Arc::clone(&limits);
+    let hook_workers = Arc::clone(&workers);
+    let hook_clock = Arc::clone(&clock);
+    let hook_cell = Arc::clone(&cell);
+    let hook_in_init = Arc::clone(&in_init);
+    let hook_armed = Arc::clone(&armed);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_saw_in_init = Arc::clone(&saw_in_init);
+    let hook_reentered = Arc::clone(&reentered);
+    let _hook = on_worker_load(move |_| {
+        if hook_armed.load(SeqCst) {
+            panic_any(JoinReenterOnDrop {
+                admitted: Arc::clone(&hook_admitted),
+                limits: Arc::clone(&hook_limits),
+                workers: Arc::clone(&hook_workers),
+                ids,
+                clock: Arc::clone(&hook_clock),
+                at: t0 + Duration::from_secs(1),
+                cell: Arc::clone(&hook_cell),
+                in_init: Arc::clone(&hook_in_init),
+                armed: Arc::clone(&hook_armed),
+                saw_locked: Arc::clone(&hook_locked),
+                saw_in_init: Arc::clone(&hook_saw_in_init),
+                reentered: Arc::clone(&hook_reentered),
+            });
+        }
+    });
+
+    let panic_warn = Arc::new(AtomicBool::new(true));
+    let writer_flag = Arc::clone(&panic_warn);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnNoWindow {
+            armed: Arc::clone(&writer_flag),
+            buf: String::new(),
+        })
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            let mut drops = DeferredDrops::default();
+            let _ = cell.get_or_init(|| {
+                in_init.store(true, SeqCst);
+                let _init = InitGuard(Arc::clone(&in_init));
+                admitted
+                    .staffed_into(
+                        &limits,
+                        0,
+                        (&workers, &ids, None),
+                        None,
+                        (&clock, t0),
+                        &mut drops,
+                    )
+                    .0
+            });
+            drop(drops);
+        });
+    }));
+
+    assert!(
+        unwound.is_err(),
+        "warn_of_no_window subscriber panic must unwind staffed_into"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "live-load panic payload must not drop while kept is locked"
+    );
+    assert!(
+        !saw_in_init.load(SeqCst),
+        "staffed_into unwind must transfer live-load panic payload to caller DeferredDrops before OnceLock::get_or_init exits"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "deferred payload destructor must re-enter OnceLock::get_or_init and staffed_into cleanly"
+    );
+    assert!(cell.get().is_some());
+}
+
+#[test]
+fn thread_teardown_sweep_after_load_pays_destroyed_never_drops_payload_under_kept() {
+    struct TeardownSweep(Option<Box<dyn FnOnce()>>);
+    impl Drop for TeardownSweep {
+        fn drop(&mut self) {
+            if let Some(run) = self.0.take() {
+                run();
+            }
+        }
+    }
+
+    thread_local! {
+        static TEARDOWN_SWEEP: RefCell<Option<TeardownSweep>> = const { RefCell::new(None) };
+    }
+
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+    admitted.admit("live", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("live");
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+
+    let w0 = ready_worker(&url_of(0), MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    admitted.staffed(&limits, 0, (&workers, &ids, None), None, &clock, t0);
+
+    let teardown_ran = Arc::new(AtomicBool::new(false));
+    let load_pays_destroyed = Arc::new(AtomicBool::new(false));
+    let load_panicked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+
+    let t_admitted = Arc::clone(&admitted);
+    let t_clock = Arc::clone(&clock);
+    let t_ran = Arc::clone(&teardown_ran);
+    let t_destroyed = Arc::clone(&load_pays_destroyed);
+    let t_panicked = Arc::clone(&load_panicked);
+    let t_locked = Arc::clone(&saw_locked);
+    let t_reentered = Arc::clone(&reentered);
+
+    std::thread::spawn(move || {
+        let phase = Arc::new(AtomicU8::new(1));
+        let armed = Arc::new(AtomicBool::new(true));
+        let hook_phase = Arc::clone(&phase);
+        let hook_admitted = Arc::clone(&t_admitted);
+        let hook_clock = Arc::clone(&t_clock);
+        let hook_armed = Arc::clone(&armed);
+        let hook_panicked = Arc::clone(&t_panicked);
+        let hook_locked = Arc::clone(&t_locked);
+        let hook_reentered = Arc::clone(&t_reentered);
+        // Register WORKER_LOAD_STEP and every admission test-hook TLS before TEARDOWN_SWEEP
+        // via a healthy sweep (which does not touch LOAD_PAYS).
+        let hook = on_worker_load(move |_| match hook_phase.load(SeqCst) {
+            0 => panic_any("initialize LOAD_PAYS TLS"),
+            2 if hook_armed.load(SeqCst) => {
+                hook_panicked.store(true, SeqCst);
+                panic_any(ReenterOnDrop {
+                    admitted: Arc::clone(&hook_admitted),
+                    clock: Arc::clone(&hook_clock),
+                    at: t0 + Duration::from_secs(4),
+                    armed: Arc::clone(&hook_armed),
+                    saw_locked: Arc::clone(&hook_locked),
+                    reentered: Arc::clone(&hook_reentered),
+                });
+            }
+            _ => {}
+        });
+        let _ = t_admitted.swept(&t_clock, t0 + Duration::from_secs(1));
+
+        let td_admitted = Arc::clone(&t_admitted);
+        let td_clock = Arc::clone(&t_clock);
+        // Register TEARDOWN_SWEEP second, before LOAD_PAYS is first touched on this thread.
+        TEARDOWN_SWEEP.with(|slot| {
+            *slot.borrow_mut() = Some(TeardownSweep(Some(Box::new(move || {
+                t_ran.store(true, SeqCst);
+                t_destroyed.store(super::super::LOAD_PAYS.try_with(|_| ()).is_err(), SeqCst);
+                let _ = td_admitted.swept(&td_clock, t0 + Duration::from_secs(4));
+                drop(hook);
+            }))));
+        });
+
+        // Touch LOAD_PAYS last so LIFO TLS teardown destroys LOAD_PAYS before TEARDOWN_SWEEP.
+        phase.store(0, SeqCst);
+        let _ = t_admitted.swept(&t_clock, t0 + Duration::from_secs(2));
+        phase.store(1, SeqCst);
+        let _ = t_admitted.swept(&t_clock, t0 + Duration::from_secs(3));
+        phase.store(2, SeqCst);
+    })
+    .join()
+    .expect("teardown thread must exit without panicking or deadlocking");
+
+    assert!(
+        teardown_ran.load(SeqCst),
+        "TLS destructor must execute during thread teardown"
+    );
+    assert!(
+        load_pays_destroyed.load(SeqCst),
+        "LOAD_PAYS TLS must already be destroyed before the teardown sweep runs"
+    );
+    assert!(
+        load_panicked.load(SeqCst),
+        "teardown sweep must trigger the live-load panic"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "teardown sweep after LOAD_PAYS destruction must not drop panic payload while kept is locked"
+    );
+    assert_eq!(reentered.load(SeqCst), 0);
+    assert!(!admitted.kept.is_locked());
 }
