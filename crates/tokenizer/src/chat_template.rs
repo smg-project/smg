@@ -1049,7 +1049,7 @@ fn detect_all_with_ast(
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
     let lowered = match emit_split::split_emit_concats_from_nodes(&template, &nodes).0 {
-        Some(s) => Some((lower::materialize_indexed_slices(&s).into_owned(), true)),
+        Some(s) => Some((lower::materialize_indexed_slices(&s).unwrap_or(s), true)),
         None => lower::materialize_indexed_slices_from_ast(&template, &ast).map(|s| (s, false)),
     };
     (
@@ -3724,11 +3724,8 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 fn build_environment(template: String) -> Result<Environment<'static>> {
     let plain = plain_generation_blocks(&template);
     let lowered = match emit_split::split_emit_concats(&plain) {
-        Some(s) => Some((lower::materialize_indexed_slices(&s).into_owned(), true)),
-        None => match lower::materialize_indexed_slices(&plain) {
-            Cow::Owned(s) => Some((s, false)),
-            Cow::Borrowed(_) => None,
-        },
+        Some(s) => Some((lower::materialize_indexed_slices(&s).unwrap_or(s), true)),
+        None => lower::materialize_indexed_slices(&plain).map(|s| (s, false)),
     };
     build_environment_with_lowered(template, lowered)
 }
