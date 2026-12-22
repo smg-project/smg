@@ -9,24 +9,28 @@ workers:
   - name: b
 
 script:
-  # Vary num_waiting_reqs on each report so report_read identifies that exact sample.
-  - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.8 } }
+  - send: { as: prime, count: 2 }
   - until:
-      report_read: { worker: a, waiting: 1 }
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load }, is: 2 }
+  # 800 permille reaches the ceiling; summed load is 800 of 1600 with b idle.
+  - state_load: { worker: a, load: { token_usage: 0.8 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.5 }
   - send: { as: over, count: 4 }
-  # 750 permille is below 800 but above the default 90 percent reopen mark (720).
-  - state_load: { worker: a, load: { num_waiting_reqs: 2, token_usage: 0.75 } }
+  # 750 permille is below 800 but above the default 90 percent reopen mark (720): 750 of 1600.
+  - state_load: { worker: a, load: { token_usage: 0.75 } }
   - until:
-      report_read: { worker: a, waiting: 2 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.46875 }
   - send: { as: band, count: 4 }
-  # 720 permille hits the default 90 percent mark and reopens worker a.
-  - state_load: { worker: a, load: { num_waiting_reqs: 3, token_usage: 0.72 } }
+  # 720 permille hits the default 90 percent mark and reopens worker a: 720 of 1600.
+  - state_load: { worker: a, load: { token_usage: 0.72 } }
   - until:
-      report_read: { worker: a, waiting: 3 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.45 }
   - send: { as: reopened, count: 4 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   - answers: { of: over, status: 200, worker: { b: 4 } }
   - answers: { of: band, status: 200, worker: { b: 4 } }
   - answers: { of: reopened, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
-  - received: { a: 2, b: 10 }
+  - received: { a: 3, b: 11 }
