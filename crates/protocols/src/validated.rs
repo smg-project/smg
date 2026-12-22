@@ -8123,6 +8123,212 @@ mod pool_tests {
     }
 
     #[tokio::test]
+    async fn decisions_and_systemone_fast_json_swar_offsets_typed_direct_and_edge_parity() {
+        use serde::Serialize;
+
+        use crate::{decisions::DecisionsRequest, systemone::SystemOneRequest};
+
+        fn check_typed_ok<T>(body: &[u8])
+        where
+            T: DeserializeOwned + Serialize + Validate + Normalizable + Send + 'static,
+        {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let Ok(ValidatedJson(fast)) = typed::<T>(Bytes::copy_from_slice(body)) else {
+                panic!(
+                    "typed fast path rejected valid body: {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                0,
+                "typed valid body fell back to stock: {:?}",
+                String::from_utf8_lossy(body)
+            );
+            let Ok(ValidatedJson(ref_val)) = stock::<T>(Bytes::copy_from_slice(body)) else {
+                panic!("stock rejected valid body");
+            };
+            assert_eq!(
+                serde_json::to_string(&fast).expect("ser fast"),
+                serde_json::to_string(&ref_val).expect("ser stock")
+            );
+        }
+
+        async fn check_typed_err<T>(body: &[u8], expected_fallbacks: usize)
+        where
+            T: DeserializeOwned + Serialize + Validate + Normalizable + Send + 'static,
+        {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let Err(fast_err) = typed::<T>(Bytes::copy_from_slice(body)) else {
+                panic!(
+                    "typed fast path accepted invalid body: {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expected_fallbacks,
+                "unexpected stock fallback count for {:?}",
+                String::from_utf8_lossy(body)
+            );
+            let Err(stock_err) = stock::<T>(Bytes::copy_from_slice(body)) else {
+                panic!("stock accepted invalid body");
+            };
+            assert_eq!(fast_err.status(), stock_err.status());
+            let fb = axum::body::to_bytes(fast_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(fb, sb);
+        }
+
+        for body in [
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?","name":"q1"}]}"#.as_slice(),
+            br#"{ "model" : "m" , "input" : "hi" , "questions" : [ { "type" : "predicate" , "instructions" : "ok?" } ] }"#,
+            br#"{"mod\u0065l":"m","in\u0070ut":"hi","qu\u0065stions":[{"ty\u0070e":"predicate","in\u0073tructions":"\ud83d\ude80?"}],"safety_id\u0065ntifier":"s-1"}"#,
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"},{"type":"predicate","instructions":"two?","name":"q2"}]}"#,
+        ] {
+            check_typed_ok::<DecisionsRequest>(body);
+        }
+
+        for body in [
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul"}}}"#.as_slice(),
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":null,"criteria":null}}}"#,
+            br#"{ "model" : "m" , "state" : "s" , "questions" : { "q1" : { "type" : "noul" , "instructions" : "a?" } , "q2" : { "type" : "noul" , "instructions" : "b?" , "criteria" : { "true" : "yes" } } } }"#,
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":"first"},"q":{"type":"noul","instructions":"second"}}}"#,
+            br#"{"mod\u0065l":"m","st\u0061te":"s","qu\u0065stions":{"q":{"ty\u0070e":"noul","in\u0073tructions":"\ud83d\ude80?"}}}"#,
+        ] {
+            check_typed_ok::<SystemOneRequest>(body);
+        }
+
+        check_typed_ok::<DecisionsRequest>(br#"{"model":"m","input":"hi","questions":[]}"#);
+        check_typed_err::<SystemOneRequest>(br#"{"model":"m","state":"s","questions":{}}"#, 0)
+            .await;
+
+        for body in [
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?","name":null}]}"#.as_slice(),
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","type":"predicate","instructions":"ok?"}]}"#,
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"\u+041"}]}"#,
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"\ud83d\u0041"}]}"#,
+            "{\"model\":\"m\",\"input\":\"hi\",\"questions\":[{\"type\":\"predicate\",\"instructions\":\"\\\u{00e9}\"}]}".as_bytes(),
+            "{\"model\":\"m\",\"input\":\"hi\",\"questions\":[{\"type\":\"predicate\",\"instructions\":\"\\🚀\"}]}".as_bytes(),
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}],"safety_identifier":nullx}"#,
+        ] {
+            check_typed_err::<DecisionsRequest>(body, 1).await;
+        }
+
+        for body in [
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","type":"noul","instructions":"ok?"}}}"#.as_slice(),
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":"\u+041"}}}"#,
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":"\ud83d\u0041"}}}"#,
+            "{\"model\":\"m\",\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"\\\u{00e9}\"}}}".as_bytes(),
+            "{\"model\":\"m\",\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"\\🚀\"}}}".as_bytes(),
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":nullx}}}"#,
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","criteria":nullx}}}"#,
+        ] {
+            check_typed_err::<SystemOneRequest>(body, 1).await;
+        }
+
+        for body in [
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":{"k":[1,"x\n",null]},"criteria":null}}}"#.as_slice(),
+            br#"{"model":"m","state":"s","questions":{"q":{"instructions":["a",{"b":true}],"type":"noul"}}}"#,
+        ] {
+            check_typed_ok::<SystemOneRequest>(body);
+        }
+        check_typed_err::<SystemOneRequest>(
+            br#"{"model":"m","state":"s","questions":{"q":{"type":"noul","instructions":5}}}"#,
+            1,
+        )
+        .await;
+
+        for offset in 0..=24usize {
+            let prefix = "a".repeat(offset);
+            let dec_plain = format!(
+                r#"{{"model":"m","input":"{prefix}","questions":[{{"type":"predicate","instructions":"{prefix}"}}],"safety_identifier":"{prefix}"}}"#
+            );
+            check_typed_ok::<DecisionsRequest>(dec_plain.as_bytes());
+            let dec_esc = format!(
+                r#"{{"model":"m","input":"{prefix}\n","questions":[{{"type":"predicate","instructions":"{prefix}\n"}}]}}"#
+            );
+            check_typed_ok::<DecisionsRequest>(dec_esc.as_bytes());
+            let sys_plain = format!(
+                r#"{{"model":"m","state":"{prefix}","questions":{{"q":{{"type":"noul","instructions":"{prefix}"}}}}}}"#
+            );
+            check_typed_ok::<SystemOneRequest>(sys_plain.as_bytes());
+            let sys_esc = format!(
+                r#"{{"model":"m","state":"{prefix}\n","questions":{{"q":{{"type":"noul","instructions":"{prefix}\n"}}}}}}"#
+            );
+            check_typed_ok::<SystemOneRequest>(sys_esc.as_bytes());
+
+            let sys_q_ok = format!(
+                r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"{prefix}Xtail"}}}}}}"#
+            );
+            check_typed_ok::<SystemOneRequest>(sys_q_ok.as_bytes());
+
+            for ctrl in [0x01u8, 0x1fu8] {
+                let mut dec = format!(r#"{{"model":"m","input":"{prefix}"#).into_bytes();
+                dec.push(ctrl);
+                dec.extend_from_slice(
+                    br#"tail","questions":[{"type":"predicate","instructions":"ok?"}]}"#,
+                );
+                check_typed_err::<DecisionsRequest>(&dec, 1).await;
+
+                let mut dec_q = format!(
+                    r#"{{"model":"m","input":"hi","questions":[{{"type":"predicate","instructions":"{prefix}"#
+                )
+                .into_bytes();
+                dec_q.push(ctrl);
+                dec_q.extend_from_slice(br#"tail"}]}"#);
+                check_typed_err::<DecisionsRequest>(&dec_q, 1).await;
+
+                let mut sys = format!(r#"{{"model":"m","state":"{prefix}"#).into_bytes();
+                sys.push(ctrl);
+                sys.extend_from_slice(
+                    br#"tail","questions":{"q":{"type":"noul","instructions":"ok?"}}}"#,
+                );
+                check_typed_err::<SystemOneRequest>(&sys, 1).await;
+
+                let mut sys_q = format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"{prefix}"#
+                )
+                .into_bytes();
+                sys_q.push(ctrl);
+                sys_q.extend_from_slice(br#"tail"}}}"#);
+                check_typed_err::<SystemOneRequest>(&sys_q, 1).await;
+            }
+        }
+
+        let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        for (ok_body, bad_body) in [
+            (
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"ok?"}}}},"ext":{{"a":{},"a":1}}}}"#,
+                    nest(125)
+                ),
+                format!(
+                    r#"{{"model":"m","state":"s","questions":{{"q":{{"type":"noul","instructions":"ok?"}}}},"ext":{{"a":{},"a":1}}}}"#,
+                    nest(126)
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"model":"m","state":{{"a":{},"a":1}},"questions":{{"q":{{"type":"noul","instructions":"ok?"}}}}}}"#,
+                    nest(125)
+                ),
+                format!(
+                    r#"{{"model":"m","state":{{"a":{},"a":1}},"questions":{{"q":{{"type":"noul","instructions":"ok?"}}}}}}"#,
+                    nest(126)
+                ),
+            ),
+        ] {
+            check_typed_ok::<SystemOneRequest>(ok_body.as_bytes());
+            check_typed_err::<SystemOneRequest>(bad_body.as_bytes(), 1).await;
+        }
+    }
+
+    #[tokio::test]
     async fn messages_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
         use crate::messages::{fast_json, CreateMessageRequest};
 
