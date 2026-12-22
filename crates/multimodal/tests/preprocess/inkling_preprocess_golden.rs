@@ -12,6 +12,7 @@ use llm_multimodal::{
     },
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{fnv1a_f32, fnv1a_update};
 
@@ -82,13 +83,13 @@ fn make_audio_samples(count: usize, seed: u32, amplitude: f32) -> Vec<f32> {
         .collect()
 }
 
-fn tokens_per_item(result: &PreprocessedEncoderInputs) -> Vec<i64> {
-    match result.model_specific.get("tokens_per_item") {
+fn tokens_per_item(result: &PreprocessedEncoderInputs, key: &str) -> Vec<i64> {
+    match result.model_specific.get(key) {
         Some(ModelSpecificValue::IntTensor { data, shape }) => {
             assert_eq!(shape, &[data.len()]);
             data.clone()
         }
-        value => panic!("expected tokens_per_item IntTensor, got {value:?}"),
+        value => panic!("expected {key} IntTensor, got {value:?}"),
     }
 }
 
@@ -137,7 +138,7 @@ fn inkling_audio_preprocess_matches_checked_in_golden() {
             case.name
         );
         assert_eq!(
-            tokens_per_item(&result),
+            tokens_per_item(&result, "num_audio_tokens"),
             case.tokens_per_item,
             "audio tokens_per_item changed for {}",
             case.name
@@ -166,6 +167,8 @@ fn inkling_vision_preprocess_matches_checked_in_golden() {
                 width: Some(case.patch_size),
             }),
             temporal_patch_size: Some(case.temporal_patch_size),
+            // The fixture pins the patches of the authored size.
+            extra: [("rescale_image_frac".to_string(), Value::Null)].into(),
             ..PreProcessorConfig::default()
         };
         let image = make_seeded_image(case.width, case.height, case.seed);
@@ -187,7 +190,7 @@ fn inkling_vision_preprocess_matches_checked_in_golden() {
             case.name
         );
         assert_eq!(
-            tokens_per_item(&result),
+            tokens_per_item(&result, "num_patches"),
             case.tokens_per_item,
             "vision tokens_per_item changed for {}",
             case.name

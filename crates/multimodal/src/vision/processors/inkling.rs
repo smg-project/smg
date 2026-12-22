@@ -23,6 +23,7 @@ pub(crate) const INKLING_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.408210
 pub(crate) const INKLING_IMAGE_STD: [f64; 3] = [0.26862954, 0.2613026, 0.2757771];
 pub(crate) const DEFAULT_PATCH_SIZE: usize = 40;
 pub(crate) const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
+pub(crate) const DEFAULT_RESCALE_IMAGE_FRAC: f64 = 2.0;
 pub(crate) const DEFAULT_RESCALE_IMAGE_MAX_UPSCALED_LONG_EDGE: u32 = 2048;
 const PAD_RAW_VALUE: f32 = -1.0 / 255.0;
 
@@ -57,9 +58,9 @@ impl InklingImageProcessor {
         Self {
             patch_size: DEFAULT_PATCH_SIZE,
             temporal_patch_size: DEFAULT_TEMPORAL_PATCH_SIZE,
-            // Count patches at the authored image dimensions. Resizing remains
-            // an explicit preprocessor override.
-            rescale_image_frac: None,
+            // The checkpoints name no factor; the engines that serve them
+            // double an image. A config's `null` keeps the authored size.
+            rescale_image_frac: Some(DEFAULT_RESCALE_IMAGE_FRAC),
             rescale_image_max_upscaled_long_edge: Some(
                 DEFAULT_RESCALE_IMAGE_MAX_UPSCALED_LONG_EDGE,
             ),
@@ -325,10 +326,7 @@ impl InklingImageProcessor {
 
         Ok(
             PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
-                .with_extra(
-                    "tokens_per_item",
-                    ModelSpecificValue::int_1d(tokens_per_item),
-                ),
+                .with_extra("num_patches", ModelSpecificValue::int_1d(tokens_per_item)),
         )
     }
 
@@ -778,22 +776,23 @@ mod tests {
     }
 
     #[test]
-    fn calculate_num_tokens_uses_authored_dimensions_by_default() {
-        let processor = InklingImageProcessor::new();
+    fn a_null_rescale_keeps_the_authored_dimensions() {
+        let config = PreProcessorConfig::from_json(r#"{"rescale_image_frac":null}"#).unwrap();
+        let processor = InklingImageProcessor::from_preprocessor_config(&config).unwrap();
         assert_eq!(processor.calculate_num_tokens(640, 480).unwrap(), 204);
         assert_eq!(processor.calculate_num_tokens(1200, 600).unwrap(), 465);
         assert_eq!(processor.calculate_num_tokens(3000, 2000).unwrap(), 3800);
     }
 
     #[test]
-    fn config_can_explicitly_enable_image_rescale() {
-        let config = PreProcessorConfig::from_json(
-            r#"{"patch_size":40,"rescale_image_frac":2.0,"rescale_image_max_upscaled_long_edge":2048}"#,
-        )
-        .unwrap();
+    fn an_image_is_doubled_up_to_a_long_edge_of_2048_by_default() {
+        let config = PreProcessorConfig::from_json(r#"{"patch_size":40}"#).unwrap();
         let processor = InklingImageProcessor::from_preprocessor_config(&config).unwrap();
 
+        // 1280 x 960, 2048 x 1024 under the cap, and 3000 x 2000 already past it.
         assert_eq!(processor.calculate_num_tokens(640, 480).unwrap(), 792);
+        assert_eq!(processor.calculate_num_tokens(1200, 600).unwrap(), 1352);
+        assert_eq!(processor.calculate_num_tokens(3000, 2000).unwrap(), 3800);
     }
 
     /// A processor built from a config that doubles the picture under `cap`.
@@ -842,15 +841,11 @@ mod tests {
     }
 
     #[test]
-    fn preprocess_preserves_authored_size_by_default() {
-        let config = PreProcessorConfig {
-            patch_size: Some(PatchSize {
-                height: Some(2),
-                width: Some(2),
-            }),
-            temporal_patch_size: Some(2),
-            ..PreProcessorConfig::default()
-        };
+    fn preprocess_preserves_authored_size_under_a_null_rescale() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"patch_size":2,"temporal_patch_size":2,"rescale_image_frac":null}"#,
+        )
+        .unwrap();
         let processor = InklingImageProcessor::from_preprocessor_config(&config).unwrap();
 
         let result = processor.preprocess(&[&test_image()]).unwrap();
@@ -859,7 +854,7 @@ mod tests {
         assert_eq!(result.feature_token_counts, vec![2]);
         assert_eq!(result.item_sizes, vec![(2, 2)]);
         assert!(matches!(
-            result.model_specific.get("tokens_per_item"),
+            result.model_specific.get("num_patches"),
             Some(ModelSpecificValue::IntTensor { data, shape })
                 if data.as_slice() == [2] && shape.as_slice() == [1]
         ));
@@ -1064,7 +1059,7 @@ mod tests {
     fn digest_as(image: &DynamicImage, dtype: EncoderDtype) -> String {
         use sha2::{Digest, Sha256};
 
-        let result = InklingImageProcessor::new().preprocess(&[image]).unwrap();
+        let result = processor_without_rescale().preprocess(&[image]).unwrap();
         let bytes = result.encoder_input.write_as(dtype);
         crate::test_support::hex(&Sha256::digest(&bytes))
     }
@@ -1097,7 +1092,7 @@ mod tests {
                 bfloat16,
                 "{width}x{height} bfloat16, two passes"
             );
-            let wire = InklingImageProcessor::new()
+            let wire = processor_without_rescale()
                 .preprocess_wire(&[&image], EncoderDtype::BFloat16)
                 .unwrap()
                 .unwrap()
@@ -1129,7 +1124,7 @@ mod tests {
         let halves = InklingImageProcessor {
             mean: [0.5; 3],
             std: [0.5; 3],
-            ..InklingImageProcessor::new()
+            ..processor_without_rescale()
         };
         let image = crate::test_support::lcg_rgb_image(70, 100, 31);
         let tensor = halves.preprocess(&[&image]).unwrap().encoder_input;
@@ -1174,7 +1169,7 @@ mod tests {
                 .unwrap();
             crate::test_support::hex(&Sha256::digest(&wire[..]))
         };
-        let defaults = InklingImageProcessor::new();
+        let defaults = processor_without_rescale();
         for (width, height, seed, [float32, float16, _]) in REFERENCE_DIGESTS {
             let image = crate::test_support::lcg_rgb_image(width, height, seed);
             assert_eq!(
@@ -1192,7 +1187,7 @@ mod tests {
         let halves = InklingImageProcessor {
             mean: [0.5; 3],
             std: [0.5; 3],
-            ..InklingImageProcessor::new()
+            ..processor_without_rescale()
         };
         let image = crate::test_support::lcg_rgb_image(70, 100, 31);
         let [float32, float16, _] = REFERENCE_DIGESTS_AT_ONE_HALF;
