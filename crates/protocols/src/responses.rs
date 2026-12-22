@@ -4,7 +4,7 @@ use std::{
 };
 
 use serde::{
-    de::value::{MapAccessDeserializer, MapDeserializer},
+    de::value::{MapAccessDeserializer, MapDeserializer, SeqDeserializer},
     ser::SerializeMap,
     Deserialize, Serialize,
 };
@@ -28,6 +28,7 @@ use crate::{
     builders::ResponsesResponseBuilder,
     common::{deserialize_null_as_empty_map, invalid},
     profile::is_openai_vendor_model,
+    strict_value::{strict_entries, strict_fields_with, StrictValue},
     validated::Normalizable,
 };
 
@@ -2473,7 +2474,7 @@ fn push_input_item<'de, D: serde::Deserializer<'de>>(
     let (mut type_idx, mut id_idx, mut role_idx, mut content_idx, mut phase_idx) =
         (None, None, None, None, None);
     for (idx, (key, _)) in fields.0.iter().enumerate() {
-        match key.as_str() {
+        match key.as_ref() {
             "type" => type_idx = Some(idx),
             "id" => id_idx = Some(idx),
             "role" => role_idx = Some(idx),
@@ -2514,7 +2515,7 @@ fn push_input_item<'de, D: serde::Deserializer<'de>>(
 #[inline(never)]
 fn push_cold_input_item(
     out: &mut Vec<ResponseInputOutputItem>,
-    fields: ItemFields,
+    fields: ItemFields<'_>,
     type_idx: Option<usize>,
 ) -> Result<(), String> {
     let kind = type_idx.and_then(|idx| fields.0[idx].1.as_str());
@@ -2522,7 +2523,7 @@ fn push_cold_input_item(
     let in_place = type_idx
         .filter(|_| kind.is_some_and(|kind| kind != "item_reference"))
         .and_then(|idx| {
-            let entries = fields.0.iter().map(|(name, value)| (name.as_str(), value));
+            let entries = fields.0.iter().map(|(k, v)| (BStr::new(k), v));
             tagged_item(
                 &fields.0[idx].1,
                 MapDeserializer::<_, serde_json::Error>::new(entries),
@@ -2532,9 +2533,12 @@ fn push_cold_input_item(
     let item = match in_place {
         Some(item) => item,
         None => {
-            let item = Value::Object(fields.0.into_iter().collect());
-            ResponseInputOutputItem::deserialize(&item)
-                .map_err(|error| typed_item_refusal(&item, error))?
+            let obj = ItemVal::Object(fields.0);
+            match ResponseInputOutputItem::deserialize(&obj) {
+                Ok(item) => item,
+                Err(e) if crate::kind_read::is_direct() => return Err(e.to_string()),
+                Err(e) => return Err(typed_item_refusal(&obj.into_value(), e)),
+            }
         }
     };
     out.push(item);
@@ -2556,21 +2560,14 @@ fn push_cold_input_item(
 /// The item's own fields stay in arrival order: an item has a handful of
 /// keys, and a walk over them finds one for less than a hashed map spends
 /// on it.
-struct ItemFields(Vec<(String, Value)>);
+struct ItemFields<'de>(Vec<FlatEntry<'de>>);
 
-impl ItemFields {
-    fn take(&mut self, name: &str) -> Option<Value> {
-        let at = self.0.iter().position(|(key, _)| key == name)?;
-        Some(self.0.swap_remove(at).1)
-    }
-}
-
-impl<'de> Deserialize<'de> for ItemFields {
+impl<'de> Deserialize<'de> for ItemFields<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct FieldsVisitor;
 
         impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
-            type Value = ItemFields;
+            type Value = ItemFields<'de>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                 formatter.write_str("an input item")
@@ -2580,11 +2577,178 @@ impl<'de> Deserialize<'de> for ItemFields {
                 self,
                 mut entries: A,
             ) -> Result<Self::Value, A::Error> {
-                crate::strict_value::strict_fields(&mut entries).map(ItemFields)
+                strict_fields_with(&mut entries, 6, |key, e| match key {
+                    "content" | "summary" | "output" => e.next_value_seed(ItemValSeed::<3>),
+                    "caller" => e.next_value_seed(ItemValSeed::<2>),
+                    _ => e.next_value_seed(ItemValSeed::<0>),
+                })
+                .map(ItemFields)
             }
         }
 
         deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+use serde::de::value::BorrowedStrDeserializer as BStr;
+
+macro_rules! item_val_leaves {
+    ($($fn:ident($($a:ident: $t:ty),*) => $body:expr),* $(,)?) => {
+        $(fn $fn<E>(self, $($a: $t),*) -> Result<Self::Value, E> { Ok($body) })*
+    };
+}
+
+type FlatEntry<'de> = (Cow<'de, str>, ItemVal<'de>);
+
+#[derive(Default)]
+enum ItemVal<'de> {
+    #[default]
+    Null,
+    String(Cow<'de, str>),
+    Array(Vec<ItemVal<'de>>),
+    Object(Vec<FlatEntry<'de>>),
+    Other(Value),
+}
+
+impl<'de> ItemVal<'de> {
+    fn as_str(&self) -> Option<&str> {
+        let Self::String(s) = self else { return None };
+        Some(s)
+    }
+    fn is_string(&self) -> bool {
+        matches!(self, Self::String(_))
+    }
+    fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+    fn as_object(&self) -> Option<&[FlatEntry<'de>]> {
+        let Self::Object(v) = self else { return None };
+        Some(v)
+    }
+    fn into_value(self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::String(s) => Value::String(s.into_owned()),
+            Self::Object(e) => e
+                .into_iter()
+                .map(|(k, v)| (k.into_owned(), v.into_value()))
+                .collect(),
+            Self::Array(v) => v.into_iter().map(Self::into_value).collect(),
+            Self::Other(v) => v,
+        }
+    }
+}
+
+impl<'de, 'b> serde::de::IntoDeserializer<'de, serde_json::Error> for &'de ItemVal<'b> {
+    type Deserializer = Self;
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+type JRes<T> = serde_json::Result<T>;
+
+impl<'de, 'b> serde::Deserializer<'de> for &'de ItemVal<'b> {
+    type Error = serde_json::Error;
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> JRes<V::Value> {
+        match self {
+            ItemVal::Null => v.visit_unit(),
+            ItemVal::String(s) => v.visit_borrowed_str(s),
+            ItemVal::Object(e) => v.visit_map(MapDeserializer::new(
+                e.iter().map(|(k, v)| (BStr::new(k), v)),
+            )),
+            ItemVal::Array(a) => v.visit_seq(SeqDeserializer::new(a.iter())),
+            ItemVal::Other(val) => val.deserialize_any(v),
+        }
+    }
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, v: V) -> JRes<V::Value> {
+        match self {
+            ItemVal::Null => v.visit_none(),
+            _ => v.visit_some(self),
+        }
+    }
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        v: V,
+    ) -> JRes<V::Value> {
+        v.visit_newtype_struct(self)
+    }
+    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(self, v: V) -> JRes<V::Value> {
+        v.visit_unit()
+    }
+    fn deserialize_identifier<V: serde::de::Visitor<'de>>(self, v: V) -> JRes<V::Value> {
+        match self {
+            ItemVal::Other(val) => val.deserialize_identifier(v),
+            _ => self.deserialize_any(v),
+        }
+    }
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        v: V,
+    ) -> JRes<V::Value> {
+        use serde::de::{Error as _, Unexpected};
+        match self {
+            ItemVal::String(s) => v.visit_enum(BStr::<Self::Error>::new(s)),
+            ItemVal::Object(e) => {
+                let bad = || Self::Error::invalid_value(Unexpected::Map, &"map with a single key");
+                let (k, x) = e.first().ok_or_else(bad)?;
+                let m = MapDeserializer::new(std::iter::once((BStr::new(k), x)));
+                let out = v.visit_enum(MapAccessDeserializer::new(m))?;
+                (e.len() == 1).then_some(out).ok_or_else(bad)
+            }
+            ItemVal::Other(val) => val.deserialize_enum(name, variants, v),
+            _ => self.deserialize_any(v),
+        }
+    }
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+    }
+}
+
+// MODE: 0 = item/part scalar, 2 = part entry object, 3 = item parts array.
+struct ItemValSeed<const MODE: u8>;
+impl<'de, const MODE: u8> serde::de::DeserializeSeed<'de> for ItemValSeed<MODE> {
+    type Value = ItemVal<'de>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de, const MODE: u8> serde::de::Visitor<'de> for ItemValSeed<MODE> {
+    type Value = ItemVal<'de>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    item_val_leaves!(
+        visit_borrowed_str(v: &'de str) => ItemVal::String(Cow::Borrowed(v)),
+        visit_str(v: &str) => ItemVal::String(Cow::Owned(v.to_owned())),
+        visit_string(v: String) => ItemVal::String(Cow::Owned(v)),
+        visit_unit() => ItemVal::Null,
+        visit_none() => ItemVal::Null,
+        visit_bool(v: bool) => ItemVal::Other(Value::Bool(v)),
+        visit_i64(v: i64) => ItemVal::Other(Value::Number(v.into())),
+        visit_u64(v: u64) => ItemVal::Other(Value::Number(v.into())),
+        visit_f64(v: f64) => serde_json::Number::from_f64(v).map_or(ItemVal::Null, |n| ItemVal::Other(n.into())),
+    );
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if MODE == 3 {
+            let iter = std::iter::from_fn(|| seq.next_element_seed(ItemValSeed::<2>).transpose());
+            return iter.collect::<Result<_, _>>().map(ItemVal::Array);
+        }
+        StrictValue.visit_seq(seq).map(ItemVal::Other)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        if MODE == 2 {
+            return strict_fields_with(&mut map, 3, |_, m| m.next_value_seed(ItemValSeed::<0>))
+                .map(ItemVal::Object);
+        }
+        strict_entries(&mut map).map(|m| ItemVal::Other(Value::Object(m)))
     }
 }
 
@@ -2594,27 +2758,28 @@ impl<'de> Deserialize<'de> for ItemFields {
 /// part's refusal names its field too (see [`content_part_refusal`]).
 fn push_simple_input_message(
     out: &mut Vec<ResponseInputOutputItem>,
-    mut fields: ItemFields,
+    mut fields: ItemFields<'_>,
     role_idx: Option<usize>,
     content_idx: Option<usize>,
     phase_idx: Option<usize>,
     r#type: Option<SimpleInputMessageTypeTag>,
 ) -> Result<(), String> {
     let role = match role_idx.map(|i| std::mem::take(&mut fields.0[i].1)) {
-        Some(Value::String(text)) => text,
-        Some(other) => field_value_error("role", other)?,
+        Some(ItemVal::String(text)) => text.into_owned(),
+        Some(other) => field_value_error("role", other.into_value())?,
         None => return Err("missing field `role`".to_string()),
     };
     let content = match content_idx.map(|i| std::mem::take(&mut fields.0[i].1)) {
-        Some(Value::String(text)) => StringOrContentParts::String(text),
-        Some(Value::Array(parts)) => StringOrContentParts::Array(if parts.is_empty() {
+        Some(ItemVal::String(text)) => StringOrContentParts::String(text.into_owned()),
+        Some(ItemVal::Array(parts)) => StringOrContentParts::Array(if parts.is_empty() {
             Vec::new()
         } else if let Some(extras) = validate_parts(&parts) {
             take_parts(parts, extras)
         } else {
-            content_parts("content", &parts)?
+            content_parts_vals(parts)?
         }),
         Some(other) => {
+            let other = other.into_value();
             let expected: &dyn serde::de::Expected = &"a string or an array of content parts";
             let error =
                 <serde_json::Error as serde::de::Error>::invalid_type(unexpected(&other), expected);
@@ -2623,9 +2788,9 @@ fn push_simple_input_message(
         None => return Err("missing field `content`".to_string()),
     };
     let phase = match phase_idx.map(|i| std::mem::take(&mut fields.0[i].1)) {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if parse_message_phase(&s).is_some() => parse_message_phase(&s),
-        Some(other) => Some(field_value_error("phase", other)?),
+        None | Some(ItemVal::Null) => None,
+        Some(ItemVal::String(s)) if parse_message_phase(&s).is_some() => parse_message_phase(&s),
+        Some(other) => Some(field_value_error("phase", other.into_value())?),
     };
     out.push(ResponseInputOutputItem::SimpleInputMessage {
         content,
@@ -2634,6 +2799,18 @@ fn push_simple_input_message(
         phase,
     });
     Ok(())
+}
+
+#[cold]
+fn content_parts_vals(ps: Vec<ItemVal<'_>>) -> Result<Vec<ResponseContentPart>, String> {
+    if crate::kind_read::is_direct() {
+        return crate::kind_read::slice(&ps).map_err(|e| e.to_string());
+    }
+    let one = |(i, p): (usize, ItemVal<'_>)| {
+        ResponseContentPart::deserialize(&p)
+            .map_err(|e| content_part_refusal("content", i, &p.into_value(), &e))
+    };
+    ps.into_iter().enumerate().map(one).collect()
 }
 
 /// The parts under `field`, each from its buffered value so a refusal names
@@ -2719,10 +2896,12 @@ fn typed_item_refusal(item: &Value, derived: serde_json::Error) -> String {
         return derived.to_string();
     };
     if kind == Some("item_reference") {
-        let mut fields = ItemFields(fields.clone().into_iter().collect());
-        return required_string(&mut fields, "id")
-            .err()
-            .unwrap_or_else(|| derived.to_string());
+        let err = match fields.get("id") {
+            Some(Value::String(_)) => None,
+            Some(other) => field_value_error::<String>("id", other.clone()).err(),
+            None => Some("missing field `id`".to_string()),
+        };
+        return err.unwrap_or_else(|| derived.to_string());
     }
     let Err(error) = tagged_item(tag, item) else {
         return derived.to_string();
@@ -2746,11 +2925,9 @@ fn typed_item_refusal(item: &Value, derived: serde_json::Error) -> String {
 /// item's `type`; the variant's fields from `fields`, the item's entries
 /// where they stand, the `type` entry among them passed over like any key
 /// the variant does not know. Nothing is buffered.
-fn tagged_item<'de, F>(
-    tag: &'de Value,
-    fields: F,
-) -> Result<ResponseInputOutputItem, serde_json::Error>
+fn tagged_item<'de, T, F>(tag: T, fields: F) -> Result<ResponseInputOutputItem, serde_json::Error>
 where
+    T: serde::de::IntoDeserializer<'de, serde_json::Error>,
     F: serde::de::IntoDeserializer<'de, serde_json::Error>,
 {
     TaggedItem::deserialize(MapAccessDeserializer::new(MapDeserializer::new(
@@ -3192,14 +3369,6 @@ fn field_value_error<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|error| format!("{name}: {error}"))
 }
 
-fn required_string(fields: &mut ItemFields, name: &str) -> Result<String, String> {
-    match fields.take(name) {
-        Some(Value::String(text)) => Ok(text),
-        Some(other) => field_value_error(name, other),
-        None => Err(format!("missing field `{name}`")),
-    }
-}
-
 fn parse_message_phase(text: &str) -> Option<MessagePhase> {
     match text {
         "commentary" => Some(MessagePhase::Commentary),
@@ -3208,20 +3377,20 @@ fn parse_message_phase(text: &str) -> Option<MessagePhase> {
     }
 }
 
-fn obj_type(m: &serde_json::Map<String, Value>) -> Option<&str> {
+fn obj_type<'a>(m: &'a [FlatEntry<'_>]) -> Option<&'a str> {
     m.iter()
-        .find(|(k, _)| k.as_str() == "type")
+        .find(|(k, _)| &**k == "type")
         .and_then(|(_, v)| v.as_str())
 }
 
-fn has_str(m: &serde_json::Map<String, Value>, key: &str) -> bool {
-    m.iter().any(|(k, v)| k == key && v.is_string())
+fn has_str(m: &[FlatEntry<'_>], key: &str) -> bool {
+    m.iter().any(|(k, v)| &**k == key && v.is_string())
 }
 
-fn parse_details(v: &Value) -> Option<(Detail, Option<FileDetail>)> {
+fn parse_details(v: &ItemVal<'_>) -> Option<(Detail, Option<FileDetail>)> {
     let s = match v {
-        Value::String(s) => s.as_str(),
-        Value::Object(m) if m.len() == 1 => m
+        ItemVal::String(s) => &**s,
+        ItemVal::Other(Value::Object(m)) if m.len() == 1 => m
             .iter()
             .next()
             .filter(|(_, x)| x.is_null() || x.as_object().is_some_and(serde_json::Map::is_empty))?
@@ -3244,8 +3413,8 @@ type PartExtras = Vec<(usize, Vec<Annotation>, Option<ChatLogProbs>)>;
 #[inline(never)]
 fn parse_output_text_extras(
     idx: usize,
-    ann: Option<&Value>,
-    lp: Option<&Value>,
+    ann: Option<&ItemVal<'_>>,
+    lp: Option<&ItemVal<'_>>,
     extras: &mut PartExtras,
 ) -> Option<()> {
     let ann = match ann {
@@ -3263,7 +3432,7 @@ fn parse_output_text_extras(
     Some(())
 }
 
-fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
+fn validate_parts(parts: &[ItemVal<'_>]) -> Option<PartExtras> {
     let mut extras = Vec::new();
     for (idx, value) in parts.iter().enumerate() {
         let m = value.as_object()?;
@@ -3273,10 +3442,13 @@ fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
             Some("output_text") => {
                 let (mut has_text, mut ann, mut lp) = (false, None, None);
                 for (k, v) in m {
-                    match k.as_str() {
+                    match k.as_ref() {
                         "text" => has_text = v.is_string(),
-                        "annotations" if v.as_array().is_some_and(Vec::is_empty) => {}
-                        "annotations" if v.is_array() => ann = Some(v),
+                        "annotations" if matches!(v, ItemVal::Other(Value::Array(a)) if a.is_empty()) =>
+                            {}
+                        "annotations" if matches!(v, ItemVal::Other(Value::Array(_))) => {
+                            ann = Some(v);
+                        }
                         "annotations" => return None,
                         "logprobs" if !v.is_null() => lp = Some(v),
                         _ => {}
@@ -3289,7 +3461,7 @@ fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
             }
             Some(k @ ("input_image" | "input_file")) => {
                 let img = k == "input_image";
-                m.iter().all(|(f, v)| match f.as_str() {
+                m.iter().all(|(f, v)| match f.as_ref() {
                     "file_id" => v.is_null() || v.is_string(),
                     "image_url" if img => v.is_null() || v.is_string(),
                     "file_data" | "file_url" | "filename" if !img => v.is_null() || v.is_string(),
@@ -3307,12 +3479,12 @@ fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
     Some(extras)
 }
 
-fn take_parts(parts: Vec<Value>, mut extras: PartExtras) -> Vec<ResponseContentPart> {
+fn take_parts(parts: Vec<ItemVal<'_>>, mut extras: PartExtras) -> Vec<ResponseContentPart> {
     use ResponseContentPart as P;
     let mut ex_idx = 0usize;
     let mut out = Vec::with_capacity(parts.len());
     for (i, value) in parts.into_iter().enumerate() {
-        let Value::Object(m) = value else { continue };
+        let ItemVal::Object(m) = value else { continue };
         let kind = match obj_type(&m) {
             Some("input_text") => 1u8,
             Some("refusal") => 2,
@@ -3345,16 +3517,16 @@ fn take_parts(parts: Vec<Value>, mut extras: PartExtras) -> Vec<ResponseContentP
         let (mut d, mut fd, mut data, mut id, mut url, mut name) =
             (None, None, None, None, None, None);
         for (k, v) in m {
-            match (k.as_str(), v) {
-                ("refusal", Value::String(s)) => refusal = s,
+            match (k.as_ref(), v) {
+                ("refusal", ItemVal::String(s)) => refusal = s.into_owned(),
                 ("detail", v) => {
                     (d, fd) = parse_details(&v).map_or((None, None), |(a, b)| (Some(a), b));
                 }
-                ("file_id", Value::String(s)) => id = Some(s),
-                ("image_url", Value::String(s)) if kind == 4 => url = Some(s),
-                ("file_data", Value::String(s)) if kind == 5 => data = Some(s),
-                ("file_url", Value::String(s)) if kind == 5 => url = Some(s),
-                ("filename", Value::String(s)) if kind == 5 => name = Some(s),
+                ("file_id", ItemVal::String(s)) => id = Some(s.into_owned()),
+                ("image_url", ItemVal::String(s)) if kind == 4 => url = Some(s.into_owned()),
+                ("file_data", ItemVal::String(s)) if kind == 5 => data = Some(s.into_owned()),
+                ("file_url", ItemVal::String(s)) if kind == 5 => url = Some(s.into_owned()),
+                ("filename", ItemVal::String(s)) if kind == 5 => name = Some(s.into_owned()),
                 _ => {}
             }
         }
@@ -3377,19 +3549,19 @@ fn take_parts(parts: Vec<Value>, mut extras: PartExtras) -> Vec<ResponseContentP
     out
 }
 
-fn take_map_str(m: serde_json::Map<String, Value>, key: &str) -> Option<String> {
+fn take_map_str(m: Vec<FlatEntry<'_>>, key: &str) -> Option<String> {
     m.into_iter().find_map(|(k, v)| match v {
-        Value::String(s) if k == key => Some(s),
+        ItemVal::String(s) if &*k == key => Some(s.into_owned()),
         _ => None,
     })
 }
 
-fn take_tagged_texts<T>(e: &mut [(String, Value)], i: Option<usize>, f: fn(String) -> T) -> Vec<T> {
+fn take_tagged_texts<T>(e: &mut [FlatEntry<'_>], i: Option<usize>, f: fn(String) -> T) -> Vec<T> {
     match i.map(|i| std::mem::take(&mut e[i].1)) {
-        Some(Value::Array(items)) => items
+        Some(ItemVal::Array(items)) => items
             .into_iter()
             .filter_map(|v| match v {
-                Value::Object(m) => take_map_str(m, "text").map(f),
+                ItemVal::Object(m) => take_map_str(m, "text").map(f),
                 _ => None,
             })
             .collect(),
@@ -3397,17 +3569,17 @@ fn take_tagged_texts<T>(e: &mut [(String, Value)], i: Option<usize>, f: fn(Strin
     }
 }
 
-fn str_idx(idx: usize, value: &Value, allow_null: bool) -> Option<Option<usize>> {
+fn str_idx(idx: usize, value: &ItemVal<'_>, allow_null: bool) -> Option<Option<usize>> {
     match value {
-        Value::String(_) => Some(Some(idx)),
-        Value::Null if allow_null => Some(None),
+        ItemVal::String(_) => Some(Some(idx)),
+        ItemVal::Null if allow_null => Some(None),
         _ => None,
     }
 }
 
-fn take_opt_str(entries: &mut [(String, Value)], idx: Option<usize>) -> Option<String> {
+fn take_opt_str(entries: &mut [FlatEntry<'_>], idx: Option<usize>) -> Option<String> {
     match std::mem::take(&mut entries[idx?].1) {
-        Value::String(text) => Some(text),
+        ItemVal::String(text) => Some(text.into_owned()),
         _ => None,
     }
 }
@@ -3418,7 +3590,7 @@ fn take_opt_str(entries: &mut [(String, Value)], idx: Option<usize>) -> Option<S
 fn try_push_hot_tagged_item(
     out: &mut Vec<ResponseInputOutputItem>,
     i: usize,
-    f: &mut ItemFields,
+    f: &mut ItemFields<'_>,
 ) -> Option<()> {
     match f.0[i].1.as_str()? {
         "message" => try_push_message(out, f),
@@ -3429,28 +3601,34 @@ fn try_push_hot_tagged_item(
     }
 }
 
-fn try_push_message(out: &mut Vec<ResponseInputOutputItem>, fields: &mut ItemFields) -> Option<()> {
+fn try_push_message(
+    out: &mut Vec<ResponseInputOutputItem>,
+    fields: &mut ItemFields<'_>,
+) -> Option<()> {
     let (mut id, mut role, mut content, mut status, mut phase) = (None, None, None, None, None);
     for (idx, (key, val)) in fields.0.iter().enumerate() {
-        match key.as_str() {
+        match key.as_ref() {
             "id" => id = str_idx(idx, val, false)?,
             "role" => role = str_idx(idx, val, false)?,
-            "content" if val.is_array() => content = Some(idx),
+            "content" if matches!(val, ItemVal::Array(_)) => content = Some(idx),
             "content" => return None,
             "status" => status = str_idx(idx, val, true)?,
             "phase" => match val {
-                Value::Null => phase = None,
-                Value::String(s) => phase = Some(parse_message_phase(s)?),
+                ItemVal::Null => phase = None,
+                ItemVal::String(s) => phase = Some(parse_message_phase(s)?),
                 _ => return None,
             },
             _ => {}
         }
     }
     let (id, role, content) = (id?, role?, content?);
-    let extras = validate_parts(fields.0[content].1.as_array()?)?;
+    let ItemVal::Array(parts) = &fields.0[content].1 else {
+        return None;
+    };
+    let extras = validate_parts(parts)?;
     let e = &mut fields.0;
     let content = match std::mem::take(&mut e[content].1) {
-        Value::Array(p) => take_parts(p, extras),
+        ItemVal::Array(p) => take_parts(p, extras),
         _ => Vec::new(),
     };
     out.push(ResponseInputOutputItem::Message {
@@ -3465,12 +3643,12 @@ fn try_push_message(out: &mut Vec<ResponseInputOutputItem>, fields: &mut ItemFie
 
 fn try_push_reasoning(
     out: &mut Vec<ResponseInputOutputItem>,
-    fields: &mut ItemFields,
+    fields: &mut ItemFields<'_>,
 ) -> Option<()> {
     let (mut id, mut summary, mut content, mut enc, mut status) = (None, None, None, None, None);
-    let tagged = |idx, val: &Value, tag| match val {
-        Value::Null => Some(None),
-        Value::Array(a) => a
+    let tagged = |idx, val: &ItemVal<'_>, tag| match val {
+        ItemVal::Null => Some(None),
+        ItemVal::Array(a) => a
             .iter()
             .all(|v| {
                 v.as_object()
@@ -3480,7 +3658,7 @@ fn try_push_reasoning(
         _ => None,
     };
     for (idx, (key, val)) in fields.0.iter().enumerate() {
-        match key.as_str() {
+        match key.as_ref() {
             "id" => id = str_idx(idx, val, true)?,
             "summary" => summary = tagged(idx, val, "summary_text")?,
             "content" => content = tagged(idx, val, "reasoning_text")?,
@@ -3502,11 +3680,11 @@ fn try_push_reasoning(
     Some(())
 }
 
-fn take_caller(e: &mut [(String, Value)], caller: Option<(usize, bool)>) -> Option<ToolCallCaller> {
+fn take_caller(e: &mut [FlatEntry<'_>], caller: Option<(usize, bool)>) -> Option<ToolCallCaller> {
     match caller? {
         (_, false) => Some(ToolCallCaller::Direct),
         (i, true) => match std::mem::take(&mut e[i].1) {
-            Value::Object(m) => {
+            ItemVal::Object(m) => {
                 take_map_str(m, "caller_id").map(|caller_id| ToolCallCaller::Program { caller_id })
             }
             _ => None,
@@ -3516,19 +3694,19 @@ fn take_caller(e: &mut [(String, Value)], caller: Option<(usize, bool)>) -> Opti
 
 fn try_push_function_item(
     dst: &mut Vec<ResponseInputOutputItem>,
-    f: &mut ItemFields,
+    f: &mut ItemFields<'_>,
     is_output: bool,
 ) -> Option<()> {
     use ResponseInputOutputItem as I;
     let (mut id, mut call_id, mut caller, mut name, mut ns) = (None, None, None, None, None);
     let (mut args, mut out, mut status) = (None, None, None);
     for (idx, (key, val)) in f.0.iter().enumerate() {
-        match key.as_str() {
+        match key.as_ref() {
             "id" => id = str_idx(idx, val, true)?,
             "call_id" => call_id = str_idx(idx, val, is_output)?,
             "caller" => match val {
-                Value::Null => caller = None,
-                Value::Object(m) => match obj_type(m) {
+                ItemVal::Null => caller = None,
+                ItemVal::Object(m) => match obj_type(m) {
                     Some("direct") => caller = Some((idx, false)),
                     Some("program") if has_str(m, "caller_id") => caller = Some((idx, true)),
                     _ => return None,
@@ -3539,7 +3717,7 @@ fn try_push_function_item(
             "namespace" => ns = str_idx(idx, val, true)?,
             "arguments" if !is_output => args = str_idx(idx, val, false)?,
             "output" if !is_output => out = str_idx(idx, val, true)?,
-            "output" if matches!(val, Value::String(_) | Value::Array(_)) => out = Some(idx),
+            "output" if matches!(val, ItemVal::String(_) | ItemVal::Array(_)) => out = Some(idx),
             "output" => return None,
             "status" => status = str_idx(idx, val, true)?,
             _ => {}
@@ -3548,13 +3726,13 @@ fn try_push_function_item(
     if is_output {
         let oi = out?;
         let ex = match &f.0[oi].1 {
-            Value::Array(p) => Some(validate_parts(p)?),
+            ItemVal::Array(p) => Some(validate_parts(p)?),
             _ => None,
         };
         let e = &mut f.0;
         let output = match (std::mem::take(&mut e[oi].1), ex) {
-            (Value::String(s), _) => StringOrContentParts::String(s),
-            (Value::Array(p), Some(ex)) => StringOrContentParts::Array(take_parts(p, ex)),
+            (ItemVal::String(s), _) => StringOrContentParts::String(s.into_owned()),
+            (ItemVal::Array(p), Some(ex)) => StringOrContentParts::Array(take_parts(p, ex)),
             _ => StringOrContentParts::Array(Vec::new()),
         };
         dst.push(I::FunctionCallOutput {
@@ -9307,11 +9485,67 @@ mod tests {
             r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","extra":1e400}]}"#,
             r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","extra":"\udc00"}]}"#,
             r#"{"model":"m","input":[{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"a","text":"b"}]}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","caller":{"type":"direct","type":"direct"}}]}"#,
         ] {
             assert!(
                 serde_json::from_str::<ResponsesRequest>(bad).is_err(),
                 "expected refusal on {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn flat_part_entries_match_derived_on_sentinels_duplicates_and_depth() {
+        let cases = [
+            r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"ok","$serde_json::private::RawValue":"123","$serde_json::private::Number":"4"}]}"#,
+            r#"{"type":"message","role":"user","content":[{"$serde_json::private::RawValue":"123"}]}"#,
+            r#"{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[{"$serde_json::private::RawValue":"1"}]}]}"#,
+            r#"{"type":"function_call","call_id":"c1","name":"f","arguments":"{}","caller":{"type":"program","caller_id":"p1","$serde_json::private::RawValue":"x"}}"#,
+            r#"{"type":"message","role":"user","content":[{"type":"input_image","image_url":"u","detail":{"high":null,"extra":1}}]}"#,
+            r#"{"type":"message","role":"user","content":[{"type":"input_image","image_url":"u","detail":{"bogus":null,"extra":1}}]}"#,
+            r#"{"type":"message","role":"user","content":[{"type":"input_image","image_url":"u","detail":{}}]}"#,
+            r#"{"type":"message","id":"m1","role":"user","content":[]}"#,
+            r#"{"type":"reasoning","summary":[],"content":[]}"#,
+            r#"{"type":"function_call_output","call_id":"c1","output":[]}"#,
+        ];
+        for raw in cases {
+            let value: Value = serde_json::from_str(raw).expect("valid JSON");
+            let from_derived = ResponseInputOutputItem::deserialize(&value)
+                .ok()
+                .map(|item| format!("{:?}", ResponseInput::Items(vec![item])));
+            let wrapped = format!(r#"{{"model":"m","input":[{raw}]}}"#);
+            let from_str = serde_json::from_str::<ResponsesRequest>(&wrapped)
+                .ok()
+                .map(|req| format!("{:?}", req.input));
+            let from_val = serde_json::from_value::<ResponsesRequest>(
+                serde_json::json!({"model": "m", "input": [value]}),
+            )
+            .ok()
+            .map(|req| format!("{:?}", req.input));
+            assert_eq!(from_str, from_derived, "from_str mismatch on {raw}");
+            assert_eq!(from_val, from_derived, "from_value mismatch on {raw}");
+        }
+
+        // Duplicate key past the linear-scan threshold (>16 keys) inside a flat part object.
+        let mut many_keys = String::from(r#"{"type":"input_text","text":"ok""#);
+        for i in 0..18 {
+            many_keys.push_str(&format!(r#","k{i}":1"#));
+        }
+        let dup_part = format!(
+            r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{many_keys},"k0":2}}]}}]}}"#
+        );
+        let err = serde_json::from_str::<ResponsesRequest>(&dup_part).expect_err("dup >16 keys");
+        assert!(err.to_string().contains("duplicate field `k0`"), "{err}");
+
+        // Depth boundary parity against serde_json::Value across nested arrays inside a part.
+        for depth in [120usize, 123, 124, 125, 126, 127, 128] {
+            let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            let body = format!(
+                r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"ok","x":{nested}}}]}}]}}"#
+            );
+            let val_ok = serde_json::from_str::<Value>(&body).is_ok();
+            let req_ok = serde_json::from_str::<ResponsesRequest>(&body).is_ok();
+            assert_eq!(req_ok, val_ok, "depth {depth} mismatch");
         }
     }
 }

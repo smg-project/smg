@@ -4201,18 +4201,10 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
 }
 
 #[test]
-fn root_nonempty_tracks_every_root_shard_across_all_stripes() {
+fn root_nonempty_tracks_every_root_shard_and_bit() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("w");
     let mut map = ChainBlockMap::default();
-    let mut seen_stripes = FxHashSet::default();
-    for id in 0..ROOT_SHARDS {
-        let (stripe, bit) = root_stripe(id);
-        assert!(stripe < ROOT_NONEMPTY_STRIPES);
-        assert!(bit.is_power_of_two());
-        assert!(seen_stripes.insert((stripe, bit)));
-    }
-    assert_eq!(seen_stripes.len(), ROOT_SHARDS as usize);
 
     let mut per_shard: Vec<Option<StoredBlock>> = vec![None; ROOT_SHARDS as usize];
     let mut found = 0usize;
@@ -4229,13 +4221,16 @@ fn root_nonempty_tracks_every_root_shard_across_all_stripes() {
     let blocks: Vec<StoredBlock> = per_shard.into_iter().map(Option::unwrap).collect();
 
     assert!(index.is_empty());
-    for &block in &blocks {
+    assert_eq!(index.root_nonempty.load(Ordering::Acquire), 0);
+    for (shard, &block) in blocks.iter().enumerate() {
         index
             .apply_stored(w, &[block], None, &mut map)
             .expect("store");
         assert!(!index.is_empty());
+        assert_eq!(index.root_nonempty.load(Ordering::Acquire), 1u64 << shard);
         index.apply_removed(w, &[block.seq_hash], &mut map);
         assert!(index.is_empty());
+        assert_eq!(index.root_nonempty.load(Ordering::Acquire), 0);
     }
 
     for &block in &blocks {
@@ -4244,6 +4239,7 @@ fn root_nonempty_tracks_every_root_shard_across_all_stripes() {
             .expect("store all");
     }
     assert!(!index.is_empty());
+    assert_eq!(index.root_nonempty.load(Ordering::Acquire), u64::MAX);
     for (idx, &block) in blocks.iter().enumerate() {
         index.apply_removed(w, &[block.seq_hash], &mut map);
         assert_eq!(index.is_empty(), idx + 1 == blocks.len());
@@ -4261,6 +4257,84 @@ fn root_nonempty_tracks_every_root_shard_across_all_stripes() {
 }
 
 #[test]
+fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
+    use std::sync::{atomic::AtomicBool, Barrier};
+
+    struct SetDone<'a>(&'a AtomicBool);
+    impl Drop for SetDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let index = ChainIndex::with_max_workers(4);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut root_0 = None;
+    let mut root_63 = None;
+    let mut stream = 20_000u64;
+    while root_0.is_none() || root_63.is_none() {
+        let hash = content(stream, 0);
+        match index.root_for(hash.0) {
+            0 if root_0.is_none() => root_0 = Some(blocks_of(&[hash])[0]),
+            id if id == ROOT_SHARDS - 1 && root_63.is_none() => {
+                root_63 = Some(blocks_of(&[hash])[0]);
+            }
+            _ => {}
+        }
+        stream += 1;
+    }
+    let block_0 = root_0.expect("root 0");
+    let block_63 = root_63.expect("root 63");
+
+    index
+        .apply_stored(w, &[block_63], None, &mut map)
+        .expect("initial root 63 store");
+    assert_eq!(
+        index.root_nonempty.load(Ordering::Acquire),
+        1u64 << (ROOT_SHARDS - 1)
+    );
+
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            gate.wait();
+            let mut local = 0usize;
+            loop {
+                assert!(!index.is_empty());
+                local += 1;
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            reads.store(local, Ordering::Release);
+        });
+        gate.wait();
+        let _finish = SetDone(&done);
+        for _ in 0..2_000 {
+            index
+                .apply_stored(w, &[block_0], None, &mut map)
+                .expect("store root 0");
+            index.apply_removed(w, &[block_63.seq_hash], &mut map);
+            index
+                .apply_stored(w, &[block_63], None, &mut map)
+                .expect("store root 63");
+            index.apply_removed(w, &[block_0.seq_hash], &mut map);
+        }
+    });
+
+    assert!(reads.load(Ordering::Acquire) > 0);
+    assert_eq!(
+        index.root_nonempty.load(Ordering::Acquire),
+        1u64 << (ROOT_SHARDS - 1)
+    );
+    index.apply_removed(w, &[block_63.seq_hash], &mut map);
+    assert!(index.is_empty());
+}
+
+#[test]
 fn per_worker_runs_died_sums_across_workers_clears_and_reuse() {
     let index = ChainIndex::with_max_workers(4);
     let w0 = index.intern_worker("w0").expect("w0");
@@ -4270,10 +4344,17 @@ fn per_worker_runs_died_sums_across_workers_clears_and_reuse() {
     let mut m1 = ChainBlockMap::default();
     let mut m2 = ChainBlockMap::default();
 
-    let c0 = blocks_of(&[content(200, 0), content(200, 1)]);
-    let c1 = blocks_of(&[content(201, 0), content(201, 1)]);
-    let c2 = blocks_of(&[content(202, 0), content(202, 1)]);
-    let c3 = blocks_of(&[content(203, 0), content(203, 1)]);
+    let mut distinct = Vec::with_capacity(4);
+    let mut shards = FxHashSet::default();
+    let mut stream = 200u64;
+    while distinct.len() < 4 {
+        let head = content(stream, 0);
+        if shards.insert(index.root_for(head.0)) {
+            distinct.push(blocks_of(&[head, content(stream, 1)]));
+        }
+        stream += 1;
+    }
+    let [c0, c1, c2, c3]: [Vec<StoredBlock>; 4] = distinct.try_into().expect("4 chains");
 
     index.apply_stored(w0, &c0, None, &mut m0).expect("s0");
     index.apply_stored(w1, &c1, None, &mut m1).expect("s1");
@@ -4348,7 +4429,6 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
         free_off / pad,
         (free_off + size_of::<SegQueue<u32>>() - 1) / pad,
         root_base / pad,
-        (root_base + (ROOT_NONEMPTY_STRIPES - 1) * pad) / pad,
         std::mem::offset_of!(ChainIndex, registry) / pad,
         std::mem::offset_of!(ChainIndex, ids_reused) / pad,
         std::mem::offset_of!(ChainIndex, cap_refusals) / pad,
@@ -4363,7 +4443,7 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
         }
     }
     assert_ne!(
-        (root_base + (ROOT_NONEMPTY_STRIPES - 1) * pad) / pad,
+        root_base / pad,
         std::mem::offset_of!(ChainIndex, registry) / pad
     );
     assert_ne!(
@@ -4373,4 +4453,5 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
     assert_eq!(size_of::<CachePadded<WorkerCounters>>(), pad);
     assert_eq!(align_of::<CachePadded<WorkerCounters>>(), pad);
     assert_eq!(size_of::<CachePadded<AtomicU64>>(), pad);
+    assert_eq!(align_of::<CachePadded<AtomicU64>>(), pad);
 }

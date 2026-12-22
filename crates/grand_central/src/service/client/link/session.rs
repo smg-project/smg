@@ -359,7 +359,7 @@ impl Shared {
     }
 
     fn fail_on_panic(
-        self: &Arc<Self>,
+        self: Arc<Self>,
         session: u64,
         welcome: Option<Arc<Welcome>>,
         panic: Box<dyn Any + Send>,
@@ -368,6 +368,7 @@ impl Shared {
         if let Some(welcome) = welcome {
             contained(|| self.schedule_alone(welcome));
         }
+        contained(move || drop(self));
         resume_unwind(panic);
     }
 
@@ -562,7 +563,7 @@ impl Shared {
             }
         }
         if let Some(panic) = first {
-            self.fail_on_panic(session, Some(welcome), panic);
+            Arc::clone(self).fail_on_panic(session, Some(welcome), panic);
         }
         Some([
             self.reader(
@@ -1369,6 +1370,28 @@ impl Shared {
         drop(retired);
         #[cfg(test)]
         test_hook::after_lets_go(id);
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        let open = state.open.take();
+        let seated = state.seated.take();
+        let spec = mem::replace(&mut self.spec, watch::Sender::new(None));
+        let gateways = mem::replace(&mut self.gateways, watch::Sender::new(0));
+        let mut first = None;
+        if let Some(open) = open {
+            catching(&mut first, move || open.drop_contained());
+        }
+        if let Some(seated) = seated {
+            catching(&mut first, move || seated.drop_contained());
+        }
+        catching(&mut first, move || drop(spec));
+        catching(&mut first, move || drop(gateways));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
     }
 }
 

@@ -106,26 +106,12 @@ use pair::*;
 use slab::*;
 
 const ROOT_SHARDS: u32 = 64;
-const ROOT_NONEMPTY_STRIPES: usize = 8;
-const _: () = assert!(
-    ROOT_SHARDS.is_power_of_two()
-        && ROOT_NONEMPTY_STRIPES.is_power_of_two()
-        && (ROOT_SHARDS as usize) <= ROOT_NONEMPTY_STRIPES * u64::BITS as usize
-);
+const _: () = assert!(ROOT_SHARDS.is_power_of_two() && ROOT_SHARDS <= u64::BITS);
 const ROOT: u32 = 0;
 
 #[inline]
 const fn is_root(run_id: u32) -> bool {
     run_id < ROOT_SHARDS
-}
-
-#[inline]
-const fn root_stripe(run_id: u32) -> (usize, u64) {
-    let id = run_id as usize;
-    (
-        id & (ROOT_NONEMPTY_STRIPES - 1),
-        1u64 << (id >> ROOT_NONEMPTY_STRIPES.trailing_zeros()),
-    )
 }
 /// "No table" / "no array": word 0 of the arena is never handed out.
 const NONE: u32 = 0;
@@ -221,8 +207,8 @@ pub struct ChainIndex {
     worker_counters: Box<[CachePadded<WorkerCounters>]>,
     max_workers: usize,
     worker_to_id: DashMap<Arc<str>, u32, FxBuildHasher>,
-    /// Striped occupancy bitsets for root shards, updated only on empty/non-empty transitions.
-    root_nonempty: [CachePadded<AtomicU64>; ROOT_NONEMPTY_STRIPES],
+    /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
+    root_nonempty: CachePadded<AtomicU64>,
     registry: Mutex<WorkerRegistry>,
     ids_reused: AtomicU64,
     engine_conflicts: AtomicUsize,
@@ -414,7 +400,7 @@ impl ChainIndex {
                 .collect(),
             max_workers,
             worker_to_id: DashMap::with_hasher(FxBuildHasher),
-            root_nonempty: std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
+            root_nonempty: CachePadded::new(AtomicU64::new(0)),
             registry: Mutex::new(WorkerRegistry::default()),
             ids_reused: AtomicU64::new(0),
             engine_conflicts: AtomicUsize::new(0),
@@ -501,12 +487,9 @@ impl ChainIndex {
         self.ids_reused.load(Ordering::Acquire)
     }
 
-    /// Whether every root shard's occupancy stripe reads empty; scans stripes independently
-    /// without a cross-stripe snapshot.
+    /// Whether no worker holds any block: every root shard has an empty child table.
     pub fn is_empty(&self) -> bool {
-        self.root_nonempty
-            .iter()
-            .all(|stripe| stripe.load(Ordering::Acquire) == 0)
+        self.root_nonempty.load(Ordering::Acquire) == 0
     }
 
     #[inline]
@@ -723,10 +706,6 @@ impl ChainIndex {
             {
                 return Err(AtCap);
             }
-            let root_slot = is_root(run_id).then(|| {
-                let (stripe, bit) = root_stripe(run_id);
-                (&self.root_nonempty[stripe], bit)
-            });
             run.begin_update();
             writer.wait_inflight();
             let table = run.children.load(Ordering::Relaxed);
@@ -740,8 +719,9 @@ impl ChainIndex {
                 };
                 self.arena.table_put(fresh, key, child, generation);
                 run.children.store(fresh, Ordering::Relaxed);
-                if let Some((stripe, bit)) = root_slot {
-                    stripe.fetch_or(bit, Ordering::Release);
+                if is_root(run_id) {
+                    self.root_nonempty
+                        .fetch_or(1u64 << run_id, Ordering::Release);
                 }
                 run.end_update();
                 return Ok(None);
@@ -777,16 +757,13 @@ impl ChainIndex {
         );
         let live = self.arena.table_take(table, key, child);
         if live == 0 {
-            let root_slot = is_root(run_id).then(|| {
-                let (stripe, bit) = root_stripe(run_id);
-                (&self.root_nonempty[stripe], bit)
-            });
             run.begin_update();
             writer.wait_inflight();
             if self.arena.word(table + 1).load(Ordering::Relaxed) == 0 {
                 run.children.store(NONE, Ordering::Relaxed);
-                if let Some((stripe, bit)) = root_slot {
-                    stripe.fetch_and(!bit, Ordering::Release);
+                if is_root(run_id) {
+                    self.root_nonempty
+                        .fetch_and(!(1u64 << run_id), Ordering::Release);
                 }
                 run.end_update();
                 self.arena.free_table(table);

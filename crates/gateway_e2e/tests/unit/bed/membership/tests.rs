@@ -1208,3 +1208,168 @@ async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
         ]
     );
 }
+
+#[tokio::test]
+async fn join_and_kill_support_encode_workers() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = "grpc:7021";
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /admin/received/") {
+            return ok(&json!({ "records": [], "next": 0 }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "worker": listener, "requests": 0, "encodes": 3 }] })
+                .to_string(),
+        )
+    });
+    let admin_port = port_of(&admin_addr);
+    let url = format!("grpc://{HOST}:7021");
+    let url_copy = url.clone();
+    let posted = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let posted_copy = Arc::clone(&posted);
+    let (gateway_addr, _) = mock_server(move |first, body| {
+        if first.starts_with("POST /workers ") {
+            posted_copy
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap());
+            return ok(&json!({ "status": "accepted" }).to_string());
+        }
+        if first.starts_with("GET /readiness ") {
+            return ok(&json!({ "status": "ready" }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "id": "wid-e2", "url": url_copy, "is_healthy": true }] })
+                .to_string(),
+        )
+    });
+
+    let mut bed = bed_of(&[]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = stand_in(root.path(), "mock", "exec sleep 60");
+    bed.later = vec![WorkerPlace {
+        spec: serde_yaml::from_str("{ name: e2, wire: grpc, role: encode, joins: later }").unwrap(),
+        ports: (7021, admin_port),
+        bootstrap_port: Some(8997),
+    }];
+
+    bed.join_worker("e2").await.unwrap();
+    {
+        let bodies = posted.lock().unwrap();
+        assert_eq!(
+            *bodies,
+            vec![json!({
+                "url": url,
+                "worker_type": "encode",
+                "bootstrap_port": 8997,
+            })]
+        );
+    }
+
+    bed.kill_worker("e2").await.unwrap();
+    let client = http::client().unwrap();
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    assert!(!bed.workers[0].alive);
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn restart_epd_prefill_allows_failed_encode_handoff_receipt_and_rejects_gaps() {
+    use crate::cell::Wire;
+    let root = tempfile::tempdir().unwrap();
+    let worker_addr = serving(|_| json!({}));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("grpc:{worker_port}");
+    let phase = Arc::new(AtomicUsize::new(0));
+    let admin_phase = Arc::clone(&phase);
+    let (admin_addr, _) = mock_server(move |first, _| {
+        let p = admin_phase.load(Ordering::SeqCst);
+        if first.starts_with("GET /admin/received/") {
+            return match p {
+                0 => ok(&receipts_page(3)),
+                1 => ok(&receipts_page(2)),
+                2 => ok(&json!({
+                    "records": [
+                        { "seq": 2, "arrived_unix_ns": 200, "role": "prefill", "request_id": "r2", "x_request_id": null },
+                        { "seq": 3, "arrived_unix_ns": 300, "role": "prefill", "request_id": "r3", "x_request_id": null },
+                        { "seq": 4, "arrived_unix_ns": 400, "role": "prefill", "request_id": "r4", "x_request_id": null }
+                    ],
+                    "next": 4
+                })
+                .to_string()),
+                _ => ok(&receipts_page(1)),
+            };
+        }
+        let reqs = match p {
+            0 => 2,
+            1 => 1,
+            _ => 2,
+        };
+        ok(
+            &json!({ "workers": [{ "worker": listener, "requests": reqs, "encodes": 0 }] })
+                .to_string(),
+        )
+    });
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("grpc://{HOST}:{worker_port}");
+    let listed_url = worker_url.clone();
+    let (gateway_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /readiness ") {
+            return ok(&json!({ "status": "ready" }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "id": "wid-p1", "url": listed_url, "is_healthy": true }] })
+                .to_string(),
+        )
+    });
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+
+    let mut bed = bed_of(&[("e1", "grpc://127.0.0.1:7001"), ("p1", &worker_url)]);
+    bed.workers[0].place.spec.wire = Some(Some(Wire::Grpc));
+    bed.workers[0].place.spec.role = Some(Some(Role::Encode));
+    bed.workers[1].place.spec.wire = Some(Some(Wire::Grpc));
+    bed.workers[1].place.spec.role = Some(Some(Role::Prefill));
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "p1", &admin_addr, &format!("grpc:{worker_port}"));
+    bed.workers[1].place.ports = (worker_port, admin_port);
+    bed.spawn(
+        "worker-p1".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    // First restart: 2 succeeded + 1 failed encode handoff (3 contiguous receipts).
+    bed.restart_worker("p1").await.unwrap();
+    assert_eq!(bed.workers[1].prior_received, 2);
+    assert_eq!(bed.workers[1].prior_receipts.len(), 3);
+
+    // Second restart: per-process sequences start at 1 again (1 succeeded + 1 failed handoff).
+    phase.store(1, Ordering::SeqCst);
+    bed.restart_worker("p1").await.unwrap();
+    assert_eq!(bed.workers[1].prior_received, 3);
+    assert_eq!(bed.workers[1].prior_receipts.len(), 5);
+
+    // Gap in per-process sequences (seq starts at 2) must refuse without stopping worker.
+    phase.store(2, Ordering::SeqCst);
+    let gap = format!("{:#}", bed.restart_worker("p1").await.unwrap_err());
+    assert!(gap.contains("receipt sequence"), "{gap}");
+    bed.all_alive()
+        .expect("worker stays running after gap refusal");
+
+    // Fewer receipts than completed requests must refuse without stopping worker.
+    phase.store(3, Ordering::SeqCst);
+    let short = format!("{:#}", bed.restart_worker("p1").await.unwrap_err());
+    assert!(
+        short.contains("received") && short.contains("receipt"),
+        "{short}"
+    );
+    bed.all_alive()
+        .expect("worker stays running after short refusal");
+
+    bed.stop().await;
+}
