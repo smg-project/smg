@@ -1,16 +1,5 @@
-//! Backend client: the polymorphism point over a worker's transport.
-//!
-//! A worker's backend is reached either via gRPC (the [`GrpcClient`] multiplexer
-//! over SGLang/vLLM/TRT-LLM/MLX/TokenSpeed) or via a direct ZMQ connection to a
-//! same-host engine — vLLM EngineCore or TokenSpeed ([`ZmqEngineClient`]).
-//! `BackendClient` keeps those
-//! first-class siblings — `GrpcClient` stays pure gRPC — while the execution
-//! pipeline (which works against `ProtoStream`/`ProtoGenerateRequest`) is
-//! shared unchanged.
-//!
-//! A worker's connection may be one a host made. The request path still
-//! sends through a `BackendClient`: the gateway puts the host's connection
-//! in front of one ([`Fronted`]).
+//! Backend client: the polymorphism point over a worker's transport, gRPC or a direct ZMQ
+//! connection.
 
 use std::{
     any::Any,
@@ -41,7 +30,7 @@ use smg_grpc_client::{
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadSource, ZmqLink,
+        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -77,26 +66,19 @@ use crate::{
     workflow::steps::classify::CLASSIFY_PROBE_TIMEOUT_SECS,
 };
 
-/// A backend connection: gRPC (any engine) or direct ZMQ (vLLM EngineCore,
-/// TokenSpeed or SGLang).
+/// A backend connection: gRPC (any engine) or direct ZMQ (vLLM EngineCore, TokenSpeed or SGLang).
 #[derive(Clone)]
 pub enum BackendClient {
     Grpc(GrpcClient),
     Zmq(ZmqEngineClient),
 }
 
-/// The native request builders of the ZMQ dialects for one request kind — the
-/// only thing that differs between the ZMQ build surfaces, so the dialect
-/// dispatch itself lives once in [`build_zmq_request`]/[`build_zmq_plain_request`].
 struct ZmqBuilders<V, T, S> {
     vllm: V,
     tokenspeed: T,
     sglang: S,
 }
 
-/// The SGLang counterpart of [`VllmMmBuilder`] without a client; the
-/// `_parts` builders take the multimodal inputs and constraints bundled as
-/// options.
 type SglangMmBuilder<B> = fn(
     String,
     &B,
@@ -105,12 +87,10 @@ type SglangMmBuilder<B> = fn(
     SglangGenerateRequestOptions,
 ) -> Result<sglang_proto::GenerateRequest, String>;
 
-/// The SGLang counterpart of [`VllmPlainBuilder`] without a client.
 type SglangPlainBuilder<B, T> =
     fn(String, &B, T, Vec<u32>) -> Result<sglang_proto::GenerateRequest, String>;
 
 impl BackendClient {
-    /// Runtime type backing this client.
     pub fn runtime_type(&self) -> RuntimeType {
         match self {
             Self::Grpc(client) => client.runtime_type(),
@@ -118,22 +98,13 @@ impl BackendClient {
         }
     }
 
-    /// True if this is a direct-ZMQ backend (the engine receives token ids only
-    /// and cannot match string stops itself).
+    /// The engine receives token ids only and cannot match string stops itself.
     pub fn is_zmq(&self) -> bool {
         matches!(self, Self::Zmq(_))
     }
 
-    /// How many data-parallel ranks, counted from 0, a request pinned on a
-    /// direct-ZMQ connection reaches: a pin below the count is placed, one at
-    /// or past it may be refused. TokenSpeed places rank `r` on its `r`-th
-    /// rank's engine, so every engine it connected counts (TRT-LLM takes no
-    /// pin). vLLM and SGLang place a pin on the engine whose ZMQ index it
-    /// names, so the ranks run from 0 to the first index no engine has: none
-    /// for a vLLM group launched at a non-zero data-parallel start rank. A
-    /// worker given no count (no `dp_size`) has the group its engines
-    /// declared. `None` on a gRPC backend, whose servicer checks a pin
-    /// against its own engines.
+    /// Ranks from 0 a pin reaches: vLLM and SGLang count up to the first ZMQ index no engine has.
+    /// `None` on a gRPC backend, whose servicer checks a pin against its own engines.
     pub fn pinnable_ranks(&self) -> Option<usize> {
         let Self::Zmq(client) = self else {
             return None;
@@ -151,10 +122,7 @@ impl BackendClient {
         })
     }
 
-    /// How many engines a direct-ZMQ connection connected, one per
-    /// data-parallel rank: the ranks a TokenSpeed engine places a
-    /// disaggregated request among, on the rank its bootstrap room's residue
-    /// modulo this count names (a rank pin yields to the room). `None` on a
+    /// How many engines a direct-ZMQ connection connected, one per data-parallel rank; `None` on a
     /// gRPC backend.
     pub fn connected_engines(&self) -> Option<usize> {
         match self {
@@ -163,11 +131,8 @@ impl BackendClient {
         }
     }
 
-    /// The bootstrap rendezvous the engine behind a direct-ZMQ connection
-    /// declared at its handshake (`host`, `port`): where a prefill or encode
-    /// engine's bootstrap server listens. `None` on a gRPC backend, whose
-    /// worker's registration carries the rendezvous, and on an engine that
-    /// declared none.
+    /// The bootstrap rendezvous the engine behind a direct-ZMQ connection declared at its handshake
+    /// (`host`, `port`): where a prefill or encode engine's bootstrap server listens.
     pub fn declared_bootstrap(&self) -> Option<(&str, u16)> {
         match self {
             Self::Grpc(_) => None,
@@ -175,15 +140,8 @@ impl BackendClient {
         }
     }
 
-    /// Finalize a built generate request for this backend's wire: resolve
-    /// string `stop`s the engine cannot match (token-only wires and SGLang's
-    /// `skip_tokenizer_init` workers) into `stop_token_ids`, folding in EOS
-    /// where the frontend owns stopping.
-    ///
-    /// Returns the router's residual obligation: the stop strings the engine
-    /// will never see, which response processing must trim from output text.
-    /// Empty when the engine matches stops server-side. This is the client's
-    /// own policy — callers need no transport knowledge.
+    /// Returns the stop strings the engine will never see, which response processing must trim from
+    /// output text; empty when the engine matches stops server-side.
     pub fn finalize_generate_request(
         &self,
         request: &mut ProtoGenerateRequest,
@@ -192,17 +150,8 @@ impl BackendClient {
         let token_only_wire = self.is_zmq();
         let router_stops = helpers::resolve_string_stops(request, tokenizer, token_only_wire);
         if let Self::Zmq(client) = self {
-            // EngineCore has no tokenizer, so stopping at EOS is this
-            // frontend's job; TokenSpeed's scheduler stops at EOS itself, and
-            // its requests are a different proto variant — the fold's own
-            // variant match is the single dispatch point.
-            //
-            // The primary id must also ride the request's `_eos_token_id`, not
-            // just the stop set, or an EOS finish surfaces as a matched_stop
-            // token id. That field is filled from the client's own EOS set, so
-            // hand it the tokenizer's ids for the deployments where the
-            // connect-time model-dir lookup found none (the adopted set is
-            // likewise only read by the vLLM translation).
+            // The primary EOS id must also ride the request's `_eos_token_id`, not just the stop
+            // set, or an EOS finish surfaces as a matched_stop token id.
             client.adopt_tokenizer_eos(tokenizer);
             fold_tokenizer_eos_backstop(request, tokenizer);
         }
@@ -241,8 +190,6 @@ impl BackendClient {
     ) -> Result<StreamBundle, Box<dyn std::error::Error + Send + Sync>> {
         match self {
             Self::Grpc(client) => client.get_tokenizer().await,
-            // EngineCore does not serve tokenizer artifacts over ZMQ; the
-            // tokenizer is configured at worker registration instead.
             Self::Zmq(_) => Err("ZMQ backend does not serve a tokenizer bundle".into()),
         }
     }
@@ -255,9 +202,8 @@ impl BackendClient {
             .await
     }
 
-    /// [`Self::generate`] under a request's cache-session headers. `count`
-    /// is made on the line that hands the request to its transport: a leg's
-    /// caller hands its count here and makes none itself.
+    /// `count` is made on the line that hands the request to its transport: a leg's caller hands
+    /// its count here and makes none itself.
     pub(crate) async fn generate_with_cache_session(
         &mut self,
         req: ProtoGenerateRequest,
@@ -269,19 +215,15 @@ impl BackendClient {
                 count.count();
                 client.generate(req).await
             }
-            // The ZMQ submit future is boxed so that its state (the per-dialect
-            // encode dispatch, the trace headers, the sub-stream set-up) does not
-            // size this future, and with it every request's: an async block's
-            // state holds the largest of its awaited branches inline, and the gRPC
-            // backends, which never take this arm, were paying one jemalloc size
-            // class (10,240 -> 12,288 B per request) for the ZMQ arm's growth.
+            // The ZMQ submit future is boxed so that its state does not size this future, and with
+            // it every request's, gRPC included.
             Self::Zmq(client) => Ok(ProtoStream::Zmq(
                 Box::pin(zmq_client::generate(client, req, session_headers, count)).await?,
             )),
         }
     }
 
-    /// `count` is made as `generate_with_cache_session` makes it.
+    /// Sends an embed request, making `count` at the send; a ZMQ backend answers unimplemented.
     pub async fn embed(
         &self,
         req: ProtoEmbedRequest,
@@ -310,9 +252,6 @@ impl BackendClient {
             Self::Grpc(client) => {
                 client.build_chat_request(request_id, body, processed_text, token_ids, options)
             }
-            // A ZMQ backend speaks vLLM EngineCore or TokenSpeed directly; build
-            // the native request for its dialect, mirroring the gRPC per-engine
-            // dispatch in `GrpcClient::build_chat_request`.
             Self::Zmq(client) => build_zmq_request(
                 client.dialect(),
                 request_id,
@@ -341,8 +280,6 @@ impl BackendClient {
             Self::Grpc(client) => {
                 client.build_messages_request(request_id, body, processed_text, token_ids, options)
             }
-            // Mirrors the gRPC per-engine dispatch: build the request natively for
-            // the ZMQ backend's dialect (vLLM EngineCore or TokenSpeed).
             Self::Zmq(client) => build_zmq_request(
                 client.dialect(),
                 request_id,
@@ -412,9 +349,6 @@ impl BackendClient {
     }
 }
 
-/// The worker runtime's view of the client. A call the runtime alone makes
-/// has its one body here: the client has no inherent method of its name, so
-/// the call cannot resolve to itself.
 #[async_trait]
 impl EngineConnection for BackendClient {
     fn routable_zmq_ranks(&self) -> Option<usize> {
@@ -422,9 +356,6 @@ impl EngineConnection for BackendClient {
             .filter(|n| *n > 1 && self.pinnable_ranks() == Some(*n))
     }
 
-    /// Whether the backend answers the admin RPCs (cache flush, profiling):
-    /// a gRPC servicer does, a ZMQ engine when its wire carries control calls
-    /// (an SGLang scheduler, or a TokenSpeed one that declares them).
     fn carries_admin_calls(&self) -> bool {
         match self {
             Self::Grpc(_) => true,
@@ -432,8 +363,7 @@ impl EngineConnection for BackendClient {
         }
     }
 
-    /// Local liveness. gRPC has no cheap local flag (it uses a health RPC), so
-    /// this reports `true` for gRPC; ZMQ reflects its connection liveness.
+    /// gRPC has no cheap local flag (it uses a health RPC), so this reports `true` for gRPC.
     fn is_alive(&self) -> bool {
         match self {
             Self::Grpc(_) => true,
@@ -452,7 +382,10 @@ impl EngineConnection for BackendClient {
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         match self {
             Self::Grpc(client) => client.get_loads().await,
-            Self::Zmq(client) => Ok(client.get_loads_by_rank()),
+            Self::Zmq(client) => {
+                super::zmq_loads::ensure_alive(client)?;
+                Ok(client.get_loads_by_rank())
+            }
         }
     }
 
@@ -462,7 +395,6 @@ impl EngineConnection for BackendClient {
                 let answer = client.flush_cache(timeout_s).await?;
                 (answer.success, answer.message)
             }
-            // The reply wait is the servicers' rule, read from the adapter.
             Self::Zmq(client) => {
                 client
                     .flush_cache_control(timeout_s, flush_reply_wait(timeout_s))
@@ -527,23 +459,25 @@ impl EngineConnection for BackendClient {
         }
     }
 
-    /// The worker's load records alone, no events; `Unimplemented` over ZMQ
-    /// (the engine pushes its scheduler stats on that wire already).
-    async fn subscribe_load_records(
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records_for(None).await
+    }
+
+    async fn subscribe_load_records_for(
         &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.subscribe_load_records().await,
-            Self::Zmq(_) => Err(tonic::Status::unimplemented(
-                "SubscribeKvEvents not supported over ZMQ",
-            )),
+            Self::Grpc(client) => client
+                .subscribe_load_records()
+                .await
+                .map(|stream| Box::pin(stream) as LoadRecordStream),
+            Self::Zmq(client) => super::zmq_loads::records(client, dp_rank),
         }
     }
 }
 
-/// Makes the gateway's client for a worker. The gateway uses it when the
-/// host supplies no connector. A host's connector can delegate to it for
-/// workers that use the gateway's client.
+/// Makes the gateway's client for a worker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackendConnector;
 
@@ -562,10 +496,8 @@ impl ConnectorDefault for BackendConnector {
     }
 }
 
-/// The worker builder as the gateway names it: a worker it builds connects
-/// through the gateway's client unless the builder is handed another
-/// connector. The builder is the worker crate's; this name for it is the
-/// gateway's.
+/// The worker builder as the gateway names it: a worker it builds connects through the gateway's
+/// client unless the builder is handed another connector.
 pub type BasicWorkerBuilder = builder::BasicWorkerBuilder<BackendConnector>;
 
 #[async_trait]
@@ -614,8 +546,6 @@ impl EngineConnector for BackendConnector {
         Ok(Arc::new(client))
     }
 
-    /// The client crate's own dial: the channel every runtime's client
-    /// connects through, so the dial answers as a connect would.
     async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
         connect_channel_with_timeout(base_url, timeout)
             .await
@@ -624,10 +554,6 @@ impl EngineConnector for BackendConnector {
     }
 }
 
-/// Refuse a connection whose engines the rank workers it serves cannot all
-/// pin: a vLLM or SGLang group whose ZMQ indices do not run from 0 (see
-/// [`BackendClient::pinnable_ranks`]), where a request pinned to a rank past
-/// the gap would be refused at dispatch.
 fn check_every_rank_is_pinnable(client: &BackendClient) -> Result<(), String> {
     let (Some(pinnable), Some(connected)) = (client.pinnable_ranks(), client.connected_engines())
     else {
@@ -644,10 +570,6 @@ fn check_every_rank_is_pinnable(client: &BackendClient) -> Result<(), String> {
     Ok(())
 }
 
-/// Connect the gateway's client to the gRPC server of an engine of
-/// `runtime` at `base_url`, sending the worker's key of `dial` on every
-/// call: the stock connector's connect, and the one that makes a front's
-/// back.
 async fn connect_stock_grpc(
     base_url: &str,
     runtime: RuntimeType,
@@ -679,12 +601,7 @@ pub struct Fronted {
 
 /// The gateway's client behind a front.
 enum Back {
-    /// The host handed it over.
     Handed(Arc<BackendClient>),
-    /// The gateway makes it at the first request, for the address, the
-    /// runtime and the worker's key the host's connect was asked. The cell
-    /// holds the client, or `None` for an engine that does not speak the
-    /// gateway's wire.
     Made {
         base_url: String,
         runtime: RuntimeType,
@@ -695,9 +612,8 @@ enum Back {
 }
 
 impl Fronted {
-    /// `front`, the host's connection, in front of `back`, the gateway's
-    /// client for the same engine. One level: a `back` that is not the
-    /// gateway's client is refused here, at the connect.
+    /// A front holding `front`, the host's connection, over `back`, the gateway's client for the
+    /// same engine; an error when `back` is not the gateway's client.
     pub fn over(
         front: Arc<dyn EngineConnection>,
         back: Arc<dyn EngineConnection>,
@@ -709,9 +625,6 @@ impl Fronted {
         Ok(Arc::new(Self { front, back }))
     }
 
-    /// The gateway's own front around `front`, the connection a host made
-    /// for the engine of `runtime` at `base_url` with `dial`. Its back is
-    /// made at the first request, with the same dial.
     fn around(
         front: Arc<dyn EngineConnection>,
         base_url: &str,
@@ -801,25 +714,13 @@ const ASK_BOUND: Duration = Duration::from_secs(CLASSIFY_PROBE_TIMEOUT_SECS);
 /// What the back's one health ask says of an engine.
 #[derive(Debug, PartialEq, Eq)]
 enum Asked {
-    /// It speaks the wire: it answered, with a verdict or an error of its
-    /// own, or its handler still ran at the bound. Its health from here on
-    /// is the breaker's to read.
     Speaks,
-    /// It does not speak the wire: `Unimplemented`.
     NoWire,
-    /// No answer of the engine's, with the reason: the status is the
-    /// channel's own, as the request path classes it
-    /// ([`TonicStatusExt::is_no_answer`]).
     Lost(String),
 }
 
-/// Read `ask`, one health call on a front's back, under [`ASK_BOUND`].
-///
-/// The ask has one verdict to tell, `Unimplemented`, and a server answers
-/// that at once, from its router, with no handler run. A health call can
-/// be a deep probe that a healthy engine takes longer over than the bound.
-/// So an ask still pending at the bound shows the method exists: it reads
-/// as an engine that speaks the wire, and the call is dropped there.
+/// A server answers `Unimplemented` at once, from its router; a health call can be a deep probe, so
+/// an ask still pending at the bound reads as an engine that speaks the wire.
 async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked {
     match tokio::time::timeout(ASK_BOUND, ask).await {
         Ok(Err(status)) if status.is_no_answer() => {
@@ -831,8 +732,7 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
     }
 }
 
-// Every call of the worker runtime goes to the front, the two provided
-// ones too: a front's own answer always stands.
+// Forward the worker runtime's calls to the host, including provided methods.
 #[async_trait]
 impl EngineConnection for Fronted {
     fn carries_admin_calls(&self) -> bool {
@@ -886,26 +786,23 @@ impl EngineConnection for Fronted {
         self.front.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records().await
+    }
+
+    async fn subscribe_load_records_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.front.subscribe_load_records_for(dp_rank).await
     }
 }
 
-/// The gateway's wrap of a host's connector. Each gRPC connection the host
-/// makes is put behind a front ([`Fronted`]), unless it is the gateway's
-/// client or a front already. A ZMQ connection, a dial and the ask for an
-/// HTTP worker's load source pass through. The host's connector is asked
-/// as before, and changes nothing.
-///
-/// Each call of the connector is forwarded by hand: a call the trait gains
-/// with a default body reads that default here until it is forwarded.
+/// Each call of the connector is forwarded by hand: a call the trait gains with a default body
+/// reads that default here until it is forwarded.
 #[derive(Debug)]
 pub(crate) struct Fronting(Arc<dyn EngineConnector>);
 
-/// `made`, a connection a host's connector made, behind a front of the
-/// gateway's, unless it is the gateway's client or a front already.
 fn fronted(
     made: Arc<dyn EngineConnection>,
     base_url: &str,
@@ -920,7 +817,6 @@ fn fronted(
 }
 
 impl Fronting {
-    /// `host` wrapped, once, where the gateway's context takes it.
     pub(crate) fn around(host: Arc<dyn EngineConnector>) -> Arc<dyn EngineConnector> {
         Arc::new(Self(host))
     }
@@ -955,6 +851,10 @@ impl EngineConnector for Fronting {
         self.0.dial_grpc(base_url, timeout).await
     }
 
+    fn supports_tls(&self) -> bool {
+        self.0.supports_tls()
+    }
+
     async fn http_load_source(
         &self,
         base_url: &str,
@@ -964,21 +864,13 @@ impl EngineConnector for Fronting {
     }
 }
 
-/// What stands behind a worker's engine connection for the request path.
 enum Behind {
-    /// The gateway's client: the connection itself, the same allocation,
-    /// or the back of a front.
     Client(Arc<BackendClient>),
-    /// A front whose back is not made yet.
     Unmade(Arc<Fronted>),
-    /// Neither: a connection a host made with no front, or a front over an
-    /// engine that does not speak the gateway's wire.
     NotTheGateways,
 }
 
-/// Read what stands behind `connection`. The type is read ahead of the
-/// downcast, which consumes its handle: the gateway's own connection
-/// clones nothing here.
+/// The type is read ahead of the downcast, which consumes its handle.
 fn behind(connection: Arc<dyn EngineConnection>) -> Behind {
     let any: &dyn Any = connection.as_ref();
     if any.is::<BackendClient>() {
@@ -995,9 +887,6 @@ fn behind(connection: Arc<dyn EngineConnection>) -> Behind {
     }
 }
 
-/// The error for a worker the request path has no client of the gateway's
-/// for: its connection is a host's with no front, or its engine does not
-/// speak the gateway's wire.
 #[cold]
 fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
     WorkerError::ConnectionFailed {
@@ -1006,9 +895,6 @@ fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
     }
 }
 
-/// Make the back of `fronted`, the front around the connection a host made
-/// for `worker`. Boxed: the caller's future holds a pointer where it would
-/// hold the connect's whole state, and one call a front runs it.
 async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<BackendClient>> {
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
@@ -1020,15 +906,8 @@ async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<Backen
     }
 }
 
-/// The gateway's client for `worker`; `None` for an HTTP worker. A
-/// connected worker answers from its slot
-/// ([`Worker::engine_connection_if_initialized`]): the allocation its
-/// connect handed out, read without the boxed future of the trait's async
-/// call. The first use, and a worker still connecting, go through
-/// [`Worker::engine_connection`].
-///
-/// Behind a front the client is the front's back, made here by the first
-/// call that finds none ([`Fronted`]).
+/// The gateway's client for `worker`, connecting it if needed; `None` for an HTTP worker, an error
+/// when the connect fails or the connection is not the gateway's.
 pub async fn get_backend_client(worker: &dyn Worker) -> WorkerResult<Option<Arc<BackendClient>>> {
     let connection = match worker.engine_connection_if_initialized() {
         Some(connection) => connection,
@@ -1044,10 +923,8 @@ pub async fn get_backend_client(worker: &dyn Worker) -> WorkerResult<Option<Arc<
     }
 }
 
-/// [`get_backend_client`] without the connect
-/// ([`Worker::engine_connection_if_initialized`]): `None` for a worker
-/// still connecting, for an HTTP worker, and behind a front until its back
-/// is made.
+/// [`get_backend_client`] without connecting: `None` for a worker not yet connected, an HTTP
+/// worker, or a front whose back is not made yet.
 pub fn backend_client_if_initialized(
     worker: &dyn Worker,
 ) -> WorkerResult<Option<Arc<BackendClient>>> {
@@ -1058,9 +935,6 @@ pub fn backend_client_if_initialized(
     }
 }
 
-/// [`backend_client_if_initialized`] for a reader with no error path: a
-/// worker the gateway has no client for is said at error level, and the
-/// reader goes on as it does before a connect.
 pub(crate) fn connected_backend_client(worker: &dyn Worker) -> Option<Arc<BackendClient>> {
     match behind(worker.engine_connection_if_initialized()?) {
         Behind::Client(client) => Some(client),
@@ -1073,23 +947,13 @@ pub(crate) fn connected_backend_client(worker: &dyn Worker) -> Option<Arc<Backen
     }
 }
 
-// The encode-worker wires of a rendezvous handoff (the EPD encode stage's
-// dispatch): the encoder RPC of a gRPC encode worker and the encode frame of
-// a TokenSpeed encode server on the direct ZMQ lane. Behind them, the encoder
-// RPCs of a prepared-input handoff.
-
-/// Hand an encode request to a TokenSpeed encode server over its worker's
-/// ZMQ connection. Nothing answers it: the server ships the embedding to the
-/// prefill side over the transfer engine, as the gRPC encoder acks after its
-/// send.
+/// Nothing answers it: the server ships the embedding to the prefill side over the transfer engine.
 pub(crate) async fn send_tokenspeed_encode_frame(
     worker: &dyn Worker,
     rendezvous: &EncodeRendezvous,
     request: tokenspeed_encoder::EncodeRequest,
     mut count: CountAtSend,
 ) -> Result<(), String> {
-    // A failure's text is the dispatch's error line: it names the worker by
-    // its masked address.
     let shown = worker.redacted_url();
     let client = get_backend_client(worker)
         .await
@@ -1115,7 +979,6 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     request: tokenspeed_encoder::EncodeRequest,
     count: CountAtSend,
 ) -> Result<(), String> {
-    // Format the masked dial address only on failure.
     let shown = || Endpoint::redacted_url(endpoint);
     count.count();
     let client = TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
@@ -1134,13 +997,6 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     Ok(())
 }
 
-/// Why an EPD encode dispatch failed.
-///
-/// `Status` preserves the gRPC error returned by an encoder worker (code,
-/// message, and metadata trailers such as `smg-media-fault` / `smg-media-code`)
-/// so the gateway can surface client and media errors accurately instead of
-/// collapsing them into a generic 502. `Transport` covers connection, protocol,
-/// and rendezvous-dispatch failures without a worker gRPC status.
 #[derive(Clone, Debug)]
 pub(crate) enum EncodeDispatchFailure {
     Status(Box<tonic::Status>),
@@ -1156,11 +1012,6 @@ impl std::fmt::Display for EncodeDispatchFailure {
     }
 }
 
-/// Hand one encode request of a prepared request to an SGLang gRPC encode
-/// worker over its worker's own connection, under `timeout`. A worker
-/// without a connection, or on another wire, fails the send before the
-/// request leaves; a request the worker refuses preserves its `tonic::Status`
-/// (including media trailers) for the gateway to classify.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
@@ -1185,9 +1036,6 @@ pub(crate) async fn send_sglang_encode_rpc(
         .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)))
 }
 
-/// Build a multimodal-carrying request (chat, messages) for a ZMQ backend: one
-/// dispatch over the closed [`ZmqDialect`], converting the assembled multimodal
-/// data to the dialect's proto and finishing through its SHM-cleanup wrapper.
 fn build_zmq_request<B>(
     dialect: ZmqDialect,
     request_id: String,
@@ -1205,7 +1053,6 @@ fn build_zmq_request<B>(
     match dialect {
         ZmqDialect::Vllm => {
             let vllm_mm = zmq_vllm_mm(options.multimodal_inputs)?;
-            // The ZMQ wire carries one modality batch (see `zmq_vllm_mm`).
             let mut request = finish_vllm_request(vllm_mm.map(|mm| (mm, Vec::new())), |mm| {
                 vllm(
                     request_id,
@@ -1241,14 +1088,8 @@ fn build_zmq_request<B>(
                 )
             })
         }
-        // SGLang tensors ride inline (no SHM handles to release on failure).
-        // A grammar led with the thought for the first token needs no
-        // reasoning phase in front of it: the engine's grammar manager wraps
-        // its reasoner around a request's grammar only when the request asks
-        // for reasoning, and the gateway's own link cannot tell whether the
-        // engine runs one, so the request does not ask where the tag has the
-        // thought already. The engine's own reasoning-token count follows the
-        // flag; the gateway's parser fills in the count where it runs.
+        // The engine wraps its reasoner around a request's grammar only when the request asks for
+        // reasoning, so the request does not ask where the tag has the thought already.
         ZmqDialect::Sglang => {
             let sglang_mm = zmq_sglang_mm(options.multimodal_inputs)?;
             let (sglang_mm, extras) =
@@ -1272,17 +1113,10 @@ fn build_zmq_request<B>(
     }
 }
 
-/// The direct ZMQ lane builds no request for a TensorRT-LLM engine: that
-/// engine is reached through its gRPC servicer (the Rust servicer speaks the
-/// engine's wire on its node), and the gateway's own link to the wire serves
-/// the other dialects only.
 pub(crate) const DIRECT_LANE_NOT_FOR_TRTLLM: &str =
     "a TensorRT-LLM engine is served through its gRPC \
                                           servicer, not the gateway's direct ZMQ lane";
 
-/// Build a request kind with no multimodal or tool inputs (completion, plain
-/// generate) for a ZMQ backend. `text` is the builders' shared text parameter
-/// (`String` for completion, `Option<String>` for plain generate).
 fn build_zmq_plain_request<B, T>(
     dialect: ZmqDialect,
     request_id: String,
@@ -1314,9 +1148,6 @@ fn build_zmq_plain_request<B, T>(
     }
 }
 
-/// Convert assembled multimodal data for a vLLM ZMQ backend. A backend/variant
-/// mismatch is a gateway bug (the assembly stage should produce the backend's
-/// own variant), surfaced as a build error rather than a panic.
 fn zmq_vllm_mm(
     inputs: Option<MultimodalData>,
 ) -> Result<Option<vllm_proto::MultimodalInputs>, String> {
@@ -1338,8 +1169,6 @@ fn zmq_vllm_mm(
         .transpose()
 }
 
-/// Convert assembled multimodal data for a TokenSpeed ZMQ backend. See
-/// [`zmq_vllm_mm`] for the mismatch semantics.
 fn zmq_tokenspeed_mm(
     inputs: Option<MultimodalData>,
 ) -> Result<Option<tokenspeed_proto::MultimodalInputs>, String> {
@@ -1353,8 +1182,6 @@ fn zmq_tokenspeed_mm(
         .transpose()
 }
 
-/// Convert assembled multimodal data for an SGLang ZMQ backend. See
-/// [`zmq_vllm_mm`] for the mismatch semantics.
 fn zmq_sglang_mm(
     inputs: Option<MultimodalData>,
 ) -> Result<
@@ -1372,8 +1199,6 @@ fn zmq_sglang_mm(
         .transpose()
 }
 
-/// Name the variant of a mismatched `MultimodalData` without dumping its tensor
-/// payloads into the error string.
 fn mm_variant_mismatch(expected: &str, got: &MultimodalData) -> String {
     let got = match got {
         MultimodalData::Sglang(_) => "SGLang",
@@ -1399,9 +1224,6 @@ mod tests {
     use super::*;
     use crate::routers::grpc::test_engine::{mock_engine, mock_engine_asking};
 
-    /// A connected worker's client is read from its slot: the acquisition
-    /// after the connect, and the two readers that never connect, hand out
-    /// the allocation the connect made.
     #[tokio::test]
     async fn a_connected_workers_client_is_the_slots_own_allocation() {
         let (url, engine) = mock_engine("m").await;
@@ -1419,14 +1241,11 @@ mod tests {
         assert!(Arc::ptr_eq(&connected, &peeked));
         let read = connected_backend_client(&worker).expect("connected");
         assert!(Arc::ptr_eq(&connected, &read));
-        // No front stands in a stock build: the slot holds the client.
         let slot = worker.engine_connection_if_initialized();
         assert!(slot.is_some_and(|slot| slot.downcast_arc::<Fronted>().is_none()));
         engine.abort();
     }
 
-    /// The handle's health read is the engine's verdict, not the arrival of
-    /// a reply: an engine that answers unhealthy reads `false`.
     #[tokio::test]
     async fn an_engine_that_answers_unhealthy_reads_unhealthy_through_the_handle() {
         let (url, engine) = mock_engine("m").await;
@@ -1449,8 +1268,6 @@ mod tests {
         engine.abort();
     }
 
-    /// A worker the gateway builds without naming a connector carries the
-    /// gateway's own: the default of the builder as the gateway names it.
     #[tokio::test]
     async fn a_worker_the_gateway_builds_carries_the_gateways_connector() {
         let worker = BasicWorkerBuilder::new("grpc://engine:50051")
@@ -1462,10 +1279,6 @@ mod tests {
         assert_eq!(format!("{connector:?}"), "BackendConnector");
     }
 
-    /// A connection a host made that stands with no front is an error that
-    /// says so on both readers, never the `None` of a worker without a
-    /// connection. A reader with no error path reads the worker as not
-    /// connected.
     #[tokio::test]
     async fn a_connection_the_gateway_did_not_make_is_an_error_that_says_so() {
         let worker = BasicWorkerBuilder::new("grpc://engine:50051")
@@ -1487,9 +1300,6 @@ mod tests {
         assert!(connected_backend_client(&worker).is_none());
     }
 
-    /// A worker the gateway builds sends its API key on every call of its
-    /// connection, the request path's client included: an engine that asks
-    /// for the key answers it, and refuses the same worker without it.
     #[tokio::test]
     async fn a_worker_the_gateway_builds_sends_its_api_key_on_every_call() {
         const KEY: &str = "made-up-key";
@@ -1549,8 +1359,6 @@ mod tests {
         }
     }
 
-    /// The gateway's wrap hands a worker's key to the host's connector, and
-    /// the client it makes behind the host's connection sends it too.
     #[tokio::test]
     async fn the_wrap_hands_the_workers_key_to_the_host_and_to_its_own_client() {
         const KEY: &str = "made-up-key";
@@ -1572,8 +1380,6 @@ mod tests {
         engine.abort();
     }
 
-    /// A host's connector that makes a connection of its own for each gRPC
-    /// address, as a host that answers on its own service does.
     #[derive(Debug)]
     struct Hosts;
 
@@ -1596,14 +1402,10 @@ mod tests {
         }
     }
 
-    /// A gRPC worker at `url` whose connections `Hosts` makes, through the
-    /// gateway's wrap of it.
     fn hosted(url: &str, runtime: RuntimeType) -> impl Worker {
         hosted_by(Arc::new(Hosts), url, runtime)
     }
 
-    /// A gRPC worker at `url` whose connections `host` makes, through the
-    /// gateway's wrap of it.
     fn hosted_by(host: Arc<dyn EngineConnector>, url: &str, runtime: RuntimeType) -> impl Worker {
         BasicWorkerBuilder::new(url)
             .connection_mode(ConnectionMode::Grpc)
@@ -1613,11 +1415,6 @@ mod tests {
             .build()
     }
 
-    /// The gateway fronts a connection a host made and sends through a
-    /// client of its own behind it: made by the first request, the same
-    /// allocation after, and the engine answers through it. The two readers
-    /// that do not connect read `None` until then. The worker's connection
-    /// is the front, and the host's own is read back from it.
     #[tokio::test]
     async fn a_worker_on_a_hosts_connection_is_reached_through_the_gateways_client() {
         let (url, engine) = mock_engine("m").await;
@@ -1668,9 +1465,6 @@ mod tests {
         assert!(connected_backend_client(&worker).is_none());
     }
 
-    /// Where nothing answers at the engine's address the first request
-    /// fails as a connect does, nothing is remembered, and the next request
-    /// tries again.
     #[tokio::test]
     async fn an_unreachable_engine_behind_a_front_fails_the_request_and_is_tried_again() {
         let worker = hosted("grpc://127.0.0.1:1", RuntimeType::TokenSpeed);
@@ -1685,11 +1479,6 @@ mod tests {
         }
     }
 
-    /// The first requests that queue behind a connect that fails take its
-    /// failure: one connect between them, where each queued request dialed
-    /// again and waited out a connect of its own. The next request connects
-    /// anew. The listener holds each connection unanswered a while, then
-    /// closes it, so the back's health ask is ended by the channel.
     #[tokio::test]
     async fn the_requests_queued_behind_a_failed_connect_take_its_failure() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1734,10 +1523,6 @@ mod tests {
         }
     }
 
-    /// A runtime the gateway's client has no wire for is refused by name
-    /// ahead of any dial. Nothing listens at this address, and the refusal
-    /// is the one of an engine that speaks no wire, not a failed connect.
-    /// It is remembered.
     #[tokio::test]
     async fn a_runtime_with_no_wire_behind_a_front_is_refused_by_name_with_no_dial() {
         let worker = hosted("grpc://127.0.0.1:1", RuntimeType::Generic);
@@ -1751,12 +1536,6 @@ mod tests {
         assert!(connected_backend_client(&worker).is_none());
     }
 
-    /// The back's one health ask tells the engine's answer from the
-    /// channel's own. An engine that answers, with either verdict or an
-    /// error of its own, speaks the wire. `Unimplemented` says it does not.
-    /// A status the channel made is no answer of the engine's: a transport
-    /// fault under the call, a dial that failed, a keep-alive that ran out,
-    /// a cancelled call.
     #[tokio::test]
     async fn the_backs_health_ask_tells_the_engines_answer_from_the_channels_own() {
         use smg_grpc_client::h2;
@@ -1787,9 +1566,6 @@ mod tests {
         }
     }
 
-    /// An ask still pending at the bound ends there and reads as an engine
-    /// that speaks the wire: its handler runs, so the method exists. The
-    /// client is kept, and the request goes on through it.
     #[tokio::test(start_paused = true)]
     async fn an_ask_still_pending_at_its_bound_reads_as_an_engine_that_speaks_the_wire() {
         let started = tokio::time::Instant::now();
@@ -1818,10 +1594,6 @@ mod tests {
         engine.abort();
     }
 
-    /// A host that holds the gateway's client hands it over: the front's
-    /// back is that client, the same allocation, and the gateway dials
-    /// nothing. A back that is not the gateway's client is refused at the
-    /// connect, and a front is no back.
     #[tokio::test]
     async fn a_host_hands_the_gateways_client_it_holds_over_as_the_back() {
         let (url, engine) = mock_engine("m").await;
@@ -1842,8 +1614,6 @@ mod tests {
         engine.abort();
     }
 
-    /// A host's connector that holds the gateway's client and returns a
-    /// front of its own over it.
     #[derive(Debug)]
     struct HandsOver;
 
@@ -1867,11 +1637,6 @@ mod tests {
         }
     }
 
-    /// A front a host made is the worker's connection as it is: the
-    /// gateway's wrap does not front it again. The back stands from the
-    /// host's connect, ahead of any request, and the request path reads
-    /// the client the host handed over. The gateway dials no second
-    /// channel.
     #[tokio::test]
     async fn a_hosts_own_front_is_not_fronted_again() {
         let (url, engine) = mock_engine("m").await;
@@ -1891,7 +1656,6 @@ mod tests {
         engine.abort();
     }
 
-    /// A host's connector that keeps a load source for each HTTP worker.
     struct Sourced(Arc<dyn LoadSource>);
 
     impl std::fmt::Debug for Sourced {
@@ -1930,11 +1694,12 @@ mod tests {
         async fn http_load_source(&self, _: &str, _: RuntimeType) -> Option<Arc<dyn LoadSource>> {
             Some(Arc::clone(&self.0))
         }
+
+        fn supports_tls(&self) -> bool {
+            true
+        }
     }
 
-    /// The gateway's wrap asks the host's connector for an HTTP worker's
-    /// load source and hands back the host's own. A host that keeps none
-    /// answers none through the wrap too.
     #[tokio::test]
     async fn the_wrap_asks_the_hosts_connector_for_a_load_source() {
         let source: Arc<dyn LoadSource> = Arc::new(NoLoads);
@@ -1946,6 +1711,16 @@ mod tests {
         let wrap = Fronting::around(Arc::new(Hosts));
         let none = wrap.http_load_source(url, RuntimeType::Generic).await;
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn the_wrap_forwards_supports_tls_from_the_hosts_connector() {
+        let source: Arc<dyn LoadSource> = Arc::new(NoLoads);
+        let tls_wrap = Fronting::around(Arc::new(Sourced(source)));
+        assert!(tls_wrap.supports_tls());
+
+        let plain_wrap = Fronting::around(Arc::new(Hosts));
+        assert!(!plain_wrap.supports_tls());
     }
 
     /// A host's connection that tells each call it takes, and answers as a
@@ -2027,18 +1802,21 @@ mod tests {
             NoEngine.subscribe_kv_events(start_seq).await
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             self.tell("subscribe_load_records");
+            NoEngine.subscribe_load_records().await
+        }
+
+        async fn subscribe_load_records_for(
+            &self,
+            dp_rank: Option<usize>,
+        ) -> Result<LoadRecordStream, tonic::Status> {
+            assert_eq!(dp_rank, Some(1));
+            self.tell("subscribe_load_records_for");
             NoEngine.subscribe_load_records().await
         }
     }
 
-    /// Each of the worker runtime's thirteen calls on a front reaches the
-    /// host's connection, the two provided ones as themselves. A call the
-    /// trait gains later with a default body is not forwarded until the
-    /// front forwards it: this case is its guard.
     #[tokio::test]
     async fn each_call_on_a_front_reaches_the_hosts_connection() {
         let told = Arc::new(Told::default());
@@ -2060,6 +1838,7 @@ mod tests {
         fronted.kv_engine_id().await.ok();
         fronted.subscribe_kv_events(0).await.ok();
         fronted.subscribe_load_records().await.ok();
+        fronted.subscribe_load_records_for(Some(1)).await.ok();
         assert_eq!(
             *told.0.lock().expect("the record"),
             [
@@ -2076,11 +1855,11 @@ mod tests {
                 "kv_engine_id",
                 "subscribe_kv_events",
                 "subscribe_load_records",
+                "subscribe_load_records_for",
             ]
         );
     }
 
-    /// A worker without an engine connection answers `None` on both readers.
     #[tokio::test]
     async fn an_http_worker_has_no_backend_client() {
         let worker = BasicWorkerBuilder::new("http://worker:8000")
@@ -2091,12 +1870,6 @@ mod tests {
         assert!(backend_client_if_initialized(&worker).unwrap().is_none());
     }
 
-    /// Whether `source` names the worker crate's builder. Its module: the
-    /// path written out, or `builder` as an item of an `identity::{...}`
-    /// group, as a merged `use` writes it. Or the crate's test name for the
-    /// builder, which pins no connector either: `BasicWorkerBuilder` of its
-    /// `test_support`, written out, as an item of a group, or by a glob of
-    /// that module.
     fn names_the_crates_builder(source: &str) -> bool {
         let text: String = source.split_whitespace().collect();
         text.contains("identity::builder")
@@ -2108,8 +1881,6 @@ mod tests {
             || a_group_holds(&text, "smg_worker::{", is_the_test_glob)
     }
 
-    /// Whether an item at the top of a group that `opens` starts is one
-    /// `wanted` knows. `text` holds no whitespace.
     fn a_group_holds(text: &str, opens: &str, wanted: fn(&str) -> bool) -> bool {
         text.split(opens).skip(1).any(|group| {
             let mut depth = 1_usize;
@@ -2135,26 +1906,18 @@ mod tests {
         })
     }
 
-    /// Whether one item of an `identity::{...}` group is the builder module,
-    /// under that name or another, or a path through it. The item holds no
-    /// whitespace, so a renamed module reads `builderas...`.
     fn is_the_builder(item: &str) -> bool {
         item == "builder" || item.starts_with("builder::") || item.starts_with("builderas")
     }
 
-    /// Whether one item of a `test_support::{...}` group is the crate's test
-    /// name for the builder, under that name or another.
     fn is_the_test_builder(item: &str) -> bool {
         item.starts_with("BasicWorkerBuilder")
     }
 
-    /// Whether one item of a `smg_worker::{...}` group is a glob of the
-    /// crate's test names.
     fn is_the_test_glob(item: &str) -> bool {
         item == "test_support::*"
     }
 
-    /// Every Rust source under `dir`, its directories read through.
     fn sources_under(dir: &Path, found: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -2169,26 +1932,17 @@ mod tests {
         }
     }
 
-    /// The worker crate's builder names no connector by default, and a worker
-    /// built so refuses a gRPC or ZMQ connect. The gateway names the builder
-    /// by [`BasicWorkerBuilder`], which pins the gateway's connector, and
-    /// this file alone names the crate's builder module or its test name
-    /// for the builder. A file of the gateway, of its test harness or of a
-    /// binding that names either is found here, by its path. The walk is held
-    /// to one known file of each root it reads.
     #[test]
     fn this_file_alone_names_the_worker_crates_builder() {
         let package = Path::new(env!("CARGO_MANIFEST_DIR"));
         let this_file = package.join("src/routers/grpc/backend_client.rs");
         let mut sources = Vec::new();
         sources_under(package, &mut sources);
-        for binding in ["golang", "python"] {
-            for folder in ["src", "tests"] {
-                sources_under(
-                    &package.join("../bindings").join(binding).join(folder),
-                    &mut sources,
-                );
-            }
+        for folder in ["src", "tests"] {
+            sources_under(
+                &package.join("../bindings/python").join(folder),
+                &mut sources,
+            );
         }
         assert!(
             sources.contains(&this_file),
@@ -2199,8 +1953,6 @@ mod tests {
             "integration/tests/api_tests.rs",
             "benches/access_log.rs",
             "test_harness/src/lib.rs",
-            "../bindings/golang/src/lib.rs",
-            "../bindings/golang/tests/unit/tests.rs",
             "../bindings/python/src/lib.rs",
         ] {
             assert!(
@@ -2223,11 +1975,6 @@ mod tests {
         );
     }
 
-    /// The forms a path to the crate's builder takes, and six that are not
-    /// one: the gateway's own name, the crate's other identity modules, one
-    /// of them under another name, the configuration's builder module, the
-    /// crate's other test names, and a glob of the gateway's own test
-    /// support.
     #[test]
     fn the_crates_builder_is_found_in_each_form_its_path_takes() {
         for named in [

@@ -5,30 +5,30 @@ workers:
   - name: b
 
 script:
-  # Eight waiting requests, the default threshold, and no KV usage.
+  # Eight waiting requests, the spec's queue limit, and no KV usage.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
   - send: { as: waiting, count: 4 }
   - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 0 }
   - send: { as: clear-after-waiting, count: 4 }
-  # A KV usage of 0.8, the default threshold, and no request waiting.
-  - state_load: { worker: a, load: { token_usage: 0.8 } }
+  # A KV usage of 0.8, the spec's KV limit, and one request waiting.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 1 }
   - send: { as: usage, count: 4 }
   # The active usage stands in for the usage where a report states it: a
   # usage of 0.9 under an active usage of 0.1 vetoes nothing. The waiting
-  # count of one tells this report apart.
-  - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.9, active_token_usage: 0.1 } }
+  # count of two tells this report apart.
+  - state_load: { worker: a, load: { num_waiting_reqs: 2, token_usage: 0.9, active_token_usage: 0.1 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 2 }
   - send: { as: active-under, count: 4 }
-  - state_load: { worker: a, load: { token_usage: 0.1, active_token_usage: 0.8 } }
+  - state_load: { worker: a, load: { num_waiting_reqs: 3, token_usage: 0.1, active_token_usage: 0.8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 3 }
   - send: { as: active, count: 4 }
 
 expect:

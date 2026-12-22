@@ -1,7 +1,3 @@
-//! For paged and empty declarations alike, check for session replacement after reading the
-//! file and before each release. Stop on replacement. The newer session may have dispatched
-//! a lease absent from the older session's pages.
-
 use std::{
     cell::Cell,
     sync::{mpsc, Arc},
@@ -53,13 +49,10 @@ pub(super) fn listed(leases: Vec<proto::LeaseAssertion>) -> Pages {
     pages
 }
 
-/// The gateway makes no claim that its pages cover every lease it holds.
 pub(super) fn restored(store: &MemoryStore, pages: &Pages, now: Instant) -> u32 {
     restored_behind(store, pages, false, now)
 }
 
-/// Treat every worker and rank as listed. Release eligible unlisted sides before restoring
-/// the pages in steps. Count listed sides accepted by the store, including those on file.
 pub(super) fn restored_behind(
     store: &MemoryStore,
     pages: &Pages,
@@ -74,7 +67,6 @@ pub(super) fn restored_behind(
         .sum()
 }
 
-/// Restore dates the lease under the active generation without a verdict or text lengths.
 fn filed(bed: &Bed, id: u64, at: Instant) -> Lease {
     Lease {
         id: LeaseId(id),
@@ -92,7 +84,6 @@ fn filed(bed: &Bed, id: u64, at: Instant) -> Lease {
     }
 }
 
-/// The page supplies one target. Only the generation survives in the trace.
 fn one_target() -> Decision {
     let mut targets = Targets::new();
     targets.push(target(SERVED, 0));
@@ -120,7 +111,6 @@ fn state(store: &MemoryStore, id: u64) -> Option<LeaseState> {
     sides(store, id).map(|sides| sides.record.state)
 }
 
-/// No local stage decided this lease. Replay issue before dispatch without pinning its key.
 #[test]
 fn a_dispatched_lease_a_page_lists_is_filed_and_told_its_issue_and_its_dispatch() {
     let bed = Bed::new();
@@ -150,7 +140,6 @@ fn a_dispatched_lease_a_page_lists_is_filed_and_told_its_issue_and_its_dispatch(
     assert_eq!(pins, None, "no pin returns by a lease");
 }
 
-/// A newly remembered waiting lease uses the late-dispatch path. Giving it up clears the record.
 #[test]
 fn a_waiting_lease_a_page_lists_is_filed_by_its_own_dispatch() {
     let bed = Bed::new();
@@ -188,8 +177,6 @@ fn a_waiting_lease_a_page_lists_is_filed_by_its_own_dispatch() {
     assert_eq!(state(&bed.store, 3), None, "given up ahead of its dispatch");
 }
 
-/// The session skips unlisted workers. For a listed worker outside the pick, a single on file
-/// still counts, but the page can recover a lost dispatch only on a target in the pick.
 #[test]
 fn a_listed_lease_on_file_stays_as_held_but_a_waiting_one_its_page_says_was_sent() {
     let bed = Bed::new();
@@ -222,8 +209,6 @@ fn a_listed_lease_on_file_stays_as_held_but_a_waiting_one_its_page_says_was_sent
     assert_eq!(state(&bed.store, 1), None);
 }
 
-/// Renew the full deadline for a waiting lease still on file if the page owes a dispatch.
-/// Otherwise a new issue in that file could expire it before delivery in the same step.
 #[test]
 fn a_waiting_lease_on_file_past_its_deadline_waits_on_for_the_dispatch_its_page_owes() {
     let bed = Bed::new();
@@ -231,7 +216,6 @@ fn a_waiting_lease_on_file_past_its_deadline_waits_on_for_the_dispatch_its_page_
         on_file(&bed, id);
     }
     let _ = bed.told();
-    // Both stand past their deadline, and no pass came since.
     let due = bed.now + Duration::from_secs(6);
     let page = |id: u64| {
         let mut record = lease(GATEWAY, id, bed.now);
@@ -246,7 +230,6 @@ fn a_waiting_lease_on_file_past_its_deadline_waits_on_for_the_dispatch_its_page_
         assert_eq!(owed, Listed::Sent([Some(0), None]));
     }
     assert_eq!(bed.told(), []);
-    // The store mints the ID for this issue and checks for expired leases in the same file.
     let mut issued = lease(GATEWAY, 3, due);
     issued.lease.generation = GENERATION;
     bed.store.issue_decided(issued, |_| ()).expect("a lease");
@@ -263,14 +246,11 @@ fn a_waiting_lease_on_file_past_its_deadline_waits_on_for_the_dispatch_its_page_
         state(&bed.store, 1),
         Some(LeaseState::Dispatched { at: due })
     );
-    // The lease still awaiting dispatch and the newly issued lease expire together.
     let end = due + Duration::from_secs(6);
     assert_eq!(MemoryStore::expire(&bed.store, end).len(), 2);
     assert_eq!(state(&bed.store, 2), None, "no dispatch came for it");
 }
 
-/// After expiry, the issuing leader can still remember the full pick. Naming a worker outside
-/// it must leave the lease available for its own dispatch.
 #[test]
 fn a_remembered_lease_is_filed_on_the_target_of_its_pick_that_its_page_names() {
     let bed = Bed::new();
@@ -307,8 +287,6 @@ fn a_remembered_lease_is_filed_on_the_target_of_its_pick_that_its_page_names() {
     );
 }
 
-/// A leader that did not issue this lease knows only the page's target. A miss must leave
-/// the lease remembered.
 #[test]
 fn a_waiting_leases_dispatch_at_another_target_than_its_pages_files_nothing() {
     let bed = Bed::new();
@@ -327,8 +305,6 @@ fn a_waiting_leases_dispatch_at_another_target_than_its_pages_files_nothing() {
     );
 }
 
-/// Until the busy file applies the queued dispatch on its next take, hold that lease outside
-/// the bound so the full quota of waiting leases still fits.
 #[test]
 fn a_dispatched_lease_outlasts_every_lay_behind_it_while_another_thread_works() {
     let store = Arc::new(MemoryStore::new());
@@ -363,8 +339,6 @@ fn a_dispatched_lease_outlasts_every_lay_behind_it_while_another_thread_works() 
     assert_eq!(state(&store, 2), Some(LeaseState::Dispatched { at }));
 }
 
-/// Keep omitted pairs when `states_all` is false and no page lists a pair side.
-/// Waiting singles keep their deadlines.
 #[test]
 fn of_the_leases_no_page_lists_the_dispatched_single_alone_is_released() {
     let bed = Bed::new();
@@ -433,8 +407,6 @@ fn a_replaced_sessions_pages_release_nothing_more() {
     }
 }
 
-/// An empty declaration of all holdings expires dispatched sides individually. Waiting sides
-/// keep their deadlines.
 #[test]
 fn a_gateway_that_states_it_holds_nothing_is_released_each_dispatched_side() {
     let bed = Bed::new();
@@ -497,7 +469,6 @@ fn a_replaced_sessions_word_releases_nothing_more() {
     }
 }
 
-/// Hand off each dispatch in its restore step. The file remembers only the last 4,096 ends.
 #[test]
 fn more_dispatched_leases_than_a_file_remembers_all_stand_behind_a_restore() {
     let bed = Bed::new();
@@ -516,7 +487,6 @@ fn more_dispatched_leases_than_a_file_remembers_all_stand_behind_a_restore() {
     assert_eq!(MemoryStore::live(&bed.store, GATEWAY), 0);
 }
 
-/// An unlisted worker at the stated rank or a future term disqualifies just that lease.
 #[test]
 fn a_lease_of_a_later_term_or_on_a_worker_that_left_is_not_restored() {
     let bed = Bed::new();
@@ -537,8 +507,6 @@ fn a_lease_of_a_later_term_or_on_a_worker_that_left_is_not_restored() {
     );
 }
 
-/// With several files, a same-term lease from an unclaimed block requires claiming through
-/// that block before minting more IDs. The term marker itself is ineligible.
 #[test]
 fn a_lease_another_run_issued_under_the_stores_term_is_restored_among_several_files() {
     let store = MemoryStore::new().with_decision_slots(2);
@@ -562,8 +530,6 @@ fn a_lease_another_run_issued_under_the_stores_term_is_restored_among_several_fi
     assert_eq!(state(&store, earlier), None, "its end left the file");
 }
 
-/// The send window starts at restore regardless of the age on the page. Completion alone
-/// leaves the send count for a report to find.
 #[test]
 fn a_restored_dispatch_is_counted_among_its_workers_sends_from_the_restore() {
     const LIMIT_MS: u32 = 3_000;
@@ -585,8 +551,6 @@ fn a_restored_dispatch_is_counted_among_its_workers_sends_from_the_restore() {
     assert_eq!(MemoryStore::live(&store, GATEWAY), 0);
 }
 
-/// At restore, the bucket stage charges the page's tokens to the size's owner on issue.
-/// The balance rule should then send the next request of that size to the other worker.
 #[test]
 fn a_restored_leases_tokens_are_booked_by_a_stage_that_books_at_the_issue() {
     const SIZE: u32 = 3_000;

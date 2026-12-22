@@ -1,7 +1,3 @@
-//! Certificates for the mTLS tests: a CA and a node certificate it signed,
-//! with IP SANs for both loopback addresses and a DNS SAN for `localhost`,
-//! written as PEM files because the mTLS configuration takes paths.
-
 use std::path::PathBuf;
 
 use openssl::{
@@ -17,8 +13,6 @@ use openssl::{
     },
 };
 
-/// PEM files of a test CA and of a node certificate it signed, in a private
-/// temporary directory of their own (created exclusively, removed on drop).
 pub(crate) struct MtlsTestCerts {
     _dir: tempfile::TempDir,
     pub(crate) ca_cert_path: PathBuf,
@@ -27,8 +21,6 @@ pub(crate) struct MtlsTestCerts {
 }
 
 impl MtlsTestCerts {
-    /// A fresh CA and a node certificate with the SANs `IP:::1`,
-    /// `IP:127.0.0.1` and `DNS:localhost`.
     pub(crate) fn generate() -> Self {
         let dir = tempfile::Builder::new()
             .prefix("smg-mesh-mtls-")

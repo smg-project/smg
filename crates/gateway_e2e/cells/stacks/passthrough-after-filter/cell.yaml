@@ -9,7 +9,7 @@ workers:
 # phases each leave out two workers, and between them every worker, so
 # taking the head of the whole list fails one of them.
 script:
-  # Eight waiting reach the default overload threshold: only `c` is kept.
+  # Eight waiting reach the spec's load limit: only `c` is kept.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }

@@ -32,16 +32,13 @@ use smg_worker::{
 };
 
 const MODEL: &str = "m";
-/// Tokens of a block.
 const BLOCK: u32 = 16;
-/// Blocks of the prefix every worker holds: a 512-token system prompt.
 const PREFIX: usize = 32;
 const TURNS: [usize; 2] = [4, 256];
 const WORKERS: [usize; 2] = [64, 512];
 /// Match the worker host's per-model KV index capacity for the floor.
 const INDEX_WORKERS: usize = 1024;
 
-/// SplitMix64's output step: distinct words from distinct words.
 fn mix(word: u64) -> u64 {
     let mut z = word.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -80,7 +77,6 @@ fn batch(data: Data) -> KvEventBatch {
     }
 }
 
-/// The batch that stores `blocks` after `parent`, from the root for none.
 fn stored(blocks: &[KvBlock], parent: Option<i64>) -> KvEventBatch {
     batch(Data::Stored(KvBlocksStored {
         blocks: blocks.to_vec(),
@@ -103,7 +99,6 @@ fn facts(sequence: u64) -> BatchFacts {
     }
 }
 
-/// Match the apply rules for a store with neither adapter nor salt.
 fn entries(blocks: &[KvBlock]) -> Vec<StoredBlock> {
     blocks
         .iter()
@@ -165,12 +160,10 @@ impl FloorTurn {
     }
 }
 
-/// Each open feed starts with the shared prefix in batch one.
 struct Hosted {
     tables: Arc<KvTables>,
     sink: Arc<KvAdapter>,
     rows: Vec<WorkerId>,
-    /// The host the feeds were opened by, kept for as long as they write.
     _host: KvHost<Members>,
 }
 
@@ -263,7 +256,6 @@ impl AdapterTurn {
         )
     }
 
-    /// A gap-free cursor at the last batch and only the prefix left verify the timed turns.
     fn check(&self, tables: &KvTables) {
         let cursor = tables.cursor(self.row, 0).expect("heard");
         assert_eq!((cursor.applied, cursor.degraded), (self.sequence, false));
@@ -279,7 +271,6 @@ fn turns(c: &mut Criterion) {
         let (index, mut maps) = bare(workers, &entries(&prefix));
         let hosted = Hosted::new(workers, &prefix);
         for (at, &blocks) in TURNS.iter().enumerate() {
-            // A writer of its own a turn size, from the middle of the workers.
             let writer = workers / 2 + at;
             group.throughput(Throughput::Elements(2 * blocks as u64));
             let mut floor = FloorTurn::new(writer, &mut maps, SequenceHash::from(parent), blocks);

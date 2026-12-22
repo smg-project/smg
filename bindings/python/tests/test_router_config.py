@@ -738,22 +738,20 @@ class TestPolicyDocument:
         with pytest.raises(ValueError, match=f"these are set beside it: {name}$"):
             router.start()
 
-    def test_the_overload_thresholds_stand_beside_a_document(self, policy_document):
-        # No document names an overload threshold: the gateway builds its
-        # worker objects with the two unless the document switches its overload
-        # block off, so both stand beside a document.
+    def test_numeric_overload_flags_conflict_with_a_supplied_spec(self, policy_document):
+        # A document states its own load limits: the two thresholds off their
+        # defaults are refused beside one, by name and in the launcher's order.
         flags = ["--worker-overload-waiting-requests", "32", "--worker-overload-token-usage", "0.9"]
         path = policy_document("round_robin")
         args = parse_router_args(["--grand-central", "on", "--policy-spec", str(path), *flags])
-        assert args.options_a_document_replaces() == []
-        assert args.worker_overload_waiting_requests == 32
-        assert args.worker_overload_token_usage == pytest.approx(0.9)
-        Router.from_args(args)
-        # The native start refuses by its own copy of the list. With the two
-        # beside it the start reads the document: it ends in the document's
-        # own refusal.
-        refused = policy_document("round_robin", kind="PolicySpec")
-        self.assert_start_refusal(refused, '"PolicySpec"', *flags)
+        named = ["worker_overload_waiting_requests", "worker_overload_token_usage"]
+        assert args.options_a_document_replaces() == named
+        with pytest.raises(ValueError) as refusal:
+            Router.from_args(args)
+        assert str(refusal.value) == (
+            "A policy document replaces the routing settings, and these are set beside it: "
+            "worker_overload_waiting_requests=32, worker_overload_token_usage=0.9"
+        )
 
     def test_the_routing_options_at_their_defaults_stand_beside_a_document(self, policy_document):
         # The chart's line carries these six at their defaults on every render.

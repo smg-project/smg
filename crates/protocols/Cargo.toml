@@ -1,6 +1,6 @@
 [package]
 name = "openai-protocol"
-version = "2.0.0"
+version = "4.0.0"
 edition = "2021"
 description = "OpenAI-compatible API protocol definitions and types"
 license = "Apache-2.0"
@@ -35,6 +35,23 @@ schemars.workspace = true
 # Only used by protocols
 url = "2.5"
 validator = { version = "0.20.0", features = ["derive"] }
+
+[dev-dependencies]
+criterion = "0.8"
+
+# Run the benchmarks on jemalloc (`stats` enabled, matching the gateway's
+# default build), without setting the gateway's `_rjem_malloc_conf` options.
+[target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dev-dependencies]
+tikv-jemallocator = { workspace = true, features = ["stats"] }
+
+[[bench]]
+name = "entry_check"
+harness = false
+required-features = ["axum"]
+
+[[bench]]
+name = "answer_write"
+harness = false
 
 [lints]
 workspace = true

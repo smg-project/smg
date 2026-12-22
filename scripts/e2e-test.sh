@@ -9,7 +9,6 @@
 #   ./scripts/e2e-test.sh responses    # Run responses tests
 #   ./scripts/e2e-test.sh embeddings   # Run embeddings tests
 #   ./scripts/e2e-test.sh benchmarks   # Run benchmarks
-#   ./scripts/e2e-test.sh go           # Run Go bindings e2e tests
 #
 # Environment variables:
 #   ROUTER_LOCAL_MODEL_PATH  - Path to local models (default: ~/models)
@@ -108,28 +107,6 @@ run_pytest() {
     "${pytest_cmd[@]}"
 }
 
-run_go_e2e() {
-    info "Running Go bindings E2E tests..."
-
-    if ! command -v go &> /dev/null; then
-        error "go is required for Go bindings tests"
-    fi
-
-    cd "$ROOT_DIR/bindings/golang"
-
-    # Build the FFI library if needed
-    if [[ ! -f "target/release/libsmg_go.dylib" ]] && [[ ! -f "target/release/libsmg_go.so" ]]; then
-        info "Building Go FFI library..."
-        cargo build --release
-    fi
-
-    export CGO_LDFLAGS="-L$(pwd)/target/release"
-    export LD_LIBRARY_PATH="$(pwd)/target/release:${LD_LIBRARY_PATH:-}"
-
-    cd "$ROOT_DIR"
-    run_pytest "$E2E_DIR/bindings_go"
-}
-
 print_usage() {
     echo "SMG E2E Test Runner"
     echo ""
@@ -143,7 +120,6 @@ print_usage() {
     echo "  embeddings  Run embeddings tests (e2e_test/embeddings)"
     echo "  realtime    Run realtime WebSocket tests (e2e_test/realtime)"
     echo "  benchmarks  Run benchmarks (e2e_test/benchmarks)"
-    echo "  go          Run Go bindings e2e tests (e2e_test/bindings_go)"
     echo ""
     echo "Environment variables:"
     echo "  ROUTER_LOCAL_MODEL_PATH  Path to local models (default: ~/models)"
@@ -191,9 +167,6 @@ main() {
             ;;
         benchmarks)
             run_pytest "$E2E_DIR/benchmarks"
-            ;;
-        go|golang|go-bindings)
-            run_go_e2e
             ;;
         *)
             error "Unknown test suite: $suite. Use --help for usage."

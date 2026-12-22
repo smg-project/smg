@@ -1,5 +1,3 @@
-//! Checks a provider's startup settings.
-
 use std::{collections::HashMap, fmt::Display};
 
 use super::{
@@ -12,8 +10,6 @@ use super::{
 
 impl DiscoveryConfig {
     /// Check the selected provider's settings for the given worker roles.
-    ///
-    /// This check uses only the supplied settings and works with any feature set.
     pub fn validate(&self, roles: Roles) -> DiscoveryConfigResult<()> {
         self.validate_for_roles(Some(roles))
     }

@@ -1,0 +1,28 @@
+shows: Before a gRPC worker a budget of 5 requests a minute serves 5 of 8 sent at once and refuses 3 with 429 and a Retry-After.
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  - send: { as: burst, count: 8, at_once: true }
+
+expect:
+  - answers: { of: burst, status: { 200: 5, 429: 3 }, worker: { a: 5 } }
+  # Five a minute frees one request each 12 seconds.
+  - answers:
+      of: burst
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 10, max: 12 }
+  - received: { a: 5 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 5
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 3

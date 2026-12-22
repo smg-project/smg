@@ -63,6 +63,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -120,6 +121,7 @@ __all__ = [
 
 _U64_MASK = 0xFFFF_FFFF_FFFF_FFFF
 _I64_SIGN = 0x8000_0000_0000_0000
+_INVALID_GROUP_IDX = 2**32 - 1
 _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are the same bytes
 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
@@ -188,6 +190,13 @@ def _unsigned32(value: object) -> int | None:
     )
 
 
+def _parse_group_idx(value: object) -> int | None:
+    if value is None:
+        return None
+    parsed = _unsigned32(value)
+    return _INVALID_GROUP_IDX if parsed is None else parsed
+
+
 def _signed(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -244,6 +253,7 @@ def _extra_key(value: object) -> tuple | None:
         and isinstance(value[0], str)
         and isinstance(value[1], int)
         and not isinstance(value[1], bool)
+        and -(2**63) <= value[1] < 2**63
     ):
         return ("multimodal", value[0], value[1])
     return None
@@ -255,9 +265,7 @@ def _extra_keys(value: object) -> list[list[tuple] | None] | None:
     per_block: list[list[tuple] | None] = []
     for keys in value:
         if isinstance(keys, (list, tuple)):
-            per_block.append(
-                [key for key in (_extra_key(item) for item in keys) if key is not None]
-            )
+            per_block.append([_extra_key(item) or ("opaque",) for item in keys])
         else:
             per_block.append(None)
     return per_block
@@ -332,7 +340,7 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
     tail = {key: raw.get(key) for key in _TAIL_KEYS}
     tail_parsed = {
         "medium": _text(tail["medium"]),
-        "group_idx": _unsigned32(tail["group_idx"]),
+        "group_idx": _parse_group_idx(tail["group_idx"]),
         "kv_cache_spec_kind": _text(tail["kv_cache_spec_kind"]),
         "kv_cache_spec_sliding_window": _unsigned32(tail["kv_cache_spec_sliding_window"]),
         "locality": _text(tail["locality"]),
@@ -460,16 +468,18 @@ def _salt_from_extra_keys(extra_keys, lora_name: str | None) -> str | None:
     return None
 
 
-def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
+def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey | None:
     if key[0] == "text":
         return common_pb2.KvBlockExtraKey(text=key[1])
     if key[0] == "number":
         return common_pb2.KvBlockExtraKey(number=key[1])
     if key[0] == "blob":
         return common_pb2.KvBlockExtraKey(blob=key[1])
-    return common_pb2.KvBlockExtraKey(
-        multimodal=common_pb2.KvMultimodalKey(identifier=key[1], offset=key[2])
-    )
+    if key[0] == "multimodal":
+        return common_pb2.KvBlockExtraKey(
+            multimodal=common_pb2.KvMultimodalKey(identifier=key[1], offset=key[2])
+        )
+    return None
 
 
 class _RankState:
@@ -567,6 +577,13 @@ class Normalizer:
             self._drop("unknown_medium", event_id)
             return None
         if event.group_idx is not None:
+            if (
+                not isinstance(event.group_idx, int)
+                or isinstance(event.group_idx, bool)
+                or not (0 <= event.group_idx < _INVALID_GROUP_IDX)
+            ):
+                self._drop("malformed", event_id)
+                return None
             state = self.ranks.setdefault(rank, _RankState())
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
@@ -644,7 +661,9 @@ class Normalizer:
                 block.cache_level = cache_level
             keys = extra_keys[index] if index < len(extra_keys) else None
             if keys:
-                block.extra_keys.extend(_extra_key_proto(key) for key in keys)
+                block.extra_keys.extend(
+                    proto for key in keys if (proto := _extra_key_proto(key)) is not None
+                )
             blocks.append(block)
         stored = common_pb2.KvBlocksStored(blocks=blocks, tier=tier, locality=locality)
         if event.parent_block_hash is not None:
@@ -1048,6 +1067,7 @@ async def relay(
     hash_check: str | None = None,
     on_counts: Callable[[Counts], Awaitable[None] | None] | None = None,
     load_source: LoadSource | None = None,
+    load_records_before_first_batch: bool = False,
     load_tick: float = LOAD_TICK,
     heartbeat_interval: float = HEARTBEAT_INTERVAL,
     heartbeat_backoff: float = HEARTBEAT_BACKOFF,
@@ -1063,8 +1083,9 @@ async def relay(
     ``load_source`` (the servicer's ``GetLoads`` figures as a record, see
     :mod:`smg_grpc_servicer.load_record`) puts the engine's load on every
     batch and sends ``load_only`` batches while no batch flows, at the
-    intervals given; without it the stream carries cache events only and the
-    gateway keeps polling the worker.
+    intervals given (including sequence-0 batches before the first event when
+    ``load_records_before_first_batch`` is set); without it the stream carries
+    cache events only.
     """
     import zmq
     import zmq.asyncio
@@ -1094,6 +1115,8 @@ async def relay(
         load_tick=load_tick,
         heartbeat_interval=heartbeat_interval,
         heartbeat_backoff=heartbeat_backoff,
+        records_before_first_batch=load_records_before_first_batch,
+        ranks=[source.rank for source in sources],
     )
     poll_timeout = poll_timeout_for(recorder, recv_timeout)
 
@@ -1135,12 +1158,15 @@ async def relay(
         await context.send_initial_metadata(())
         sent_headers = True
 
+        next_tick = time.monotonic() + poll_timeout
         while not context.cancelled():
             ready = await poller.poll(timeout=int(poll_timeout * 1000))
-            if not ready and recorder is not None:
-                heartbeat = recorder.heartbeat()
-                if heartbeat is not None:
+            if recorder is not None and (not ready or time.monotonic() >= next_tick):
+                for heartbeat in recorder.heartbeats():
                     yield heartbeat
+                    if context.cancelled():
+                        return
+                next_tick = time.monotonic() + recorder.load_tick
             for socket, _ in ready:
                 stream = streams[socket]
                 frames = await socket.recv_multipart()

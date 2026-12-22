@@ -2,9 +2,6 @@ use image::{codecs::jpeg::JpegEncoder, GenericImageView, Rgb};
 
 use super::super::*;
 
-/// A 4x2 JPEG, red on the left and blue on the right, carrying the given
-/// EXIF orientation in an APP1 segment (TIFF little-endian, one IFD0
-/// entry: tag 0x0112, SHORT, count 1).
 fn jpeg_with_orientation(orientation: u8) -> Vec<u8> {
     let mut img = image::RgbImage::new(4, 2);
     for (x, _, pixel) in img.enumerate_pixels_mut() {
@@ -35,7 +32,6 @@ fn jpeg_with_orientation(orientation: u8) -> Vec<u8> {
 /// the SOI: the marker, the length word and a body of 32 bytes.
 const EXIF_SEGMENT: usize = 36;
 
-/// A marker segment: the marker, its length word and the body.
 fn segment(marker: u8, body: &[u8]) -> Vec<u8> {
     let length = u16::try_from(body.len() + 2).expect("a body under 64 KiB");
     let mut out = vec![0xFF, marker];
@@ -44,7 +40,6 @@ fn segment(marker: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `jpeg` with `header` laid in right behind its SOI.
 fn with_header(jpeg: &[u8], header: &[u8]) -> Vec<u8> {
     [&jpeg[..2], header, &jpeg[2..]].concat()
 }
@@ -59,12 +54,9 @@ fn is_blue(pixel: image::Rgba<u8>) -> bool {
 
 #[test]
 fn a_jpeg_stored_sideways_is_decoded_upright_like_the_engine_loader() {
-    // Orientation 6: rotate 90 degrees clockwise for display, so the
-    // 4x2 picture is a 2x4 one with the red half on top.
     let bytes = jpeg_with_orientation(6);
     let (size, orientation) = encoded_image_size(&bytes, None).expect("size");
     assert_eq!((size.width, size.height), (2, 4));
-    // As a frame decodes: with the tag its header read found.
     let img = decode_frame_bytes(
         &bytes,
         None,
@@ -79,7 +71,6 @@ fn a_jpeg_stored_sideways_is_decoded_upright_like_the_engine_loader() {
 
 #[test]
 fn a_mirrored_jpeg_keeps_its_size_and_swaps_its_halves() {
-    // Orientation 2: flipped horizontally.
     let bytes = jpeg_with_orientation(2);
     let (size, _) = encoded_image_size(&bytes, None).expect("size");
     assert_eq!((size.width, size.height), (4, 2));
@@ -108,10 +99,6 @@ fn an_upright_jpeg_and_a_png_are_left_alone() {
     assert_eq!((size.width, size.height), (4, 2));
 }
 
-/// The header read takes a JPEG's tag by a walk of its own in place of the
-/// decoder's second parse. In every layout the decoder's parse reads its own
-/// way, the walk, the header read and the read with no header first give what
-/// the decoder's orientation call gives.
 #[test]
 fn the_header_walk_reads_the_orientation_the_decoder_reads() {
     use image::metadata::Orientation::{self, NoTransforms, Rotate180, Rotate90};
@@ -249,7 +236,6 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
     for tag in 1..=8 {
         let expected = Orientation::from_exif(tag).expect("a tag of one to eight");
         layouts.push(("a little-endian tag", jpeg_with_orientation(tag), expected));
-        // The same entry in a big-endian TIFF header.
         let mut body = b"Exif\0\0MM\0*\0\0\0\x08\0\x01".to_vec();
         body.extend_from_slice(&[0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01]);
         body.extend_from_slice(&[0x00, tag, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -280,11 +266,8 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
     }
 }
 
-/// The decoder's parse reads five bytes of an `APP0` body once its length
-/// passes five, so at a length of 6 it reads one byte past the segment and
-/// loses the marker behind it. The walk gives nothing for such a header; the
-/// header read gives what the decoder's orientation call gives, and the frame
-/// decodes to the size the header read planned.
+/// The decoder's parse reads five bytes of an `APP0` body once its length passes five, so at a
+/// length of 6 it reads one byte past the segment and loses the marker behind it.
 #[test]
 fn an_app0_segment_of_length_six_is_left_to_the_decoder() {
     use image::metadata::Orientation::{NoTransforms, Rotate90};
@@ -330,9 +313,6 @@ fn an_app0_segment_of_length_six_is_left_to_the_decoder() {
     }
 }
 
-/// A header the walk cannot follow to a scan is the decoder's to judge: the
-/// walk gives nothing, and the header read refuses the file as the decoder
-/// does.
 #[test]
 fn a_header_cut_before_its_scan_is_left_to_the_decoder() {
     let bytes = jpeg_with_orientation(6);
@@ -349,19 +329,14 @@ fn a_header_cut_before_its_scan_is_left_to_the_decoder() {
     );
 }
 
-/// A header's size and orientation tag, or the refusal's words.
 type HeaderRead = Result<(u32, u32, image::metadata::Orientation), String>;
 
-/// What [`encoded_image_size`] answers for `bytes`.
 fn read(bytes: &[u8]) -> HeaderRead {
     encoded_image_size(bytes, None)
         .map(|(size, orientation)| (size.width, size.height, orientation))
         .map_err(|error| error.to_string())
 }
 
-/// The read of the header over all of `bytes`, the axes exchanged where the
-/// tag exchanges them: the answer before a JPEG's decoder was handed the part
-/// before the first scan.
 fn read_of_the_whole(bytes: &[u8]) -> HeaderRead {
     let ImageHeader {
         size: (width, height),
@@ -375,9 +350,6 @@ fn read_of_the_whole(bytes: &[u8]) -> HeaderRead {
     })
 }
 
-/// A camera's layout: the EXIF segment states orientation 8 and holds a whole
-/// JPEG as its thumbnail behind the tag (a start marker, tables, a scan header
-/// and a tag of its own, 6), and a profile of 3,000 bytes follows.
 fn camera_jpeg() -> Vec<u8> {
     let plain = jpeg_with_orientation(8);
     let (exif, rest) = plain[2..].split_at(EXIF_SEGMENT);
@@ -387,9 +359,6 @@ fn camera_jpeg() -> Vec<u8> {
     with_header(&[&plain[..2], rest].concat(), &header)
 }
 
-/// The JPEG files the header cases read: every orientation, every JPEG
-/// fixture, and what a camera uploads: a progressive file with an EXIF
-/// segment, and a header past a kibibyte whose EXIF body holds a thumbnail.
 fn jpeg_files() -> Vec<Vec<u8>> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
     let mut files: Vec<Vec<u8>> = (1..=8).map(jpeg_with_orientation).collect();
@@ -407,14 +376,6 @@ fn jpeg_files() -> Vec<Vec<u8>> {
     files
 }
 
-/// A JPEG's header read answers from the part before the first scan what the
-/// read of the whole file answers, the size, the tag and the refusal's words:
-/// for every JPEG fixture, every orientation, a progressive file and a
-/// camera's long header, whole, cut short at each
-/// length through that part, and with each byte of that part damaged in turn
-/// (a fill byte, a zero, a standalone marker, a scan header). Both roads are
-/// taken: the part where it reads, the whole file where it does not. Every
-/// whole file reads from its part.
 #[test]
 fn a_jpeg_s_header_reads_from_the_part_before_the_first_scan_as_from_the_whole() {
     let files = jpeg_files();
@@ -439,7 +400,6 @@ fn a_jpeg_s_header_reads_from_the_part_before_the_first_scan_as_from_the_whole()
         assert!(header_of(part).is_ok(), "file {index}: its part reads");
         let part = part.len();
         longest = longest.max(part);
-        // A long header (a profile, a thumbnail) is walked in steps.
         let step = part / 1024 + 1;
         for length in (0..part + 2).step_by(step).chain([file.len() - 1]) {
             let length = length.min(file.len());
@@ -465,8 +425,6 @@ fn a_jpeg_s_header_reads_from_the_part_before_the_first_scan_as_from_the_whole()
     );
 }
 
-/// The words the `image` crate's decoder refuses the header of `bytes` with,
-/// as the header read hands them on; `None` where it reads the header.
 fn refusal_of_the_decoder(bytes: &[u8]) -> Option<String> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -476,14 +434,9 @@ fn refusal_of_the_decoder(bytes: &[u8]) -> Option<String> {
         .map(|error| MediaConnectorError::from(error).to_string())
 }
 
-/// JPEG headers that each break one rule of the decoder's header parse, with
-/// a part of that parse's words for it: a 4x2 file with one more segment laid
-/// in behind its SOI, or with one byte of its scan header changed.
 fn broken_headers() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     let plain = jpeg_with_orientation(1);
     let laid = |marker: u8, body: &[u8]| with_header(&plain, &segment(marker, body));
-    // A Huffman definition: class and index, the count of codes of each
-    // length, the symbols.
     let table = |info: u8, counts: &[(usize, u8)], symbols: &[u8]| {
         let mut by_length = [0_u8; 16];
         for &(length, count) in counts {
@@ -491,7 +444,6 @@ fn broken_headers() -> Vec<(&'static str, Vec<u8>, &'static str)> {
         }
         laid(0xC4, &[&[info][..], &by_length[..], symbols].concat())
     };
-    // A frame header of one component: its sampling factors and its table.
     let frame = |precision: u8, width: u8, sampling: u8, quantization: u8| {
         let body = [precision, 0, 2, 0, width, 1, 1, sampling, quantization];
         laid(0xC0, &body)
@@ -646,9 +598,6 @@ fn broken_headers() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     ]
 }
 
-/// A JPEG header that breaks a rule of its decoder's header parse is refused
-/// in that decoder's words, whichever rule it breaks: the header read hands
-/// the refusal on as it stands.
 #[test]
 fn a_broken_jpeg_header_is_refused_in_the_decoder_s_words() {
     let mut wrong = Vec::new();
@@ -669,8 +618,6 @@ fn a_broken_jpeg_header_is_refused_in_the_decoder_s_words() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The header as [`header_of`] read it before the walk stated a size: the
-/// decoder's size or refusal, and the tag the walk reads behind its parse.
 fn header_by_the_decoder(
     bytes: &[u8],
 ) -> Result<((u32, u32), image::metadata::Orientation, image::ColorType), String> {
@@ -689,14 +636,6 @@ fn header_by_the_decoder(
     Ok((decoder.dimensions(), orientation, decoder.color_type()))
 }
 
-/// The walk of a JPEG's header states a size only where the decoder reads
-/// that header, and then the decoder's size, so the header read answers with
-/// or without the decoder what the decoder alone answered, the refusal's
-/// words too: for every file of [`jpeg_files`], whole, cut short at each
-/// length through the part before its first scan, and with each byte of that
-/// part changed in turn (a fill byte, a zero, a scan header, a table marker,
-/// one bit, the high bit, the next value). Every whole file gets its size
-/// from the walk; a header of [`broken_headers`] gets none.
 #[test]
 fn the_header_walk_states_the_size_the_decoder_reads_and_none_it_refuses() {
     let size = |bytes: &[u8]| walked_jpeg_header(bytes).and_then(|header| header.size);
@@ -718,7 +657,6 @@ fn the_header_walk_states_the_size_the_decoder_reads_and_none_it_refuses() {
         );
         check(file, &format!("file {index}, whole"));
         let part = header_part(file).expect("a scan header").len();
-        // A long header (a profile, a thumbnail) is walked in steps.
         let step = part / 1024 + 1;
         for length in (0..part + 2).step_by(step) {
             let length = length.min(file.len());

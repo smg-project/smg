@@ -46,7 +46,6 @@ use crate::{
     server::http_client_builder,
 };
 
-/// The successful SSE head is synthetic and needs no listening worker.
 fn relay_of<S>(upstream: S, mode: ChunkMode) -> Response
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -97,7 +96,6 @@ async fn an_empty_upstream_chunk_is_no_frame_toward_the_client() {
     assert_eq!(hooked, plain);
 }
 
-/// The hook's `last` ends the relay: a chunk after it is not read.
 #[tokio::test]
 async fn the_hooks_last_chunk_ends_the_relay() {
     let hook = Box::new(|bytes: Bytes| ChunkStep {
@@ -119,7 +117,6 @@ async fn the_hooks_last_chunk_ends_the_relay() {
     );
 }
 
-/// Each nonempty piece in `rest` gets its own frame.
 #[tokio::test]
 async fn a_steps_rest_follows_its_bytes_in_order() {
     let hook = Box::new(|bytes: Bytes| ChunkStep {
@@ -145,7 +142,6 @@ async fn a_steps_rest_follows_its_bytes_in_order() {
     );
 }
 
-/// Holds each whole chunk until the next to mimic a split frame. `finish` returns the last chunk.
 struct HoldsOne(Option<Bytes>);
 
 impl ChunkHook for HoldsOne {
@@ -178,7 +174,6 @@ async fn the_hooks_held_tail_leaves_at_a_clean_upstream_end() {
     );
 }
 
-/// A cut after a good SSE head must flush hook or rechunker output before the typed error.
 #[tokio::test]
 async fn the_hooks_held_tail_leaves_before_a_cuts_error_event() {
     let error = upstream_error().await;
@@ -201,8 +196,6 @@ async fn the_hooks_held_tail_leaves_before_a_cuts_error_event() {
     assert_eq!(done, "data: [DONE]");
 }
 
-/// With one frame per chunk, a stalled client bounds reads to `SSE_CHANNEL_BUFFER` chunks
-/// plus one in the parked send. Each frame read frees one slot.
 #[tokio::test(start_paused = true)]
 async fn a_client_that_stops_reading_bounds_the_upstream_read_at_the_relays_buffer() {
     let pulled = Arc::new(AtomicUsize::new(0));
@@ -259,7 +252,6 @@ async fn frames_of(mut body: Body) -> Vec<Bytes> {
     frames
 }
 
-/// An SSE client cannot dispatch a final event without its blank line.
 fn events_of(frames: &[Bytes]) -> Vec<String> {
     let text = String::from_utf8(frames.concat()).expect("UTF-8 SSE");
     let (events, rest) = text.rsplit_once("\n\n").unwrap_or(("", text.as_str()));
@@ -297,7 +289,6 @@ async fn upstream_error() -> reqwest::Error {
         .unwrap_err()
 }
 
-/// Even below the emit threshold, text must flush on clean EOF without a closing event or `[DONE]`.
 #[tokio::test]
 async fn the_held_text_of_a_re_sliced_stream_leaves_at_a_clean_upstream_end() {
     let upstream =
@@ -336,7 +327,6 @@ fn worker_with(breaker: CircuitBreakerConfig) -> Arc<dyn Worker> {
     )
 }
 
-/// A worker whose closed breaker opens at its second failure in a row.
 fn worker_opening_at_two() -> Arc<dyn Worker> {
     worker_with(CircuitBreakerConfig {
         failure_threshold: 2,
@@ -344,7 +334,6 @@ fn worker_opening_at_two() -> Arc<dyn Worker> {
     })
 }
 
-/// Keep the sender alive to hold the body open after the successful head.
 fn a_running_stream(
     worker: &Arc<dyn Worker>,
 ) -> (mpsc::Sender<Result<Bytes, reqwest::Error>>, Response) {
@@ -372,7 +361,6 @@ where
     )
 }
 
-/// The client still sees HTTP 200 when a later cut produces an error event and `[DONE]`.
 async fn a_cut_stream(worker: &Arc<dyn Worker>) {
     let error = upstream_error().await;
     let upstream = stream::iter(vec![Ok(delta("Hel")), Err(error)]);
@@ -384,7 +372,6 @@ async fn a_cut_stream(worker: &Arc<dyn Worker>) {
     );
 }
 
-/// As with a nonstreaming body, each cut after a good head must count as a failure.
 #[tokio::test]
 async fn a_worker_that_cuts_every_stream_behind_a_good_head_opens_its_breaker() {
     let worker = worker_opening_at_two();
@@ -412,7 +399,6 @@ async fn a_stream_its_client_leaves_between_two_cut_ones_starts_the_failure_stre
     a_cut_stream(&worker).await;
     let (worker_side, response) = a_running_stream(&worker);
     drop(response);
-    // The relay lets go of the upstream once its sample is in.
     worker_side.closed().await;
     a_cut_stream(&worker).await;
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
@@ -431,7 +417,6 @@ async fn a_good_head_on_an_open_breaker_past_its_timeout_starts_its_trial_with_a
     worker.record_circuit_breaker_outcome(false);
     let upstream = stream::iter([Ok::<_, reqwest::Error>(delta("Hello"))]);
     let response = relay_from(&worker, upstream);
-    // The head is out and the relay task has not run: one success closed the trial.
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
     let events = events_of(&frames_of(response.into_body()).await);
     assert_eq!(contents(&events), ["Hello"], "{events:?}");
@@ -484,7 +469,7 @@ async fn a_streams_end_on_a_breaker_that_tripped_meanwhile_is_no_trial_success()
     let (worker_side, response) = a_running_stream(&worker);
     worker.record_outcome(503);
     worker.record_outcome(503);
-    // Tripped, and past its timeout of zero: this read starts the trial.
+    // This read starts the trial, so a success at the stream's end would close it.
     assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
     drop(worker_side);
     let _frames = frames_of(response.into_body()).await;
@@ -521,7 +506,6 @@ async fn the_idle_flush_of_a_re_sliced_stream_waits_for_silence_since_the_last_c
     drop(tx);
 }
 
-/// A late chunk resets an idle timer. Here `after` runs from the first buffered text.
 #[tokio::test(start_paused = true)]
 async fn the_deadline_of_a_re_sliced_streams_held_text_counts_from_when_it_was_held() {
     let after = Duration::from_millis(200);
@@ -553,7 +537,6 @@ async fn the_deadline_of_a_re_sliced_streams_held_text_counts_from_when_it_was_h
     drop(tx);
 }
 
-/// The relay can resize SSE bodies. Only non-SSE bodies keep the caller's `Content-Length`.
 #[tokio::test]
 async fn a_sized_sse_bodys_content_length_leaves_with_the_relay_and_another_bodys_stays() {
     for (upstream_sse, kept) in [(true, false), (false, true)] {
@@ -607,7 +590,6 @@ fn upstream_of(
     stream::iter(chunks)
 }
 
-/// Set the flag by hand to model an enabled admission that limits tokens.
 fn policies_of(limited: bool) -> PolicyRegistry {
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     if limited {
@@ -616,9 +598,6 @@ fn policies_of(limited: bool) -> PolicyRegistry {
     policies
 }
 
-/// One scan can feed tenant metrics and the guard's `RequestEnd`. On supported routes
-/// under a token limit, the relay adds reported counts before reporting a clean end.
-/// For a single worker, report the cached portion of the input separately when present.
 fn heard_relay<S>(
     upstream: S,
     route: &'static str,
@@ -632,8 +611,6 @@ where
     relay_heard(upstream, route, mode, target, limited, false)
 }
 
-/// Set `asked` when only the route requested usage. The observer filters the usage-only
-/// frame in these streams before the hook, rechunker or client can see it.
 fn relay_heard<S>(
     upstream: S,
     route: &'static str,
@@ -666,7 +643,6 @@ where
     (heard, response)
 }
 
-/// The third entry can lag the last frame until both the guard and the relay's `RequestEnd` drop.
 async fn end_heard(heard: &Heard) -> String {
     let third = async {
         loop {
@@ -681,7 +657,6 @@ async fn end_heard(heard: &Heard) -> String {
         .unwrap_or_default()
 }
 
-/// Keep the relay task on the local recorder's thread.
 fn rendered_by<F: Future<Output = ()>>(run: F) -> String {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -697,8 +672,6 @@ fn assert_has_line(rendered: &str, expected: &str) {
     );
 }
 
-/// Counts at request end stay zero without a token limit or matching usage data.
-/// A chat usage frame supplies no counts for `/generate`.
 #[tokio::test]
 async fn a_stream_states_its_tokens_ahead_of_its_good_ends_report() {
     let no_usage: [&'static [u8]; 2] = [USAGE_STREAM[0], USAGE_STREAM[2]];
@@ -744,7 +717,6 @@ async fn a_hooks_last_chunk_states_the_tokens_read_ahead_of_it() {
         rest: Vec::new(),
         bytes,
     });
-    // The upstream stays open behind the chunk the hook ends at.
     let upstream = upstream_of(&USAGE_STREAM).chain(stream::pending());
     let (heard, response) = heard_relay(
         upstream,
@@ -757,7 +729,6 @@ async fn a_hooks_last_chunk_states_the_tokens_read_ahead_of_it() {
     assert_eq!(end_heard(&heard).await, "completed Ok 200 in 7 out 9");
 }
 
-/// On a cut the relay reports the failure status without tokens, even if it already saw usage.
 #[tokio::test]
 async fn a_cut_stream_states_no_tokens() {
     let chunks = vec![
@@ -780,8 +751,6 @@ async fn a_cut_stream_states_no_tokens() {
     );
 }
 
-/// A classic guard has an empty `RequestEnd`. Regardless of token limits, tenant metrics
-/// record one outcome at stream end. A cut after usage counts as interrupted with no tokens.
 #[test]
 fn a_classic_streams_tenant_reading_is_recorded_as_before() {
     let rendered = rendered_by(async {
@@ -923,7 +892,6 @@ async fn an_asked_usage_frame_is_kept_from_a_re_sliced_stream() {
     assert_eq!(end_heard(&heard).await, "completed Ok 200 in 7 out 9");
 }
 
-/// Forward the unfinished event after the last whole one. On a cut, start a separate error frame.
 #[tokio::test]
 async fn an_event_an_asked_stream_left_open_goes_on_at_its_end() {
     let route = "/v1/chat/completions";

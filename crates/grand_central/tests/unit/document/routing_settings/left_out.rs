@@ -1,19 +1,10 @@
-//! Cases of what a gateway's document in force leaves out
-//! ([`RoutingSettings::left_out`]): the families of requests its routers
-//! serve and its document binds no plan for. A record is one cause: the
-//! families of the plans the settings passed over for one refusal, with
-//! that refusal. A supplied document's record carries none.
-
 use super::*;
 
-/// What the settings' own document leaves out.
 fn left(settings: &RoutingSettings) -> Vec<LeftOut> {
     let document = settings.policy_document().expect("the settings' document");
     settings.left_out(&document).expect("the planner's answer")
 }
 
-/// A record as a case reads it: its plans, and what its refusal names: the
-/// setting no document says, or the field the controller's check refuses.
 fn read(record: &LeftOut) -> (&[PlanName], Option<&str>) {
     let named = match &record.refusal {
         Some(RoutingSettingsError::UnsupportedSetting { setting, .. }) => Some(*setting),
@@ -26,8 +17,6 @@ fn read(record: &LeftOut) -> (&[PlanName], Option<&str>) {
     (&record.plans, named)
 }
 
-/// A `cache_aware` policy that names a selection policy, which no
-/// document says.
 fn unsaid() -> PolicySettings {
     let mut unsaid = at_flag_defaults("cache_aware");
     if let PolicySettings::CacheAware {
@@ -39,7 +28,6 @@ fn unsaid() -> PolicySettings {
     unsaid
 }
 
-/// A prefix ring of `tokens` tokens.
 fn ring_of(tokens: usize) -> PolicySettings {
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
@@ -51,20 +39,12 @@ fn ring_of(tokens: usize) -> PolicySettings {
     ring
 }
 
-/// A prefix ring of 4,112 tokens: 257 blocks of the default size, one more
-/// than a request carries, so the controller's check refuses its profile.
-/// A ring of fewer tokens than one block is no such ring: the settings
-/// name its size.
 fn uncarried() -> PolicySettings {
-    ring_of(4112)
+    ring_of(65_552)
 }
 
-/// The field the check refuses a main ring by.
 const RING: &str = "profiles.prefix_hash.score[0].consistent-hash.prefix_tokens";
 
-/// Every stock policy at its flags' defaults, in each mode, over each
-/// connection mode, of one router and of many: the first plan stands,
-/// and no family is left out.
 #[test]
 fn stock_settings_leave_no_family_out() {
     let encode_mode = ModeSettings::EncodePrefillDecode {
@@ -103,10 +83,6 @@ fn stock_settings_leave_no_family_out() {
     assert_eq!(said, 180, "documents were said");
 }
 
-/// A pair mode of one router over HTTP plans a single request beside its pairs.
-/// Where the main policy reads a setting no document says, the pair's own plan
-/// stands, and the single family is left out with that setting's refusal, which
-/// [`RoutingSettings::policy_document`] says nothing of.
 #[test]
 fn a_plan_passed_over_leaves_its_family_out_with_its_refusal() {
     let keyed = RoutingSettings {
@@ -129,11 +105,6 @@ fn a_plan_passed_over_leaves_its_family_out_with_its_refusal() {
     ));
 }
 
-/// A gateway of many routers passes two plans over where the main policy has no
-/// document: its three sides, then its two families. They refuse alike, so they
-/// are one cause and one record: the encode family of the three sides, then the
-/// single family of the two families, under a refusal said once (a setting no
-/// document says, or the check's own).
 #[test]
 fn many_routers_say_once_the_refusal_two_plans_share() {
     let hashed = |main: PolicySettings| {
@@ -154,13 +125,10 @@ fn many_routers_say_once_the_refusal_two_plans_share() {
     let record = |plans: &[PlanName], named: &str| (plans.to_vec(), Some(named.to_owned()));
     let both = [PlanName::Epd, PlanName::Single];
 
-    // A setting no document says, under both plans.
     let keyed = hashed(unsaid());
     assert_eq!(keyed.policy_document(), pair_alone(&keyed));
     assert_eq!(read_all(&keyed), [record(&both, "selection_policy")]);
 
-    // The check's refusal, under both plans: the override places the
-    // main ring, so the plan of two families is checked too.
     let mut kept = hashed(uncarried());
     kept.routing_key_override.enabled = true;
     assert_eq!(kept.policy_document(), pair_alone(&kept));
@@ -171,9 +139,7 @@ fn many_routers_say_once_the_refusal_two_plans_share() {
     let unchecked = many_routers(round_robin_pairs_under(uncarried()));
     assert_eq!(read_all(&unchecked), [record(&[PlanName::Epd], RING)]);
 
-    // A regular configuration under the override keeps its own plan of
-    // single requests: the pairs are the two families' to leave out.
-    // The check names the first profile it refuses, and such a pair runs
+    // The check names the first profile it refuses, and the pair of a regular configuration runs
     // the main ring on both sides.
     let mut regular = many_routers(config(uncarried()));
     regular.routing_key_override.enabled = true;
@@ -184,13 +150,6 @@ fn many_routers_say_once_the_refusal_two_plans_share() {
     assert_eq!(read_all(&regular), [record(&pairs, &decode_ring)]);
 }
 
-/// The encode mode of many routers under a `cache_aware` main policy, its
-/// pair's sides prefix rings of eight tokens. The main policy holds the
-/// view to its own block size, a ring of eight tokens holds no block of
-/// it, and the check refuses the document of both families. The mode's
-/// own plan stands: no policy of it names a size, so the settings name the
-/// rings' and the gateway starts. The single family is left out, with the
-/// check's refusal of the first ring it met.
 #[test]
 fn a_short_ring_beside_cache_aware_leaves_single_requests_out() {
     let settings = many_routers(RoutingSettings {
@@ -213,12 +172,6 @@ fn a_short_ring_beside_cache_aware_leaves_single_requests_out() {
     );
 }
 
-/// A family stands under the last plan passed over that binds it. No settings
-/// pass two plans over for two different refusals, so the planner's record is
-/// made by hand: three sides passed over for one refusal and two families for
-/// another, beside a document of pairs alone. The encode family reads the
-/// first; the single family reads the second, though the three sides bind it
-/// too. Equal refusals read one record of both families.
 #[test]
 fn a_family_stands_under_the_last_plan_passed_over_that_binds_it() {
     let refused = |setting: &'static str| unsupported(setting, true, "no document says it");
@@ -247,9 +200,6 @@ fn a_family_stands_under_the_last_plan_passed_over_that_binds_it() {
     );
 }
 
-/// A record as one line for a person: its families by the names a document
-/// spells their plans with, a comma between, then the settings' refusal in
-/// parentheses where the record holds one.
 #[test]
 fn a_record_reads_as_its_plans_names_then_its_refusal() {
     let refusal = unsupported("one", true, "no document says it");
@@ -266,12 +216,6 @@ fn a_record_reads_as_its_plans_names_then_its_refusal() {
     assert_eq!(record.to_string(), "single");
 }
 
-/// A supplied document that binds fewer families than the gateway's routers
-/// serve answers one record, with no refusal: the settings passed no plan over
-/// for it. A gateway of many routers serves three families: under a document of
-/// single plans alone it names the pairs and the encode requests, and a binding
-/// of three sides binds pairs too, so a document of that binding alone leaves
-/// the single requests out. A gateway of one router serves its mode's family.
 #[test]
 fn a_supplied_document_names_what_it_leaves_out_with_no_refusal() {
     let under = |settings: RoutingSettings, document: &PolicySpec| {
@@ -306,20 +250,16 @@ fn a_supplied_document_names_what_it_leaves_out_with_no_refusal() {
         no_refusal(&[PlanName::Single, PlanName::Epd])
     );
     assert_eq!(under(many(), &whole), []);
-    // A document with no binding binds single requests alone.
     let mut bare = singles.clone();
     bare.bindings.clear();
     assert_eq!(
         under(many(), &bare),
         no_refusal(&[PlanName::PdPair, PlanName::Epd])
     );
-    // One router serves single requests alone, and binds them.
     assert_eq!(under(defaults(), &singles), []);
     assert_eq!(under(defaults(), &pairs), no_refusal(&[PlanName::Single]));
 }
 
-/// Settings with no document at all answer their own refusal, as the
-/// document's own call does: the call drops none.
 #[test]
 fn settings_with_no_document_answer_their_own_refusal() {
     let settings = RoutingSettings {

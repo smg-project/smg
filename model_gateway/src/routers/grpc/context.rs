@@ -1,8 +1,5 @@
-//! Request context types for the two-phase gRPC router pipeline.
-//!
-//! [`RequestContext`] owns the parsed request through the ingress phase;
-//! request building is its last reader and [`RequestContext::into_dispatch`]
-//! yields the request-free [`DispatchContext`] the dispatch phase runs on.
+//! Request context types for the two-phase gRPC router pipeline; `RequestContext::into_dispatch`
+//! drops the parsed request and yields the request-free `DispatchContext`.
 
 use std::{sync::Arc, time::Instant};
 
@@ -51,11 +48,12 @@ use super::{
     },
     spec::{MessagesTools, ResponseSpec},
     utils::{Names, ParserResolver, WorkerDecoding},
+    wire::Wire,
 };
 use crate::{
     middleware::{RequestStarted, TenantRequestMeta},
     observability::{cache_trace, metrics::Metrics},
-    policies::CacheNamespace,
+    policies::{selection_tag::PickClass, CacheNamespace},
     routers::{
         common::{
             attempt_ledger::AttemptLedger,
@@ -71,35 +69,26 @@ use crate::{
     workflow::TokenizerLoadFailures,
 };
 
-/// Ingress-phase request context: owns the parsed request.
-///
-/// Lives from request entry through request building, which is the terminal
-/// consumer — [`RequestContext::into_dispatch`] drops the request and yields
-/// the [`DispatchContext`] the post-build phase runs on.
 pub(crate) struct RequestContext {
     pub input: RequestInput,
     pub components: Arc<SharedComponents>,
     pub state: ProcessingState,
 }
 
-/// Immutable request input
 pub(crate) struct RequestInput {
     pub request_type: RequestType,
     pub headers: Option<HeaderMap>,
-    /// Canonical model ID used after aliases are resolved at request entry.
     pub model_id: String,
-    /// Captured at construction so it survives the request drop at build.
+    /// When true, `new_inner` skips alias re-resolution and `resolve_tokenizer` rejects unserved
+    /// canonical models even on a tokenizer cache hit.
+    pub model_resolved: bool,
     pub streaming: bool,
     pub tenant_request_meta: Option<TenantRequestMeta>,
-    /// Holds the reservation outcome for the whole logical request (settle on
-    /// success, denial check, streaming handoff): one per typed request, one
-    /// per iteration of a Responses request. `None` only where no caller set
-    /// one (a unit test's context).
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
+    /// Maps each `chat_request.messages` index to its caller `input` index (same length when set).
+    pub message_index_map: Option<Arc<Vec<Option<usize>>>>,
 }
 
-/// Request type variants
-/// Using Arc instead of Box to enable cheap cloning for background tasks
 pub(crate) enum RequestType {
     Chat(Arc<ChatCompletionRequest>),
     Generate(Arc<GenerateRequest>),
@@ -108,9 +97,6 @@ pub(crate) enum RequestType {
     Classify(Arc<ClassifyRequest>),
     Decisions(Arc<DecisionsRequest>),
     Messages(Arc<CreateMessageRequest>),
-    /// Audio transcription: the request plus its uploaded audio. The
-    /// preparation stage turns these into a chat-shaped backend request
-    /// inside the pipeline (no chat request is synthesized before entry).
     Transcription {
         request: Arc<TranscriptionRequest>,
         audio: Arc<AudioFile>,
@@ -122,16 +108,11 @@ fn openai_response_model(model: &str, adapter: Option<&str>) -> String {
 }
 
 impl RequestType {
-    /// Whether the request can run on SGLang alone over gRPC: selected-token
-    /// scoring (`Decisions`), and a LoRA adapter, which only SGLang selects.
-    /// Worker selection pins such a request to that runtime, and preparation
-    /// keeps its media hints with the router, as SGLang's wire has no field
-    /// for them.
     pub(crate) fn pins_sglang(&self) -> bool {
         matches!(self, Self::Decisions(_)) || self.lora_adapter().is_some()
     }
 
-    /// Adapter selection forwarded by the SGLang gRPC request builders.
+    /// The LoRA adapter the request names (`lora_path`, or a generate request's `lora_id`), if any.
     pub fn lora_adapter(&self) -> Option<&str> {
         match self {
             Self::Chat(request) => request.lora_path.as_deref(),
@@ -141,12 +122,6 @@ impl RequestType {
         }
     }
 
-    /// Overwrite the request's own `model` field.
-    ///
-    /// `Arc::make_mut` copies the request when another handle is still
-    /// alive. That cost is paid only on the alias path —
-    /// [`RequestContext::new`] skips this call entirely when the client
-    /// already used the canonical model ID.
     fn set_model(&mut self, model_id: &str) {
         fn replace(model: &mut String, model_id: &str) {
             model.clear();
@@ -167,10 +142,8 @@ impl RequestType {
         }
     }
 
-    /// Parallel samples the request asks for: 1 when unset, or when the
-    /// surface has no such parameter. With more than one, a disaggregated
-    /// decode side recomputes the prompt locally instead of pulling the
-    /// prefill side's KV.
+    /// Parallel samples the request asks for: 1 when unset or zero, or when the surface has no
+    /// such parameter.
     pub fn sampling_n(&self) -> u32 {
         match self {
             Self::Chat(r) => r.choices(),
@@ -180,8 +153,7 @@ impl RequestType {
         }
     }
 
-    /// Client-supplied backend request id (`rid`), where the protocol carries
-    /// one. Responses ids are storage-owned (`resp_*`) and never client-set.
+    /// Client-supplied backend request id (`rid`), where the protocol carries one.
     pub fn rid(&self) -> Option<&str> {
         match self {
             Self::Chat(r) => r.rid.as_deref(),
@@ -225,45 +197,20 @@ impl std::fmt::Display for FinalResponse {
     }
 }
 
-/// Shared components (injected once at creation)
 pub(crate) struct SharedComponents {
     pub tokenizer_registry: Arc<TokenizerRegistry>,
     pub worker_registry: Arc<WorkerRegistry>,
-    /// Per-request parser-name resolution (model-card override → configured
-    /// CLI `--tool-call-parser`/`--reasoning-parser` names).
     pub parser_resolver: ParserResolver,
-    /// Multimodal processing components (initialized at router creation)
     pub multimodal: Option<Arc<MultimodalComponents>>,
-    /// Whether the gateway loads tokenizers itself, at start-up and when a
-    /// worker registers. While it does, a served model without a registered
-    /// tokenizer is a transient not-ready state (the one `/readiness` reports
-    /// as "tokenizer not yet registered"), not a fault of the gateway.
     pub tokenizer_autoload: bool,
-    /// The served models whose tokenizer load was skipped or failed for good,
-    /// as the registration workflow recorded them: a request for one of them
-    /// is answered 503 `tokenizer_load_failed` without a retry hint, instead
-    /// of the not-ready 503 of a load in flight.
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
-    /// The tables the registered tokenizers' response templates compile into, which the parser
-    /// name `hf` selects (see `regular::symphony::template`).
     pub templates: Arc<Templates>,
 }
 
-/// Ingress-phase state (evolves through preparation, worker selection,
-/// client acquisition, encode, and request building).
 #[derive(Default)]
 pub(crate) struct ProcessingState {
-    // Stage 1: Preparation outputs
     pub preparation: Option<PreparationOutput>,
 
-    /// The parser names the request's model's cards set (its workers' labels), resolved once
-    /// in preparation (`reading::prepare`: one resolution, a walk over the model's workers per
-    /// name) and read by request building in its place (`reading::reasoning_decision`,
-    /// `reading::decide`, `backed_plan::build`), which hands them to the response spec
-    /// (`ChatResponseSpec::parser_names`, `MessagesResponseSpec::parser_names`) for the
-    /// response stages' two readers (`processor`, `streaming`): one resolution per request.
-    /// `None` on the endpoints whose preparation resolves no names; a read then resolves them
-    /// itself.
     pub parser_names: Option<Names>,
 
     /// The provider profile of the request's model (`ProviderProfile::for_model`), derived once
@@ -271,6 +218,8 @@ pub(crate) struct ProcessingState {
     /// derivation of their own (the constraint's tool-call reading, request building, the
     /// response spec). `None` on the other endpoints; a read then derives it itself.
     pub provider: Option<ProviderProfile>,
+    /// MiniMax aliases can name a different stream contract from the served model.
+    pub alias_wire: Option<Wire>,
     /// The table's replay of the rendered prompt, as preparation read it for the forced call's
     /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a
     /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
@@ -279,96 +228,46 @@ pub(crate) struct ProcessingState {
     /// The output format selected during preparation, retained for request building.
     pub reading: Option<Reading>,
 
-    /// A Messages request's tools, taken out of the request by the route
-    /// while it still owned it (`MessagesTools::take_from`) and stored by
-    /// `RequestContext::for_messages`: the Messages preparation clones them
-    /// (a flag and an `Arc`) into the response spec. `None` only for a
-    /// context of another request type.
     pub messages_tools: Option<MessagesTools>,
 
-    /// Owned here rather than inside `PreparationOutput` so EPD's `EncodeStage`
-    /// can borrow it for the with-pixels encode serialization before request
-    /// building `take()`s it for the prefill serialization.
+    /// Owned here rather than in `PreparationOutput` so EPD's `EncodeStage` can borrow it for the
+    /// encode serialization before request building `take()`s it.
     pub multimodal_intermediate: Option<MultimodalIntermediate>,
 
     /// Media references kept for a worker that processes them itself; never
     /// `Some` together with `multimodal_intermediate`. Request building takes it.
     pub multimodal_refs: Option<MediaPlan>,
 
-    /// `multimodal_refs` as worker selection assembled it to key an
-    /// encode-prefill-decode request's encoders: request building sets this
-    /// list on the wire in place of assembling the plan again. `None` where
-    /// selection assembled none.
     pub assembled_media_refs: Option<vllm::MediaRefs>,
 
-    /// Resolved image anchor for vLLM's image-only encoder fan-out.
     pub image_anchor: Option<u32>,
 
-    /// Set once request building attached media references, so retry
-    /// re-selection stays pinned to workers that accept them.
     pub media_refs_forwarded: bool,
 
-    /// The selected worker's constrained decoding, set when request building
-    /// let its policy choose the request's constraint
-    /// (`regular::symphony::constraint::WorkerConstraint::by_policy`), so retry
-    /// re-selection stays on workers that decide alike
-    /// (`utils::WorkerDecoding::decides_alike`).
     pub constraint_decided_on: Option<WorkerDecoding>,
 
-    /// With forwarded references: which of the workers that process them the
-    /// plan may use (the gateway's own pipeline alone for a family only it
-    /// expands, the engine's own processors alone for audio, either
-    /// otherwise). Set in preparation with `multimodal_refs`; worker
-    /// selection and the retry pin read it.
     pub media_refs_pipeline: PipelinePin,
 
-    /// With forwarded references: they carry per-item hints, so only a
-    /// worker that applies them may take the plan. Set in preparation with
-    /// `multimodal_refs`; worker selection and the retry pin read it.
     pub media_refs_hints: bool,
 
-    /// With forwarded references: they carry non-`auto` per-item `detail`, so
-    /// only a worker that applies `detail` (`mm_item_detail`, or a
-    /// prepared-input encoder) may take the plan. Set in preparation with
-    /// `multimodal_refs`; worker selection and the retry pin read it.
     pub media_refs_detail: bool,
 
-    /// `Some` iff the request is multimodal EPD and worker selection produced
-    /// encode assignments: the encode stage's plan, by handoff. Request building
-    /// injects a rendezvous plan's bootstrap info and drops the prefill pixels;
-    /// request execution `take()`s the plan (a push plan's encode call runs before
-    /// the prefill/decode dispatch).
     pub encode_outputs: Option<EncodeOutputs>,
 
-    /// Share of the in-flight media budget this request holds until the
-    /// engines have its body.
     pub multimodal_inflight: Option<InflightPermit>,
 
-    /// Resolved tokenizer (set once in preparation, reused in response processing)
-    /// This avoids redundant registry lookups across pipeline stages.
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
 
-    // Stage 2: Worker selection outputs
     pub workers: Option<WorkerSelection>,
 
-    /// Effective sticky key (header wins, rid-derived falls back), recorded by
-    /// worker selection so load guards account keyed load identically.
     pub sticky_key: Option<String>,
 
-    /// Selection inputs that survive the request drop, captured by worker
-    /// selection for per-attempt re-selection in the dispatch phase.
     pub routing_snapshot: Option<RoutingSnapshot>,
 
-    // Stage 3: Client acquisition outputs
     pub clients: Option<ClientSelection>,
 
-    /// Prefill admission slot, taken during PD/EPD worker selection and
-    /// handed to the dispatch that runs the Prefill side, which says the
-    /// prefill's send.
     pub pd_prefill_guard: Option<PrefillAhead>,
 
-    // Response processing state seeded during ingress (stop decoder, router
-    // stop obligations, derived skip_special_tokens).
     pub response: ResponseState,
 }
 
@@ -383,54 +282,22 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
-    /// Image markers for the classic Prefill token tree, retained on retry.
     pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
-    /// The body's `rid`, kept at first selection where a retry reads it: the
-    /// sticky key derives from it again. It stands in the derived key's
-    /// place, so the dispatch context keeps its size class. A pair's stage
-    /// of a gateway that runs an engine keeps it too where no key derives
-    /// from it, for the call of a decode asked again behind its prefill: a
-    /// pair's retry drops that one, and neither of its calls states it.
     pub rid: Option<String>,
-    /// The request's cache namespace, derived once at first selection.
     pub cache_namespace: Option<CacheNamespace>,
-    /// The request carries pixel media (an image or a video), noted at first
-    /// selection: a retry keeps the workers that take it (regular mode's
-    /// single worker; the prefill side of prefill/decode mode, see worker
-    /// selection's `prefill_side_needs_vision`) on ones with a vision encoder,
-    /// as the first attempt did.
     pub needs_vision: bool,
-    /// The request's disaggregated decode side needs a worker with a vision
-    /// encoder (worker selection's `decode_side_needs_vision`: prefill/decode
-    /// mode only), noted at first selection so a retry re-selects under the
-    /// same demand.
     pub decode_needs_vision: bool,
-    /// The model's language model computes token positions from the grid
-    /// tensors, noted at first selection so a retry, a second ask for the
-    /// decode and the dispatch read the decode side's form under the same
-    /// answer: a language-model-only decode worker takes a request's decode
-    /// side stripped only when it is `false`. It is the spec's answer the
-    /// preprocessed media carries
-    /// (`MultimodalIntermediate::language_model_reads_grids`), or a
-    /// references plan's (`MediaPlan::language_model_reads_grids`) for a
-    /// single-sample request in prefill/decode mode; `true`, the answer that
-    /// keeps the refusal, for every other request. The snapshot has no
-    /// default: worker selection writes every field.
+    /// A language-model-only decode worker takes a request's decode side stripped only when this is
+    /// `false`; `true`, the answer that keeps the refusal, unless the request's preprocessed media
+    /// or its single-sample prefill-decode media plan answers.
     pub language_model_reads_grids: bool,
-    /// The cache partition fields the request carries. The first selection
-    /// writes it. A retry and `decode_again` use it to keep the workers that
-    /// apply the fields.
     pub cache_partition: CachePartitionDemand,
-    /// The wire the first selection held the request to (an SGLang-only
-    /// request's), which any later selection of the request is held to too.
     pub runtime_pin: Option<WireConstraint>,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
-    /// Capture the wire-compatibility constraints implied by `workers` and the
-    /// request's media-reference flags so retries keep compatible candidates.
     fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
@@ -447,8 +314,6 @@ impl WireConstraint {
                 hints,
                 detail,
             },
-            // The prefill side builds the request, so its transport is the
-            // plan's (a gRPC servicer, or a TokenSpeed engine's ZMQ wire).
             WorkerSelection::Disaggregated {
                 prefill,
                 runtime_type,
@@ -465,71 +330,34 @@ impl WireConstraint {
     }
 }
 
-/// Post-build request context.
-///
-/// Invariant, by construction: there is no request field here, so the
-/// dispatch phase (worker re-selection, dispatch, response processing,
-/// streaming) cannot reach the parsed request — it dropped in
-/// [`RequestContext::into_dispatch`]. `ResponseSpec` is the only
-/// request-derived input past this point.
 pub(crate) struct DispatchContext {
     pub root_request_id: Option<String>,
-    /// The id the request-id middleware gave the request, for a line written
-    /// about it outside its span (a retry's re-selection); always present,
-    /// unlike `root_request_id`, which cache tracing alone fills.
     pub request_id: Option<String>,
     pub cache_trace: Option<String>,
     pub attempt: u32,
-    /// The request's bookkeeping across attempts: circuit-breaker charges
-    /// and the workers whose answer was definitive.
     pub ledger: AttemptLedger,
-    /// Engines (base URLs) a failed attempt of this request dispatched to;
-    /// a retry's re-selection skips them while another available worker is
-    /// left (see `placement::PlacementInputs::tried`).
     pub tried: Vec<String>,
-    /// Canonical model ID (routing, registries).
     pub model_id: String,
-    /// Model the response reports, captured from the request at the build
-    /// boundary.
     pub dispatch_model: String,
     pub streaming: bool,
-    /// The request's wall-clock second (the `created` its responses report):
-    /// the request's one wall-clock read, taken when its charge id was minted
-    /// at the edge (see `helpers::request_wall_clock`).
     pub created: u64,
     pub headers: Option<HeaderMap>,
-    /// The request's caller, as its route's meta names it, moved here at
-    /// the build: a retry's selection states it to Grand Central again,
-    /// under the spec in force at that attempt.
     pub caller: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
     pub routing: RoutingSnapshot,
     pub wire: WireConstraint,
-    /// The selected worker's constrained decoding, when its policy chose the
-    /// plan's constraint; a retry re-selects only workers that decide alike.
     pub constraint_decided_on: Option<WorkerDecoding>,
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
     pub workers: Option<WorkerSelection>,
     pub sticky_key: Option<String>,
     pub clients: Option<ClientSelection>,
-    /// Consumed by the first dispatch; a rendezvous retry re-dispatches only the
-    /// prefill/decode sides against the already-running encode jobs (a push plan
-    /// carrying media is not retried).
     pub encode_outputs: Option<EncodeOutputs>,
-    /// The watch on a rendezvous plan's encode dispatch, made when the first
-    /// attempt launched the encode jobs beside its pair (see
-    /// `request_execution::launch_encode_dispatch`); a replay's prefill side
-    /// waits at the same rooms on the same jobs, so it races the same watch
-    /// and a failed send ends its wait too. `None` for a push plan, a
-    /// text-only request, or a plan with nothing to encode.
+    /// Kept across attempts: a replay waits on the first attempt's encode sends, which this keeps
+    /// alive, and a failure among them ends the replay's wait.
     pub encode_watch: Option<EncodeWatch>,
     pub multimodal_inflight: Option<InflightPermit>,
-    /// Set for each attempt before it dispatches. Response processing is
-    /// its last reader and takes it.
     pub dispatch: Option<DispatchMetadata>,
     pub load_guards: Option<LoadGuards>,
-    /// Prefill admission slot for the next PD/EPD dispatch, held ahead of
-    /// the prefill's send; a retry's reselection refills it.
     pub pd_prefill_guard: Option<PrefillAhead>,
     pub response: ResponseState,
 }
@@ -541,11 +369,7 @@ impl DispatchContext {
     }
 }
 
-/// An output one pipeline stage leaves on the context for the stages after
-/// it, with the failure those stages report when it is not there.
 pub(crate) trait StageOutput {
-    /// The code and the message of that failure: one pair per output,
-    /// whichever stage notices it missing.
     const NOT_COMPLETED: (&'static str, &'static str);
 }
 
@@ -600,9 +424,6 @@ impl<T: StageOutput> StageOutput for &mut T {
     const NOT_COMPLETED: (&'static str, &'static str) = T::NOT_COMPLETED;
 }
 
-/// `output` as the stage `function` found it on the context, or the failure
-/// every stage reports when the earlier stage that produces it has not run:
-/// logged once, under the output's one code, whichever stage noticed.
 pub(crate) fn stage_output<T: StageOutput>(
     output: Option<T>,
     function: &'static str,
@@ -614,66 +435,36 @@ pub(crate) fn stage_output<T: StageOutput>(
     })
 }
 
-/// The failure a response-processing stage `function` reports when the
-/// dispatch handed it another request kind's [`ResponseSpec`]: logged once
-/// under the stage that noticed, one code for every stage.
 pub(crate) fn wrong_response_spec(function: &'static str) -> axum::response::Response {
     error!(function = function, "Wrong response spec");
     internal_error("wrong_response_spec", "Wrong response spec")
 }
 
-/// Everything request building hands the dispatch phase.
 pub(crate) struct BuildOutput {
     pub plan: ExecutionPlan,
     pub spec: ResponseSpec,
     pub stamp: AttemptStamp,
 }
 
-/// Per-attempt plan stamping inputs, captured at build so retries reproduce
-/// exactly what a fresh build would have minted for the new attempt.
 pub(crate) struct AttemptStamp {
     pub id: IdStamp,
-    /// Which sampling fields the client left unset; retry attempts re-apply
-    /// the newly selected worker's defaults through this mask.
     pub sampling_mask: Option<SamplingDefaultsMask>,
-    /// Pre-default values of the masked fields, so re-application never
-    /// carries a previous attempt's worker defaults forward.
     pub sampling_baseline: Option<SamplingBaseline>,
-    /// The tool constraint as each attempt's worker must take it: a forced
-    /// call's before any worker shaped it, with the tool parser that shapes
-    /// it, or what derives the table's `auto` tag for a worker's grammar
-    /// start; retry attempts re-shape it for the newly selected worker's
-    /// engine, as the build did for the first.
     pub tool_constraint: Option<ToolConstraintStamp>,
-    /// Mode::PrefillDecode only (mirrors the build stage's flag).
     pub inject_pd_metadata: bool,
 }
 
-/// What the encode stage planned for an EPD request, by its handoff.
-///
-/// Not `#[derive(Debug)]`: `EncodeDispatchPlan` transitively holds
-/// non-`Debug` raw proto payloads (`TokenSpeedMultimodalItem`).
 pub(crate) enum EncodeOutputs {
-    /// SGLang references and binding budget; E/P/D start together at execution.
     PreparedInput(Box<PreparedInputPlan>),
-    /// Per-item bootstrap rendezvous info for the prefill request, plus the
-    /// dispatch plan that fans out to the encode workers beside the
-    /// prefill/decode pair. Owns the encode jobs' SHM/RDMA Drop guards:
-    /// dropping this before request execution dispatches (early return /
-    /// cancellation) reclaims the staged `/dev/shm` segments via
-    /// `PreparedEncodeItem`'s `Drop`.
+    /// Owns the encode jobs' SHM/RDMA Drop guards: dropping this before dispatch reclaims the
+    /// staged `/dev/shm` segments.
     Rendezvous {
         bootstrap_info: Vec<EncodeItemBootstrapInfo>,
         dispatch: EncodeDispatchPlan,
     },
-    /// The encoder the built prompt goes to first, at dispatch (under an image
-    /// anchor, the encoders its images fan out to), and the consumer
-    /// destination its transfers go to.
     Push(PushEncodePlan),
 }
 
-/// Execution shape produced by request building. Retained until the retry
-/// window closes; each attempt dispatches a clone (the last moves it).
 #[derive(Clone)]
 pub(crate) enum ExecutionPlan {
     Single(ProtoRequest),
@@ -681,18 +472,13 @@ pub(crate) enum ExecutionPlan {
     EncodePrefillDecode {
         request: ProtoGenerateRequest,
     },
-    /// Batched completion fan-out: one backend request per prompt, all
-    /// dispatched with the disaggregation shape given by `kind`. Sub-request
-    /// ids are `{shared_request_id}-p{i}`; the client-visible response id is
+    /// Sub-request ids are `{shared_request_id}-p{i}`; the client-visible response id is
     /// `shared_request_id`.
     Batch {
         kind: ExecutionPlanKind,
         shared_request_id: String,
         requests: Vec<ProtoGenerateRequest>,
     },
-    /// Batched embedding fan-out: one backend request per input, in the
-    /// request's order, answered as one list. Sub-request ids are
-    /// `{shared_request_id}-p{i}`.
     EmbedBatch {
         shared_request_id: String,
         requests: Vec<ProtoEmbedRequest>,
@@ -706,10 +492,6 @@ pub(crate) enum ExecutionPlanKind {
     EncodePrefillDecode,
 }
 
-/// The mode's settings for the request a stage builds: which execution plan
-/// it becomes, and whether the prefill-decode metadata is injected into it.
-/// Read once off the mode by the pipeline and held by every request-building
-/// stage as one value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlanSettings {
     pub inject_pd_metadata: bool,
@@ -717,8 +499,6 @@ pub(crate) struct PlanSettings {
 }
 
 impl PlanSettings {
-    /// The mode-bearing part of a stage's descriptor in the pipeline parity
-    /// test: one form for every stage that holds the settings.
     #[cfg(test)]
     pub(crate) fn signature(self) -> String {
         format!(
@@ -729,13 +509,8 @@ impl PlanSettings {
 }
 
 impl ExecutionPlan {
-    /// Whether a retry of this plan would replay a replica-bound encode
-    /// handoff: under a push handoff (`handoff`, the selected runtime's
-    /// row) the encoder rewrites an attempt's clone with handles bound to
-    /// the prefill replica it reserved on, and the retained pre-encode plan
-    /// cannot replay them after any attempt failure. A plan without media
-    /// encodes nothing, and a rendezvous handoff keeps its rooms across a
-    /// re-selected pair.
+    /// Under a push handoff the encoder binds an attempt's clone to the prefill replica it reserved
+    /// on, so the retained pre-encode plan cannot replay that binding after a failure.
     pub(crate) fn replays_replica_bound_handoff(&self, handoff: Option<EncodeHandoff>) -> bool {
         if handoff != Some(EncodeHandoff::Push) {
             return false;
@@ -804,10 +579,6 @@ impl ExecutionPlan {
         }
     }
 
-    /// Serialized wire size of the built request(s), for the release metric:
-    /// each request's encoded length to the byte, at a count of its prompt
-    /// ids in place of prost's walk of them, which takes the ids out of the
-    /// request and puts them back.
     pub(crate) fn wire_len(&mut self) -> usize {
         match self {
             Self::Single(request) => request.counted_wire_len(),
@@ -825,9 +596,8 @@ impl ExecutionPlan {
         }
     }
 
-    /// Set the engine request id on a non-batch plan. A batch plan here is a
-    /// build-stage wiring bug (its sub ids are stamped individually): fail
-    /// rather than let a retry re-dispatch the previous attempt's ids.
+    /// A batch plan here is a build-stage wiring bug: fail rather than let a retry re-dispatch the
+    /// previous attempt's ids.
     pub(crate) fn set_request_id(
         &mut self,
         request_id: String,
@@ -856,9 +626,6 @@ impl ExecutionPlan {
         }
     }
 
-    /// The prompt's token ids as a retry's routing hint (a batch's first
-    /// prompt, as the first selection used): the plan is retained for as long
-    /// as a retry can happen, so the routing snapshot keeps no copy of them.
     pub(crate) fn routing_token_ids(&self) -> &[u32] {
         match self {
             Self::Single(request) => request.token_ids(),
@@ -870,7 +637,17 @@ impl ExecutionPlan {
         }
     }
 
-    /// Every generate request in the plan, for per-attempt re-stamping.
+    pub(crate) fn total_input_token_count(&self) -> usize {
+        match self {
+            Self::Single(request) => request.token_ids().len(),
+            Self::PrefillDecode(request) | Self::EncodePrefillDecode { request } => {
+                request.token_ids().len()
+            }
+            Self::Batch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+            Self::EmbedBatch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+        }
+    }
+
     pub(crate) fn generate_requests_mut(
         &mut self,
     ) -> impl Iterator<Item = &mut ProtoGenerateRequest> {
@@ -884,10 +661,6 @@ impl ExecutionPlan {
     }
 }
 
-/// Output from preparation stage (Step 1)
-///
-/// Each request type produces its own variant, eliminating optional fields
-/// that are always None for certain pipelines.
 pub(crate) enum PreparationOutput {
     Decisions {
         items: Vec<DecisionPrompt>,
@@ -896,24 +669,14 @@ pub(crate) enum PreparationOutput {
     Chat {
         token_ids: Vec<u32>,
         processed_messages: super::ProcessedMessages,
-        /// Request building decides on the selected worker
-        /// (`regular::symphony::worker_constraint`).
         tool_constraints: PreparedConstraint,
     },
     Messages {
         token_ids: Vec<u32>,
         processed_messages: super::ProcessedMessages,
         tool_constraints: PreparedConstraint,
-        /// The response spec, built by preparation: the template rendered
-        /// the view of its chat tools that `tool_choice` leaves (see
-        /// `MessagesResponseSpec`).
         spec: Box<super::spec::MessagesResponseSpec>,
     },
-    /// Transcription reuses the chat backend request shape. The chat-shaped
-    /// request is synthesized here (inside the pipeline) from the family's
-    /// prompt convention, so request building reads it in place of a
-    /// client-supplied chat request; `format`/`family` flow into the
-    /// response spec.
     Transcription {
         token_ids: Vec<u32>,
         processed_messages: super::ProcessedMessages,
@@ -922,10 +685,7 @@ pub(crate) enum PreparationOutput {
         family: &'static dyn TranscriptionFamily,
     },
     Completion {
-        /// One entry per prompt; scalar requests carry exactly one.
         items: Vec<CompletionItem>,
-        /// `Some` iff multiple prompts: their texts joined for routing,
-        /// mirroring the HTTP router's `extract_text_for_routing`.
         joined_routing_text: Option<String>,
     },
     Generate {
@@ -937,23 +697,18 @@ pub(crate) enum PreparationOutput {
     Embedding { inputs: Vec<EmbeddingInput> },
 }
 
-/// One tokenized completion prompt.
 pub(crate) struct CompletionItem {
     pub text: String,
     pub token_ids: Vec<u32>,
 }
 
-/// One input of an embedding or classification request: a text the gateway
-/// tokenized, or the token ids the client sent (no text beside them; the
-/// engine embeds from the ids).
 pub(crate) struct EmbeddingInput {
     pub text: Option<String>,
     pub token_ids: Vec<u32>,
 }
 
 impl PreparationOutput {
-    /// Token IDs (common to all variants). Batched completions expose the
-    /// first prompt's tokens as the routing-affinity proxy.
+    /// The prompt's token ids: for a batch, the first item's, or empty when it has none.
     pub fn token_ids(&self) -> &[u32] {
         match self {
             Self::Decisions { items, .. } => {
@@ -972,10 +727,8 @@ impl PreparationOutput {
         }
     }
 
-    /// Total input token count across every item -- for accounting (rate-limit
-    /// reservation), not routing. Unlike `token_ids()`, which exposes only the
-    /// first prompt as a routing-affinity proxy, a batched `Completion`
-    /// request's real input cost is the sum of every prompt in the batch.
+    /// Total input token count across every item -- for accounting (rate-limit reservation), not
+    /// routing.
     pub fn total_input_token_count(&self) -> usize {
         match self {
             Self::Decisions { items, .. } => items.iter().map(|item| item.token_ids.len()).sum(),
@@ -985,10 +738,8 @@ impl PreparationOutput {
         }
     }
 
-    /// Longest single input in tokens -- what the engine's context window
-    /// bounds. Every prompt of a batched `Completion` and every input of an
-    /// `Embedding` batch is dispatched as its own engine request, so the
-    /// window applies per item, not to their sum and not to the first alone.
+    /// Each prompt of a batched `Completion` and each `Embedding` input is its own engine request,
+    /// so the context window applies per item.
     pub fn max_input_token_count(&self) -> usize {
         match self {
             Self::Decisions { items, .. } => items
@@ -1010,8 +761,8 @@ impl PreparationOutput {
         }
     }
 
-    /// Text for worker routing: the request's original text.
-    /// Chat/Messages borrow from processed_messages.text to avoid a redundant clone.
+    /// The text worker routing reads, or `None` when none is kept: a completion's joined prompts
+    /// when set, else a batch's first item's text.
     pub fn routing_text(&self) -> Option<&str> {
         match self {
             Self::Decisions { items, .. } => items.first().map(|item| item.text.as_str()),
@@ -1042,20 +793,10 @@ pub(crate) struct EncodeWorkerAssignment {
     pub worker: Arc<dyn Worker>,
 }
 
-/// Worker selection (Step 2)
 pub(crate) enum WorkerSelection {
     /// The one worker of a single request, as its placement answered it: the
     /// request's load guard is made from the answer ([`LoadGuards::new`]).
     Single { worker: Placed },
-    /// Disaggregated prefill/decode selection. EPD layers per-item encode
-    /// assignments on top; plain PD leaves `encode_assignments` unset.
-    ///
-    /// The decode is kept as its placement answered it: its load guard is
-    /// made from the answer ([`LoadGuards::new`],
-    /// [`LoadGuards::behind_prefill`]). The prefill's load is a plain guard
-    /// of its worker, held where the Prefill admission took its slot. What
-    /// its answer owes its send goes with that load ([`PrefillAhead`]), and
-    /// the dispatch says the send where the prefill goes out.
     Disaggregated {
         encode_assignments: Option<Vec<EncodeWorkerAssignment>>,
         prefill: Arc<dyn Worker>,
@@ -1064,65 +805,49 @@ pub(crate) enum WorkerSelection {
     },
 }
 
-/// Client selection (Step 3)
 #[derive(Clone)]
 pub(crate) enum ClientSelection {
     Single {
         client: BackendClient,
     },
-    /// Disaggregated prefill/decode scheduler clients. EPD encode workers are
-    /// contacted directly from `WorkerSelection::Disaggregated` assignments.
     Disaggregated {
         prefill: BackendClient,
         decode: BackendClient,
     },
 }
 
-/// Dispatch metadata (Step 5)
 #[derive(Clone)]
 pub(crate) struct DispatchMetadata {
     pub request_id: String,
     pub model: String,
     pub created: u64,
     pub weight_version: Option<String>,
+    pub selection: Option<PickClass>,
 }
 
-/// Load guards for worker load tracking
-/// Automatically decrements load when dropped
 pub(crate) enum LoadGuards {
     Single {
         _guard: WorkerLoadGuard,
     },
-    /// Disaggregated guards cover the decode side only. The Prefill load is
-    /// a `PrefillLoadGuard` that drops when the Prefill phase ends.
+    /// The Prefill load is a `PrefillLoadGuard` that drops when the Prefill phase ends.
     Disaggregated {
         _decode: WorkerLoadGuard,
     },
-    /// Batched completion fan-out: one guard set per sub-request so load-aware
-    /// policies see the real backend concurrency.
     Batch {
         _guards: Vec<LoadGuards>,
     },
-    /// A disaggregated dispatch whose bootstrap rooms the PD admission gate
-    /// claimed before it was allowed to send. The claim rides with the guards
-    /// so it is released on every path the dispatch can end on — an early
-    /// error, a failed side, a client disconnect, a retry, or completion.
     Admitted {
         _admission: PdAdmissionGuard,
         _guards: Box<LoadGuards>,
     },
-    /// The dispatch's upstream span rides with the guards, so it ends when
-    /// they are released: at the response stream's last frame, the client's
-    /// disconnect, an upstream error or a retry, not at dispatch.
     Traced {
         _span: StreamSpan,
         _guards: Box<LoadGuards>,
     },
 }
 
-/// A span held open across a response stream. Released, it is entered once
-/// more: the OpenTelemetry layer stamps a span's end at its last exit, not
-/// at its close, so a span merely held would still end at dispatch.
+/// The OpenTelemetry layer stamps a span's end at its last exit, not its close, so the span is
+/// entered once more on drop or it would end at dispatch.
 pub(crate) struct StreamSpan(tracing::Span);
 
 impl Drop for StreamSpan {
@@ -1132,10 +857,8 @@ impl Drop for StreamSpan {
 }
 
 impl LoadGuards {
-    /// The guards of an attempt whose every side goes out with the dispatch
-    /// that follows: each is made from its placement's answer, which says
-    /// the dispatch where Grand Central placed the request.
-    // Always in line: on every request's path, and the call cost more than the body.
+    /// The load guard of a selection the next dispatch sends to at once: the single worker's, or
+    /// the decode side's for a pair.
     #[inline(always)]
     pub fn new(selection: &WorkerSelection, routing_key: Option<&str>) -> Self {
         match selection {
@@ -1148,16 +871,8 @@ impl LoadGuards {
         }
     }
 
-    /// [`Self::scaled`] for a pair whose dispatch says the decode's send
-    /// apart from its guards' making: a pair Grand Central placed
-    /// ([`Placed::owed_behind_prefill`]) whose dispatch may refuse the
-    /// request, or wait for the prefill, ahead of that send. A classic
-    /// pair's takes [`Self::scaled`]. Each decode guard is made ahead of
-    /// its send ([`Placed::ahead`]): the decode is counted from here, once
-    /// for each of the `count` sub-requests, and the dispatch says the send
-    /// where the decode goes out ([`Self::map_decode`]: in
-    /// `execute_sequential_pd` for one request, in `execute_batch_dispatch`
-    /// for a batch).
+    /// Like [`Self::scaled`], but a pair's decode guard is made ahead of its send, for a dispatch
+    /// that may refuse or wait for the prefill first ([`Placed::owed_behind_prefill`]).
     pub fn behind_prefill(
         selection: &WorkerSelection,
         routing_key: Option<&str>,
@@ -1178,17 +893,11 @@ impl LoadGuards {
         }
     }
 
-    /// Hands the decode's guard of a pair to `with` and keeps the guard it
-    /// answers in its place: for the decode asked again, which may move the
-    /// guard to another worker, and for the decode's send. The first decode
-    /// guard of a batch takes the call. Guards that hold no decode's are
-    /// left as they are.
     pub(crate) fn map_decode(&mut self, with: impl FnOnce(WorkerLoadGuard) -> WorkerLoadGuard) {
         let Some(held) = self.decode_guards() else {
             return;
         };
-        // The decode's guard is moved out for the call and back, where it
-        // stands: the placeholder counts nothing and allocates nothing.
+        // The placeholder counts nothing and allocates nothing.
         let empty = Self::Batch {
             _guards: Vec::new(),
         };
@@ -1200,8 +909,6 @@ impl LoadGuards {
         };
     }
 
-    /// The guards that hold a pair's decode guard, under whatever rides
-    /// with them: the first of a batch.
     fn decode_guards(&mut self) -> Option<&mut Self> {
         match self {
             Self::Disaggregated { .. } => Some(self),
@@ -1213,9 +920,6 @@ impl LoadGuards {
         }
     }
 
-    /// Whether an admission claim rides with these guards
-    /// ([`Self::admitted`]): the dispatch then holds its rooms at its
-    /// decode's gate.
     pub(crate) fn claimed(&self) -> bool {
         match self {
             Self::Admitted { .. } => true,
@@ -1224,10 +928,6 @@ impl LoadGuards {
         }
     }
 
-    /// The decode moved to another worker behind its prefill: `claim` is
-    /// what that worker's gate seated for the dispatch, `None` where its
-    /// engine reports no window. It takes the place of the claim at the
-    /// first decode's gate, which is let go here.
     pub(crate) fn claim_moved(&mut self, claim: Option<PdAdmissionGuard>) {
         let guards = std::mem::replace(
             self,
@@ -1242,10 +942,8 @@ impl LoadGuards {
         *self = Self::admitted(claim, guards);
     }
 
-    /// Bind an admission claim to the dispatch's guards, so the rooms it
-    /// reserved outlive nothing else. `None` (the engine reports no window)
-    /// returns the guards untouched.
-    // Always in line: on every request's path, and the call cost more than the body.
+    /// Ties an admission claim to the guards, so the claim is held exactly as long as they are;
+    /// with `None`, the guards unchanged.
     #[inline(always)]
     pub fn admitted(admission: Option<PdAdmissionGuard>, guards: Self) -> Self {
         match admission {
@@ -1265,7 +963,7 @@ impl LoadGuards {
         }
     }
 
-    /// One guard set per concurrent sub-request.
+    /// The guards of `count` concurrent sub-requests: one [`Self::new`] set for each.
     pub fn scaled(selection: &WorkerSelection, routing_key: Option<&str>, count: usize) -> Self {
         if count <= 1 {
             Self::new(selection, routing_key)
@@ -1278,12 +976,6 @@ impl LoadGuards {
         }
     }
 
-    /// The handle on the end of the single request these guards count
-    /// ([`RequestEnd::of`]), asked of its guard under whatever rides with
-    /// it. A batch's sub-requests are one placement: the first guard made
-    /// from its answer keeps Grand Central's side of it, and that guard
-    /// is asked. A pair's guards hand the empty handle here: its decode's
-    /// is asked apart ([`Self::decode_end`]).
     pub(crate) fn end(&self) -> RequestEnd {
         match self {
             Self::Single { _guard } => RequestEnd::of(_guard),
@@ -1293,9 +985,6 @@ impl LoadGuards {
         }
     }
 
-    /// [`Self::end`] for a pair: the handle on the end of the decode these
-    /// guards count. The pair's prefill tells its own end through its load.
-    /// A single request's guards hand the empty handle here.
     pub(crate) fn decode_end(&self) -> RequestEnd {
         match self {
             Self::Disaggregated { _decode } => RequestEnd::of(_decode),
@@ -1308,81 +997,63 @@ impl LoadGuards {
     }
 }
 
-/// Response processing state (Step 6)
 #[derive(Default)]
 pub(crate) struct ResponseState {
-    /// Stop sequence decoder
     pub stop_decoder: Option<StopSequenceDecoder>,
 
-    /// When set, the gateway matches string stops only outside thoughts.
     pub stop_rest: Option<Arc<StopRest>>,
 
-    /// Stops removed by `BackendClient::finalize_generate_request`. Decoders read the request.
     pub router_stop_obligations: Vec<String>,
 
-    /// Derived skip_special_tokens for streaming (set in preparation, read in response_processing).
-    /// Stored here because PreparationOutput is consumed by request_building before
-    /// response_processing runs.
+    /// Stored here because `PreparationOutput` is consumed by request building before response
+    /// processing runs.
     pub skip_special_tokens: Option<bool>,
 
-    /// Execution result (streams from workers)
     pub execution_result: Option<ExecutionResult>,
 
-    /// Final processed response
     pub final_response: Option<FinalResponse>,
 
-    /// The engine's counters of a non-streamed chat, messages or
-    /// transcription answer, as the response stage recorded them for the
-    /// settlement: the client-facing usage drops the rendered prompt tokens
-    /// the provider does not bill and may carry the gateway parser's
-    /// reasoning split instead of the engine's count, the Messages shape
-    /// reports no cache hits at all, and a transcript carries no usage.
-    /// `None` for the shapes whose response carries the engine's counters
-    /// unchanged (completion, generate, decisions, embeddings, classify).
+    /// The engine's counters of a collected chat, messages or transcription answer, which the
+    /// settlement reads: the client-facing usage differs from them.
     pub engine_counts: Option<TokenCounts>,
 
-    /// The rendered prompt of a chat request that asked for it
-    /// (`return_prompt_text`), kept by request building where the wire lets
-    /// the text go, which is where no media travels with the prompt
-    /// (`backed_plan::build`), and taken by the answer. Here and
-    /// not on the response spec: every attempt but the last dispatches a
-    /// clone of the spec, and the text is moved to the answer, never copied.
+    /// Kept here, not on the response spec: every attempt but the last dispatches a clone of the
+    /// spec, and the text is moved to the answer, never copied.
     pub prompt_text: Option<String>,
 }
 
 impl RequestContext {
-    /// Build a context, resolving a model alias to its canonical model ID.
-    ///
-    /// This is the single place the gRPC pipeline canonicalizes. Both
-    /// `input.model_id` and the request's own `model` field are rewritten, so
-    /// every stage below — worker selection, tokenizer lookup, parser
-    /// selection, tool call ID format — reads the canonical ID without
-    /// resolving anything itself.
-    ///
-    /// One visible consequence: the response reports the canonical model ID,
-    /// not the alias the client sent. That matches how the OpenAI API answers
-    /// with the model it actually ran.
     fn new(
+        request_type: RequestType,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        Self::new_inner(request_type, headers, model_id, components, false)
+    }
+
+    fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
+        model_resolved: bool,
     ) -> Self {
-        if let Some(canonical_model_id) = components.worker_registry.resolve_model_alias(&model_id)
-        {
-            model_id.clear();
-            model_id.push_str(&canonical_model_id);
-            request_type.set_model(&model_id);
+        if !model_resolved {
+            if let Some(canonical_model_id) =
+                components.worker_registry.resolve_model_alias(&model_id)
+            {
+                model_id.clear();
+                model_id.push_str(&canonical_model_id);
+                request_type.set_model(&model_id);
+            }
         }
         let streaming = match &request_type {
             RequestType::Chat(req) => req.stream,
             RequestType::Generate(req) => req.stream,
             RequestType::Completion(req) => req.stream,
             RequestType::Messages(req) => req.stream.unwrap_or(false),
-            // Transcription is whole-file only; streaming is rejected in
-            // preparation by capability check, never handed off here.
             RequestType::Transcription { .. } => false,
-            // Embeddings and classification never stream.
             RequestType::Embedding(_) | RequestType::Classify(_) | RequestType::Decisions(_) => {
                 false
             }
@@ -1392,26 +1063,19 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
+                model_resolved,
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
+                message_index_map: None,
             },
             components,
             state: ProcessingState::default(),
         }
     }
 
-    /// Build-boundary conversion. The parsed request is dropped inside this
-    /// function — `DispatchContext` has no field to carry it, so post-build
-    /// stages cannot read it even by mistake.
-    ///
-    /// Fails loudly when worker selection's outputs (routing snapshot, wire)
-    /// are absent: a retry context with defaulted routing inputs could
-    /// re-select a worker the retained plan cannot be dispatched to.
-    ///
-    /// Both contexts are a few KiB wide, so both travel boxed: this one
-    /// comes in its box, and the dispatch context leaves in the box the run
-    /// keeps it in.
+    /// Fails when worker selection's outputs (routing snapshot, wire) are absent: defaulted routing
+    /// inputs could re-select a worker the retained plan cannot be dispatched to.
     pub fn into_dispatch(
         self: Box<Self>,
     ) -> Result<Box<DispatchContext>, axum::response::Response> {
@@ -1421,15 +1085,14 @@ impl RequestContext {
             request_type,
             headers,
             model_id,
+            model_resolved: _,
             streaming,
             tenant_request_meta,
             rate_limit_cell,
+            message_index_map: _,
         } = self.input;
-        // The model the response reports. `RequestContext::new` already
-        // canonicalized both the request's `model` field and `model_id`, so a
-        // request that arrived under an alias is answered under the canonical
-        // name. Native `/generate` callers may leave the field empty, so
-        // prefer the resolved id there.
+        // Native `/generate` callers may leave the model field empty, so the resolved id is
+        // preferred there.
         let dispatch_model = match &request_type {
             RequestType::Chat(req) => openai_response_model(&req.model, req.lora_path.as_deref()),
             RequestType::Completion(req) => {
@@ -1505,7 +1168,7 @@ impl RequestContext {
         }))
     }
 
-    /// Create context for chat completion request
+    #[cfg(test)]
     pub fn for_chat(
         request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
@@ -1515,7 +1178,34 @@ impl RequestContext {
         Self::new(RequestType::Chat(request), headers, model_id, components)
     }
 
-    /// Create context for an audio transcription request.
+    /// Keep the alias's wire, then put the resolved `model_id` in the body for parser
+    /// selection and response metadata. Matching names avoid copying a shared request.
+    pub(crate) fn for_resolved_chat(
+        mut request: Arc<ChatCompletionRequest>,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        let mut alias_wire = None;
+        if request.model != model_id {
+            if request.stream
+                && ProviderProfile::for_model(&request.model) == ProviderProfile::Minimax
+            {
+                alias_wire = Some(Wire::of(ProviderProfile::Minimax, &request.model));
+            }
+            Arc::make_mut(&mut request).model.clone_from(&model_id);
+        }
+        let mut ctx = Self::new_inner(
+            RequestType::Chat(request),
+            headers,
+            model_id,
+            components,
+            true,
+        );
+        ctx.state.alias_wire = alias_wire;
+        ctx
+    }
+
     pub fn for_transcription(
         request: Arc<TranscriptionRequest>,
         audio: Arc<AudioFile>,
@@ -1531,7 +1221,6 @@ impl RequestContext {
         )
     }
 
-    /// Create context for generate request
     pub fn for_generate(
         request: Arc<GenerateRequest>,
         headers: Option<HeaderMap>,
@@ -1546,7 +1235,6 @@ impl RequestContext {
         )
     }
 
-    /// Create context for completion request
     pub fn for_completion(
         request: Arc<CompletionRequest>,
         headers: Option<HeaderMap>,
@@ -1576,7 +1264,6 @@ impl RequestContext {
         )
     }
 
-    /// Create context for embedding request
     pub fn for_embedding(
         request: Arc<EmbeddingRequest>,
         headers: Option<HeaderMap>,
@@ -1591,7 +1278,6 @@ impl RequestContext {
         )
     }
 
-    /// Create context for classify request
     pub fn for_classify(
         request: Arc<ClassifyRequest>,
         headers: Option<HeaderMap>,
@@ -1606,9 +1292,8 @@ impl RequestContext {
         )
     }
 
-    /// A Messages context: it carries the request's tools beside the request
-    /// (`tools`, taken out of the request by the route while it still owned
-    /// it), and the preparation builds the response spec from them.
+    /// A Messages context carrying `tools`, which the route took out of the request, for the
+    /// preparation to build the response spec from.
     pub fn for_messages(
         request: Arc<CreateMessageRequest>,
         tools: MessagesTools,
@@ -1626,9 +1311,6 @@ impl RequestContext {
         ctx
     }
 
-    /// A Messages context over a request that still carries its tools, as the
-    /// tests build theirs: the tools are converted from the request by
-    /// reference.
     #[cfg(test)]
     pub fn for_messages_carrying_its_tools(
         request: Arc<CreateMessageRequest>,
@@ -1648,8 +1330,8 @@ impl RequestContext {
         Arc::clone(req)
     }
 
-    /// Get Arc clones of the transcription request and its audio (panics if
-    /// not a transcription request).
+    /// Get Arc clones of the transcription request and its audio (panics if not a transcription
+    /// request).
     pub fn transcription_input_arc(&self) -> (Arc<TranscriptionRequest>, Arc<AudioFile>) {
         let RequestType::Transcription { request, audio } = &self.input.request_type else {
             expected_shape("transcription")
@@ -1686,18 +1368,12 @@ impl RequestContext {
         self.input.streaming
     }
 
-    /// Get the cached tokenizer, cloning the Arc (cheap 8-byte clone)
-    ///
-    /// Returns None if tokenizer hasn't been resolved yet.
-    /// The tokenizer is resolved once in the preparation stage and cached for reuse.
+    /// The tokenizer resolved for this request, if any, as an `Arc` clone.
     pub fn tokenizer_arc(&self) -> Option<Arc<dyn Tokenizer>> {
         self.state.tokenizer.clone()
     }
 }
 
-/// The typed accessors' refusal: the caller read a request shape the context
-/// does not hold. The shape is fixed at construction, so a wrong read is a
-/// programming error, never a request's. The panic names the accessor's line.
 #[expect(
     clippy::panic,
     reason = "typed accessor: caller guarantees variant via RequestType construction"
@@ -1715,8 +1391,7 @@ impl WorkerSelection {
         }
     }
 
-    /// The workers this selection dispatches to: the one worker, or the
-    /// prefill and decode sides.
+    /// The workers this selection dispatches to: the one worker, or the prefill and decode sides.
     pub fn workers(&self) -> impl Iterator<Item = &Arc<dyn Worker>> {
         let (first, second) = match self {
             Self::Single { worker } => (worker.worker(), None),
@@ -1727,14 +1402,6 @@ impl WorkerSelection {
         std::iter::once(first).chain(second)
     }
 
-    /// The handle a single request tells Grand Central its end through
-    /// ([`RequestEnd`]), asked of `guards`, the attempt's
-    /// ([`LoadGuards::end`]). The answer's one word is tested first
-    /// ([`Placed::end_of`]): a request the classic policies placed walks no
-    /// guards and takes the empty handle. Every sub-request of a batch
-    /// takes the handle of the batch's one placement. A pair takes the
-    /// empty handle here: its decode's is asked apart
-    /// ([`Self::decode_end`]).
     #[inline]
     pub(crate) fn end(&self, guards: Option<&LoadGuards>) -> RequestEnd {
         match self {
@@ -1745,14 +1412,6 @@ impl WorkerSelection {
         }
     }
 
-    /// Whether this selection's single request tells Grand Central its
-    /// end. It is the test [`Self::end`] makes ahead of its guards, for a
-    /// place that holds no guards or would make something for the report
-    /// alone. True for a single request whose answer says so
-    /// ([`Placed::tells_end`]). A request the classic policies placed tells
-    /// none. A pair answers no here: its decode is asked apart
-    /// ([`Self::decode_tells_end`]), so a single request's test reads one
-    /// worker's word and no more.
     #[inline]
     pub(crate) fn tells_end(&self) -> bool {
         match self {
@@ -1761,10 +1420,6 @@ impl WorkerSelection {
         }
     }
 
-    /// [`Self::tells_end`] for a pair: whether its decode tells Grand
-    /// Central its end, by the one word of the decode's answer. The pair's
-    /// prefill tells its own end through its load. A single request answers
-    /// no here.
     #[inline]
     pub(crate) fn decode_tells_end(&self) -> bool {
         match self {
@@ -1773,10 +1428,6 @@ impl WorkerSelection {
         }
     }
 
-    /// [`Self::end`] for a pair: the handle its decode tells its end
-    /// through, asked of `guards` ([`LoadGuards::decode_end`]). The plan's
-    /// teller for a pair asks it, behind the plan's test of the decode's
-    /// word: a pair the classic policies placed never comes here.
     pub(crate) fn decode_end(&self, guards: Option<&LoadGuards>) -> RequestEnd {
         match self {
             Self::Single { .. } => RequestEnd::default(),
@@ -1786,29 +1437,28 @@ impl WorkerSelection {
         }
     }
 
-    /// The engines (base URLs) this selection dispatches to: the one worker,
-    /// or the prefill and decode sides.
+    /// The engines (base URLs) this selection dispatches to: the one worker, or the prefill and
+    /// decode sides.
     pub fn engines(&self) -> impl Iterator<Item = &str> {
         self.workers().map(|worker| worker.base_url())
     }
 
-    /// Record an attempt's circuit-breaker outcome on every worker, through
-    /// the request's ledger (one failure charge per request per worker).
+    /// Record an attempt's circuit-breaker outcome on every worker, through the request's ledger
+    /// (one failure charge per request per worker).
     pub fn record_outcome(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
             Self::Single { worker } => ledger.record_outcome(&**worker, status_code),
             Self::Disaggregated {
                 prefill, decode, ..
             } => {
-                // EPD encode dispatch is asynchronous and supervised by
-                // RequestExecution; this records only the prefill/decode side.
                 ledger.record_outcome(prefill.as_ref(), status_code);
                 ledger.record_outcome(&**decode, status_code);
             }
         }
     }
 
-    /// Record circuit breaker outcomes for disaggregated dispatch (individual tracking)
+    /// Records the prefill's and the decode's circuit-breaker outcome, each from its own status,
+    /// skipping a side whose status is `None`; does nothing for a single worker.
     pub fn record_prefill_decode_outcomes(
         &self,
         ledger: &AttemptLedger,
@@ -1828,7 +1478,7 @@ impl WorkerSelection {
         }
     }
 
-    /// Record circuit breaker outcome for prefill worker only (sequential PD)
+    /// Records a circuit-breaker outcome on the prefill worker alone; ignored for a single worker.
     pub fn record_outcome_prefill(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
             Self::Disaggregated { prefill, .. } => {
@@ -1840,7 +1490,7 @@ impl WorkerSelection {
         }
     }
 
-    /// Record circuit breaker outcome for decode worker only (sequential PD)
+    /// Records a circuit-breaker outcome on the decode worker alone; ignored for a single worker.
     pub fn record_outcome_decode(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
             Self::Disaggregated { decode, .. } => {
@@ -1852,8 +1502,6 @@ impl WorkerSelection {
         }
     }
 
-    /// The prefill and decode workers of a disaggregated selection, for the
-    /// tests that pin which side a dispatch addressed.
     #[cfg(test)]
     #[expect(clippy::type_complexity)]
     pub fn disaggregated_pair(&self) -> Option<(&Arc<dyn Worker>, &Arc<dyn Worker>)> {
@@ -1876,7 +1524,6 @@ impl WorkerSelection {
         self.decode().map(Placed::worker)
     }
 
-    /// A single request's count, for its send ([`Placed::take_count`]).
     pub(crate) fn take_count(&self) -> CountAtSend {
         match self {
             Self::Single { worker } => worker.take_count(),
@@ -1884,8 +1531,6 @@ impl WorkerSelection {
         }
     }
 
-    /// A pair's decode as its placement answered it, which its load guard
-    /// is made from.
     pub(crate) fn decode(&self) -> Option<&Placed> {
         match self {
             Self::Disaggregated { decode, .. } => Some(decode),
@@ -1893,9 +1538,6 @@ impl WorkerSelection {
         }
     }
 
-    /// This pair with `decode` in its decode's place: the selection of a
-    /// dispatch whose decode moved behind its prefill
-    /// (`placement::decode_again`). `None` for a single worker's.
     pub(crate) fn with_decode(&self, decode: Placed) -> Option<Self> {
         match self {
             Self::Disaggregated {
@@ -1913,7 +1555,6 @@ impl WorkerSelection {
         }
     }
 
-    /// Get the runtime type for disaggregated mode.
     pub fn disaggregated_runtime_type(&self) -> Option<&RuntimeType> {
         match self {
             Self::Disaggregated { runtime_type, .. } => Some(runtime_type),
@@ -1930,9 +1571,8 @@ impl WorkerSelection {
         }
     }
 
-    /// The encode handoff of the selected runtime's EPD form (its row of
-    /// the disaggregation table); `None` for a single worker or a runtime
-    /// without an encode role.
+    /// The encode handoff of the selected runtime's EPD form (its row of the disaggregation table);
+    /// `None` for a single worker or a runtime without an encode role.
     pub fn encode_handoff(&self) -> Option<EncodeHandoff> {
         self.disaggregated_runtime_type()
             .and_then(|runtime| PdProtocol::encode_handoff(*runtime))
@@ -1940,8 +1580,8 @@ impl WorkerSelection {
 }
 
 impl ClientSelection {
-    /// The client that builds the request: the single engine's, or the
-    /// prefill's when disaggregated.
+    /// The client that builds the request: the single engine's, or the prefill's when
+    /// disaggregated.
     pub fn builder(&self) -> &BackendClient {
         match self {
             Self::Single { client } => client,
@@ -1970,11 +1610,8 @@ impl ClientSelection {
         }
     }
 
-    /// The single engine's client for an executor of single dispatches, or
-    /// the client-shape mismatch answer, logged under `function`. Client
-    /// acquisition shapes the selection after the worker selection the plan
-    /// kind comes from, so no executor meets the mismatch; the answer says
-    /// so if one ever does.
+    /// The single engine's client, or an internal-error response, logged under `function`, when
+    /// the clients are disaggregated.
     pub fn single_or_mismatch(
         &mut self,
         function: &'static str,
@@ -1988,9 +1625,8 @@ impl ClientSelection {
         })
     }
 
-    /// The prefill and decode clients for an executor of disaggregated
-    /// dispatches, or the client-shape mismatch answer, logged under
-    /// `function` (see [`Self::single_or_mismatch`]).
+    /// The prefill and decode clients, or an internal-error response, logged under `function`,
+    /// when the client is single.
     pub fn disaggregated_or_mismatch(
         &mut self,
         function: &'static str,
@@ -2005,8 +1641,6 @@ impl ClientSelection {
     }
 }
 
-/// Result of request execution (streams from workers)
-/// Uses ProtoStream to automatically abort on cancellation
 pub(crate) enum ExecutionResult {
     Single {
         stream: ProtoStream,
@@ -2016,17 +1650,10 @@ pub(crate) enum ExecutionResult {
     PrefillDecode {
         prefill: ProtoStream,
         decode: Box<ProtoStream>,
-        /// Guards indexed by fan-out sample. Each starts as `Some` and is taken
-        /// when that sample completes; siblings retain their guards. A side
-        /// whose prefill already ran to completion in the execution stage
-        /// (sequential PD) carries `None` — there is no live guard to release.
+        /// Indexed by fan-out sample; a side whose prefill already completed in the execution stage
+        /// (sequential PD) carries `None`.
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
-        /// PD timing context, for honest PD TTFT (prefill start to first decode token).
         pd_timing: PdTiming,
-        /// Input (prompt) logprobs harvested from the prefill `Complete` frame.
-        /// `Some` only for sequential PD, where the execution stage drains the
-        /// prefill stream before the streaming layer runs; parallel/fan-out PD
-        /// leaves this `None` and the streaming layer drains the stream itself.
         prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
     },
     /// An embedding request's answers, one per input in the request's
@@ -2037,11 +1664,6 @@ pub(crate) enum ExecutionResult {
 }
 
 impl ExecutionResult {
-    /// Every stream of the result read for the client at the receiving end
-    /// of `client`'s channel (see [`ProtoStream::until_client_gone`]): the
-    /// one worker's stream, both sides of a disaggregated pair (the prefill
-    /// side is drained in the streaming task, after the response began), each
-    /// result of a batch. An embedding has no stream.
     #[must_use]
     pub(crate) fn until_client_gone(self, client: &SseSender, request_id: &str) -> Self {
         match self {
@@ -2075,10 +1697,6 @@ impl ExecutionResult {
         }
     }
 
-    /// Every stream of the result under the request's `deadline` (see
-    /// [`ProtoStream::apply_deadline`]), in place: the one worker's, both sides of a
-    /// disaggregated pair, each result of a batch. An embedding is one
-    /// answer, already in hand.
     pub(crate) fn apply_deadline(&mut self, deadline: RequestDeadline) {
         match self {
             Self::Single { stream, .. } => stream.apply_deadline(deadline),
@@ -2097,23 +1715,6 @@ impl ExecutionResult {
         }
     }
 
-    /// From here on the result tells Grand Central its request's end through
-    /// `end`, the handle the execution plan asked of the attempt's guards
-    /// ([`WorkerSelection::end`]). The one worker's stream tells its own end
-    /// ([`ProtoStream::report_through`]). A pair's decode stream tells the
-    /// decode's end the same way: the handle is the decode's
-    /// ([`WorkerSelection::decode_end`]). The pair's prefill tells its own end
-    /// through its load, and its stream notes the pair's cached part for
-    /// the decode's end ([`ProtoStream::report_pair_through`]). The
-    /// streams of a batch share
-    /// its one placement's end ([`SharedEnd`]): the first failure one of them
-    /// meets stands, and the worker's 200 is told once every stream ended well.
-    /// A batch of pairs shares it among its decode streams. An embedding is its
-    /// answers, in hand and all good. The worker's 200 is told here, the status
-    /// the circuit breaker sampled for them, behind their prompt counts summed:
-    /// an embedding has no output, and a classification's answers are the same
-    /// message. An embedding of no answer tells nothing: the breaker took no
-    /// sample of it.
     pub(crate) fn report_through(&mut self, end: RequestEnd) {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
@@ -2129,9 +1730,8 @@ impl ExecutionResult {
             }
             Self::Batch { results } if !end.is_empty() => {
                 let shared = SharedEnd::among(end);
-                // Every reader takes its share before a layer is put. A
-                // layer may meet its stream's end where it is put, and a
-                // good end is the batch's only behind every reader's.
+                // Every reader takes its share before a layer is put: a layer may meet its stream's
+                // end where it is put, and a good end is the batch's only behind every reader's.
                 let streams = results.iter().filter(|result| {
                     matches!(result, Self::Single { .. } | Self::PrefillDecode { .. })
                 });
@@ -2160,56 +1760,16 @@ impl ExecutionResult {
     }
 }
 
-/// A request's two waits ahead of the dispatch its answer's clocks start at,
-/// as [`dispatch_wait`] reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Waited {
-    /// Since the request's entry at the edge: the dispatch wait.
     pub(crate) since_entry: std::time::Duration,
-    /// The dispatch wait less what the read of the request's body waited for
-    /// the client (see [`RequestStarted::less_upload_wait`]). The same as
-    /// `since_entry` for a generation whose stamp holds no upload wait (a
-    /// body that came whole, no body, a later turn of a tool loop).
     pub(crate) since_body: std::time::Duration,
 }
 
-/// A request's waits ahead of the dispatch its answer's clocks start at, as
-/// [`dispatch_wait`] reads them; `None` when no entry stamp is in scope.
 pub(crate) type DispatchWait = Option<Waited>;
 
-/// The wait of the request whose answering attempt was dispatched at
-/// `dispatched` (the single RPC's dispatch, the prefill dispatch of a pair):
-/// the time since its entry at the edge ([`RequestStarted`]). The body read,
-/// auth, admission, tokenizing, templating and worker selection are in it,
-/// and so are a refused attempt with its backoff and an encode call that
-/// runs ahead of the pair. That is [`Waited::since_entry`];
-/// [`Waited::since_body`] is the same wait less what the read of the request
-/// body waited for the client: the upload is not in it, while auth, the
-/// wait for an admission permit and the WASM modules' run are, on either
-/// side of that read.
-///
-/// The stamp is scoped to the request's future. The streaming entry points
-/// run inside it, so they read the wait there, against the dispatch instant
-/// their stream's clocks start at, and hand it to the reading they build:
-/// the response body drives that reading once the request's future has
-/// returned, outside the scope. A collected answer is built inside the
-/// request's future, so its processor reads the wait where it makes the
-/// answer's records, against the dispatch its generation clock starts at.
-///
-/// A Responses tool loop puts each of its generations under a stamp: the
-/// first turn's under the request's own, a later turn's under one taken
-/// where that turn starts (the streamed loop dispatches from a task of its
-/// own and carries the request's stamp there; the collected loop runs in the
-/// request's future). A later turn's wait is therefore the gateway's time
-/// from the turn's start to its dispatch, with none of the generations and
-/// tool calls before it.
-///
-/// `None` when no stamp is in scope. Behind the edge every streaming entry
-/// point that reads the wait runs under one, and so does every collected
-/// answer but a background Responses request's: its generations run in a
-/// task of its own, outside the request's scope, and record no wait. A
-/// pipeline a test runs bare has none, on any turn of a tool loop either,
-/// and its answer records its other families alone.
+/// `None` outside the request's future (a background Responses run, a bare test), so a streamed
+/// answer reads it in its entry point, before its body runs.
 #[inline]
 pub(crate) fn dispatch_wait(dispatched: Instant) -> DispatchWait {
     let stamp = RequestStarted::carried()?;
@@ -2220,27 +1780,16 @@ pub(crate) fn dispatch_wait(dispatched: Instant) -> DispatchWait {
     })
 }
 
-/// Timing context threaded from PD execution into the streaming layer so the
-/// first decode token can be measured against the prefill and decode dispatch
-/// instants.
 #[derive(Clone)]
 pub(crate) struct PdTiming {
-    /// Monotonic instant the prefill RPC was dispatched.
     pub prefill_start: Instant,
-    /// Monotonic instant the decode RPC was dispatched. Sequential dispatch
-    /// sends decode once prefill is drained and relayed; parallel dispatch
-    /// sends both sides together, so this is the prefill instant.
+    /// Sequential dispatch sends decode once prefill is drained and relayed; parallel dispatch
+    /// sends both together, so this is the prefill instant.
     pub decode_sent: Instant,
-    /// Backend runtime label (e.g. "sglang", "vllm") for the PD metric set.
     pub runtime: &'static str,
 }
 
 impl PdTiming {
-    /// Record the PD time-to-first-token pair at the first decode token: the
-    /// end-to-end value from the prefill dispatch (`smg_pd_ttft_seconds`) and
-    /// the decode phase from the decode dispatch (`smg_pd_decode_ttft_seconds`),
-    /// off one clock reading so that the prefill, relay and decode phases add
-    /// up to the end-to-end value exactly.
     pub(crate) fn record_first_decode_token(&self, backend_type: &'static str, model: &str) {
         let now = Instant::now();
         Metrics::record_pd_ttft(
@@ -2258,22 +1807,15 @@ impl PdTiming {
     }
 }
 
-/// Final processed response
 #[derive(Debug)]
 pub(crate) enum FinalResponse {
     Decisions(DecisionResponse),
     Chat(ChatCompletionResponse),
-    /// Generate response is a Vec of GenerateResponse (n=1 returns single item, n>1 returns multiple)
     Generate(Vec<GenerateResponse>),
-    /// Completion response (OpenAI /v1/completions format)
     Completion(CompletionResponse),
-    /// Embedding response
     Embedding(EmbeddingResponse),
-    /// Classification response
     Classify(ClassifyResponse),
-    /// Messages API response (boxed: the object outgrew the other variants)
     Messages(Box<Message>),
-    /// Transcription: the decoded transcript plus its wire format.
     Transcription {
         text: String,
         format: super::spec::TranscriptionResponseFormat,

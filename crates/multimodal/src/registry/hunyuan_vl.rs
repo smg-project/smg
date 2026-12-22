@@ -15,11 +15,8 @@ use crate::{
     },
 };
 
-/// The `hunyuan_vl` family. Its chat template writes an image as its start
-/// and end markers around ONE image token, the token `image_token_id` names,
-/// and that token expands to the count [`HunyuanVlProcessor`] gives the
-/// image: a token for each merged patch, one more at the end of each merged
-/// row, and two around them, all of them the image token. Images alone.
+/// The chat template writes an image as start and end markers around one image token, which expands
+/// to the count [`HunyuanVlProcessor`] gives the image.
 pub(super) struct HunyuanVlSpec;
 
 impl HunyuanVlSpec {
@@ -39,8 +36,6 @@ impl ModelProcessorSpec for HunyuanVlSpec {
             .is_some_and(|model_type| model_type == "hunyuan_vl")
     }
 
-    /// The image token is the single token the reference processor expands,
-    /// so a worker can expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image)
     }
@@ -85,8 +80,6 @@ impl ModelProcessorSpec for HunyuanVlSpec {
         Ok(Box::new(processor))
     }
 
-    /// The template writes the image markers itself, so only the image
-    /// token expands, to the image's own count.
     fn prompt_replacements(
         &self,
         metadata: &ModelMetadata,
@@ -100,10 +93,8 @@ impl ModelProcessorSpec for HunyuanVlSpec {
         ))
     }
 
-    /// The pixel rows lie flat over each image's patch count, the grid and
-    /// that count one row per image, under the keys the model reads: it
-    /// slices the rows by `num_image_patches`, a name the shared grid table
-    /// does not use.
+    /// The model slices the pixel rows by `num_image_patches`, a name the shared grid table does
+    /// not use.
     fn encoder_field_layouts_for(&self, _modality: Modality) -> EncoderFieldLayouts {
         EncoderFieldLayouts::new(
             FieldLayout::flat(NUM_IMAGE_PATCHES),
@@ -153,8 +144,6 @@ mod tests {
         let spec = registry.lookup(&metadata).expect("the hunyuan_vl spec");
         assert_eq!(spec.name(), "hunyuan_vl");
         assert_eq!(spec.placeholder_token(&metadata).unwrap(), "<image>");
-        // 512 / 16 = 32 patches a side, merged 2 x 2: 16 rows of 16 tokens
-        // and one more each, and two around them.
         let processor = spec
             .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
             .unwrap();
@@ -183,8 +172,6 @@ mod tests {
         let mut on_cpu = HunyuanVlSpec.keep_on_cpu_keys();
         on_cpu.sort();
         assert_eq!(on_cpu, ["image_grid_thw", "num_image_patches"]);
-        // The processor sends those keys and no other, the count being each
-        // image's grid product: 32 x 32 patches, then 38 x 62.
         let processor = HunyuanVlSpec
             .vision_processor(&config(), &PreProcessorConfig::default(), Modality::Image)
             .unwrap();

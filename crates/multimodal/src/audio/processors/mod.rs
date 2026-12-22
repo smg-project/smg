@@ -1,5 +1,3 @@
-//! Model-specific audio preprocessing implementations.
-
 mod inkling;
 mod muse_spark;
 mod nemotron_transcribe;

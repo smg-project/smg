@@ -1,6 +1,3 @@
-//! `GET /workers` and `GET /workers/{id}`: a projection of the registry view
-//! plus the static capability table, with DP-aware ranks collapsed.
-
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
@@ -14,7 +11,6 @@ use serde::Serialize;
 
 use crate::{capability::capabilities_for, error::RlError, state::RlState, view::RlWorkerInfo};
 
-/// Serialize an enum through serde to get its canonical wire string.
 pub(crate) fn enum_str<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
@@ -41,14 +37,8 @@ fn dp_rank(url: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Collapse DP-aware ranks that share a `base_url` into one row (lowest rank
-/// wins) and sort rows by `base_url`. The count is the number of ranks.
-///
-/// Keyed on `(is_dp_aware, base_url_or_url)` rather than a plain string: a
-/// non-DP worker's `url` and a DP group's `base_url` can be textually
-/// identical (e.g. a non-DP worker at `http://b:1` alongside DP ranks
-/// `http://b:1@0`, `http://b:1@1`), and those are distinct registry
-/// entries that must not be merged.
+/// Keyed on `(is_dp_aware, base_url or url)`: a non-DP worker's `url` and a DP group's
+/// `base_url` can be identical yet are distinct entries that must not be merged.
 pub fn collapse(workers: Vec<RlWorkerInfo>) -> Vec<(RlWorkerInfo, usize)> {
     let mut groups: HashMap<(bool, String), (RlWorkerInfo, usize)> = HashMap::new();
     for w in workers {

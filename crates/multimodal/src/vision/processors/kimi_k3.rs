@@ -1,25 +1,10 @@
-//! Kimi-K3 (MoonViT) image processor.
-//!
-//! K3 runs the same MoonViT stack as K2.5 — see [`super::moonvit`] — but its
-//! `preprocessor_config.json` differs in two ways that change the pixels the
-//! encoder sees:
-//!
-//! * `in_patch_limit` is 65536, four times K2.5's 16384, so K3 keeps
-//!   substantially more resolution before the downscale kicks in.
-//! * It ships a `transparent_bg_config` (chessboard, 8px squares, 255/180) with
-//!   `transparent_bg_fill_stage: "after_resize"`. Transparent pixels are
-//!   composited over that board instead of having their alpha dropped, which
-//!   is what `.convert("RGB")` — and a bare `to_rgb8()` — would do. A fully
-//!   transparent pixel normally stores RGB `(0,0,0)`, so dropping alpha feeds
-//!   the encoder solid black where the reference feeds a light checkerboard.
-//!
-//! Defaults here mirror the shipped config; anything the runtime loads from the
-//! model's own `preprocessor_config.json` wins at call time.
+//! Kimi-K3 composites transparent pixels over its `transparent_bg_config` chessboard instead of
+//! dropping alpha, which would feed the encoder black where the reference feeds the board.
 
 use image::DynamicImage;
 use serde_json::Value;
 
-use super::moonvit::{self, MoonVitParams};
+use super::moonvit::{self, MoonVitF16Road, MoonVitF32Road, MoonVitParams};
 use crate::{
     encoder_inputs::EncoderDtype,
     vision::{
@@ -37,15 +22,11 @@ pub(crate) const KIMI_K3_STD: [f64; 3] = [0.5, 0.5, 0.5];
 
 pub(crate) const DEFAULT_PATCH_SIZE: usize = 14;
 pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
-/// Maximum total patches before merge (`in_patch_limit`) — 4x K2.5's budget.
 pub(crate) const DEFAULT_IN_PATCH_LIMIT: usize = 65536;
-/// Maximum patches along one spatial dimension
 pub(crate) const DEFAULT_PATCH_LIMIT_ON_ONE_SIDE: usize = 512;
 
-/// The `transparent_bg_config` shipped with `moonshotai/Kimi-K3`, verbatim from
-/// the checkpoint's `preprocessor_config.json`. These values describe K3 only —
-/// note the stage is `"after_resize"` where the reference's fallback for a
-/// missing key is `"before_resize"`.
+/// Verbatim from the checkpoint's `preprocessor_config.json`; the stage is `"after_resize"` where
+/// the reference's fallback for a missing key is `"before_resize"`.
 fn default_transparent_bg() -> TransparentBg {
     TransparentBg {
         config: TransparentBgConfig {
@@ -63,6 +44,8 @@ fn default_transparent_bg() -> TransparentBg {
 pub struct KimiK3Processor {
     params: MoonVitParams,
     transparent_bg: Option<TransparentBg>,
+    f32_road: MoonVitF32Road,
+    f16_road: MoonVitF16Road,
 }
 
 impl Default for KimiK3Processor {
@@ -72,37 +55,42 @@ impl Default for KimiK3Processor {
 }
 
 impl KimiK3Processor {
+    fn default_params() -> MoonVitParams {
+        MoonVitParams {
+            patch_size: DEFAULT_PATCH_SIZE,
+            merge_size: DEFAULT_MERGE_SIZE,
+            in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
+            patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
+            mean: KIMI_K3_MEAN,
+            std: KIMI_K3_STD,
+        }
+    }
+
     pub(crate) fn new() -> Self {
+        let params = Self::default_params();
+        let f16_road = MoonVitF16Road::for_params(&params);
         Self {
-            params: MoonVitParams {
-                patch_size: DEFAULT_PATCH_SIZE,
-                merge_size: DEFAULT_MERGE_SIZE,
-                in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
-                patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
-                mean: KIMI_K3_MEAN,
-                std: KIMI_K3_STD,
-            },
+            params,
             transparent_bg: Some(default_transparent_bg()),
+            f32_road: MoonVitF32Road::default(),
+            f16_road,
         }
     }
 
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        let base = Self::new();
+        let params = Self::default_params().resolved(config);
+        let f16_road = MoonVitF16Road::for_params(&params);
         Self {
-            params: base.params.resolved(config),
-            transparent_bg: base.resolved_transparent_bg(config),
+            params,
+            transparent_bg: Self::resolved_transparent_bg(config),
+            f32_road: MoonVitF32Road::default(),
+            f16_road,
         }
     }
 
-    /// Overlay the model's own transparency settings, if it ships any.
-    ///
-    /// Resolved once, when the processor is built for the model. An absent or malformed
-    /// key keeps K3's shipped board rather than silently disabling compositing,
-    /// because `preprocessor_config.json` is optional in this runtime (see
-    /// `grpc::multimodal::config`). That diverges from the reference, which
-    /// reads a missing key as "drop alpha", so a checkpoint wanting that path
-    /// must say `"transparent_bg_config": null` explicitly.
-    fn resolved_transparent_bg(&self, config: &PreProcessorConfig) -> Option<TransparentBg> {
+    /// An absent or malformed key keeps K3's shipped board, where the reference drops alpha for an
+    /// absent key; a checkpoint wanting that must set `"transparent_bg_config": null` explicitly.
+    fn resolved_transparent_bg(config: &PreProcessorConfig) -> Option<TransparentBg> {
         if config
             .extra
             .get("transparent_bg_config")
@@ -110,7 +98,7 @@ impl KimiK3Processor {
         {
             return None;
         }
-        let default = self.transparent_bg?;
+        let default = default_transparent_bg();
         Some(TransparentBg {
             config: config
                 .get_extra::<TransparentBgConfig>("transparent_bg_config")
@@ -123,10 +111,8 @@ impl KimiK3Processor {
 }
 
 impl VisionPreProcessor for KimiK3Processor {
-    /// K3's reference processor receives the image as stored, alpha channel
-    /// included (the serving engines' loaders keep the original image mode for
-    /// this model), and composites transparent pixels over its configured
-    /// chessboard after the resize; the gateway decodes its frames the same way.
+    /// The serving engines' loaders keep the original image mode for this model, so the reference
+    /// receives alpha and composites it at its configured stage.
     fn keeps_alpha(&self) -> bool {
         true
     }
@@ -151,7 +137,14 @@ impl VisionPreProcessor for KimiK3Processor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        moonvit::preprocess_wire(self.params, images, self.transparent_bg, dtype)
+        moonvit::preprocess_wire(
+            self.params,
+            images,
+            self.transparent_bg,
+            dtype,
+            &self.f32_road,
+            self.f16_road,
+        )
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -194,7 +187,6 @@ mod tests {
         }
     }
 
-    /// Undo the (x/255 - 0.5) / 0.5 normalization to get the byte back.
     fn denormalize(v: f32) -> f32 {
         (v * 0.5 + 0.5) * 255.0
     }
@@ -217,8 +209,6 @@ mod tests {
         let k3 = KimiK3Processor::new();
         let k25 = KimiK25Processor::new();
 
-        // 4000x3000 is well past both budgets, so the difference shows up
-        // directly in how far each model downscales.
         let k3_tokens = k3.calculate_num_tokens(4000, 3000).unwrap();
         let k25_tokens = k25.calculate_num_tokens(4000, 3000).unwrap();
         assert!(
@@ -230,8 +220,6 @@ mod tests {
     #[test]
     fn test_transparent_pixels_composite_over_chessboard() {
         let p = KimiK3Processor::from_preprocessor_config(&norm_config());
-        // 56x56 is factor-aligned (28*2), so there is no padding to confuse the
-        // check, and 8px squares tile it exactly.
         let image = DynamicImage::from(RgbaImage::from_pixel(56, 56, Rgba([0, 0, 0, 0])));
         let result = p.preprocess(&[&image]).unwrap();
 
@@ -241,8 +229,6 @@ mod tests {
             .map(|&v| denormalize(v))
             .collect();
 
-        // Every pixel is fully transparent, so the output is the bare board:
-        // only the two configured grey levels, and both must appear.
         assert!(
             values.iter().any(|&v| (v - 255.0).abs() < 0.5),
             "expected chessboard white (255)"
@@ -257,7 +243,6 @@ mod tests {
                 .all(|&v| (v - 255.0).abs() < 0.5 || (v - 180.0).abs() < 0.5),
             "transparent input must not produce anything but board values"
         );
-        // The bug this guards: dropping alpha would leave normalized -1.0.
         assert!(
             !result.encoder_input_flat().iter().any(|&v| v < -0.9),
             "transparent pixels must not read as solid black"
@@ -267,15 +252,11 @@ mod tests {
     #[test]
     fn test_chessboard_phase_matches_reference() {
         // The reference greys a square when `(y//s + x//s) % 2 == 1` for
-        // chessboard_square_on_top_left=true, so (0,0) is *white* and the
-        // neighbouring square is grey. An inverted board would still pass a
-        // "both values present" check, hence this one.
+        // chessboard_square_on_top_left=true, so (0,0) is white.
         let p = KimiK3Processor::from_preprocessor_config(&norm_config());
         let image = DynamicImage::from(RgbaImage::from_pixel(56, 56, Rgba([0, 0, 0, 0])));
         let result = p.preprocess(&[&image]).unwrap();
 
-        // Patch 0 is the top-left 14x14 block, channel-first: element 0 is
-        // R at (0,0), and element 8 is R at (8,0) — the next square over.
         let flat = result.encoder_input_flat();
         assert!((denormalize(flat[0]) - 255.0).abs() < 0.5, "(0,0) is white");
         assert!((denormalize(flat[8]) - 180.0).abs() < 0.5, "(8,0) is grey");
@@ -298,7 +279,6 @@ mod tests {
     #[test]
     fn test_semi_transparent_blends_toward_background() {
         let p = KimiK3Processor::from_preprocessor_config(&norm_config());
-        // Half-opaque black over the board: 0.5*0 + 0.5*bg → 90 or 127.
         let image = DynamicImage::from(RgbaImage::from_pixel(56, 56, Rgba([0, 0, 0, 128])));
         let result = p.preprocess(&[&image]).unwrap();
         let values: Vec<f32> = result
@@ -319,8 +299,6 @@ mod tests {
 
     #[test]
     fn test_rgb_input_matches_k25_pipeline() {
-        // Compositing must be a no-op for images with no alpha channel, so an
-        // RGB image goes through byte-identically to K2.5.
         let config = norm_config();
         let image = DynamicImage::from(RgbImage::from_pixel(196, 140, Rgb([37, 211, 102])));
 
@@ -356,10 +334,7 @@ mod tests {
 
     #[test]
     fn test_fill_stage_before_resize_changes_output() {
-        // The stage is not cosmetic: the board is drawn at the resolution of
-        // whatever it is painted onto, so a downscaled image differs.
         let mut config = norm_config();
-        // Force a downscale so the two stages see different resolutions.
         config
             .extra
             .insert("patch_limit_on_one_side".to_string(), json!(4));
@@ -401,15 +376,12 @@ mod tests {
 
     #[test]
     fn test_explicit_null_config_disables_compositing() {
-        // Absence keeps K3's shipped board, so an explicit null is the only way
-        // to reach the reference's alpha-dropping path.
         let mut config = norm_config();
         config
             .extra
             .insert("transparent_bg_config".to_string(), Value::Null);
 
-        let p = KimiK3Processor::new();
-        assert_eq!(p.resolved_transparent_bg(&config), None);
+        assert_eq!(KimiK3Processor::resolved_transparent_bg(&config), None);
 
         let image = DynamicImage::from(RgbaImage::from_pixel(56, 56, Rgba([0, 0, 0, 0])));
         let result = KimiK3Processor::from_preprocessor_config(&config)
@@ -426,12 +398,9 @@ mod tests {
 
     #[test]
     fn test_after_resize_ignores_colour_hidden_under_alpha() {
-        // The reference resizes RGBA with PIL before compositing, and PIL
-        // premultiplies (verified against Pillow 11.2.1), so colour under fully
-        // transparent pixels cannot bleed into neighbours: swapping it must not
-        // change the tensor.
+        // The reference resizes RGBA with PIL before compositing, and PIL premultiplies, so colour
+        // under fully transparent pixels cannot bleed into neighbours.
         let mut config = norm_config();
-        // Cap the long side at 2 * 14 px so a real downscale happens.
         config
             .extra
             .insert("patch_limit_on_one_side".to_string(), json!(2));
@@ -462,13 +431,8 @@ mod tests {
         assert!(p.preprocess(&[]).is_err());
     }
 
-    /// A config that names no mean and no std is normalized by the family's
-    /// own constants, 0.5 three times each, the ones its shipped config
-    /// names; the generic constants stood in for them. The reference is the
-    /// K2.5 class of the reference library built with K3's patch limit (the
-    /// two share the stack): four values of its tensor for a seeded 70x100
-    /// image, the last one a cell of the padding. The two sides round the
-    /// last bit differently, so each is held to one part in a million.
+    /// The two sides round the last bit differently, so each value is held to one part in a
+    /// million.
     #[test]
     fn a_config_with_no_mean_and_std_normalizes_by_the_family_constants_as_the_reference() {
         let image = crate::test_support::lcg_rgb_image(70, 100, 31);

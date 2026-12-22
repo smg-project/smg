@@ -1,10 +1,3 @@
-//! The trace context the client's injector writes reaches the engine on
-//! every call that injects it: `generate`, `embed`, `flush_cache`,
-//! `start_profile` and `stop_profile`. Driven through the real
-//! `VllmEngineClient` against the in-process mock engine, which records the
-//! trace header each call carried; the no-op injector the plain `connect`
-//! installs is the control.
-
 use std::sync::Arc;
 
 use smg_grpc_client::{
@@ -16,12 +9,8 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 mod common;
 use common::{generate_request, spawn_mock, spawn_sglang_mock, MockState, TRACE_HEADER};
 
-/// A W3C trace context (the specification's own example), the value the
-/// gateway's injector writes under the same header from the active span.
 const TRACE_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
-/// Writes `traceparent`, the header the gateway's injector carries the span
-/// in (it writes `tracestate` beside it, which these tests do not read).
 struct ProbeInjector;
 
 impl TraceInjector for ProbeInjector {

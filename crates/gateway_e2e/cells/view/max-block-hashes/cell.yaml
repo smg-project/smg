@@ -1,0 +1,70 @@
+shows: With view.max_block_hashes capped at 2 blocks, a 2-block holder with light load beats both a heavily loaded 10-block holder (tied at the cap) and an idle 1-block holder (below the cap).
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--context-length, "49152", --engine, realistic]
+  - name: c
+    wire: grpc
+    args: [--context-length, "32768", --engine, realistic]
+
+script:
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  # Prime `a` with 10 blocks (160 tokens), `b` with 2 blocks (32 tokens), and `c` with 1 block (16 tokens).
+  - send:
+      as: warm-a
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
+  - send:
+      as: warm-b
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 2 }
+  - send:
+      as: warm-c
+      headers: { x-pin: c }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${c}", op: stored }, min: 1 }
+  # Running count 2 on all three marks the reports for the engine barrier: 3 - 6/192 = 2.96875.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 4000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 2, waiting: 1 }
+  - until:
+      report_read: { worker: c, running: 2, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.96875
+  # At max_block_hashes 2: `a` and `b` match 2 blocks (above `c`'s 1) and `b` wins on load.
+  # Uncapped (10): `a` wins on depth. At 1 or with no match: all three tie and idle `c` wins.
+  - send:
+      as: probe
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1, c: 1 } }
+  - answers: { of: warm-a, status: 200, worker: { a: 1 } }
+  - answers: { of: warm-b, status: 200, worker: { b: 1 } }
+  - answers: { of: warm-c, status: 200, worker: { c: 1 } }
+  - answers: { of: probe, status: 200, worker: { b: 3 } }
+  - received: { a: 2, b: 5, c: 2 }

@@ -1,10 +1,5 @@
-//! The speed bar (`bars.toml`): bounds on what a part costs, in the figure's own unit.
-//!
-//! The gate judges the head against the base. A bar judges the head against a number:
-//! a part that adds under so many nanoseconds to a decision. It keeps the gate's
-//! caution with noise: figures miss a bar only where NO repeat of the head is under it.
-//! A middle that is not under it, beside a repeat that is, is suspect, never a failure.
-//! A bar whose cell ran a repeat that gave no such figure is missed too.
+//! A bar is missed only where no repeat of the head is under it or a repeat of its cell gave no
+//! figure; a middle over the bar with a repeat under it is suspect, not a failure.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,17 +17,14 @@ use serde::Deserialize;
 
 use crate::report::parts;
 
-/// The bars this build of the harness carries.
 pub const BUILTIN: &str = include_str!("../bars.toml");
 
-/// One bar: a cell's metric, to stay under a number at every pool size.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Bar {
     pub cell: String,
     pub metric: String,
     pub under: f64,
-    /// Where the bar comes from.
     #[serde(default)]
     pub note: String,
 }
@@ -45,8 +37,6 @@ pub struct Bars {
 }
 
 impl Bars {
-    /// The bars of a text: an unknown key, a bar with no bound, or a bound that is no
-    /// number over zero is an error.
     pub fn parse(text: &str) -> Result<Self> {
         let bars: Self = toml::from_str(text).map_err(|err| anyhow!("not a bars file: {err}"))?;
         for bar in &bars.bars {
@@ -73,7 +63,6 @@ impl Bars {
     }
 }
 
-/// One bar at one pool size, judged.
 #[derive(Clone, Debug)]
 pub struct Row {
     pub id: String,
@@ -84,15 +73,11 @@ pub struct Row {
 }
 
 impl Row {
-    /// A bar is missed where no repeat is under it, and where its cell ran and gave no
-    /// figure to read it by.
     pub fn fails(&self) -> bool {
         self.verdict == "over" || self.verdict == "no value"
     }
 }
 
-/// The verdict of a bar on the head's repeats: `within` where their middle is under the
-/// bar, `over` where no repeat is, suspect between the two.
 pub fn judge(bar: &Bar, head: &[f64]) -> &'static str {
     let Some(middle) = median(head) else {
         return "no value";
@@ -106,9 +91,6 @@ pub fn judge(bar: &Bar, head: &[f64]) -> &'static str {
     "suspect (a repeat is under the bar)"
 }
 
-/// Every bar at every pool size the head ran its cell at, in the file's order and by
-/// size. A bar whose cell did not run gives no row. One whose cell ran a repeat that
-/// gave no figure of the bar's metric gives a row with no value.
 pub fn compare(results: &Results, bars: &Bars) -> Vec<Row> {
     let sides = per_side(results);
     let empty = Default::default();
@@ -116,8 +98,6 @@ pub fn compare(results: &Results, bars: &Bars) -> Vec<Row> {
     let head = sides.get("pr").unwrap_or(&empty);
     let mut rows = Vec::new();
     for bar in &bars.bars {
-        // The repeats that ran the bar's cell at a pool size: the head's runs that hold
-        // a figure of the cell there, whichever figure it is.
         let mut ran: BTreeMap<u32, usize> = BTreeMap::new();
         for run in &results.pr.runs {
             let size_of = |id: &String| {
@@ -166,13 +146,11 @@ fn side_text(values: &[f64]) -> String {
     )
 }
 
-/// A bar's number as its file wrote it: whole where it is whole.
 fn bound(under: f64) -> String {
     let decimals = if under.fract() == 0.0 { 0 } else { 2 };
     thousands(under, decimals, false)
 }
 
-/// The bars' table.
 pub fn markdown(rows: &[Row]) -> String {
     let missed = rows.iter().filter(|row| row.fails()).count();
     let suspect = rows
@@ -209,7 +187,6 @@ pub fn markdown(rows: &[Row]) -> String {
     lines.join("\n") + "\n"
 }
 
-/// The bars' table over a run's results, and the exit code the bars give.
 pub fn report(results: &Results, bars: &Bars) -> (String, i32) {
     let rows = compare(results, bars);
     let code = i32::from(rows.iter().any(Row::fails));

@@ -1,12 +1,5 @@
-//! What a request declares about its calls.
-//!
-//! A tagged format writes each argument as text that does not say its type, and so does the
-//! pythonic dialect that quotes every value; the request's tools do, and one [`Declared`] per
-//! request holds what they say: the kind each parameter declares (`Declared::kind`, and
-//! `Declared::kind_at` for a value inside another), the parameter's schema itself, whether a tool
-//! declares a function ([`Declared::declares`]), and the function the request's `tool_choice`
-//! forces ([`Declared::forced`]). It is shared by every reader of the request's choices and copies
-//! no schema.
+//! What a request declares about its calls: the kinds its tools' parameters declare and the
+//! function its `tool_choice` forces, read in place from the shared tools.
 
 use std::sync::Arc;
 
@@ -17,29 +10,15 @@ use crate::tagged::value::{below, parameter_below, Kind};
 
 #[cfg(test)]
 thread_local! {
-    /// How many paths [`Declared::kind_at`] was asked about: what reading the kinds a call's
-    /// values declare costs, for a test to count.
     pub(crate) static KINDS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What a request declares about its calls: the parameter types its tools declare, by function
-/// name and then parameter name, and the function its `tool_choice` forces, when it names one.
-/// The tools are read in place, shared with whoever else holds them ([`Declared::shared`]), and
-/// read when a value asks: a kind is computed from the parameter's schema at the lookup, once per
-/// argument a call writes, not once per parameter the request declares. So neither building one,
-/// nor a reader for one more choice, nor the clone the engine takes for a shaped call copies or
-/// indexes a schema. Equal when they hold equal tools (every field of every tool, in order) and
-/// force the same function, so two that differ in a description, or in the order of their tools,
-/// are not equal.
+/// Equal when they hold equal tools (every field, in order) and force the same function, so tools
+/// differing in a description or in order are not equal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Declared {
     tools: Arc<[Tool]>,
-    /// The function the request forces, whose arguments alone the output is under the gateway's
-    /// JSON-schema constraint ([`formats::forced`](crate::formats::forced())).
     forced: Option<String>,
-    /// Whether the engine that reads under this record starts a JSON call at its name
-    /// ([`Engine::starts_calls_at_name`](crate::Engine::starts_calls_at_name)): the engine's
-    /// choice, kept here because this record is what every call assembler is fed with.
     calls_start_at_name: bool,
 }
 
@@ -49,7 +28,6 @@ impl Declared {
         Self::shared(Arc::from(tools))
     }
 
-    /// The request's tools, as it declared them, in its order.
     pub(crate) fn tools(&self) -> &[Tool] {
         &self.tools
     }
@@ -59,8 +37,8 @@ impl Declared {
         self.tools.iter().any(|tool| tool.function.name == function)
     }
 
-    /// [`Declared::of`] over tools the caller keeps: they are read in place, and nothing of them
-    /// is copied or indexed.
+    /// [`Declared::of`] over tools the caller keeps: they are read in place, and nothing of them is
+    /// copied or indexed.
     pub fn shared(tools: Arc<[Tool]>) -> Self {
         Self {
             tools,
@@ -69,8 +47,8 @@ impl Declared {
         }
     }
 
-    /// With the function `name` the request forces (`tool_choice` naming it), for the format that
-    /// reads its arguments alone.
+    /// Mark the function `name` as the one the request's `tool_choice` forces, for a format that
+    /// reads the forced call's arguments alone.
     pub fn forcing(mut self, name: impl Into<String>) -> Self {
         self.forced = Some(name.into());
         self
@@ -81,18 +59,14 @@ impl Declared {
         self.forced.as_deref()
     }
 
-    /// The engine starts a JSON call at its name
-    /// ([`Engine::starts_calls_at_name`](crate::Engine::starts_calls_at_name)).
     pub(crate) fn start_calls_at_name(&mut self) {
         self.calls_start_at_name = true;
     }
 
-    /// Whether a JSON call starts at its name ([`Self::start_calls_at_name`]).
     pub(crate) fn calls_start_at_name(&self) -> bool {
         self.calls_start_at_name
     }
 
-    /// `function`'s whole `parameters` schema, as the first tool of that name declares it.
     fn schema(&self, function: &str) -> Option<&Value> {
         self.tools
             .iter()
@@ -100,25 +74,20 @@ impl Declared {
             .map(|tool| tool.function.parameters_schema())
     }
 
-    /// The kind `function` declares for `parameter`, if it declares one.
     pub(crate) fn kind(&self, function: &str, parameter: &str) -> Option<Kind> {
         let root = self.schema(function)?;
         Kind::of(root, root.get("properties")?.get(parameter)?)
     }
 
-    /// The schema `function` declares for `parameter`: its whole `parameters`, where a `$ref`
-    /// points, and the parameter's own schema, if it declares one.
+    /// The schema `function` declares for `parameter`, if any: its whole `parameters`, which a
+    /// `$ref` resolves against, and the parameter's own schema.
     pub fn parameter(&self, function: &str, parameter: &str) -> Option<(&Value, &Value)> {
         let root = self.schema(function)?;
         Some((root, root.get("properties")?.get(parameter)?))
     }
 
-    /// The kind `function` declares at `path` below its parameters, for a value inside another:
-    /// below an object a segment selects that property's schema, below an array any segment
-    /// selects the items' schema (MiniMax writes a list's elements as `<item>` elements, and a
-    /// property may be named `item` too, so the schema's shape decides, not the segment). Nothing
-    /// when the path leads nowhere in the schema. A segment is anything that reads as a key, so a
-    /// caller hands over the path it holds without copying it.
+    /// Below an array any segment selects the items' schema, since MiniMax writes list elements as
+    /// `<item>` and a property may be named `item` too; the schema's shape decides.
     pub(crate) fn kind_at(&self, function: &str, path: &[impl AsRef<str>]) -> Option<Kind> {
         #[cfg(test)]
         KINDS_ASKED.with(|asked| asked.set(asked.get() + 1));
@@ -130,11 +99,8 @@ impl Declared {
         Kind::of(root, schema)
     }
 
-    /// Whether `function` declares a value at `path` below its parameters, whatever its kind:
-    /// the first segment is a parameter, a property of the object a call's arguments are, so a
-    /// function whose parameters are a list declares none; a later segment is read as
-    /// [`Self::kind_at`] reads it, a property of an object or the items of a list. It folds the
-    /// walk itself, so `kind_at`, asked at every element, keeps no helper on its path.
+    /// The first segment is a parameter, a property of the call's argument object, so a function
+    /// whose parameters are a list declares none.
     pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
         self.schema(function).is_some_and(|root| {
             let Some((parameter, inside)) = path.split_first() else {
@@ -150,10 +116,7 @@ impl Declared {
         })
     }
 
-    /// The parameters `function`'s schema lists as `required`, as the first tool of that name
-    /// declares them: none for a function no tool declares, or for a schema with no such list.
-    /// An entry that is no string names no parameter and is passed over. Read where a call's end
-    /// is decided, never per byte.
+    /// Read where a call's end is decided, never per byte.
     pub(crate) fn required(&self, function: &str) -> impl Iterator<Item = &str> {
         self.schema(function)
             .and_then(|root| root.get("required"))
@@ -252,7 +215,6 @@ mod tests {
             value!({
                 "plain": {"type": "string"},
                 "listed": {"type": ["string", "null"]},
-                // What Pydantic writes for `Optional[str]`.
                 "optional": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "either": {"oneOf": [{"type": "null"}, {"type": "string"}]},
                 "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
@@ -282,7 +244,6 @@ mod tests {
         let declared = Declared::of(&[tool(
             "f",
             value!({
-                // BFCL's shape for a list whose members come from the enum.
                 "members": {"type": "array", "items": {"type": "string"}, "enum": ["a", "b"]},
                 "counted": {"type": "integer", "enum": ["one", "two"]},
                 "named": {"type": "string", "enum": [1, 2]},
@@ -311,9 +272,8 @@ mod tests {
                 "mixed": {"enum": [1, "two"]},
                 "empty": {"enum": []},
                 "only_null": {"enum": [null]},
-                // Aliases and other spellings of a type name are not read today; the engine's parser reads
-                // these as string and integer. Whether Symphony follows is the maintainer's
-                // decision.
+                // Aliases and other spellings of a type name are not read; the engine's parser
+                // reads these as string and integer.
                 "alias": {"type": "str"},
                 "cased": {"type": "String"},
                 "padded": {"type": " integer "},
@@ -372,7 +332,6 @@ mod tests {
             Some(Kind::String)
         );
         assert_eq!(declared.kind_at("f", &["loose", "anything"]), None);
-        // Below an array any segment is an item; below an object `item` is a property like any.
         assert_eq!(
             declared.kind_at("f", &["recipients", "x"]),
             Some(Kind::String)
@@ -398,8 +357,6 @@ mod tests {
 
     #[test]
     fn a_kind_below_a_wrapped_array_or_object_comes_from_the_member_that_has_the_shape() {
-        // Pydantic's `Optional[List[str]]`, an object inline under `anyOf` (Pydantic refers to a
-        // model through `$defs`, which the `$ref` test covers), and a wrapper inside a wrapper.
         let declared = Declared::of(&[tool(
             "f",
             value!({
@@ -448,9 +405,6 @@ mod tests {
 
     #[test]
     fn a_kind_through_a_ref_into_the_definitions_is_the_targets() {
-        // Pydantic writes `Optional[Model]` as a `$ref` under `anyOf`, a `Model` field as a
-        // bare `$ref`, an enum as a `$ref` to an `enum` definition, and a recursive model as a
-        // `$ref` to itself.
         let parameters = value!({
             "type": "object",
             "properties": {
@@ -501,7 +455,6 @@ mod tests {
             Some(Kind::String)
         );
         assert_eq!(declared.kind_at("f", &["nowhere", "x"]), None);
-        // A definition that refers to itself ends at the hop limit and admits nothing.
         let looped = value!({"$ref": "#/$defs/Loop"});
         let (root, _) = declared
             .parameter("f", "meta")
@@ -511,8 +464,6 @@ mod tests {
 
     #[test]
     fn a_definition_that_refers_to_itself_many_times_over_is_read_once_per_lookup() {
-        // Four references to itself at every level: read once, this is a handful of steps; read
-        // again at every reference, the walk would branch four ways sixteen times.
         let parameters = value!({
             "type": "object",
             "properties": {"a": {"$ref": "#/$defs/A"}},
@@ -544,7 +495,6 @@ mod tests {
 
     #[test]
     fn a_one_member_all_of_around_a_reference_is_the_reference() {
-        // Pydantic v1 writes a field with a description so, under `definitions`.
         let parameters = value!({
             "type": "object",
             "properties": {
@@ -565,7 +515,6 @@ mod tests {
         }]);
         assert_eq!(declared.kind("f", "meta"), Some(Kind::Object));
         assert_eq!(declared.kind_at("f", &["meta", "id"]), Some(Kind::Integer));
-        // An `allOf` with more than one member admits what its typed members all admit.
         assert_eq!(declared.kind("f", "both"), Some(Kind::String));
     }
 
@@ -600,7 +549,6 @@ mod tests {
         ] {
             assert_eq!(declared.kind("f", parameter), kind, "{parameter}");
         }
-        // A digit for a string bounded in a second member stays the string.
         assert_eq!(json("3", declared.kind("f", "bounded")), r#""3""#);
     }
 
@@ -625,7 +573,6 @@ mod tests {
             );
         }
         assert_eq!(json("007", declared.kind("f", "counted")), "7");
-        // A number that need not be whole is inferred, as a `number` alone is.
         assert_eq!(declared.kind("f", "measured"), None);
         assert_eq!(declared.kind("f", "either"), None);
     }
@@ -635,7 +582,6 @@ mod tests {
         let declared = Declared::of(&[tool(
             "f",
             value!({
-                // A string or null whose `allOf` admits a string only: a string, never null.
                 "bounded": {
                     "type": ["string", "null"],
                     "allOf": [{"type": "string"}, {"maxLength": 8}]
@@ -648,23 +594,19 @@ mod tests {
                     "enum": ["a", "b", null],
                     "allOf": [{"type": "string"}, {"maxLength": 1}]
                 },
-                // Members that name no type narrow nothing.
                 "loose": {
                     "type": ["string", "null"],
                     "allOf": [{"maxLength": 8}, {"description": "a note"}]
                 },
-                // Types that no member admits leave nothing to read the value as.
                 "contradicted": {
                     "type": "integer",
                     "allOf": [{"type": "string"}, {"maxLength": 8}]
                 },
-                // OpenAPI's nullable admits null beside what the rest admits, `allOf` and all.
                 "nullable": {
                     "type": "string",
                     "nullable": true,
                     "allOf": [{"type": "string"}, {"maxLength": 8}]
                 },
-                // Below the top level too: an array, so its items are read.
                 "listed": {
                     "type": ["array", "object"],
                     "allOf": [{"type": "array"}, {"minItems": 1}],
@@ -697,8 +639,6 @@ mod tests {
         let declared = Declared::of(&[tool_with(value!({
             "type": "object",
             "properties": {
-                // A string or an integer, and a string or null: a string, through references as
-                // when the same schema is written inline.
                 "referred": {"allOf": [
                     {"anyOf": [{"$ref": "#/$defs/S"}, {"$ref": "#/$defs/I"}]},
                     {"anyOf": [{"$ref": "#/$defs/S"}, {"type": "null"}]}
@@ -707,17 +647,14 @@ mod tests {
                     {"anyOf": [{"type": "string"}, {"type": "integer"}]},
                     {"anyOf": [{"type": "string"}, {"type": "null"}]}
                 ]},
-                // A string or null, and a string: a string, whichever member reads it first.
                 "narrowed": {"allOf": [
                     {"anyOf": [{"$ref": "#/$defs/S"}, {"type": "null"}]},
                     {"$ref": "#/$defs/S"}
                 ]},
-                // What a node admits inside an `allOf` reaches the union around it too.
                 "beside": {"anyOf": [
                     {"allOf": [{"$ref": "#/$defs/S"}, {"type": "integer"}]},
                     {"$ref": "#/$defs/S"}
                 ]},
-                // A definition met again while it is read admits nothing there.
                 "looped": {"$ref": "#/$defs/L"},
             },
             "$defs": {
@@ -739,9 +676,6 @@ mod tests {
 
     #[test]
     fn a_definition_every_member_of_an_all_of_refers_to_is_read_once_per_lookup() {
-        // Twenty-four levels, each an `allOf` of two references to the next: read once per node,
-        // this is a few dozen steps; read again for every member, it would be two to the power of
-        // twenty-four.
         let depth = 24;
         let mut definitions = serde_json::Map::new();
         for level in 0..depth {
@@ -784,7 +718,6 @@ mod tests {
         assert_eq!(json("7", declared.kind("f", "number")), "7");
         assert_eq!(declared.kind("f", "nothing"), None);
         assert_eq!(declared.kind("f", "typed"), Some(Kind::Integer));
-        // The enum, when there is one, is what the value is read from.
         assert_eq!(declared.kind("f", "listed"), Some(Kind::String));
     }
 
@@ -806,7 +739,6 @@ mod tests {
         assert_eq!(json("None", declared.kind("f", "note")), "null");
         assert_eq!(json("Paris", declared.kind("f", "note")), r#""Paris""#);
         assert_eq!(declared.kind("f", "named"), Some(Kind::NullableString));
-        // An integer that may be null admits two types, as `["integer", "null"]` does: inferred.
         assert_eq!(declared.kind("f", "count"), None);
         assert_eq!(json("5", declared.kind("f", "count")), "5");
         assert_eq!(json("null", declared.kind("f", "count")), "null");
@@ -820,8 +752,6 @@ mod tests {
 
     #[test]
     fn a_wide_union_costs_its_size() {
-        // Twenty thousand members: read once each, a lookup is a few milliseconds; searched
-        // again for every member, it would be the square of that.
         let member = value!({"type": "object", "properties": {"id": {"type": "integer"}}});
         let members: Vec<Value> = std::iter::repeat_n(member, 20_000).collect();
         let parameters = value!({
@@ -854,16 +784,11 @@ mod tests {
             "$defs": {"Int": {"type": "integer"}},
         }))]);
         assert_eq!(declared.kind("f", "twice"), Some(Kind::Integer));
-        // A reference that leads nowhere admits nothing, whatever stands beside it.
         assert_eq!(declared.kind("f", "nowhere"), None);
         assert_eq!(declared.kind_at("f", &["nowhere", "x"]), None);
-        // The items of a member typed as something else are not the array's.
         assert_eq!(declared.kind_at("f", &["mixed", "item"]), None);
     }
 
-    /// A function's `required` list is read as its first tool declares it: the string entries,
-    /// in order. A function no tool declares, a schema with no list, and a list that is no array
-    /// have none.
     #[test]
     fn the_required_parameters_are_the_first_tools_listed_names() {
         let listed = |declared: &Declared, function: &str| -> Vec<String> {
@@ -885,7 +810,6 @@ mod tests {
         }
     }
 
-    /// The function `f` with `parameters`.
     fn tool_with(parameters: Value) -> Tool {
         Tool {
             tool_type: "function".to_string(),

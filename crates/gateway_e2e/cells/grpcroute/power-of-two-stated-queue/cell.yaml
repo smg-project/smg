@@ -1,0 +1,47 @@
+shows: Under power-of-two over two gRPC workers the one whose pushed report states a queue serves none of twenty requests.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: idle
+    wire: grpc
+  - name: busy
+    wire: grpc
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # Five waiting prompts of 16,000 tokens: their 80,000 tokens outweigh the
+  # one-word prompts of the twenty, sent one after the other. The running
+  # counts, the same on both, mark the reports stated here: a setup
+  # request puts one on a worker, so the mark is 2.
+  - state_load: { worker: idle, load: { num_running_reqs: 2 } }
+  - state_load: { worker: busy, load: { num_running_reqs: 2, num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  - until:
+      report_read: { worker: idle, running: 2, waiting: 0 }
+  - until:
+      report_read: { worker: busy, running: 2, waiting: 5 }
+  # The engine takes each report on a task of its own. Its workers less its
+  # use, 2 - 4/128, holds once it has taken both.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
+  - send: { as: draws, count: 20 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { idle: 1, busy: 1 } }
+  # Two workers drawn two at a time: a picker that drew one worker twice,
+  # or read no pushed queue, would send `busy` a share.
+  - answers: { of: draws, status: 200, worker: { idle: 20 } }
+  - received: { idle: 21, busy: 1 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 20

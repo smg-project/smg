@@ -6,14 +6,15 @@ workers:
   - name: c
 
 script:
-  # `a` is over the KV usage threshold of 0.8 with no request waiting, so
-  # least-load scores it far above `b` and `c`, which each report a
-  # million prompt tokens queued. Drawn, `a` would win its pair.
-  - state_load: { worker: a, load: { token_usage: 0.9 } }
+  # `a` is over the KV usage limit of 0.8 with one request running and
+  # none waiting, so least-load scores it far above `b` and `c`, which
+  # each report a million prompt tokens queued. Drawn, `a` would win its
+  # pair. The running request tells this report from `a`'s idle one.
+  - state_load: { worker: a, load: { token_usage: 0.9, num_running_reqs: 1 } }
   - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: c, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, running: 1, waiting: 0 }
   - until:
       report_read: { worker: b, waiting: 1 }
   - until:

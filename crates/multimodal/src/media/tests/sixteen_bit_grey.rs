@@ -23,8 +23,6 @@ fn other_layouts_pass_through_untouched() {
         clip_sixteen_bit_grey(rgb, &[]),
         image::DynamicImage::ImageRgb16(_)
     ));
-    // Greyscale with alpha from a container that is not a greyscale PNG
-    // (here: no container at all) is the narrowing's, not the clip's.
     let grey_alpha = image::DynamicImage::new_luma_a16(2, 2);
     assert!(matches!(
         clip_sixteen_bit_grey(grey_alpha, &[]),
@@ -32,10 +30,6 @@ fn other_layouts_pass_through_untouched() {
     ));
 }
 
-/// A 2x2 16-bit greyscale PNG (colour type 0) with samples 1, 255, 256
-/// and 65535 and a `tRNS` key of 256. The reference loader opens it in
-/// its 16-bit greyscale mode with the key as metadata: its RGB is the
-/// clipped sample on every channel, the key ignored.
 const GREY16_WITH_KEY: [u8; 86] = [
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x00, 0x07, 0x4d, 0x8e,
@@ -45,9 +39,6 @@ const GREY16_WITH_KEY: [u8; 86] = [
     0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-/// A 2x2 16-bit greyscale-with-alpha PNG (colour type 4) with the pairs
-/// (1, 65535), (255, 65535), (256, 65535) and (65535, 32768). The
-/// reference loader unpacks it by the high byte of each sample.
 const GREY_ALPHA16: [u8; 79] = [
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x10, 0x04, 0x00, 0x00, 0x00, 0x88, 0x2f, 0x19,
@@ -56,10 +47,8 @@ const GREY_ALPHA16: [u8; 79] = [
     0xe8, 0x50, 0x15, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-/// The key of a 16-bit greyscale PNG is not an alpha channel to the
-/// reference loader's RGB conversion: the decode drops the alpha the
-/// decoder expands from it and clips the samples, whatever the
-/// transparency policy, so the pixels are that loader's RGB.
+/// The key of a 16-bit greyscale PNG is not an alpha channel to the reference loader's RGB
+/// conversion: the decode drops the alpha the decoder expands from it and clips the samples.
 #[test]
 fn a_sixteen_bit_greyscale_pngs_key_is_not_an_alpha_channel() {
     for policy in [
@@ -77,9 +66,6 @@ fn a_sixteen_bit_greyscale_pngs_key_is_not_an_alpha_channel() {
     }
 }
 
-/// Greyscale stored with an alpha channel at 16 bits is another layout to
-/// the reference loader, read by the high byte of every sample: the clip
-/// leaves it to the narrowing, and its alpha stays.
 #[test]
 fn a_sixteen_bit_grey_alpha_png_keeps_its_high_bytes() {
     let image =

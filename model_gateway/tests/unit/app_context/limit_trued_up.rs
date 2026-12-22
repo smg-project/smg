@@ -1,12 +1,3 @@
-//! The controller charges the stated request size against an enforced tenant budget.
-//! For requests it places, the gateway reports prompt and output counts at request end.
-//! The controller refunds any overcharge or debits the shortfall. The second request
-//! tests the resulting balance. See `kinds` for limits on individual token kinds.
-//!
-//! The regular gRPC route states the number of input ids. For these HTTP chats the
-//! tenant rate limiter estimates 1.3 tokens per word, rounded up, and the gateway
-//! reads usage from the complete response.
-
 use axum::http::header::RETRY_AFTER;
 use openai_protocol::chat::ChatCompletionRequest;
 use smg_worker::identity::basic::RuntimeType;
@@ -21,12 +12,10 @@ use crate::routers::{
 
 mod kinds;
 
-/// Tokens per minute for each budget.
 const BUDGET: u32 = 60;
-/// Maximum refill during `WITHIN`, a third of a minute.
+/// The most the budget refills in `WITHIN` (20 s), a third of its minute.
 const REFILL: u32 = BUDGET / 3;
 
-/// Token counts reported by the worker.
 #[derive(Clone, Copy)]
 struct Counts {
     prompt: u32,
@@ -39,7 +28,6 @@ impl Counts {
     }
 }
 
-/// Only a refund lets the next request fit, even allowing the maximum refill.
 fn stated_too_much(stated: u32, counts: Counts) {
     assert!(stated <= BUDGET, "the first request has room: {stated}");
     assert!(
@@ -89,7 +77,6 @@ where
     beside_a_controller_limiting(spec, gateway)
 }
 
-/// Run `gateway` only after the controller becomes leader.
 async fn beside_a_controller_limiting<Gateway, Read>(
     spec: PolicySpec,
     gateway: Gateway,
@@ -129,8 +116,6 @@ where
     read
 }
 
-/// After the pushed spec takes effect, wait for `limits_tokens`. Routes rely on this flag
-/// to state the request size and report the answer's counts at request end.
 async fn gateway_reading_the_limit(limiting: &Limiting, url: &str) -> (Arc<AppContext>, Router) {
     let (app, router) = gateway_under_the_limit(limiting.address, url).await;
     until("the routes' word of the limit of tokens", || {
@@ -152,7 +137,6 @@ async fn chat_worker(counts: Counts) -> String {
     chat_worker_stating(usage_of(counts)).await
 }
 
-/// Each chat gets a complete, non-streaming answer with the supplied usage.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -272,7 +256,6 @@ enum Sent<'a> {
     Generation(&'a GrpcRouter, &'a GenerateRequest),
 }
 
-/// Status, error code and optional `Retry-After`, plus any message from the error body.
 type Answered = (Refusal, Option<String>);
 
 impl Sent<'_> {
@@ -308,9 +291,8 @@ struct Deciders<'a> {
 }
 
 impl Deciders<'_> {
-    /// A controller placement increments the selection series for `controller`. Attribute a
-    /// refusal to the controller if the gateway's own refusal count stays unchanged. After
-    /// the route's wait expires, the gateway decides against its own budget.
+    /// A controller placement increments the selection series for `controller`. A refusal is the
+    /// controller's if the gateway's own refusal count stays unchanged.
     async fn decided(&self, sent: &Sent<'_>, tenant: &RouteRequestMeta) -> (Answered, bool) {
         let placed = counted_for_the_controller(self.series);
         let refused_here = counted_here(self.app, "refused");
@@ -338,9 +320,6 @@ fn tenant_of(name: &str) -> RouteRequestMeta {
     RouteRequestMeta::new(TenantKey::new(format!("auth:{name}")))
 }
 
-/// Start with a full budget. Wait until the controller holds no leases before sending
-/// the second request so it has processed the first request's end and usage.
-/// Return `None` if the gateway decided either request locally.
 async fn a_round(
     sent: &Sent<'_>,
     deciders: &Deciders<'_>,
@@ -359,8 +338,6 @@ async fn a_round(
     by_controller.then_some(answer)
 }
 
-/// A local decision tells us nothing about the controller's limit. Retry `a_round` with
-/// a fresh tenant so both requests share a budget that starts full.
 async fn second_of_a_round(
     sent: &Sent<'_>,
     deciders: &Deciders<'_>,
@@ -433,14 +410,10 @@ async fn second_generation_at(
 
 #[derive(Clone, Copy)]
 enum Askers {
-    /// Retry as in `second_of_a_round`.
     OneTenant,
-    /// One round per controller for a shared admission budget.
     TwoTenants,
 }
 
-/// As for HTTP chats, allow `WITHIN` per controller answer because a busy machine can
-/// outlast the route's own wait. Only `TwoTenants` can return `None` on a local decision.
 async fn generations_at(
     limiting: Limiting,
     url: &str,
@@ -448,7 +421,7 @@ async fn generations_at(
     askers: Askers,
 ) -> Option<Answered> {
     tell_engine(&limiting, url);
-    let (app, _http) = gateway_reading_the_limit(&limiting, url).await;
+    let (app, _http) = Box::pin(gateway_reading_the_limit(&limiting, url)).await;
     let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> =
         Arc::new(llm_tokenizer::mock::MockTokenizer::new());
     let loaded = app

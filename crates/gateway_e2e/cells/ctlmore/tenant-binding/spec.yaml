@@ -1,0 +1,19 @@
+# Each tenant has a binding of its own, held by its labels to the worker
+# of one context length. A tenant the header names has the id
+# `header:<value>`.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+tenants:
+  "header:acme": {}
+  "header:globex": {}
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*", tenant: "header:acme" }
+    labels: [max_model_len=65536]
+    profile: rr
+  - match: { model: "*", tenant: "header:globex" }
+    labels: [max_model_len=32768]
+    profile: rr

@@ -1,27 +1,3 @@
-//! A `Decide` stream reads gateway requests without waiting for decisions.
-//! Every decision, `Busy` or `Credit` carries a term. Count each `Busy` by reason.
-//!
-//! A reconnect needs nothing from the old stream. Its credit, queue and stream slot expire
-//! with it. Release leases for decisions stopped at send or still queued on drop through
-//! the same file as a `Released` frame. For a decode call, [`wire::Leased::given_up`]
-//! asks the store to undo only that issue if still current.
-//!
-//! - A leader checks [`Shared::present`] at open and on the first credited request of each
-//!   new term, even with zero budget. An absent gateway gets [`NO_SESSION`] at either check.
-//!   The sweep ends streams holding a removed presence with the same error. Session loss
-//!   alone leaves streams open during grace (see [`super::gateways`] for extensions while
-//!   a replaced session runs).
-//! - A follower skips the check at open and answers valid credited requests with
-//!   `Busy` for `NotLeader` until it leads.
-//! - Listener shutdown refuses new streams and ends open ones with `UNAVAILABLE` so an
-//!   idle stream cannot hold up the drain for the full shutdown grace period.
-//!
-//! Credit is never revoked. Each credited request spends one, so [`WINDOW`] slots suffice
-//! for all outstanding decider replies. A valid request without credit gets a local `Busy`
-//! and spends no credit. Return credit in one frame per half window of credited replies.
-//! The transport caps each incoming frame at [`wire::MAX_FRAME`] bytes. A checked frame
-//! has at most 256 headers, each needing at most one extra record.
-
 use std::{
     future::{self, Future},
     pin::Pin,
@@ -57,8 +33,11 @@ use crate::{
     tracking::lease::ReleaseReason,
 };
 
-/// Initial credit and limit on outstanding credited requests (`Welcome.decide_window`).
-pub(crate) const WINDOW: u32 = 128;
+pub(crate) const WINDOW: u32 = 1_024;
+
+pub(crate) const REFILL: u32 = WINDOW / 8;
+
+const _: () = assert!(REFILL > 0);
 
 /// Per-gateway stream cap advertised as `Welcome.max_decide_streams`.
 pub(crate) const MAX_STREAMS: u32 = 256;
@@ -70,9 +49,8 @@ pub(crate) const CLOSING: &str =
 
 type Out = Result<proto::DecideAnswer, Status>;
 
-/// Presence loss and listener shutdown must wake a sleeping stream. Poll both waits
-/// outside the runtime budget. Otherwise a task that spent its budget on answers could
-/// get `Pending` without registering its waker and sleep through either event.
+/// Poll presence loss and shutdown outside the runtime budget, or a task that spent its budget
+/// could get `Pending` without registering its waker and sleep through either event.
 type Wake = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 fn ended(mut presence: Presence) -> Wake {
@@ -105,8 +83,7 @@ impl Streams {
         })
     }
 
-    /// Copy this replica's counts under one lock for the operator snapshot.
-    /// Opening and dropping streams can block on the copy. Decisions never take this lock.
+    /// Opening and dropping streams can block on the copy; decisions never take this lock.
     pub(crate) fn held(&self) -> FxHashMap<GatewayId, u32> {
         self.open.lock().clone()
     }
@@ -129,12 +106,9 @@ impl Drop for Place {
     }
 }
 
-/// Both sides share the task waker registered before polling either side.
 #[derive(Default)]
 struct Polling(Mutex<Option<Waker>>);
 
-/// Frames and answers wake independently. The transport polls again after each send,
-/// so a side still asleep can skip that poll.
 struct Side {
     woken: AtomicBool,
     task: Arc<Polling>,
@@ -158,7 +132,6 @@ impl task::Wake for Side {
 struct Asked {
     side: Arc<Side>,
     waker: Waker,
-    /// Pending with the waker registered.
     slept: bool,
 }
 
@@ -199,12 +172,10 @@ impl Asked {
     }
 }
 
-/// The stream polls its own reader so no separate reader task can outlive it.
 pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     shared: Arc<Shared>,
     gateway: GatewayId,
     hand: LeaseHand,
-    /// The gateway's frames; `None` once it closed its side.
     inbound: Option<S>,
     decided: mpsc::Receiver<wire::Decided>,
     sender: mpsc::Sender<wire::Decided>,
@@ -212,7 +183,7 @@ pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     /// The table can read a different term under its lock.
     placed: Option<u64>,
     presence: Option<Presence>,
-    /// The run loop signals shutdown once, so a change alone ends the stream.
+    /// Only the drain sends on this, once: a stream ends at any change, not only at `true`.
     stop: watch::Receiver<bool>,
     gone: Wake,
     closing: Wake,
@@ -222,11 +193,8 @@ pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     frames: Asked,
     answers: Asked,
     credit: u32,
-    /// Replies to credited requests since the last grant.
     left: u32,
-    /// The requests a decider holds or whose answer waits in the queue.
     deciding: u32,
-    /// The reader's own answer, beside whether its request spent a credit.
     own: Option<(proto::DecideAnswer, bool)>,
     ended: bool,
     _place: Place,
@@ -292,7 +260,6 @@ pub(crate) fn serve<S>(
     })
 }
 
-/// A field outside its protocol range must end the stream with `INVALID_ARGUMENT`.
 fn refused(refusal: Refusal) -> Status {
     Status::invalid_argument(refusal.to_string())
 }
@@ -308,10 +275,8 @@ impl<S> Answers<S> {
         Poll::Ready(Some(Ok(answer)))
     }
 
-    /// A decision may wait while its gateway isn't reading. On the encoding thread, recheck
-    /// the fence and dispatch span at one instant and build the frame with the remaining span.
-    /// Loss of the deciding term takes precedence over a lease with less than 1 ms left.
-    /// In either case use the decider's reasons for `Busy` and for giving up the decision.
+    /// Recheck the fence and dispatch span at one instant; loss of the deciding term takes
+    /// precedence over a lease with less than 1 ms left.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
         let (id, term, decision, lease, encode, minted, would_refuse) = match decided {
             wire::Decided::Decision {
@@ -348,7 +313,6 @@ impl<S> Answers<S> {
         deciders.busy(id, reason)
     }
 
-    /// An error ends the stream.
     fn take(&mut self, frame: proto::DecideRequest) -> Result<(), Status> {
         let deciders = &self.shared.deciders;
         let received = deciders.now();
@@ -378,7 +342,6 @@ impl<S> Answers<S> {
         if speaks < TAKES_TICKETS {
             request.say_no_ticket();
         }
-        // Zero and omitted budgets expire at receipt and take no decider queue slot.
         if request.budget().is_zero() {
             let busy = deciders.busy(request.into_id(), Reason::BudgetGoneOnArrival);
             self.own = Some((busy, true));
@@ -396,7 +359,6 @@ impl<S> Answers<S> {
                 let busy = deciders.busy(job.request.into_id(), Reason::QueueDepth);
                 self.own = Some((busy, true));
             }
-            // Until the controller stops for a lost decider, leave this model to the gateway.
             Some((Refused::Gone, job)) => {
                 deciders.counts().record_decider_gone();
                 let busy = deciders.busy(job.request.into_id(), Reason::Unspecified);
@@ -408,10 +370,8 @@ impl<S> Answers<S> {
 }
 
 impl<S> Drop for Answers<S> {
-    /// Close the queue first so deciders release leases on failed sends. Count unread replies
-    /// as dropped and abandon their leases to free bookings before dispatch deadlines.
-    /// Call [`LeaseHand::back`] last. It applies pending releases, including those from stopped
-    /// sends, at idle files and leaves the rest for the thread working on each file.
+    /// Close the queue first so deciders release leases on failed sends; call [`LeaseHand::back`]
+    /// last: it applies pending releases at idle files and leaves the rest to the thread at work.
     fn drop(&mut self) {
         self.decided.close();
         let abandoned = ReleaseReason::Abandoned;
@@ -451,8 +411,7 @@ where
         if this.stop.has_changed().unwrap_or(true) {
             return this.end(Status::unavailable(CLOSING));
         }
-        let half = (WINDOW / 2).max(1);
-        if this.left >= half {
+        if this.left >= REFILL {
             let grant = this.left;
             this.left = 0;
             this.credit += grant;

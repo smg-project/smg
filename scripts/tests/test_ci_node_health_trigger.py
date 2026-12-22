@@ -1,15 +1,24 @@
 """Exercise the actual Ruby program embedded in the cluster trigger manifest."""
 
 import base64
+import importlib.util
 import json
 import shutil
 import subprocess
+import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 import yaml
 
 MANIFEST = Path(__file__).resolve().parents[1] / "k8s-runner-resources/ci-node-health-trigger.yaml"
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-node-health.yml"
+_spec = importlib.util.spec_from_file_location(
+    "ci_node_health_for_trigger", MANIFEST.parents[1] / "ci_node_health.py"
+)
+ci_node_health = sys.modules[_spec.name] = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ci_node_health)
 pytestmark = pytest.mark.skipif(
     shutil.which("ruby") is None, reason="Ruby is required by the trigger"
 )
@@ -68,8 +77,23 @@ def test_summary_counts_all_failures_but_bounds_examples_and_omits_credentials(t
     assert pools[0]["failed"] == 7
     assert [e["name"] for e in pools[0]["examples"]] == ["runner-0", "runner-1", "runner-2"]
     assert len(pools[0]["examples"][0]["message"]) == 500
-    assert [p["failed"] for p in pools[1:]] == [0, 0, 0]
+    assert all(p["failed"] == 0 for p in pools[1:])
     assert "must-not-be-forwarded" not in json.dumps(pools)
+
+
+def test_summary_counts_organization_pools_without_examples(trigger):
+    items = [
+        _runner("org-gpu", repo="", pool="smg-org-2-gpu-h100"),
+        _runner("org-review", repo="", pool="smg-org-review"),
+        _runner("review", pool="k8s-runner-review"),
+        _runner("other-org", repo="", pool="smg-org-ci-cpu"),
+    ]
+    items[-1]["metadata"]["labels"]["actions.github.com/organization"] = "other"
+    pools = trigger('puts JSON.generate(summarize_runners(input.fetch("items")))', items=items)
+    assert [p["name"] for p in pools] == list(ci_node_health.RUNNER_POOLS)
+    failed = {p["name"]: p["failed"] for p in pools if p["failed"]}
+    assert failed == {"smg-org-2-gpu-h100": 1, "smg-org-review": 1, "k8s-runner-review": 1}
+    assert all(not p["examples"] for p in pools if p["name"].startswith("smg-org-"))
 
 
 def test_snapshot_reads_all_pages_before_reporting_clean_pools(trigger):
@@ -196,7 +220,7 @@ def test_dispatch_failure_still_revokes_installation_token(trigger):
 
 
 def test_snapshot_input_stays_bounded_with_unicode_in_every_example(trigger):
-    pools = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100", "k8s-runner-cpu")
+    pools = ci_node_health.RUNNER_POOLS
     items = [_runner(f"runner-{pool}-{i}", pool=pool) for pool in pools for i in range(3)]
     for item in items:
         item["status"]["message"] = "😀" * 500
@@ -209,8 +233,12 @@ def test_snapshot_input_stays_bounded_with_unicode_in_every_example(trigger):
     )
     assert len(serialized.encode()) <= 48000
     snapshot = json.loads(serialized)
-    assert [p["failed"] for p in snapshot["pools"]] == [3, 3, 3, 3]
+    assert all(p["failed"] == 3 for p in snapshot["pools"])
     assert snapshot["pools"][0]["examples"][0]["message"] == "😀" * 500
+    now = datetime.fromisoformat(snapshot["checked_at"])
+    findings, evaluated = ci_node_health.runner_failure_findings(serialized, now)
+    assert [f.scope for f in findings] == list(pools)
+    assert evaluated == ci_node_health.RUNNER_FAILURE_CHECKS
 
 
 def test_oversize_snapshot_reports_blindness_without_blocking_dispatch(trigger):
@@ -243,3 +271,10 @@ def test_shared_api_requests_json_and_verifies_tls_without_retries(trigger):
     assert [r["retries"] for r in result] == [0, 0]
     assert result[0]["options"]["ca_file"] == "/ca.crt"
     assert all(r["options"]["verify_mode"] == 1 for r in result)
+
+
+def test_snapshots_reach_the_monitor_in_the_order_they_were_collected():
+    cron = next(d for d in yaml.safe_load_all(MANIFEST.read_text()) if d["kind"] == "CronJob")
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    assert cron["spec"]["concurrencyPolicy"] == "Forbid"
+    assert workflow["concurrency"] == {"group": "ci-node-health", "cancel-in-progress": False}

@@ -1,6 +1,5 @@
 use super::*;
 
-/// Full host share and a bucket holding the entire per-minute budget.
 fn lack(asked: f64, spent: f64, budget: f64) -> Lack {
     Lack {
         asked,
@@ -11,7 +10,6 @@ fn lack(asked: f64, spent: f64, budget: f64) -> Lack {
     }
 }
 
-/// The share scales the host budget. The stated per-minute amount still bounds one request.
 fn lack_of_share(asked: f64, spent: f64, stated: f64, share: f64) -> Lack {
     Lack {
         bound: stated,
@@ -42,7 +40,6 @@ fn a_budget_says_how_long_it_keeps_a_request_out() {
     assert_eq!(lack(1.0, 5.5, 6.0).wait(), Wait::Secs(5));
     assert_eq!(lack(1.0, 5.25, 6.0).wait(), Wait::Secs(3));
 
-    // Infinity represents an unstated amount, which imposes no wait.
     assert_eq!(lack(1e9, 1e12, f64::INFINITY).wait(), Wait::None);
 }
 
@@ -54,7 +51,6 @@ fn a_budget_in_debt_stops_at_the_most_a_hint_holds() {
     assert_eq!(lack(1.0, 120_000.0, 60.0).wait(), Wait::Secs(65_535));
 }
 
-/// Eighths keep the reference bucket calculation exact before rounding the wait.
 #[test]
 fn the_wait_is_the_wait_of_a_bucket_of_the_same_size_and_refill() {
     let mut waits = 0;
@@ -84,7 +80,6 @@ fn the_wait_is_the_wait_of_a_bucket_of_the_same_size_and_refill() {
     assert!(waits > 50, "{waits} rows of the table wait");
 }
 
-/// `Never` outranks every finite wait but maps to zero. With no shortfall the hint defaults to one.
 #[test]
 fn the_hint_is_the_longest_wait_and_zero_where_no_retry_helps() {
     let hint = |lacks: &[Lack]| {
@@ -107,7 +102,6 @@ fn the_hint_is_the_longest_wait_and_zero_where_no_retry_helps() {
     assert!(Wait::Secs(65_535) < Wait::Never);
 }
 
-/// Shortening the burst leaves the per-minute refill rate unchanged.
 #[test]
 fn a_short_bucket_holds_its_seconds_of_the_budget() {
     assert_eq!(lack_in(1.0, 0.0, 60.0, 1.0).wait(), Wait::None);
@@ -122,18 +116,14 @@ fn a_short_bucket_holds_its_seconds_of_the_budget() {
     }
 }
 
-/// For a request larger than the bucket but within the stated limit, the wait is for
-/// a full bucket. The full charge leaves the excess as debt.
 #[test]
 fn a_request_larger_than_the_bucket_needs_it_full_and_leaves_a_debt() {
-    // At 6,000 per minute a one-second bucket holds 100 and refills at 100 per second.
     let larger = |spent| lack_in(800.0, spent, 6_000.0, 1.0);
     assert_eq!(larger(0.0).wait(), Wait::None);
     assert!(larger(0.0).room());
     assert_eq!(larger(1.0).wait(), Wait::Secs(1));
     assert_eq!(larger(100.0).wait(), Wait::Secs(1));
     assert_eq!(larger(250.0).wait(), Wait::Secs(3));
-    // Repaying 700 plus one unit takes 7.01 seconds, rounded up to the same wait as 800.
     assert_eq!(lack_in(1.0, 800.0, 6_000.0, 1.0).wait(), Wait::Secs(8));
     assert_eq!(lack_in(100.0, 800.0, 6_000.0, 1.0).wait(), Wait::Secs(8));
     assert_eq!(lack_in(1.0, 99.0, 6_000.0, 1.0).wait(), Wait::None);
@@ -161,7 +151,6 @@ fn room_is_said_exactly_where_no_wait_is() {
     assert!(rooms > 100, "{rooms} rows of the table have room");
 }
 
-/// With eight equal shares of 60,000 tokens per minute, each host gets 7,500.
 #[test]
 fn a_request_over_a_shares_budget_needs_a_full_counter_up_to_the_stated_amount() {
     let of = |asked: f64, spent: f64| lack_of_share(asked, spent, 60_000.0, 0.125);
@@ -175,8 +164,6 @@ fn a_request_over_a_shares_budget_needs_a_full_counter_up_to_the_stated_amount()
     }
     assert!(!of(60_001.0, 0.0).room());
     assert_eq!(of(60_001.0, 0.0).wait(), Wait::Never);
-    // After 8,000 tokens the host owes 500. At 125 tokens per second, another 500 needs
-    // eight seconds and a full counter needs 64.
     assert_eq!(of(500.0, 8_000.0).wait(), Wait::Secs(8));
     assert_eq!(of(8_000.0, 8_000.0).wait(), Wait::Secs(64));
     assert!(!lack(60_001.0, 0.0, 60_000.0).room());

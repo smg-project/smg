@@ -4,8 +4,7 @@
     clippy::print_stdout,
     clippy::uninlined_format_args
 )]
-//! Comprehensive tokenizer benchmark with clean summary output
-//! Each test adds a row to the final summary table
+//! Each test adds a row to the final summary table.
 
 use std::{
     collections::BTreeMap,
@@ -29,16 +28,13 @@ use llm_tokenizer::{
     traits::*,
 };
 
-// The gateway binary runs on jemalloc (see `src/main.rs`). The benchmark links
-// the same allocator so that its numbers describe the binary that ships rather
-// than the system allocator: the two differ by up to 2x on a full decode of a
-// large vocabulary, which the allocator's placement of the vocabulary tables
-// decides, not the tokenizer code.
+// The gateway binary runs on jemalloc; the benchmark links the same allocator so its numbers
+// describe the shipped binary. The system allocator differs by up to 2x on a full decode of a large
+// vocabulary.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-// Cache the tokenizer path for the entire benchmark run
 static TOKENIZER_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 fn get_tokenizer_path() -> &'static PathBuf {
@@ -52,21 +48,16 @@ fn get_tokenizer_path() -> &'static PathBuf {
                 .expect("Failed to download Qwen3-4B-Instruct tokenizer from HuggingFace")
         });
 
-        // The download_tokenizer_from_hf returns the directory containing tokenizer.json
-        // We need to construct the full path to tokenizer.json
         tokenizer_dir.join("tokenizer.json")
     })
 }
 
-// Production target: 100k tokens per second
 const TARGET_TOKENS_PER_SECOND: u64 = 100_000;
 
-// Typical prompt sizes
 const SHORT_PROMPT: &str = "What is the capital of France?";
 const MEDIUM_PROMPT: &str = "Write a detailed explanation of quantum computing, including its principles, current applications, and future potential. Be sure to cover both the theoretical foundations and practical implementations.";
 const LONG_PROMPT: &str = "You are an expert software engineer. Review the following code and provide detailed feedback on performance optimizations, potential bugs, and architectural improvements. Consider scalability, maintainability, and best practices. The code implements a distributed caching system with the following requirements: 1) High availability across multiple regions, 2) Sub-millisecond latency for cache hits, 3) Automatic failover and recovery, 4) Support for both LRU and LFU eviction policies, 5) Real-time monitoring and alerting. Please analyze each component thoroughly and suggest concrete improvements with code examples where appropriate.";
 
-// System prompts can be quite large
 fn generate_system_prompt(size: usize) -> String {
     let base = "You are a helpful AI assistant with expertise in ";
     let domains = vec![
@@ -95,7 +86,6 @@ fn generate_system_prompt(size: usize) -> String {
     prompt
 }
 
-// Global results storage
 lazy_static::lazy_static! {
     static ref BENCHMARK_RESULTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 }
@@ -113,7 +103,6 @@ fn bench_encode_throughput(c: &mut Criterion) {
             .expect("Failed to load tokenizer"),
     );
 
-    // Pre-generate system prompts
     let system_1k = generate_system_prompt(1000);
     let system_4k = generate_system_prompt(4000);
     let system_16k = generate_system_prompt(16000);
@@ -133,11 +122,9 @@ fn bench_encode_throughput(c: &mut Criterion) {
         let prompt_len = prompt.len();
         let tokenizer_clone = tokenizer.clone();
 
-        // Get token count once
         let encoding = tokenizer.encode(prompt, false).unwrap();
         let token_count = encoding.token_ids().len();
 
-        // Track if metrics have been printed for this test case
         let printed = Arc::new(AtomicBool::new(false));
 
         group.throughput(Throughput::Bytes(prompt_len as u64));
@@ -152,7 +139,6 @@ fn bench_encode_throughput(c: &mut Criterion) {
                 }
                 let duration = start.elapsed();
 
-                // Store result only once per test case
                 if !printed_clone.load(Ordering::Relaxed) {
                     let ops_per_sec = iters as f64 / duration.as_secs_f64();
                     let chars_per_sec = (iters as f64 * prompt_len as f64) / duration.as_secs_f64();
@@ -345,7 +331,6 @@ fn bench_decode_performance(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("decode_performance");
 
-    // Test direct decode
     let printed_direct = Arc::new(AtomicBool::new(false));
     group.bench_function("direct_decode", |b| {
         let printed = printed_direct.clone();
@@ -375,7 +360,6 @@ fn bench_decode_performance(c: &mut Criterion) {
         });
     });
 
-    // Test DecodeStream
     let printed_stream = Arc::new(AtomicBool::new(false));
     group.bench_function("decode_stream", |b| {
         let printed = printed_stream.clone();
@@ -412,7 +396,6 @@ fn bench_decode_performance(c: &mut Criterion) {
         });
     });
 
-    // Test Sequence
     let printed_seq = Arc::new(AtomicBool::new(false));
     group.bench_function("sequence_decode", |b| {
         let printed = printed_seq.clone();
@@ -464,7 +447,6 @@ fn bench_streaming_decode_100k(c: &mut Criterion) {
     let mut group = c.benchmark_group("streaming_100k");
     group.measurement_time(Duration::from_secs(1));
 
-    // Test DecodeStream
     let printed_stream = Arc::new(AtomicBool::new(false));
     group.bench_function("decode_stream_100k", |b| {
         let printed = printed_stream.clone();
@@ -515,7 +497,6 @@ fn bench_streaming_decode_100k(c: &mut Criterion) {
         });
     });
 
-    // Test Sequence
     let printed_seq = Arc::new(AtomicBool::new(false));
     group.bench_function("sequence_100k", |b| {
         let printed = printed_seq.clone();
@@ -574,12 +555,10 @@ fn bench_latency_distribution(c: &mut Criterion) {
             .expect("Failed to load tokenizer"),
     );
 
-    // Test latency for individual token processing
     let sample_tokens = vec![1, 450, 6635, 3290, 491, 278, 3474, 29892];
 
     let mut group = c.benchmark_group("latency");
 
-    // Encode latency
     let system_4k = generate_system_prompt(4000);
     let test_cases = vec![
         ("encode_short", SHORT_PROMPT),
@@ -595,9 +574,7 @@ fn bench_latency_distribution(c: &mut Criterion) {
             let tokenizer = tokenizer.clone();
 
             b.iter_custom(|iters| {
-                // Only collect detailed latency on first iteration
                 let total_duration = if printed_clone.load(Ordering::Relaxed) {
-                    // Regular benchmark iterations
                     let start = Instant::now();
                     for _ in 0..iters {
                         black_box(tokenizer.encode(prompt, false).unwrap());
@@ -606,12 +583,10 @@ fn bench_latency_distribution(c: &mut Criterion) {
                 } else {
                     let mut latencies = Vec::new();
 
-                    // Warm up
                     for _ in 0..100 {
                         let _ = tokenizer.encode(prompt, false).unwrap();
                     }
 
-                    // Measure for statistics
                     for _ in 0..1000 {
                         let start = Instant::now();
                         let _ = tokenizer.encode(prompt, false).unwrap();
@@ -638,7 +613,6 @@ fn bench_latency_distribution(c: &mut Criterion) {
 
                     printed_clone.store(true, Ordering::Relaxed);
 
-                    // Return median for consistency
                     p50 * iters as u32
                 };
 
@@ -647,7 +621,6 @@ fn bench_latency_distribution(c: &mut Criterion) {
         });
     }
 
-    // Decode token latency
     let printed_decode = Arc::new(AtomicBool::new(false));
     group.bench_function("decode_token", |b| {
         let printed_clone = printed_decode.clone();
@@ -656,7 +629,6 @@ fn bench_latency_distribution(c: &mut Criterion) {
 
         b.iter_custom(|iters| {
             let total_duration = if printed_clone.load(Ordering::Relaxed) {
-                // Regular benchmark iterations
                 let start = Instant::now();
                 for _ in 0..iters {
                     let mut decoder = DecodeStream::new(tokenizer.clone(), &[], false);
@@ -693,7 +665,6 @@ fn bench_latency_distribution(c: &mut Criterion) {
                 );
                 add_result("latency", result);
 
-                // Check target latency
                 let target_latency = Duration::from_micros(10);
                 if p50 > target_latency {
                     let warning = format!(
@@ -705,7 +676,6 @@ fn bench_latency_distribution(c: &mut Criterion) {
 
                 printed_clone.store(true, Ordering::Relaxed);
 
-                // Return approximate time for consistency
                 p50 * iters as u32
             };
 
@@ -814,7 +784,6 @@ fn bench_stop_sequences(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("stop_sequences");
 
-    // No stops
     let printed_no_stop = Arc::new(AtomicBool::new(false));
     group.bench_function("no_stops", |b| {
         let printed_clone = printed_no_stop.clone();
@@ -855,7 +824,6 @@ fn bench_stop_sequences(c: &mut Criterion) {
         });
     });
 
-    // With stops
     let printed_with_stops = Arc::new(AtomicBool::new(false));
     group.bench_function("with_stops", |b| {
         let printed_clone = printed_with_stops.clone();
@@ -919,7 +887,6 @@ fn bench_multithreaded_encode(c: &mut Criterion) {
     let thread_counts = vec![1, 2, 4, 8, 16];
     let operations_per_thread = 1000;
 
-    // Test with medium-sized prompt for balanced workload
     let test_prompt = MEDIUM_PROMPT;
 
     let mut group = c.benchmark_group("multithreaded_encode");
@@ -1017,7 +984,6 @@ fn bench_multithreaded_decode(c: &mut Criterion) {
     let thread_counts = vec![1, 2, 4, 8, 16];
     let tokens_per_thread = 5000;
 
-    // Generate tokens for decoding
     let test_text = "The quick brown fox jumps over the lazy dog. ".repeat(100);
     let encoding = tokenizer.encode(&test_text, false).unwrap();
     let test_tokens: Vec<u32> = encoding.token_ids().to_vec();
@@ -1120,10 +1086,8 @@ fn bench_memory_efficiency(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("memory");
 
-    // Track owned baseline time
     let mut owned_time_ns = 0.0;
 
-    // Owned
     let printed_owned = Arc::new(AtomicBool::new(false));
     group.bench_function("token_ids_owned", |b| {
         let printed_clone = printed_owned.clone();
@@ -1154,7 +1118,6 @@ fn bench_memory_efficiency(c: &mut Criterion) {
         });
     });
 
-    // Reference
     let printed_ref = Arc::new(AtomicBool::new(false));
 
     group.bench_function("token_ids_ref", |b| {
@@ -1172,7 +1135,6 @@ fn bench_memory_efficiency(c: &mut Criterion) {
                 let ops_per_sec = iters as f64 / duration.as_secs_f64();
                 let time_per_call = duration.as_nanos() as f64 / iters as f64;
 
-                // Calculate improvement
                 let improvement = if owned_time_ns > 0.0 {
                     format!("{:.1}x faster", owned_time_ns / time_per_call)
                 } else {
@@ -1291,15 +1253,8 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("l1_cache_chat");
 
-    // ============================================================================
-    // SCENARIO 1: High Prefix Reuse (95%+ - Realistic Chat Application)
-    // ============================================================================
-    // Most realistic: Same system prompt across 95%+ of requests, different user queries
-    // This is typical for chat applications where the same system context is reused
-
     let system_prompt = generate_system_prompt(8000);
 
-    // Generate 100 different user queries of varying lengths (realistic distribution)
     let user_queries: Vec<String> = (0..100)
         .map(|i| {
             let base_queries = [
@@ -1310,12 +1265,10 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
                 "Can you help me write a resume?",
             ];
             let query = base_queries[i % base_queries.len()];
-            // Add variation to make each unique
             format!("{} (Query #{})", query, i)
         })
         .collect();
 
-    // Create prompts with ChatML format (same system prefix, different queries)
     let realistic_prompts: Vec<String> = user_queries
         .iter()
         .map(|query| {
@@ -1326,7 +1279,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         })
         .collect();
 
-    // Baseline: No cache
     let printed_baseline = Arc::new(AtomicBool::new(false));
     group.bench_function("realistic_chat_uncached", |b| {
         let printed = printed_baseline.clone();
@@ -1336,7 +1288,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         b.iter_custom(|iters| {
             let start = Instant::now();
             for _ in 0..iters {
-                // Simulate 100 requests with different queries (realistic workload)
                 for prompt in &test_prompts {
                     black_box(tokenizer.encode(prompt, false).unwrap());
                 }
@@ -1365,7 +1316,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         });
     });
 
-    // L0-only: Should have 0% hit rate (all queries are unique)
     let l0_only_config = CacheConfig {
         enable_l0: true,
         l0_max_entries: 10_000,
@@ -1416,7 +1366,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         });
     });
 
-    // L0+L1: Should show significant speedup from prefix caching
     let l0_l1_config = CacheConfig {
         enable_l0: true,
         l0_max_entries: 10_000,
@@ -1443,7 +1392,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
 
             let start = Instant::now();
             for _ in 0..iters {
-                // All subsequent requests benefit from L1 prefix cache
                 for prompt in &test_prompts {
                     black_box(cached.encode(prompt, false).unwrap());
                 }
@@ -1475,11 +1423,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         });
     });
 
-    // ============================================================================
-    // SCENARIO 2: Customer Service Bot (100% prefix reuse)
-    // ============================================================================
-    // Identical greeting/instructions with different customer queries
-
     let service_system = "You are a helpful customer service assistant for TechCorp. \
         Always be polite, professional, and helpful. Our business hours are 9 AM to 5 PM EST. \
         We offer a 30-day return policy on all products. For technical issues, escalate to technical support. \
@@ -1506,7 +1449,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         })
         .collect();
 
-    // Service bot with L1-only (to compare against L0+L1)
     let l1_only_config = CacheConfig {
         enable_l0: false,
         l0_max_entries: 0,
@@ -1558,7 +1500,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         });
     });
 
-    // Service bot with L0+L1
     let service_cached = Arc::new(CachedTokenizer::new(
         tokenizer.clone(),
         l0_l1_config.clone(),
@@ -1607,15 +1548,9 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
         });
     });
 
-    // ============================================================================
-    // SCENARIO 3: Multi-Turn Conversation (Progressive context building)
-    // ============================================================================
-    // Each turn builds on previous context (common in chat applications)
-
     let conversation_system =
         "You are a helpful coding assistant. Help users write better code.".repeat(10);
 
-    // Simulate a 5-turn conversation where context grows
     let conversation_turns = vec![
         format!("<|im_start|>system\n{}<|im_end|><|im_start|>user\nHow do I sort an array in Python?<|im_end|><|im_start|>assistant\n", conversation_system),
         format!("<|im_start|>system\n{}<|im_end|><|im_start|>user\nHow do I sort an array in Python?<|im_end|><|im_start|>assistant\nYou can use the sorted() function or list.sort() method.<|im_end|><|im_start|>user\nWhat's the difference between them?<|im_end|><|im_start|>assistant\n", conversation_system),
@@ -1638,7 +1573,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
 
             let start = Instant::now();
             for _ in 0..iters {
-                // Simulate progressive conversation (each turn shares prefix with previous)
                 for turn in &test_turns {
                     black_box(cached.encode(turn, false).unwrap());
                 }
@@ -1669,10 +1603,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
             duration
         });
     });
-
-    // ============================================================================
-    // SCENARIO 4: Code Review Assistant (Same guidelines, different code snippets)
-    // ============================================================================
 
     let review_system = "You are a code review assistant. Check for: \
         1) Code quality and readability \
@@ -1747,7 +1677,6 @@ fn bench_l1_cache_chat_template(c: &mut Criterion) {
     group.finish();
 }
 
-// Print final summary table
 fn print_summary() {
     println!("\n{}", "=".repeat(120));
     println!("TOKENIZER BENCHMARK SUMMARY");
@@ -1762,7 +1691,6 @@ fn print_summary() {
         if category != current_category {
             current_category.clone_from(&category);
 
-            // Print section header based on category
             println!("\n{}", "-".repeat(120));
             match category.as_str() {
                 "encode" => {
@@ -1899,7 +1827,6 @@ fn run_benchmarks(c: &mut Criterion) {
     bench_memory_efficiency(c);
     bench_l1_cache_chat_template(c);
 
-    // Print summary at the end
     print_summary();
 }
 

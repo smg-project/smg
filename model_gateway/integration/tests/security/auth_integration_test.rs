@@ -1,11 +1,3 @@
-//! Integration tests for control plane authentication.
-//!
-//! Tests the full authentication flow including:
-//! - JWT token validation with mock JWKS server
-//! - API key authentication
-//! - Role-based access control
-//! - Token expiration and replay protection
-
 use std::{
     net::SocketAddr,
     sync::LazyLock,
@@ -23,7 +15,6 @@ use tokio::net::TcpListener;
 
 const TEST_KEY_ID: &str = "test-key-1";
 
-/// Test RSA key pair - generates matching public/private key components
 struct TestKeyPair {
     private_key_pem: String,
     n_base64url: String,
@@ -31,22 +22,18 @@ struct TestKeyPair {
 }
 
 impl TestKeyPair {
-    /// Generate a new RSA key pair for test token signing and JWKS serving.
     #[expect(clippy::expect_used)]
     fn generate() -> Self {
         use rsa::pkcs8::EncodePrivateKey;
 
         let private_key = PrivateKey::generate();
 
-        // Get the public key components
         let n_bytes = private_key.n_bytes();
         let e_bytes = private_key.e_bytes();
 
-        // Encode to base64url (no padding) for JWKS
         let n_base64url = URL_SAFE_NO_PAD.encode(&n_bytes);
         let e_base64url = URL_SAFE_NO_PAD.encode(&e_bytes);
 
-        // Export private key as PEM
         let private_key_pem = private_key
             .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
             .expect("Failed to export private key")
@@ -60,10 +47,8 @@ impl TestKeyPair {
     }
 }
 
-/// Lazily initialized test key pair (shared across all tests)
 static TEST_KEYS: LazyLock<TestKeyPair> = LazyLock::new(TestKeyPair::generate);
 
-/// Claims structure for test tokens
 #[derive(Debug, Serialize, Deserialize)]
 struct TestClaims {
     sub: String,
@@ -79,7 +64,6 @@ struct TestClaims {
     roles: Option<Vec<String>>,
 }
 
-/// Create a test JWT token using the generated test key pair
 #[expect(clippy::expect_used)]
 fn create_test_token(claims: &TestClaims) -> String {
     let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
@@ -91,7 +75,6 @@ fn create_test_token(claims: &TestClaims) -> String {
     encode(&header, claims, &key).expect("Failed to encode token")
 }
 
-/// Create claims with default values
 #[expect(clippy::unwrap_used)]
 fn create_claims(sub: &str, roles: Vec<&str>) -> TestClaims {
     let now = SystemTime::now()
@@ -111,10 +94,8 @@ fn create_claims(sub: &str, roles: Vec<&str>) -> TestClaims {
     }
 }
 
-/// Start a mock JWKS server using the generated test key pair
 #[expect(clippy::unwrap_used, clippy::disallowed_methods)]
 async fn start_mock_jwks_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    // Use the generated key pair components
     let jwks_response = json!({
         "keys": [{
             "kty": "RSA",
@@ -141,15 +122,10 @@ async fn start_mock_jwks_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         axum::serve(listener, app).await.unwrap();
     });
 
-    // Give server time to start
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     (addr, handle)
 }
-
-// ============================================================================
-// JWT Authentication Tests
-// ============================================================================
 
 #[tokio::test]
 async fn test_jwt_valid_token_with_admin_role() {
@@ -172,11 +148,9 @@ async fn test_jwt_valid_token_with_admin_role() {
         .await
         .expect("Failed to create auth state");
 
-    // Create a valid token with admin role
     let claims = create_claims("admin@example.com", vec!["admin"]);
     let token = create_test_token(&claims);
 
-    // Validate the token
     let jwt_validator = state.jwt_validator.as_ref().expect("JWT validator not set");
     let result = jwt_validator.validate(&token).await;
 
@@ -211,7 +185,6 @@ async fn test_jwt_valid_token_with_user_role() {
         .await
         .expect("Failed to create auth state");
 
-    // Create a valid token with user role (not admin)
     let claims = create_claims("user@example.com", vec!["user", "viewer"]);
     let token = create_test_token(&claims);
 
@@ -244,7 +217,6 @@ async fn test_jwt_expired_token() {
         .await
         .expect("Failed to create auth state");
 
-    // Create an expired token
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -292,7 +264,6 @@ async fn test_jwt_wrong_audience() {
         .await
         .expect("Failed to create auth state");
 
-    // Create a token with wrong audience
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -335,9 +306,7 @@ async fn test_jwt_wrong_issuer() {
         .await
         .expect("Failed to create auth state");
 
-    // Create a token with wrong issuer
     let claims = create_claims("user@example.com", vec!["admin"]);
-    // claims has issuer "https://test-issuer.example.com" which doesn't match
     let token = create_test_token(&claims);
 
     let jwt_validator = state.jwt_validator.as_ref().expect("JWT validator not set");
@@ -345,10 +314,6 @@ async fn test_jwt_wrong_issuer() {
 
     assert!(result.is_err(), "Wrong issuer should fail validation");
 }
-
-// ============================================================================
-// API Key Authentication Tests
-// ============================================================================
 
 #[tokio::test]
 async fn test_api_key_valid_admin() {
@@ -363,7 +328,6 @@ async fn test_api_key_valid_admin() {
         audit_enabled: false,
     };
 
-    // Verify we can find the API key
     let found = config.find_api_key("sk-test-admin-key-12345");
     assert!(found.is_some(), "API key should be found");
 
@@ -405,14 +369,12 @@ async fn test_api_key_invalid() {
         audit_enabled: false,
     };
 
-    // Try with wrong key
     let found = config.find_api_key("sk-wrong-key");
     assert!(found.is_none(), "Wrong API key should not be found");
 }
 
 #[tokio::test]
 async fn test_api_key_timing_attack_resistance() {
-    // Verify that key comparison uses constant-time comparison
     let config = ControlPlaneAuthConfig {
         jwt: None,
         api_keys: vec![ApiKeyEntry::new(
@@ -424,17 +386,11 @@ async fn test_api_key_timing_attack_resistance() {
         audit_enabled: false,
     };
 
-    // These should all take roughly the same time due to constant-time comparison
-    // (We can't easily test timing in unit tests, but we verify the function works)
     assert!(config.find_api_key("sk-abcdefghijklmnop").is_some());
     assert!(config.find_api_key("sk-abcdefghijklmnox").is_none()); // One char different
     assert!(config.find_api_key("sk-xxxxxxxxxxxxxxxx").is_none()); // All different
     assert!(config.find_api_key("sk-a").is_none()); // Much shorter
 }
-
-// ============================================================================
-// Combined Auth Tests (JWT + API Key fallback)
-// ============================================================================
 
 #[tokio::test]
 async fn test_combined_auth_jwt_and_api_keys() {
@@ -462,20 +418,14 @@ async fn test_combined_auth_jwt_and_api_keys() {
         .await
         .expect("Failed to create auth state");
 
-    // Both JWT and API key should work
     assert!(state.jwt_validator.is_some());
     assert!(config.find_api_key("sk-backup-admin-key").is_some());
 
-    // Verify JWT works
     let claims = create_claims("jwt-user@example.com", vec!["admin"]);
     let token = create_test_token(&claims);
     let result = state.jwt_validator.as_ref().unwrap().validate(&token).await;
     assert!(result.is_ok());
 }
-
-// ============================================================================
-// Role-Based Access Control Tests
-// ============================================================================
 
 #[tokio::test]
 async fn test_role_admin_has_access() {
@@ -496,10 +446,6 @@ async fn test_role_parsing() {
     assert_eq!("User".parse::<Role>().unwrap(), Role::User);
     assert_eq!("USER".parse::<Role>().unwrap(), Role::User);
 }
-
-// ============================================================================
-// try_init Helper Tests
-// ============================================================================
 
 #[tokio::test]
 async fn test_try_init_with_no_config() {
@@ -531,10 +477,6 @@ async fn test_try_init_with_api_keys_only() {
     assert!(result.is_some());
 }
 
-// ============================================================================
-// Audit Logging Tests
-// ============================================================================
-
 #[tokio::test]
 async fn test_audit_logging_enabled() {
     let config = ControlPlaneAuthConfig {
@@ -565,10 +507,6 @@ async fn test_audit_logging_disabled() {
     assert!(!state.audit_logger.is_enabled());
 }
 
-// ============================================================================
-// JTI Replay Protection Tests
-// ============================================================================
-
 #[tokio::test]
 async fn test_jwt_jti_replay_protection() {
     use smg_auth::JwtValidator;
@@ -582,20 +520,16 @@ async fn test_jwt_jti_replay_protection() {
         ))
         .with_role_mapping("admin", Role::Admin);
 
-    // Create validator with JTI replay protection enabled
     let validator = JwtValidator::from_config_with_options(jwt_config, true)
         .await
         .expect("Failed to create JWT validator");
 
-    // Create a token with a specific JTI
     let claims = create_claims("user@example.com", vec!["admin"]);
     let token = create_test_token(&claims);
 
-    // First validation should succeed
     let result1 = validator.validate(&token).await;
     assert!(result1.is_ok(), "First validation should succeed");
 
-    // Second validation with same token should fail (replay)
     let result2 = validator.validate(&token).await;
     assert!(
         result2.is_err(),
@@ -621,18 +555,15 @@ async fn test_jwt_different_tokens_no_replay() {
         ))
         .with_role_mapping("admin", Role::Admin);
 
-    // Create validator with JTI replay protection enabled
     let validator = JwtValidator::from_config_with_options(jwt_config, true)
         .await
         .expect("Failed to create JWT validator");
 
-    // Create two different tokens (different JTIs)
     let claims1 = create_claims("user1@example.com", vec!["admin"]);
     let claims2 = create_claims("user2@example.com", vec!["admin"]);
     let token1 = create_test_token(&claims1);
     let token2 = create_test_token(&claims2);
 
-    // Both should succeed since they have different JTIs
     let result1 = validator.validate(&token1).await;
     assert!(result1.is_ok(), "First token validation should succeed");
 
@@ -642,10 +573,6 @@ async fn test_jwt_different_tokens_no_replay() {
         "Second token validation should succeed (different JTI)"
     );
 }
-
-// ============================================================================
-// Malformed Token Tests
-// ============================================================================
 
 #[tokio::test]
 async fn test_jwt_malformed_token() {
@@ -669,7 +596,6 @@ async fn test_jwt_malformed_token() {
 
     let jwt_validator = state.jwt_validator.as_ref().expect("JWT validator not set");
 
-    // Test various malformed tokens
     let malformed_tokens = [
         "not-a-jwt",
         "only.two.parts.is.not.enough",
@@ -708,7 +634,6 @@ async fn test_jwt_missing_kid_in_header() {
         .await
         .expect("Failed to create auth state");
 
-    // Create a token WITHOUT kid in header
     let claims = create_claims("user@example.com", vec!["admin"]);
     let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = None; // Explicitly no kid
@@ -728,15 +653,10 @@ async fn test_jwt_missing_kid_in_header() {
     );
 }
 
-// ============================================================================
-// Edge Cases and Security Tests
-// ============================================================================
-
 #[tokio::test]
 async fn test_jwt_role_extraction_from_groups_claim() {
     let (addr, _server) = start_mock_jwks_server().await;
 
-    // JWT validator checks alternate claims ("groups", "roles", etc.) as fallback
     let jwt_config = JwtConfig::new("https://test-issuer.example.com", "test-gateway")
         .with_jwks_uri(format!(
             "http://127.0.0.1:{}/.well-known/jwks.json",
@@ -754,7 +674,6 @@ async fn test_jwt_role_extraction_from_groups_claim() {
         .await
         .expect("Failed to create auth state");
 
-    // Create token with 'groups' claim instead of 'roles'
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -812,7 +731,6 @@ async fn test_jwt_no_role_defaults_to_user() {
             "http://127.0.0.1:{}/.well-known/jwks.json",
             addr.port()
         ));
-    // No role mapping configured
 
     let config = ControlPlaneAuthConfig {
         jwt: Some(jwt_config),
@@ -824,7 +742,6 @@ async fn test_jwt_no_role_defaults_to_user() {
         .await
         .expect("Failed to create auth state");
 
-    // Create token without any role claims
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -838,7 +755,6 @@ async fn test_jwt_no_role_defaults_to_user() {
         exp: u64,
         iat: u64,
         jti: String,
-        // No roles, groups, or role claims
     }
 
     let claims = MinimalClaims {
@@ -880,12 +796,10 @@ async fn test_multiple_api_keys() {
         audit_enabled: false,
     };
 
-    // All keys should be findable
     assert!(config.find_api_key("sk-admin-key-1").is_some());
     assert!(config.find_api_key("sk-admin-key-2").is_some());
     assert!(config.find_api_key("sk-user-key-1").is_some());
 
-    // Verify correct roles
     assert_eq!(
         config.find_api_key("sk-admin-key-1").unwrap().role,
         Role::Admin
@@ -895,13 +809,11 @@ async fn test_multiple_api_keys() {
         Role::User
     );
 
-    // Non-existent key should not be found
     assert!(config.find_api_key("sk-nonexistent").is_none());
 }
 
 #[tokio::test]
 async fn test_config_is_enabled_checks() {
-    // Empty config is not enabled
     let empty_config = ControlPlaneAuthConfig {
         jwt: None,
         api_keys: vec![],
@@ -909,7 +821,6 @@ async fn test_config_is_enabled_checks() {
     };
     assert!(!empty_config.is_enabled());
 
-    // Config with only API keys is enabled
     let api_key_config = ControlPlaneAuthConfig {
         jwt: None,
         api_keys: vec![ApiKeyEntry::new("key-1", "Test", "sk-test", Role::Admin)],
@@ -917,7 +828,6 @@ async fn test_config_is_enabled_checks() {
     };
     assert!(api_key_config.is_enabled());
 
-    // Config with only JWT is enabled
     let jwt_config = ControlPlaneAuthConfig {
         jwt: Some(JwtConfig::new("https://issuer.example.com", "audience")),
         api_keys: vec![],
@@ -925,7 +835,6 @@ async fn test_config_is_enabled_checks() {
     };
     assert!(jwt_config.is_enabled());
 
-    // Config with both is enabled
     let full_config = ControlPlaneAuthConfig {
         jwt: Some(JwtConfig::new("https://issuer.example.com", "audience")),
         api_keys: vec![ApiKeyEntry::new("key-1", "Test", "sk-test", Role::Admin)],

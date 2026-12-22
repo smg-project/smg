@@ -2,8 +2,6 @@
 # A caller may ask up to band 100. Each tenant passes 2 requests a minute,
 # enforced; the bucket starts full.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 tenants:
   "*": { max_priority: 100 }
 profiles:

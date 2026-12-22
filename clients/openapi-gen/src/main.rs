@@ -1,12 +1,8 @@
-//! `openapi-gen`: writes the gateway's OpenAPI document as YAML to the path
-//! given (`-` for stdout; the clients' default path otherwise).
-
 use std::io::Write;
 
 fn main() -> anyhow::Result<()> {
     let doc = openapi_gen::document()?;
 
-    // Output path: first CLI arg or default
     let output_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "clients/openapi/smg-openapi.yaml".to_string());

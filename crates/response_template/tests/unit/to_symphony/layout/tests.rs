@@ -1,10 +1,3 @@
-//! Layouts learned from the renderings of chat templates written for these tests, on abstract
-//! tags: a table whose text outside every field is dropped, a thought between `<t>` and `</t>`, an
-//! answer after `<a>` that the stop token `<s>` ends, and calls opened by `<c` and a header that
-//! names the tool, closed by `</c>`, each parameter `<p KEY>VALUE</p>`; and a table whose last call
-//! the stream's stop closes, each call `[c] NAME` and its parameters `<k KEY>VALUE</k>`, a value
-//! that may also end where the next parameter begins, a call before another closed by `[e]`.
-
 use std::sync::Arc;
 
 use symphony::{
@@ -41,8 +34,6 @@ fn lit(text: &str) -> Atom {
     Atom::Lit(text.into())
 }
 
-/// The calls of the first table: after `<c`, attributes skipped up to `n="NAME">`; each parameter
-/// `<p KEY>` and its value up to `</p>`.
 fn tagged() -> CallShape {
     CallShape {
         header: Pattern(
@@ -80,9 +71,6 @@ fn tagged() -> CallShape {
     }
 }
 
-/// The first table: the text outside every field dropped, a thought, an answer the stop token
-/// ends, and the calls; the turn after `<as>`. Its values are typed as transformers types them,
-/// as a compiled table's are.
 fn framed(shape: CallShape) -> Format {
     Format::new("framed")
         .terminal("open", "<c")
@@ -108,9 +96,6 @@ fn framed(shape: CallShape) -> Format {
         .reads_values_with(Arc::new(Transformers))
 }
 
-/// The second table: a call is `[c]` and the tool's name after a space; each parameter `<k KEY>`
-/// and its value up to `</k>`, or up to a newline before the next parameter's tag; a call before
-/// another is closed by `[e]`, and the stream's stop (`[s]`) closes the last.
 fn stopped() -> Format {
     let shape = CallShape {
         header: Pattern([lit(" "), run(word(), 1, true, Some(Slot::Name))].into()),
@@ -163,29 +148,17 @@ fn stopped() -> Format {
         .reads_values_with(Arc::new(Transformers))
 }
 
-/// How a chat template written for these tests renders the probe on the first table; each test
-/// changes what it is about.
 #[derive(Clone)]
 struct Style {
-    /// The field the template writes a thought from, if any.
     thought: Option<ThoughtField>,
-    /// Whether the generation prompt opens the thought.
     opens_thought: bool,
-    /// Whether a turn writes its first call alone.
     one_call: bool,
-    /// What a call is written after, for a tool.
     lead: fn(&str) -> String,
-    /// What the second call's header writes before `n=`.
     second_header: &'static str,
-    /// How `true` and `null` are written.
     words: (&'static str, &'static str),
-    /// How a parameter after the first is written, for its key and value.
     later: fn(&str, &str) -> String,
-    /// Whether the parameters are written in the order of their keys.
     sorted: bool,
-    /// The cases the template raises on.
     raises: fn(Case) -> bool,
-    /// Whether a turn whose message has no thought writes an empty one.
     empty_thought: bool,
 }
 
@@ -209,7 +182,6 @@ impl Default for Style {
 const PROMPT: &str = "<us>Call the probe tools.<as>";
 
 impl Style {
-    /// The rendering of `case`.
     fn render(&self, case: Case) -> Option<String> {
         if (self.raises)(case) {
             return None;
@@ -299,7 +271,6 @@ fn text(text: &str) -> Segment {
     Segment::Lit(text.into())
 }
 
-/// The layout the default style renders.
 fn framed_layout() -> Layout {
     Layout {
         call: CallLayout {
@@ -383,14 +354,12 @@ fn a_template_that_writes_one_call_in_a_turn_has_a_layout_of_one_call() {
     let layout = one.learn().expect("a layout");
     assert_eq!(layout.between_calls, None);
     assert_eq!(layout.call, framed_layout().call);
-    // A turn with the calls that has no rendering is read with one call too.
     let raised = learn(&framed(tagged()), &["<s>"], |case| match case {
         Case::Calls | Case::ThoughtCalls(_) => None,
         case => Style::default().render(case),
     })
     .expect("a layout");
     assert_eq!(raised.layout.between_calls, None);
-    // A turn with one call that writes what the turn with the calls does not is no layout.
     let uneven = learn(&framed(tagged()), &["<s>"], |case| {
         let rendered = Style::default().render(case)?;
         Some(match case {
@@ -462,7 +431,6 @@ fn where_the_prompt_opens_the_thought_the_text_after_its_close_is_the_thoughts()
 
 #[test]
 fn a_template_that_requires_the_thought_is_read_from_the_turns_that_write_it() {
-    // The template raises on an assistant turn without a thought.
     let required = Style {
         raises: |case| matches!(case, Case::Calls | Case::OneCall | Case::Answer),
         lead: |_| String::new(),
@@ -473,7 +441,6 @@ fn a_template_that_requires_the_thought_is_read_from_the_turns_that_write_it() {
     expected.call.lead = Written::default();
     assert_eq!(learned.layout, expected);
     assert!(learned.thinks_first, "no turn without a thought");
-    // Read from the thought's field the template writes: the others render no thought.
     let thinking = Style {
         thought: Some(ThoughtField::Thinking),
         ..required.clone()
@@ -562,7 +529,6 @@ fn calls_written_unevenly_or_out_of_order_have_no_layout() {
         ..Style::default()
     };
     assert_eq!(sorted.learn(), Err(NoLayout::Order));
-    // Two places for the name in the lead: the layout does not fit the table.
     let twice = Style {
         lead: |name| format!("@{name} {name}\n"),
         ..Style::default()
@@ -575,7 +541,6 @@ fn calls_written_unevenly_or_out_of_order_have_no_layout() {
 
 #[test]
 fn renderings_that_do_not_read_back_have_no_layout() {
-    // The calls written with a header the response template does not read: no calls.
     let other = learn(&framed(tagged()), &["<s>"], |case| {
         Some(Style::default().render(case)?.replace(" n=\"", " id=\""))
     });
@@ -583,14 +548,11 @@ fn renderings_that_do_not_read_back_have_no_layout() {
         matches!(&other, Err(NoLayout::ReadBack { case: Case::Calls, read }) if read.contains("\"calls\":[]")),
         "{other:?}"
     );
-    // Turns that do not follow the prompt's rendering.
     let prompt = learn(&framed(tagged()), &["<s>"], |case| match case {
         Case::Prompt => Some(format!("{PROMPT}\n")),
         case => Style::default().render(case),
     });
     assert_eq!(prompt, Err(NoLayout::Prompt(Case::Calls)));
-    // A template that raises on the answer without the thought has its answer read from the turn
-    // with the thought; one that raises on both has no layout.
     let thought_only = learn(&framed(tagged()), &["<s>"], |case| match case {
         Case::Answer => None,
         case => Style::default().render(case),
@@ -670,8 +632,6 @@ fn a_table_without_tagged_parameters_given_as_data_has_no_layout() {
     );
 }
 
-/// The first table's terminals with the marker `<n>` and the answer's close `</a>` too, and the
-/// rows `rows` adds for the thought and the answer around the calls' rows.
 fn varied(rows: impl FnOnce(Format) -> Format) -> Format {
     let format = Format::new("varied")
         .terminal("open", "<c")
@@ -698,8 +658,6 @@ fn varied(rows: impl FnOnce(Format) -> Format) -> Format {
         .reads_values_with(Arc::new(Transformers))
 }
 
-/// A thought as the first table has it, and an answer the stop ends or `</a>` closes, its text
-/// stripped.
 fn closed_answer() -> Format {
     varied(|format| {
         format
@@ -712,7 +670,6 @@ fn closed_answer() -> Format {
     })
 }
 
-/// The default style's rendering of `case`, with `from` written as `to` where `which` says.
 fn edited(
     which: fn(Case) -> bool,
     from: &'static str,
@@ -728,8 +685,6 @@ fn edited(
     }
 }
 
-/// A thought the template may close two ways, `<n>` or `</t>`, the row on `<n>` first in the
-/// table, and an answer the stop ends.
 fn closed_two_ways() -> Format {
     varied(|format| {
         format
@@ -754,8 +709,6 @@ fn a_thought_closed_one_of_two_ways_is_learned_with_the_close_the_template_rende
         .answer_grammar(&Arc::new(json!({"type": "object"})), true)
         .map(|grammar| grammar.payload()["format"]["begin"].clone());
     assert_eq!(begin, Some(json!("</t>\n <a>")));
-    // A template that closes the thought another way before an answer than before the calls has
-    // no layout: a tag could not write both.
     let other = edited(
         |case| matches!(case, Case::ThoughtAnswer(_)),
         "Probe thought.</t>",
@@ -769,7 +722,6 @@ fn a_thought_closed_one_of_two_ways_is_learned_with_the_close_the_template_rende
 
 #[test]
 fn a_thought_the_prompt_opens_and_a_turn_closes_another_way_has_no_layout() {
-    // The prompt opens the thought, and every turn closes it with `</t>`, of its two closes.
     let open = Style {
         opens_thought: true,
         lead: |_| String::new(),
@@ -778,9 +730,6 @@ fn a_thought_the_prompt_opens_and_a_turn_closes_another_way_has_no_layout() {
     let learned = learn(&closed_two_ways(), &["<s>"], |case| open.render(case)).expect("a layout");
     let thought = learned.layout.thought.as_ref().expect("a thought");
     assert_eq!(thought.close.as_deref(), Some("</t>"));
-    // The turns in `cases` close it with `<n>` instead: the turns with the calls, against the
-    // turn with the calls and the probe's thought, or the turn with the answer alone, against
-    // the turns with the calls. A tag could not write both.
     let otherwise = |cases: fn(Case) -> bool| {
         let open = open.clone();
         learn(&closed_two_ways(), &["<s>"], move |case| {
@@ -815,8 +764,6 @@ fn an_answers_text_stands_right_between_the_terminals_of_its_region() {
         close: Some("</a>".into()),
     });
     assert_eq!(learned.layout, expected);
-    // A newline the stripped answer drops after its opener, or before its close, has no place in
-    // a layout, and the tag would not write it.
     for (from, to) in [
         ("<a>{\"probe\": 1}<s>", "<a>\n{\"probe\": 1}</a><s>"),
         ("{\"probe\": 1}<s>", "{\"probe\": 1}\n</a><s>"),
@@ -877,8 +824,6 @@ fn a_thought_the_template_writes_itself_comes_before_the_calls_and_the_answer_al
         lead: |_| String::new(),
         ..Style::default()
     };
-    // An empty thought before the calls but not before the answer, and the other way round: a
-    // tag that writes the thought first, or one that does not, misses one of them.
     for (calls, answer) in [(own.clone(), none.clone()), (none, own.clone())] {
         let render = move |case: Case| match case {
             Case::Answer => answer.render(case),
@@ -889,8 +834,6 @@ fn a_thought_the_template_writes_itself_comes_before_the_calls_and_the_answer_al
             Err(NoLayout::Uneven("thought"))
         );
     }
-    // An empty thought before the calls, and no answer without the probe's thought: every turn
-    // the template renders writes a thought first.
     let render = move |case: Case| match case {
         Case::Answer => None,
         case => own.render(case),
@@ -919,8 +862,6 @@ fn the_turns_with_the_probes_thought_write_the_calls_and_the_answer_as_the_other
         learn(&closed_answer(), &["<s>"], closed),
         Err(NoLayout::Uneven("answer"))
     );
-    // An answer the turn with the thought writes otherwise reads back otherwise where the table
-    // keeps the text as written.
     let unstripped = edited(answer, "{\"probe\": 1}<s>", "{\"probe\": 1}\n<s>");
     assert!(matches!(
         learn(&framed(tagged()), &["<s>"], unstripped),
@@ -931,8 +872,6 @@ fn the_turns_with_the_probes_thought_write_the_calls_and_the_answer_as_the_other
     ));
 }
 
-/// The second table's chat template: each parameter's value up to `</k>`, or, with `ahead`, a
-/// value before another up to a newline before the next tag.
 fn render_stopped(case: Case, ahead: bool) -> Option<String> {
     let prompt = "[us]Call the probe tools.[as]";
     let params = |params: &[(&str, &str)]| -> String {
@@ -1010,15 +949,12 @@ fn a_call_the_stop_closes_has_no_close_and_a_terminal_between_two_calls() {
             }),
         }
     );
-    // A value that ends where the next parameter begins is written otherwise than one that ends
-    // at its tag: the parameters are not written alike.
     let ahead = learn(&stopped(), &["[s]"], |case| render_stopped(case, true));
     assert_eq!(ahead, Err(NoLayout::Uneven("parameter")));
 }
 
 #[test]
 fn a_table_that_fails_its_own_check_has_no_layout() {
-    // A turn that starts in a thought, with no row that opens it.
     let invalid = Format::new("invalid")
         .terminal("open", "<c")
         .state("reasoning", Emits::Reasoning)

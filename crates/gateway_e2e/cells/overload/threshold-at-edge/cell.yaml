@@ -5,7 +5,7 @@ workers:
   - name: b
 
 script:
-  # The gateway's defaults: eight waiting requests and a KV usage of 0.8,
+  # The spec's limits: eight waiting requests and a KV usage of 0.8,
   # each compared at or above. Seven is one under.
   - state_load: { worker: a, load: { num_waiting_reqs: 7 } }
   - until:
@@ -13,7 +13,7 @@ script:
   - send: { as: waiting-under, count: 4 }
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
   - send: { as: waiting-at, count: 4 }
   - state_load: { worker: a, load: { num_waiting_reqs: 9 } }
   - until:
@@ -23,11 +23,11 @@ script:
   # moves. Each statement's own waiting count tells its report apart.
   - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.79 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 1 }
   - send: { as: usage-under, count: 4 }
   - state_load: { worker: a, load: { num_waiting_reqs: 2, token_usage: 0.8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 2 }
   - send: { as: usage-at, count: 4 }
   - state_load: { worker: a, load: { num_waiting_reqs: 3, token_usage: 0.81 } }
   - until:

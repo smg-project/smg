@@ -80,7 +80,6 @@ async fn regular_grpc_selection_restricts_to_scoped_inference_pool_and_fails_clo
         }
     }
 
-    // Empty pool -> 503 inference_pool_unavailable.
     let scope_empty = Arc::new(InferencePoolScope::new(
         InferencePoolKey::new("ml", "pool-empty").unwrap(),
         None,

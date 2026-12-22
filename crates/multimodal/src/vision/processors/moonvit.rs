@@ -1,24 +1,7 @@
-//! Shared MoonViT preprocessing core for the Kimi vision family.
-//!
-//! Kimi-K2.5 and Kimi-K3 run the same MoonViT stack:
-//!
-//! 1. Compute scale to fit within patch limits (never upscale)
-//! 2. Resize with BICUBIC interpolation
-//! 3. Zero-pad to make dimensions divisible by factor (patch_size * merge_size)
-//! 4. Normalize with the configured mean/std
-//! 5. Extract patches as [N, C, patch_size, patch_size]
-//!
-//! Kimi resizes then zero-pads to make dimensions divisible by the alignment
-//! factor. The model was trained with zero-padded images, so using direct
-//! resize-to-aligned would degrade image quality.
-//!
-//! The reference `navit_resize_image`, `navit_patchify`, and `normalize` are
-//! byte-identical between the two releases. The models diverge only in their
-//! configured patch budget and in whether transparent pixels are composited
-//! over a background before patchify — see [`MoonVitParams`] and the
-//! `transparent_bg` argument to [`preprocess`].
+//! Shared MoonViT preprocessing core for the Kimi vision family; it resizes, then zero-pads to the
+//! alignment factor, because the model was trained on zero-padded images.
 
-use std::{borrow::Cow, cell::Cell, collections::TryReserveError, iter::repeat_n};
+use std::{borrow::Cow, cell::Cell, collections::TryReserveError, iter::repeat_n, sync::OnceLock};
 
 use image::{DynamicImage, GenericImageView};
 
@@ -26,7 +9,7 @@ use super::glm53_flash::splits_short_rows;
 use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{PatchGrid, WireWriter},
+    pixel_convert::{F16Formula, F32PatchFormula, PatchGrid, StripWriter, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -36,18 +19,13 @@ use crate::{
     },
 };
 
-/// MoonViT resize/patchify/normalize parameters for a single model.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MoonVitParams {
     pub patch_size: usize,
     pub merge_size: usize,
-    /// Maximum total patches before merge (`in_patch_limit`).
     pub in_patch_limit: usize,
-    /// Maximum patches along one spatial dimension.
     pub patch_limit_on_one_side: usize,
-    /// Normalization mean (the config's, else the processor's compiled-in default).
     pub mean: [f64; 3],
-    /// Normalization std (the config's, else the processor's compiled-in default).
     pub std: [f64; 3],
 }
 
@@ -57,12 +35,8 @@ impl MoonVitParams {
         self.patch_size * self.merge_size
     }
 
-    /// Overlay whatever the model's `preprocessor_config.json` supplies.
-    ///
-    /// A processor resolves this once, when it is built for the model, over
-    /// its compiled-in defaults. K2.5 and K3 ship different `in_patch_limit`
-    /// values (16384 vs 65536), which is exactly the kind of divergence that
-    /// silently caps resolution if the defaults win.
+    /// K2.5 and K3 ship different `in_patch_limit` values, which silently caps resolution if the
+    /// defaults win.
     pub(crate) fn resolved(self, config: &PreProcessorConfig) -> Self {
         Self {
             // A zero patch or merge size would divide by zero downstream.
@@ -76,7 +50,6 @@ impl MoonVitParams {
                 .get_extra::<usize>("patch_limit_on_one_side")
                 .unwrap_or(self.patch_limit_on_one_side)
                 .max(1),
-            // A config that names no mean or no std keeps the family's own.
             mean: if config.image_mean.is_some() {
                 config.get_image_mean()
             } else {
@@ -91,8 +64,6 @@ impl MoonVitParams {
     }
 
     /// Compute resize dimensions and padding, matching HF `navit_resize_image`.
-    ///
-    /// Never upscales (scale capped at 1.0). Pads with zeros to align to factor.
     pub(crate) fn compute_resize_config(&self, width: usize, height: usize) -> ResizeConfig {
         let ps = self.patch_size;
         let patches_w = (width / ps).max(1) as f64;
@@ -126,7 +97,6 @@ impl MoonVitParams {
     }
 }
 
-/// MoonViT resize configuration for a single image.
 pub(crate) struct ResizeConfig {
     pub new_width: usize,
     pub new_height: usize,
@@ -135,15 +105,8 @@ pub(crate) struct ResizeConfig {
     pub num_tokens: usize,
 }
 
-/// The reference's `normalize`, per channel and per 8-bit level: `x / 255.0`
-/// in double precision stored as `f32`, then `x -= mean` and `x *= 1 / std`
-/// with double-precision operands and an `f32` store after each step (an
-/// in-place NumPy ufunc computes in the wider operand type and casts on the
-/// store). A fused `x * (1 / (255 std)) - mean / std` rounds once where the
-/// reference rounds three times: under the family's mean and std of 0.5 it
-/// differed by one `f32` ULP on 111 of the 256 levels, which flipped the
-/// bf16 rounding of 0.2-0.3 % of the values on the wire. A table of the 256
-/// values per channel reproduces every rounding at one load per byte.
+/// Mirrors the reference `normalize`, which stores `f32` after each of three steps with double
+/// operands; a fused multiply-add rounds once and flips bf16 roundings.
 fn normalized_levels(mean: &[f64; 3], std: &[f64; 3]) -> [[f32; 256]; 3] {
     std::array::from_fn(|channel| {
         let std_inv = 1.0 / std[channel];
@@ -155,31 +118,8 @@ fn normalized_levels(mean: &[f64; 3], std: &[f64; 3]) -> [[f32; 256]; 3] {
     })
 }
 
-/// Fused resize + zero-pad + normalize + patchify: hands `write` the image's
-/// RGB bytes after the resize, their size and the padded grid, and `write`
-/// appends the image's `[3, patch_size, patch_size]` patches, row-major over
-/// that grid. Every byte of the resized image maps through its channel's table of
-/// [`normalized_levels`] straight into its patch, and the cells of the padding
-/// take the table's entry for a zero byte, as the reference zero-pads the
-/// bytes before it normalizes.
-///
-/// The resize is the reference's `PIL.Image.resize(.., BICUBIC)`: Pillow's
-/// separable bicubic in 22-bit fixed point (`transforms::resize_bicubic_pil_rgb`)
-/// and, for an image whose alpha survives to the resize, Pillow's premultiplied
-/// `RGBa` resample on the same kernel (`transforms::resize_bicubic_pil_rgba`).
-/// The SIMD Catmull-Rom path of `transforms::resize` is the same filter family
-/// in another quantization: it parted from the reference by one 8-bit level on
-/// 12-48 % of the pixels of every image it resized. An image within the patch
-/// budget keeps its size and is not resampled at all, as Pillow copies it.
-///
-/// Alpha handling follows the reference. With a `transparent_bg` the image is
-/// composited at the configured stage; K3 ships `"after_resize"`, and the
-/// ordering is load-bearing because a chessboard is generated at the resolution
-/// of whatever it is painted onto. With `None` alpha is dropped *before* the
-/// resize, matching the reference's `.convert("RGB")` at load time. A frame
-/// carries an alpha channel here only when the gateway decoded it under
-/// `TransparencyPolicy::KeepAlpha` (K3 asks for that through `keeps_alpha`;
-/// otherwise the destination engine's loader rule was applied at the decode).
+/// The resize must be Pillow's fixed-point bicubic to match the reference; with an after-resize
+/// background the order matters, as the chessboard is painted at the target resolution.
 fn append_patches(
     image: &DynamicImage,
     cfg: &ResizeConfig,
@@ -187,11 +127,9 @@ fn append_patches(
     transparent_bg: Option<TransparentBg>,
     write: impl FnOnce(&[u8], (usize, usize), (usize, usize)),
 ) -> Result<(), TransformError> {
-    // Nothing to composite over if the image has no alpha to begin with.
     let bg = transparent_bg.filter(|_| image.color().has_alpha());
 
-    // Reduce to RGB up front unless the background is painted after the resize,
-    // in which case alpha has to survive the resample.
+    // Alpha must survive the resample when the background is painted after the resize.
     let pre_flattened = match bg {
         Some(b) if b.stage == TransparentBgFillStage::BeforeResize => Some(
             DynamicImage::ImageRgb8(transforms::fill_transparent_bg(image, b.config)),
@@ -241,9 +179,6 @@ fn append_patches(
     Ok(())
 }
 
-/// Append the `[3, patch, patch]` patches of a `grid_w` x `grid_h` grid laid
-/// over interleaved RGB bytes: a byte maps through its channel's table, a
-/// cell beyond the image through the table's entry for a zero byte.
 fn write_patches(
     rgb: &[u8],
     (image_w, image_h): (usize, usize),
@@ -271,11 +206,7 @@ fn write_patches(
     }
 }
 
-/// [`write_patches`] for a wire of `N`-byte elements (two in the narrow
-/// dtypes, four in `float32`): the same walk, and `cells` takes the grid's
-/// elements in the same order, each as the bytes of its level on the wire.
-/// Out of line: its loops are compiled alone, so what the caller holds beside
-/// them does not move their registers.
+/// Kept out of line so the caller's state does not move these loops' registers.
 #[inline(never)]
 fn write_wire_patches<const N: usize>(
     rgb: &[u8],
@@ -298,8 +229,6 @@ fn write_wire_patches<const N: usize>(
                         &[]
                     };
                     let row = &mut cells[written..written + patch];
-                    // A row the image fills at the model's patch width of 14 is
-                    // walked as arrays of known length, so its lookups unroll.
                     if let (Ok(full), Ok(pixels)) = (
                         <&mut [[u8; N]; 14]>::try_from(&mut *row),
                         <&[[u8; 3]; 14]>::try_from(pixels),
@@ -320,18 +249,11 @@ fn write_wire_patches<const N: usize>(
     }
 }
 
-/// Each channel's 256 levels as the two bytes of their narrow word.
 type WireLevels = [[[u8; 2]; 256]; 3];
 
-/// [`on_wire`]'s dtype: `bfloat16`.
 const BFLOAT16: bool = true;
-/// [`on_wire`]'s dtype: `float16`.
 const FLOAT16: bool = false;
 
-/// Each channel's levels as the two bytes of their word on a narrow wire,
-/// `bfloat16` where `BF16` holds and `float16` otherwise. The dtype is a
-/// constant of the function: each of its loops names its conversion, and
-/// none is passed in as a function pointer.
 fn on_wire<const BF16: bool>(levels: [[f32; 256]; 3]) -> WireLevels {
     let narrow = |level: f32| {
         if BF16 {
@@ -343,31 +265,21 @@ fn on_wire<const BF16: bool>(levels: [[f32; 256]; 3]) -> WireLevels {
     levels.map(|channel| channel.map(|level| narrow(level).to_le_bytes()))
 }
 
-/// How a narrow wire's patches are written, chosen once a request from the
-/// converter's patch formula and the config's patch side.
 enum PatchRoad {
-    /// The patch rows an image fills split into planes, each plane converted
-    /// in one run by the formula, and the rows below gathered
-    /// ([`write_patch_planes`]): at the patch sides whose rows GLM's band
-    /// writer sends to the short-row split ([`splits_short_rows`]), where
-    /// that split takes a row in place. An image shorter than a patch fills
-    /// no patch row and is gathered whole.
     Planes(WireWriter),
-    /// The formula reads each patch row's channels from the interleaved
-    /// pixels ([`WireWriter::write_patches`]): at every other patch side.
     Gathered(WireWriter),
-    /// No formula for the patches: the tables' walk.
     Tables,
 }
 
 impl PatchRoad {
+    fn uses_planes(patch: usize) -> bool {
+        splits_short_rows(patch) && patch <= PLANES_PATCH_MAX
+    }
+
     fn of(formula: Option<WireWriter>, patch: usize) -> Self {
         Self::chosen(formula, patch, splits_short_rows(patch))
     }
 
-    /// The road for a patch side of `patch` where `short_rows` says whether
-    /// GLM's band writer splits rows of that side short: the planes only at
-    /// a side the planes' scratch holds ([`PLANES_PATCH_MAX`]).
     fn chosen(formula: Option<WireWriter>, patch: usize, short_rows: bool) -> Self {
         match formula {
             Some(formula) if short_rows && patch <= PLANES_PATCH_MAX => Self::Planes(formula),
@@ -377,54 +289,101 @@ impl PatchRoad {
     }
 }
 
-/// The largest patch side [`PatchRoad::Planes`] takes, which sizes the
-/// planes [`write_patch_planes`] splits a patch into.
 const PLANES_PATCH_MAX: usize = rgb_runs::WHOLE_RUN - 1;
 
-/// The cells the formula converts a plane in: the plane's, up to a whole
-/// number of its sixteen-cell steps.
 const PLANE_STEP: usize = 16;
 
-/// The patches of `layout` over `rgb`, the image's interleaved RGB bytes,
-/// as `dst`, two bytes a cell in the order [`PatchGrid`] names. The patch
-/// rows the image fills from top to bottom go by planes: each patch's rows
-/// are split into three planes on the stack and each plane is converted by
-/// `formula` in one run. A patch whose columns all lie on the image splits
-/// its rows in one [`RgbSplitter::split_rows_short`]; a patch the image's
-/// right edge cuts splits each row on the image and holds zero bytes past
-/// it, which convert to the word of a zero byte; a patch right of the image
-/// is that word, its channel's `pad`, alone. The patch rows below them (the
-/// one the image's bottom edge cuts, and those below the image) are written
-/// by [`WireWriter::write_patches`], gathered from the pixels, which
-/// converts only a patch's rows on the image and gives the rows below its
-/// channel's pad.
-///
-/// A run is its plane's cells up to a whole number of sixteen-cell steps, so
-/// no run ends in a part of a step: the words past it land on the cells that
-/// follow it in `dst` (the next channel's plane, or the next patch's), which
-/// are written after them, in this patch or the next, or by the gathered
-/// rows below, which are written last. Only the last patch's blue run can
-/// have fewer cells than that after it in `dst` (at the sides whose plane is
-/// not a whole number of steps): it is its plane's cells alone. The words
-/// past a run come from the bytes after it in the scratch: none of them
-/// stays in `dst`. GLM's band writer splits its sub-patches the same way, over merged
-/// blocks whose planes it copies to each temporal slot; a MoonViT image has
-/// one slot and patches row by row of the grid, so the two walks stay apart.
-/// Says whether it wrote every cell: `false` where `formula` holds no patch
-/// formula for the rows below the planes, which its caller then rewrites
-/// with the rest of the image's cells.
-///
-/// `#[inline(never)]`: the planes' scratch is this function's own, so a
-/// request on the gathered or table roads, which never calls it, does not
-/// carry it.
+/// Writer driving both per-channel plane runs and bottom partial-row gathers from one pad source.
+trait PatchPlanesWriter<const N: usize>: StripWriter {
+    fn pad(&self) -> [[u8; N]; 3];
+    fn write_below(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool;
+}
+
+impl PatchPlanesWriter<2> for WireWriter {
+    #[inline(always)]
+    fn pad(&self) -> [[u8; 2]; 3] {
+        self.pad_half()
+    }
+
+    #[inline(always)]
+    fn write_below(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {
+        self.write_patches(dst, rgb, layout)
+    }
+}
+
+struct F16PlanesWriter(F16Formula, [[u8; 2]; 3]);
+
+impl StripWriter for F16PlanesWriter {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        self.0.element_size()
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        self.0.write_run(dst, src, channel);
+    }
+}
+
+impl PatchPlanesWriter<2> for F16PlanesWriter {
+    #[inline(always)]
+    fn pad(&self) -> [[u8; 2]; 3] {
+        self.1
+    }
+
+    #[inline(always)]
+    fn write_below(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {
+        self.0.write_patches(dst, rgb, layout, self.1);
+        true
+    }
+}
+
+impl StripWriter for F32PatchFormula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        4
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        #[cfg(target_arch = "x86_64")]
+        F32PatchFormula::write_run(self, dst, src, channel);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dst, src, channel);
+            match *self {}
+        }
+    }
+}
+
+impl PatchPlanesWriter<4> for F32PatchFormula {
+    #[inline(always)]
+    fn pad(&self) -> [[u8; 4]; 3] {
+        F32PatchFormula::pad(self)
+    }
+
+    #[inline(always)]
+    fn write_below(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {
+        self.write_patches(dst, rgb, layout);
+        true
+    }
+}
+
+/// Words past a run land on later cells of `dst`, which are written afterwards; returns `false`
+/// when the rows below were not written and the caller must rewrite them.
 #[inline(never)]
-fn write_patch_planes(
+fn write_patch_planes<const N: usize, W: PatchPlanesWriter<N>>(
     dst: &mut [u8],
     rgb: &[u8],
     layout: &PatchGrid,
-    formula: &WireWriter,
-    pad: [[u8; 2]; 3],
+    formula: &W,
 ) -> bool {
+    assert_eq!(
+        formula.element_size(),
+        N,
+        "writer element size must match plane cell width"
+    );
+    let pad = formula.pad();
     let PatchGrid {
         image: (image_w, image_h),
         grid: (grid_w, grid_h),
@@ -434,9 +393,8 @@ fn write_patch_planes(
         splits_short_rows(patch) && patch <= PLANES_PATCH_MAX,
         "a patch of {patch}: the planes road takes the short-row split's sides"
     );
-    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * 2);
+    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * N);
     let plane = patch * patch;
-    // The patch rows the image fills.
     let full = (image_h / patch).min(grid_h);
     // Three planes, and the bytes a run of the last reads past it.
     let mut scratch = [0u8; 3 * PLANES_PATCH_MAX * PLANES_PATCH_MAX + PLANE_STEP - 1];
@@ -449,8 +407,8 @@ fn write_patch_planes(
         if inside == 0 {
             for (channel, pad) in pad.into_iter().enumerate() {
                 let at = (3 * index + channel) * plane;
-                dst[2 * at..2 * (at + plane)]
-                    .as_chunks_mut::<2>()
+                dst[N * at..N * (at + plane)]
+                    .as_chunks_mut::<N>()
                     .0
                     .fill(pad);
             }
@@ -460,10 +418,7 @@ fn write_patch_planes(
         let (green, blue) = rest.split_at_mut(plane);
         let first = row * patch * image_w + left;
         if inside == patch {
-            // The patch's rows lie an image row apart.
-            let end = first + (patch - 1) * image_w + patch;
-            let pixels = &rgb[first * 3..end * 3];
-            splitter.split_rows_short(pixels, image_w, red, green, blue, patch);
+            splitter.split_rows_short(&rgb[first * 3..], image_w, red, green, blue, patch);
         } else {
             for plane in [&mut *red, &mut *green, &mut *blue] {
                 plane.fill(0);
@@ -481,13 +436,13 @@ fn write_patch_planes(
         }
         for channel in 0..3 {
             let at = (3 * index + channel) * plane;
-            let cells = if 2 * (at + run) <= dst.len() {
+            let cells = if N * (at + run) <= dst.len() {
                 run
             } else {
                 plane
             };
             let source = &scratch[channel * plane..channel * plane + cells];
-            formula.write_run(&mut dst[2 * at..2 * (at + cells)], source, channel);
+            formula.write_run(&mut dst[N * at..N * (at + cells)], source, channel);
         }
     }
     // The patch rows below, after the planes' runs that reach into them.
@@ -497,9 +452,106 @@ fn write_patch_planes(
             grid: (grid_w, grid_h - full),
             patch,
         };
-        let cells = &mut dst[2 * full * grid_w * 3 * plane..];
-        formula.write_patches(cells, &rgb[full * patch * image_w * 3..], &below)
+        let cells = &mut dst[N * full * grid_w * 3 * plane..];
+        formula.write_below(cells, &rgb[full * patch * image_w * 3..], &below)
     }
+}
+
+type F16RoadKey = [[u64; 3]; 2];
+
+/// Validated `float16` wire formula decided once at processor construction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoonVitF16Road(Option<(F16RoadKey, F16Formula, [[u8; 2]; 3])>);
+
+impl MoonVitF16Road {
+    fn key(params: &MoonVitParams) -> F16RoadKey {
+        [params.mean, params.std].map(|a| a.map(f64::to_bits))
+    }
+
+    /// Validates `params`'s `float16` formula once against its wire levels.
+    pub(crate) fn for_params(params: &MoonVitParams) -> Self {
+        let norm = wire_norm(params);
+        let levels = on_wire::<FLOAT16>(normalized_levels(&params.mean, &params.std));
+        if levels != on_wire::<FLOAT16>(norm.table_f32()) {
+            return Self(None);
+        }
+        let pad = [levels[0][0], levels[1][0], levels[2][0]];
+        let key = Self::key(params);
+        Self(F16Formula::reproducing(&norm, &levels).map(|formula| (key, formula, pad)))
+    }
+
+    /// Returns the validated formula when `params`'s normalization matches this road's key.
+    fn formula_for(self, params: &MoonVitParams) -> Option<(F16Formula, [[u8; 2]; 3])> {
+        self.0
+            .and_then(|(key, formula, pad)| (key == Self::key(params)).then_some((formula, pad)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_formula(self) -> bool {
+        self.0.is_some()
+    }
+}
+
+#[inline(always)]
+fn write_formula_image_wire<const N: usize, W: PatchPlanesWriter<N>>(
+    cells: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    writer: &W,
+    use_planes: bool,
+    fallback: impl FnOnce(&mut [u8], &[u8], &PatchGrid),
+) {
+    let by_planes = use_planes
+        && layout.image.1 >= layout.patch
+        && write_patch_planes(cells, rgb, layout, writer);
+    if !by_planes {
+        fallback(cells, rgb, layout);
+    }
+}
+
+/// Out-of-line `float16` wire writer using a verified [`F16Formula`].
+#[inline(never)]
+fn preprocess_float16_wire(
+    params: MoonVitParams,
+    images: &[&DynamicImage],
+    transparent_bg: Option<TransparentBg>,
+    formula: F16Formula,
+    pad: [[u8; 2]; 3],
+) -> Result<PreprocessedEncoderInputs, TransformError> {
+    let norm = wire_norm(&params);
+    let patch = params.patch_size;
+    let use_planes = PatchRoad::uses_planes(patch);
+    let written = Cell::new(0);
+    batch(
+        params,
+        images,
+        transparent_bg,
+        |elements| buffer_pool::try_take(elements.saturating_mul(2)).map_err(refused),
+        |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
+            let elements = grid.0 * grid.1 * 3 * patch * patch;
+            let cells = &mut wire[2 * written.get()..][..2 * elements];
+            let layout = PatchGrid {
+                image: size,
+                grid,
+                patch,
+            };
+            let writer = F16PlanesWriter(formula, pad);
+            write_formula_image_wire(cells, rgb, &layout, &writer, use_planes, |c, r, l| {
+                formula.write_patches(c, r, l, pad);
+            });
+            written.set(written.get() + elements);
+        },
+        |wire, total_patches| {
+            let wire = covered(wire, 2 * written.get())?;
+            EncoderInput::wire(
+                wire,
+                EncoderDtype::Float16,
+                vec![total_patches, 3, patch, patch],
+                norm,
+            )
+            .map_err(TransformError::ShapeError)
+        },
+    )
 }
 
 /// Run the full MoonViT pipeline over a batch of images.
@@ -514,9 +566,8 @@ pub(crate) fn preprocess(
         images,
         transparent_bg,
         |elements| {
-            // `scratch::try_take_f32_cap`'s two steps, written out: with its
-            // result mapped (`.map_err(..)`, the buffer inside), the writer
-            // takes about 1 % more instructions.
+            // Written out instead of `scratch::try_take_f32_cap`: mapping its result costs the
+            // writer about 1 % more instructions.
             let mut out = scratch::take_kept_f32(elements);
             out.try_reserve(elements).map_err(refused)?;
             Ok(out)
@@ -538,8 +589,6 @@ pub(crate) fn preprocess(
     )
 }
 
-/// The normalization of [`normalized_levels`] in the form a wire names: the
-/// byte less the mean, over the std, both in byte units.
 fn wire_norm(params: &MoonVitParams) -> PixelNorm {
     PixelNorm {
         scale: 1.0,
@@ -549,38 +598,37 @@ fn wire_norm(params: &MoonVitParams) -> PixelNorm {
     }
 }
 
-/// The pipeline of [`preprocess`] written once in `dtype`, the wire's dtype,
-/// into a buffer of the pool: a byte maps through its channel's table to the
-/// bytes of its level on the wire, so neither the float tensor nor the pass
-/// that narrows it is made.
-///
-/// A wire names the normalization its values were written with. The levels
-/// are the reference's, which rounds three times with double-precision
-/// operands (`normalized_levels`), and a [`PixelNorm`] rounds as its `f32`
-/// arithmetic does. Under the family's mean and std of 0.5 the two give the
-/// same value for every byte once narrowed to `bfloat16` or `float16`, and
-/// differ in `float32`. So a narrow wire is written only when every level of
-/// every channel is its norm's; `None` otherwise, which leaves the caller the
-/// float tensor and its write. A `float32` wire holds the reference's levels
-/// themselves, each as its four bytes ([`preprocess_float32_wire`]): the
-/// float tensor's write under any mean and std, named by the norm that
-/// approximates it. `None` for a byte wire (the pipeline emits floats).
-///
-/// Where the converter holds a vector formula for a patch layout it writes
-/// the patches, in the same words: by planes at the patch sides of
-/// [`splits_short_rows`], gathered from the pixels at the others
-/// ([`PatchRoad`]); the tables' walk is the road elsewhere.
+/// A narrow wire is written only when every level matches its norm's; returns `None` otherwise,
+/// leaving the caller the float tensor, and `None` for a byte wire.
 pub(crate) fn preprocess_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
     transparent_bg: Option<TransparentBg>,
     dtype: EncoderDtype,
+    f32_road: &MoonVitF32Road,
+    f16_road: MoonVitF16Road,
 ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
     let on_wire: fn([[f32; 256]; 3]) -> WireLevels = match dtype {
         EncoderDtype::BFloat16 => on_wire::<BFLOAT16>,
-        EncoderDtype::Float16 => on_wire::<FLOAT16>,
+        EncoderDtype::Float16 => {
+            if let Some((formula, pad)) = f16_road.formula_for(&params) {
+                return Some(preprocess_float16_wire(
+                    params,
+                    images,
+                    transparent_bg,
+                    formula,
+                    pad,
+                ));
+            }
+            on_wire::<FLOAT16>
+        }
         EncoderDtype::Float32 => {
-            return Some(preprocess_float32_wire(params, images, transparent_bg));
+            return Some(preprocess_float32_wire(
+                params,
+                images,
+                transparent_bg,
+                f32_road,
+            ));
         }
         EncoderDtype::Uint8 => return None,
     };
@@ -589,9 +637,6 @@ pub(crate) fn preprocess_wire(
     if levels != on_wire(norm.table_f32()) {
         return None;
     }
-    // The converter's vector formula for the patches, where it holds one: its
-    // words are the norm's levels on the wire, the reference's by the check
-    // above.
     let patch = params.patch_size;
     let road = PatchRoad::of(WireWriter::for_patches(&norm, dtype), patch);
     let written = Cell::new(0);
@@ -621,10 +666,6 @@ pub(crate) fn preprocess_wire(
     ))
 }
 
-/// One image's patches of `layout` over `rgb` as `cells`, two bytes a cell,
-/// by `road`: the planes for an image at least a patch high on the planes
-/// road, the gathered formula otherwise, and the tables' walk over every
-/// cell wherever the road's writer says it did not write them all.
 #[inline]
 fn write_image_wire(
     cells: &mut [u8],
@@ -639,11 +680,8 @@ fn write_image_wire(
         patch,
     } = *layout;
     let by_formula = match road {
-        // An image shorter than a patch fills no patch row: its patches are
-        // gathered, as at every other side.
         PatchRoad::Planes(formula) if size.1 >= patch => {
-            let pad = [0, 1, 2].map(|channel| levels[channel][0]);
-            write_patch_planes(cells, rgb, layout, formula, pad)
+            write_patch_planes(cells, rgb, layout, formula)
         }
         PatchRoad::Planes(formula) | PatchRoad::Gathered(formula) => {
             formula.write_patches(cells, rgb, layout)
@@ -656,17 +694,88 @@ fn write_image_wire(
     }
 }
 
-/// The pipeline of [`preprocess`] written once as a `float32` wire into a
-/// buffer of the pool: a byte maps through its channel's table to the four
-/// bytes of the level the float tensor holds for it, so neither that tensor
-/// nor its copy into bytes is made.
+#[derive(Debug)]
+enum PatchRoadF32 {
+    Planes(F32PatchFormula),
+    Gathered(F32PatchFormula),
+    Tables,
+}
+
+type F32Levels = [[[u8; 4]; 256]; 3];
+type F32RoadKey = ([[u64; 3]; 2], usize);
+
+/// Lazy per-processor cache of `float32` wire road and level table; cloning resets.
+#[derive(Default)]
+pub(crate) struct MoonVitF32Road(OnceLock<(F32RoadKey, PatchRoadF32, F32Levels)>);
+
+impl std::fmt::Debug for MoonVitF32Road {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoonVitF32Road").finish_non_exhaustive()
+    }
+}
+
+impl Clone for MoonVitF32Road {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl MoonVitF32Road {
+    fn get_or_init(&self, params: &MoonVitParams) -> Option<(&PatchRoadF32, &F32Levels)> {
+        let key = (
+            [params.mean, params.std].map(|a| a.map(f64::to_bits)),
+            params.patch_size,
+        );
+        let (cached, road, levels) = self.0.get_or_init(|| {
+            #[cfg(test)]
+            tests::F32_PROOF_CALLS.with(|c| c.set(c.get() + 1));
+            let levels =
+                normalized_levels(&params.mean, &params.std).map(|c| c.map(f32::to_le_bytes));
+            let patch = params.patch_size;
+            let road = match F32PatchFormula::reproducing(params.mean, params.std, &levels) {
+                Some(formula) if PatchRoad::uses_planes(patch) => PatchRoadF32::Planes(formula),
+                Some(formula) => PatchRoadF32::Gathered(formula),
+                None => PatchRoadF32::Tables,
+            };
+            (key, road, levels)
+        });
+        (*cached == key).then_some((road, levels))
+    }
+}
+
+#[inline(always)]
+fn write_f32_image_wire(
+    cells: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    road: &PatchRoadF32,
+    levels: &F32Levels,
+) {
+    match road {
+        PatchRoadF32::Planes(formula) => {
+            write_formula_image_wire(cells, rgb, layout, formula, true, |c, r, l| {
+                formula.write_patches(c, r, l);
+            });
+        }
+        PatchRoadF32::Gathered(formula) => {
+            formula.write_patches(cells, rgb, layout);
+        }
+        PatchRoadF32::Tables => {
+            let (cells, _) = cells.as_chunks_mut::<4>();
+            write_wire_patches(rgb, layout.image, layout.grid, layout.patch, levels, cells);
+        }
+    }
+}
+
 fn preprocess_float32_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
     transparent_bg: Option<TransparentBg>,
+    f32_road: &MoonVitF32Road,
 ) -> Result<PreprocessedEncoderInputs, TransformError> {
-    let levels =
-        normalized_levels(&params.mean, &params.std).map(|channel| channel.map(f32::to_le_bytes));
+    let (road, levels) = f32_road
+        .get_or_init(&params)
+        .ok_or_else(|| TransformError::ShapeError("MoonViT f32 road params mismatch".into()))?;
     let norm = wire_norm(&params);
     let patch = params.patch_size;
     let written = Cell::new(0);
@@ -679,8 +788,13 @@ fn preprocess_float32_wire(
         |elements| buffer_pool::try_take(elements.saturating_mul(4)).map_err(refused),
         |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
             let elements = grid.0 * grid.1 * 3 * patch * patch;
-            let (cells, _) = wire[4 * written.get()..][..4 * elements].as_chunks_mut::<4>();
-            write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            let cells = &mut wire[4 * written.get()..][..4 * elements];
+            let layout = PatchGrid {
+                image: size,
+                grid,
+                patch,
+            };
+            write_f32_image_wire(cells, rgb, &layout, road, levels);
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
@@ -696,8 +810,7 @@ fn preprocess_float32_wire(
     )
 }
 
-/// A buffer of the pool goes out as a wire only when the patches covered
-/// every byte of it: until then its bytes are a previous request's.
+/// Pool buffers hold a previous request's bytes until the patches cover every byte.
 fn covered(wire: Vec<u8>, written: usize) -> Result<Vec<u8>, TransformError> {
     if written == wire.len() {
         Ok(wire)
@@ -709,17 +822,10 @@ fn covered(wire: Vec<u8>, written: usize) -> Result<Vec<u8>, TransformError> {
     }
 }
 
-/// The request's error for a patch output that cannot be reserved.
 fn refused(error: TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("cannot reserve MoonViT patch output: {error}"))
 }
 
-/// The pipeline over a batch of images, for either form of the encoder input:
-/// `take` hands out the batch's buffer for a count of elements (or the
-/// request's error when it cannot be reserved), `write` puts one image's
-/// patches into it (from the image's RGB bytes after the resize, their size
-/// and the padded grid), and `wrap` makes the encoder input of the buffer and
-/// the count of patches.
 fn batch<B>(
     params: MoonVitParams,
     images: &[&DynamicImage],
@@ -732,10 +838,8 @@ fn batch<B>(
 
     let item_sizes: Vec<(u32, u32)> = images.iter().map(|img| img.dimensions()).collect();
 
-    // Pre-size the pooled batch buffer exactly (patch_features per patch =
-    // 3 * patch_size^2; this is the data plane's hottest allocation). A size
-    // `usize` cannot count saturates, here and where a wire widens it (two or
-    // four bytes an element), and the take refuses it.
+    // A size `usize` cannot count saturates, here and where a wire widens it, and the take refuses
+    // it.
     let patch_features = (3 * params.patch_size).saturating_mul(params.patch_size);
     let mut estimated_total = 0usize;
     for image in images {
@@ -802,18 +906,28 @@ mod tests {
     use super::*;
     use crate::test_support::hex;
 
-    /// The reference's three steps, each stored as `f32`.
+    fn preprocess_wire(
+        params: MoonVitParams,
+        images: &[&DynamicImage],
+        transparent_bg: Option<TransparentBg>,
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        super::preprocess_wire(
+            params,
+            images,
+            transparent_bg,
+            dtype,
+            &MoonVitF32Road::default(),
+            MoonVitF16Road::for_params(&params),
+        )
+    }
+
     fn reference_level(level: u8, mean: f64, std: f64) -> f32 {
         let rescaled = (f64::from(level) / 255.0) as f32;
         let centred = (f64::from(rescaled) - mean) as f32;
         (f64::from(centred) * (1.0 / std)) as f32
     }
 
-    /// The bits the checkpoints' own `normalize` gives a byte (NumPy 2.2,
-    /// read back as `f32`): under the family's mean and std of 0.5, and under
-    /// a mean and std no `f32` holds exactly, where the double-precision
-    /// operands show. The fused multiply-add read `0xbb808000`, `0x3f119194`
-    /// and `0x3f7dfe00` at levels 127, 200 and 254 of the first table.
     #[test]
     fn normalized_levels_carry_the_reference_bits() {
         let half = normalized_levels(&[0.5; 3], &[0.5; 3]);
@@ -862,10 +976,6 @@ mod tests {
         }
     }
 
-    /// Every level a byte can take, through the whole image path: the bytes
-    /// after the resize, the zero padding and the normalization land on the
-    /// reference's bits. The fused multiply-add this replaces differed on 111
-    /// of the 256 levels.
     #[test]
     fn every_byte_level_normalizes_as_the_reference_does() {
         let params = MoonVitParams {
@@ -921,8 +1031,6 @@ mod tests {
         assert_eq!(index, got.len());
     }
 
-    /// Bytes from the generator the kernel pins share: a 32-bit linear
-    /// congruential step per byte, the top byte of the state taken.
     fn generated_bytes(count: usize, seed: u32) -> Vec<u8> {
         let mut state = seed;
         (0..count)
@@ -933,7 +1041,6 @@ mod tests {
             .collect()
     }
 
-    /// The SHA-256 of the tensor's little-endian f32 bits, in hex.
     fn digest_of(values: &[f32]) -> String {
         use sha2::{Digest, Sha256};
 
@@ -944,8 +1051,6 @@ mod tests {
         hex(&Sha256::digest(&bytes))
     }
 
-    /// A budget of three patches: a 60x40 image is resized to 36x24 (a ratio
-    /// of 5/3 on both axes) and zero padded to 56x28, eight patches.
     fn params_with_a_budget_of_three_patches() -> MoonVitParams {
         MoonVitParams {
             patch_size: 14,
@@ -957,12 +1062,6 @@ mod tests {
         }
     }
 
-    /// An image above the patch budget is resized with the reference's
-    /// kernel. Pillow 12.3.0's `Image.resize(BICUBIC)` of the same 60x40
-    /// bytes, zero padded and normalized in the reference's arithmetic, gives
-    /// these bits: the digest of the whole tensor and six of its values. The
-    /// SIMD Catmull-Rom resize this replaces lands one 8-bit level away on
-    /// part of the pixels.
     #[test]
     fn an_image_above_the_patch_budget_is_resized_as_the_reference_resizes_it() {
         let image = DynamicImage::ImageRgb8(
@@ -989,13 +1088,6 @@ mod tests {
         );
     }
 
-    /// With the background painted after the resize, an alpha-carrying image
-    /// is resized premultiplied, as Pillow resizes `RGBA`, and composited at
-    /// the new size. The same 60x40 geometry with its first ten columns
-    /// transparent, its last ten opaque and the generator's alpha between,
-    /// over the 8-pixel chessboard, gives these bits (Pillow 12.3.0 and the
-    /// reference's float32 composite). Resampling the four channels without
-    /// the premultiplication differs on 1,795 of the 4,704 elements.
     #[test]
     fn an_alpha_image_resized_before_its_background_is_painted_matches_the_reference() {
         use crate::vision::transforms::{TransparentBgConfig, TransparentBgPattern};
@@ -1045,10 +1137,6 @@ mod tests {
         );
     }
 
-    /// A 20x16 image on a 2x2 grid of 14-pixel patches: the right patch
-    /// column holds 6 image columns then 8 of padding, the bottom patch row 2
-    /// image rows then 12 of padding. The tables tell the channels and the
-    /// levels apart.
     #[test]
     fn write_patches_maps_each_channel_through_its_own_table_and_pads_with_its_zero() {
         let (image_w, image_h, patch) = (20, 16, 14);
@@ -1083,13 +1171,6 @@ mod tests {
         }
     }
 
-    /// The one-pass wire holds the bytes the float tensor writes, in the two
-    /// narrow dtypes and in `float32`: for an image under the patch budget,
-    /// for one above it (resized and zero padded), for the two as a batch,
-    /// and for a batch whose first image has its background painted after
-    /// the resize. The shape, the counts, the sizes and the grids are the
-    /// float tensor's, and the wire names its norm. A byte wire is not
-    /// offered, so its caller takes the float tensor.
     #[test]
     fn the_one_pass_wire_is_the_float_tensors_write_in_every_float_dtype() {
         use crate::vision::transforms::{TransparentBgConfig, TransparentBgPattern};
@@ -1162,10 +1243,6 @@ mod tests {
         }
     }
 
-    /// The two roads of a wire write the same bytes: the tables' walk, which
-    /// every core runs for `float16` and a core without the vector unit for
-    /// `bfloat16`, and the road the wire picks on this host, over a batch of
-    /// two images whose grids pad, inside a patch and by whole patches.
     #[test]
     fn the_tables_walk_writes_the_wire_of_the_picked_road() {
         let small = DynamicImage::ImageRgb8(
@@ -1202,11 +1279,6 @@ mod tests {
         }
     }
 
-    /// The norm the wire names gives every level it carries: narrowed to
-    /// `bfloat16` or to `float16`, each of the 256 levels of each channel is
-    /// the reference's level narrowed, under the family's mean and std of 0.5.
-    /// In `float32` half of the levels differ, which is why that wire holds
-    /// the reference's levels themselves and not its norm's.
     #[test]
     fn the_wires_norm_gives_every_narrow_level_and_not_the_float32_ones() {
         let params = params_with_a_budget_of_three_patches();
@@ -1232,15 +1304,6 @@ mod tests {
         }
     }
 
-    /// A narrow wire is written in one pass exactly where its norm gives every
-    /// level. Over a grid of means and stds, a pair is offered in a narrow
-    /// dtype when its 256 levels agree there, and then its bytes are the float
-    /// tensor's write; a pair with one level the norm does not give keeps the
-    /// float tensor. The grid holds pairs of both kinds in each dtype, and its
-    /// mixed cases take one channel from a pair of the other kind: one channel
-    /// that misses a level keeps the float tensor too. A last case gives each
-    /// channel an offered pair of its own: the wire is the float tensor's
-    /// write through three different tables.
     #[test]
     fn a_narrow_wire_is_offered_exactly_where_its_norm_gives_every_level() {
         let image = DynamicImage::ImageRgb8(
@@ -1252,7 +1315,6 @@ mod tests {
         ] {
             let (mut offered, mut kept) = (0, 0);
             let (mut offered_pairs, mut kept_pair) = (Vec::new(), None);
-            // Every level of every channel, narrowed, is its norm's.
             let agree = |params: &MoonVitParams| {
                 let reference = normalized_levels(&params.mean, &params.std);
                 let named = wire_norm(params).table_f32();
@@ -1295,8 +1357,6 @@ mod tests {
                 offered > 0 && kept > 0,
                 "{dtype}: {offered} pairs offered, {kept} kept"
             );
-            // A mixed case: one channel from a pair the wire is not offered
-            // for among two from a pair it is offered for, in each position.
             let (offered_pair, kept_pair) = (
                 *offered_pairs.last().expect("an offered pair"),
                 kept_pair.expect("a kept pair"),
@@ -1316,9 +1376,6 @@ mod tests {
                     "{dtype}: no wire with channel {odd} of mean {mean:?}, std {std:?}"
                 );
             }
-            // A mixed case of the other kind: three pairs the wire is offered
-            // for, one a channel. The wire is offered, and its bytes are the
-            // float tensor's write through three different tables.
             let pairs = offered_pairs.len();
             assert!(pairs >= 3, "{dtype}: {pairs} offered pairs");
             let [a, b, c] = [
@@ -1363,10 +1420,6 @@ mod tests {
         }
     }
 
-    /// A `float32` wire is the float tensor's write under every mean and std
-    /// of that grid, also where no narrow wire is offered, and where each
-    /// channel has a pair of its own: it holds the levels themselves, each as
-    /// its four bytes, and names the norm of its mean and std.
     #[test]
     fn a_float32_wire_is_the_float_tensors_write_under_every_mean_and_std() {
         let image = DynamicImage::ImageRgb8(
@@ -1404,8 +1457,6 @@ mod tests {
         }
     }
 
-    /// A buffer of the pool that the patches did not cover is refused: its
-    /// other bytes are a previous request's.
     #[test]
     fn a_wire_buffer_the_patches_did_not_cover_is_refused() {
         assert_eq!(covered(vec![7; 8], 8).expect("covered"), vec![7; 8]);
@@ -1420,9 +1471,6 @@ mod tests {
         }
     }
 
-    /// A patch too large for any allocation, and a batch of them too large
-    /// for `usize` to count: the request reads an error in both forms of the
-    /// output.
     #[test]
     fn a_patch_output_that_cannot_be_reserved_is_an_error() {
         let params = MoonVitParams {
@@ -1450,8 +1498,6 @@ mod tests {
         }
     }
 
-    /// MoonViT's parameters at a patch side of `patch`, with budgets no test
-    /// image reaches, so an image keeps its size.
     fn params_with_patch(patch: usize) -> MoonVitParams {
         MoonVitParams {
             patch_size: patch,
@@ -1460,18 +1506,6 @@ mod tests {
         }
     }
 
-    /// The planes road writes the tables' words for every cell: at each patch
-    /// side it takes (8 to 15), over images of every width from 1 to two
-    /// patches and two pixels and of heights that cut the last patch row at
-    /// one row, one row short, exactly and one row past, on grids that end
-    /// at the image's last patch and one patch beyond it. Patches the image
-    /// fills, patches its edge cuts after a whole one (whose planes the cut
-    /// patch must not keep) and patches wholly beyond it are all among them.
-    /// Under the family's norm, and under one whose three channels differ,
-    /// so a word written by another channel's formula shows. The reference
-    /// is the tables' walk and the gathering formula's bytes. It runs where
-    /// the converter holds the patch formula (x86-64 with AVX2), as the
-    /// planes road does; elsewhere it checks that no case ran.
     #[test]
     fn the_planes_road_writes_the_tables_words_at_each_cut_of_the_last_patch() {
         let clip = MoonVitParams {
@@ -1492,9 +1526,6 @@ mod tests {
                 distinct,
                 "the channels' words differ"
             );
-            let pad = [0, 1, 2].map(|channel| levels[channel][0]);
-            // The planes road holds the patch formula, which writes its rows
-            // below the planes: off x86-64 with AVX2 there is neither.
             let Some(writer) = WireWriter::for_patches(&norm, EncoderDtype::BFloat16) else {
                 continue;
             };
@@ -1520,13 +1551,7 @@ mod tests {
                             let size = (image_w, image_h);
                             write_wire_patches(&rgb, size, grid, patch, &levels, &mut by_tables);
                             let mut by_planes = vec![0xAAu8; 2 * cells];
-                            assert!(write_patch_planes(
-                                &mut by_planes,
-                                &rgb,
-                                &layout,
-                                &writer,
-                                pad
-                            ));
+                            assert!(write_patch_planes(&mut by_planes, &rgb, &layout, &writer));
                             assert!(by_planes == by_tables.as_flattened(), "{label}");
                             let mut by_gathering = vec![0x33u8; 2 * cells];
                             assert!(writer.write_patches(&mut by_gathering, &rgb, &layout));
@@ -1550,26 +1575,17 @@ mod tests {
         );
     }
 
-    /// A request's bfloat16 wire splits each patch the image fills into its
-    /// planes, one `split_rows_short` a patch, at the patch sides GLM's band
-    /// writer splits short (8 to 15) and at no other side from 1 to 20, and
-    /// its `float16` and `float32` wires never do: counted through
-    /// `preprocess_wire`, the entry a request takes, on the calling thread's
-    /// own counter over work that runs on that thread (`on_caller`), so no
-    /// other test's splits reach it. The images are five patches and three
-    /// pixels wide and three patches and one row, one patch, or one row
-    /// short of a patch high: fifteen, five and no whole patches (an image
-    /// shorter than a patch is gathered whole), and from a side of four up
-    /// patches its edges cut, which are not split short; every wire is the
-    /// float tensor's write. The planes road needs the converter's patch
-    /// formula (x86-64 with AVX2); where the writer holds none, no side
-    /// takes it and the count is zero.
     #[test]
     fn a_request_splits_its_patches_into_planes_where_its_patch_side_and_dtype_choose() {
         use crate::vision::{execution, rgb_runs::split_counts};
+        let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+            && RgbSplitter::detect().is_vector();
         let formula =
             WireWriter::for_patches(&wire_norm(&params_with_patch(14)), EncoderDtype::BFloat16)
                 .is_some();
+        let p14 = params_with_patch(14);
+        let f32_levels = normalized_levels(&p14.mean, &p14.std).map(|ch| ch.map(f32::to_le_bytes));
+        let f32_formula = F32PatchFormula::reproducing(p14.mean, p14.std, &f32_levels).is_some();
         for patch in 0..=20 {
             assert!(
                 matches!(PatchRoad::of(None, patch), PatchRoad::Tables),
@@ -1609,7 +1625,13 @@ mod tests {
                 EncoderDtype::Float32,
             ] {
                 let label = format!("patch {patch} height {height} {dtype}");
-                let planes = formula && dtype == EncoderDtype::BFloat16 && (8..16).contains(&patch);
+                let has_formula = match dtype {
+                    EncoderDtype::BFloat16 => formula,
+                    EncoderDtype::Float16 => MoonVitF16Road::for_params(&params).is_formula(),
+                    EncoderDtype::Float32 => f32_formula,
+                    EncoderDtype::Uint8 => false,
+                };
+                let planes = has_formula && (8..16).contains(&patch);
                 let before = split_counts();
                 let wire = execution::on_caller(|| preprocess_wire(params, &[&image], None, dtype))
                     .unwrap()
@@ -1620,6 +1642,20 @@ mod tests {
                     (if planes { whole } else { 0 }, 0),
                     "{label}: (short, whole) splits"
                 );
+                if kernels && planes {
+                    // The 5 * patch + 3 width leaves at least 51 bytes on the rightmost whole
+                    // patch's last row at patch 14, so no tails.
+                    let expected_steps = if patch == 14 {
+                        0
+                    } else {
+                        whole * patch * if patch > 8 { 2 } else { 1 }
+                    };
+                    assert_eq!(
+                        after.eight_steps - before.eight_steps,
+                        expected_steps,
+                        "{label}: in-place eight-pixel steps"
+                    );
+                }
                 assert!(
                     wire.encoder_input.write_as(dtype) == floats.encoder_input.write_as(dtype),
                     "{label}"
@@ -1628,10 +1664,6 @@ mod tests {
         }
     }
 
-    /// The planes road is chosen only where GLM's band writer splits rows
-    /// short and the planes' scratch holds the side: a side past
-    /// [`PLANES_PATCH_MAX`] goes gathered even where the short-row predicate
-    /// would admit it, and no formula is the tables at every side.
     #[test]
     fn the_planes_road_is_chosen_only_at_a_side_its_scratch_holds() {
         let norm = wire_norm(&params_with_patch(14));
@@ -1661,21 +1693,12 @@ mod tests {
         }
     }
 
-    /// The planes writer says whether it wrote every cell: with a writer
-    /// that holds no patch formula it writes the planes of the filled patch
-    /// rows and says `false` where rows lie below them (the image's bottom
-    /// edge cuts a patch row, or the grid reaches past the image), and
-    /// `true`, with the tables' words in every cell, where none do. The
-    /// image's wire as a request writes it ([`write_image_wire`] on the
-    /// planes road holding that writer) has the tables' word in every cell
-    /// either way.
     #[test]
     fn the_planes_writer_says_false_where_it_cannot_gather_the_rows_below() {
         let norm = wire_norm(&params_with_patch(14));
         let levels = norm
             .table_f32()
             .map(|channel| channel.map(|level| f32_to_bf16_bits(level).to_le_bytes()));
-        let pad = [0, 1, 2].map(|channel| levels[channel][0]);
         let writer = WireWriter::of_table(&norm.table_f32(), EncoderDtype::BFloat16).unwrap();
         let patch = 14;
         for (image, grid, whole) in [
@@ -1692,7 +1715,7 @@ mod tests {
             let mut by_planes = vec![0xAAu8; 2 * cells];
             let label = format!("image {image:?} grid {grid:?}");
             assert_eq!(
-                write_patch_planes(&mut by_planes, &rgb, &layout, &writer, pad),
+                write_patch_planes(&mut by_planes, &rgb, &layout, &writer),
                 whole,
                 "{label}"
             );
@@ -1704,8 +1727,6 @@ mod tests {
                     "{label}: rows left as they were"
                 );
             }
-            // The image's wire as the request writes it, through the road
-            // that holds this writer: every cell the tables' word.
             let road = PatchRoad::chosen(
                 WireWriter::of_table(&norm.table_f32(), EncoderDtype::BFloat16),
                 patch,
@@ -1719,5 +1740,745 @@ mod tests {
                 "{label}: the request's wire"
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "writer element size must match plane cell width")]
+    fn planes_writer_rejects_mismatched_element_size() {
+        let norm = wire_norm(&params_with_patch(14));
+        let writer = WireWriter::of_table(&norm.table_f32(), EncoderDtype::Float32).unwrap();
+        let layout = PatchGrid {
+            image: (14, 14),
+            grid: (1, 1),
+            patch: 14,
+        };
+        let rgb = generated_bytes(14 * 14 * 3, 7);
+        let mut wire = vec![0xAAu8; 3 * 14 * 14 * 2];
+        let _ = write_patch_planes::<2, _>(&mut wire, &rgb, &layout, &writer);
+    }
+
+    #[test]
+    fn float32_wire_formula_matches_tables_across_roads_edges_and_dirty_buffers() {
+        use crate::vision::rgb_runs::split_counts;
+        let clip_mean = [0.48145466, 0.4578275, 0.40821073];
+        let clip_std = [0.26862954, 0.26130258, 0.27577711];
+        let clip_levels =
+            normalized_levels(&clip_mean, &clip_std).map(|ch| ch.map(f32::to_le_bytes));
+        assert!(F32PatchFormula::reproducing(clip_mean, clip_std, &clip_levels).is_none());
+
+        let norms = [
+            ([0.5_f64; 3], [0.5_f64; 3], true),
+            ([0.5_f64, 0.25, 0.75], [0.5_f64, 0.5, 0.25], true),
+            ([0.0_f64; 3], [1.0_f64; 3], false),
+        ];
+        for (mean, std, expect_formula) in norms {
+            let f32_levels = normalized_levels(&mean, &std);
+            for patch in [1usize, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
+                let mut params = params_with_patch(patch);
+                params.mean = mean;
+                params.std = std;
+                let cache = MoonVitF32Road::default();
+                let (road, levels) = cache.get_or_init(&params).unwrap();
+                #[cfg(target_arch = "x86_64")]
+                let avx2 = std::arch::is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let avx2 = false;
+                if !avx2 || !expect_formula {
+                    assert!(
+                        matches!(road, PatchRoadF32::Tables),
+                        "patch={patch} mean={mean:?} std={std:?} expect_formula={expect_formula}"
+                    );
+                } else if (8..16).contains(&patch) {
+                    assert!(
+                        matches!(road, PatchRoadF32::Planes(_)),
+                        "patch={patch} mean={mean:?} std={std:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(road, PatchRoadF32::Gathered(_)),
+                        "patch={patch} mean={mean:?} std={std:?}"
+                    );
+                }
+                for (w, h, extra_col, extra_row) in [
+                    (1usize, 1usize, 0usize, 0usize),
+                    (1, 30, 0, 0),
+                    (30, 1, 0, 0),
+                    (patch, patch, 0, 0),
+                    (patch, patch, 1, 0),
+                    (patch, patch, 0, 1),
+                    (patch, patch, 1, 1),
+                    (patch.saturating_sub(1).max(1), patch, 0, 0),
+                    (patch, patch.saturating_sub(1).max(1), 0, 0),
+                    (patch, patch.saturating_sub(1).max(1), 1, 1),
+                    (patch + 1, patch + 1, 0, 0),
+                    (2 * patch + 5, 2 * patch + 3, 0, 0),
+                    (2 * patch + 5, 2 * patch + 3, 1, 1),
+                ] {
+                    let gw = w.div_ceil(patch) + extra_col;
+                    let gh = h.div_ceil(patch) + extra_row;
+                    let layout = PatchGrid {
+                        image: (w, h),
+                        grid: (gw, gh),
+                        patch,
+                    };
+                    let rgb = generated_bytes(w * h * 3, (patch * 101 + w * 7 + h) as u32);
+                    let elems = gw * gh * 3 * patch * patch;
+                    let mut got = vec![0xA5u8; elems * 4];
+                    let before = split_counts();
+                    write_f32_image_wire(&mut got, &rgb, &layout, road, levels);
+                    let after = split_counts();
+                    let (want_short, want_one_run) =
+                        if matches!(road, PatchRoadF32::Planes(_)) && h >= patch {
+                            let full_rows = (h / patch).min(gh);
+                            let full_cols = (w / patch).min(gw);
+                            let partial_col = usize::from(w % patch != 0 && full_cols < gw);
+                            (full_rows * full_cols, full_rows * partial_col * patch)
+                        } else {
+                            (0, 0)
+                        };
+                    assert_eq!(
+                        (
+                            after.short - before.short,
+                            after.one_run_entries - before.one_run_entries
+                        ),
+                        (want_short, want_one_run),
+                        "road counters mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
+                    );
+                    let mut want_f32 = Vec::with_capacity(elems);
+                    write_patches(&rgb, (w, h), (gw, gh), patch, &f32_levels, &mut want_f32);
+                    let want: Vec<u8> = want_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    assert_eq!(
+                        got, want,
+                        "dirty 0xA5 f32 wire mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
+                    );
+                    if let PatchRoadF32::Planes(formula) = road {
+                        let mut got_direct = vec![0xA5u8; elems * 4];
+                        let mut direct_fb_hits = 0usize;
+                        let before_d = split_counts();
+                        write_formula_image_wire(
+                            &mut got_direct,
+                            &rgb,
+                            &layout,
+                            formula,
+                            true,
+                            |c, r, l| {
+                                direct_fb_hits += 1;
+                                formula.write_patches(c, r, l);
+                            },
+                        );
+                        let after_d = split_counts();
+                        assert_eq!(
+                            direct_fb_hits,
+                            usize::from(h < patch),
+                            "fallback hits mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
+                        );
+                        assert_eq!(
+                            (
+                                after_d.short - before_d.short,
+                                after_d.one_run_entries - before_d.one_run_entries
+                            ),
+                            (want_short, want_one_run),
+                            "direct formula counters mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
+                        );
+                        assert_eq!(
+                            got_direct, want,
+                            "direct formula dirty 0xA5 f32 mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
+                        );
+                        if h >= patch && extra_row == 1 && w == patch && h == patch {
+                            struct FalseBelowF32<'a>(&'a F32PatchFormula);
+                            impl StripWriter for FalseBelowF32<'_> {
+                                fn element_size(&self) -> usize {
+                                    self.0.element_size()
+                                }
+                                fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+                                    self.0.write_run(dst, src, channel);
+                                }
+                            }
+                            impl PatchPlanesWriter<4> for FalseBelowF32<'_> {
+                                fn pad(&self) -> [[u8; 4]; 3] {
+                                    self.0.pad()
+                                }
+                                fn write_below(
+                                    &self,
+                                    _: &mut [u8],
+                                    _: &[u8],
+                                    _: &PatchGrid,
+                                ) -> bool {
+                                    false
+                                }
+                            }
+                            let mut got_fb = vec![0xA5u8; elems * 4];
+                            let mut fb_hits = 0usize;
+                            write_formula_image_wire(
+                                &mut got_fb,
+                                &rgb,
+                                &layout,
+                                &FalseBelowF32(formula),
+                                true,
+                                |c, r, l| {
+                                    fb_hits += 1;
+                                    formula.write_patches(c, r, l);
+                                },
+                            );
+                            assert_eq!(
+                                fb_hits, 1,
+                                "false write_below fallback not taken patch={patch} mean={mean:?} std={std:?}"
+                            );
+                            assert_eq!(
+                                got_fb, want,
+                                "false write_below dirty 0xA5 f32 mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row}) mean={mean:?} std={std:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let p14 = params_with_patch(14);
+        let imgs: Vec<DynamicImage> = [
+            (1u32, 1u32),
+            (1, 29),
+            (29, 1),
+            (14, 14),
+            (15, 13),
+            (28, 28),
+            (37, 29),
+            (56, 42),
+            (63, 19),
+            (80, 50),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (w, h))| {
+            DynamicImage::ImageRgb8(
+                RgbImage::from_raw(w, h, generated_bytes((w * h * 3) as usize, i as u32 + 3))
+                    .unwrap(),
+            )
+        })
+        .collect();
+        for count in [1usize, 2, 10] {
+            let refs: Vec<&DynamicImage> = imgs[..count].iter().collect();
+            let got = preprocess_wire(p14, &refs, None, EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let want = preprocess(p14, &refs, None)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            assert_eq!(got, want, "mixed batch count={count}");
+        }
+        for (w, h) in [(0u32, 0u32), (0, 14), (14, 0)] {
+            let empty = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+            let wire_err = preprocess_wire(p14, &[&empty], None, EncoderDtype::Float32)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            let ref_err = preprocess(p14, &[&empty], None).unwrap_err().to_string();
+            assert_eq!(wire_err, ref_err, "zero-sided {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn float32_planes_request_pads_distinct_channel_column_and_bottom_row() {
+        use crate::vision::{execution, rgb_runs::split_counts};
+        // merge_size = 2 widens 9x9 at patch 9 to a 2x2 grid.
+        let mut params = params_with_patch(9);
+        params.mean = [0.5, 0.25, 0.75];
+        params.std = [0.5, 0.5, 0.25];
+        let image = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(9, 9, generated_bytes(9 * 9 * 3, 99)).unwrap(),
+        );
+        let want = preprocess(params, &[&image], None)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let before = split_counts();
+        let wire = execution::on_caller(|| {
+            preprocess_wire(params, &[&image], None, EncoderDtype::Float32)
+        })
+        .unwrap()
+        .unwrap();
+        let after = split_counts();
+        let levels =
+            normalized_levels(&params.mean, &params.std).map(|ch| ch.map(f32::to_le_bytes));
+        let f32_formula = F32PatchFormula::reproducing(params.mean, params.std, &levels).is_some();
+        assert_eq!(
+            after.short - before.short,
+            usize::from(f32_formula),
+            "9x9 merge-padded float32 request must take the planes road when formula runs"
+        );
+        assert_eq!(
+            wire.encoder_input.shape(),
+            &[4, 3, 9, 9],
+            "9x9 at patch 9 must pad to a 2x2 grid"
+        );
+        assert_eq!(
+            wire.encoder_input.write_as(EncoderDtype::Float32),
+            want,
+            "9x9 distinct-norm float32 wire mismatch"
+        );
+    }
+
+    thread_local! {
+        pub(super) static F32_PROOF_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn float32_road_proves_once_and_isolates_distinct_processor_configs() {
+        use crate::vision::{
+            processors::{KimiK25Processor, KimiK3Processor},
+            VisionPreProcessor,
+        };
+
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(31, 29, generated_bytes(31 * 29 * 3, 19)).unwrap(),
+        );
+        let custom_cfg = PreProcessorConfig {
+            image_mean: Some(vec![0.481_454_66, 0.457_827_5, 0.408_210_73]),
+            image_std: Some(vec![0.268_629_54, 0.261_302_58, 0.275_777_11]),
+            ..Default::default()
+        };
+
+        let k25_def = KimiK25Processor::new();
+        let k25_cus = KimiK25Processor::from_preprocessor_config(&custom_cfg);
+        let k3_def = KimiK3Processor::new();
+        let k3_cus = KimiK3Processor::from_preprocessor_config(&custom_cfg);
+
+        let before = F32_PROOF_CALLS.get();
+        let _ = k25_def.preprocess_wire(&[&img], EncoderDtype::BFloat16);
+        let _ = k3_def.preprocess_wire(&[&img], EncoderDtype::Float16);
+        assert_eq!(F32_PROOF_CALLS.get() - before, 0);
+
+        let want_k25_def = k25_def
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k25_cus = k25_cus
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k3_def = k3_def
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k3_cus = k3_cus
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_ne!(want_k25_def, want_k25_cus);
+
+        let before = F32_PROOF_CALLS.get();
+        for rep in 0..6 {
+            for (label, proc, want) in [
+                (
+                    "k25_def",
+                    &k25_def as &dyn VisionPreProcessor,
+                    &want_k25_def,
+                ),
+                (
+                    "k25_cus",
+                    &k25_cus as &dyn VisionPreProcessor,
+                    &want_k25_cus,
+                ),
+                ("k3_def", &k3_def as &dyn VisionPreProcessor, &want_k3_def),
+                ("k3_cus", &k3_cus as &dyn VisionPreProcessor, &want_k3_cus),
+            ] {
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                assert_eq!(&got, want, "{label} rep={rep}");
+            }
+        }
+        assert_eq!(
+            F32_PROOF_CALLS.get() - before,
+            4,
+            "must prove once per processor"
+        );
+
+        let k25_clone = k25_def.clone();
+        let before_clone = F32_PROOF_CALLS.get();
+        for _ in 0..3 {
+            let got = k25_clone
+                .preprocess_wire(&[&img], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap();
+            assert_eq!(got, want_k25_def);
+        }
+        assert_eq!(F32_PROOF_CALLS.get() - before_clone, 1);
+
+        assert!(format!("{k25_def:?}").len() < 1024);
+        assert!(format!("{k3_def:?}").len() < 1024);
+
+        for base_mean in [[0.5_f64; 3], [0.481_454_66, 0.457_827_5, 0.408_210_73]] {
+            let mut base = params_with_patch(14);
+            base.mean = base_mean;
+            let road = MoonVitF32Road::default();
+            let f16_road = MoonVitF16Road::for_params(&base);
+            super::preprocess_wire(base, &[&img], None, EncoderDtype::Float32, &road, f16_road)
+                .unwrap()
+                .unwrap();
+            let mut cases = Vec::with_capacity(7);
+            for ch in 0..3 {
+                let mut m = base;
+                m.mean[ch] += 0.1;
+                cases.push(("mean", ch, m));
+                let mut s = base;
+                s.std[ch] += 0.1;
+                cases.push(("std", ch, s));
+            }
+            let mut bad_patch = base;
+            bad_patch.patch_size = 16;
+            cases.push(("patch_size", 0, bad_patch));
+            for (field, ch, other) in cases {
+                let err = super::preprocess_wire(
+                    other,
+                    &[&img],
+                    None,
+                    EncoderDtype::Float32,
+                    &road,
+                    f16_road,
+                )
+                .unwrap()
+                .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("params mismatch")),
+                    "{field}[{ch}]: expected mismatch refusal, got {err:?}"
+                );
+            }
+        }
+    }
+
+    /// MoonViT `float16` verdict matches target capability and rejects non-reproducing norms;
+    /// planes (`patch=14`), gathered (`patch=16`, height `<14`), and dirty buffers match tables.
+    #[test]
+    fn float16_formula_verdict_and_roads_match_table() {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        let expect_formula = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c");
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        let expect_formula = false;
+
+        let default_params = params_with_patch(14);
+        let default_road = MoonVitF16Road::for_params(&default_params);
+        assert_eq!(
+            default_road.is_formula(),
+            expect_formula,
+            "default MoonViT f16 verdict must match target capability"
+        );
+
+        // Non-reproducing config: `normalized_levels` equals `wire_norm.table_f32()` on all
+        // 768 float16 words, yet both FMA and mul+add affine rounding disagree with the table.
+        let mut mismatch = default_params;
+        mismatch.mean = [18.0 / 255.0; 3];
+        mismatch.std = [0.118; 3];
+        let mm_norm = wire_norm(&mismatch);
+        assert_eq!(
+            on_wire::<FLOAT16>(normalized_levels(&mismatch.mean, &mismatch.std)),
+            on_wire::<FLOAT16>(mm_norm.table_f32()),
+            "mismatch fixture must reach F16Formula::reproducing"
+        );
+        assert!(
+            !MoonVitF16Road::for_params(&mismatch).is_formula(),
+            "non-reproducing norm must decline float16 formula"
+        );
+        // Non-finite std must also decline cleanly.
+        let mut bad_std = default_params;
+        bad_std.std = [0.0; 3];
+        assert!(!MoonVitF16Road::for_params(&bad_std).is_formula());
+
+        // Compare formula road against explicit table road (`MoonVitF16Road(None)`) across
+        // planes (`patch=14`, height>=14), bottom partial rows (`15x15`, `29x27`), sub-patch
+        // height (`30x5`), gathered (`patch=16`), mixed batch, and non-reproducing fallback.
+        let mk_img = |w: u32, h: u32, seed: u8| {
+            DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
+                Rgb([
+                    ((x.wrapping_mul(17) ^ y.wrapping_mul(31)) as u8).wrapping_add(seed),
+                    ((x.wrapping_add(y.wrapping_mul(7))) as u8).wrapping_add(seed),
+                    ((x.wrapping_mul(13).wrapping_sub(y)) as u8).wrapping_add(seed),
+                ])
+            }))
+        };
+        let sizes = [
+            (1, 1),
+            (13, 13),
+            (14, 14),
+            (15, 15),
+            (30, 5),
+            (5, 30),
+            (43, 37),
+        ];
+        for patch in [14usize, 16usize] {
+            let p = params_with_patch(patch);
+            let f16_road = MoonVitF16Road::for_params(&p);
+            assert_eq!(f16_road.is_formula(), expect_formula);
+            for (idx, &(w, h)) in sizes.iter().enumerate() {
+                let img = mk_img(w, h, idx as u8 * 19);
+                let got = super::preprocess_wire(
+                    p,
+                    &[&img],
+                    None,
+                    EncoderDtype::Float16,
+                    &MoonVitF32Road::default(),
+                    f16_road,
+                )
+                .expect("f16 wire")
+                .expect("formula ok")
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float16)
+                .expect("f16 bytes");
+                let want = super::preprocess_wire(
+                    p,
+                    &[&img],
+                    None,
+                    EncoderDtype::Float16,
+                    &MoonVitF32Road::default(),
+                    MoonVitF16Road(None),
+                )
+                .expect("f16 table wire")
+                .expect("table ok")
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float16)
+                .expect("table bytes");
+                assert_eq!(got, want, "patch={patch} size={w}x{h}");
+            }
+        }
+
+        // Dirty 0xA5 buffer directly into write_patch_planes and F16Formula::write_patches.
+        if let Some((formula, pad)) = default_road.formula_for(&default_params) {
+            for (patch, w, h) in [(14usize, 29usize, 27usize), (14, 15, 5), (16, 17, 19)] {
+                let grid = (w.div_ceil(patch), h.div_ceil(patch));
+                let rgb: Vec<u8> = (0..w * h * 3)
+                    .map(|i| ((i * 37 + 11) & 255) as u8)
+                    .collect();
+                let layout = PatchGrid {
+                    image: (w, h),
+                    grid,
+                    patch,
+                };
+                let levels = on_wire::<FLOAT16>(normalized_levels(
+                    &default_params.mean,
+                    &default_params.std,
+                ));
+                let bytes = grid.0 * grid.1 * 3 * patch * patch * 2;
+                let mut want = vec![0xA5u8; bytes];
+                let (want_cells, _) = want.as_chunks_mut::<2>();
+                write_wire_patches(&rgb, (w, h), grid, patch, &levels, want_cells);
+
+                let mut got_gather = vec![0xA5u8; bytes];
+                formula.write_patches(&mut got_gather, &rgb, &layout, pad);
+                assert_eq!(got_gather, want, "gathered patch={patch} {w}x{h}");
+
+                if splits_short_rows(patch) && h >= patch {
+                    let f16_writer = F16PlanesWriter(formula, pad);
+                    let mut got_planes = vec![0xA5u8; bytes];
+                    assert!(write_patch_planes(
+                        &mut got_planes,
+                        &rgb,
+                        &layout,
+                        &f16_writer
+                    ));
+                    assert_eq!(got_planes, want, "planes patch={patch} {w}x{h}");
+
+                    let mut got_direct = vec![0xA5u8; bytes];
+                    let mut direct_fb_hits = 0usize;
+                    write_formula_image_wire(
+                        &mut got_direct,
+                        &rgb,
+                        &layout,
+                        &f16_writer,
+                        true,
+                        |c, r, l| {
+                            direct_fb_hits += 1;
+                            formula.write_patches(c, r, l, pad);
+                        },
+                    );
+                    assert_eq!(direct_fb_hits, 0, "f16 planes must not fall back");
+                    assert_eq!(got_direct, want, "f16 direct patch={patch} {w}x{h}");
+
+                    struct FalseBelow(F16Formula, [[u8; 2]; 3]);
+                    impl StripWriter for FalseBelow {
+                        fn element_size(&self) -> usize {
+                            self.0.element_size()
+                        }
+                        fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+                            self.0.write_run(dst, src, channel);
+                        }
+                    }
+                    impl PatchPlanesWriter<2> for FalseBelow {
+                        fn pad(&self) -> [[u8; 2]; 3] {
+                            self.1
+                        }
+                        fn write_below(&self, _: &mut [u8], _: &[u8], _: &PatchGrid) -> bool {
+                            false
+                        }
+                    }
+                    let mut got_fb = vec![0xA5u8; bytes];
+                    let mut fb_hits = 0usize;
+                    write_formula_image_wire(
+                        &mut got_fb,
+                        &rgb,
+                        &layout,
+                        &FalseBelow(formula, pad),
+                        true,
+                        |c, r, l| {
+                            fb_hits += 1;
+                            formula.write_patches(c, r, l, pad);
+                        },
+                    );
+                    assert_eq!(fb_hits, 1, "false write_below must trigger write_patches");
+                    assert_eq!(
+                        got_fb, want,
+                        "false write_below dirty buffer patch={patch} {w}x{h}"
+                    );
+                }
+            }
+        }
+
+        // Non-reproducing norm still matches reference `preprocess` bytes via table road.
+        let img = mk_img(29, 27, 3);
+        let want_mm = preprocess(mismatch, &[&img], None)
+            .expect("mismatch preprocess")
+            .encoder_input
+            .write_as(EncoderDtype::Float16);
+        let got_mm = super::preprocess_wire(
+            mismatch,
+            &[&img],
+            None,
+            EncoderDtype::Float16,
+            &MoonVitF32Road::default(),
+            MoonVitF16Road::for_params(&mismatch),
+        )
+        .expect("mismatch fixture must take table wire")
+        .expect("mismatch wire")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::Float16)
+        .expect("mismatch f16");
+        assert_eq!(got_mm, want_mm);
+
+        // Stale road for any changed normalization channel falls back to the table road.
+        let mut stale_cases: Vec<(&str, MoonVitParams)> = Vec::with_capacity(7);
+        let mut all_mean = default_params;
+        all_mean.mean = [0.25; 3];
+        stale_cases.push(("all_mean", all_mean));
+        for (label, c, is_std) in [
+            ("mean[0]", 0, false),
+            ("mean[1]", 1, false),
+            ("mean[2]", 2, false),
+            ("std[0]", 0, true),
+            ("std[1]", 1, true),
+            ("std[2]", 2, true),
+        ] {
+            let mut other = default_params;
+            if is_std {
+                other.std[c] = 0.25;
+            } else {
+                other.mean[c] = 0.25;
+            }
+            stale_cases.push((label, other));
+        }
+        for (label, other) in stale_cases {
+            assert!(
+                default_road.formula_for(&other).is_none(),
+                "stale f16 road must decline {label}"
+            );
+            let got_stale = super::preprocess_wire(
+                other,
+                &[&img],
+                None,
+                EncoderDtype::Float16,
+                &MoonVitF32Road::default(),
+                default_road,
+            )
+            .expect("stale f16 wire")
+            .expect("stale ok")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .expect("stale f16");
+            let want_other = super::preprocess_wire(
+                other,
+                &[&img],
+                None,
+                EncoderDtype::Float16,
+                &MoonVitF32Road::default(),
+                MoonVitF16Road(None),
+            )
+            .expect("other table wire")
+            .expect("other table ok")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .expect("other table f16");
+            assert_eq!(
+                got_stale, want_other,
+                "stale f16 road must take table road for {label}"
+            );
+        }
+
+        let mut f64_a = default_params;
+        f64_a.mean[0] = 0.51;
+        let mut f64_b = default_params;
+        f64_b.mean[0] = 0.50999999;
+        assert_eq!(f64_a.mean[0] as f32, f64_b.mean[0] as f32);
+        let levels_a = on_wire::<FLOAT16>(normalized_levels(&f64_a.mean, &f64_a.std));
+        let levels_b = on_wire::<FLOAT16>(normalized_levels(&f64_b.mean, &f64_b.std));
+        assert_eq!(u16::from_le_bytes(levels_a[0][130]), 0x8e6d);
+        assert_eq!(u16::from_le_bytes(levels_b[0][130]), 0x8e6c);
+        let road_a = MoonVitF16Road::for_params(&f64_a);
+        assert_eq!(road_a.is_formula(), expect_formula);
+        assert!(
+            road_a.formula_for(&f64_b).is_none(),
+            "stale f64-distinct mean must not match f32-equal key"
+        );
+        assert!(
+            super::preprocess_wire(
+                f64_b,
+                &[&img],
+                None,
+                EncoderDtype::Float16,
+                &MoonVitF32Road::default(),
+                road_a,
+            )
+            .is_none(),
+            "stale f16 road for 0.51 must decline 0.50999999 to None"
+        );
+
+        // Overflowing element count (`elements * 2`) refuses with ReserveRefused.
+        let mut huge = default_params;
+        huge.patch_size = 1 << 31;
+        huge.merge_size = 1;
+        huge.in_patch_limit = 1;
+        huge.patch_limit_on_one_side = 1;
+        let err = super::preprocess_wire(
+            huge,
+            &[&img],
+            None,
+            EncoderDtype::Float16,
+            &MoonVitF32Road::default(),
+            default_road,
+        )
+        .expect("huge f16 wire")
+        .unwrap_err();
+        assert!(
+            matches!(err, TransformError::ReserveRefused(_)),
+            "got {err:?}"
+        );
     }
 }

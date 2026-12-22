@@ -11,7 +11,6 @@ use crate::{
     worker_host::Members,
 };
 
-/// A key can outlive the incarnation named by `id`.
 fn read(replica: &Replica, id: WorkerId) -> Option<WorkerRow> {
     let objects = &replica.objects;
     let by_id = objects.read_row(id);
@@ -71,7 +70,6 @@ fn a_row_written_around_the_holder_is_read_once_the_holder_lays_it() {
     }
 }
 
-/// The rank index includes plain rows that name the engine. Matching its URL alone is insufficient.
 #[test]
 fn an_engines_rows_are_the_rows_that_name_it() {
     const E: &str = "http://e:8000";
@@ -126,7 +124,6 @@ fn a_record_carries_the_status_its_object_states() {
     assert_eq!(read(), [Some(WorkerStatus::Ready); 3]);
 }
 
-/// For members written through the holder, the store tracks membership without keeping the rows.
 #[test]
 fn a_first_copy_states_a_row_a_member_and_the_store_keeps_none() {
     const B: &str = "http://b:8000";
@@ -194,7 +191,106 @@ fn a_first_copy_carries_the_status_the_journal_told() {
     assert_eq!(copies(), [Some(WorkerStatus::Ready); 2], "the journal's");
 }
 
-/// `told` locks membership for position and statuses inside the turn, which ends before sorting.
+#[cfg(feature = "discovery")]
+#[test]
+fn discovery_endpoint_index_prunes_removed_ranks_and_empty_buckets() {
+    use smg_worker::identity::endpoint::endpoint_key;
+
+    use crate::worker_host::DISCOVERY;
+
+    let other = "http://other:8000";
+    let key_other = endpoint_key(other).expect("other key");
+    let other_maker = Registrant::provider(DISCOVERY, other).expect("other discovery registrant");
+
+    for base in ["http://a:8000", "http://a:8000/"] {
+        let replica = Replica::new();
+        let (store, objects) = (&replica.store, &replica.objects);
+        let key = endpoint_key(base).expect("canonical key");
+        let maker = Registrant::provider(DISCOVERY, base).expect("discovery registrant");
+        let rank_facts = |rank: u16| WorkerFacts {
+            key: format!("{base}@{rank}"),
+            engine: base.to_owned(),
+            dp_rank: rank,
+            dp_size: 2,
+            ..facts(1, "gold")
+        };
+
+        let row0 = objects
+            .upsert(store, rank_facts(0), maker.clone())
+            .expect("rank 0")
+            .id();
+        let row1 = objects
+            .upsert(store, rank_facts(1), maker)
+            .expect("rank 1")
+            .id();
+        let other_row = objects
+            .upsert(
+                store,
+                WorkerFacts {
+                    key: other.to_owned(),
+                    engine: other.to_owned(),
+                    ..facts(1, "gold")
+                },
+                other_maker.clone(),
+            )
+            .expect("other row")
+            .id();
+        objects
+            .upsert(
+                store,
+                WorkerFacts {
+                    key: "http://control:8000".to_owned(),
+                    engine: "http://control:8000".to_owned(),
+                    ..facts(1, "gold")
+                },
+                Registrant::Control,
+            )
+            .expect("control row");
+
+        {
+            let held = objects.held.read();
+            assert_eq!(held.by_endpoint.get(&key), Some(&vec![row0, row1]));
+            assert_eq!(held.by_endpoint.get(&key_other), Some(&vec![other_row]));
+            assert_eq!(held.by_endpoint.len(), 2);
+        }
+
+        let mut visited = Vec::new();
+        objects.with_discovery_workers(
+            &HashSet::from([key.clone()]),
+            Vec::new(),
+            |urls, k, w| {
+                assert_eq!(k, &key);
+                urls.push(w.url().to_owned());
+            },
+            |urls| visited = urls,
+        );
+        visited.sort();
+        assert_eq!(visited, vec![format!("{base}@0"), format!("{base}@1")]);
+
+        objects.remove(store, row0, 1).expect("remove rank 0");
+        {
+            let held = objects.held.read();
+            assert_eq!(
+                held.by_endpoint.get(&key),
+                Some(&vec![row1]),
+                "{base}: only rank 1 must remain indexed after removing rank 0"
+            );
+            assert_eq!(held.by_endpoint.get(&key_other), Some(&vec![other_row]));
+        }
+
+        objects.remove(store, row1, 1).expect("remove rank 1");
+        {
+            let held = objects.held.read();
+            assert!(
+                !held.by_endpoint.contains_key(&key),
+                "{base}: endpoint bucket must be removed once its last rank leaves"
+            );
+            assert_eq!(held.by_endpoint.get(&key_other), Some(&vec![other_row]));
+            assert_eq!(held.by_endpoint.len(), 1);
+        }
+    }
+}
+
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn the_two_holds_of_a_first_copy_measured() {
@@ -230,8 +326,6 @@ fn the_two_holds_of_a_first_copy_measured() {
     });
 }
 
-/// Tests look up a row by id or key in `checkpoint` for its journaled status.
-/// `read_row` uses the object's status.
 impl<G: Generation> Objects<G> {
     pub(crate) fn told_row(&self, store: &MemoryStore, id: WorkerId) -> Option<WorkerRow> {
         let rows = self.checkpoint(store).rows;
@@ -243,7 +337,6 @@ impl<G: Generation> Objects<G> {
         rows.into_iter().find(|row| row.facts.key == key)
     }
 
-    /// Checkpoint rows in registration key order, with their epoch.
     pub(crate) fn all_rows(&self, store: &MemoryStore) -> (u64, Vec<WorkerRow>) {
         let cut = self.checkpoint(store);
         (cut.epoch, cut.rows)

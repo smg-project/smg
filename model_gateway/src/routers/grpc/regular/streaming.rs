@@ -1,7 +1,3 @@
-//! Streaming response processor for gRPC routers
-//!
-//! This module contains shared streaming logic for both Regular and PD router.
-
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -40,6 +36,7 @@ use super::{
 };
 use crate::{
     observability::metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
+    policies::selection_tag::PickClass,
     rate_limit::SharedReservationHandle,
     routers::{
         common::{prefill_admission::PrefillLoadGuard, sse::SseSender, sse_rechunk},
@@ -85,18 +82,11 @@ use self::{
 #[cfg(test)]
 use crate::routers::grpc::common::responses::DrivenBody;
 
-/// Running usage can be published before settlement. A Complete or a
-/// local stop supplies the final counts for each choice.
 #[derive(Default)]
 struct ChatStreamUsage {
     choices: HashMap<u32, ChatStreamTokenCounts>,
-    /// The gateway's reasoning parser runs for this request and counts the
-    /// tokens it routes to reasoning (reported even when zero).
     reasoning_parsed: bool,
-    /// The choices' counts as a snapshot reports them, moved by every record
-    /// so that a snapshot walks no choice.
     totals: TokenCounts,
-    /// The sum of the choices' parsed reasoning tokens.
     reasoning_parsed_total: u32,
 }
 
@@ -149,16 +139,10 @@ impl ChatStreamUsage {
         });
     }
 
-    /// Tokens of a chunk the reasoning parser attributed to reasoning.
     fn record_reasoning(&mut self, index: u32, tokens: u32) {
         self.record(index, |counts| counts.reasoning_parsed += tokens);
     }
 
-    /// Applies `update` to the counts of choice `index` (a choice first seen
-    /// here starts at zero) and moves the totals by what it changed. Only two
-    /// changes walk the choices: a choice that held the greatest prompt or
-    /// cache hit reporting less, and a choice joining or changing its
-    /// speculative counts, which sets the proposal sum again.
     fn record(&mut self, index: u32, update: impl FnOnce(&mut ChatStreamTokenCounts)) {
         let known = self.choices.len();
         let counts = self.choices.entry(index).or_default();
@@ -186,22 +170,19 @@ impl ChatStreamUsage {
         };
         if joined || (old.spec_accepted, old.spec_drafted) != (new.spec_accepted, new.spec_drafted)
         {
-            // Expected but unseen choices retain the proto's unknown zero
-            // sentinel: they invalidate a measured partial proposal sum while
-            // preserving legacy all-zero/no-speculation usage defaults.
+            // Expected but unseen choices retain the proto's unknown zero sentinel: they invalidate
+            // a measured partial proposal sum.
             self.totals.spec_drafted =
                 known_spec_drafted(self.walk().map(|c| (c.spec_accepted, c.spec_drafted)));
         }
     }
 
-    /// Every choice's counts, for a total that is walked again.
     fn walk(&self) -> impl Iterator<Item = &ChatStreamTokenCounts> {
         #[cfg(test)]
         CHOICES_WALKED.set(CHOICES_WALKED.get() + self.choices.len());
         self.choices.values()
     }
 
-    /// The usage so far, in the shape of the request's final usage.
     fn snapshot(&self, unbilled_prompt_tokens: u32, image_tokens: Option<u32>) -> Usage {
         chat_usage(
             self.totals.usage(),
@@ -214,21 +195,9 @@ impl ChatStreamUsage {
 
 #[cfg(test)]
 thread_local! {
-    /// The choices the usage walks on this thread read. A test reads it to
-    /// pin which records walk the choices.
     static CHOICES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The generate stream's usage, tallied the same way by its two loops (with
-/// and without logprobs): each index's running completion count, which every
-/// chunk of that index reports as its `completion_tokens`; the prompt and its
-/// cache hit, shared by every index (the last `Complete`'s prompt, the
-/// greatest hit); each index's reasoning tokens; and the indices whose
-/// `Complete` arrived, the only authority for settling the reservation. The
-/// completion count is the tokens the chunks carried, on every stream shape,
-/// as the loops counted them; `CompletionTokenTracker` and `ChatStreamUsage`
-/// read the engine's own count on a cumulative stream instead, and moving the
-/// generate loops onto them is a behaviour question, not this tally's.
 #[derive(Default)]
 struct GenerateStreamUsage {
     completion: HashMap<u32, u32>,
@@ -239,17 +208,14 @@ struct GenerateStreamUsage {
 }
 
 impl GenerateStreamUsage {
-    /// Counts a chunk's tokens for its index; the index's count so far.
     fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) -> u32 {
         let count = self.completion.entry(chunk.index()).or_insert(0);
         *count += chunk.token_ids().len() as u32;
         *count
     }
 
-    /// Records an index's `Complete`; the index's completion count. The
-    /// reasoning count is kept no higher than that count: the terminal frame
-    /// can count more tokens than the stream delivered for the index, and
-    /// the settlement sums what is kept here.
+    /// The reasoning count is kept no higher than the completion count: the terminal frame can
+    /// count more tokens than the stream delivered for the index.
     fn record_complete(&mut self, complete: &ProtoGenerateComplete) -> u32 {
         let index = complete.index();
         let delivered = self.completion.get(&index).copied().unwrap_or(0);
@@ -261,13 +227,10 @@ impl GenerateStreamUsage {
         delivered
     }
 
-    /// The completion tokens counted so far across every index.
     fn completion_total(&self) -> u32 {
         self.completion.values().sum()
     }
 
-    /// The tally as the counters every usage reads; a generate stream carries
-    /// no speculative counts.
     fn counts(&self) -> TokenCounts {
         TokenCounts {
             prompt: self.prompt,
@@ -279,9 +242,6 @@ impl GenerateStreamUsage {
         }
     }
 
-    /// Settles the reservation with the request's usage once every expected
-    /// choice completed; a stream that ended with fewer `Complete`s has only
-    /// partial usage and closes the reservation as reserved.
     async fn settle(
         &self,
         reservation: Option<Arc<SharedReservationHandle>>,
@@ -296,10 +256,6 @@ impl GenerateStreamUsage {
     }
 }
 
-/// What a generate stream keeps per choice: its incremental decoder, whole
-/// text so far (escaped once per decoded delta; the `/generate` protocol's
-/// `text` is cumulative), id, and the last chunk metadata needed if clean EOF
-/// releases decoder text without a Complete frame.
 struct GenerateChoice {
     text: EscapedText,
     id: String,
@@ -368,8 +324,6 @@ impl GenerateChoice {
         self.prompt_tokens = chunk.prompt_tokens();
         self.completion_tokens = completion_tokens;
         self.cached_tokens = chunk.cached_tokens();
-        // No higher than the delivered count beside it: the event of the
-        // text held to a clean end shows the two as every other event does.
         self.reasoning_tokens = chunk.reasoning_tokens().min(completion_tokens);
         if self.weight_version != weight_version {
             weight_version.clone_into(&mut self.weight_version);
@@ -377,12 +331,6 @@ impl GenerateChoice {
     }
 }
 
-/// One event of a generate stream, written from what the loop holds: the
-/// text and the ids are borrowed, not copied into a JSON tree per chunk (a
-/// 2,000-token answer at four characters a token copied about 16 MB per
-/// request that way), and the text goes out in its escaped form, so the event
-/// costs the escape of its chunk, not of the whole answer again. The fields
-/// are in the order the events always had; [`Self::write_into`] writes them.
 struct GenerateEvent<'a> {
     text: &'a EscapedText,
     output_ids: &'a [u32],
@@ -391,11 +339,6 @@ struct GenerateEvent<'a> {
 }
 
 impl GenerateEvent<'_> {
-    /// Append the event's JSON to `buffer`: the bytes serde writes for the
-    /// struct (its keys as literals, the text's literal from the choice, the
-    /// ids and the index through serde, the `meta_info` in one pass by
-    /// [`GenerateMetaInfo::write_into`]), pinned by
-    /// `tests::generate_event_frames_write_the_bytes_of_the_serialized_event`.
     fn write_into(&self, buffer: &mut BytesMut) -> serde_json::Result<()> {
         // Matched field by field with no rest pattern, so a field added to the
         // event is a compile error here until this write says where it goes.
@@ -418,25 +361,15 @@ impl GenerateEvent<'_> {
     }
 }
 
-/// The `meta_info` of a generate event: the logprob fields on the stream that
-/// carries logprobs only (`null` there when it has none), `e2e_latency` on the
-/// finish event only, as the events always had them. An event writes it
-/// through [`Self::write_into`]; the shape serde writes for it, the oracle of
-/// the frame test, stands beside that test.
 struct GenerateMetaInfo<'a> {
     id: &'a str,
     finish_reason: Option<GenerateFinishReason>,
     prompt_tokens: u32,
     weight_version: &'a str,
-    /// Its two fields stand in the object itself; absent with no pair.
     logprobs: Option<GenerateLogprobs<'a>>,
     completion_tokens: u32,
     cached_tokens: u32,
-    /// No higher than `completion_tokens` beside it: the stream's own count
-    /// of the ids it delivered for the choice, where the engine's frame
-    /// counts its own.
     reasoning_tokens: u32,
-    /// Absent on every event but the finish event.
     e2e_latency: Option<f64>,
 }
 
@@ -501,30 +434,18 @@ impl GenerateMetaInfo<'_> {
     }
 }
 
-/// The logprob fields of a generate event on the stream that carries them,
-/// each as the JSON text of its value, `null` where the stream has no rows.
-/// The prompt's rows are written once for the stream
-/// ([`prompt_logprobs_text`]) and a choice's output rows as its chunks bring
-/// them ([`LogprobRowsText`]), so an event copies the two texts: written from
-/// the rows, every event wrote all rows so far again, a count of row writes
-/// that grows with the square of the stream's length.
 struct GenerateLogprobs<'a> {
     input_token_logprobs: &'a [u8],
     output_token_logprobs: &'a [u8],
 }
 
-/// What an event writes for a logprob field its stream has no rows for.
 const NO_LOGPROB_ROWS: &[u8] = b"null";
 
 #[cfg(test)]
 thread_local! {
-    /// The logprob rows written to their JSON text on this thread: the count
-    /// a stream case reads.
     static LOGPROB_ROWS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The JSON text of a stream's prompt logprob rows, `null` with none: the
-/// bytes an event wrote for them through the same call.
 fn prompt_logprobs_text(rows: Option<&[Vec<Option<f64>>]>) -> BytesMut {
     #[cfg(test)]
     LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.map_or(0, <[_]>::len)));
@@ -533,20 +454,9 @@ fn prompt_logprobs_text(rows: Option<&[Vec<Option<f64>>]>) -> BytesMut {
     text
 }
 
-/// A choice's output logprob rows as the JSON text an event writes for them:
-/// the list serde writes for the rows, kept whole. A chunk's rows go in ahead
-/// of the closing bracket, each through the call an event made for it, so the
-/// text is extended in step and never rewritten, as [`EscapedText`] keeps the
-/// text of the same event. A cumulative chunk repeats the rows before its own:
-/// [`Self::replace`] reads them against the kept ones and writes the rest.
 struct LogprobRowsText {
     text: BytesMut,
-    /// The rows of `text` as cumulative chunks brought them, each the bits of
-    /// its logprob and its token id: what the next such chunk is read
-    /// against, 8 bytes a row.
     kept: Vec<(u32, u32)>,
-    /// The length of `text` when `kept` last held its rows: rows a delta
-    /// chunk appends since are not in `kept`.
     kept_text_len: usize,
 }
 
@@ -562,11 +472,9 @@ impl Default for LogprobRowsText {
 }
 
 impl LogprobRowsText {
-    /// Append `rows` to the list.
     fn extend(&mut self, rows: &[Vec<Option<f64>>]) {
         #[cfg(test)]
         LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.len()));
-        // The text ends in the list's closing bracket: the rows take its place.
         self.text.truncate(self.text.len().saturating_sub(1));
         for row in rows {
             if self.text.len() > 1 {
@@ -577,13 +485,6 @@ impl LogprobRowsText {
         self.text.extend_from_slice(b"]");
     }
 
-    /// Make the list the rows of `chunk`, a cumulative chunk: every row of
-    /// its choice so far. The rows the list holds are compared with the
-    /// chunk's first rows, which allocates nothing and writes no number, and
-    /// only the rows behind them are written, each in the shape
-    /// [`utils::convert_generate_output_logprobs`] gives a row. A chunk that
-    /// is shorter than the list or differs from it in a row starts the list
-    /// over, so the text is always the one a rewrite of every row gives.
     fn replace(&mut self, chunk: ProtoOutputLogProbs<'_>) {
         let mut rows = chunk.positions();
         let repeated = self.text.len() == self.kept_text_len
@@ -597,7 +498,6 @@ impl LogprobRowsText {
         }
         #[cfg(test)]
         let kept_before = self.kept.len();
-        // The text ends in the list's closing bracket: the rows take its place.
         self.text.truncate(self.text.len().saturating_sub(1));
         for row in rows {
             self.push_row(&[Some(f64::from(row.logprob)), Some(f64::from(row.token_id))]);
@@ -610,8 +510,6 @@ impl LogprobRowsText {
             .with(|written| written.set(written.get() + self.kept.len() - kept_before));
     }
 
-    /// Write `row` behind the rows of the open list, through the call an
-    /// event made for it.
     fn push_row<R: Serialize + ?Sized>(&mut self, row: &R) {
         if self.text.len() > 1 {
             self.text.extend_from_slice(b",");
@@ -619,7 +517,6 @@ impl LogprobRowsText {
         push_json(FrameSink(&mut self.text), row);
     }
 
-    /// Start the list over, its room kept.
     fn clear(&mut self) {
         self.text.clear();
         self.text.extend_from_slice(b"[]");
@@ -632,46 +529,27 @@ impl LogprobRowsText {
     }
 }
 
-/// Shared streaming processor for both single and prefill/decode dispatch modes
 #[derive(Clone)]
 pub(crate) struct StreamingProcessor {
     backend_type: &'static str,
 }
 
-/// Context for generate endpoint streaming - groups config params to reduce function arguments
 struct GenerateStreamContext {
     request_id: String,
     weight_version: String,
     return_logprob: bool,
     backend_type: &'static str,
     model: String,
-    /// Number of choices (`sampling_params.n`) this request expects to
-    /// complete -- a clean EOF with fewer `Complete` messages than this has
-    /// only partial usage, not authoritative usage for the whole request.
+    /// A clean EOF with fewer `Complete` messages than this has only partial usage, not
+    /// authoritative usage for the whole request.
     expected_choices: u32,
-    /// The request's wait ahead of the dispatch the stream's clocks start
-    /// at, recorded at the stream's end (see [`context::dispatch_wait`]).
     dispatch_wait: context::DispatchWait,
+    selection: Option<PickClass>,
 }
 
-/// The chat stream's frame buffer: the first size of the block its frames are
-/// written into, laid before the stream's first frame
-/// ([`ChatStream::lay_frame_block`]). The first size, not a bound: a burst's
-/// frame takes `CHAT_BURST_ROOM`.
 const CHAT_FIRST_BLOCK: usize = 4096;
-/// The Messages stream's event buffer: the first size of its block, the chat
-/// stream's. Every event is split off it to the connection, and a stream
-/// whose engine paces its messages keeps the one block, taken back in place
-/// once those frames are dropped. The first size, not a bound: a burst's
-/// frame takes `CHAT_BURST_ROOM` ([`StreamingProcessor::take_burst_room`]).
 const MESSAGES_FIRST_BLOCK: usize = CHAT_FIRST_BLOCK;
-/// The room reserved once per `content_block_delta` frame beyond its string:
-/// the event line, the keys and the delta's tag (138 bytes for the longest,
-/// `input_json_delta` with a wide index) and a margin for the escapes a JSON
-/// delta's quotes take.
 const MESSAGES_DELTA_ROOM: usize = 192;
-/// The room reserved once per whole-event frame (the message start and delta,
-/// a block's start and stop, a ping, an error).
 const MESSAGES_EVENT_ROOM: usize = 512;
 
 impl StreamingProcessor {
@@ -679,17 +557,7 @@ impl StreamingProcessor {
         Self { backend_type }
     }
 
-    /// Process streaming chat response and return SSE response
-    ///
-    /// This is the high-level entry point for streaming responses, handling:
-    /// - Channel creation
-    /// - Building the reading of the engine's answer, which the response
-    ///   body drives (see `DrivenBody`)
-    /// - SSE response building
-    ///
-    /// The `load_guards` (and the reservation's safety net) ride in the
-    /// response body, released when it is dropped: at the stream's end or
-    /// the client's disconnect.
+    /// Process streaming chat response and return SSE response.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -710,26 +578,13 @@ impl StreamingProcessor {
         let guards = body_guards(load_guards, reservation.as_ref());
         use bytes::Bytes;
 
-        // A wire that bounds its events' delta sizes (MiniMax's) has the
-        // channel re-chunked on its way out by its own numbers: the HTTP
-        // relay re-slices the upstream body, here the gateway encodes the
-        // frames itself.
-        let rechunk = chat_request.wire.rechunk_policy();
+        let wire = chat_request.wire;
 
-        // The request's wait ahead of the dispatch the stream's clocks start
-        // at, read here: the reading runs outside the request's scope (see
-        // `context::dispatch_wait`).
+        // Read here: the reading runs outside the request's scope.
         let dispatch_wait = context::dispatch_wait(generation_start(&execution_result));
-        // The body's channel: the reading parks on it until the body took
-        // the frame before (see `driven_channel`).
         let (tx, rx) = driven_channel();
-        // Read for this client: the moment the response body is dropped, the
-        // request is aborted on the engine (see `ProtoStream::until_client_gone`).
         let execution_result = execution_result.until_client_gone(&tx, &dispatch.request_id);
 
-        // The reading of the engine's answer, by execution mode; the response
-        // body drives it (see `DrivenBody`), so its frames reach the
-        // connection from the task that polls the body.
         let reading: Reading = match execution_result {
             context::ExecutionResult::Single {
                 stream,
@@ -738,13 +593,8 @@ impl StreamingProcessor {
                 let processor = self.clone();
                 let tokenizer_clone = tokenizer.clone();
                 let table = Some(chat_request.symphony.table());
-                // The request's span, for the line a failure writes: the
-                // reading runs outside it.
                 let span = Span::current();
                 Box::pin(async move {
-                    // The request's reading, isolated: a panic in it ends
-                    // this response with an error event and `[DONE]`, not
-                    // the task polling the body (see `utils::isolation`).
                     let result = isolated(processor.process_streaming_chunks_inner(
                         dispatch_start,
                         dispatch_wait,
@@ -775,7 +625,6 @@ impl StreamingProcessor {
                 decode,
                 prefill_guards,
                 pd_timing,
-                // Chat streaming does not emit prompt logprobs.
                 prefill_input_logprobs: _,
             } => {
                 let processor = self.clone();
@@ -819,7 +668,6 @@ impl StreamingProcessor {
                 let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
                 ReadingEnd::Failed
             }),
-            // Batch results exist only on the completions pipeline.
             context::ExecutionResult::Batch { .. } => Box::pin(async move {
                 utils::send_error_sse(
                     &tx,
@@ -832,13 +680,10 @@ impl StreamingProcessor {
             }),
         };
 
-        // Return SSE response; its body holds the guards for as long as it lives.
-        build_sse_response_driven_with(reading, rx, guards, |stream| match rechunk {
-            Some(policy) => build_sse_response_from_stream(sse_rechunk::rechunk_stream(
-                policy,
-                stream,
-                sse_rechunk::NoopObserver,
-            )),
+        build_sse_response_driven_with(reading, rx, guards, |stream| match wire.rechunker() {
+            Some(rechunker) => {
+                build_sse_response_from_stream(sse_rechunk::rechunk_stream(rechunker, stream))
+            }
             None => build_sse_response_from_stream(stream),
         })
     }
@@ -856,7 +701,6 @@ impl StreamingProcessor {
         tx: &SseSender,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
-        // The stream reads its stop rules from the spec.
         let (stop, stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) = stop_params;
         original_request.stop = stop;
         original_request.stop_token_ids = stop_token_ids;
@@ -877,20 +721,6 @@ impl StreamingProcessor {
         .await
     }
 
-    /// Inner implementation shared by single-mode and PD prefill/decode streaming.
-    /// `pd_timing` is `Some` only in PD mode and yields honest PD TTFT
-    /// (prefill start to first decode token). `dispatch_wait` is the request's
-    /// wait ahead of the dispatch at `start_time`, read by the entry point
-    /// inside the request's scope (see [`context::dispatch_wait`]).
-    ///
-    /// The stream is a [`ChatStream`]: its set-up, the loop over the engine's
-    /// messages, the parser flush, the finish chunks, the usage chunk and the
-    /// settlement are its methods, run here in that order.
-    ///
-    /// The dispatch record and the spec are borrowed from the caller, whose
-    /// future holds each once: an argument an async fn takes by value and
-    /// keeps across an await lies in its future twice, as the argument and as
-    /// the local it is moved into.
     #[expect(clippy::too_many_arguments)]
     async fn process_streaming_chunks_inner(
         &self,
@@ -905,8 +735,6 @@ impl StreamingProcessor {
         pd_timing: Option<context::PdTiming>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
-        // The stream owns the rendered prompt a request asked back and lets
-        // it go with its first opening chunk; the spec is only read from here.
         let prompt_text = original_request.prompt_text.take();
         let mut stream = ChatStream::open(
             self,
@@ -921,9 +749,8 @@ impl StreamingProcessor {
             prompt_text,
         );
         if let Err(failure) = stream.read_engine(&mut grpc_stream).await {
-            // The engine may have completed before the final content delta
-            // or block close reached the client. Settle from the same counts
-            // as a disconnect during the terminal sends.
+            // The engine may have completed before the final content delta reached the client;
+            // settle from the same counts as a disconnect during the terminal sends.
             drop(grpc_stream);
             if tx.is_closed() {
                 stream.settle_and_record(reservation, true).await;
@@ -933,11 +760,6 @@ impl StreamingProcessor {
         // The stream's verdict, before the engine side is released.
         let client_left = grpc_stream.client_left();
         stream.release_engine(grpc_stream, metrics_labels::ENDPOINT_CHAT);
-        // Nothing reaches a client that left, so its read ends with `Ok`
-        // here; a sender closed between the read and the sends fails them.
-        // Either way the reservation is settled with the stream's actual
-        // usage first, and a failed terminal send records no completion
-        // metric (the caller records the failure).
         let terminal = if client_left {
             Ok(())
         } else {
@@ -948,7 +770,6 @@ impl StreamingProcessor {
                     .send_finish_chunks(final_usage.as_ref(), usage.as_ref())
                     .await?;
                 stream.write_usage_chunk(final_usage.as_ref());
-                // The closing chunks leave here, as one frame.
                 StreamingProcessor::flush_chunks(stream.tx, &mut stream.sse_buffer)
                     .await
                     .map_err(utils::StreamFailure::from)
@@ -962,10 +783,7 @@ impl StreamingProcessor {
         terminal
     }
 
-    /// Process prefill/decode streaming chunks (prefill + decode) - PD mode
-    ///
-    /// The dispatch record and the spec are borrowed from the caller, as the
-    /// inner body borrows them: the stream's future holds each once.
+    /// Process prefill/decode streaming chunks (prefill + decode) - PD mode.
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_streaming_chunks(
         &self,
@@ -981,9 +799,8 @@ impl StreamingProcessor {
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
-        // Phase 1.5: Drain prefill stream. Streaming chat does not emit prompt
-        // logprobs, but the Prefill reservation must end with this phase, and
-        // the client's prompt-side usage is the prefill side's.
+        // The Prefill reservation must end with this phase, and the client's prompt-side usage is
+        // the prefill side's.
         let prefill_cached_tokens = drain_prefill(
             &mut prefill_stream,
             prefill_guards,
@@ -995,9 +812,6 @@ impl StreamingProcessor {
         .map_err(utils::StreamFailure::prefill)?;
         let decode_stream = decode_stream.decode_side(prefill_cached_tokens);
 
-        // Phase 2-5: Process decode stream (same as single mode). Pass pd_timing
-        // so the first decode token yields honest PD TTFT.
-        // Note: decode_stream will be marked completed inside process_streaming_chunks
         let result = self
             .process_streaming_chunks_inner(
                 pd_timing.prefill_start,
@@ -1013,10 +827,8 @@ impl StreamingProcessor {
             )
             .await;
 
-        // The prefill stream is marked completed after the decode's read ended
-        // well: a decode that failed leaves both streams to abort on drop; a
-        // client that left ends the read with `Ok` too, its decode stream
-        // aborting the request on drop, the prefill's own request complete.
+        // The prefill stream is marked completed only after the decode's read ended well; a decode
+        // that failed leaves both streams to abort on drop.
         if result.is_ok() {
             prefill_stream.mark_completed();
         }
@@ -1024,13 +836,7 @@ impl StreamingProcessor {
         result
     }
 
-    /// Process streaming generate response and return SSE response
-    ///
-    /// Simpler than chat - no tool/reasoning parsing, just text accumulation
-    ///
-    /// The `load_guards` (and the reservation's safety net) ride in the
-    /// response body, released when it is dropped: at the stream's end or
-    /// the client's disconnect.
+    /// Process streaming generate response and return SSE response.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -1048,17 +854,10 @@ impl StreamingProcessor {
     ) -> Response {
         let source = source.with_backend(self.backend_type);
         let guards = body_guards(load_guards, reservation.as_ref());
-        // The request's wait ahead of the dispatch the stream's clocks start
-        // at, read here: the reading runs outside the request's scope (see
-        // `context::dispatch_wait`).
         let dispatch_wait = context::dispatch_wait(generation_start(&execution_result));
-        // The body's channel (see `driven_channel`).
         let (tx, rx) = driven_channel();
-        // Read for this client: the moment the response body is dropped, the
-        // request is aborted on the engine (see `ProtoStream::until_client_gone`).
         let execution_result = execution_result.until_client_gone(&tx, &dispatch.request_id);
 
-        // Build context once, for the reading
         let ctx = GenerateStreamContext {
             request_id: dispatch.request_id.clone(),
             weight_version: dispatch
@@ -1070,10 +869,9 @@ impl StreamingProcessor {
             model: dispatch.model.clone(),
             expected_choices: generate_request.expected_choices,
             dispatch_wait,
+            selection: dispatch.selection,
         };
 
-        // The reading of the engine's answer, by execution mode; the response
-        // body drives it (see `DrivenBody`).
         let reading: Reading = match execution_result {
             context::ExecutionResult::Single {
                 stream,
@@ -1081,9 +879,6 @@ impl StreamingProcessor {
             } => {
                 let tokenizer = tokenizer.clone();
                 Box::pin(async move {
-                    // The request's reading, isolated: a panic in it ends
-                    // this response with an error event and `[DONE]`, not
-                    // the task polling the body (see `utils::isolation`).
                     let result = isolated(Self::process_generate_streaming_at(
                         dispatch_start,
                         tokenizer,
@@ -1110,7 +905,6 @@ impl StreamingProcessor {
                 pd_timing,
                 prefill_input_logprobs,
             } => {
-                // For PD mode, need to handle prefill stream for input_logprobs
                 let tokenizer = tokenizer.clone();
                 Box::pin(async move {
                     let result = isolated(Self::process_generate_prefill_decode_streaming(
@@ -1145,7 +939,6 @@ impl StreamingProcessor {
                 let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
                 ReadingEnd::Failed
             }),
-            // Batch results exist only on the completions pipeline.
             context::ExecutionResult::Batch { .. } => Box::pin(async move {
                 utils::send_error_sse(
                     &tx,
@@ -1158,11 +951,9 @@ impl StreamingProcessor {
             }),
         };
 
-        // Return SSE response
         build_sse_response_driven(reading, rx, guards)
     }
 
-    /// Process streaming chunks for generate endpoint (no tool/reasoning parsing)
     /// TODO: add streaming logprob support
     #[cfg(any(test, feature = "test-util"))]
     async fn process_generate_streaming(
@@ -1187,31 +978,13 @@ impl StreamingProcessor {
         let start_time = Instant::now();
         let mut first_token_time: Option<Instant> = None;
 
-        // Track state per index for n>1 case
         let mut choices: HashMap<u32, GenerateChoice> = HashMap::new();
         let mut usage = GenerateStreamUsage::default();
-        // The frame being written: the events ready at one poll share it
-        // (the packed read, as the chat, completion and Messages loops). It
-        // starts with the chat stream's room, which a stream whose frames
-        // stay small (an engine pacing its tokens, one event per frame; an
-        // answer of a few tokens) keeps. Every generate event carries the
-        // text so far, so a long answer's frames reach the flush bound: once
-        // a full frame has left (`flush_generate_frame`), the first write
-        // after it takes the room for two frames, or for a frame that left
-        // larger than that room, its length plus one more bound (`write_generate_event`,
-        // `FRAME_ROOM`): a burst writes at once, with the frame in flight,
-        // into a fresh room, one allocation per frame and not one per event;
-        // a paced engine writes 20 ms later, the frame dropped, into the
-        // same allocation taken back in place.
         let mut sse_buffer = BytesMut::with_capacity(4096);
         let mut room_owed = 0;
         let mut first_token_out = false;
 
         loop {
-            // The packed read (`StreamingProcessor::next_packed`): the events
-            // ready at one poll share a frame; the first token's frame leaves
-            // alone, before the engine is polled again, and this stream's
-            // first frame is the first token's.
             let next = Self::next_packed(
                 &mut stream,
                 tx,
@@ -1227,18 +1000,14 @@ impl StreamingProcessor {
             let gen_response = match response {
                 Ok(response) => response,
                 Err(e) => {
-                    // What was produced before the failure still goes out.
                     Self::flush_chunks(tx, &mut sse_buffer).await?;
                     return Err(utils::StreamFailure::upstream(e, usage.completion_total()));
                 }
             };
 
-            // The message's processing; a failure inside it returns after the
-            // chunks written ahead of it have left, as an upstream failure does.
             let read: Result<(), String> = async {
                 match gen_response.into_response() {
                     ProtoResponseVariant::Chunk(chunk) => {
-                        // Track TTFT immediately on first chunk received from backend
                         if first_token_time.is_none() {
                             first_token_time = Some(Instant::now());
                         }
@@ -1247,8 +1016,6 @@ impl StreamingProcessor {
 
                         let current_completion_tokens = usage.record_chunk(&chunk);
 
-                        // Decode through the choice's sequence so a character can
-                        // span engine chunks, as it can on the chat path.
                         let weight_version = effective_weight_version(
                             chunk.weight_version(),
                             Some(ctx.weight_version.as_str()),
@@ -1264,7 +1031,6 @@ impl StreamingProcessor {
                         choice.append_tokens(chunk.token_ids())?;
                         choice.record_chunk(&chunk, current_completion_tokens, weight_version);
 
-                        // The streaming response chunk (the engine's own format)
                         let chunk_response = GenerateEvent {
                             text: &choice.text,
                             output_ids: chunk.token_ids(),
@@ -1308,7 +1074,6 @@ impl StreamingProcessor {
                         choice.finish()?;
                         let e2e_latency = start_time.elapsed().as_secs_f64();
 
-                        // Send final chunk with finish_reason
                         let output_ids = complete.output_ids();
                         let finish_response = GenerateEvent {
                             text: &choice.text,
@@ -1344,8 +1109,6 @@ impl StreamingProcessor {
                         Self::flush_generate_frame(tx, &mut sse_buffer, &mut room_owed)
                             .await
                             .map_err(|()| "Failed to send finish chunk".to_string())?;
-
-                        // Continue to process all completions if n>1
                     }
                     ProtoResponseVariant::None => {}
                 }
@@ -1382,8 +1145,6 @@ impl StreamingProcessor {
                     .map_err(|()| "Failed to send chunk".to_string())?;
             }
         }
-        // The frame being written leaves at the read's end; a client that
-        // left gets nothing more (as on the chat path).
         if !stream.client_left() {
             Self::flush_chunks(tx, &mut sse_buffer).await?;
         }
@@ -1391,12 +1152,10 @@ impl StreamingProcessor {
         // Mark stream as completed successfully to prevent abort on drop
         stream.mark_completed();
 
-        // Record streaming metrics
         let counts = usage.counts();
         usage.settle(reservation, ctx.expected_choices).await;
-        // The read ended with the client's leaving, not with the engine's end:
-        // no terminal router metric for it, as the HTTP router has none for a
-        // disconnect (neither a completed request nor a failure).
+        // A read ended by the client's leaving records no terminal router metric, as the HTTP
+        // router has none for a disconnect.
         if stream.client_left() {
             return Ok(());
         }
@@ -1405,7 +1164,6 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    /// Process prefill/decode streaming for generate endpoint (PD mode with logprobs support)
     #[expect(
         clippy::too_many_arguments,
         reason = "streaming PD generate keeps phase streams, metadata, guards and reservation separate"
@@ -1421,9 +1179,8 @@ impl StreamingProcessor {
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
-        // Drain prefill stream. Collect input_logprobs only when requested.
-        // Sequential PD drained the stream in the execution stage, so its
-        // logprobs arrive via `prefill_input_logprobs` instead.
+        // Sequential PD drained the prefill stream in the execution stage, so its logprobs arrive
+        // via `prefill_input_logprobs` instead.
         let mut input_token_logprobs = if ctx.return_logprob {
             prefill_input_logprobs
                 .as_ref()
@@ -1447,12 +1204,8 @@ impl StreamingProcessor {
         )
         .await
         .map_err(utils::StreamFailure::prefill)?;
-        // The client's prompt-side usage is the prefill side's.
         let decode_stream = decode_stream.decode_side(prefill_cached_tokens);
 
-        // Process decode stream with input_logprobs prepended. Pass pd_timing so
-        // the first decode token yields honest PD TTFT.
-        // Note: decode_stream will be marked completed inside the function
         let result = Self::process_generate_streaming_with_input_logprobs(
             tokenizer,
             decode_stream,
@@ -1464,10 +1217,8 @@ impl StreamingProcessor {
         )
         .await;
 
-        // The prefill stream is marked completed after the decode's read ended
-        // well: a decode that failed leaves both streams to abort on drop; a
-        // client that left ends the read with `Ok` too, its decode stream
-        // aborting the request on drop, the prefill's own request complete.
+        // The prefill stream is marked completed only after the decode's read ended well; a decode
+        // that failed leaves both streams to abort on drop.
         if result.is_ok() {
             prefill_stream.mark_completed();
         }
@@ -1475,7 +1226,6 @@ impl StreamingProcessor {
         result
     }
 
-    /// Process generate streaming with optional input_logprobs
     async fn process_generate_streaming_with_input_logprobs(
         tokenizer: Arc<dyn Tokenizer>,
         mut stream: ProtoStream,
@@ -1494,36 +1244,16 @@ impl StreamingProcessor {
             .map_or(start_time, |timing| timing.prefill_start);
         let mut first_token_time: Option<Instant> = None;
 
-        // Track state per index for n>1 case
         let mut choices: HashMap<u32, GenerateChoice> = HashMap::new();
-        // The prompt's rows as the JSON text every event carries, written
-        // once; the rows themselves are read no more.
         let input_logprobs_text = prompt_logprobs_text(input_token_logprobs.as_deref());
         drop(input_token_logprobs);
         let mut accumulated_output_logprobs: HashMap<u32, LogprobRowsText> = HashMap::new();
         let mut usage = GenerateStreamUsage::default();
-        // The frame being written: the events ready at one poll share it
-        // (the packed read, as the chat, completion and Messages loops). It
-        // starts with the chat stream's room, which a stream whose frames
-        // stay small (an engine pacing its tokens, one event per frame; an
-        // answer of a few tokens) keeps. Every generate event carries the
-        // text so far, so a long answer's frames reach the flush bound: once
-        // a full frame has left (`flush_generate_frame`), the first write
-        // after it takes the room for two frames, or for a frame that left
-        // larger than that room, its length plus one more bound (`write_generate_event`,
-        // `FRAME_ROOM`): a burst writes at once, with the frame in flight,
-        // into a fresh room, one allocation per frame and not one per event;
-        // a paced engine writes 20 ms later, the frame dropped, into the
-        // same allocation taken back in place.
         let mut sse_buffer = BytesMut::with_capacity(4096);
         let mut room_owed = 0;
         let mut first_token_out = false;
 
         loop {
-            // The packed read (`StreamingProcessor::next_packed`): the events
-            // ready at one poll share a frame; the first token's frame leaves
-            // alone, before the engine is polled again, and this stream's
-            // first frame is the first token's.
             let next = Self::next_packed(
                 &mut stream,
                 tx,
@@ -1539,18 +1269,14 @@ impl StreamingProcessor {
             let gen_response = match response {
                 Ok(response) => response,
                 Err(e) => {
-                    // What was produced before the failure still goes out.
                     Self::flush_chunks(tx, &mut sse_buffer).await?;
                     return Err(utils::StreamFailure::upstream(e, usage.completion_total()));
                 }
             };
 
-            // The message's processing; a failure inside it returns after the
-            // chunks written ahead of it have left, as an upstream failure does.
             let read: Result<(), String> = async {
                 match gen_response.into_response() {
                     ProtoResponseVariant::Chunk(chunk) => {
-                        // Track TTFT immediately on first chunk received from backend
                         if first_token_time.is_none() {
                             first_token_time = Some(Instant::now());
                             if let Some(timing) = &pd_timing {
@@ -1562,8 +1288,6 @@ impl StreamingProcessor {
 
                         let current_completion_tokens = usage.record_chunk(&chunk);
 
-                        // Decode through the choice's sequence so a character can
-                        // span engine chunks (see `process_generate_streaming`).
                         let weight_version = effective_weight_version(
                             chunk.weight_version(),
                             Some(ctx.weight_version.as_str()),
@@ -1579,22 +1303,17 @@ impl StreamingProcessor {
                         choice.append_tokens(chunk.token_ids())?;
                         choice.record_chunk(&chunk, current_completion_tokens, weight_version);
 
-                        // Handle output logprobs by the stream's chunk semantics:
-                        // cumulative chunks replace, delta chunks accumulate.
                         if let Some(output_logprobs) = chunk.output_logprobs() {
                             let rows = accumulated_output_logprobs.entry(index).or_default();
                             if chunk.chunk_semantics().is_delta() {
-                                // Delta - extend existing logprobs
                                 rows.extend(&utils::convert_generate_output_logprobs(
                                     output_logprobs,
                                 ));
                             } else {
-                                // Cumulative - replace
                                 rows.replace(output_logprobs);
                             }
                         }
 
-                        // The streaming response chunk with the accumulated logprobs
                         let current_output_logprobs = accumulated_output_logprobs
                             .get(&index)
                             .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
@@ -1648,13 +1367,11 @@ impl StreamingProcessor {
                             .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
                         let e2e_latency = start_time.elapsed().as_secs_f64();
 
-                        // Parse finish_reason
                         let finish_reason = utils::parse_finish_reason(
                             complete.finish_reason(),
                             complete.completion_tokens(),
                         );
 
-                        // Send final chunk with finish_reason
                         let output_ids = complete.output_ids();
                         let finish_response = GenerateEvent {
                             text: &choice.text,
@@ -1690,8 +1407,6 @@ impl StreamingProcessor {
                         Self::flush_generate_frame(tx, &mut sse_buffer, &mut room_owed)
                             .await
                             .map_err(|()| "Failed to send finish chunk".to_string())?;
-
-                        // Continue to process all completions if n>1
                     }
                     ProtoResponseVariant::None => {}
                 }
@@ -1703,8 +1418,6 @@ impl StreamingProcessor {
                 return Err(failure.into());
             }
         }
-        // A clean transport end has no Complete frame to carry text the
-        // decoder still holds. Send that text as one last cumulative chunk.
         if !stream.client_left() {
             for (&index, choice) in &mut choices {
                 let current_output_logprobs = accumulated_output_logprobs
@@ -1734,21 +1447,14 @@ impl StreamingProcessor {
                     .map_err(|()| "Failed to send chunk".to_string())?;
             }
         }
-        // The frame being written leaves at the read's end; a client that
-        // left gets nothing more (as on the chat path).
         if !stream.client_left() {
             Self::flush_chunks(tx, &mut sse_buffer).await?;
         }
 
-        // Mark stream as completed successfully to prevent abort on drop
         stream.mark_completed();
 
-        // Record streaming metrics
         let counts = usage.counts();
         usage.settle(reservation, ctx.expected_choices).await;
-        // The read ended with the client's leaving, not with the engine's end:
-        // no terminal router metric for it, as the HTTP router has none for a
-        // disconnect (neither a completed request nor a failure).
         if stream.client_left() {
             return Ok(());
         }
@@ -1757,16 +1463,6 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    // ========================================================================
-    // Helper Methods
-    // ========================================================================
-
-    /// The token and latency records of a generate stream at its end, from
-    /// the tally's `counts`: the prompt and its cache hit once per request
-    /// (the tally's, shared by every index), the completion tokens of every
-    /// index. `stream_base` is the stream's one anchor, the RPC dispatch its
-    /// caller handed in (the prefill dispatch for PD): headers may arrive
-    /// with the first chunk, so TTFT and the generation duration run from it.
     fn record_generate_metrics(
         stream_base: Instant,
         first_token_time: Option<Instant>,
@@ -1785,15 +1481,12 @@ impl StreamingProcessor {
             input_tokens: Some(u64::from(counts.prompt)),
             cached_tokens: Some(u64::from(counts.cached)),
             output_tokens: u64::from(counts.completion),
+            selection: ctx.selection,
         });
     }
 
-    /// Process a chunk of tokens through the stop decoder
-    ///
-    /// Decode errors are propagated instead of being treated as `Held`:
-    /// swallowing them would drop the affected text while any configured
-    /// stop sequence silently stops matching, letting the stream run on
-    /// with missing output.
+    /// Decode errors are propagated, not treated as `Held`: swallowing them drops text while stop
+    /// sequences silently stop matching.
     fn process_chunk_tokens(
         stop_decoder: &mut StopSequenceDecoder,
         token_ids: &[u32],
@@ -1811,12 +1504,6 @@ impl StreamingProcessor {
         Ok((chunk_text, false))
     }
 
-    /// Write one chat chunk carrying `choice` into `buffer`. The buffer goes
-    /// to the channel as one frame, without a copy, by [`Self::flush_chunks`]
-    /// once the engine has nothing more ready (the chat loop's
-    /// `read_engine`: the messages ready at one poll share a frame, after the
-    /// first token's) and after the chunks that close the stream, or here
-    /// once it holds [`CHUNK_FLUSH_BYTES`].
     async fn push_chunk<C: Serialize>(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -1829,8 +1516,6 @@ impl StreamingProcessor {
         Self::flush_when_full(tx, buffer).await
     }
 
-    /// Hand the buffered chunks to the channel as one frame once they hold
-    /// [`CHUNK_FLUSH_BYTES`], so one frame stays a bounded burst.
     async fn flush_when_full(tx: &SseSender, buffer: &mut BytesMut) -> Result<(), ()> {
         if buffer.len() >= CHUNK_FLUSH_BYTES {
             tx.send(Ok(buffer.split().freeze())).await.map_err(|_| ())?;
@@ -1838,16 +1523,8 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    /// The generate loops' [`Self::flush_when_full`]: a full frame that
-    /// leaves here holds the buffer's allocation until the connection has
-    /// written it, so the room for the next frame is not taken now but owed
-    /// (`room_owed`, in bytes) to the first write after it, see
-    /// [`Self::write_generate_event`]. The room owed is [`FRAME_ROOM`], or, for
-    /// a frame that left larger than that room (one event, the text so far),
-    /// its length plus one more bound: the next event is about as large, so it
-    /// still fits in one allocation. A frame leaves at the flush bound, so its
-    /// length plus a bound is never under the room: frames up to the room keep
-    /// the room's exact size.
+    /// A full frame that leaves holds the buffer's allocation until written, so the room for the
+    /// next frame is owed to the first write after it, not taken now.
     async fn flush_generate_frame(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -1855,9 +1532,6 @@ impl StreamingProcessor {
     ) -> Result<(), ()> {
         if buffer.len() >= CHUNK_FLUSH_BYTES {
             let frame = buffer.split().freeze();
-            // A frame past the room is one event (the text so far) and the next
-            // one is about as large: it gets its own length plus a bound. Any
-            // other frame left at the flush bound and keeps the room as it is.
             *room_owed = if frame.len() > FRAME_ROOM {
                 frame.len() + CHUNK_FLUSH_BYTES
             } else {
@@ -1868,18 +1542,6 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    /// Write one generate event (`what`: its chunk or its finish) into
-    /// `buffer` as its `data:` frame, straight into the frame being written:
-    /// the bytes the shared SSE encoder makes, without the event-sized copy
-    /// it hands back and without escaping the text so far again
-    /// ([`GenerateEvent::write_into`]). A failed serialization
-    /// leaves the buffer at the event's start, so the events ahead of it still
-    /// leave whole. The frame leaves by [`Self::flush_generate_frame`] once it
-    /// holds [`CHUNK_FLUSH_BYTES`], or by [`Self::flush_chunks`] at the read's
-    /// end. The first write after a full frame left takes the room owed for
-    /// the next frame (`room_owed`, see [`Self::flush_generate_frame`]): in
-    /// place when the connection has dropped the sent frame by now (a paced
-    /// engine), a fresh room while the frame is still in flight (a burst).
     fn write_generate_event(
         buffer: &mut BytesMut,
         room_owed: &mut usize,
@@ -1900,8 +1562,6 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    /// Finish one choice at clean EOF and write the cumulative chunk only
-    /// when the decoder releases text.
     fn write_finished_generate_choice(
         buffer: &mut BytesMut,
         room_owed: &mut usize,
@@ -2014,7 +1674,6 @@ impl StreamingProcessor {
         buffer.len() >= CHUNK_FLUSH_BYTES
     }
 
-    /// Hand the buffered chunks, if any, to the channel as one frame.
     async fn flush_chunks(tx: &SseSender, buffer: &mut BytesMut) -> Result<(), String> {
         if buffer.is_empty() {
             return Ok(());
@@ -2024,35 +1683,8 @@ impl StreamingProcessor {
             .map_err(|_| "Failed to send chunks".to_string())
     }
 
-    /// The engine's next message as the packed loops read it (the
-    /// completion and Messages streams; the chat loop keeps its own copy of
-    /// the block, by measurement). The engine is polled once in place before
-    /// the events written into `buffer` leave: a message it has ready joins
-    /// the frame being written, so the messages ready at one poll leave as
-    /// one frame; when it has none ready, the frame leaves before the reader
-    /// parks, so no text waits for the engine. The frame carrying the first
-    /// token leaves before the engine is polled again, whatever is ready
-    /// behind it: the client's first token waits for nothing. The one poll
-    /// registers the reader's wake where the message will come from; when
-    /// the engine has nothing ready the frame leaves from inside that poll
-    /// ([`Self::flush_in_poll`]) and the reader parks on its wake, so a
-    /// stream whose engine paces its tokens costs one poll per message, as
-    /// the plain read did; `next` resumes the read only after a flush that
-    /// had to wait for the channel. `first_token_out` turns true once that
-    /// frame has left (`first_token_seen`: the stream has produced its first
-    /// token); the yields there hand the frame to the connection through the
-    /// body driving this reading (see `DrivenBody`): one lets the body hand
-    /// the frame out, a second lets the body answer the connection's next
-    /// pull with pending, so the connection writes the frame before the
-    /// reading runs on. The body yields once after its own first frame:
-    /// where the first token's frame is that frame
-    /// (`first_frame_is_first_token`: the completion stream, as the chat
-    /// stream) one yield here makes the two; where it is not (the Messages
-    /// stream, whose first frame is `message_start`) this read yields
-    /// twice. One yield short, the connection pulls the reading's next
-    /// frame first, and under a burst of engine messages that frame comes
-    /// only when the burst has been read: the first token would reach the
-    /// client behind the burst. A failed flush is the channel's end.
+    /// The first token's frame leaves before the engine is polled again; one yield short, the
+    /// connection pulls the next frame first and the first token reaches the client behind a burst.
     async fn next_packed(
         grpc_stream: &mut ProtoStream,
         tx: &SseSender,
@@ -2098,14 +1730,6 @@ impl StreamingProcessor {
         Ok(next.await)
     }
 
-    /// The room of a burst's frame, taken in one step by the chat loop and
-    /// the Messages loop (`ChatStream::read_engine`,
-    /// `MessagesStream::read_engine`): a message ready with
-    /// [`CHAT_BURST_MARK`] unsent is a burst's and its frame is on the way to
-    /// the flush bound, so the buffer takes [`CHAT_BURST_ROOM`] at once;
-    /// doubled up from the stream's first block, the frame was copied at
-    /// every step. A paced engine's frame has left before its next message:
-    /// it stays under the mark and the stream keeps its first block.
     #[inline]
     fn take_burst_room(buffer: &mut BytesMut) {
         let unsent = buffer.len();
@@ -2114,13 +1738,8 @@ impl StreamingProcessor {
         }
     }
 
-    /// The flush of the frame being written from inside the poll that found
-    /// the engine with nothing ready: the frame takes a free slot of the
-    /// channel without a wait, so the reader parks on that one poll's wake.
-    /// `None` once the frame has left, or when there was none to send; the
-    /// frame back when the channel has no free slot (the connection behind),
-    /// for the caller to send with a wait. A closed channel is the client's
-    /// end.
+    /// `None` once the frame has left or there was none; the frame back when the channel has no
+    /// free slot, for the caller to send with a wait; a closed channel is the client's end.
     fn flush_in_poll(tx: &SseSender, buffer: &mut BytesMut) -> Result<Option<Bytes>, String> {
         if buffer.is_empty() {
             return Ok(None);
@@ -2132,8 +1751,6 @@ impl StreamingProcessor {
         }
     }
 
-    /// The chunk that opens a choice: the assistant role with the public
-    /// API's first delta ([`opening_choice`]).
     async fn send_role_chunk(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -2149,11 +1766,6 @@ impl StreamingProcessor {
             .map_err(|()| "Failed to send first chunk".to_string())
     }
 
-    // =========================================================================
-    // Messages API streaming support
-    // =========================================================================
-
-    /// Map a `MessageStreamEvent` variant to its SSE event type string.
     fn message_event_type_name(event: &MessageStreamEvent) -> &'static str {
         match event {
             MessageStreamEvent::MessageStart { .. } => "message_start",
@@ -2167,22 +1779,6 @@ impl StreamingProcessor {
         }
     }
 
-    /// Format a `MessageStreamEvent` as Anthropic SSE onto the end of `buffer`.
-    ///
-    /// Appends `event: {type}\ndata: {json}\n\n` to `buffer`, which a sender
-    /// splits off to the channel without a copy, alone
-    /// ([`Self::send_messages_event`]) or with the events written before it
-    /// ([`Self::write_messages_event`]); the buffer keeps its room.
-    ///
-    /// The `content_block_delta` frames of the four string deltas, the frames a
-    /// stream sends per token, are written in one pass by
-    /// [`Self::format_string_delta_frame_into`]: their constant text (the
-    /// event's tag, the `index` and `delta` keys, the delta's tag and its one
-    /// key) goes in as literals and serde writes only the index and the delta's
-    /// string, so a frame costs the escape of its text, not the walk of two
-    /// tagged enums. The bytes are those of the serialized event, which
-    /// `tests::messages_delta_frames_write_the_bytes_of_the_serialized_event`
-    /// pins; every other event, `citations_delta` included, is serialized whole.
     #[inline]
     pub(crate) fn format_messages_sse_into(
         buffer: &mut BytesMut,
@@ -2215,8 +1811,6 @@ impl StreamingProcessor {
         if let Some((index, delta_head, text)) = string_delta {
             return Self::format_string_delta_frame_into(buffer, *index, delta_head, text);
         }
-        // One reserve per whole-event frame, ahead of its writes (a string
-        // delta's reserve is its writer's own).
         buffer.reserve(MESSAGES_EVENT_ROOM);
         let event_type = Self::message_event_type_name(event);
         buffer.extend_from_slice(b"event: ");
@@ -2227,19 +1821,12 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    /// The constant text between a `content_block_delta` frame's index and a `text_delta`'s text.
     const TEXT_DELTA_HEAD: &[u8] = b",\"delta\":{\"type\":\"text_delta\",\"text\":";
 
     fn serialize_failed(e: serde_json::Error) -> String {
         format!("Failed to serialize messages event: {e}")
     }
 
-    /// The `content_block_delta` frame of one string delta, written in one pass onto the end of
-    /// `buffer`: the constant text as literals (`delta_head` is the delta's type and key, the
-    /// `text_delta` one [`Self::TEXT_DELTA_HEAD`]) and serde for the index and the text, so the
-    /// frame costs the escape of its text. The bytes are those of the serialized event, which
-    /// `tests::messages_delta_frames_write_the_bytes_of_the_serialized_event` pins; the lane's
-    /// end-to-end bytes are the `messages_symphony_text` scenario of `tests::messages_bytes`.
     #[inline]
     fn format_string_delta_frame_into(
         buffer: &mut BytesMut,
@@ -2247,8 +1834,6 @@ impl StreamingProcessor {
         delta_head: &'static [u8],
         text: &str,
     ) -> Result<(), String> {
-        // One reserve per frame, ahead of its writes: the constant text and the
-        // delta's string (an escape grows the frame in place, as before).
         buffer.reserve(MESSAGES_DELTA_ROOM + text.len());
         buffer.extend_from_slice(
             b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":",
@@ -2260,13 +1845,6 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    /// Ends Symphony's reading of the message: `flushed`, the text the decoder released last,
-    /// then the engine's `finish`; the events go through the machine ([`Self::send_symphony_blocks`],
-    /// `thinking_text` as there) and the reasoning tokens they cost are added to `thinking_tokens`,
-    /// under `who` for the telemetry of the output's end. The stream's `delta` and `spare` buffer
-    /// are read as a step's are, so events that wait in `spare` (the prompt's, when the message
-    /// ends before any chunk) go out in their order; the machine writes into `blocks` as a step's
-    /// does, under the stream's object rule (`input`).
     #[expect(clippy::too_many_arguments)]
     async fn end_symphony_message(
         tx: &SseSender,
@@ -2296,17 +1874,6 @@ impl StreamingProcessor {
         stop
     }
 
-    /// Feeds Symphony's `events` to the content-block `machine` and writes the stream events it
-    /// gives, in order (the machine knows the request's `thinking.display`: under `omitted` it
-    /// keeps the thinking block, its start, its signature and its stop, and no text); the stop
-    /// reason when a `Finish` was among the events. The machine writes into the stream's `blocks`
-    /// buffer, emptied here before the step: one buffer serves every step, as `buffer` does.
-    /// The step that is one text delta into the open text block does not come here:
-    /// `MessagesStream::read_chunk` writes it from the borrowed text.
-    /// A `tool_use` block's `input_json_delta`s leave under the stream's object rule (`input`,
-    /// [`ToolInput`]): the machine hands a call's fragments over as written, as the fold hands the
-    /// buffered answer the whole value, and the gateway keeps the block an object on both,
-    /// as `processor::object_inputs` does for the buffered answer.
     async fn send_symphony_blocks(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -2341,12 +1908,6 @@ impl StreamingProcessor {
         Ok(stop)
     }
 
-    /// Write a `MessageStreamEvent` into `buffer` and hand it to the SSE
-    /// channel as one frame at once: the written bytes are split off, no
-    /// copy, and the buffer keeps its room for the next event. The send-now
-    /// primitive of the error paths; the stream loops write through
-    /// [`Self::write_messages_event`] and flush, as the chat stream's
-    /// `push_chunk` buffers.
     async fn send_messages_event(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -2362,11 +1923,6 @@ impl StreamingProcessor {
             .map_err(|_| "Client disconnected".to_string())
     }
 
-    /// Write one Messages event into `buffer`. The buffer goes to the channel
-    /// as one frame, without a copy, by [`Self::flush_chunks`] once the
-    /// engine has nothing more ready (the Messages loop's `read_engine`: the
-    /// events ready at one poll share a frame, after the first token's), at
-    /// the stream's end, or here once it holds [`CHUNK_FLUSH_BYTES`].
     async fn write_messages_event(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -2374,9 +1930,8 @@ impl StreamingProcessor {
     ) -> Result<(), String> {
         let start = buffer.len();
         if let Err(error) = Self::format_messages_sse_into(buffer, event) {
-            // A frame whose serialization failed is not left half-written: the
-            // buffer goes back to the event's start, so the events ahead of it
-            // still leave whole with the next frame.
+            // The buffer goes back to the event's start, so the events ahead of it still leave
+            // whole with the next frame.
             buffer.truncate(start);
             return Err(error);
         }
@@ -2385,10 +1940,6 @@ impl StreamingProcessor {
             .map_err(|()| "Client disconnected".to_string())
     }
 
-    /// Write the `text_delta` event of `text` for the open block `index` into
-    /// `buffer`, from the borrowed text: the common delta of a Symphony Messages
-    /// stream (`MessagesStream::read_chunk`), the same bytes as the event's
-    /// frame; it leaves as [`Self::write_messages_event`]'s writes do.
     async fn write_text_delta(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -2407,7 +1958,7 @@ impl StreamingProcessor {
             .map_err(|()| "Client disconnected".to_string())
     }
 
-    /// Stream the Messages response through its content-block event machine.
+    /// Process streaming Messages API response and return SSE response.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -2426,8 +1977,6 @@ impl StreamingProcessor {
     ) -> Response {
         let source = source.with_backend(self.backend_type);
         let guards = body_guards(load_guards, reservation.as_ref());
-        // The stream's decoder takes the spec's stop sequences; nothing reads
-        // them from the spec after this.
         let stop_params = (
             messages_request.stop_sequences.take(),
             None::<Vec<u32>>, // No stop_token_ids in Messages API
@@ -2436,18 +1985,10 @@ impl StreamingProcessor {
             false, // ignore_eos — not available in Messages API
         );
 
-        // The request's wait ahead of the dispatch the stream's clocks start
-        // at, read here: the reading runs outside the request's scope (see
-        // `context::dispatch_wait`).
         let dispatch_wait = context::dispatch_wait(generation_start(&execution_result));
-        // The body's channel (see `driven_channel`).
         let (tx, rx) = driven_channel();
-        // Read for this client: the moment the response body is dropped, the
-        // request is aborted on the engine (see `ProtoStream::until_client_gone`).
         let execution_result = execution_result.until_client_gone(&tx, &dispatch.request_id);
 
-        // The reading of the engine's answer, by execution mode; the response
-        // body drives it (see `DrivenBody`).
         let reading: Reading = match execution_result {
             context::ExecutionResult::Single {
                 stream,
@@ -2456,13 +1997,8 @@ impl StreamingProcessor {
                 let processor = self.clone();
                 let tokenizer_clone = tokenizer.clone();
                 let table = Some(messages_request.symphony.table());
-                // The request's span, for the line a failure writes: the
-                // reading runs outside it.
                 let span = Span::current();
                 Box::pin(async move {
-                    // The request's reading, isolated: a panic in it ends
-                    // this message with an error event, not the task polling
-                    // the body (see `utils::isolation`).
                     let result = isolated(processor.process_messages_streaming_chunks_inner(
                         dispatch_start,
                         dispatch_wait,
@@ -2523,9 +2059,6 @@ impl StreamingProcessor {
                         .unwrap_or_else(|panicked| Err(panicked.read_by(table).into()));
 
                     if let Err(failure) = &result {
-                        // A decode side the engine failed without a reason is read against
-                        // the pair's bootstrap port first, as the chat event is (see
-                        // `StreamSource::explain`), so the event names a dead rendezvous.
                         let explained = source.explain(failure).await;
                         let failure = explained.as_ref().unwrap_or(failure);
                         span.in_scope(|| source.account(failure));
@@ -2552,7 +2085,6 @@ impl StreamingProcessor {
                 let _ = Self::send_messages_event(&tx, &mut buf, &error_event).await;
                 ReadingEnd::Failed
             }),
-            // Batch results exist only on the completions pipeline.
             context::ExecutionResult::Batch { .. } => Box::pin(async move {
                 let error_event = MessageStreamEvent::Error {
                     error: messages::ErrorResponse::new(
@@ -2570,10 +2102,6 @@ impl StreamingProcessor {
     }
 
     /// Process Messages API streaming chunks from a single stream.
-    ///
-    /// Implements the Anthropic streaming protocol with content block
-    /// state tracking. Always n=1 (no per-index HashMap). The phases are
-    /// the methods of [`MessagesStream`], run in order.
     #[cfg(any(test, feature = "test-util"))]
     #[expect(clippy::too_many_arguments)]
     pub async fn process_messages_streaming_chunks(
@@ -2601,12 +2129,6 @@ impl StreamingProcessor {
         .await
     }
 
-    /// Inner implementation shared by single-mode and PD prefill/decode
-    /// Messages streaming. `pd_timing` is `Some` only in PD mode and yields
-    /// honest PD TTFT (prefill start to first decode token). `dispatch_wait`
-    /// is the request's wait ahead of the dispatch at `start_time`, read by
-    /// the entry point inside the request's scope (see
-    /// [`context::dispatch_wait`]).
     #[expect(clippy::too_many_arguments)]
     async fn process_messages_streaming_chunks_inner(
         &self,
@@ -2634,25 +2156,17 @@ impl StreamingProcessor {
         )?;
         stream.send_message_start().await?;
         if let Err(failure) = stream.read_engine(&mut grpc_stream).await {
-            // The engine may have completed before the final content delta
-            // or block close reached the client. Settle from the same counts
-            // as a disconnect during the terminal sends.
             drop(grpc_stream);
             if tx.is_closed() {
                 stream.settle_and_record(reservation, true).await;
             }
             return Err(failure);
         }
-        // The stream's verdict, before the engine side is released.
         let client_left = grpc_stream.client_left();
         stream.release_engine(grpc_stream);
-        // As for chat: nothing for a client that left, the settlement with
-        // the actual usage before a failed send is returned.
         let terminal = if client_left {
             Ok(())
         } else {
-            // The tail's events leave whole, ahead of a tail failure's event
-            // as ahead of the stop: the flush runs either way.
             let tail = async {
                 stream.send_message_delta().await?;
                 stream.send_message_stop().await
@@ -2671,14 +2185,6 @@ impl StreamingProcessor {
     }
 
     /// Process prefill/decode streaming chunks for Messages API (PD mode).
-    ///
-    /// Consumes prefill stream then delegates to
-    /// [`Self::process_messages_streaming_chunks_inner`] with the decode
-    /// stream and `pd_timing`, so the first decode token yields honest PD
-    /// TTFT.
-    ///
-    /// The dispatch record and the spec are borrowed from the caller, as the
-    /// inner body borrows them: the stream's future holds each once.
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_messages_streaming_chunks(
         &self,
@@ -2694,8 +2200,6 @@ impl StreamingProcessor {
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
-        // Consume prefill stream (Messages API does not expose prompt logprobs);
-        // the client's prompt-side usage is the prefill side's.
         let prefill_cached_tokens = drain_prefill(
             &mut prefill_stream,
             prefill_guards,
@@ -2729,17 +2233,7 @@ impl StreamingProcessor {
         result
     }
 
-    // =========================================================================
-    // Completions API streaming support
-    // =========================================================================
-
     /// Entry point for `/v1/completions` streaming.
-    ///
-    /// Batched requests fan out into one stream unit per prompt; all units
-    /// write typed SSE events (with prompt-major index offsets) into one
-    /// channel, and the coordinator emits the single aggregated usage chunk,
-    /// metrics record, and `[DONE]`. The `load_guards` (and the reservation's
-    /// safety net) ride in the response body, released when it is dropped.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -2757,14 +2251,8 @@ impl StreamingProcessor {
     ) -> Response {
         let source = source.with_backend(self.backend_type);
         let guards = body_guards(load_guards, reservation.as_ref());
-        // The request's wait ahead of the dispatch the stream's clocks start
-        // at, read here: the reading runs outside the request's scope (see
-        // `context::dispatch_wait`).
         let dispatch_wait = context::dispatch_wait(generation_start(&execution_result));
-        // The body's channel (see `driven_channel`).
         let (tx, rx) = driven_channel();
-        // Read for this client: the moment the response body is dropped, the
-        // request is aborted on the engine (see `ProtoStream::until_client_gone`).
         let execution_result = execution_result.until_client_gone(&tx, &dispatch.request_id);
 
         let units = match Self::completion_stream_units(execution_result) {
@@ -2780,11 +2268,7 @@ impl StreamingProcessor {
         };
 
         let processor = self;
-        // The reading of the units' answers; the response body drives it
-        // (see `DrivenBody`).
         let reading = async move {
-            // Headers may wait for the first chunk. Both clocks start at
-            // the earliest RPC dispatch (prefill dispatch for PD).
             let stream_base = units
                 .iter()
                 .map(CompletionStreamUnit::generation_start)
@@ -2794,15 +2278,8 @@ impl StreamingProcessor {
             let echo = completion_request.echo;
             let include_usage = completion_request.include_usage;
 
-            // Fail-fast: the first stream error cancels the remaining units
-            // (their streams abort on drop) and fails the whole request.
             let completion_request = &completion_request;
-            // The body's first frame, claimed by the first unit to send a
-            // frame of any kind (see `BodysFirstFrame`).
             let body_first_frame = AtomicBool::new(false);
-            // The units' reading, isolated: a panic in it ends this response
-            // with an error event and `[DONE]`, not the task polling the
-            // body (see `utils::isolation`).
             let outcomes = isolated(try_join_all(units.into_iter().enumerate().map(
                 |(prompt_index, unit)| {
                     let stop_params = (
@@ -2913,8 +2390,6 @@ impl StreamingProcessor {
                         };
                     }
 
-                    // The request's counts, read once: the settlement and the
-                    // usage chunk take the same reasoning count.
                     let counts = TokenCounts {
                         prompt: total_prompt,
                         completion: total_completion,
@@ -2932,12 +2407,8 @@ impl StreamingProcessor {
                         },
                     };
 
-                    // All units succeeded (fail-fast `try_join_all` above), so
-                    // this is the one settle point for every mode (Single/PD/Batch).
-                    // But a unit that never saw a `Complete` message has no
-                    // authoritative usage to contribute -- settling the
-                    // aggregate anyway would understate total_prompt/total_completion
-                    // and incorrectly refund part of the reservation.
+                    // A unit that never saw a `Complete` has no authoritative usage; settling the
+                    // aggregate would understate it and wrongly refund part of the reservation.
                     if let Some(handle) = &reservation {
                         if all_saw_complete {
                             handle.settle_success(counts.settlement()).await;
@@ -2946,8 +2417,6 @@ impl StreamingProcessor {
                         }
                     }
 
-                    // A clean EOF may preserve partial text without completing
-                    // every choice; its counters are not final request usage.
                     if include_usage && all_saw_complete {
                         let usage_chunk = CompletionStreamResponse {
                             id: dispatch.request_id.clone(),
@@ -2956,17 +2425,14 @@ impl StreamingProcessor {
                             choices: vec![],
                             model: dispatch.model.clone(),
                             system_fingerprint: dispatch.weight_version.clone(),
-                            // The usage object the non-streamed answer carries.
                             usage: Some(counts.usage()),
                         };
                         let mut sse_buffer = Vec::with_capacity(256);
                         Self::format_completion_sse_into(&mut sse_buffer, &usage_chunk);
                         let _ = tx.send(Ok(Bytes::from(sse_buffer))).await;
                     }
-                    // The units' streams are read for this client (the sender
-                    // the watch reads): a sender closed by now says the client
-                    // left and ended the read, which is no completed
-                    // generation and gets no terminal router metric.
+                    // A sender closed by now says the client left and ended the read, which gets no
+                    // terminal router metric.
                     if tx.is_closed() {
                         return ReadingEnd::Complete;
                     }
@@ -2982,6 +2448,7 @@ impl StreamingProcessor {
                         input_tokens: Some(total_prompt as u64),
                         cached_tokens: Some(u64::from(total_cached)),
                         output_tokens: total_completion as u64,
+                        selection: dispatch.selection,
                     });
                     ReadingEnd::Complete
                 }
@@ -2994,7 +2461,6 @@ impl StreamingProcessor {
         build_sse_response_driven(Box::pin(reading), rx, guards)
     }
 
-    /// Split an execution result into per-prompt stream units, in prompt order.
     fn completion_stream_units(
         execution_result: context::ExecutionResult,
     ) -> Result<Vec<CompletionStreamUnit>, &'static str> {
@@ -3049,14 +2515,6 @@ impl StreamingProcessor {
         }
     }
 
-    /// Process completion streaming chunks from a single stream.
-    ///
-    /// Decodes tokens through stop decoder, handles `echo` (first chunk) and
-    /// `suffix` (after final chunk), and emits `CompletionStreamResponse` SSE
-    /// events with `index_offset`-shifted choice indices. Supports n>1 via
-    /// per-index tracking. Returns per-stream totals for the coordinator's
-    /// usage chunk and metrics record. The phases are the methods of
-    /// [`CompletionStream`], run in order.
     #[expect(clippy::too_many_arguments)]
     async fn process_completion_streaming_chunks(
         &self,
@@ -3085,9 +2543,6 @@ impl StreamingProcessor {
         .await
     }
 
-    /// Inner implementation shared by single-mode and PD prefill/decode
-    /// completion units. `pd_timing` is `Some` only in PD mode and yields
-    /// honest PD TTFT (prefill start to first decode token).
     #[expect(clippy::too_many_arguments)]
     async fn process_completion_streaming_chunks_inner(
         &self,
@@ -3115,9 +2570,8 @@ impl StreamingProcessor {
             first_frame,
         );
         stream.read_engine(&mut grpc_stream).await?;
-        // The stream's verdict, before the engine side is released: a client
-        // that left gets no finish of its open choices (the held tail would go
-        // to a closed sender), as on the chat and Messages paths.
+        // A client that left gets no finish of its open choices: the held tail would go to a closed
+        // sender.
         let client_left = grpc_stream.client_left();
         stream.release_engine(grpc_stream);
         if !client_left {
@@ -3127,9 +2581,6 @@ impl StreamingProcessor {
         Ok(stream.outcome())
     }
 
-    /// PD prefill/decode variant: consume prefill stream, then delegate decode
-    /// stream to [`Self::process_completion_streaming_chunks_inner`] with
-    /// `pd_timing`, so the first decode token yields honest PD TTFT.
     #[expect(clippy::too_many_arguments)]
     async fn process_prefill_decode_completion_streaming_chunks(
         &self,
@@ -3146,7 +2597,6 @@ impl StreamingProcessor {
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
         first_frame: Option<&AtomicBool>,
     ) -> Result<CompletionStreamOutcome, utils::StreamFailure> {
-        // The client's prompt-side usage is the prefill side's.
         let prefill_cached_tokens = drain_prefill(
             &mut prefill_stream,
             prefill_guards,
@@ -3173,10 +2623,6 @@ impl StreamingProcessor {
             )
             .await;
 
-        // The prefill stream is marked completed after the decode's read ended
-        // well: a decode that failed leaves both streams to abort on drop; a
-        // client that left ends the read with `Ok` too, its decode stream
-        // aborting the request on drop, the prefill's own request complete.
         if result.is_ok() {
             prefill_stream.mark_completed();
         }
@@ -3184,7 +2630,6 @@ impl StreamingProcessor {
         result
     }
 
-    /// Format a `CompletionStreamResponse` into the SSE buffer.
     #[inline]
     fn format_completion_sse_into(buffer: &mut Vec<u8>, chunk: &CompletionStreamResponse) {
         buffer.clear();
@@ -3205,12 +2650,6 @@ impl StreamingProcessor {
         buffer.extend_from_slice(b"\n\n");
     }
 
-    /// Write one completion chunk carrying `choice` into `buffer`. The buffer
-    /// goes to the channel as one frame, without a copy, by
-    /// [`Self::flush_chunks`] once the engine has nothing more ready (the
-    /// completion loop's `read_engine`: the chunks ready at one poll share a
-    /// frame, after the first token's), at the unit's end, or here once it
-    /// holds [`CHUNK_FLUSH_BYTES`].
     async fn write_completion_chunk(
         tx: &SseSender,
         buffer: &mut BytesMut,
@@ -3223,38 +2662,15 @@ impl StreamingProcessor {
             .map_err(|()| "Channel closed".to_string())
     }
 
-    /// Skeleton usage for the `message_start` event, written before the
-    /// engine's first frame: the rendered prompt's whole token count as
-    /// `input_tokens`, where the public API writes the prompt's count, and
-    /// no output yet. The gateway cannot know the engine's prefix-cache hit
-    /// before that frame, so on a hit the final `message_delta` reports the
-    /// prompt outside the cache as `input_tokens` and the hit as
-    /// `cache_read_input_tokens` (their sum this count), where the public
-    /// API's skeleton already excludes the hit. Cache counters are integer
-    /// zeros, never null: the
-    /// Anthropic wire contract has always-present cache counters and clients
-    /// do arithmetic on them; the cache-creation breakdown, service tier and
-    /// inference geography are written on the skeleton too, as the public
-    /// API writes them. The engine's measured prompt and cache-read counts
-    /// come with the final `message_delta`
-    /// ([`Self::final_messages_delta_usage`]).
+    /// Cache counters are integer zeros, never null: the Anthropic wire contract has always-present
+    /// cache counters and clients do arithmetic on them.
     fn initial_messages_usage(prompt_tokens: u32) -> messages::Usage {
         messages::Usage::from_counts(prompt_tokens, 0)
     }
 
-    /// Usage for the final `message_delta` event. `authoritative_prompt` is
-    /// the engine's whole prompt count only when a `Complete` was seen; a
-    /// clean EOF without one must serialize `input_tokens: null` rather than
-    /// claim a zero-token prompt. `cached_tokens` is the engine's prefix-cache
-    /// hit on the prompt, read from the same frame and settled as such; the
-    /// Anthropic wire splits the two: `input_tokens` is the input outside the
-    /// cache and `cache_read_input_tokens` the hit, their sum the prompt.
-    /// `cache_creation_input_tokens` stays zero, as the gateway writes no
-    /// breakpoint-driven cache entries of its own. Cache counters follow the
-    /// same integer-not-null contract as [`Self::initial_messages_usage`];
-    /// `thinking_tokens` is reported when the turn ran with thinking, no higher
-    /// than `output_tokens`: a part of the output, even when a count of
-    /// reasoning ran past the engine's count of its output.
+    /// With neither a `Complete` nor a local stop's counts, `input_tokens` serializes as null
+    /// rather than claim a zero-token prompt; the Anthropic wire puts the cache hit in
+    /// `cache_read_input_tokens`.
     fn final_messages_delta_usage(
         output_tokens: u32,
         authoritative_prompt: Option<u32>,
@@ -3276,8 +2692,6 @@ impl StreamingProcessor {
     }
 }
 
-/// The failure of a choice's decoder: where Symphony reads the choice and its output is not over,
-/// the reader's failed output, counted as such. A reader that ended already has its outcome.
 fn decoding_failed(
     reader: Option<&mut Reader>,
     error: impl std::fmt::Display,
@@ -3288,43 +2702,24 @@ fn decoding_failed(
     }
 }
 
-/// What a chat stream keeps per choice (`n > 1` streams several): its
-/// counters, flags, decoder, parsers and reader, in one entry of the
-/// stream's vector indexed by the choice index, which the engines send
-/// dense from zero. Nothing is hashed per engine message, and a one-choice
-/// stream allocates one entry instead of a map per field.
+/// The engines send choice indices dense from zero.
 #[derive(Default)]
 struct ChoiceState {
-    /// The role chunk went out.
     opened: bool,
-    /// The finish reason once known: "stop" when the local stop decoder
-    /// fired (pinned first, later engine output for the choice is ignored),
-    /// else the engine's.
     finish_reason: Option<String>,
-    /// The matched stop recorded with the finish reason.
     matched_stop: Option<Value>,
-    /// The local stop decoder fired.
     stopped: bool,
-    /// The worker sent `Complete`. A local stop can close the choice sooner.
     completed: bool,
-    /// The engine streamed a chunk for the choice after its stop: it is
-    /// generating past the stop, which only a stop it cannot see does (an
-    /// engine that saw the stop ends the choice on that step and sends its
-    /// Complete next).
     tailed: bool,
-    /// The prompt count the choice's close reported: its `Complete`'s, or
-    /// the chunk's the gateway's own stop matched in. `Some` once closed.
+    /// Set only when the choice closes (its `Complete` or its local stop's chunk);
+    /// `closed_choices` counts it.
     prompt_tokens: Option<u32>,
     cached_tokens: u32,
     reasoning_tokens: u32,
-    /// Tokens the gateway's reasoning parser routed to reasoning, and tokens
-    /// of chunks that decoded to no text yet (counted with the chunk that
-    /// releases their text).
     parsed_reasoning_tokens: u32,
     spec_accepted: u32,
     spec_drafted: u32,
     has_tool_calls: bool,
-    /// The choice's stop decoder, made on its first chunk.
     stop_decoder: Option<StopSequenceDecoder>,
     logprobs: PendingLogprobs,
     chunk_ends: ChunkEnds,
@@ -3366,16 +2761,9 @@ fn tail_text(tail: SequenceDecoderOutput) -> Option<String> {
     }
 }
 
-/// One chat completion's SSE stream being read off the engine: what the
-/// spec and the dispatch decide for the whole stream, the per-choice
-/// trackers, decoders, parsers and readers the loop keeps, and the frame,
-/// encoder and buffer the chunks leave through. Each phase of the stream is
-/// a method; `StreamingProcessor::process_streaming_chunks_inner` runs them
-/// in order.
 struct ChatStream<'a> {
     processor: &'a StreamingProcessor,
     spec: &'a ChatResponseSpec,
-    /// Dispatch metadata, for consistent response fields.
     dispatch: &'a context::DispatchMetadata,
     tx: &'a SseSender,
     tokenizer: Arc<dyn Tokenizer>,
@@ -3386,15 +2774,10 @@ struct ChatStream<'a> {
 
     // Metrics timing
     start_time: Instant,
-    /// The request's wait ahead of the dispatch at `start_time`, recorded
-    /// at the stream's end (see [`context::dispatch_wait`]).
     dispatch_wait: context::DispatchWait,
     first_token_time: Option<Instant>,
 
-    /// The wire's rules for this stream, resolved once when it opened
-    /// (`Wire::stream`).
     shape: StreamShape,
-    /// `shape.usage_null_placeholder`, read as every chunk is written.
     emit_usage_null: bool,
     continuous_usage: Option<ChatStreamUsage>,
     /// The first delta's shape: a forced tool call opens as the public API
@@ -3405,45 +2788,20 @@ struct ChatStream<'a> {
     /// (`spec.expected_choices`), indexed by the choice index the engine
     /// sends; an index past the end is a decoding failure.
     choices: Vec<ChoiceState>,
-    /// Every choice closed and the worker may still be generating past a stop.
-    /// The driver aborts the stream in `release_engine`.
     engine_outlived: bool,
-    /// Tokens the engine streamed for choices after their local stop, read
-    /// before the abort: the tail generated for nobody.
     tail_tokens: u64,
     completion_tokens: CompletionTokenTracker,
-    /// The step's delta and the stream's event buffer, when Symphony reads
-    /// the response: a step's events fill the buffer and borrow the delta's
-    /// text, and the buffer is recycled once the step's chunks are out (the
-    /// crate's `docs/engine.md`, the shape of a step's events). Taken out
-    /// for the step and put back after it; a buffer lost to an error is a
-    /// stream that ended.
     delta: Delta,
     spare: Events<'static>,
 
-    /// The per-chunk SSE frames: the invariant head of every chunk of this
-    /// stream is serialized once; per chunk only its choice (and usage) is
-    /// serialized into `sse_buffer`, whose written bytes are split off for
-    /// the channel instead of being copied.
     chunk_frame: ChatChunkFrame,
-    /// Without a block until the first frame ([`Self::lay_frame_block`]).
     sse_buffer: BytesMut,
-    /// The frame carrying the stream's first token has left. Until then the
-    /// buffer leaves before the engine is polled again, so the first token
-    /// waits for nothing; after it, the engine messages ready at one poll
-    /// share a frame (see [`Self::read_engine`]).
     first_token_out: bool,
-    /// The rendered prompt the request asked back (`return_prompt_text`),
-    /// until the first choice to open takes it ([`Self::open_choice`]).
     prompt_text: Option<String>,
-    /// The prompt's chunk left as the body's first frame, so the first
-    /// token's frame is not the body's first ([`Self::read_engine`]).
     prompt_frame_out: bool,
 }
 
 impl<'a> ChatStream<'a> {
-    /// Phase 1: what the spec, the dispatch and the tokenizer decide for the
-    /// whole stream, and the empty per-choice state.
     #[expect(clippy::too_many_arguments)]
     fn open(
         processor: &'a StreamingProcessor,
@@ -3458,8 +2816,6 @@ impl<'a> ChatStream<'a> {
         prompt_text: Option<String>,
     ) -> Self {
         let model = &dispatch.model;
-        // The stop rules are read from the spec the stream borrows: the
-        // request's stop strings and ids are copied once, into the rules.
         let stop_rules = utils::stop_rules(
             &tokenizer,
             spec.stop.as_ref(),
@@ -3516,14 +2872,12 @@ impl<'a> ChatStream<'a> {
         }
     }
 
-    /// The usage a chunk carries when the client asked for continuous usage.
     fn usage_snapshot(&self) -> Option<Usage> {
         self.continuous_usage.as_ref().map(|tracker| {
             tracker.snapshot(self.spec.unbilled_prompt_tokens, self.spec.image_tokens)
         })
     }
 
-    /// The stream's first engine output, for the TTFT.
     fn note_first_token(&mut self) {
         if self.first_token_time.is_none() {
             self.first_token_time = Some(Instant::now());
@@ -3533,23 +2887,14 @@ impl<'a> ChatStream<'a> {
         }
     }
 
-    /// The frame buffer takes its block before the stream's first frame, not
-    /// at [`Self::open`]: a stream waiting for its engine's first message
-    /// holds none. The block is laid with its capacity, not grown into: a
-    /// block that replaces it while written frames are still held has this
-    /// first size. Every frame is written behind [`Self::open_choice`], but
-    /// the usage chunk that closes a stream no choice opened
-    /// ([`Self::write_usage_chunk`]).
+    /// A stream waiting for its engine's first message holds no block; the block is laid with its
+    /// capacity, not grown into.
     fn lay_frame_block(&mut self) {
         if self.sse_buffer.capacity() == 0 {
             self.sse_buffer = BytesMut::with_capacity(CHAT_FIRST_BLOCK);
         }
     }
 
-    /// A choice's first output opens it with the role chunk, as the engine's
-    /// own server does, whether or not that output decodes to visible text (a
-    /// special token the decoder skips, a partial UTF-8 sequence): a client
-    /// timing its first chunk otherwise waits for the next step's text.
     async fn open_choice(&mut self, index: u32) -> Result<(), String> {
         debug_assert!(!self.is_open(index), "open_choice after the choice opened");
         self.lay_frame_block();
@@ -3573,12 +2918,6 @@ impl<'a> ChatStream<'a> {
         Ok(())
     }
 
-    /// The chunk that opens the stream's first choice when the request asked
-    /// its rendered prompt back: the role chunk with `prompt_text`, as a
-    /// frame of its own that leaves at once. Written into the stream's
-    /// buffer, which lives as long as the stream, it would grow that buffer
-    /// to the prompt's size. A function of its own: a stream that was not
-    /// asked runs none of it.
     async fn send_prompt_chunk(
         &mut self,
         index: u32,
@@ -3589,8 +2928,6 @@ impl<'a> ChatStream<'a> {
             self.sse_buffer.is_empty(),
             "the prompt rides the stream's first chunk"
         );
-        // Room for the prompt and the chunk around it; a prompt whose text
-        // needs escapes grows the frame.
         let mut own = BytesMut::with_capacity(prompt_text.len() + 1024);
         self.chunk_frame.write_chunk_with_prompt(
             &mut own,
@@ -3605,28 +2942,15 @@ impl<'a> ChatStream<'a> {
             .send(Ok(own.freeze()))
             .await
             .map_err(|_| "Failed to send first chunk".to_string())?;
-        // The body driving this reading hands the prompt's frame out on this
-        // yield (see `DrivenBody`), so the channel is empty behind it: a
-        // frame that sits there at the top of the reading's loop before the
-        // first token's hand-off is a data frame ([`Self::read_engine`]).
+        // The body hands the prompt's frame out on this yield, so the channel is empty behind it.
         tokio::task::yield_now().await;
         Ok(())
     }
 
-    /// Whether the choice's opening chunk went out. The check sits before
-    /// every `open_choice` await: a chunk of an open choice, the common one,
-    /// builds and moves no future for it.
     fn is_open(&self, index: u32) -> bool {
         self.choices[index as usize].opened
     }
 
-    /// Phase 2: the main loop. The engine stream is polled once in place
-    /// before the chunks written so far leave as a frame, so the messages
-    /// ready at one poll leave as one frame, after the first token's, which
-    /// leaves alone; the text a message releases goes through the one
-    /// emission below, so nothing reaches the client without being parsed.
-    /// After the engine's end the loop keeps turning until every choice's
-    /// decoder and parsers have flushed.
     async fn read_engine(
         &mut self,
         grpc_stream: &mut ProtoStream,
@@ -3639,32 +2963,9 @@ impl<'a> ChatStream<'a> {
             let response = if self.engine_outlived {
                 None
             } else {
-                // The packed read, kept inline here: the Messages and
-                // completion loops read through
-                // `StreamingProcessor::next_packed`, the same read as a
-                // shared future, which on this stream cost about 85
-                // instructions per delta (+1.1 percent of a 128-delta
-                // request on the pair of record); this loop is the
-                // most-travelled one, so its twin stays by measurement. It
-                // yields once at the first token, as `next_packed` does for
-                // the completion stream: this stream's first frame carries
-                // the first token, and `DrivenBody` yields after its first
-                // frame on its own (`next_packed` yields twice for the
-                // Messages stream, whose first frame is `message_start`).
-                // The engine is polled once in place before the chunks
-                // written so far leave: a message it has ready joins the
-                // frame being written, so the messages ready at one poll
-                // leave as one frame; when it has none ready, the frame
-                // leaves before the reader parks, so no text waits for the
-                // engine. The frame carrying the first token leaves before
-                // the engine is polled again, whatever is ready behind it:
-                // the client's first token waits for nothing. The one poll
-                // registers the reader's wake where the message will come
-                // from; when the engine has nothing ready the frame leaves
-                // from inside that poll (`flush_in_poll`) and the reader
-                // parks on its wake, one poll per message on a paced
-                // engine; `next` resumes the read only after a flush that
-                // had to wait for the channel.
+                // Kept inline rather than through `next_packed` by measurement; it yields once at
+                // the first token because this stream's first frame carries it and `DrivenBody`
+                // yields after its first frame.
                 let item = {
                     let mut next = std::pin::pin!(grpc_stream.next());
                     if self.first_token_out {
@@ -3686,8 +2987,6 @@ impl<'a> ChatStream<'a> {
                         .await?;
                         match polled {
                             Some(item) => {
-                                // A message ready behind a burst's unsent
-                                // bytes: its frame takes its room in one step.
                                 StreamingProcessor::take_burst_room(&mut self.sse_buffer);
                                 item
                             }
@@ -3704,25 +3003,17 @@ impl<'a> ChatStream<'a> {
                     } else {
                         let frame_out = !self.sse_buffer.is_empty();
                         StreamingProcessor::flush_chunks(self.tx, &mut self.sse_buffer).await?;
-                        // Behind the prompt's chunk a first data frame
-                        // that reached the flush bound left from inside
-                        // its turn and sits in the channel: it is handed
-                        // off as a frame that leaves here is.
+                        // Behind the prompt's chunk, a first data frame that reached the flush
+                        // bound left from inside its turn and sits in the channel; it is handed off
+                        // as a frame that leaves here is.
                         if self.first_token_time.is_some()
                             && (frame_out || (self.prompt_frame_out && self.tx.capacity() == 0))
                         {
                             self.first_token_out = true;
-                            // The first token's frame reaches the
-                            // connection before the engine is read
-                            // again: the body driving this reading
-                            // hands it out on this yield and writes it
-                            // (see `DrivenBody`).
                             tokio::task::yield_now().await;
-                            // Behind the prompt's chunk this frame is not
-                            // the body's first, and the body yields for
-                            // its first frame alone: the reading yields
-                            // once more, so the first token's frame is
-                            // written too before the engine is read on.
+                            // Behind the prompt's chunk this frame is not the body's first, and the
+                            // body yields for its first frame alone, so the reading yields once
+                            // more.
                             if self.prompt_frame_out {
                                 tokio::task::yield_now().await;
                             }
@@ -3731,16 +3022,13 @@ impl<'a> ChatStream<'a> {
                     }
                 };
                 if item.is_none() && grpc_stream.client_left() {
-                    // The client's departure ends the read here: text the
-                    // decoder or a parser still holds can reach nobody, and
-                    // the EOF flush would fail on the closed sender before
-                    // the caller settles what was read.
+                    // The client's departure ends the read here: the EOF flush would fail on the
+                    // closed sender before the caller settles what was read.
                     return Ok(());
                 }
                 match item.transpose() {
                     Ok(response) => response,
                     Err(e) => {
-                        // What was produced before the failure still goes out.
                         StreamingProcessor::flush_chunks(self.tx, &mut self.sse_buffer).await?;
                         return Err(utils::StreamFailure::upstream(
                             e,
@@ -3750,7 +3038,6 @@ impl<'a> ChatStream<'a> {
                 }
             };
 
-            // Borrow the variant to avoid moving it into each reader's future.
             let response = response.map(|response| response.into_response());
             match &response {
                 Some(ProtoResponseVariant::Chunk(chunk)) => self.read_chunk(chunk).await?,
@@ -3769,7 +3056,6 @@ impl<'a> ChatStream<'a> {
         Ok(())
     }
 
-    /// Count tokens held across chunks with the text they release.
     async fn read_chunk(
         &mut self,
         chunk: &ProtoGenerateStreamChunk,
@@ -3778,7 +3064,6 @@ impl<'a> ChatStream<'a> {
 
         let index = chunk.index();
 
-        // Count the tail until all choices close and the request can be aborted.
         let choice = utils::choice_mut(&mut self.choices, index)?;
         if choice.stopped {
             self.tail_tokens += chunk.token_ids().len() as u64;
@@ -3823,7 +3108,6 @@ impl<'a> ChatStream<'a> {
             decoder
         });
 
-        // The events borrow the delta until the last chunk is written.
         let mut delta = std::mem::take(&mut self.delta);
         let mut events: Events<'_> = std::mem::take(&mut self.spare);
         let reader = match reader {
@@ -3895,8 +3179,6 @@ impl<'a> ChatStream<'a> {
         Ok(())
     }
 
-    /// Speculative counts exist only on Complete. Both usage views take its
-    /// counts, or settle a local string stop at its chunk (`ChunkEnds::settle`).
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
@@ -3929,8 +3211,6 @@ impl<'a> ChatStream<'a> {
             }
         }
 
-        // An empty choice opens on its Complete. That frame supplies the
-        // first-token time and the usage on the role chunk before the finish.
         self.note_first_token();
         if !self.is_open(index) {
             self.open_choice(index).await?;
@@ -3944,28 +3224,12 @@ impl<'a> ChatStream<'a> {
             choice.matched_stop = complete.matched_stop_json();
         }
 
-        // Symphony ends the choice's output here: the decoder's last
-        // text, then the engine's finish (a choice the gateway's own stop
-        // ended was ended at its stop). The finish chunk is Phase 4's, with
-        // the matched stop; the `Finish` event gives it the calls made, and
-        // the usage the reasoning tokens. A choice whose first engine output
-        // is its Complete has no reader yet: it gets one for its end, so an
-        // output of no tokens is recorded as every output is.
         if !choice.reader.as_ref().is_some_and(|reader| reader.ended()) {
             self.end_reader(index, flushed).await?;
         }
         Ok(())
     }
 
-    /// A choice Symphony reads ends: the decoder's last text (`flushed`) is
-    /// the reader's, then its output ends with the choice's finish reason
-    /// (the engine's, or the "stop" a local stop pinned), a stop sequence's
-    /// as another finish than the model's stop ([`engine_finish`]). The
-    /// `Finish` event says what the Complete frame would have: the calls
-    /// made, for the finish reason, and the reasoning tokens, for the usage.
-    /// A choice without a reader yet (its first engine output is its
-    /// Complete) gets one for its end, so an output of no tokens is recorded
-    /// as every output is.
     async fn end_reader(
         &mut self,
         index: u32,
@@ -4041,8 +3305,6 @@ impl<'a> ChatStream<'a> {
         Ok(())
     }
 
-    /// A worker that also saw the stop can send its Complete next. A string
-    /// kept only by the router needs no such wait once all choices close.
     fn engine_outlived_now(&self) -> bool {
         let mut abort = false;
         for choice in &self.choices {
@@ -4057,15 +3319,8 @@ impl<'a> ChatStream<'a> {
         abort
     }
 
-    /// The engine stream, released before the client's finish is written.
-    /// An engine the gateway's own stop outlived is aborted now: dropping
-    /// the stream un-marked is the abort path a client disconnect takes (the
-    /// abort RPC or frame, and the worker's end of the stream drained off
-    /// this task), so the slot goes back to the engine's batch within a step
-    /// instead of running to `max_tokens` for nobody. Its end states this
-    /// reader's three counts ([`ProtoStream::abort_past_stop`]). An engine
-    /// that ended on its own is marked completed, so that its drop sends no
-    /// abort.
+    /// Dropping the stream un-marked is the abort path a client disconnect takes; an engine that
+    /// ended on its own is marked completed so its drop sends no abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream, endpoint: &'static str) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -4084,8 +3339,6 @@ impl<'a> ChatStream<'a> {
         });
     }
 
-    /// At EOF a held opener may resolve to a local stop. Any other open
-    /// reader flushes as an abort without inventing a Complete.
     async fn read_end(&mut self) -> Result<(), utils::StreamFailure> {
         for index in 0..self.choices.len() as u32 {
             let choice = &mut self.choices[index as usize];
@@ -4134,9 +3387,6 @@ impl<'a> ChatStream<'a> {
             .count() as u32
     }
 
-    /// The counters once, for the usage chunk, the settlement and the
-    /// metrics: every choice shares one prompt, so prompt/cache counts take
-    /// max; completion and reasoning counts sum across choices.
     fn counts(&self) -> TokenCounts {
         let choices = &self.choices;
         TokenCounts {
@@ -4161,9 +3411,6 @@ impl<'a> ChatStream<'a> {
         }
     }
 
-    /// The stream's usage when its wire reports one, from [`Self::counts`].
-    /// Built by the non-streamed answer's builder: the usage chunk carries
-    /// the usage object that answer carries.
     fn final_usage(&self) -> Option<Usage> {
         self.shape.reports_usage.then(|| {
             chat_usage(
@@ -4180,15 +3427,12 @@ impl<'a> ChatStream<'a> {
         })
     }
 
-    /// Phase 4: the finish reason chunks. Partial counters are not advertised
-    /// as a final aggregate if the backend omitted a choice's Complete frame.
     async fn send_finish_chunks(
         &mut self,
         final_usage: Option<&Usage>,
         usage: Option<&Usage>,
     ) -> Result<(), utils::StreamFailure> {
         let complete_usage = self.closed_choices() >= self.spec.expected_choices;
-        // One finish chunk per finished choice, in index order.
         let finished = self
             .choices
             .iter()
@@ -4213,8 +3457,6 @@ impl<'a> ChatStream<'a> {
 
             let matched_stop_value = choice.matched_stop.clone();
 
-            // The wire says which finish chunk carries the final usage
-            // (DeepSeek's last one).
             let finish_usage =
                 if complete_usage && self.shape.final_usage_on.carries(position, finished) {
                     final_usage
@@ -4240,7 +3482,6 @@ impl<'a> ChatStream<'a> {
         Ok(())
     }
 
-    /// Phase 5: the usage-only chunk of the wires that close with one.
     fn write_usage_chunk(&mut self, final_usage: Option<&Usage>) {
         if self.shape.final_usage_on.sends_usage_chunk() {
             if let Some(final_usage) = final_usage {
@@ -4251,12 +3492,6 @@ impl<'a> ChatStream<'a> {
         }
     }
 
-    /// The end: the reservation settled with what the stream used
-    /// ([`Self::counts`] as [`TokenCounts::settlement`] takes them), and the
-    /// streaming metrics recorded.
-    /// `client_left` says the read ended with the client's leaving, not with the engine's end:
-    /// the reservation is still settled, but no terminal router metric is recorded for it, as
-    /// the HTTP router has none for a disconnect (neither a completed request nor a failure).
     async fn settle_and_record(
         self,
         reservation: Option<Arc<SharedReservationHandle>>,
@@ -4266,11 +3501,8 @@ impl<'a> ChatStream<'a> {
         let counts = self.counts();
         let (total_prompt, total_completion) = (counts.prompt, counts.completion);
         if let Some(handle) = reservation {
-            // `prompt_tokens` has one entry per closed index: from its
-            // `Complete`, or from the chunk the gateway's own stop matched
-            // in. A clean EOF that didn't close every expected `n>1` choice
-            // has only partial usage -- settling with that would understate
-            // the real cost. Keep the reserved amount as final instead.
+            // A clean EOF that didn't close every expected choice has only partial usage; keep the
+            // reserved amount as final instead.
             let expected_choices = self.spec.expected_choices;
             if self.closed_choices() < expected_choices {
                 handle.close_reserved_only().await;
@@ -4281,8 +3513,6 @@ impl<'a> ChatStream<'a> {
         if client_left {
             return;
         }
-        // Both clocks include the RPC's wait for response headers: they run
-        // from the dispatch carried in `start_time` (the prefill dispatch for PD).
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_GRPC,
@@ -4296,42 +3526,26 @@ impl<'a> ChatStream<'a> {
             input_tokens: Some(total_prompt as u64),
             cached_tokens: Some(u64::from(counts.cached)),
             output_tokens: total_completion as u64,
+            selection: self.dispatch.selection,
         });
     }
 }
 
-/// The object rule of a streamed `tool_use` block's `input`, kept per open
-/// block by the Messages stream as [`StreamingProcessor::send_symphony_blocks`]
-/// writes its events. The block's
-/// `input_json_delta`s go out once the arguments' first non-blank byte has
-/// opened an object; arguments that open with anything else are not
-/// written, so the block keeps the empty object it started with, as the
-/// buffered answer's does (`processor::object_input`), and the fallback is
-/// named once in the log. A `tool_use` block's `input` is an object in the
-/// Messages contract; a stream whose pieces spelled an array or a string
-/// would assemble at the client into a block that no request side, this
-/// gateway's included, takes back.
+/// A `tool_use` block's `input` is an object in the Messages contract; arguments that open with
+/// anything else are not written, so the block keeps its empty object.
 #[derive(Default, Debug)]
 struct ToolInput {
-    /// The open block's id, for the log line.
     id: String,
-    /// What the open block's arguments have shown so far.
     arguments: ToolArguments,
 }
 
 impl ToolInput {
-    /// A `tool_use` block opened for the call `id`: its arguments' first
-    /// non-blank byte decides.
     fn opened(&mut self, id: &str) {
         self.id.clear();
         self.id.push_str(id);
         self.arguments = ToolArguments::Undecided;
     }
 
-    /// Whether `partial_json` goes out as the open block's `input_json_delta`:
-    /// the first non-blank byte decides for the block, and the log line of a
-    /// block whose arguments open no object names `function`; blank pieces
-    /// before that byte go nowhere either.
     fn takes(&mut self, function: &'static str, partial_json: &str) -> bool {
         if self.arguments == ToolArguments::Undecided {
             let Some(first) = partial_json.trim_start().chars().next() else {
@@ -4356,8 +3570,6 @@ impl ToolInput {
     }
 }
 
-/// What the open `tool_use` block's arguments have shown so far: nothing
-/// yet, an opening brace, or a first byte that is no object's.
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 enum ToolArguments {
     #[default]
@@ -4366,10 +3578,6 @@ enum ToolArguments {
     Dropped,
 }
 
-/// What the first non-blank byte of a call's arguments opens like, for the
-/// log line of a call whose arguments do not open an object: the byte is
-/// all the stream has read, so the words claim no more than it shows (the
-/// buffered answer's log names the parsed kind, having parsed).
 fn argument_kind(first: char) -> &'static str {
     match first {
         '[' => "an array",
@@ -4380,93 +3588,53 @@ fn argument_kind(first: char) -> &'static str {
     }
 }
 
-/// One Messages response's SSE stream being read off the engine: what the
-/// spec and the dispatch decide for the whole stream, the content-block
-/// machine, the stop decoder, the parsers (or Symphony's reader), the token
-/// counts, and the buffer the events leave through. Each phase of the
-/// stream is a method; `StreamingProcessor::process_messages_streaming_chunks`
-/// runs them in order. Messages is always n=1, so this is one choice's
-/// state.
 struct MessagesStream<'a> {
     processor: &'a StreamingProcessor,
     spec: &'a MessagesResponseSpec,
-    /// Dispatch metadata, for consistent response fields.
     dispatch: &'a context::DispatchMetadata,
     tx: &'a SseSender,
     pd_timing: Option<context::PdTiming>,
 
-    // Metrics timing
     start_time: Instant,
-    /// The request's wait ahead of the dispatch at `start_time`, recorded
-    /// at the stream's end (see [`context::dispatch_wait`]).
     dispatch_wait: context::DispatchWait,
     first_token_time: Option<Instant>,
-    /// Whether the frame carrying the first token has left: until it has,
-    /// the engine is not polled before a flush, so that frame leaves alone.
     first_token_out: bool,
 
-    /// The buffer every event is written into and split off from without a
-    /// copy, as the chat stream's (`StreamingProcessor::write_messages_event`):
-    /// the events ready at one poll leave as one frame.
     sse_buffer: BytesMut,
 
     stop_decoder: StopSequenceDecoder,
-    /// The reader and block machine for this message. The finish event gives its stop reason.
     symphony: (Reader, adapt::messages::Stream),
     symphony_stop: Option<messages::StopReason>,
-    /// The step's delta and the stream's event buffer, as the chat stream
-    /// keeps them; the prompt's events wait in the buffer for the first step's.
     delta: Delta,
+    /// Holds the reader's prompt events until the first step takes it, so a step starts from it.
     spare: Events<'static>,
-    /// The machine's step buffer: the stream events a step's Symphony events
-    /// become, kept across steps like `sse_buffer` and `spare`.
     machine_blocks: Vec<MessageStreamEvent>,
-    /// The object rule of the machine's open `tool_use` block
-    /// ([`ToolInput`]), kept across steps as the block is.
     machine_input: ToolInput,
 
-    // Token tracking
     completion_tokens: CompletionTokenTracker,
     prompt_tokens: u32,
-    /// Authoritative usage only ever arrives via a `Complete` message; a
-    /// clean EOF without one leaves `prompt_tokens` at its 0 initializer,
-    /// which is indistinguishable from a genuinely empty prompt -- tracked
-    /// separately so settle can tell "no usage" from "zero tokens".
+    /// A clean EOF with neither a `Complete` nor a local stop leaves `prompt_tokens` at 0,
+    /// indistinguishable from an empty prompt, so settle uses this to tell "no usage" from "zero
+    /// tokens".
     saw_complete: bool,
     finish_reason_str: String,
     matched_stop: Option<Value>,
     /// Set once the local stop decoder fires: pins "stop" and ignores later
     /// engine output (the backend has no stop-string detection over ZMQ).
     stopped: bool,
-    /// The gateway's own stop closed the message with the counts of the
-    /// chunk it matched in: its usage is as settled as a Complete's.
+    /// The gateway's own stop closed the message with its chunk's counts, which count as a
+    /// `Complete`'s.
     closed_by_stop: bool,
-    /// The engine streamed a chunk after the local stop: it is generating
-    /// past the stop, which only a stop it cannot see does (an engine that
-    /// saw the stop ends the request on that step and sends its Complete
-    /// next).
     tailed: bool,
-    /// The message closed and the worker may still be generating past a stop.
-    /// The driver aborts the stream in `release_engine`.
     engine_outlived: bool,
-    /// Tokens the engine streamed after the local stop, read before the
-    /// abort: the tail generated for nobody.
     tail_tokens: u64,
     chunk_ends: ChunkEnds,
-    /// Thinking tokens of the turn: the engine's count when it keeps one,
-    /// else the tokens the parser routed to thinking, chunk by chunk.
     parsed_thinking_tokens: u32,
     engine_thinking_tokens: u32,
-    /// The engine's cache hit on the prompt, read from the frame that carries
-    /// the prompt count: the settlement's cached count and the final
-    /// `message_delta` usage's `cache_read_input_tokens`.
     cached_tokens: u32,
 }
 
 impl<'a> MessagesStream<'a> {
-    /// What the spec, the dispatch and the tokenizer decide for the whole
-    /// stream, the stop decoder, the parsers (or Symphony's reader), and
-    /// the empty counts.
     #[expect(clippy::too_many_arguments)]
     fn open(
         processor: &'a StreamingProcessor,
@@ -4479,7 +3647,6 @@ impl<'a> MessagesStream<'a> {
         start_time: Instant,
         dispatch_wait: context::DispatchWait,
     ) -> Result<Self, utils::StreamFailure> {
-        // Stop decoder
         let mut stop_decoder = {
             let (ref stop, ref stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) =
                 stop_params;
@@ -4544,7 +3711,6 @@ impl<'a> MessagesStream<'a> {
         })
     }
 
-    /// A local stop takes precedence over a later engine finish.
     fn note_local_stop(
         &mut self,
         chunk: Option<ChunkEnd>,
@@ -4574,13 +3740,6 @@ impl<'a> MessagesStream<'a> {
         }
     }
 
-    /// The engine stream, released before the message's end is written.
-    /// An engine the gateway's own stop outlived is aborted now: dropping
-    /// the stream un-marked is the abort path a client disconnect takes, so
-    /// the slot goes back to the engine's batch within a step instead of
-    /// running to `max_tokens` for nobody. Its end states this reader's
-    /// three counts ([`ProtoStream::abort_past_stop`]). An engine that ended
-    /// on its own is marked completed, so that its drop sends no abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -4599,7 +3758,6 @@ impl<'a> MessagesStream<'a> {
         });
     }
 
-    /// Phase 1: the `message_start` with the skeleton message.
     async fn send_message_start(&mut self) -> Result<(), utils::StreamFailure> {
         let start_message = Message {
             id: self.dispatch.request_id.clone(),
@@ -4624,17 +3782,11 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// Phase 2: the main loop. Text the stop decoder produced for a
-    /// response, if any, and the end-of-stream flush both funnel into the
-    /// one emission, so neither can reach the client without being parsed;
-    /// after the engine's end the loop turns once more for the parsers'
-    /// EOF turn.
     async fn read_engine(
         &mut self,
         grpc_stream: &mut ProtoStream,
     ) -> Result<(), utils::StreamFailure> {
         loop {
-            // As in chat, a worker cannot report a string stop it never received.
             if self.stopped
                 && !self.saw_complete
                 && (self.tailed || (self.spec.stop_rest.is_some() && self.matched_stop.is_some()))
@@ -4644,13 +3796,8 @@ impl<'a> MessagesStream<'a> {
             let response = if self.engine_outlived {
                 None
             } else {
-                // The packed read, as the chat loop's
-                // (`StreamingProcessor::next_packed`): the events ready at one
-                // poll share a frame; the first token's frame leaves alone,
-                // before the engine is polled again, with two yields at its
-                // hand-off: this stream's first frame is `message_start`,
-                // not the first token's, so the body's own yield is spent
-                // before it.
+                // Two yields at the first token's hand-off: this stream's first frame is
+                // `message_start`, so the body's own yield is spent before it.
                 let next = StreamingProcessor::next_packed(
                     grpc_stream,
                     self.tx,
@@ -4671,7 +3818,6 @@ impl<'a> MessagesStream<'a> {
                 match next.transpose() {
                     Ok(response) => response,
                     Err(e) => {
-                        // What was produced before the failure still goes out.
                         StreamingProcessor::flush_chunks(self.tx, &mut self.sse_buffer).await?;
                         return Err(utils::StreamFailure::upstream(
                             e,
@@ -4681,7 +3827,6 @@ impl<'a> MessagesStream<'a> {
                 }
             };
 
-            // As on the chat path: the variant stays here, the readers borrow it.
             let response = response.map(|response| response.into_response());
             let ended = response.is_none();
             let read = match &response {
@@ -4703,13 +3848,8 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// A failure inside the processing of a message returns after the
-    /// events written since the last frame have left, as an upstream
-    /// failure does: the failure's event follows every event the stream
-    /// produced. The processing failure is the stream's failure, as the
-    /// tail's is over its flush's: a flush that fails here is the client
-    /// gone, and the failure's event would reach nobody, so its result
-    /// does not replace what is reported.
+    /// A flush that fails here is the client gone, so its result does not replace the processing
+    /// failure that is reported.
     async fn fail_after_flush(
         &mut self,
         failure: utils::StreamFailure,
@@ -4718,10 +3858,6 @@ impl<'a> MessagesStream<'a> {
         Err(failure)
     }
 
-    /// An engine chunk: its tokens through the stop decoder (or Symphony's
-    /// reader, which emits its events here) into the text the emission
-    /// parses, with the tokens of chunks that decoded to nothing yet
-    /// counted with it.
     async fn read_chunk(
         &mut self,
         chunk: &ProtoGenerateStreamChunk,
@@ -4733,10 +3869,6 @@ impl<'a> MessagesStream<'a> {
             }
         }
 
-        // Once the local stop decoder has fired, a further engine chunk is
-        // the tail the engine generated for nobody (an engine that saw the
-        // stop sends its Complete instead): counted, not read; the request
-        // is aborted as soon as the loop turns.
         if self.stopped {
             self.tail_tokens += chunk.token_ids().len() as u64;
             self.tailed = true;
@@ -4755,9 +3887,6 @@ impl<'a> MessagesStream<'a> {
         let through =
             self.chunk_ends
                 .read(chunk, counted, &self.stop_decoder, &mut self.tail_tokens);
-        // One text delta into the open text block is the steady state of a streamed answer:
-        // it goes from the borrowed text into the buffer, with no owned event, no `String`
-        // and no pass through the machine, when the machine would send exactly that.
         let direct = match events.as_slice() {
             [Event::Content(text)] => machine
                 .direct_text_index(&text.text)
@@ -4794,7 +3923,6 @@ impl<'a> MessagesStream<'a> {
         Ok(tail_text(tail))
     }
 
-    /// The engine's `Complete` supplies usage unless a local stop ended the message.
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
@@ -4808,8 +3936,6 @@ impl<'a> MessagesStream<'a> {
         if self.stop_decoder.is_stopped() {
             self.note_local_stop(None, Some(complete));
         }
-        // A local stop-decoder match already pinned "stop"; don't let
-        // the engine's finish reason overwrite it.
         if !self.stopped {
             self.finish_reason_str = complete.finish_reason().to_string();
             self.matched_stop = complete.matched_stop_json();
@@ -4839,7 +3965,6 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// An open message at EOF is cut unless its held text completes a stop.
     async fn read_end(&mut self) -> Result<(), utils::StreamFailure> {
         if self.symphony.0.ended() {
             return Ok(());
@@ -4878,9 +4003,6 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// Phase 4: the `message_delta` with the stop reason and the usage. A
-    /// truncation stays a truncation after a tool call started, as Chat keeps
-    /// `length`: the call may be cut short.
     async fn send_message_delta(&mut self) -> Result<(), utils::StreamFailure> {
         // The engines report the request's budget and the model's window
         // alike as `length`; the spec tells them apart from the counts.
@@ -4893,15 +4015,11 @@ impl<'a> MessagesStream<'a> {
             Some(messages::StopReason::ToolUse)
         } else if self.matched_stop.as_ref().is_some_and(Value::is_string) {
             // A stop sequence of the request's (the matched string) is `stop_sequence`; the
-            // engine's own stop token (a matched id, the EOS it stops on) ends the turn, as the
-            // whole message says.
+            // engine's own stop token ends the turn.
             Some(messages::StopReason::StopSequence)
         } else {
             Some(messages::StopReason::EndTurn)
         };
-        // Symphony's stop reason is the `Finish` event's; a stop sequence the decoder or the
-        // engine matched is reported as such, as the message says, and its `max_tokens` is the
-        // engine's `length`, read against the budget as above.
         let stop_reason = match self.symphony_stop.take() {
             Some(messages::StopReason::EndTurn)
                 if self.matched_stop.as_ref().is_some_and(Value::is_string) =>
@@ -4933,9 +4051,6 @@ impl<'a> MessagesStream<'a> {
                 },
                 usage: StreamingProcessor::final_messages_delta_usage(
                     self.completion_tokens.total(),
-                    // The input count is the engine's Complete's, or the
-                    // count of the chunk the gateway's own stop matched in;
-                    // the cache hit came with the same frame.
                     (self.saw_complete || self.closed_by_stop).then_some(self.prompt_tokens),
                     self.cached_tokens,
                     self.spec
@@ -4948,7 +4063,6 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// Phase 5: the `message_stop`.
     async fn send_message_stop(&mut self) -> Result<(), utils::StreamFailure> {
         StreamingProcessor::write_messages_event(
             self.tx,
@@ -4959,22 +4073,13 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// The reservation settled with the usage the engine reported (or
-    /// closed without one), and the stream's metrics recorded.
-    /// `client_left` says the read ended with the client's leaving, not with the engine's end:
-    /// the reservation is still settled, but no terminal router metric is recorded for it, as
-    /// the HTTP router has none for a disconnect (neither a completed request nor a failure).
     async fn settle_and_record(
         self,
         reservation: Option<Arc<SharedReservationHandle>>,
         client_left: bool,
     ) {
         if let Some(handle) = reservation {
-            // The usage is settled by the engine's Complete, or by the
-            // gateway's own stop with the counts of the chunk it matched in.
             if self.saw_complete || self.closed_by_stop {
-                // Through the counts, as the collected message settles, so
-                // both take one read of the engine's thinking count.
                 let counts = TokenCounts {
                     prompt: self.prompt_tokens,
                     completion: self.completion_tokens.total(),
@@ -4991,9 +4096,6 @@ impl<'a> MessagesStream<'a> {
         if client_left {
             return;
         }
-        // Both clocks include the RPC's wait for response headers, as the
-        // chat stream's do: they run from the dispatch carried in `start_time`
-        // (the prefill dispatch for PD).
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_GRPC,
@@ -5007,12 +4109,11 @@ impl<'a> MessagesStream<'a> {
             input_tokens: Some(u64::from(self.prompt_tokens)),
             cached_tokens: Some(u64::from(self.cached_tokens)),
             output_tokens: u64::from(self.completion_tokens.total()),
+            selection: self.dispatch.selection,
         });
     }
 }
 
-// The stream tests drive the stages over a channel of their own and read
-// its frames directly.
 #[cfg(test)]
 use crate::routers::common::sse::sse_channel;
 

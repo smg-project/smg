@@ -41,10 +41,8 @@ fn each_routes_usage_shape_is_read() {
         "total_input_tokens": 6, "total_output_tokens": 1, "total_tokens": 7,
     }});
     assert_eq!(parse("/v1/interactions", interactions), Some(usage(6, 1)));
-    // A thinking model's thought tokens are generated too: charged with
-    // the output and kept as the reasoning share; its tool-use prompts
-    // are input. An answer that is all thought leaves the output count
-    // out: zero, not unreadable.
+    // Thought tokens are charged with the output and kept as the reasoning share; tool-use prompts
+    // count as input.
     let thinking = json!({"usage": {
         "total_input_tokens": 6, "total_output_tokens": 1, "total_thought_tokens": 40,
         "total_tool_use_tokens": 3, "total_tokens": 50,
@@ -75,10 +73,8 @@ fn each_routes_usage_shape_is_read() {
     );
 }
 
-/// The usage embeddings and classify report generates nothing: their
-/// `prompt_tokens` alone settles, where a generating route's would not.
-/// Anthropic's `input_tokens` leave out the cached prefix, read or
-/// written, which the prompt adds back; Responses' include theirs.
+/// Anthropic's `input_tokens` leave out the cached prefix, read or written, which the prompt adds
+/// back; Responses' include theirs.
 #[test]
 fn a_messages_prompt_counts_its_cache_reads_and_writes() {
     let cached = json!({"usage": {
@@ -120,8 +116,6 @@ fn embeddings_and_classify_settle_their_prompt_tokens_alone() {
     }
 }
 
-/// Every entry of an `n=1` batch is a prompt of its own: the prompts sum
-/// with the completions.
 #[test]
 fn a_generate_batch_sums_its_prompts_and_its_completions() {
     let batch = json!([
@@ -131,8 +125,6 @@ fn a_generate_batch_sums_its_prompts_and_its_completions() {
     assert_eq!(parse_generate(1, batch), Some(usage(6, 10)));
 }
 
-/// The `n` samples of one prompt repeat its count: it is counted once,
-/// per prompt of a batch, and every sample's completion sums.
 #[test]
 fn the_samples_of_a_prompt_count_it_once() {
     let one_prompt = json!([
@@ -150,8 +142,6 @@ fn the_samples_of_a_prompt_count_it_once() {
     assert_eq!(parse_generate(2, two_prompts), Some(usage(7, 10)));
 }
 
-/// An answer that does not hold `n` entries to each prompt is not one
-/// this request asked for.
 #[test]
 fn a_generate_answer_short_of_its_samples_is_none() {
     let entry = json!({"meta_info": {"prompt_tokens": 4, "completion_tokens": 1}});
@@ -229,8 +219,6 @@ fn usage_that_cannot_be_read_whole_is_none() {
     );
 }
 
-/// Settlement reads the public wire fields. A private marker cannot supply counters,
-/// either directly or as JSON text hidden in a string.
 #[test]
 fn usage_reads_only_public_token_fields() {
     let token = "$serde_json::private::RawValue";
@@ -275,9 +263,6 @@ fn usage_reads_only_public_token_fields() {
     assert_eq!(usage_from_body("/generate", 1, &not_utf8), None);
 }
 
-/// On chat, completions and Responses, an OpenAI pair with a count absent,
-/// `null`, a fraction, negative or past a `u32` gives way to the Responses
-/// pair; a whole OpenAI pair is read first.
 #[test]
 fn an_openai_pair_not_read_whole_gives_way_to_the_responses_pair() {
     let mut usage_objects = vec![
@@ -313,10 +298,6 @@ fn an_openai_pair_not_read_whole_gives_way_to_the_responses_pair() {
     }
 }
 
-/// A count a route may leave out reads as zero where it is absent or `null`,
-/// and any other value that is not a `u32` voids the read: the completions
-/// of embeddings and classify, the cache counts of Messages and the totals
-/// of Interactions but its input, which must be there.
 #[test]
 fn a_count_left_out_or_null_reads_zero_and_any_other_voids_the_read() {
     for (route, rest, key, read) in [
@@ -400,10 +381,6 @@ fn a_count_left_out_or_null_reads_zero_and_any_other_voids_the_read() {
     }
 }
 
-/// A `/generate` answer settles by one entry or a non-empty array of them,
-/// as many to each prompt as its samples (no samples reads as one), each
-/// with both counts as `u32`s: the prompts sum, then divide by the samples,
-/// rounding up; a quotient or a completion sum past a `u32` is unreadable.
 #[test]
 fn a_generate_answer_settles_by_its_entries_and_samples() {
     let entry = |prompt: u64, completion: u64| json!({"text": "x", "meta_info": {"prompt_tokens": prompt, "completion_tokens": completion}});
@@ -441,9 +418,6 @@ fn a_generate_answer_settles_by_its_entries_and_samples() {
     }
 }
 
-/// A repeated key keeps its last value, as in a `serde_json::Value`: in a
-/// `usage` object, in a `/generate` entry and in its `meta_info`. An answer
-/// that repeats its `usage` key reports none.
 #[test]
 fn a_repeated_key_keeps_its_last_value() {
     for (route, body, read) in [
@@ -496,10 +470,6 @@ fn a_repeated_key_keeps_its_last_value() {
     }
 }
 
-/// A `/generate` answer is read whole as a `serde_json::Value` reads it: a
-/// member anywhere in it that a `Value` refuses (a number past the range of
-/// a float, a nesting past the depth bound of the parser) leaves it unread.
-/// Of the other routes, the `usage` object alone is read so.
 #[test]
 fn a_member_a_value_refuses_leaves_the_answer_unread() {
     let counts = r#""meta_info": {"prompt_tokens": 4, "completion_tokens": 9}"#;
@@ -554,9 +524,6 @@ fn a_member_a_value_refuses_leaves_the_answer_unread() {
     }
 }
 
-/// Reading the usage of an answer allocates no more than scanning past it:
-/// no tree is built, of a `/generate` answer and its text, or of the `usage`
-/// object of the other routes.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -599,8 +566,6 @@ fn request<T: de::DeserializeOwned>(body: Value) -> T {
     serde_json::from_value(body).unwrap()
 }
 
-/// Text is estimated at 1.3 tokens per word, rounded up; a pre-tokenized
-/// request at its own ids, whatever text routing saw.
 #[test]
 fn the_estimate_is_the_requests_own_ids_or_its_words() {
     let text: GenerateRequest =
@@ -618,8 +583,6 @@ fn the_estimate_is_the_requests_own_ids_or_its_words() {
     assert_eq!(chat.estimated_input_tokens(Some("")), 0);
 }
 
-/// A completion prompt of ids reserves its count and a batch the sum of
-/// its lists, whatever text routing saw; a text prompt its words.
 #[test]
 fn a_completion_token_prompt_reserves_its_ids() {
     let ids: CompletionRequest = request(json!({"model": "m", "prompt": [1, 2, 3, 4, 5]}));
@@ -636,8 +599,6 @@ fn a_completion_token_prompt_reserves_its_ids() {
     assert_eq!(texts.estimated_input_tokens(Some("one two three")), 4);
 }
 
-/// Routing keys on the first sequence of a batch; the estimate counts
-/// them all.
 #[test]
 fn a_generate_batch_reserves_every_sequence() {
     let batch: GenerateRequest =
@@ -669,8 +630,6 @@ fn a_generate_request_has_its_n_samples_per_prompt() {
     assert_eq!(chat.samples_per_prompt(), 1);
 }
 
-/// Embeddings and classify take text or token ids, one input or several:
-/// each id is a token, each word 1.3.
 #[test]
 fn embeddings_and_classify_reserve_each_input_shape() {
     for (input, tokens) in [
@@ -687,8 +646,6 @@ fn embeddings_and_classify_reserve_each_input_shape() {
     }
 }
 
-/// The instructions and the function calls and their outputs count with
-/// the messages routing reads.
 #[test]
 fn a_responses_request_reserves_its_instructions_and_function_calls() {
     let instructed: ResponsesRequest = request(json!({
@@ -696,7 +653,9 @@ fn a_responses_request_reserves_its_instructions_and_function_calls() {
         "instructions": TEN_WORDS,
         "input": "hello world",
     }));
-    assert_eq!(instructed.estimated_input_tokens(Some("hello world")), 16);
+    let routing_text = instructed.routing_text();
+    assert_eq!(instructed.estimated_input_tokens(Some(&routing_text)), 16);
+    assert_eq!(instructed.estimated_input_tokens(None), 16);
 
     let tool_turn: ResponsesRequest = request(json!({
         "model": "m",
@@ -722,7 +681,6 @@ fn an_interactions_request_reserves_its_system_instruction() {
     assert_eq!(instructed.estimated_input_tokens(None), 16);
 }
 
-/// A custom tool's input and its output, a string or text parts.
 #[test]
 fn a_responses_request_reserves_its_custom_tool_calls() {
     for output in [
@@ -738,12 +696,10 @@ fn a_responses_request_reserves_its_custom_tool_calls() {
             ],
         }));
         assert_eq!(custom.extract_text_for_routing(), "hello world");
-        // 2 + 10 + 10 words: ceil(22 * 1.3).
         assert_eq!(custom.estimated_input_tokens(None), 29);
     }
 }
 
-/// The arguments of the assistant's tool calls, whatever text routing saw.
 #[test]
 fn a_chat_history_reserves_its_tool_call_arguments() {
     let chat: ChatCompletionRequest = request(json!({
@@ -760,13 +716,10 @@ fn a_chat_history_reserves_its_tool_call_arguments() {
         ],
     }));
     assert_eq!(chat.extract_text_for_routing(), "weather in Paris");
-    // 3 words of text and 10 of arguments: ceil(13 * 1.3).
     assert_eq!(chat.estimated_input_tokens(None), 17);
     assert_eq!(chat.estimated_input_tokens(Some("weather in Paris")), 17);
 }
 
-/// A refused turn's refusal and the arguments of a deprecated function
-/// call, which the upstream reads with the rest of the history.
 #[test]
 fn a_chat_history_reserves_its_refusals_and_function_call_arguments() {
     let chat: ChatCompletionRequest = request(json!({
@@ -781,16 +734,10 @@ fn a_chat_history_reserves_its_refusals_and_function_call_arguments() {
         ],
     }));
     assert_eq!(chat.extract_text_for_routing(), "weather in Paris");
-    // 3 words of text, 10 of refusal and 10 of arguments: ceil(23 * 1.3).
     assert_eq!(chat.estimated_input_tokens(None), 30);
     assert_eq!(chat.estimated_input_tokens(Some("weather in Paris")), 30);
 }
 
-/// A call's arguments count by the words of their JSON, as a tool use's
-/// input does: written without spaces, as clients send them and as an
-/// object-form `arguments` is kept, they are not one word. Arguments that
-/// are not JSON, a call cut off mid-way among them, count the runs between
-/// spaces and JSON punctuation.
 #[test]
 fn a_call_s_compact_json_arguments_reserve_their_words() {
     let compact = "{\"city\":\"Paris\",\"days\":3,\"units\":\"metric\"}";
@@ -809,8 +756,6 @@ fn a_call_s_compact_json_arguments_reserve_their_words() {
         ],
     }));
     assert_eq!(chat.extract_text_for_routing(), "weather in Paris");
-    // 3 words of text and 6 of each call's arguments (three keys, two
-    // words and a number): ceil(15 * 1.3).
     assert_eq!(chat.estimated_input_tokens(None), 20);
 
     let responses: ResponsesRequest = request(json!({
@@ -822,7 +767,6 @@ fn a_call_s_compact_json_arguments_reserve_their_words() {
         ],
     }));
     assert_eq!(responses.extract_text_for_routing(), "weather in Paris");
-    // 3 words of text and 6 of arguments: ceil(9 * 1.3).
     assert_eq!(responses.estimated_input_tokens(None), 12);
 
     let text: ChatCompletionRequest = request(json!({
@@ -835,7 +779,6 @@ fn a_call_s_compact_json_arguments_reserve_their_words() {
             }]},
         ],
     }));
-    // Not JSON: 3 words of text and 4 of arguments: ceil(7 * 1.3).
     assert_eq!(text.estimated_input_tokens(None), 10);
 
     let cut_off: ChatCompletionRequest = request(json!({
@@ -848,12 +791,9 @@ fn a_call_s_compact_json_arguments_reserve_their_words() {
             }]},
         ],
     }));
-    // Cut off mid-way, so not JSON: 3 words of text and 5 of arguments
-    // (`city`, `Paris`, `days`, `3`, `uni`): ceil(8 * 1.3).
     assert_eq!(cut_off.estimated_input_tokens(None), 11);
 }
 
-/// A tool result's text, a string or text blocks, and a tool use's input.
 #[test]
 fn a_messages_history_reserves_its_tool_uses_and_results() {
     for content in [
@@ -869,7 +809,6 @@ fn a_messages_history_reserves_its_tool_uses_and_results() {
             ]}],
         }));
         assert_eq!(result.extract_text_for_routing(), "hello world");
-        // 2 + 10 words: ceil(12 * 1.3).
         assert_eq!(result.estimated_input_tokens(None), 16);
     }
 
@@ -885,12 +824,9 @@ fn a_messages_history_reserves_its_tool_uses_and_results() {
         ],
     }));
     assert_eq!(tool_use.extract_text_for_routing(), "weather in Paris");
-    // 3 words of text; two keys, a word and a number of input: ceil(7 * 1.3).
     assert_eq!(tool_use.estimated_input_tokens(None), 10);
 }
 
-/// Routing on the client's tokens hint extracts no text; the estimate
-/// reads the body's own, not the hint's length.
 #[test]
 fn a_routing_hint_does_not_set_the_estimate() {
     let chat: ChatCompletionRequest = request(json!({
@@ -900,11 +836,8 @@ fn a_routing_hint_does_not_set_the_estimate() {
     assert_eq!(chat.estimated_input_tokens(None), 10);
 }
 
-/// The estimate of a chat request counts the words of its prompt alone,
-/// whichever text routing hands it. The routing text carries a marker at
-/// the place of a part that is no text, and counted as it stands it
-/// would charge the marker as a word: no kind of such a part does, in a
-/// user's content or in an assistant's.
+/// The routing text carries a marker where a part is not text; the estimate must not charge that
+/// marker as a word.
 #[test]
 fn a_chat_estimate_charges_no_marker_of_a_part_that_is_no_text() {
     let text = json!({"type": "text", "text": "what does it show"});
@@ -953,9 +886,6 @@ fn a_chat_estimate_charges_no_marker_of_a_part_that_is_no_text() {
     }
 }
 
-/// A request's estimate reads the same with its routing text as without
-/// it, so a route that renders no text where no policy reads it charges
-/// the tenant the same figure.
 #[test]
 fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
     fn same(charge: &impl TenantCharge) {
@@ -992,6 +922,80 @@ fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
         "max_tokens": 8,
         "messages": [{"role": "user", "content": TEN_WORDS}],
     })));
+    let plain_msg = request::<CreateMessageRequest>(json!({
+        "model": "m",
+        "max_tokens": 8,
+        "system": [{"type": "text", "text": "system prompt"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": TEN_WORDS}]}],
+    }));
+    let plain_msg_tokens = plain_msg.estimated_input_tokens(None);
+    for extra_block in [
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}),
+        json!({"type": "document", "source": {"type": "text", "data": "doc body"}}),
+        json!({"type": "container_upload", "file_id": "file_1"}),
+        json!({
+            "type": "mcp_tool_result",
+            "tool_use_id": "mcptoolu_1",
+            "content": [{"type": "image", "source": {"type": "url", "url": "https://example.com/m.png"}}]
+        }),
+        json!({
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {
+                "type": "web_fetch_result",
+                "url": "https://example.com",
+                "content": {"type": "document", "source": {"type": "text", "data": "page"}}
+            }
+        }),
+    ] {
+        let req = request::<CreateMessageRequest>(json!({
+            "model": "m",
+            "max_tokens": 8,
+            "system": [{"type": "text", "text": "system prompt"}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": TEN_WORDS},
+                extra_block
+            ]}],
+        }));
+        same(&req);
+        assert_eq!(
+            req.estimated_input_tokens(Some(&req.routing_text())),
+            plain_msg_tokens
+        );
+    }
+    for nested_media in [
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/b.png"}}),
+        json!({"type": "document", "source": {"type": "file", "file_id": "file_2"}}),
+    ] {
+        same(&request::<CreateMessageRequest>(json!({
+            "model": "m",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "fetch", "input": {"k": "v"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": TEN_WORDS},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "text", "text": "tool reply"},
+                        nested_media
+                    ]}
+                ]}
+            ],
+        })));
+    }
+    for block in [
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}),
+        json!({"type": "document", "source": {"type": "text", "data": "doc body"}}),
+    ] {
+        same(&request::<CountMessageTokensRequest>(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": TEN_WORDS},
+                block
+            ]}],
+        })));
+    }
 }
 
 /// A call's arguments count the words of the value they parse to: a key
@@ -1011,8 +1015,6 @@ fn call_arguments_count_the_words_of_the_value_they_parse_to() {
         let value: Value = serde_json::from_str(arguments).unwrap();
         assert_eq!(argument_words(arguments), json_words(&value), "{arguments}");
     }
-    // An object key and its string value are counted as written. JSON inside
-    // the string contributes its words just like any other argument string.
     assert_eq!(
         argument_words(r#"{"$serde_json::private::RawValue":"[1, \"two words\"]"}"#),
         4
@@ -1038,8 +1040,6 @@ fn call_arguments_count_the_words_of_the_value_they_parse_to() {
 fn call_argument_depth_counts_containers_and_leaves_strings_literal() {
     let wrap =
         |arrays: usize, value: &str| format!("{}{value}{}", "[".repeat(arrays), "]".repeat(arrays));
-    // At 127 actual containers the key and its single-word string count once
-    // each, even when the string itself looks like deeply nested JSON.
     let quoted = json!({"$serde_json::private::RawValue": wrap(DEPTH_LIMIT, "0")}).to_string();
     let under = wrap(DEPTH_LIMIT - 2, &quoted);
     assert_eq!(json_text_words(&under).unwrap(), 2);
@@ -1052,8 +1052,6 @@ fn call_argument_depth_counts_containers_and_leaves_strings_literal() {
     assert_eq!(argument_words(&at_limit), 4);
 }
 
-/// The words of a call's arguments are counted as the parser reads them,
-/// without the strings, lists and maps of a parsed value.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),

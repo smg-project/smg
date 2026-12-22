@@ -1,9 +1,3 @@
-//! The control plane on a listener of its own: with an admin listener, the
-//! admin and worker-registry routes answer there and not on the data
-//! listener, which answers 404 for them; the serving routes stay off the
-//! admin listener; the probe routes answer on both. Without one, the single
-//! router carries every route, as before.
-
 use axum::{body::Body, extract::Request, http::StatusCode};
 use tower::ServiceExt;
 
@@ -35,9 +29,6 @@ async fn the_admin_listener_takes_the_control_plane_off_the_data_listener() {
         .expect("an admin router when the admin listener is on");
     let data = apps.data;
 
-    // The control plane answers on the admin listener alone: the data
-    // listener answers 404 for its routes, the edge fallback's answer for a
-    // route it does not have.
     for uri in ["/workers", "/get_loads", "/v1/tokenizers"] {
         assert_eq!(
             status(&admin, "GET", uri).await,
@@ -54,13 +45,11 @@ async fn the_admin_listener_takes_the_control_plane_off_the_data_listener() {
         status(&data, "POST", "/flush_cache").await,
         StatusCode::NOT_FOUND
     );
-    // A route the admin listener has, asked badly: refused, not unknown.
     assert_ne!(
         status(&admin, "POST", "/workers").await,
         StatusCode::NOT_FOUND
     );
 
-    // The serving routes stay off the admin listener.
     for uri in ["/v1/models", "/get_server_info"] {
         assert_eq!(status(&data, "GET", uri).await, StatusCode::OK, "{uri}");
         assert_eq!(
@@ -70,7 +59,6 @@ async fn the_admin_listener_takes_the_control_plane_off_the_data_listener() {
         );
     }
 
-    // The probe routes answer on both.
     for uri in ["/health", "/liveness"] {
         assert_eq!(status(&data, "GET", uri).await, StatusCode::OK, "{uri}");
         assert_eq!(status(&admin, "GET", uri).await, StatusCode::OK, "{uri}");

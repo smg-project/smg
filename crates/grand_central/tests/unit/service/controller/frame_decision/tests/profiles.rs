@@ -1,6 +1,3 @@
-//! The controller catalog declares support for `DecideRequest.named_profile`.
-//! The controller matches each frame before resolving its override and ring lending.
-
 use super::{encode::served_encode, *};
 use crate::{
     engine::decision::PROFILE_OVERRIDE,
@@ -86,8 +83,6 @@ fn served_pair_spec(own: &str) -> AppliedSpec {
     )
 }
 
-/// A gateway whose own profile differs names it on both frames: a decode call that named none
-/// would run the controller's own profile, not its pair's first frame's.
 #[test]
 fn a_pairs_frames_are_decided_by_the_profile_their_request_names() {
     let store = Arc::new(MemoryStore::new());
@@ -108,7 +103,6 @@ fn a_pairs_frames_are_decided_by_the_profile_their_request_names() {
         };
         served_pair(&store, &objects, frame, GATEWAY, now)
     };
-    // This fixture calls decode as if prefill was already dispatched.
     let call = |n: u8, name: &[u8]| {
         let frame = proto::DecideRequest {
             named_profile: name.to_vec(),
@@ -162,8 +156,6 @@ fn served_matching_spec() -> AppliedSpec {
     )
 }
 
-/// Request matching precedes profile override validation, so the locked fallback
-/// ignores even unknown names.
 #[test]
 fn a_named_frames_binding_is_found_by_the_fact_its_match_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -173,7 +165,6 @@ fn a_named_frames_binding_is_found_by_the_fact_its_match_reads() {
         .apply(served_matching_spec())
         .expect("above the unbound start");
     let now = Instant::now();
-    // A frame names a header by its place in the view: `x-tier` is at 0.
     let decided = |id: u8, headers: &[(u32, &str)], profile: &[u8]| {
         let mut frame = naming(id, profile);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -217,7 +208,6 @@ fn served_matching_pair_spec() -> AppliedSpec {
     )
 }
 
-/// The decode frame repeats the prompt size and override because it resolves the binding itself.
 #[test]
 fn a_named_pairs_binding_is_found_by_the_fact_its_match_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -290,7 +280,6 @@ fn served_matching_encode_spec() -> AppliedSpec {
     )
 }
 
-/// Each encode and decode frame uses the decode profile of its own matched binding.
 #[test]
 fn a_named_encode_requests_binding_is_found_by_the_fact_its_match_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -357,7 +346,6 @@ fn a_named_encode_requests_binding_is_found_by_the_fact_its_match_reads() {
     assert_eq!(shed_of(&call(9, 1023, b"nobody")), None, "a short call");
 }
 
-/// Compare with the ring-only spec to pin each key to its expected owner.
 #[test]
 fn a_ring_by_the_routing_key_decides_a_matched_frame_by_its_key() {
     let spec = |bindings: &str| {
@@ -422,7 +410,6 @@ fn a_ring_by_the_routing_key_decides_a_matched_frame_by_its_key() {
     assert_eq!(turned.len(), 3, "a short frame's key places nothing");
 }
 
-/// The prompt-size binding can select the routing-key ring for the decode side alone.
 #[test]
 fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -473,7 +460,6 @@ fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
     assert_eq!(turned.len(), 3, "a short pair's key places nothing");
 }
 
-/// With the same eligible workers, both routing-key profiles should agree with the standalone ring.
 #[test]
 fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
     let spec = |bindings: &str| {
@@ -546,7 +532,6 @@ fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
     );
 }
 
-/// `near` places by a frame's first stated position, else by its prompt led by the routing key.
 #[test]
 fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
     let spec = |bindings: &str| {
@@ -594,7 +579,6 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
         facts.hash_kind = proto::HashKind::Token.into();
         first(&served(store, objects, frame, GATEWAY, (now, now), None))
     };
-    // Use each profile alone as the baseline. The positions come from the wire contract.
     let places = [
         (10_u8, 0xf73b_ad05_1bc2_1359_u64),
         (20, 0xdda2_2bac_6f8c_d08f),
@@ -614,7 +598,6 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
         stated[0].is_some() && stated[0] != stated[1],
         "two places, two workers"
     );
-    // The same positions, as `near` alone reads them: the first of its head positions.
     let headed_at = places.map(|(n, place)| placed(&by_heads, 120 + n, 17, 8, Some(place)));
     assert!(
         headed_at[0].is_some() && headed_at[0] != headed_at[1],
@@ -640,7 +623,6 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
             let own = placed(&matched, 120 + n, 17, by_head, Some(place));
             assert_eq!(own, headed_at[at], "{long}: a head's stated place");
         }
-        // Vary the seed to check that an unkeyed short request follows its first blocks.
         if short == "near" {
             let mut owners = BTreeSet::new();
             for turn in 1..=8_u8 {
@@ -658,8 +640,6 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
     }
 }
 
-/// A gateway computes head positions at its binding's depth, so either binding uses the
-/// first supplied position.
 #[test]
 fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
     let near = r#""near":{"score":[{"consistent-hash":{"prefix_tokens":32}}],"pick":"best"}"#;
@@ -684,7 +664,6 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
     let by_far = fleet_under(far, r#"{"profile":"far"}"#);
     let now = Instant::now();
     type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
-    // Keep two leading blocks common and vary later blocks to distinguish the two depths.
     let unkeyed = |fleet: &Fleet, id: u8, lead: u64, blocks: usize| {
         let (store, objects) = fleet;
         let mut frame = frame_for(MODEL, id, u64::from(id));
@@ -699,7 +678,6 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
         let owner = |turn: u8| unkeyed(fleet, base + turn, u64::from(turn) * 100, blocks);
         (1..=8_u8).map(owner).collect()
     };
-    // A short frame is of eight blocks, and a long one of 1,024 tokens.
     let (short, long) = (8, 64);
     let near_alone = [eight(&by_near, 0, short), eight(&by_near, 10, long)];
     let far_alone = [eight(&by_far, 0, short), eight(&by_far, 10, long)];
@@ -753,7 +731,6 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
     }
 }
 
-/// A two-depth profile cannot share one list of positions, so only its frames are lent no ring.
 #[test]
 fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
     let fleet_under = |bindings: &str| {
@@ -791,8 +768,6 @@ fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
         (20, 0xdda2_2bac_6f8c_d08f),
     ];
     let under = |fleet: &Fleet, base: u8| places.map(|(n, place)| placed(fleet, base + n, place));
-    // The single-profile baselines make a wrongly lent ring visible with the same
-    // key at two positions.
     let by_ring = under(&fleet_under(r#"{"profile":"ring"}"#), 0);
     assert!(
         by_ring[0].is_some() && by_ring[0] != by_ring[1],
@@ -809,8 +784,175 @@ fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
                {{"profile":"{of_short}"}}"#
         ))
     };
-    // Swap the first binding to check that ring lending follows the matched profile.
     let of_ring = under(&long("both", "ring"), 100);
     let of_both = under(&long("ring", "both"), 100);
     assert_eq!((of_ring, of_both), (by_ring, by_both), "ring's, both's");
+}
+
+#[test]
+fn a_frame_naming_a_profile_is_decided_when_the_binding_profile_sets_sent_report_delay_ms_under_a_load_limit(
+) {
+    let spec_at = |generation: u64, delay_ms: u32| {
+        let text = format!(
+            r#"{{
+                "apiVersion": "smg.policy/v1",
+                "generation": {generation},
+                "profiles": {{
+                    "p1": {{
+                        "filter": ["healthy"],
+                        "score": ["least-load"],
+                        "pick": "best",
+                        "sent_report_delay_ms": {delay_ms}
+                    }},
+                    "p2": {{ "filter": ["healthy"], "pick": "random" }}
+                }},
+                "admissions": {{
+                    "adm": {{
+                        "load_limits": {{
+                            "single": [{{
+                                "metrics": [{{ "name": "sent.requests", "multiplier": 1.0 }}],
+                                "limit": 2.0
+                            }}]
+                        }},
+                        "scheduler": {{
+                            "mode": "enforce",
+                            "retry_after_s": {{ "min": 1, "max": 5 }},
+                            "queues": [{{ "size": 4, "timeout_ms": 100 }}]
+                        }}
+                    }}
+                }},
+                "bindings": [{{
+                    "match": {{ "model": "*" }},
+                    "plan": "single",
+                    "profile": "p1",
+                    "admission": "adm",
+                    "override": "allowed"
+                }}]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        )
+    };
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    fleet(&store, &objects);
+    store
+        .apply(spec_at(1, 100))
+        .expect("above the unbound start");
+    let now = Instant::now();
+    let decided = |id: u8, name: &[u8]| {
+        served(
+            &store,
+            &objects,
+            naming(id, name),
+            GATEWAY,
+            (now, now),
+            None,
+        )
+    };
+
+    let own = decided(1, b"p1");
+    assert_eq!(shed_of(&own), None);
+    assert!(first(&own).is_some());
+
+    let overridden = decided(2, b"p2");
+    assert_eq!(shed_of(&overridden), None, "valid override p2 is decided");
+    assert!(first(&overridden).is_some());
+
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(shed_of(&decided(3, b"nobody")), declined);
+
+    store.apply(spec_at(2, 250)).expect("next generation");
+    let reloaded = decided(4, b"p2");
+    assert_eq!(shed_of(&reloaded), None, "override survives reload");
+    assert!(first(&reloaded).is_some());
+}
+
+#[test]
+fn a_frame_naming_a_profile_is_decided_when_only_a_load_limit_justifies_sent_timing() {
+    let spec_at = |generation: u64, timing: &str| {
+        let text = format!(
+            r#"{{
+                "apiVersion": "smg.policy/v1",
+                "generation": {generation},
+                "profiles": {{
+                    "p1": {{
+                        "filter": ["healthy"],
+                        "pick": "random",
+                        {timing}
+                    }},
+                    "p2": {{ "filter": ["healthy"], "pick": "random" }}
+                }},
+                "admissions": {{
+                    "adm": {{
+                        "load_limits": {{
+                            "single": [{{
+                                "metrics": [{{ "name": "sent.requests", "multiplier": 1.0 }}],
+                                "limit": 2.0
+                            }}]
+                        }},
+                        "scheduler": {{
+                            "mode": "enforce",
+                            "retry_after_s": {{ "min": 1, "max": 5 }},
+                            "queues": [{{ "size": 4, "timeout_ms": 100 }}]
+                        }}
+                    }}
+                }},
+                "bindings": [{{
+                    "match": {{ "model": "*" }},
+                    "plan": "single",
+                    "profile": "p1",
+                    "admission": "adm",
+                    "override": "allowed"
+                }}]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        )
+    };
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    fleet(&store, &objects);
+    store
+        .apply(spec_at(1, r#""sent_report_delay_ms": 100"#))
+        .expect("above the unbound start");
+    let now = Instant::now();
+    let decided = |id: u8, name: &[u8]| {
+        served(
+            &store,
+            &objects,
+            naming(id, name),
+            GATEWAY,
+            (now, now),
+            None,
+        )
+    };
+
+    let own = decided(1, b"p1");
+    assert_eq!(shed_of(&own), None);
+    assert!(first(&own).is_some());
+
+    let overridden = decided(2, b"p2");
+    assert_eq!(shed_of(&overridden), None, "valid override p2 is decided");
+    assert!(first(&overridden).is_some());
+
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(shed_of(&decided(3, b"nobody")), declined);
+
+    store
+        .apply(spec_at(2, r#""sent_ttl_ms": 5000"#))
+        .expect("next generation");
+    let reloaded = decided(4, b"p2");
+    assert_eq!(
+        shed_of(&reloaded),
+        None,
+        "override survives reload to sent_ttl_ms"
+    );
+    assert!(first(&reloaded).is_some());
 }

@@ -1,17 +1,11 @@
-//! When bindings match request facts, single placement checks whether the selected profile
-//! reads holders before lookup. That profile also governs overlap reports for host-filled columns.
-
 use super::*;
 
-/// A boundary at every block lets the cache-aware binding read and record sent prefixes.
 fn aware_by_size() -> AppliedSpec {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
     by_size(keyed_by_block(document))
 }
 
-/// Keep the original binding for prompts of at least four blocks. Shorter prompts use a profile
-/// that reads no holders.
 fn by_size(mut document: PolicySpec) -> AppliedSpec {
     let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
     let plain: ProfileSpec = serde_json::from_str(plain).expect("a profile");
@@ -31,8 +25,6 @@ fn kept(bed: &Bed) -> usize {
     record.map_or(0, |record| record.predictor.read().len())
 }
 
-/// Neither picks nor sheds under the plain binding record placements. The cache-aware profile
-/// can learn of those placements only through cache events.
 #[test]
 fn a_request_is_named_its_holders_where_the_profile_that_decides_it_reads_them() {
     let (affinity, _, _) = hosted(false);
@@ -80,8 +72,6 @@ fn a_fed_pick_states_its_overlap_where_the_requests_own_profile_reads_the_holder
     assert_eq!(bed.states(&others, 1), Overlap::NONE);
 }
 
-/// For long prompts here the table uses the same profile for naming and accounting. After its
-/// deadline the index alone decides. The plain binding still names no rows and records no send.
 #[test]
 fn an_accounting_time_is_read_from_the_profile_a_fact_of_the_request_picks() {
     let (affinity, _, index) = hosted(true);
@@ -105,8 +95,6 @@ fn an_accounting_time_is_read_from_the_profile_a_fact_of_the_request_picks() {
     assert_eq!(kept(&bed), held, "the record's count does not move");
 }
 
-/// With no request fields, a phase with a holder reader uses the list's table without a
-/// per-request check, even for a model whose profile reads no holders.
 #[test]
 fn a_document_that_states_no_request_field_names_holders_by_its_lists_table() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -139,8 +127,6 @@ fn a_document_that_states_no_request_field_names_holders_by_its_lists_table() {
     assert_eq!(bed.holders(&asked, NOW), [(1, 0, 4)]);
 }
 
-/// With `asking_by_placing_calls`, the two profiles can use separate caps. Their tables share the
-/// model's record, so the wide profile can see both workers the narrow profile sent to.
 #[test]
 fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() {
     use crate::{
@@ -188,6 +174,19 @@ fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() 
     assert_eq!(
         (cap(&bed.pool), later.len(), cap(&later[0])),
         (Some(16), 1, Some(1))
+    );
+    assert!(
+        Arc::ptr_eq(
+            bed.pool.rows.get().expect("rows"),
+            later[0].rows.get().expect("rows")
+        ),
+        "one list, one set of its rows"
+    );
+    let table = |pool: &PoolAffinity| pool.table.load_full().expect("the set's table");
+    let (own, theirs) = (table(&bed.pool), table(&later[0]));
+    assert!(
+        own.by_id.is(&theirs.by_id),
+        "the later set's table reads the list's map"
     );
     assert_eq!(rows(&prompt(5_000, 5)), [(1, 0, 3), (2, 0, 3)]);
 }

@@ -33,7 +33,6 @@ impl ClassifyResponseProcessingStage {
             return vec![];
         }
 
-        // Subtract the maximum before exponentiation for numerical stability.
         let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
 
         let exp_vals: Vec<f32> = logits.iter().map(|&x| (x - max_logit).exp()).collect();
@@ -41,7 +40,6 @@ impl ClassifyResponseProcessingStage {
         let sum: f32 = exp_vals.iter().sum();
 
         if sum == 0.0 {
-            // Fall back to uniform probabilities to avoid division by zero.
             let n = exp_vals.len();
             return vec![1.0 / n as f32; n];
         }
@@ -60,7 +58,6 @@ impl ClassifyResponseProcessingStage {
             .unwrap_or(0)
     }
 
-    /// Fall back to `LABEL_N` when the mapping or the class entry is missing.
     fn get_label(id2label: Option<&HashMap<u32, String>>, class_idx: u32) -> String {
         id2label
             .and_then(|id2label| id2label.get(&class_idx))
@@ -68,8 +65,6 @@ impl ClassifyResponseProcessingStage {
             .unwrap_or_else(|| format!("LABEL_{class_idx}"))
     }
 
-    /// Borrow the primary model card's `id2label` once per batch, using the prefill worker for
-    /// disaggregated requests. No worker or primary card means no mapping.
     fn id2label_from_context(ctx: &DispatchContext) -> Option<&HashMap<u32, String>> {
         let worker = match ctx.workers.as_ref()? {
             WorkerSelection::Single { worker } => worker.worker(),

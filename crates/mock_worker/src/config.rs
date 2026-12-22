@@ -1,5 +1,3 @@
-//! Runtime configuration for the mock worker fleet, parsed from CLI flags.
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -13,205 +11,62 @@ use crate::{
     kv_zmq::{KvZmqConfig, Wire},
 };
 
-/// Configuration shared by every mocked HTTP and gRPC worker in the process.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Bind address for every listener.
     pub host: String,
-    /// First HTTP port; `http_count` workers bind `[http_base_port, +count)`.
     pub http_base_port: u16,
-    /// Number of HTTP workers to start.
     pub http_count: u16,
-    /// First gRPC port; `grpc_count` workers bind `[grpc_base_port, +count)`.
     pub grpc_base_port: u16,
-    /// Number of gRPC workers to start.
     pub grpc_count: u16,
-    /// Data-parallel ranks per gRPC worker (realistic engines only): the
-    /// worker advertises `dp_size`, runs one engine per rank, places a request
-    /// on its `data_parallel_rank` when pinned and on the rank with the fewest
-    /// requests of its own otherwise, and reports one `GetLoads` entry and one
-    /// KV-event stream per rank. 1 (the default) is a single-rank engine.
     pub grpc_dp_size: u16,
-    /// The scheduler proto the gRPC workers serve (`--grpc-wire`). The
-    /// gateway tells a worker's runtime by the proto whose health check it
-    /// answers, so a worker serves exactly one.
+    /// The scheduler proto the gRPC workers serve (`--grpc-wire`); exactly one, as the
+    /// gateway tells a worker's runtime by the proto whose health check it answers.
     pub grpc_wire: SchedulerWire,
-    /// Frontend handshake `ipc://` address ZMQ mock engines connect to (they
-    /// dial the SMG/test frontend, which binds the sockets).
     pub zmq_handshake: Option<String>,
-    /// Number of ZMQ mock EngineCore ranks to start (each a DP rank).
     pub zmq_count: u16,
-    /// Engine index of the first ZMQ rank; ranks use `[start, start+count)`.
     pub zmq_start_index: u32,
-    /// A ZMQ rank's step period in milliseconds. When set, the rank sends an
-    /// engine's steps: one message per period carrying the next output of
-    /// every request that has one; a request that produced faster than the
-    /// period waits its turn, one output per step. Zero, the default, sends
-    /// one message per token as it comes, the shape the tests have read so
-    /// far.
     pub zmq_step_ms: u64,
-    /// Whether the ZMQ ranks of this process step as one lockstep
-    /// data-parallel group (`--zmq-lockstep`): they advertise the group's
-    /// size at the handshake, sync every step, park together when no rank
-    /// has work (each reports the drained wave) and wake on the frontend's
-    /// wave start, the engine side of the wave protocol the gateway's
-    /// connector drives. Off, the default, every rank is an independent
-    /// engine.
     pub zmq_lockstep: bool,
-    /// How long after reading an add a ZMQ rank's loop sees it, in
-    /// milliseconds (`--zmq-add-delay-ms`): an engine's input thread decodes
-    /// and preprocesses a request before its loop does, a wave start it hands
-    /// over at once. Zero, the default, hands an add over as it is read.
     pub zmq_add_delay_ms: u64,
-    /// Model id advertised by every worker (one model, many replicas).
     pub model_id: String,
-    /// Tokenizer path advertised by gRPC workers (for gateway autoload).
     pub tokenizer_path: String,
-    /// The model's sampling defaults as a gRPC worker's model info reports
-    /// them: the compact JSON of the `generation_config.json` keys an engine
-    /// servicer advertises (`temperature`, `top_p`, `top_k`, `min_p`,
-    /// `repetition_penalty`), read from the model directory at startup; empty
-    /// when the model is not a directory or its config declares none.
     pub default_sampling_params_json: String,
-    /// Simulated per-request generation latency (canned mode only).
     pub gen_delay: Duration,
-    /// Number of canned output tokens per generation; also the default output
-    /// length for realistic mode when a request omits `max_tokens`.
     pub output_tokens: u32,
-    /// When true, each worker runs the realistic continuous-batching engine
-    /// simulator ([`EngineParams`]); when false, the cheap canned path.
     pub realistic: bool,
-    /// Engine-simulator parameters (only used when `realistic`).
     pub engine: EngineParams,
-    /// Per-worker KV pools in tokens, in place of the fleet's
-    /// (`--worker-kv-tokens`), keyed by the worker's name as it registers
-    /// itself (`grpc:<port>`, `http:<port>`, `zmq:<index>`; a data-parallel
-    /// worker's ranks share its entry).
     pub worker_kv_tokens: BTreeMap<String, u64>,
-    /// Per-worker pass-time scales (`--worker-pass-time-scale`,
-    /// [`EngineParams::pass_time_scale`]), keyed the same way.
     pub worker_pass_time_scale: BTreeMap<String, f64>,
-    /// Named values the named workers state in their load reports
-    /// (`--worker-load-values`), keyed the same way; a data-parallel rank's
-    /// own name (`grpc:<port>:r<k>`) states that rank's list in place of
-    /// its worker's. A worker states its list as given, in the flag's
-    /// order and under no bound, on every load path it has: each wire's
-    /// `GetLoads`, `/v1/loads` and the pushed load record.
     pub worker_load_values: BTreeMap<String, Vec<NamedValue>>,
-    /// Extra `server_args` entries the gRPC `GetServerInfo` advertises, as
-    /// string values (e.g. `rl.control_url`). Empty leaves `server_args` unset.
     pub server_args: BTreeMap<String, String>,
-    /// Weight version stamped on every gRPC generate chunk and completion;
-    /// `None` leaves the field unset, like an engine that predates it.
     pub weight_version: Option<String>,
-    /// Port of the process-wide admin API (fleet, request records, cache
-    /// dumps, resets); off when `None`.
     pub admin_port: Option<u16>,
-    /// How long a termination signal (SIGTERM or SIGINT) lets the requests
-    /// in flight finish before the process exits regardless; no worker
-    /// accepts new work from the signal on.
     pub drain_timeout: Duration,
-    /// Context length advertised to the gateway (`max_context_length`,
-    /// `max_req_input_len`, `max_model_len`).
     pub context_length: u32,
-    /// Prompt tokens each image, audio or video part of an HTTP chat or
-    /// Messages request adds where the part stands among the tokens of its
-    /// text: what the prefill and the usage of a simulated or scripted answer
-    /// count for the item. The HTTP wires otherwise read a
-    /// prompt by its text alone (the gRPC wires get the prompt with its media
-    /// expanded by the gateway), so none is the default. Set, the HTTP
+    /// Zero, the default: the HTTP wires read a prompt by its text alone. When set, the HTTP
     /// generate routes also take a body past axum's 2 MiB default.
     pub media_tokens_per_item: u32,
-    /// Largest gRPC message a worker decodes or encodes, in bytes. A gateway
-    /// sends a prompt's token ids as one `Generate`, and a million of them are
-    /// a few megabytes; tonic's own default (4 MiB) refuses that, while the
-    /// engine servicers run without a limit, so none is the default.
+    /// Tonic's 4 MiB default refuses a prompt's token ids sent as one `Generate`, while the engine
+    /// servicers run without a limit, so none is the default.
     pub grpc_max_message_bytes: usize,
-    /// Whether the gRPC wires serve the subscription to KV-cache events
-    /// (`--grpc-kv-events`). With false it is refused as by an engine
-    /// without the call, so a gateway hears no KV event from this process
-    /// over gRPC, while the engines keep their prefix cache and the load
-    /// records alone stay served. The ZMQ publishers are not touched.
     pub grpc_kv_events: bool,
-    /// The API key every gRPC call must carry as `authorization: Bearer KEY`,
-    /// on every service, health included; a call without it, or with another,
-    /// is refused `UNAUTHENTICATED`. `None`, the default, asks for no key.
     pub grpc_api_key: Option<ApiKey>,
-    /// vLLM-wire ZMQ KV-event publishers (realistic engines only): the first
-    /// PUB port; worker `i` publishes on `base + 2i` and answers replay on
-    /// `base + 2i + 1`. Off when `None`.
     pub kv_events_zmq_base_port: Option<u16>,
-    /// Whether the publishers serve replay requests (ROUTER at `port + 1`).
     pub kv_events_replay: bool,
-    /// Topic frame of every published message (vLLM's default is empty).
     pub kv_events_topic: String,
-    /// Batches each publisher keeps for replay.
     pub kv_events_buffer_steps: usize,
-    /// Which engine's wire the publishers speak.
     pub kv_events_wire: Wire,
-    /// Which backend's load report the workers imitate (`GetLoads`, `/v1/loads`).
     pub loads_like: LoadsLike,
-    /// What the load record says of the mock's wire: `true` imitates an
-    /// engine that reports every scheduler step (vLLM's stats-only step
-    /// batches), `false` (the default) a wire that carries token batches
-    /// only, whose silence the gateway judges against its prefill bound.
     pub step_reports: bool,
-    /// What the gRPC workers' model info says of vision input from their
-    /// start (`--supports-vision`): the `supports_vision` entry of the info
-    /// the admin API patches, seeded. Unset, each wire answers as it does
-    /// with no entry.
     pub supports_vision: Option<bool>,
-    /// The role of a process's HTTP workers alone, or of its gRPC workers
-    /// and ZMQ ranks together, in a disaggregated fleet
-    /// (`--worker-type`): a prefill worker answers every request with the
-    /// prompt side's completion alone and binds its bootstrap port, a decode
-    /// worker generates as a regular one, an encode worker answers the
-    /// encoder's side of the media handoff (the vLLM gRPC wire's encoder
-    /// completion with the media identity and a transfer handle per item,
-    /// the TokenSpeed and the SGLang gRPC wires' encoder service); each
-    /// advertises the role in its
-    /// server info as the engines do (`disaggregation_mode`, or `kv_role`
-    /// and `ec_role` behind their connectors on the vLLM wire; the ZMQ ranks
-    /// declare it in their handshake). One process gives the role to its HTTP
-    /// workers alone or to its gRPC workers and ZMQ ranks together, the encode
-    /// role to the gRPC wire's alone. `None` is a regular worker.
     pub role: Option<Role>,
-    /// How long an encode worker takes for each media reference it encodes,
-    /// in milliseconds (`--encode-ms-per-item`): an admitted request's answer
-    /// waits that long for each reference it takes, on every wire of the
-    /// encode role, so a bench of media processing holds a known engine-side
-    /// cost per item. A prefill served by gRPC workers of the TokenSpeed or
-    /// SGLang wire with no ZMQ rank, whose engine waits on the embeddings an
-    /// encode worker sends it, holds its answer that long for each media item
-    /// an encode worker encodes for the request. Zero, the default, answers
-    /// once the request is admitted.
     pub encode_ms_per_item: u64,
-    /// First bootstrap port of the prefill or encode workers
-    /// (`--bootstrap-base-port`): worker `i` binds `base + i` (a ZMQ rank `I`
-    /// binds `base + grpc_count + I`, after the gRPC workers), where a
-    /// partner's engine would rendezvous for the handoff, and advertises it
-    /// (`disaggregation_bootstrap_port`); the gateway probes it. `None` binds
-    /// and advertises nothing, and is refused for a ZMQ prefill rank: its
-    /// handshake is the only place the port reaches the gateway.
     pub bootstrap_base_port: Option<u16>,
-    /// Whether a gRPC worker in the prefill role runs each prompt on its
-    /// realistic engine (`--prefill-engine`): the prompt is admitted as a
-    /// request of no output, so the engine's prefix cache, its request
-    /// records, its KV events and its load record see it, and the prompt
-    /// side's completion carries the engine's cached count once the engine
-    /// has prefilled the prompt. False answers without the engine.
     pub prefill_engine: bool,
-    /// The pairing protocol the process environment names
-    /// (`SMG_PAIRING_PROTOCOL`), advertised in the gRPC workers' server args
-    /// as the engine servicers advertise theirs (`pairing_protocol`): the
-    /// gateway pairs a prefill and a decode worker on it alone when set.
     pub pairing_protocol: Option<String>,
-    /// Settings for replay testing (gRPC workers only).
     pub replay: ReplayConfig,
 }
 
-/// A worker's API key, its debug form redacted, so no print of a [`Config`]
-/// holds it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(pub String);
 
@@ -221,56 +76,22 @@ impl std::fmt::Debug for ApiKey {
     }
 }
 
-/// Settings for replaying recorded requests through the gateway against
-/// this mock. Kept in one struct so that adding a replay flag does not
-/// touch every `Config` literal.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayConfig {
-    /// `--capture PATH`: append every gRPC `Generate` request to `PATH`,
-    /// one JSON object per line.
     pub capture: Option<PathBuf>,
-    /// `--script PATH`: a JSONL of scripted answers keyed by the prompt's
-    /// token ids, served on every wire ahead of the engine
-    /// ([`crate::script`]).
     pub script: Option<PathBuf>,
-    /// `--record-upstream URL`: the gRPC workers serve no engine of their
-    /// own: every call is forwarded to the engine at `URL` and its answer
-    /// handed back as it came.
     pub record_upstream: Option<String>,
-    /// `--record PATH`: beside `--record-upstream`, append every `Generate`
-    /// exchange to `PATH` as lines `--script` reads.
     pub record: Option<PathBuf>,
 }
 
-/// A worker's role in a disaggregated fleet (`--worker-type`, on the HTTP
-/// workers, the gRPC workers and the ZMQ ranks; the gateway's worker API
-/// spells it `worker_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Answers every request with the prompt side's completion alone and
-    /// binds its bootstrap port: the side a gateway in PD mode sends the
-    /// prompt to first.
     Prefill,
-    /// Generates as a regular worker: the side whose output the client reads.
     Decode,
-    /// Answers the encoder's side of a request's media handoff and binds its
-    /// bootstrap port when given one: the side a gateway in
-    /// encode-prefill-decode mode sends a request's media to first. On the
-    /// vLLM wire that is the encoder's completion to every request (no
-    /// output, the media identity, one encoder-cache transfer handle per
-    /// media item), as its scheduler proto carries the handoff; on the
-    /// TokenSpeed wire it is the engine's encoder service beside the
-    /// scheduler, whose `Encode` accepts the media with its rendezvous rooms
-    /// while `Generate` is refused; on the SGLang wire it is the engine's
-    /// encoder service on the scheduler's port, whose `Encode` accepts a
-    /// request's media references of one modality, beside a prefill worker
-    /// that answers the prepared layout first and a decode worker that
-    /// takes it. The HTTP workers have no encode role.
     Encode,
 }
 
 impl Role {
-    /// The role as the engines' server args spell it (`disaggregation_mode`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Prefill => "prefill",
@@ -279,9 +100,6 @@ impl Role {
         }
     }
 
-    /// Whether this role binds a bootstrap port when given one: the sides a
-    /// partner's engine comes to for a handoff (a decode partner to the
-    /// prefill side's, a prefill partner to the encoder's).
     pub fn hosts_rendezvous(self) -> bool {
         matches!(self, Self::Prefill | Self::Encode)
     }
@@ -302,33 +120,20 @@ impl std::str::FromStr for Role {
     }
 }
 
-/// The scheduler proto a gRPC worker serves (`--grpc-wire`): four of the
-/// engine wires the gateway's gRPC client speaks (all but MLX). The canned and
-/// scripted answers, the realistic engine and the rank placement are the
-/// same behind each, and so are the roles but on the TensorRT-LLM wire, which
-/// takes none; the wire module shapes the messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SchedulerWire {
     #[default]
     TokenSpeed,
     Vllm,
     Sglang,
-    /// The TensorRT-LLM engine's service, served with no role.
     Trtllm,
 }
 
 impl SchedulerWire {
-    /// Whether this wire's load report counts the context tokens a rank's
-    /// requests hold (`num_resident_tokens`). On such a wire the polled
-    /// answer and the pushed record both carry the figure; on a wire whose
-    /// engine reports none, neither does.
     pub fn counts_resident_tokens(self) -> bool {
         matches!(self, Self::TokenSpeed)
     }
 
-    /// The field of this wire's generate request that carries a disaggregated
-    /// request's KV rendezvous (the prefill side's bootstrap server and the
-    /// room both sides meet under, or the vLLM connector's parameters).
     pub fn rendezvous_field(self) -> &'static str {
         match self {
             Self::TokenSpeed => "kv_bootstrap_info",
@@ -337,17 +142,12 @@ impl SchedulerWire {
         }
     }
 
-    /// Whether the gateway names the rendezvous to this wire's prefill side
-    /// as well as its decode side. TokenSpeed and SGLang send one bootstrap
-    /// triple to both halves of a pair. vLLM's connector parameters go to the
-    /// decode side, which pulls the KV from the prefill they name, and reach
-    /// the prefill only when the gateway relays a connector's own, so a
-    /// prefill on that wire takes a request without them.
+    /// vLLM's connector parameters go to the decode side and reach the prefill only when the
+    /// gateway relays a connector's own, so a prefill on that wire takes a request without them.
     pub fn prefill_takes_rendezvous(self) -> bool {
         !matches!(self, Self::Vllm)
     }
 
-    /// The wire as the flag spells it, and as the gateway names the runtime.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::TokenSpeed => "tokenspeed",
@@ -374,11 +174,8 @@ impl std::str::FromStr for SchedulerWire {
     }
 }
 
-/// Timing flags collected while parsing; resolved into one [`TimingModel`]
-/// at the end so flag order does not matter.
 #[derive(Default)]
 struct TimingFlags {
-    /// `polynomial`, `linear` or `fit:<path>`.
     kind: Option<String>,
     prefill_poly: Option<[f64; 3]>,
     decode_poly: Option<[f64; 3]>,
@@ -388,7 +185,6 @@ struct TimingFlags {
 }
 
 impl TimingFlags {
-    /// The model, and the calibration it came from (for its capacity and overhead).
     fn resolve(self) -> Result<(TimingModel, Option<Calibration>), String> {
         if let Some(path) = self.kind.as_deref().and_then(|k| k.strip_prefix("fit:")) {
             let calibration = Calibration::load(path)?;
@@ -490,27 +286,19 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Parse the configuration from `std::env::args`, falling back to
-    /// defaults, with what the environment names (`SMG_PAIRING_PROTOCOL`).
-    /// A recorder the flags ask for is checked here: an address that does
-    /// not parse or names no scheme, or one of its two files that cannot be
-    /// opened, is an error.
     pub fn from_args() -> Result<Self, String> {
         let mut cfg = Self::parse(std::env::args().skip(1))?;
         cfg.pairing_protocol = std::env::var("SMG_PAIRING_PROTOCOL")
             .ok()
             .map(|protocol| protocol.trim().to_string())
             .filter(|protocol| !protocol.is_empty());
-        // A recorder that cannot start is a config error: each gRPC worker
-        // opens it again, and one that cannot would stop while the process
-        // kept running, so it is checked once here.
+        // Checked once here: each gRPC worker opens the recorder again, and one that cannot start
+        // would stop while the process kept running.
         crate::grpc::recorder_starts(&cfg)
             .map_err(|e| format!("cannot start the recorder: {e}"))?;
         Ok(cfg)
     }
 
-    /// Parse the configuration from command-line flags, without the program
-    /// name.
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut timing = TimingFlags::default();
@@ -691,8 +479,6 @@ impl Config {
         let (model, calibration) = timing.resolve()?;
         cfg.engine.timing = model;
         if let Some(c) = calibration {
-            // The calibration's block size, capacity and overhead apply unless
-            // the flags say otherwise.
             if let (Some(bs), false) = (c.block_size, block_size_given) {
                 cfg.engine.block_size = bs;
             }
@@ -711,6 +497,9 @@ impl Config {
         }
         if let Some(blocks) = kv_blocks {
             cfg.engine.kv_capacity_tokens = blocks * u64::from(cfg.engine.block_size);
+        }
+        if cfg.engine.block_size == 0 {
+            return Err("--block-size must be at least 1".to_string());
         }
         if cfg.http_count == 0 && cfg.grpc_count == 0 && cfg.zmq_count == 0 {
             return Err(format!(
@@ -769,6 +558,9 @@ impl Config {
         if cfg.zmq_count > 0 && cfg.zmq_handshake.is_none() {
             return Err("--zmq-handshake <ipc://…> is required when --zmq-count > 0".to_string());
         }
+        if cfg.zmq_count > 0 && cfg.context_length == 0 {
+            return Err("--context-length must be at least 1 when --zmq-count > 0".to_string());
+        }
         if cfg.zmq_lockstep && cfg.zmq_count < 2 {
             return Err(
                 "--zmq-lockstep needs --zmq-count of 2 or more: a lockstep group is several ranks"
@@ -819,8 +611,6 @@ impl Config {
         }
         let encode_waits = match cfg.role {
             Some(Role::Encode) => true,
-            // Only a gRPC prefill answer waits: an HTTP worker or a ZMQ rank
-            // answers at once and would drop the cost.
             Some(Role::Prefill) => {
                 cfg.grpc_count > 0
                     && cfg.zmq_count == 0
@@ -873,16 +663,17 @@ impl Config {
 }
 
 impl Config {
-    /// The engine of the worker named `worker` (`grpc:<port>`, `http:<port>`,
-    /// `zmq:<index>`; every rank of a worker of several): the fleet's, with
-    /// the worker's own KV pool (`--worker-kv-tokens`) and pass-time scale
-    /// (`--worker-pass-time-scale`). Its own pool changes how much it holds,
-    /// not how long its steps take: its decode cost keeps the fleet's pool as
-    /// its reference, unless a calibration gave the reference. Its synthetic
-    /// output keeps to the ids the worker's tokenizer decodes, where
-    /// `--tokenizer` names local files; an HTTP worker sends text and no id,
-    /// so its engine keeps the ids drawn and loads no tokenizer for them.
     pub fn engine_for(&self, worker: &str) -> EngineParams {
+        let mut params = self.engine_params_for(worker);
+        if !worker.starts_with("http:") {
+            params.output_table = crate::script::output_table(self);
+        }
+        params
+    }
+
+    /// The worker's limits and overrides, without the tokenizer's output table (so no tokenizer
+    /// load); spawn an engine from [`Config::engine_for`], which attaches it.
+    pub(crate) fn engine_params_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine.clone();
         if let Some(&tokens) = self.worker_kv_tokens.get(worker) {
             params
@@ -893,15 +684,9 @@ impl Config {
         if let Some(&scale) = self.worker_pass_time_scale.get(worker) {
             params.pass_time_scale = scale;
         }
-        if !worker.starts_with("http:") {
-            params.output_table = crate::script::output_table(self);
-        }
         params
     }
 
-    /// The named values rank `rank` of the worker named `worker` states in
-    /// its load reports (`--worker-load-values`): the rank's own list where
-    /// its name (`<worker>:r<rank>`) has one, else its worker's, else none.
     pub fn load_values(&self, worker: &str, rank: impl std::fmt::Display) -> Vec<NamedValue> {
         if self.worker_load_values.is_empty() {
             return Vec::new();
@@ -913,11 +698,6 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// Refuse named values no report would state: those of a name that is
-    /// no gRPC or HTTP worker of this process and no rank of one. A ZMQ
-    /// rank's report has no place for a named value. A rank is named as
-    /// the ranks are listed, `r1` and never `r01` ([`Self::worker_of_rank`]):
-    /// under another spelling its list would be taken and never read.
     fn check_load_values(&self) -> Result<(), String> {
         for worker in self.worker_load_values.keys() {
             let reports = !worker.starts_with("zmq:")
@@ -933,19 +713,10 @@ impl Config {
         Ok(())
     }
 
-    /// Whether the gRPC workers of `role` run their engine's passes: the
-    /// decode role, and the prefill role under `--prefill-engine true`.
     fn runs_passes(&self, role: Role) -> bool {
         role == Role::Decode || (role == Role::Prefill && self.prefill_engine)
     }
 
-    /// Refuse a per-worker override that would not take: one on a canned
-    /// engine or on a prefill or encode worker (neither runs its engine's
-    /// passes; a gRPC prefill worker under `--prefill-engine true` does and
-    /// takes one), one naming no worker of this process (a data-parallel rank's
-    /// name included: an override names the whole worker), a pool under one
-    /// block or, where decode reads utilisation, over the largest pool its
-    /// cost is measured against, and a scale outside 0.001 to 1000.
     fn check_worker_overrides(&self) -> Result<(), String> {
         let pools = self
             .worker_kv_tokens
@@ -961,8 +732,6 @@ impl Config {
                     "{flag} sets a realistic engine's parameters: it needs --engine realistic"
                 ));
             }
-            // Under `--prefill-engine true` the prefill role's gRPC workers
-            // run their engine; its HTTP workers answer without it.
             let on_engine = self.role == Some(Role::Decode) || worker.starts_with("grpc:");
             if let Some(role) = self
                 .role
@@ -988,8 +757,6 @@ impl Config {
             }
         }
         let block = u64::from(self.engine.block_size);
-        // Past the pool a utilisation-based decode cost is measured against,
-        // the cost stops growing; the linear model reads no utilisation.
         let reads_utilisation = !matches!(self.engine.timing, TimingModel::Linear { .. });
         let fleet = self.engine.kv_capacity_tokens;
         let cap = self
@@ -1022,16 +789,10 @@ impl Config {
         Ok(())
     }
 
-    /// Whether `worker` is the name of one of this process's workers, as it
-    /// registers it: `grpc:<port>` and `http:<port>` on their wire's ports,
-    /// `zmq:<index>` on the ZMQ ranks' engine indexes. A listener is named
-    /// by the port it binds, so port 0 names no worker: one on an assigned
-    /// port has no name a flag can state.
     fn serves(&self, worker: &str) -> bool {
         let Some((wire, id)) = worker.split_once(':') else {
             return false;
         };
-        // A decimal id with no sign or leading zero, as the name is written.
         let Some(id) = id.parse::<u32>().ok().filter(|n| n.to_string() == id) else {
             return false;
         };
@@ -1049,12 +810,8 @@ impl Config {
             .is_some_and(|offset| offset < u32::from(count))
     }
 
-    /// The worker a data-parallel rank's name (`grpc:<port>:r<k>`, as the
-    /// admin API lists the ranks) belongs to, when it is a rank of one of
-    /// this process's gRPC workers.
     fn worker_of_rank<'a>(&self, name: &'a str) -> Option<&'a str> {
         let (whole, rank) = name.rsplit_once(":r")?;
-        // A decimal rank with no sign or leading zero, as the ranks are listed.
         let rank = rank
             .parse::<u16>()
             .ok()
@@ -1063,14 +820,6 @@ impl Config {
         (is_rank && whole.starts_with("grpc:") && self.serves(whole)).then_some(whole)
     }
 
-    /// Refuse the shared KV tier's flags where the tier would not take: on a
-    /// canned engine, on prefill or encode workers (neither runs its engine's
-    /// passes, which write and restore the tier; gRPC prefill workers under
-    /// `--prefill-engine true` do and take it), with prefix caching off (a
-    /// restore continues a prefix hit), on an engine whose cache groups are
-    /// not one main-attention group (the tier holds whole blocks of one
-    /// group), and a restore price with no tier or one that is not a finite
-    /// number of at least 0.
     fn check_global_l3(&self) -> Result<(), String> {
         let (blocks, ms) = (
             self.engine.global_l3_blocks,
@@ -1125,10 +874,6 @@ impl Config {
         Ok(())
     }
 
-    /// The bootstrap port of worker number `index` (its offset from its
-    /// wire's base port, `--grpc-base-port` or `--http-base-port`):
-    /// `--bootstrap-base-port` plus the offset for a
-    /// prefill or encode worker given one, `None` for every other worker.
     pub fn bootstrap_port_for(&self, index: u16) -> Option<u16> {
         if !self.role.is_some_and(Role::hosts_rendezvous) {
             return None;
@@ -1136,15 +881,8 @@ impl Config {
         self.bootstrap_base_port?.checked_add(index)
     }
 
-    /// The KV-event publisher of worker number `index` (gRPC workers first,
-    /// then ZMQ ranks), when publishing is on and the engine is realistic.
-    /// `dp_rank` is the rank the engine advertises: 0 for a gRPC worker, the
-    /// engine index for a ZMQ rank. The publisher names it where this process
-    /// shows an engine of several ranks: a ZMQ rank past rank 0, or one of
-    /// several ZMQ ranks of this process (a gRPC worker publishes for one rank
-    /// alone). A ZMQ rank 0 alone in its process names none, also as rank 0
-    /// of a group split over processes, which it cannot tell from an engine
-    /// of one rank.
+    /// A ZMQ rank 0 alone in its process names no rank, also as rank 0 of a group split over
+    /// processes, which it cannot tell from an engine of one rank.
     pub(crate) fn kv_zmq_for(&self, index: u16, dp_rank: i32) -> Option<KvZmqConfig> {
         if !self.realistic {
             return None;
@@ -1174,7 +912,6 @@ fn parse<T: std::str::FromStr>(raw: String, flag: &str) -> Result<T, String> {
         .map_err(|_| format!("invalid value for {flag}: {raw}"))
 }
 
-/// A comma-separated list of token ids.
 fn parse_ids(raw: String, flag: &str) -> Result<Vec<u32>, String> {
     raw.split(',')
         .map(|id| {
@@ -1185,8 +922,6 @@ fn parse_ids(raw: String, flag: &str) -> Result<Vec<u32>, String> {
         .collect()
 }
 
-/// `worker=value,...`: a setting per worker, keyed by the worker's name, each
-/// worker named once over every use of the flag.
 fn parse_per_worker<T: std::str::FromStr>(
     raw: String,
     flag: &str,
@@ -1210,11 +945,6 @@ fn parse_per_worker<T: std::str::FromStr>(
     Ok(())
 }
 
-/// `worker=name:value[:unit[:age_ms]],...`: the named values a worker
-/// states in its load reports. A worker named again states one more value,
-/// in the flag's order. The value is any number a float reads, one that is
-/// not finite included, and a name may be empty or stated twice: a bed
-/// states what a report's bounds drop.
 fn parse_load_values(
     raw: &str,
     flag: &str,
@@ -1248,10 +978,6 @@ fn parse_load_values(
     Ok(())
 }
 
-/// `kind[:window],...`: the KV cache groups a realistic engine publishes,
-/// exactly one of them its main-attention group, at any index (`full_attention`
-/// alone by default; a hybrid engine adds `sliding_window:<tokens>` or `mamba`
-/// groups, and may publish its main group behind them).
 fn parse_kv_cache_groups(raw: String, flag: &str) -> Result<Vec<KvCacheGroup>, String> {
     let invalid = || format!("invalid value for {flag}: {raw}");
     let groups = raw
@@ -1298,8 +1024,6 @@ fn parse_kv_cache_groups(raw: String, flag: &str) -> Result<Vec<KvCacheGroup>, S
             KvCacheGroup::MAIN_KINDS.join(", ")
         ));
     }
-    // A model without a main-attention group (every attention layer a
-    // sliding window) starts with its window group.
     if main == 0 && !KvCacheGroup::WINDOW_KINDS.contains(&groups[0].kind.as_str()) {
         return Err(format!(
             "{flag}: a model without a main-attention group starts with a window group (one of {}), not {}",
@@ -1310,7 +1034,6 @@ fn parse_kv_cache_groups(raw: String, flag: &str) -> Result<Vec<KvCacheGroup>, S
     Ok(groups)
 }
 
-/// The flags, as `--help` prints them.
 pub fn usage() -> String {
     "mock-worker — multi-port mock HTTP/gRPC inference workers for SMG scale testing\n\n\
      Flags:\n\
@@ -1476,8 +1199,6 @@ pub fn usage() -> String {
         .to_string()
 }
 
-/// The `generation_config.json` keys an engine servicer reports as the
-/// model's sampling defaults, in the order they are written.
 const SAMPLING_DEFAULT_KEYS: [&str; 5] = [
     "temperature",
     "top_p",
@@ -1486,11 +1207,6 @@ const SAMPLING_DEFAULT_KEYS: [&str; 5] = [
     "repetition_penalty",
 ];
 
-/// The sampling defaults of the model at `model_dir`, as an engine servicer
-/// reports them: the compact JSON of `SAMPLING_DEFAULT_KEYS` present and
-/// non-null in `generation_config.json`. Empty when `model_dir` is not a
-/// directory (a model id, a file), has no such config, the file does not
-/// parse, or it declares none of the keys.
 pub fn sampling_defaults_json(model_dir: &Path) -> String {
     if !model_dir.is_dir() {
         return String::new();
@@ -1498,9 +1214,8 @@ pub fn sampling_defaults_json(model_dir: &Path) -> String {
     let path = model_dir.join("generation_config.json");
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
-        // A model without the file declares no defaults; anything else that
-        // keeps the file from being read is said, so a bed with a broken
-        // fixture does not read like such a model.
+        // A model without the file declares no defaults; any other failure to read it is
+        // warned, so a bed with a broken fixture does not read like such a model.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
         Err(e) => {
             tracing::warn!("{}: not read, no sampling defaults: {e}", path.display());
@@ -1548,9 +1263,6 @@ mod tests {
         Config::parse(flags.iter().map(|flag| (*flag).to_string()))
     }
 
-    /// A per-worker override changes the named worker's engine alone: its
-    /// pool, with the fleet's pool kept as its decode reference (or a
-    /// calibration's, when one gave it), and its pass-time scale.
     #[test]
     fn a_worker_override_changes_the_named_workers_engine_alone() {
         let cfg = parse(&[
@@ -1592,12 +1304,6 @@ mod tests {
         );
     }
 
-    /// `--worker-load-values` gives a worker its named values in the flag's
-    /// order, a worker named again one more, and a rank's own name that
-    /// rank's list in place of its worker's. A value that is not finite is
-    /// stated as given. A name that is no gRPC or HTTP worker of the process
-    /// and no rank of one is refused, a rank spelled another way than its
-    /// report names it among them, and so is an item with no number.
     #[test]
     fn load_values_are_stated_per_worker_and_per_rank_in_the_flags_order() {
         let fleet = [
@@ -1667,9 +1373,6 @@ mod tests {
         ] {
             refused(item, "want worker=name:value");
         }
-        // Two workers this process serves and no flag can give a value: a
-        // ZMQ rank, whose report has no place for one, and an HTTP worker
-        // on an assigned port, which is named by the port it binds.
         for (fleet, worker) in [
             (
                 ["--zmq-count", "1", "--zmq-handshake", "ipc://unused"],
@@ -1688,12 +1391,6 @@ mod tests {
         }
     }
 
-    /// A per-worker override that would not take is refused: one on a canned
-    /// engine or a prefill worker, one naming no worker of the process (as
-    /// no worker is named, past the port range, or a data-parallel rank), one
-    /// naming a worker twice, a pool under one block or over the fleet's and
-    /// a calibration's (any size under linear timing), a scale outside 0.001
-    /// to 1000, an item with no `=`.
     #[test]
     fn a_worker_override_is_refused_unless_it_takes() {
         let fleet = [
@@ -1789,7 +1486,6 @@ mod tests {
             ],
             "a rank of grpc:19001",
         );
-        // A rank the worker does not have is no worker either.
         for (size, rank) in [("1", "grpc:19000:r0"), ("2", "grpc:19001:r2")] {
             let flag = format!("{rank}=65536");
             refused(
@@ -1797,7 +1493,6 @@ mod tests {
                 "no worker of this process",
             );
         }
-        // The linear model's decode reads no utilisation, so no pool is too large.
         with(&[
             "--timing",
             "linear",
@@ -1807,7 +1502,6 @@ mod tests {
             "grpc:19000=262144",
         ])
         .expect("a larger pool under linear timing");
-        // A calibration's pool is the reference: a worker may take up to it.
         let dir = tempfile::tempdir().expect("a directory for the calibration");
         let fit = dir.path().join("fit.json");
         std::fs::write(
@@ -1861,7 +1555,6 @@ mod tests {
             past_the_ports.contains("no worker of this process"),
             "{past_the_ports}"
         );
-        // ZMQ ranks are named by engine index, from --zmq-start-index on.
         let zmq = |worker: &str| {
             let flag = format!("{worker}=65536");
             parse(&[
@@ -1886,11 +1579,6 @@ mod tests {
         }
     }
 
-    /// The shared tier's flags set the engines' tier and are refused where
-    /// it would not take: a canned engine, a prefill or encode worker (a
-    /// decode worker takes it), prefix caching off, a hybrid engine's several
-    /// cache groups, a restore price with no tier, a price that is not a
-    /// finite number of at least 0.
     #[test]
     fn the_shared_tier_flags_set_the_tier_and_are_refused_where_it_would_not_take() {
         let realistic = [
@@ -1968,9 +1656,6 @@ mod tests {
         assert!(canned.contains("needs --engine realistic"), "{canned}");
     }
 
-    /// `--kv-cache-groups` names each group's kind and window in order, the
-    /// main-attention group one of them at any index; the SGLang wire has no
-    /// cache groups, so several are refused there.
     #[test]
     fn the_kv_cache_groups_flag_names_each_group_and_stays_single_on_the_sglang_wire() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
@@ -2012,8 +1697,6 @@ mod tests {
             .is_ok(),
             "one group is the SGLang wire's shape"
         );
-        // A model without a main-attention group, and the main group at any
-        // index: behind a window group, or last.
         for spec in [
             "sliding_window:64",
             "sliding_window:64,mamba",
@@ -2047,9 +1730,6 @@ mod tests {
         }
     }
 
-    /// The gRPC workers serve the tokenspeed wire unless `--grpc-wire` names
-    /// another; a wire the gateway's client does not speak is refused, and
-    /// the last flag wins, as a class's own argument after a lane's.
     #[test]
     fn the_grpc_wire_defaults_to_tokenspeed_and_takes_the_four_names() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
@@ -2078,8 +1758,6 @@ mod tests {
         );
     }
 
-    /// A worker of the TensorRT-LLM wire takes no role: the start refuses
-    /// each role with it, and takes the wire with no role.
     #[test]
     fn a_role_on_the_trtllm_wire_is_refused_at_the_start() {
         let grpc = [
@@ -2104,8 +1782,6 @@ mod tests {
         );
     }
 
-    /// The capture file's keys are the tokenspeed request's field names, so a
-    /// capture on another wire is refused rather than misnamed.
     #[test]
     fn a_capture_needs_the_tokenspeed_wire() {
         let flags = [
@@ -2138,7 +1814,6 @@ mod tests {
             sampling_defaults_json(dir.path()),
             r#"{"temperature":0.7,"top_p":0.8,"top_k":20,"repetition_penalty":1.05}"#
         );
-        // The parsed configuration reads the directory it was given as the model.
         let flags = ["--grpc-base-port", "19000", "--grpc-count", "1", "--model"];
         let cfg = parse(&[&flags[..], &[dir.path().to_str().expect("utf-8 path")]].concat())
             .expect("a model directory");
@@ -2202,12 +1877,10 @@ mod tests {
             kv_events_zmq_base_port: Some(19_000),
             ..Config::default()
         };
-        // A gRPC worker publishes as rank 0 on base + 2 * index.
         let grpc = cfg
             .kv_zmq_for(1, 0)
             .expect("publisher for a realistic engine");
         assert_eq!((grpc.port, grpc.dp_rank), (19_002, None));
-        // A ZMQ rank publishes under the rank it advertises, not rank 0.
         let rank = cfg.kv_zmq_for(3, 2).expect("publisher for a ZMQ rank");
         assert_eq!((rank.port, rank.dp_rank), (19_006, Some(2)));
         assert!(
@@ -2320,8 +1993,6 @@ mod tests {
             assert!(refused.contains("come as a pair"), "{refused}");
         }
 
-        // A recorder with no gRPC worker records nothing, and a recording
-        // worker serves no request of its own to capture: both are refused.
         let http = ["--http-base-port", "9000", "--http-count", "1"];
         let refused = parse(&[&http[..], &upstream, &file].concat()).expect_err("no gRPC worker");
         assert!(refused.contains("needs --grpc-count"), "{refused}");
@@ -2331,9 +2002,6 @@ mod tests {
         assert!(refused.contains("do not go together"), "{refused}");
     }
 
-    /// The encode role is the three gRPC wires': it parses on the vLLM, the
-    /// TokenSpeed and the SGLang wires (the default wire among them) and
-    /// binds a bootstrap port when given one as a prefill worker does.
     #[test]
     fn the_encode_role_is_the_three_grpc_wires() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "2"];
@@ -2368,12 +2036,6 @@ mod tests {
         assert_eq!(default_wire.grpc_wire, SchedulerWire::TokenSpeed);
     }
 
-    /// `--encode-ms-per-item` prices the media of the encode role and the
-    /// wait of a prefill worker on a wire whose engine waits for them: it is
-    /// taken beside `--worker-type encode` and beside `--worker-type prefill`
-    /// on the tokenspeed and sglang wires, 0 by default, and a nonzero value
-    /// is refused for a prefill worker on the vllm wire and for a regular
-    /// worker.
     #[test]
     fn encode_ms_per_item_needs_the_encode_role_or_a_waiting_prefill() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
@@ -2398,8 +2060,6 @@ mod tests {
                 .expect_err("no encode role and no wait, no media to price");
             assert!(err.contains("needs --worker-type encode"), "{err}");
         }
-        // An HTTP prefill worker and a ZMQ rank answer at once: the cost
-        // would be dropped, so it is refused there, beside gRPC workers too.
         let http = ["--http-base-port", "18000", "--http-count", "1"];
         let zmq = [
             "--zmq-count",
@@ -2416,10 +2076,6 @@ mod tests {
         }
     }
 
-    /// `--prefill-engine true` is taken only where the process serves
-    /// realistic gRPC workers in the prefill role and no ZMQ rank; such a
-    /// worker then takes the overrides of a worker's engine and the shared
-    /// tier, which the prefill role refuses without the flag.
     #[test]
     fn prefill_engine_is_a_realistic_grpc_prefill_workers_flag() {
         let grpc: &[&str] = &["--grpc-base-port", "19000", "--grpc-count", "1"];
@@ -2465,9 +2121,6 @@ mod tests {
                 .prefill_engine
         );
 
-        // A prefill worker on its engine runs passes: it takes the overrides
-        // of a worker's engine and the shared tier, which the role refuses
-        // without the flag.
         let scale: &[&str] = &["--worker-pass-time-scale", "grpc:19000=2"];
         let pool: &[&str] = &["--worker-kv-tokens", "grpc:19000=4096"];
         let tier: &[&str] = &["--global-l3-blocks", "64"];
@@ -2482,8 +2135,6 @@ mod tests {
                 .expect_err("a prefill worker without its engine runs no passes");
             assert!(error.contains("workers answer without running"), "{error}");
         }
-        // The flag puts the gRPC workers on their engine, not an HTTP worker
-        // of the same process.
         let error = parse(
             &[
                 &start[..],
@@ -2496,10 +2147,6 @@ mod tests {
         assert!(error.contains("workers answer without running"), "{error}");
     }
 
-    /// The prefill and decode roles are a process's HTTP workers' alone or
-    /// its gRPC workers' and ZMQ ranks' together, the ranks' bootstrap ports
-    /// numbered after the gRPC workers (a ZMQ prefill rank needs the base
-    /// port); the encode role is the gRPC wire's alone.
     #[test]
     fn the_prefill_and_decode_roles_are_the_http_side_or_the_grpc_and_zmq_side() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "2"];
@@ -2643,8 +2290,6 @@ mod tests {
         assert_eq!(cfg.grpc_max_message_bytes, 4_194_304);
     }
 
-    /// A ZMQ rank sends one message per token unless `--zmq-step-ms` gives
-    /// it a step period.
     #[test]
     fn zmq_step_ms_default_zero_and_takes_milliseconds() {
         let zmq = [
@@ -2661,9 +2306,6 @@ mod tests {
         assert!(refused.contains("--zmq-step-ms"), "{refused}");
     }
 
-    /// A lockstep group is several ranks syncing at one step period; the add
-    /// hand-over delay is milliseconds and the ranks are independent without
-    /// the flag.
     #[test]
     fn zmq_lockstep_needs_two_ranks_and_a_step_period() {
         let two = [
@@ -2705,5 +2347,53 @@ mod tests {
         let no_period =
             parse(&[&two[..], &["--zmq-lockstep"]].concat()).expect_err("no step period");
         assert!(no_period.contains("--zmq-step-ms"), "{no_period}");
+    }
+
+    #[test]
+    fn block_size_must_be_at_least_one() {
+        let flag = parse(&["--http-count", "1", "--block-size", "0"])
+            .expect_err("zero --block-size is refused");
+        assert!(flag.contains("--block-size"), "{flag}");
+
+        let dir = tempfile::tempdir().expect("tempdir for calibration");
+        let fit = dir.path().join("zero-block.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill": [16.5, 0.015, 4e-7], "decode": [5.7, 54.0, -25.7], "block_size": 0}"#,
+        )
+        .expect("write calibration");
+        let timing = format!("fit:{}", fit.display());
+        let from_fit = parse(&["--http-count", "1", "--timing", &timing])
+            .expect_err("zero calibration block_size is refused");
+        assert!(from_fit.contains("--block-size"), "{from_fit}");
+
+        let overridden = parse(&[
+            "--http-count",
+            "1",
+            "--timing",
+            &timing,
+            "--block-size",
+            "16",
+        ])
+        .expect("explicit --block-size overrides zero in calibration");
+        assert_eq!(overridden.engine.block_size, 16);
+    }
+
+    #[test]
+    fn zmq_context_length_must_be_at_least_one() {
+        let err = parse(&[
+            "--zmq-handshake",
+            "ipc:///tmp/mock-handshake",
+            "--zmq-count",
+            "1",
+            "--context-length",
+            "0",
+        ])
+        .expect_err("zero --context-length is refused for ZMQ ranks");
+        assert!(err.contains("--context-length"), "{err}");
+
+        let ok = parse(&["--http-count", "1", "--context-length", "0"])
+            .expect("HTTP keeps zero --context-length accepted");
+        assert_eq!(ok.context_length, 0);
     }
 }

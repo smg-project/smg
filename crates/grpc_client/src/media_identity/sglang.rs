@@ -1,8 +1,4 @@
-//! The SGLang wire's identity: its batch message under the rule, and the
-//! check the two sides of a disaggregated request share (a version, the
-//! processor's key, the request's digest), early, before either scheduler
-//! waits for its KV peer. A failed check leaves the original reference
-//! request untouched so its worker can process it.
+//! A failed [`validate`] leaves the original request untouched so its worker can process it.
 use prost::{
     bytes::{buf::UninitSlice, BufMut},
     encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType},
@@ -23,17 +19,14 @@ pub const VERSION: u32 = 1;
 const MAX_IDENTITY_BYTES: usize = 4 * 1024 * 1024;
 
 impl Batch for MultimodalInputs {
-    /// The batch's one feature hash.
     fn hashed(&self) -> bool {
         self.feature_hash.is_some()
     }
 
-    /// Every tensor on this wire is inline bytes.
     fn readable(&self, key: &str) -> bool {
         self.model_specific_tensors.contains_key(key)
     }
 
-    /// This wire slices no tensor by a sizes tensor.
     fn sizes_key(&self, _key: &str) -> Option<&str> {
         None
     }
@@ -55,7 +48,8 @@ impl Batch for MultimodalInputs {
     }
 }
 
-/// Recognize reference-only inputs without raw media or processor tensors.
+/// Whether the request's media are image or video URLs alone, with no raw media, pixels, audio or
+/// processor tensors.
 pub fn has_media_refs(req: &GenerateRequest) -> bool {
     req.extra_mm_inputs.is_empty()
         && req.mm_inputs.as_ref().is_some_and(|mm| {
@@ -69,11 +63,9 @@ pub fn has_media_refs(req: &GenerateRequest) -> bool {
         })
 }
 
-/// Bind to the original prompt, ordered media references and KV rendezvous.
-/// Ignore side-specific routing/sampling fields. Length prefixes avoid ambiguity.
+/// Ignores side-specific routing/sampling fields; length prefixes avoid ambiguity.
 pub fn request_digest(req: &GenerateRequest) -> Vec<u8> {
     let mut hash = Sha256::new();
-    /// Hash a length-prefixed field so adjacent values cannot produce ambiguous bindings.
     fn field(hash: &mut Sha256, bytes: &[u8]) {
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
@@ -92,10 +84,7 @@ pub fn request_digest(req: &GenerateRequest) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
-/// Hash `tokens` as [`message_field`] hashes a message, the length of its
-/// encoding and then the encoding, with no buffer of the prompt's size: the
-/// text goes to the hash in place, the ids from the codec's packer and its
-/// per-thread scratch. The bytes are prost's: the text field, then the ids.
+/// The bytes must be prost's encoding: the text field, then the ids.
 fn tokenized_field(hash: &mut Sha256, tokens: &TokenizedInput) {
     const TEXT_TAG: u32 = 1;
     const IDS_TAG: u32 = 2;
@@ -124,11 +113,9 @@ fn tokenized_field(hash: &mut Sha256, tokens: &TokenizedInput) {
     });
 }
 
-/// Hash the same length-prefixed protobuf bytes without allocating a media-sized buffer.
 fn message_field(hash: &mut Sha256, message: &impl Message) {
     let len = message.encoded_len();
     hash.update((len as u64).to_le_bytes());
-    // Keep the contiguous encoder for small metadata; streaming pays off on media payloads.
     if len < 64 * 1024 {
         let mut encoded = Vec::with_capacity(len);
         message.encode_raw(&mut encoded);
@@ -145,7 +132,6 @@ fn message_field(hash: &mut Sha256, message: &impl Message) {
     output.flush();
 }
 
-/// Buffer small protobuf fields while hashing large media references directly.
 struct DigestBuffer<'a> {
     hash: &'a mut Sha256,
     scratch: [u8; 1024],
@@ -154,7 +140,6 @@ struct DigestBuffer<'a> {
 }
 
 impl DigestBuffer<'_> {
-    /// Hash pending bytes before reusing the scratch buffer or finishing the message.
     fn flush(&mut self) {
         self.hash.update(&self.scratch[..self.buffered]);
         self.buffered = 0;
@@ -168,12 +153,10 @@ impl DigestBuffer<'_> {
     reason = "BufMut requires an unsafe implementation; this sink only exposes initialized, bounds-checked scratch bytes"
 )]
 unsafe impl BufMut for DigestBuffer<'_> {
-    /// Report the sink's total remaining capacity across future flushes.
     fn remaining_mut(&self) -> usize {
         usize::MAX - self.written
     }
 
-    /// Commit bytes from the current scratch chunk, flushing it once full.
     unsafe fn advance_mut(&mut self, count: usize) {
         assert!(count <= self.scratch.len() - self.buffered);
         assert!(count <= self.remaining_mut());
@@ -184,13 +167,11 @@ unsafe impl BufMut for DigestBuffer<'_> {
         }
     }
 
-    /// Expose the writable tail of the initialized scratch buffer.
     fn chunk_mut(&mut self) -> &mut UninitSlice {
         let len = (self.scratch.len() - self.buffered).min(self.remaining_mut());
         UninitSlice::new(&mut self.scratch[self.buffered..self.buffered + len])
     }
 
-    /// Keep short fields in order and hash large slices directly after pending bytes.
     fn put_slice(&mut self, bytes: &[u8]) {
         assert!(bytes.len() <= self.remaining_mut());
         self.written += bytes.len();
@@ -210,7 +191,8 @@ unsafe impl BufMut for DigestBuffer<'_> {
     }
 }
 
-/// Limit reuse to tokenized, single-choice PD requests with immutable media references.
+/// Whether a media identity may serve `req`: a tokenized, single-choice PD request whose media are
+/// image URLs alone or video URLs alone.
 pub fn reusable_request(req: &GenerateRequest) -> bool {
     has_media_refs(req)
         && req
@@ -229,7 +211,8 @@ pub fn reusable_request(req: &GenerateRequest) -> bool {
         && req.input_embeds.is_empty()
 }
 
-/// Conservative structural validation, shared by router and receiving worker.
+/// Whether `identity` fits `req` under processor key `key`: the same version, key and request
+/// digest, a reusable request, and a well-formed identity.
 pub fn validate(identity: &MediaIdentity, req: &GenerateRequest, key: &str) -> bool {
     if key.is_empty()
         || identity.version != VERSION
@@ -288,7 +271,6 @@ pub fn validate(identity: &MediaIdentity, req: &GenerateRequest, key: &str) -> b
     if grid.dtype != "int64" || grid.shape.len() != 2 || grid.shape[0] == 0 || grid.shape[1] != 3 {
         return false;
     }
-    // Validate all small position/grid tensors before the engine sees them.
     mm.model_specific_tensors.values().all(|t| {
         let width = match t.dtype.as_str() {
             "int64" => 8,
@@ -314,9 +296,6 @@ mod tests {
         },
     };
 
-    /// The tokenized input hashes as its whole encoding did: past the
-    /// streaming threshold and under it, empty, with no text, with no ids and
-    /// with ids wider than three bytes.
     #[test]
     fn the_tokenized_input_hashes_as_its_whole_encoding() {
         for tokens in [
@@ -352,10 +331,8 @@ mod tests {
         }
     }
 
-    /// Check both encoding paths against the previous length-prefixed digest.
     #[test]
     fn media_digest_matches_length_prefixed_protobuf() {
-        // Small, large and many short references exercise both paths and buffer flushes.
         for mm in [
             MultimodalInputs {
                 image_urls: vec!["https://example.test/image.png".into()],
@@ -369,7 +346,6 @@ mod tests {
                 image_urls: (0..2048).map(|i| "x".repeat(i % 1000)).collect(),
                 ..Default::default()
             },
-            // Prost writes raw bytes through BufMut::put, which fills and advances chunks.
             MultimodalInputs {
                 image_data: vec![vec![7; 70 * 1024], vec![9; 3]],
                 pixel_values: Some(TensorData {
@@ -390,7 +366,6 @@ mod tests {
     }
 
     #[test]
-    /// Mixed references must fall back to processing on both PD sides.
     fn mixed_media_declines_identity_reuse_but_retains_references() {
         let (mut req, mut identity) = fixture();
         req.mm_inputs
@@ -457,10 +432,6 @@ mod tests {
         (req, identity)
     }
 
-    /// The processed batch's identity keeps the grid alone of its tensors,
-    /// with the placeholders, the token id, the modalities and the feature
-    /// hash, and passes the wire's check; a batch without the feature hash
-    /// has none.
     #[test]
     fn the_identity_keeps_the_grid_alone_and_passes_the_check() {
         let (req, bound) = fixture();
@@ -490,7 +461,6 @@ mod tests {
     }
 
     #[test]
-    /// Reject altered bindings and incomplete metadata without consuming fallback references.
     fn identity_is_bound_to_request_room_processor_and_complete_metadata() {
         let (req, identity) = fixture();
         assert!(validate(&identity, &req, "key"));

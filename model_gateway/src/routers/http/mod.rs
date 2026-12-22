@@ -1,5 +1,3 @@
-//! HTTP router implementations
-
 pub mod pd_router;
 pub mod pd_types;
 pub(crate) mod request_body;
@@ -49,12 +47,8 @@ pub(crate) fn set_request_model(json: &mut Value, canonical_model_id: &str) {
     }
 }
 
-/// The relay routers' answer to `max_tokens: 0`. The relay forwards a Messages
-/// request to the worker as sent and renders no prompt, so it cannot give the
-/// shape the public API's answer (an empty message carrying the prompt's token
-/// count, which the gateway gives where it renders the prompt itself); it
-/// keeps the 400 the request validation gave before, naming the field, rather
-/// than handing the engine a request that generates nothing.
+/// The relay forwards the request as sent and renders no prompt, so it cannot give the public API's
+/// answer to `max_tokens: 0`.
 pub(crate) fn refuse_max_tokens_zero(max_tokens: u32) -> Option<Response> {
     (max_tokens == 0).then(|| {
         error::bad_request(

@@ -360,8 +360,6 @@ fn a_refused_field_uses_the_flag_that_sets_it_for_the_selected_provider(
                 format!("{flag}: {displayed}")
             );
         }
-        // A provider that fails to build names no field either, and its
-        // refusal is none of the roles: it stands in its own words.
         let error = DiscoveryConfigError::ValidationFailed {
             reason: "the provider did not build".to_owned(),
         };
@@ -731,14 +729,12 @@ fn a_startup_delay_or_check_interval_over_one_year_is_refused() -> Result<(), Bo
             );
         }
     }
-    // The refusal as an operator reads it.
     let said = timing(&[DELAY, &over])?.expect_err("a value over one year");
     assert_eq!(
         said.to_string(),
         "--worker-startup-delay: must be at most 31536000 (one year)"
     );
 
-    // The timeout keeps its range.
     let longest = StartTiming {
         timeout_secs: u64::MAX,
         ..stock
@@ -746,7 +742,6 @@ fn a_startup_delay_or_check_interval_over_one_year_is_refused() -> Result<(), Bo
     let taken = timing(&["--worker-startup-timeout-secs", &most])?.expect("any timeout is taken");
     assert_eq!(taken, longest);
 
-    // Two flags stated wrongly: the first in the flags' order is refused.
     for (more, first) in [
         ([DELAY, over.as_str(), INTERVAL, "0"], DELAY),
         ([INTERVAL, over.as_str(), DELAY, over.as_str()], DELAY),
@@ -767,7 +762,6 @@ fn a_startup_delay_or_check_interval_over_one_year_is_refused() -> Result<(), Bo
 #[test]
 fn the_key_is_read_only_for_a_selected_provider() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
-    // A key file that is not there fails every read of the key.
     let missing = dir.path().join("missing");
     let env = |name: &str| match name {
         "SMG_API_KEY_FILE" => Some(missing.clone().into_os_string()),
@@ -937,8 +931,6 @@ fn the_client_identity_is_read_from_its_files_and_never_prints() -> Result<(), B
     assert!(text.contains("identity: true"), "{text}");
     assert!(text.contains("ca_certificates: 3"), "{text}");
 
-    // The CAs alone: no identity, and a client that does not build is
-    // refused under their flag.
     let alone = parse(&["--service-discovery", "--ca-cert-paths", &first])?.client_tls()?;
     assert!(alone.identity().is_none() && !alone.is_empty());
     assert_eq!(alone.flag(), "--ca-cert-paths");
@@ -1010,7 +1002,6 @@ fn a_ca_file_is_held_to_whole_certificates_and_refused_with_its_path() -> Result
     let (client, key) = authority.issue("client");
     let whole = authority.pem.as_bytes();
     let der = CertificateDer::from_pem_slice(whole)?;
-    // A section cut short: its last lines and its end are gone.
     let cut = &whole[..whole.len() / 2];
     let none = "the file holds no certificate";
     let unread = "a certificate of the file does not read";

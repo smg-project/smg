@@ -1,6 +1,3 @@
-//! The clients of a started controller: the blocking client, a gateway's
-//! link and its leases, and a client at a replica that does not lead.
-
 use std::{
     collections::HashMap,
     fs::OpenOptions,
@@ -29,10 +26,6 @@ use crate::{
     keyed, linked, linked_fleet, linked_pick, nth, replicas, session_of, ASKS, CASE, MODEL,
 };
 
-/// The blocking form of the reference client asks the same started
-/// controller from a thread that runs no runtime, and holds the same floor.
-/// Its watch tells the controller's refusal of a request and, of one the
-/// controller takes, the snapshot first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_blocking_client_asks_a_started_controller_from_a_thread_of_its_own() {
     let case = async {
@@ -49,7 +42,6 @@ async fn the_blocking_client_asks_a_started_controller_from_a_thread_of_its_own(
                         .as_ref()
                         .map(|told| told.subject.clone());
                     let decided = client.decide(ask(b"blocking"))?;
-                    // A resume under a term with no place is refused by its field.
                     let mut unplaced = WatchWorkersRequest::default();
                     unplaced.resume_term = 1;
                     let refused = match client.watch_workers(unplaced) {
@@ -77,14 +69,10 @@ async fn the_blocking_client_asks_a_started_controller_from_a_thread_of_its_own(
             Some("blocking-gateway"),
             "the welcome names the gateway the client states"
         );
-        // The controller holds no spec: it decides nothing, and the answer
-        // is `Busy` with no reason, never a shed by a document nobody wrote.
         assert!(
             matches!(&decided, Answer::Busy(told) if told.reason() == busy::Reason::Unspecified),
             "{decided:?}"
         );
-        // The watch: an open the controller refuses tells its status, and
-        // the first event of one it takes is the snapshot of no worker.
         assert!(
             matches!(&refused, Some((Code::InvalidArgument, said)) if said.contains("resume_term")),
             "{refused:?}"
@@ -210,10 +198,6 @@ async fn a_link_answers_sixty_four_asks_and_reports_the_end_of_each_lease() {
         .expect("the case ends inside its outer bound");
 }
 
-/// A request can outlast the session its decision came over. The gateway
-/// dials its link again, and what the request reports then reaches the
-/// controller on the link's next session: a dispatched lease, which no
-/// deadline ends, ends at that report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
     const GATEWAY: &str = "fleet-redial";
@@ -223,7 +207,6 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
             .expect("a ready fleet");
         let endpoint =
             Endpoint::from_shared(format!("http://{}", harness.gateway())).expect("a URI");
-        // A request in flight holds a clone of the link.
         let held = link.clone();
         let sent = |lease: Lease| {
             gateway_frame::Frame::Dispatched({
@@ -245,8 +228,6 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
             })
         };
 
-        // The controller ends the session under a dispatched request: a
-        // second hello on one stream is refused.
         let first = linked_pick(&link, ask(b"first"))
             .await
             .expect("a first pick");
@@ -262,8 +243,6 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
             .expect("the session ends");
         assert!(!held.stands());
 
-        // The request ends with no session standing. Its report waits, and
-        // the link's next session says it.
         held.queue_frame(ended(first));
         assert_eq!(harness.leases(GATEWAY), 1, "no session said the end");
         Box::pin(link.redial(endpoint.clone(), GATEWAY))
@@ -275,8 +254,6 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
         .await
         .expect("the next session said the report");
 
-        // A redial over a session that stands: the next session takes its
-        // place, and the gateway's lease with it.
         let second = linked_pick(&held, ask(b"second"))
             .await
             .expect("a pick on the next session");
@@ -316,7 +293,9 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
 async fn a_link_releases_the_lease_of_a_zero_budget_ask() {
     const GATEWAY: &str = "fleet-late-link";
     let case = async {
-        let (harness, link) = Box::pin(linked_fleet(GATEWAY, 1))
+        let mut harness = Harness::start_sharded(1).await.expect("the harness starts");
+        harness.apply("round_robin").expect("a spec lands");
+        let (harness, link) = Box::pin(linked(harness, GATEWAY, 1))
             .await
             .expect("a ready fleet");
         let before = Instant::now();
@@ -343,10 +322,6 @@ async fn a_link_releases_the_lease_of_a_zero_budget_ask() {
         .expect("the case ends inside its outer bound");
 }
 
-/// A controller that holds no spec decides nothing. A gateway's ask over
-/// its link is answered `Busy` with no reason, so the gateway decides the
-/// request by itself: no shed is handed it, and the link stands. The first
-/// ask behind a spec's landing is picked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_controller_that_holds_no_spec_leaves_an_ask_to_its_gateway() {
     const GATEWAY: &str = "fleet-no-spec-link";
@@ -374,15 +349,13 @@ async fn a_controller_that_holds_no_spec_leaves_an_ask_to_its_gateway() {
         .expect("the case ends inside its outer bound");
 }
 
-/// A frame the call refuses ends the stream it is sent on, and a link's
-/// stream is every caller's. The link refuses such a frame at its own door:
-/// nothing is sent, the link stands, and the next ask is answered on the
-/// stream that stood.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_link_refuses_a_frame_out_of_the_calls_ranges_and_stands() {
     const GATEWAY: &str = "fleet-ranged-link";
     let case = async {
-        let (harness, link) = Box::pin(linked_fleet(GATEWAY, 1))
+        let mut harness = Harness::start_sharded(1).await.expect("the harness starts");
+        harness.apply("round_robin").expect("a spec lands");
+        let (harness, link) = Box::pin(linked(harness, GATEWAY, 1))
             .await
             .expect("a ready fleet");
         let first = linked_pick(&link, ask(b"first"))
@@ -400,8 +373,6 @@ async fn a_link_refuses_a_frame_out_of_the_calls_ranges_and_stands() {
         let last = linked_pick(&link, ask(b"last"))
             .await
             .expect("a pick after the refusal");
-        // Both picks ran on the same decider: no lease was booked between
-        // them, so the refused frame reached no decider.
         assert_eq!(last.id, first.id + 1);
         drop(link);
         harness.stop().await.expect("a clean stop");
@@ -448,7 +419,6 @@ async fn a_handle_over_a_link_ends_a_lease_its_alternate_served() {
             assert_eq!(harness.leases(GATEWAY), 1, "the controller filed the lease");
             let sent = Instant::now();
             handle.dispatched(sent);
-            // The worker answers: the wait has room for a loaded host.
             let (class, frames) = harness
                 .serve_request(served, id.to_owned(), ROOM)
                 .await
@@ -476,14 +446,6 @@ async fn a_handle_over_a_link_ends_a_lease_its_alternate_served() {
         .expect("the case ends inside its outer bound");
 }
 
-/// A request that names its worker is answered that worker over a link, by
-/// the number its host states at the door's ask. Under the stock hash ring
-/// document, whose view names a target source, each number of a fleet of
-/// three is answered one worker and no alternate, the same at each ask
-/// whatever the request's id, and the three numbers are answered the three
-/// workers in the order they registered. A number past the fleet and a text
-/// that is no number are answered a shed with no endpoint. A request that
-/// names no worker is answered a pick with its alternates, as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_is_answered_the_worker_its_request_names() {
     use smg_grand_central::{
@@ -510,8 +472,6 @@ async fn a_handle_over_a_link_is_answered_the_worker_its_request_names() {
             ("named-text", Some(None)),
             ("named-none", None),
         ];
-        // The engine an ask is answered and how many targets its pick
-        // names, or the reason of its shed.
         let mut answers = Vec::with_capacity(asks.len());
         for (id, named) in asks {
             let asked = Request::of(id.as_bytes(), {
@@ -558,17 +518,6 @@ async fn a_handle_over_a_link_is_answered_the_worker_its_request_names() {
         .expect("the case ends inside its outer bound");
 }
 
-/// A handle over a link reads the engine's two own declines by their names,
-/// as the door in process names them. A request that names a worker the
-/// fleet does not hold is shed under `target-worker`: a host answers a shed
-/// under that name as a decline. The controller's spec then binds another
-/// model's requests alone, so an ask for the fleet's model is declined
-/// under `binding`: a host answers that no retry changes it. A shed under
-/// no name the handle keeps still reads `controller`: here a request for
-/// the model that spec binds, which no worker of the fleet serves. The
-/// controller sheds that request once its list of workers is proven. Until
-/// then it leaves the request to its host, since the worker may still
-/// register, so the case asks until the request is shed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
     use smg_grand_central::{
@@ -580,20 +529,13 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
     };
 
     const GATEWAY: &str = "fleet-unbound";
-    /// The model the second spec binds: no worker of the fleet serves it.
     const UNSERVED: &str = "another-model";
-    /// A spec that binds the requests of that model alone.
     const ELSEWHERE: &str = r#"{
       "apiVersion": "smg.policy/v1",
       "profiles": { "work": { "filter": ["healthy"], "pick": "round-robin" } },
       "bindings": [{ "match": { "model": "another-model" }, "profile": "work" }]
     }"#;
-    /// How long the case asks for the unserved model's shed: far more than
-    /// the time a list of workers takes to settle.
     const SETTLES: Duration = Duration::from_secs(30);
-    /// The reason and the name of the shed one ask for `model` is answered,
-    /// which names the worker `named` where it names one, or why the
-    /// controller left the ask to its host.
     async fn asked(
         link: &Link,
         id: &str,
@@ -616,7 +558,6 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
             other => panic!("{id} is answered {other:?}"),
         }
     }
-    /// [`asked`] for an ask that the controller decides.
     async fn shed(
         link: &Link,
         id: &str,
@@ -643,9 +584,8 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
             .expect("the spec that binds another model");
         let unbound = shed(&link, "unbound", MODEL, None).await;
         assert_eq!(unbound, (Why::PolicyDeclined, BINDING));
-        // The fleet's list is unproven until its rows have settled. Until
-        // then an ask for a model that no worker serves is left to its
-        // host, `Busy` with no reason: the case asks until it is shed.
+        // Until the fleet's worker list is proven, an ask for a model no worker serves is left to
+        // its host as `Busy` with no reason, so the case asks until it is shed.
         let began = Instant::now();
         let unserved = loop {
             let id = format!("unserved-{}", began.elapsed().as_millis());
@@ -670,23 +610,6 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
         .expect("the case ends inside its outer bound");
 }
 
-/// A single request's hard demands cross a link, and the controller holds
-/// the request to the workers whose registrations meet them.
-///
-/// Three engines register over the control listener. One states a runtime
-/// and a window, and processes media by reference by its registering
-/// party's pipeline. One states another runtime and a pipeline of its own.
-/// One states none of those, and that it takes images. Each of the other
-/// two states that it takes none.
-///
-/// The link's session is welcomed on protocol 2, so the handle states each
-/// demand on its frame. Every ask of a demand a worker meets is a pick, and
-/// the picks name the workers that meet it and no other. A runtime no
-/// worker states is shed at every ask, and so is an input past the window
-/// of its runtime's one worker: each with no endpoint, under its demand's
-/// stage as the handle reads it. A demand for vision crosses too: every
-/// pick of it names the engine whose registration says that it takes
-/// images. Beside a runtime that engine does not state, it is shed too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_demands() {
     use std::collections::BTreeSet;
@@ -703,7 +626,6 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
     use crate::FLEET;
 
     const GATEWAY: &str = "fleet-demands";
-    /// The asks a demand is given.
     const ASKS: usize = 12;
     let case = async {
         let mut harness = Harness::start().await.expect("a started controller");
@@ -733,8 +655,6 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
         ];
         for (engine, block) in stated.into_iter().enumerate() {
             harness.states(block);
-            // The last engine's registration says that it takes images, and
-            // each of the others' that it takes none.
             harness.sees(Some(engine == 2));
             harness
                 .register(&FLEET[engine..=engine])
@@ -772,8 +692,6 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
         vision.vision = true;
         let mut vision_at_a_runtime = vision;
         vision_at_a_runtime.runtime = 7;
-        // What a demand's asks are answered: the engines their picks name, or
-        // the reason and the stage of a shed.
         let demands = [
             ("no demand", none, Ok(BTreeSet::from([0, 1, 2]))),
             ("a runtime", a_runtime, Ok(BTreeSet::from([0]))),
@@ -813,7 +731,6 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
         };
         let mut seed = 0;
         for (what, demanded, wanted) in demands {
-            // Every ask counts: the engines the picks name, and each shed.
             let mut named = BTreeSet::new();
             let mut shed = Vec::new();
             for _ in 0..ASKS {
@@ -856,9 +773,6 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
         .expect("the case ends inside its outer bound");
 }
 
-/// A replica that does not lead refuses the client's session and names the
-/// leader: two controllers elect over one lease file, and the client dials
-/// each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
     let case = async {
@@ -909,14 +823,8 @@ async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
         .expect("the case ends inside its outer bound");
 }
 
-/// Dials `address`, the leader a follower named, until it welcomes the
-/// gateway, inside one room. A leader whose renewal has not landed inside
-/// its deadline leads no more until one lands, and names nobody meanwhile:
-/// the dial is taken again once `leader` reads as the leader. Any other
-/// answer is the wait's error at once, and so is a room that ends. That
-/// error says how many dials named nobody and what the file at `lease`
-/// held at the room's end beside the wall clock: a renewal that landed
-/// in the room moved the record's stamp, and a take moved its holder.
+/// A leader whose renewal has not landed names nobody, so the dial is retried once `leader` reads
+/// as the leader again.
 async fn welcomed_at(leader: &mut Replica, address: &str, lease: &Path) -> Result<Client, String> {
     let at = format!("http://{address}");
     let mut named_nobody = 0_u32;
@@ -945,11 +853,6 @@ async fn welcomed_at(leader: &mut Replica, address: &str, lease: &Path) -> Resul
     })
 }
 
-/// A leader whose renewal waits on its lease's store past the renew
-/// deadline leads no more until one lands, and names nobody meanwhile: its
-/// record still names it. A client that asks again is welcomed once a
-/// renewal has landed. The case holds the lock that a write of the lease
-/// file takes, as a store that stalls does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
     let case = async {
@@ -969,8 +872,6 @@ async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
             .open(dir.path().join("lease.lock"))
             .expect("the lease's lock file");
         held.lock().expect("the lock is taken");
-        // No renewal lands from here: the fence closes by itself, one renew
-        // deadline behind the last one.
         leader
             .reaches(State::Follower)
             .await

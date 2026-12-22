@@ -1,16 +1,13 @@
-//! Early media identity, before either scheduler waits for its KV peer.
 use smg_grpc_client::{media_identity::sglang as contract, sglang_proto as sg};
 
 use super::State;
 
-/// Advertise reuse only when both metadata validation and compatible CPU hashing are enabled.
 pub(super) fn key(state: &State) -> Option<&str> {
     (state.media_identity_enabled && state.mm_hasher.is_some())
         .then_some(state.media_identity_key.as_deref())
         .flatten()
 }
 
-/// Read the resolved engine role; missing or malformed configuration cannot enable reuse.
 pub(super) fn mode(state: &State, expected: &str) -> bool {
     state.media_disaggregation_mode.as_deref() == Some(expected)
 }

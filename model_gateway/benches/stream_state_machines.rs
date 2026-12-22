@@ -1,10 +1,3 @@
-//! The per-token paths of the gateway's stream state machines over a
-//! scripted engine stream: a Symphony chat, a completion, a generate and a Messages stream, each of
-//! 300 single-token chunks and a completion, as nanoseconds per chunk
-//! (criterion, `Throughput::Elements`) and allocations per stream (a
-//! counting allocator over the binary's jemalloc, printed once per row).
-//! A pull request is gated on the criterion figures by
-//! `.github/bench-gates/stream-state-machines.toml`.
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
@@ -16,20 +9,14 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use smg::routers::grpc::{EngineScript, StreamBench};
 
-/// The tokens of one stream: the chunks before the completion.
 const TOKENS: usize = 300;
 
-/// One row of the group: its id, the script it streams and the driver that
-/// runs the script once, returning the bytes written.
 type Row<'a> = (
     &'a str,
     &'a EngineScript,
     &'a dyn Fn(&EngineScript) -> usize,
 );
 
-/// The gateway binary runs on jemalloc with its own run-time options (see
-/// `src/main.rs`); the benchmark links the same allocator under the same
-/// options, counting every allocation it is asked for.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 mod counting {
     use std::{
@@ -40,9 +27,6 @@ mod counting {
     use smg::observability::metrics::SERVER_MALLOC_CONF;
     use tikv_jemallocator::Jemalloc;
 
-    /// The gateway's jemalloc options, exported as `src/main.rs` exports
-    /// them, so the rows run under production's decay and purge behaviour
-    /// and not under jemalloc's defaults.
     #[expect(
         unsafe_code,
         reason = "jemalloc reads its options from this exported symbol, as src/main.rs exports it"
@@ -50,8 +34,7 @@ mod counting {
     #[export_name = "_rjem_malloc_conf"]
     pub static MALLOC_CONF: &[u8; 100] = SERVER_MALLOC_CONF;
 
-    /// Allocations since the process started (allocations and reallocations;
-    /// frees are not counted).
+    /// Counts allocations and reallocations; frees are not counted.
     pub(super) static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
     struct CountingJemalloc;
@@ -85,8 +68,7 @@ mod counting {
     static GLOBAL_ALLOCATOR: CountingJemalloc = CountingJemalloc;
 }
 
-/// Allocations since the process started; zero where the counting allocator
-/// is not linked.
+/// Allocations since the process started; zero where the counting allocator is not linked.
 fn allocations() -> u64 {
     #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
     {
@@ -99,15 +81,12 @@ fn allocations() -> u64 {
     }
 }
 
-/// `tokens` characters of an answer: a `<think>` block the chat and Messages
-/// streams read as reasoning, then prose.
 fn thinking_text(tokens: usize) -> String {
     let mut text =
         String::from("<think>The question asks for a greeting; a short one will do.</think>");
     fill(&mut text, tokens)
 }
 
-/// `tokens` characters of prose.
 fn prose_text(tokens: usize) -> String {
     fill(&mut String::new(), tokens)
 }

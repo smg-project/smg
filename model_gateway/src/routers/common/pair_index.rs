@@ -1,12 +1,10 @@
-//! Pairing descriptors are fixed at construction and membership changes rarely.
-//! Compute compatible prefill/decode pairs once per snapshot and share the lists across requests.
-
 use std::sync::{Arc, OnceLock};
 
 use smg_grand_central::engine::{LentList, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
+    registry::RoutingSnapshot,
 };
 
 use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
@@ -46,9 +44,8 @@ impl PdWire {
         }
     }
 
-    /// A known runtime difference on a runtime-specific wire takes precedence in every mode.
-    /// Otherwise, including for unknown runtimes, `PdPairing::mismatch` decides. There
-    /// `Off` skips KV handoff checks but still requires matching prepared-input contracts.
+    /// A known runtime difference on a runtime-specific wire takes precedence in every mode; `Off`
+    /// skips KV handoff checks but still requires matching prepared-input contracts.
     fn mismatch(
         self,
         prefill: &PdPairing,
@@ -62,7 +59,6 @@ impl PdWire {
     }
 }
 
-/// Sorted, distinct pairing keys per pool and mismatch components for a refused snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairingRefusal {
     pub prefill: Vec<String>,
@@ -77,12 +73,12 @@ pub(crate) struct PdPairIndex {
     pub wire: PdWire,
     pub prefill_pool: Arc<[Arc<dyn Worker>]>,
     pub decode_pool: Arc<[Arc<dyn Worker>]>,
-    /// Prefill workers with at least one compatible decode, in pool order.
     pub prefill: Arc<[Arc<dyn Worker>]>,
     /// Compatible decodes in pool order, parallel to `prefill`. Equal descriptors share a list.
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
+    generation: Arc<RoutingSnapshot>,
     published: OnceLock<Published>,
 }
 
@@ -93,7 +89,29 @@ struct Published {
 }
 
 impl PdPairIndex {
+    pub(crate) fn of(generation: Arc<RoutingSnapshot>, wire: PdWire, mode: PdPairingMode) -> Self {
+        let (prefill, decode) = wire.pools();
+        let prefill_pool = Arc::clone(generation.pool(prefill));
+        let decode_pool = Arc::clone(generation.pool(decode));
+        Self::paired(generation, prefill_pool, decode_pool, wire, mode)
+    }
+
+    #[cfg(test)]
     pub(crate) fn build(
+        prefill_pool: Arc<[Arc<dyn Worker>]>,
+        decode_pool: Arc<[Arc<dyn Worker>]>,
+        wire: PdWire,
+        mode: PdPairingMode,
+    ) -> Self {
+        use smg_worker::registry::Generation;
+
+        let members = prefill_pool.iter().chain(decode_pool.iter()).cloned();
+        let generation = Arc::new(RoutingSnapshot::of(members.collect()));
+        Self::paired(generation, prefill_pool, decode_pool, wire, mode)
+    }
+
+    fn paired(
+        generation: Arc<RoutingSnapshot>,
         prefill_pool: Arc<[Arc<dyn Worker>]>,
         decode_pool: Arc<[Arc<dyn Worker>]>,
         wire: PdWire,
@@ -138,23 +156,33 @@ impl PdPairIndex {
             prefill: prefill.into(),
             partners,
             refusal,
+            generation,
             published: OnceLock::new(),
         }
     }
 
+    pub(crate) fn generation(&self) -> &RoutingSnapshot {
+        &self.generation
+    }
+
     /// Build once per index on first use by the engine. Concurrent callers wait for initialization.
     fn published(&self) -> &Published {
-        let list = |pool: &Workers| PublishedList::stating(Arc::clone(pool), stated_facts(pool));
+        let (prefill, decode) = self.wire.pools();
+        let list = |kind: RoutingPool, pool: &Workers| {
+            let summary = Arc::ptr_eq(self.generation.pool(kind), pool)
+                .then(|| self.generation.pool_summary(kind).cloned())
+                .flatten();
+            PublishedList::stating_with_summary(Arc::clone(pool), stated_facts(pool), summary)
+        };
         self.published.get_or_init(|| Published {
-            lists: [list(&self.prefill_pool), list(&self.decode_pool)],
+            lists: [
+                list(prefill, &self.prefill_pool),
+                list(decode, &self.decode_pool),
+            ],
             classes: pair_classes::of(self),
         })
     }
 
-    /// Lend prefill then decode, with `stated_facts` and class IDs in each pool's order.
-    /// `pair_classes::of` expresses the partner lists as a table of compatible classes.
-    /// Repeated calls share the facts, classes and each pool's cell. The engine's list value
-    /// lives in that cell from the first pair until the index drops.
     pub(crate) fn lent(&self) -> ([LentList<'_>; 2], &PartnerClasses) {
         let published = self.published();
         let [prefill, decode] = &published.lists;
@@ -167,6 +195,8 @@ impl PdPairIndex {
     }
 
     pub(crate) fn empty(wire: PdWire) -> Self {
+        use smg_worker::registry::Generation;
+
         Self {
             wire,
             prefill_pool: Arc::from([]),
@@ -174,6 +204,7 @@ impl PdPairIndex {
             prefill: Arc::from([]),
             partners: Vec::new(),
             refusal: None,
+            generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
             published: OnceLock::new(),
         }
     }
@@ -493,8 +524,37 @@ mod tests {
         let empty = PdPairIndex::empty(PdWire::Http);
         let ([prefills, decodes], _) = empty.lent();
         assert!(prefills.workers.is_empty() && decodes.workers.is_empty());
+        assert!(prefills.summary().is_none() && decodes.summary().is_none());
         assert_eq!(numbers(prefills), numbers(decodes));
         assert!(numbers(prefills).is_empty());
+    }
+
+    #[test]
+    fn pair_index_lends_generation_pool_summaries() {
+        use smg_worker::registry::Generation;
+
+        let (prefill, decode) = three_runtimes();
+        let members: Workers = prefill.iter().chain(decode.iter()).cloned().collect();
+        let index = PdPairIndex::of(
+            Arc::new(RoutingSnapshot::of(members)),
+            PdWire::Grpc,
+            PdPairingMode::Off,
+        );
+        let ([prefills, decodes], _) = index.lent();
+        assert!(Arc::ptr_eq(
+            prefills.summary().expect("prefill summary"),
+            index
+                .generation()
+                .pool_summary(RoutingPool::GrpcPrefill)
+                .expect("generation prefill summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            decodes.summary().expect("decode summary"),
+            index
+                .generation()
+                .pool_summary(RoutingPool::GrpcDecode)
+                .expect("generation decode summary"),
+        ));
     }
 }
 

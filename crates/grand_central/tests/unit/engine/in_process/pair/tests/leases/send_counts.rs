@@ -1,10 +1,5 @@
-//! Profile send counts treat each side independently. They include stage picks and `Told` rule
-//! picks, skip `Untold`, and count prefill at dispatch. A first decode counted at issue adds
-//! nothing at dispatch. The gateway policy counts its own placements and skips sticky map picks.
-
 use super::*;
 
-/// `None` means the stages placed that side. Otherwise the sessions rule alone placed it.
 fn placed(prefill: Option<RulePlaced>, decode: Option<RulePlaced>) -> Decision {
     let side = |kept: Option<RulePlaced>, ids: &[u64]| {
         let mut targets = Targets::new();
@@ -30,7 +25,6 @@ fn placed(prefill: Option<RulePlaced>, decode: Option<RulePlaced>) -> Decision {
     })
 }
 
-/// These leases carry no session, so the session table stays unchanged across dispatch.
 #[test]
 fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
     let document = PolicySpec::pair_presets("least_load", "least_load");
@@ -82,7 +76,6 @@ fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
     }
 }
 
-/// Admission's own counts cover only `Untold` sides, each in its own pool at dispatch.
 #[test]
 fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -104,7 +97,9 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     let named = serde_json::from_value(serde_json::json!("batch"));
     document.bindings[0].admission = Some(named.expect("an admission's name"));
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
@@ -151,7 +146,6 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     }
 }
 
-/// The host reports a switch at dispatch. The first decode stays counted until its worker reports.
 #[test]
 fn a_decode_sent_to_another_target_is_counted_at_its_dispatch() {
     let document = PolicySpec::pair_presets("least_load", "least_load");
@@ -194,7 +188,6 @@ fn a_decode_sent_to_another_target_is_counted_at_its_dispatch() {
     assert_eq!(sends(101), one, "until its worker's next report");
 }
 
-/// Uncached credit deducts the held share of lease tokens only for prefill. Decodes do no prefill.
 #[test]
 fn a_pairs_prefill_send_counts_what_is_left_to_prefill_and_its_decode_send_whole() {
     use crate::{

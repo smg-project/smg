@@ -1,20 +1,5 @@
-//! Rate-limit shard merge for epoch-aware counters.
-//!
-//! Gateway code writes the simple application payload `(epoch, count)` as
-//! 16 bytes: `u64` big-endian epoch followed by `i64` big-endian count.
-//! Inside the CRDT, `rl:` values are normalized into a rate-limit shard
-//! state that also carries a normalized frontier of live points plus the
-//! newest tombstone boundary. That extra metadata is what lets operation-log
-//! compaction keep deletes meaningful: a delayed insert from before a
-//! tombstone cannot be resurrected just because the log compacted to one live
-//! value.
-//!
-//! Stored and gossiped `rl:` values are always serialized [`RateLimitShard`]
-//! states. Raw epoch/count payloads are accepted at the insert boundary and by
-//! the public decoder because local namespace subscribers can observe the
-//! pre-normalized write payload. Malformed stored input: if one side decodes,
-//! it wins. If both fail, keep `local` per the `MergeStrategy::EpochMaxWins`
-//! contract in `kv.rs` - a no-op on the store.
+//! Rate-limit shard merge: `rl:` values are stored as shard states carrying a live-point frontier
+//! and the newest tombstone boundary, so compaction cannot resurrect a pre-tombstone insert.
 
 use std::cmp::Ordering;
 
@@ -25,15 +10,13 @@ use super::{operation::Operation, replica::ReplicaId};
 /// Fixed application payload size: 8-byte epoch + 8-byte count.
 pub const EPOCH_MAX_WINS_ENCODED_LEN: usize = 16;
 
-/// Parsed value returned owned so callers don't need to keep the source slice
-/// alive across the merge.
+/// The epoch and count decoded from an epoch-max-wins payload, owned apart from the source bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochCount {
     pub epoch: u64,
     pub count: i64,
 }
 
-/// Lamport version for a rate-limit shard state component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct RateLimitVersion {
     pub timestamp: u64,
@@ -74,9 +57,8 @@ pub(super) enum ValueWinner {
     Equal,
 }
 
-/// Encode `(epoch, count)` to the 16-byte application payload. `rl:` CRDT
-/// inserts normalize this payload into a `RateLimitShard` state before
-/// storing it.
+/// Payload is a big-endian u64 epoch followed by a big-endian i64 count; `rl:` inserts normalize it
+/// into a `RateLimitShard` before storing.
 #[must_use]
 pub fn encode(epoch: u64, count: i64) -> [u8; EPOCH_MAX_WINS_ENCODED_LEN] {
     let mut buf = [0u8; EPOCH_MAX_WINS_ENCODED_LEN];
@@ -85,8 +67,7 @@ pub fn encode(epoch: u64, count: i64) -> [u8; EPOCH_MAX_WINS_ENCODED_LEN] {
     buf
 }
 
-/// Decode a normalized CRDT shard state or raw application payload.
-/// `None` means malformed.
+/// Accepts a normalized shard state or a raw payload; `None` means malformed.
 #[must_use]
 pub fn decode(bytes: &[u8]) -> Option<EpochCount> {
     decode_shard(bytes)
@@ -103,11 +84,8 @@ fn decode_raw_epoch_count(bytes: &[u8]) -> Option<EpochCount> {
     Some(EpochCount { epoch, count })
 }
 
-/// Hard cap on a bincode-decoded shard. Real `rl:` shards are dozens of
-/// bytes (per-node sharded keys yield at most one live point plus an
-/// optional tombstone). 64 KiB is far above any legitimate shard but
-/// keeps a malformed/hostile peer from triggering a multi-MB allocation
-/// via a forged `live_points` length prefix.
+/// Caps a decoded shard so a hostile peer cannot force a multi-MB allocation via a forged
+/// `live_points` length prefix.
 const MAX_SHARD_BYTES: u64 = 64 * 1024;
 
 fn encode_shard(shard: &RateLimitShard) -> Option<Vec<u8>> {
@@ -237,9 +215,6 @@ impl RateLimitState {
         }
     }
 
-    /// Encode this state as the bytes a peer would see for a live insert.
-    /// `None` for tombstone-only states (no live bytes to gossip beyond the
-    /// remove op the log already carries).
     pub(super) fn encode_live(&self) -> Option<Vec<u8>> {
         match self {
             Self::Live(shard) => encode_shard(shard),
@@ -318,8 +293,6 @@ pub(super) fn compact_operations<'a>(
     state.and_then(|state| state.into_operation(key?))
 }
 
-/// Byte-only shard merge used by the unit tests below. Production merges go
-/// through `RateLimitEngine`, which keeps shards typed end-to-end.
 #[cfg(test)]
 #[must_use]
 fn merge(local: &[u8], remote: &[u8]) -> Vec<u8> {

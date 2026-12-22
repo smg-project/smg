@@ -1,7 +1,3 @@
-//! Binding labels must match the registrations of singles and both sides of an initial pair,
-//! including alternates. The controller's stage registry advertises label support.
-//! Each pair plan here uses seeded draws on both sides.
-
 use super::*;
 use crate::service::controller::Controller;
 
@@ -159,7 +155,6 @@ fn long_pairs_held_to_gold() -> AppliedSpec {
     )
 }
 
-/// Here each frame selects a binding by its own prompt size, even the call after prefill.
 #[test]
 fn a_fact_of_the_request_chooses_a_pairs_labels_through_a_served_controller() {
     let store = Arc::new(MemoryStore::new());
@@ -204,7 +199,6 @@ fn a_fact_of_the_request_chooses_a_pairs_labels_through_a_served_controller() {
     assert_eq!(short_call.len(), 3, "a short call");
 }
 
-/// `healthy` applies the gateway's veto to the sole label match. See `vetoes` for breaker timing.
 #[test]
 fn a_veto_sheds_the_frame_its_bindings_one_worker_alone_can_take_until_the_veto_ends() {
     let store = Arc::new(MemoryStore::new());

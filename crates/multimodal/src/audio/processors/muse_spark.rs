@@ -1,20 +1,5 @@
-//! Muse Spark waveform preprocessing.
-//!
-//! The family's audio tower consumes mono samples at one fixed rate directly,
-//! with no spectrogram front end, and folds a fixed number of consecutive
-//! samples into one token. Its reference feature extractor therefore only
-//! pads: every clip is right-padded with zeros to a whole number of tokens,
-//! and the clip's token count is the padded length over the samples per
-//! token. Audio at any other rate is resampled before it reaches the
-//! extractor; the gateway's reading of that step is the band-limited sinc
-//! filter in [`crate::audio::transforms`], evaluated exactly in integer
-//! arithmetic and rounded to `f32` once, since for this family the resampled
-//! samples are the features themselves.
-//!
-//! The processor ships exactly the extractor's rows: each clip's resampled,
-//! padded samples as `[samples, 1]`, concatenated across the batch, with the
-//! per-clip row counts in [`MUSE_SPARK_SAMPLES_PER_AUDIO_KEY`] so the batch
-//! can be split back per clip.
+//! Muse Spark's audio tower consumes mono samples at one fixed rate directly, so preprocessing only
+//! resamples and right-pads each clip to whole tokens.
 
 use std::{borrow::Borrow, sync::Arc};
 
@@ -23,31 +8,32 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{transforms::bandlimited_resample_exact, AudioPreProcessor, DecodedAudio},
+    audio::{
+        finite::all_finite_f32, transforms::bandlimited_resample_exact, AudioPreProcessor,
+        DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
     vision::PreProcessorConfig,
 };
 
-/// Sample rate the family's audio tower was trained on.
+/// Default sample rate, in Hz, that the Muse Spark audio tower expects.
 pub const MUSE_SPARK_AUDIO_SAMPLE_RATE: usize = 24_000;
-/// Samples the tower folds into one audio token, the product of its
-/// `audio_config.patch_sizes`.
+/// The product of the tower's `audio_config.patch_sizes`.
 pub const MUSE_SPARK_AUDIO_SAMPLES_PER_TOKEN: usize = 1_920;
-/// Side tensor naming each clip's row count in the flat batch.
+/// Key of the side tensor holding each clip's row count in the flat batch.
 pub const MUSE_SPARK_SAMPLES_PER_AUDIO_KEY: &str = "samples_per_audio";
 
 /// A Muse Spark audio configuration the processor cannot serve.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MuseSparkAudioConfigError {
-    /// A field is present but not a usable value.
     #[error("config field '{field}' is present but unusable: {reason}")]
     Invalid { field: String, reason: String },
 }
 
-/// The extractor parameters: the rate the tower expects, the samples per
-/// token and the value padding is written with.
+/// The extractor parameters: the rate the tower expects, the samples per token and the value
+/// padding is written with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MuseSparkAudioParams {
     pub sample_rate: usize,
@@ -66,13 +52,6 @@ impl Default for MuseSparkAudioParams {
 }
 
 impl MuseSparkAudioParams {
-    /// The parameters a checkpoint declares.
-    ///
-    /// The feature extractor section of the processor config carries
-    /// `sampling_rate`, `samples_per_token` and `padding_value`; the model
-    /// config's `audio_config.patch_sizes` multiply to the samples per token
-    /// as well, since the tower folds exactly that many. A checkpoint that
-    /// states both must agree, or its audio cannot be encoded as it asks.
     pub(crate) fn from_configs(
         model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
@@ -114,8 +93,6 @@ impl MuseSparkAudioParams {
         Ok(params)
     }
 
-    /// The samples the tower folds into one token, when the model config
-    /// declares the tower's patch sizes.
     fn tower_samples_per_token(
         model_config: &Value,
     ) -> Result<Option<usize>, MuseSparkAudioConfigError> {
@@ -157,8 +134,7 @@ fn positive_usize(value: &Value, field: &str) -> Result<usize, MuseSparkAudioCon
         })
 }
 
-/// Resample each clip to the tower's rate, pad it to whole tokens and count
-/// its tokens.
+/// Resample each clip to the tower's rate, pad it to whole tokens and count its tokens.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MuseSparkAudioProcessor {
     params: MuseSparkAudioParams,
@@ -175,7 +151,6 @@ impl MuseSparkAudioProcessor {
         Self { params }
     }
 
-    /// The processor a checkpoint's configs describe.
     pub(crate) fn from_configs(
         model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
@@ -187,17 +162,10 @@ impl MuseSparkAudioProcessor {
         &self.params
     }
 
-    /// Tokens the tower emits for `samples` samples at its rate: the clip
-    /// padded up to whole tokens.
     pub(crate) fn token_count(&self, samples: usize) -> usize {
         samples.div_ceil(self.params.samples_per_token)
     }
 
-    /// Preprocess already-decoded clips.
-    ///
-    /// The encoder input is `[total padded samples, 1]` with the clips in
-    /// order, each padded to its own whole tokens; `samples_per_audio` holds
-    /// the padded length of each clip.
     pub fn preprocess_decoded(
         &self,
         clips: &[DecodedAudio],
@@ -205,8 +173,6 @@ impl MuseSparkAudioProcessor {
         self.preprocess_clips(clips)
     }
 
-    /// [`Self::preprocess_decoded`] over owned or borrowed clips, so the trait
-    /// reads the decoded audio of a shared clip in place.
     fn preprocess_clips<D: Borrow<DecodedAudio>>(
         &self,
         clips: &[D],
@@ -229,7 +195,7 @@ impl MuseSparkAudioProcessor {
                     "audio clip at batch index {clip_index} contains no samples"
                 )));
             }
-            if clip.samples.iter().any(|sample| !sample.is_finite()) {
+            if !all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(format!(
                     "audio clip at batch index {clip_index} contains a non-finite sample"
                 )));
@@ -400,6 +366,51 @@ mod tests {
         assert!(processor.preprocess_decoded(&[clip]).is_err());
     }
 
+    /// Pins per-clip refusal order and batch index text across `[valid, NaN]`,
+    /// `[NaN, over-cap]`, and `[empty, NaN]` batches.
+    #[test]
+    fn batch_refusal_order_names_the_first_invalid_clip() {
+        let processor = MuseSparkAudioProcessor::default();
+        let valid = decoded(100, 24_000);
+        let mut nan_clip = decoded(100, 24_000);
+        nan_clip.samples[73] = f32::NAN;
+        let mut tail_inf = decoded(37, 24_000);
+        tail_inf.samples[36] = f32::INFINITY;
+        let over_cap = decoded(100_000, 1);
+        let empty = decoded(0, 24_000);
+
+        let check_err = |err: TransformError, expected: &str| {
+            assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg == expected),
+                "expected ShapeError({expected:?}), got {err:?}"
+            );
+        };
+        check_err(
+            processor
+                .preprocess_decoded(&[valid.clone(), nan_clip.clone()])
+                .unwrap_err(),
+            "audio clip at batch index 1 contains a non-finite sample",
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[valid, tail_inf])
+                .unwrap_err(),
+            "audio clip at batch index 1 contains a non-finite sample",
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[nan_clip.clone(), over_cap])
+                .unwrap_err(),
+            "audio clip at batch index 0 contains a non-finite sample",
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[empty, nan_clip])
+                .unwrap_err(),
+            "audio clip at batch index 0 contains no samples",
+        );
+    }
+
     #[test]
     fn params_come_from_the_extractor_section_and_the_tower_geometry() {
         let model = json!({"audio_config": {"patch_sizes": [16, 6, 5, 4]}});
@@ -414,20 +425,17 @@ mod tests {
             MuseSparkAudioParams::default()
         );
 
-        // The tower geometry alone fixes the samples per token.
         let from_tower =
             MuseSparkAudioParams::from_configs(&model, &PreProcessorConfig::default()).unwrap();
         assert_eq!(from_tower.samples_per_token, 1_920);
         assert_eq!(from_tower.sample_rate, 24_000);
 
-        // Another geometry is followed, not overridden by the family default.
         let other = json!({"audio_config": {"patch_sizes": [8, 5, 4]}});
         let processor =
             MuseSparkAudioProcessor::from_configs(&other, &PreProcessorConfig::default()).unwrap();
         assert_eq!(processor.params().samples_per_token, 160);
         assert_eq!(processor.token_count(161), 2);
 
-        // Nothing declared: the family's constants.
         assert_eq!(
             MuseSparkAudioParams::from_configs(&json!({}), &PreProcessorConfig::default()).unwrap(),
             MuseSparkAudioParams::default()

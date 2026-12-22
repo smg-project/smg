@@ -1,14 +1,6 @@
-//! A gateway that loses its controller, or never reaches it: its own
-//! engine decides alone, under the spec and the count of gateways that it
-//! holds.
-
 use super::*;
 use crate::service::client::Link;
 
-/// The controller pushes [`AUTO`] beside a count of four gateways, then its
-/// session ends and no controller returns. The engine keeps that document
-/// and that count through the outage: it decides alone at a quarter of
-/// each limit, and awaits no count.
 #[tokio::test(start_paused = true)]
 async fn a_gateway_that_lost_its_controller_keeps_its_last_spec_and_count() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -34,9 +26,6 @@ async fn a_gateway_that_lost_its_controller_keeps_its_last_spec_and_count() {
     assert!(!engine.awaits_hosts(), "no outage keeps a request out");
 }
 
-/// A gateway whose controller never answers runs the spec it started under,
-/// whose `share: auto` reads as one host alone. Its link reads no count, so
-/// none is stated: the engine awaits none, however long the outage.
 #[tokio::test(start_paused = true)]
 async fn a_gateway_that_never_reached_its_controller_is_one_host_alone() {
     let engine = InProcess::new(validated(AUTO, 1));

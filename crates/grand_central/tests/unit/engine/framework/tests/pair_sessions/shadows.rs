@@ -1,14 +1,8 @@
-//! Pair shadows use their own profiles under the applicable session rule, as in the
-//! single plan. A shadow can follow a pin but never claims one or writes the session table.
-
 use super::*;
 
 /// Whether each shadow decides, in order `([prefill, decode], later_decode)`.
 type ShadowsDeciding = ([bool; 2], bool);
 
-/// Records each lender query as (run index, profile) in [`ShadowsDeciding`] order.
-/// The lender returns nothing. The later shadow uses the first target's prefill
-/// without another live decode decision.
 fn shadows_asked(engine: &Engine, key: Option<u64>) -> (ShadowsDeciding, Vec<(usize, u16)>) {
     let [prefills, decodes] = two_sides(&[0, 5], &[0, 5]);
     let pools = PairPools {
@@ -26,7 +20,8 @@ fn shadows_asked(engine: &Engine, key: Option<u64>) -> (ShadowsDeciding, Vec<(us
     let mut scratch = Scratch::new();
     let live = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
     let pick = live.pick().expect("a pair");
-    let held = pick.targets.first().expect("the pair's first target").id;
+    let first = pick.targets.first().expect("the pair's first target");
+    let held = (first.id, first.position);
     let sides = PairSide::BOTH.map(|side| {
         run.set(side.index());
         let shadow = engine.shadow_side(
@@ -62,7 +57,6 @@ fn deciding(engine: &Engine, key: Option<u64>) -> ShadowsDeciding {
     shadows_asked(engine, key).0
 }
 
-/// Here keyless requests use the profiles. So does an omitted side even with a key.
 #[test]
 fn a_side_its_sessions_rule_placed_is_run_its_shadow() {
     let rule = SessionRule {
@@ -93,8 +87,6 @@ fn a_side_its_sessions_rule_placed_is_run_its_shadow() {
     }
 }
 
-/// Without a key, a manual shadow needs the assignment because its bare picker would decline.
-/// A shadow with its own picker can instead prefer fewer sessions to fewer requests.
 #[test]
 fn a_side_its_pickers_assignment_placed_is_run_its_shadow() {
     let rule = SessionRule {
@@ -102,7 +94,6 @@ fn a_side_its_pickers_assignment_placed_is_run_its_shadow() {
         inflight_cap: 0,
         ..SESSIONS
     };
-    // The idle prefill holds the most sessions.
     let [mut prefills, decodes] = two_sides(&[5, 0], &[0, 5]);
     prefills[1].active_sessions = 17;
     let pools = PairPools {
@@ -147,7 +138,6 @@ fn fewest_sessions_profile() -> Profile {
     }
 }
 
-/// Uncapped sessions with least requests on both live sides and separate shadow profiles.
 fn shadowed_sessions_engine(shadow: fn() -> Profile) -> Engine {
     let rule = SessionRule {
         inflight_cap: 0,
@@ -187,7 +177,6 @@ fn side_said(
 #[test]
 fn a_placed_sides_shadow_starts_from_the_pins_its_own_live_side_read() {
     let engine = shadowed_sessions_engine(fewest_sessions_profile);
-    // Requests favor the first row and sessions favor the second on both sides.
     let [mut prefills, mut decodes] = two_sides(&[0, 5], &[0, 5]);
     (prefills[0].active_sessions, decodes[0].active_sessions) = (17, 17);
     let pools = PairPools {
@@ -231,8 +220,6 @@ impl Filter for OutsideClass {
     }
 }
 
-/// The shadow starts with the successful live pass's pins and classes. If its first-partner
-/// pass sheds here, it retries under the rule across all open classes.
 #[test]
 fn a_placed_prefills_shadow_starts_from_what_the_run_that_stood_read() {
     let table = PairTable::new(&[2, 3], &[1, 2, 2]);
@@ -246,14 +233,12 @@ fn a_placed_prefills_shadow_starts_from_what_the_run_that_stood_read() {
         profile.filters.push(Box::new(OutsideClass(1)));
         profile
     };
-    // Rejecting class 1 exposes the old class 2 pin on the shadow's second pass.
     let pinned = Some((101, SessionVerdict::Pinned));
     let shadows: [(fn() -> Profile, _); 2] =
         [(fewest_sessions_profile, staged(100)), (outside, pinned)];
     for (shadow, among_first) in shadows {
         let engine = shadowed_sessions_engine(shadow);
         let mut scratch = Scratch::new();
-        // Within class 2, requests favor worker 101 and sessions favor 102.
         let mut prefills = classed_rows(&[1, 2, 2]);
         for (row, held) in prefills.iter_mut().zip([(5, 9), (0, 17), (5, 0)]) {
             (row.in_flight, row.active_sessions) = held;
@@ -278,22 +263,18 @@ fn a_placed_prefills_shadow_starts_from_what_the_run_that_stood_read() {
             let shadow = side_said(&engine, PairSide::Prefill, &facts, pools, pick, scratch);
             (answer, shadow)
         };
-        // No first partner is open: decode class 1 has no healthy worker.
         decodes[0].health.healthy = false;
         let said = placed(7, &prefills, &decodes, &mut scratch);
         assert_eq!(said, (((1, 1), claimed(101)), staged(102)));
-        // With the first partner open, the live pass excludes the old pin.
         decodes[0].health.healthy = true;
         let said = placed(7, &prefills, &decodes, &mut scratch);
         assert_eq!(said, (((0, 0), claimed(100)), among_first));
-        // A live fallback must preserve its own read from before the claim.
         prefills[0].health.healthy = false;
         let said = placed(8, &prefills, &decodes, &mut scratch);
         assert_eq!(said, (((1, 1), claimed(101)), staged(102)));
     }
 }
 
-/// The unfiltered shadow can follow a down worker's pin despite a new live claim.
 #[test]
 fn a_later_decodes_shadow_starts_from_the_pins_its_call_read() {
     let unfiltered = || Profile {
@@ -318,7 +299,7 @@ fn a_later_decodes_shadow_starts_from_the_pins_its_call_read() {
             ..PairPools::default()
         };
         let (pool, cx) = (PoolFacts::default(), Constraints::default());
-        let held = prefills[0].id;
+        let held = (prefills[0].id, prefills[0].position);
         let live = engine.decide_decode(&facts, &pool, pools, held, None, &cx, scratch);
         let pair = live.pick().and_then(|pick| pick.targets.first()?.pair);
         let named = pair.map(|pair| (pair.decode_position, pair.decode_verdict));
@@ -373,8 +354,6 @@ fn ring_profile() -> Profile {
     }
 }
 
-/// Even with no live ring reader, a shadow whose filter or scorer needs a ring asks for
-/// its place once per run under its own profile, before scoring or filtering.
 #[test]
 fn a_shadow_that_reads_a_ring_is_asked_its_place_under_its_sides_rule() {
     use SessionSides::{Any, Decode, Prefill};
@@ -413,13 +392,10 @@ fn a_shadow_that_reads_a_ring_is_asked_its_place_under_its_sides_rule() {
     }
 }
 
-/// A lender that lends `ring` and its first place to every profile.
 fn lending<'l>(ring: &'l InOrder) -> impl Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])> {
     move |_| Some((ring as &dyn LentRing, &[0][..]))
 }
 
-/// Under delegation, reversing which worker comes first distinguishes the lent ring from
-/// the shadow's own ring, which would pick the same worker both times.
 #[test]
 fn a_placed_sides_shadow_places_a_new_key_on_the_ring_its_request_lends() {
     let engine = shadowed_sessions_engine(ring_profile);
@@ -454,8 +430,6 @@ fn a_placed_sides_shadow_places_a_new_key_on_the_ring_its_request_lends() {
     }
 }
 
-/// When both profiles filter out the down worker, the shadow uses its ring scorer again.
-/// Without the lent place it would use its own ring.
 #[test]
 fn a_later_decodes_shadow_places_its_key_again_on_the_ring_its_request_lends() {
     let engine = shadowed_sessions_engine(ring_profile);
@@ -474,7 +448,6 @@ fn a_later_decodes_shadow_places_its_key_again_on_the_ring_its_request_lends() {
         let (places, _) = pair_placed_in(&engine, &facts, pools, &mut scratch);
         assert_eq!(places, (0, 0), "{key}");
     }
-    // The live profile prefers the second decode by request count in both orders.
     decodes[0].health.healthy = false;
     let pools = PairPools {
         prefills: &prefills,
@@ -482,7 +455,7 @@ fn a_later_decodes_shadow_places_its_key_again_on_the_ring_its_request_lends() {
         ..PairPools::default()
     };
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
-    let held = prefills[0].id;
+    let held = (prefills[0].id, prefills[0].position);
     for (key, first) in [(7, 2usize), (8, 1)] {
         let ring = InOrder([first, 0, 3 - first].map(|at| format!("d{at}")).to_vec());
         let lends = lending(&ring);

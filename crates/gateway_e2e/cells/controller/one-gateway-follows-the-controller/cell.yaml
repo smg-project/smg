@@ -2,6 +2,9 @@ shows: A gateway given no worker serves every request over the controller's work
 
 controller: { replicas: [lead] }
 
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
 workers:
   - name: a
   - name: b

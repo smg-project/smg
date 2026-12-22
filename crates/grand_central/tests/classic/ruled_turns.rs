@@ -1,10 +1,3 @@
-//! Round robin over ready, idle regular workers. With the stock preset, a request without a
-//! route rule takes one pick. Adding `least-load` forces a full decision.
-//!
-//! Both paths must match each request's worker shares. For every subset of requests
-//! that rotates in the recorded first rounds, replay must keep that rotation throughout.
-//! A fresh policy and a fresh engine may start the rotation on different workers.
-
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -25,7 +18,6 @@ const MODEL: &str = "m";
 
 const PRESET: &str = "round_robin";
 
-/// `None` omits the rule. A supplied rule refuses only the listed pool indices.
 #[derive(Debug, Deserialize)]
 struct Asked {
     refused: Option<Vec<usize>>,
@@ -37,9 +29,7 @@ pub struct Row {
     workers: usize,
     round: Vec<Asked>,
     rounds: usize,
-    /// `first[round][request]` gives the recorded worker index for the initial rounds.
     first: Vec<Vec<usize>>,
-    /// `shares[request][worker]` counts rounds across the entire recording.
     shares: Vec<Vec<usize>>,
 }
 
@@ -81,7 +71,6 @@ fn object(place: usize) -> Arc<dyn Worker> {
     Arc::new(object)
 }
 
-/// Each bit of `set` selects a request in the round. Keep placement order.
 fn turns_of(rounds: &[Vec<usize>], set: usize) -> Vec<usize> {
     let named = |round: &Vec<usize>| {
         let of_set = |(request, _): &(usize, &usize)| set & (1 << request) != 0;
@@ -91,8 +80,6 @@ fn turns_of(rounds: &[Vec<usize>], set: usize) -> Vec<usize> {
     rounds.iter().flat_map(named).collect()
 }
 
-/// A rotation needs at least two full cycles, each visiting every member once in the
-/// same order. Any trailing partial cycle must follow that order too.
 fn rotation(turns: &[usize]) -> Option<&[usize]> {
     let first = turns.first()?;
     let len = 1 + turns.iter().skip(1).position(|place| place == first)?;

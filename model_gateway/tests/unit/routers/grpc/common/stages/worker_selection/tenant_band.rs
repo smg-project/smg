@@ -1,7 +1,3 @@
-//! Here the gateway sends band 100 for the `interactive` priority header. Both engines use
-//! the same spec and can cut that band to the tenant's maximum. A 501 alone cannot tell
-//! which engine decided the request, so check the controller's cut counter.
-
 use super::*;
 
 const BOUND: &str = "auth:acme";

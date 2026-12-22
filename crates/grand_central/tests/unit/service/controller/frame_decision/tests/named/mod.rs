@@ -1,9 +1,3 @@
-//! Frames that state a worker's number (`DecideRequest.named_worker`).
-//! A deciding thread asks [`decide`](super::decide) or, for a frame that
-//! stands alone, [`decide_alone`](super::decide_alone). The plain ring
-//! holds a frame to its number where the view names a target source.
-//! A pair's frame has its cases in a file of their own.
-
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -31,17 +25,13 @@ use crate::{
 
 mod pair;
 
-/// The shed of a request whose named worker cannot take it.
 const MISSED: Option<(ShedReason, &str)> = Some((ShedReason::NoEndpoints, "target-worker"));
 
-/// `frame` with its request's worker named by `number`.
 fn naming(mut frame: proto::DecideRequest, number: u32) -> proto::DecideRequest {
     frame.named_worker = Some(number);
     frame
 }
 
-/// A store under the preset `name` as generation 1, which mints leases
-/// under term 1 and holds no member yet.
 fn store_under(name: &str) -> Arc<MemoryStore> {
     let store = Arc::new(MemoryStore::new());
     store
@@ -51,15 +41,10 @@ fn store_under(name: &str) -> Arc<MemoryStore> {
     store
 }
 
-/// A store under the stock hash ring document, whose view names a
-/// target source.
 fn ring_store() -> Arc<MemoryStore> {
     store_under("consistent_hashing")
 }
 
-/// `members`, each by the name it was registered under, in the order of
-/// the list `objects` lends for [`PAIRED`] in `role`: the order a number
-/// counts in.
 fn list_order(
     objects: &Objects<Members>,
     role: Role,
@@ -78,21 +63,10 @@ fn list_order(
     order
 }
 
-/// The worker a decision names first, or the shed it answers.
 fn reached_by(answer: &Decision) -> Result<WorkerId, Shed> {
     first(answer).ok_or_else(|| shed_of(answer))
 }
 
-/// A frame that names its request's worker is answered that worker, ahead
-/// of its session key. Under the stock hash ring document, over five
-/// workers its gateway can be sent to, each number takes its frame to the
-/// worker at that place of the list the worker objects lend, whichever
-/// worker owns the frame's key, and with no key too. The frame's decision
-/// is held to that one place: its answer names one target. The lease of a
-/// keyed frame's pick counts for its key, as any keyed pick's does.
-///
-/// A frame that states no number is decided as it was: it goes to its
-/// key's owner, with the alternates a whole decision finds.
 #[test]
 fn a_frame_that_names_its_worker_is_answered_the_worker_its_number_reaches() {
     let store = ring_store();
@@ -132,10 +106,6 @@ fn a_frame_that_names_its_worker_is_answered_the_worker_its_number_reaches() {
     }
 }
 
-/// A frame whose number reaches no worker is shed with no endpoint under
-/// `target-worker`: a number past the workers its gateway can be sent to,
-/// and the widest number, which a host states for a text that is no
-/// number. With a key and with none.
 #[test]
 fn a_number_that_reaches_no_worker_is_shed_under_target_worker() {
     let store = ring_store();
@@ -153,14 +123,8 @@ fn a_number_that_reaches_no_worker_is_shed_under_target_worker() {
     }
 }
 
-/// The number counts the workers the asking gateway can be sent to, in the
-/// list's order, and passes over every other. A worker another gateway
-/// alone dials takes no number for this one. A standing veto of the asking
-/// gateway ahead of a place moves the count: the number reaches the worker
-/// behind the vetoed one, the last number is shed, another gateway counts
-/// as before, and the veto's end puts the count back. A worker that is not
-/// available by its object's own test, one over its thresholds here, is
-/// passed over the same way.
+/// The number counts, in list order, the workers the asking gateway can be sent to, passing over
+/// one another gateway alone dials, one under this gateway's standing veto, an unavailable one.
 #[test]
 fn a_standing_veto_ahead_of_the_place_moves_the_count() {
     let store = ring_store();
@@ -226,15 +190,6 @@ fn a_standing_veto_ahead_of_the_place_moves_the_count() {
     assert_eq!(reached(GATEWAY, 1, ended), Ok(dialed[1]), "available again");
 }
 
-/// Where the asking gateway can be sent to no worker of the list, there is
-/// none to count: the request leaves its worker's hold and is decided as
-/// one that names no worker, by the binding's rule for workers that are
-/// all vetoed, whatever its number. Over four workers that are all over
-/// their thresholds the profile places it.
-///
-/// It carries no key there. The same key with no number stays on its owner
-/// over the veto, and its lease counts for it. With a number the lease of
-/// the pick counts for no session.
 #[test]
 fn where_no_worker_can_be_counted_the_request_leaves_its_hold_with_no_key() {
     let store = ring_store();
@@ -273,7 +228,6 @@ fn where_no_worker_can_be_counted_the_request_leaves_its_hold_with_no_key() {
     }
 }
 
-/// A filter that keeps every worker but the one its case names.
 #[derive(Debug)]
 struct Refuses(Arc<Mutex<Option<WorkerId>>>);
 
@@ -289,13 +243,8 @@ impl Filter for Refuses {
     }
 }
 
-/// A named worker that cannot take the request after all leaves it no
-/// worker. Where a filter of the frame's profile refuses the worker the
-/// number reaches, the frame's one decision sheds, and the answer is the
-/// request's shed under `target-worker`, not under the filter's name: the
-/// request moves to no other worker. A number that reaches another worker
-/// is answered that worker, and a frame that names none goes to a worker
-/// the filter keeps.
+/// Where a filter of the frame's profile refuses the worker the number reaches, the request is shed
+/// under `target-worker`, not the filter's name, and moves to no other worker.
 #[test]
 fn a_named_worker_its_decision_refuses_is_shed_under_target_worker() {
     let refused = Arc::new(Mutex::new(None));
@@ -333,8 +282,6 @@ fn a_named_worker_its_decision_refuses_is_shed_under_target_worker() {
     assert_eq!(reached(Some(1)), Ok(order[1]), "no worker refused yet");
     *refused.lock() = Some(order[1]);
     assert_eq!(reached(Some(1)), Err(MISSED), "its worker or none");
-    // The shed keeps the trace of the decision that ran: it names the
-    // profile, as a shed made once a profile is resolved does.
     let frame = naming(frame_for(PAIRED, 1, 4), 1);
     let answer = served(&store, &objects, frame, GATEWAY, (now, now), None);
     let Decision::Shed(shed) = answer else {
@@ -347,9 +294,6 @@ fn a_named_worker_its_decision_refuses_is_shed_under_target_worker() {
     assert_ne!(unnamed, order[1]);
 }
 
-/// Under a document whose view names no target source the number is not
-/// read: its host read it under another document. Sixteen frames that name
-/// one place rotate over the list, as sixteen that name none do.
 #[test]
 fn a_number_is_not_read_under_a_view_that_names_no_target_source() {
     let store = store_under("round_robin");
@@ -375,9 +319,6 @@ fn a_number_is_not_read_under_a_view_that_names_no_target_source() {
     assert_eq!(named(None).len(), 4);
 }
 
-/// Long and short frames take different bindings under one target source.
-/// The ring holds a long frame to its worker and sheds one past the list.
-/// Short frames take the rotation's turns whatever number they state.
 #[test]
 fn a_frames_number_holds_it_where_its_own_facts_find_the_ring() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -437,10 +378,6 @@ fn a_frames_number_holds_it_where_its_own_facts_find_the_ring() {
     assert_eq!(turns(Some(4)), plain, "a number past the list");
 }
 
-/// A frame that stands alone at a side's phase counts over the list of its
-/// own phase's role: a prefill frame's number reaches the prefill at that
-/// place and a decode frame's the decode, and a number past that role's
-/// workers is shed, whatever workers of another role serve the model.
 #[test]
 fn a_frame_that_stands_alone_counts_over_its_own_phases_list() {
     let store = ring_store();
@@ -467,21 +404,8 @@ fn a_frame_that_stands_alone_counts_over_its_own_phases_list() {
     assert_eq!(reached(proto::Phase::Decode, 2), Err(MISSED));
 }
 
-/// The number counts among the workers that meet the frame's hard demands,
-/// as the one call counts it in a host's own process. Of the six workers
-/// the asking gateway dials, three state the runtime 2 and the others the
-/// runtime 1. A frame that stays on a runtime counts the workers that
-/// state it, in the list's order, and a number past them is shed under
-/// `target-worker`. A frame that states no demand counts all six.
-///
-/// A worker that meets the demand takes no number where the gateway cannot
-/// be sent to it: one another gateway alone dials, and one under the
-/// asking gateway's veto. Where no worker states the frame's runtime there
-/// is none to count, and the frame is shed under the demand's own stage.
-///
-/// The one call:
-/// `the_number_counts_among_the_workers_that_meet_the_requests_demands` of
-/// `engine/in_process/place/tests/target.rs`.
+/// The number counts the workers that meet the frame's hard demands and the gateway can be sent to;
+/// a frame whose runtime no worker states is shed under the demand's own stage.
 #[test]
 fn the_number_counts_among_the_workers_that_meet_the_frames_demands() {
     use super::{demanding, stating_member};
@@ -508,8 +432,6 @@ fn the_number_counts_among_the_workers_that_meet_the_frames_demands() {
     ];
     let members = stated.map(|(member, _)| member);
     let theirs = members[6].1;
-    // The workers the asking gateway dials, in the order a number counts
-    // in, and those of them that state `runtime`.
     let order = list_order(&objects, Role::Single, &members);
     let dialed: Vec<WorkerId> = order.iter().copied().filter(|&id| id != theirs).collect();
     let on = |runtime: u32| -> Vec<WorkerId> {
@@ -549,13 +471,8 @@ fn the_number_counts_among_the_workers_that_meet_the_frames_demands() {
     assert_eq!(reached(0, 3), Err(wires), "no worker states the runtime 3");
 }
 
-/// A controller reads a row whose registration stated no runtime by its
-/// own number of the row's runtime over its transport, the number it
-/// tells with the row. A frame that stays on that number counts the rows
-/// of that runtime and transport and no other, and a number past them is
-/// shed under `target-worker`. A row whose registration stated a runtime
-/// is read by that number alone. A wire's number that no row has is shed
-/// under the demand's own stage.
+/// A row whose registration stated no runtime is read by the controller's number of its runtime
+/// over its transport; a frame on that number counts those rows only, and one no row has is shed.
 #[test]
 fn a_frame_that_stays_on_a_wire_number_counts_the_rows_of_that_runtime_and_transport() {
     use super::{demanding, written_ready};
@@ -596,7 +513,6 @@ fn a_frame_that_stays_on_a_wire_number_counts_the_rows_of_that_runtime_and_trans
         row("w3", "sglang", grpc, 0),
         row("w4", "vllm", grpc, 7),
     ];
-    // The workers of `names`, in the order a number counts in.
     let order = list_order(&objects, Role::Single, &members);
     let of = |names: &[&str]| -> Vec<WorkerId> {
         let named = |id: &WorkerId| {
@@ -632,15 +548,6 @@ fn a_frame_that_stays_on_a_wire_number_counts_the_rows_of_that_runtime_and_trans
     assert_eq!(reached(0, wire_number("sglang", http)), Err(wires));
 }
 
-/// A frame that stands alone at a side's phase counts among the workers
-/// that meet what its phase's role is held to, as its decision judges
-/// them. One of three workers a side states a window of 16 tokens and the
-/// others one of 4,096.
-///
-/// A prefill holds the input alone. A prefill frame whose completion takes
-/// 8,192 tokens counts every prefill, and one whose input takes 1,024
-/// counts the two wide ones. A decode holds both bounds: a decode frame
-/// whose completion takes 1,024 tokens counts the two wide decodes.
 #[test]
 fn a_frame_that_stands_alone_counts_by_what_its_phases_role_is_held_to() {
     use super::{demanding, stating_member};
@@ -669,7 +576,6 @@ fn a_frame_that_stands_alone_counts_by_what_its_phases_role_is_held_to() {
     ];
     let ahead = list_order(&objects, prefill, &prefills);
     let behind = list_order(&objects, decode, &decodes);
-    // A side's workers but the narrow one, in the order a number counts in.
     let wide = |order: &[WorkerId], narrow: WorkerId| -> Vec<WorkerId> {
         order.iter().copied().filter(|&id| id != narrow).collect()
     };
@@ -710,15 +616,6 @@ fn a_frame_that_stands_alone_counts_by_what_its_phases_role_is_held_to() {
     assert_eq!(reached(at_decode, 2, short), Err(MISSED), "two hold it");
 }
 
-/// The count judges the media a frame demands, as the frame's decision
-/// does: a worker that processes no media by reference takes no number of
-/// a frame that needs one that does. One of two workers states that it
-/// processes it. The number 0 reaches that worker, whichever place of the
-/// list it stands at, and the number 1 is shed under `target-worker`. A
-/// frame that states no demand counts both.
-///
-/// The worker that processes it is the first one written, then the second:
-/// in one of the two fleets it stands behind the other worker.
 #[test]
 fn the_number_passes_over_a_worker_that_takes_no_media_by_reference() {
     use super::{demanding, stating_member};

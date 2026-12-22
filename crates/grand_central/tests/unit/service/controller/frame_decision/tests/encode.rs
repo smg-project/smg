@@ -1,6 +1,3 @@
-//! For an encode pick, `DecideAnswer.encode` lists unpaired encoder targets by store ID
-//! in key order. With push, `one` requests a single placement for all items.
-
 use std::{
     collections::BTreeSet,
     sync::{atomic::Ordering, Arc},
@@ -31,7 +28,7 @@ use crate::{
                 encode_plan, encode_plan_in, frame_of, member_of, member_stating, Stated, ENCODED,
                 PUSHING,
             },
-            frame_decision::{decide_encode, issue_pair},
+            frame_decision::{decide_encode, filing::issue_pair},
             wire, Controller,
         },
         proto,
@@ -69,7 +66,6 @@ fn encode_frame(n: u8, keys: u64) -> proto::DecideRequest {
     frame_of(ENCODED, n, keys, WireModes::NONE, None)
 }
 
-/// The deciding thread reuses `frames` across requests. The load snapshot here has no reports.
 fn decided_on(
     frames: &mut FrameBuffers,
     store: &MemoryStore,
@@ -108,7 +104,6 @@ pub(super) fn encoders_of(placed: Option<&proto::EncodePlaced>) -> Vec<WorkerId>
     encoders.map(|encoder| WorkerId(encoder.id)).collect()
 }
 
-/// Requires a pick. The leases follow the order in `sessions::Filed`.
 fn filed_encode(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -120,7 +115,6 @@ fn filed_encode(
     (encoders, prefill, decode)
 }
 
-/// An encoder that advertises no handoff cannot take an item.
 #[test]
 fn an_encode_request_is_decided_for_its_pair_and_for_each_items_encoder() {
     let store = encode_store();
@@ -154,7 +148,6 @@ fn an_encode_request_is_decided_for_its_pair_and_for_each_items_encoder() {
     assert_eq!((encoders_of(Some(&placed)), placed.one), (vec![e], true));
 }
 
-/// As in the in-process engine, push honors a formless `one` as one placement without affinity.
 #[cfg(feature = "follower")]
 #[test]
 fn a_one_key_with_no_form_crosses_a_link_as_one_placement() {
@@ -187,8 +180,6 @@ fn a_one_key_with_no_form_crosses_a_link_as_one_placement() {
         ..each
     };
     let mut room = EncodePlaced::new();
-    // Without `one`, push places each item separately here. Classic push without image
-    // fanout uses one prompt hash regardless of item keys and rejects a second encoder.
     let mut linked = |n: u8, items: EncodeItems<'_>| {
         let id = [n];
         let asked = Request {
@@ -217,7 +208,6 @@ fn a_one_key_with_no_form_crosses_a_link_as_one_placement() {
     }
 }
 
-/// `encode` marks even a keyless request, which skips encoder reach checks.
 #[test]
 fn an_encode_request_with_no_key_is_decided_as_its_pair_and_takes_no_encoder() {
     let now = Instant::now();
@@ -277,7 +267,6 @@ fn an_encode_request_takes_its_encoders_by_their_own_places_and_vetoes() {
     assert_eq!(named(OTHER), BTreeSet::from(encoders));
 }
 
-/// An absent pair side takes precedence over all three lists' gateway checks.
 #[test]
 fn an_encode_requests_frame_answers_its_three_lists_in_a_pairs_order() {
     let now = Instant::now();
@@ -312,19 +301,16 @@ fn an_encode_requests_frame_answers_its_three_lists_in_a_pairs_order() {
     let by_hint = Some((ShedReason::NoEndpoints, SUBSET_HINT));
     let picked = answered(true, &[both], &[both], grpc, None);
     assert!(matches!(picked, Decision::Pick(_)), "{picked:?}");
-    // A stage that empties a dialed list takes precedence over a list the gateway cannot dial.
     let emptied = answered(true, &[both], &[PUSHING], grpc, None);
     assert_eq!(shed_of(&emptied), by_wires);
     let emptied = answered(true, &[theirs], &[PUSHING], grpc, None);
     assert_eq!(shed_of(&emptied), by_wires, "ahead of a side not dialed");
-    // A hint of 0 empties the prefills first, whatever the encoders.
     let hinted = answered(true, &[both], &[theirs], http, Some(0));
     assert_eq!(shed_of(&hinted), by_hint);
     let undialed = answered(true, &[both], &[theirs], http, None);
     assert_eq!(shed_of(&undialed), over_none);
     let undialed = answered(true, &[theirs], &[both], http, None);
     assert_eq!(shed_of(&undialed), over_none, "a side not dialed");
-    // No encoder at all: the engine's own answer, under the encode side.
     let none = answered(true, &[both], &[], http, None);
     assert_eq!(shed_of(&none), Some((ShedReason::NoEndpoints, "encoders")));
     for (prefill, decodes) in [(true, &[][..]), (false, &[both][..])] {
@@ -333,7 +319,6 @@ fn an_encode_requests_frame_answers_its_three_lists_in_a_pairs_order() {
     }
 }
 
-/// A deferred decode is filed as chosen and books nothing until issued or dispatched.
 #[test]
 fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     let store = encode_store();
@@ -377,8 +362,6 @@ fn shadowed_encode_plan() -> AppliedSpec {
     staged(&shadowed_encode_document(), &StageRegistry::builtin())
 }
 
-/// The first binding takes prompts of at least `long` tokens. The second takes the remaining
-/// prompts within `rest` (all remaining if unbounded). `named` selects shadows in binding order.
 fn shadowed_encode_by_size(named: [bool; 2], long: u32, rest: Option<Bounds<u32>>) -> AppliedSpec {
     let mut document = shadowed_encode_document();
     let mut first = document.bindings[0].clone();
@@ -415,7 +398,6 @@ fn shadowed_encode_document() -> PolicySpec {
     serde_json::from_str(document).expect("a document of this build")
 }
 
-/// After the live pick, each shadow must agree with its side's only worker.
 #[test]
 fn a_served_encode_requests_side_shadows_are_counted_behind_its_filing_and_a_shed() {
     let store = Arc::new(MemoryStore::new());
@@ -428,8 +410,6 @@ fn a_served_encode_requests_side_shadows_are_counted_behind_its_filing_and_a_she
     member(&store, &objects, "e0", Role::Encode, PUSHING);
     MemoryStore::set_term(&store, 1);
     let now = Instant::now();
-    // A pick counts each shadow once on successful filing. A shed by these pair profiles
-    // counts both as skipped without running them.
     let filed = |n: u8, term: Option<u64>| {
         let request = Checked::new(encode_frame(n, 1)).expect("a frame the record holds");
         let (mut frames, own) = (FrameBuffers::default(), Part::default());
@@ -438,7 +418,8 @@ fn a_served_encode_requests_side_shadows_are_counted_behind_its_filing_and_a_she
         store.deciding(|world| {
             let decided = decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
-            let filed = term.map(|term| issue_pair(&store, world, &taken, term, &decision, booked));
+            let filed = term
+                .map(|term| issue_pair(&store, world, &objects, &taken, term, &decision, booked));
             (decision, filed)
         })
     };
@@ -458,7 +439,6 @@ fn a_served_encode_requests_side_shadows_are_counted_behind_its_filing_and_a_she
     assert_eq!(shadow_kinds(&store), [[1, 0, 0, 1], [1, 0, 0, 1], [0; 4]]);
 }
 
-/// Issuing the later decode counts its shadow separately from the pair's initial shadows.
 #[test]
 fn a_decode_call_behind_an_encode_request_counts_its_decode_shadow() {
     let store = Arc::new(MemoryStore::new());
@@ -480,7 +460,7 @@ fn a_decode_call_behind_an_encode_request_counts_its_decode_shadow() {
     let filed = store.deciding(|world| {
         let decided = decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(&store, world, &taken, 1, &decision, booked)
+        issue_pair(&store, world, &objects, &taken, 1, &decision, booked)
     });
     let (prefill, _) = filed.expect("the store's own term").expect("a pick");
     let first = [[1, 0, 0, 0], [1, 0, 0, 0], [0; 4]];
@@ -501,8 +481,6 @@ fn a_decode_call_behind_an_encode_request_counts_its_decode_shadow() {
     assert_eq!(shadow_kinds(&store), [[1, 0, 0, 0]; 3]);
 }
 
-/// As in the in-process engine, each frame's binding governs its shadows and their counts,
-/// even when a later decode matches a different binding.
 #[test]
 fn a_served_encode_request_beside_a_match_asks_the_shadows_of_its_frames_binding() {
     const LONG: u32 = 2_048;
@@ -536,7 +514,7 @@ fn a_served_encode_request_beside_a_match_asks_the_shadows_of_its_frames_binding
                 let decided =
                     decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
                 let (decision, booked) = decided.expect("the engine decides");
-                issue_pair(&store, world, &taken, 1, &decision, booked)
+                issue_pair(&store, world, &objects, &taken, 1, &decision, booked)
             });
             let (prefill, _) = filed.expect("the store's own term").expect("a pick");
             let sent = Dispatch {
@@ -568,7 +546,6 @@ fn a_served_encode_request_beside_a_match_asks_the_shadows_of_its_frames_binding
         assert_eq!(kinds()[2], agreed(1), "{named:?}");
         call(4, shadowed, other);
         assert_eq!(kinds()[2], agreed(1), "{named:?}: the other binding's");
-        // No size range matches the call, so the first binding's shadow settings apply.
         let third = request(5, own);
         call(6, third, 1_000);
         let first = u64::from(named[0]);
@@ -577,8 +554,6 @@ fn a_served_encode_request_beside_a_match_asks_the_shadows_of_its_frames_binding
     }
 }
 
-/// A named frame that needs no encode pass uses the pair path if either side reads its
-/// worker number. See `encode/named.rs`.
 #[test]
 fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_binding() {
     let now = Instant::now();
@@ -603,11 +578,8 @@ fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_bindin
     }
 }
 
-/// Without a sessions rule, the manual picker here favors the fewest leases on each pair side.
 #[test]
 fn a_picker_by_assignment_places_an_encode_requests_pair_under_no_rule() {
-    // The gateway's manual policy always keeps a session table. For a keyless request,
-    // `select_new_worker` minimizes load under `MinLoad` and `Delegate`. The default is `Random`.
     let catalog = StageRegistry::builtin();
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -635,7 +607,6 @@ fn a_picker_by_assignment_places_an_encode_requests_pair_under_no_rule() {
     }
 }
 
-/// Each item's key becomes its own session key, so the picker can expose placement order.
 #[derive(Debug)]
 struct ByKey;
 
@@ -701,7 +672,6 @@ fn an_answer_names_its_encoders_in_the_order_of_the_frames_keys() {
     assert_eq!(asked(5, &[b, a, a]), [of_b, of_a, of_a]);
 }
 
-/// The zero hint sheds before the engine can replace the previous frame's placements.
 #[test]
 fn an_answer_carries_no_item_of_the_threads_earlier_frame() {
     let store = encode_store();
@@ -728,8 +698,6 @@ fn an_answer_carries_no_item_of_the_threads_earlier_frame() {
     assert_eq!(placed.map(|placed| placed.encoders.len()), Some(0));
 }
 
-/// With a decision slot, `apply_waiting` precedes placement if any side may refuse based on
-/// lease reports. Otherwise the other slot's pending work here waits for its own `look`.
 #[test]
 fn an_encode_request_any_of_whose_sides_may_refuse_by_reports_applies_what_waits() {
     let mut catalog = StageRegistry::builtin();
@@ -805,13 +773,11 @@ fn the_encoders_a_gateways_wires_take_are_counted_for_a_request_with_a_key() {
             own.undialed.load(Ordering::Relaxed),
         )
     };
-    // The encoder on the HTTP wire alone is dialed and shares no wire.
     assert_eq!(counted(1, 1), (vec![other_wire], 1));
     assert_eq!(counted(2, 0), (Vec::new(), 1), "no key reads no encoder");
     assert_eq!(counted(3, 1), (vec![other_wire], 2));
 }
 
-/// With no demand, even a 16-token window on all three roles must leave the decision unchanged.
 #[test]
 fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_none() {
     let answers = |stated: DemandFacts<()>| {
@@ -846,8 +812,6 @@ fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_t
     assert_eq!((pairs, encoders), answers(DemandFacts::default()));
 }
 
-/// For frames with item keys, the controller and in-process engine check runtime on all lists,
-/// references and vision on encoders, and the constraint method on decodes alone.
 #[test]
 fn an_encode_requests_frame_that_states_a_demand_is_held_to_it_a_list_at_a_time() {
     use super::{demanding, together};
@@ -926,14 +890,11 @@ fn an_encode_requests_frame_that_states_a_demand_is_held_to_it_a_list_at_a_time(
     let declined = Some((ShedReason::PolicyDeclined, "decode-later"));
     assert_eq!(shed_of(&later(references)), declined, "the encoders' part");
     assert_eq!(shed_of(&later(vision)), declined, "vision: the encoders'");
-    // A later call would apply the whole demand to the decode without the items.
-    // That rules out deferral for references or vision here, but permits a runtime demand alone.
     let stays = proto::Demands { runtime: 7, ..none };
     let [p, d, _] = seven;
     assert_eq!(pairs_of(&later(stays)), [(p, d)], "the pair on runtime 7");
 }
 
-/// Encoders get no lease, so the removal hold must exclude a leaving encoder at selection.
 #[test]
 fn an_encode_decision_inside_a_removal_places_no_item_on_the_leaving_encoder() {
     use std::rc::Rc;
@@ -959,7 +920,6 @@ fn an_encode_decision_inside_a_removal_places_no_item_on_the_leaving_encoder() {
     assert_eq!(inside, BTreeSet::from([stays]), "the leaving encoder");
 }
 
-/// As in the in-process engine, passthrough takes the first encoder the filter keeps.
 #[test]
 fn an_encode_requests_items_go_by_the_encode_profile_of_the_binding_its_frame_finds() {
     let document: PolicySpec = serde_json::from_str(

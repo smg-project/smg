@@ -1,8 +1,5 @@
-//! At issue, a worker gets a booking in each model that indexes it. Kept places are unindexed.
-
 use super::*;
 
-/// Workers and loads in listing order, ranges keyed by place in that order, and the window total.
 type Listing = (Vec<(WorkerId, u64)>, Vec<(u32, u32, u32)>, u64);
 
 fn listing_of(scorer: &Bucket, model: &str) -> Listing {
@@ -41,7 +38,6 @@ fn a_row_the_partition_never_listed_splits_the_span_again_and_keeps_the_loads() 
     );
     assert_eq!(loads(&scorer), (vec![100, 40, 0], 140));
     assert_eq!(of(&scorer, "m").lock().cut_for, 0);
-    // Membership events prune the listing. A smaller view alone leaves it intact.
     assert_eq!(
         led(&scorer, &two, 3_000, 8 * SECOND),
         Some(1),
@@ -77,7 +73,6 @@ fn a_removed_worker_s_range_goes_to_the_range_below_and_the_first_s_to_the_one_a
         led_by(&scorer, &prefill("m", 300, 16 * SECOND), &left, &[0, 1]),
         Some(0)
     );
-    // The bookings of the removed worker leave with their interval.
     book(&scorer, &left, 1, 5, 17 * SECOND);
     assert_eq!(loads(&scorer), (vec![0, 5], 5));
 
@@ -96,7 +91,6 @@ fn a_removed_worker_s_range_goes_to_the_range_below_and_the_first_s_to_the_one_a
     assert_eq!(loads(&scorer), (vec![3_000], 6_000));
 }
 
-/// `Left` keeps the worker's place without fencing it, even if the model loses its last worker.
 #[test]
 fn a_worker_a_registration_took_off_a_model_is_unlisted_under_that_model_alone() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -118,7 +112,6 @@ fn a_worker_a_registration_took_off_a_model_is_unlisted_under_that_model_alone()
     }
     assert_eq!((listing("a"), listing("b")), (a.clone(), b.clone()));
     assert_eq!(listed_under(&scorer, moved), 2);
-    // Model c has no partition. After `Left`, only b indexes the worker for bookings.
     scorer.on_membership(&Membership::Left {
         id: moved,
         models: &["a".into(), "c".into()],
@@ -150,7 +143,6 @@ fn a_worker_a_registration_took_off_a_model_is_unlisted_under_that_model_alone()
     assert_eq!(listing("d").0.len(), 2);
 }
 
-/// `Replaced` fences the old handle before `Left` names the models the new handle lost.
 #[test]
 fn a_new_incarnation_off_a_model_takes_its_predecessor_s_place_under_the_rest() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -188,7 +180,6 @@ fn a_new_incarnation_off_a_model_takes_its_predecessor_s_place_under_the_rest() 
     assert_eq!((after.0.len(), after.1, after.2), (4, b.1, b.2));
 }
 
-/// On a role change, `Left` names every previous model so no active place crosses roles.
 #[test]
 fn a_new_incarnation_under_another_role_takes_no_place_of_its_predecessor() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -198,7 +189,6 @@ fn a_new_incarnation_under_another_role_takes_no_place_of_its_predecessor() {
     }
     let (old, new) = (pool_a[1].id, WorkerId(900));
     book(&scorer, &pool_a, 1, 30, SECOND);
-    // Each partition keeps the new handle's place for a view of its own pool.
     scorer.on_membership(&Membership::Replaced { old, new });
     scorer.on_membership(&Membership::Left {
         id: new,
@@ -240,7 +230,6 @@ fn a_row_off_its_member_s_place_is_found_by_its_worker_s_id() {
     book(&scorer, &turned, 0, 50, SECOND);
     assert_eq!(loads(&scorer), (vec![0, 0, 50], 50));
     assert_eq!(ranges(&scorer).len(), 3, "no newcomer, no split");
-    // Two rows of one worker are one member.
     let scorer = self::scorer(NEVER, 1.5, 5);
     let twice = [
         pool[0],
@@ -285,7 +274,6 @@ fn a_replaced_handle_keeps_its_place_and_a_snapshot_keeps_the_workers_it_names()
         scorer.on_membership(&change);
     }
     assert_eq!(ranges(&scorer), cut);
-    // Snapshots span all pools. They prune missing workers without adding unrelated ones.
     scorer.on_membership(&Membership::Snapshot(&[
         pool[0].id,
         pool[2].id,
@@ -332,7 +320,6 @@ fn each_model_has_a_partition_of_its_own() {
 #[test]
 fn a_handle_a_view_listed_before_the_word_of_its_replacement_stands_once() {
     let (scorer, pool) = booked(NEVER, 1.5, &[100, 40]);
-    // Until the replacement arrives the new handle looks like a third worker.
     let fresh = WorkerId(900);
     let mut view = pool.clone();
     view[1].id = fresh;
@@ -354,7 +341,6 @@ fn a_handle_a_view_listed_before_the_word_of_its_replacement_stands_once() {
     });
     assert_eq!(loads(&scorer), (vec![100, 110], 210));
     assert_eq!(ranges(&scorer), [(0, 0, 2_729), (1, 2_730, u32::MAX)]);
-    // Transferred bookings age off the surviving handle.
     book(&scorer, &view, 0, 1, 20 * SECOND);
     assert_eq!(loads(&scorer), (vec![1, 0], 1));
 }

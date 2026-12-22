@@ -208,7 +208,8 @@ The controller probes its workers while it leads.
 
 | Probes | What follows |
 |---|---|
-| `success_threshold` passed in a row | The row is ready. A failed row comes back the same way. |
+| One passed, for a pending row | The row is ready. |
+| `success_threshold` passed in a row | A taken-out or failed row comes back ready. |
 | `failure_threshold` failed in a row | A ready row is taken out. |
 | Three times as many more failed in a row | That row fails. |
 | Ten times `failure_threshold`, for a pending row that never became ready | The row fails. |
@@ -221,9 +222,17 @@ The controller probes its workers while it leads.
   One with another role, wire or models is the URL's next life.
   Where the engine reports what the row states, nothing is written.
 
+- At an address with no scheme, a worker that now answers on another wire is registered under that wire's scheme.
+  The same write removes its rows under the old scheme.
+
 - That registration reads its engine twice, the second time strictly.
   Where a call of the strict read fails or the two reads differ, no row is written.
   The row stands as it was, and the worker's next return into service asks again.
+
+- Where a timeout cancels that registration before it writes, the source's next pass asks again while that same instance still stands.
+
+- Where the source publishes another instance at the address, the pass leaves the return refresh unspent and submits the standing row's removal alongside the new registration.
+  A return registration that meets another discovered instance at the address is refused before its dial.
 
 - A row registered over the membership door is not read again: its maker states its facts.
   A leader that changes before that pass reads nothing, and the worker's next return into service asks again.
@@ -252,7 +261,7 @@ The controller probes its workers while it leads.
   A row it left unmoved or changed in place keeps its status.
   A worker on the host-local wire waits for its handshake.
 
-- A found row whose signal was lost is pending until its probes pass.
+- A found row whose signal was lost is pending until a probe passes.
   So is a row that a `RegisterWorker` call registered with its checks on: nobody dialed that worker.
 
 - A row that one gateway alone reaches is not probed either, whatever its policy says.

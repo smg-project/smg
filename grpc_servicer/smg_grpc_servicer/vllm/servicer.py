@@ -41,7 +41,14 @@ from smg_grpc_servicer.constrained_decoding import (
     warn_not_a_refusal,
 )
 from smg_grpc_servicer.kv_relay import Engine, relay
-from smg_grpc_servicer.load_record import engine_load_from
+from smg_grpc_servicer.load_record import (
+    LoadSource,
+    SnapshotLoadSource,
+    dp_rank_mask,
+    engine_load_from,
+    stamp_dp_ranks,
+    stream_load_records,
+)
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 from smg_grpc_servicer.trace_context import trace_headers
 from smg_grpc_servicer.vllm import attach_vllm_logging, settle_logging
@@ -52,6 +59,8 @@ from smg_grpc_servicer.vllm.errors import (
     GracefulHTTPError,
     VLLMClientError,
     grpc_code_for,
+    grpc_refusal_message,
+    grpc_trailer_for,
 )
 from smg_grpc_servicer.vllm.kv_events import (
     rank_sources_for,
@@ -93,7 +102,13 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
 )
-from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response, managed_ranks
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
+from smg_grpc_servicer.vllm.scheduler_loads import (
+    build_loads_response,
+    load_record_lookup,
+    managed_ranks,
+    supports_load_records,
+)
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, start_engine_warmup
 
 from .mm_keys import (
@@ -107,6 +122,7 @@ from .mm_keys import (
 )
 
 install_launcher_switch()
+install_ready_capacity_hook()
 
 logger = init_logger(__name__)
 attach_vllm_logging()
@@ -826,14 +842,21 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             # after the hand-over reaches here through the engine's own abort,
             # which answers it; an EngineGenerateError that wraps a ValueError
             # could come from either side and stays without the notice.
+            # A failed compile came from the engine core, which held the request.
+            trailer = grpc_trailer_for(e)
             refused = (
                 isinstance(e, (VLLMClientError, GracefulHTTPError, ValueError))
                 and not engine_started
+                and not trailer
             )
             await self._notify_kv_transfer_rejected(
                 request_id, kv_transfer_params, handed_to_engine and not refused
             )
-            await context.abort(code, str(e))
+            # A grammar the engine core failed to compile is refused under the constraint trailer.
+            if trailer:
+                await context.abort(code, grpc_refusal_message(e), trailing_metadata=trailer)
+            else:
+                await context.abort(code, str(e))
         finally:
             self._loads.finished(request_id)
 
@@ -1204,7 +1227,16 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         )
         if not response.loads:
             return None
-        return engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
+        return record
+
+    def _load_snapshot(self) -> LoadSource:
+        """Read every managed rank's scheduler stats once and convert lazily per rank."""
+        return load_record_lookup(self.engine, trackers=self._loads)
+
+    def _load_source(self) -> LoadSource:
+        return SnapshotLoadSource(self._load_record, self._load_snapshot)
 
     async def GetTokenizer(
         self,
@@ -1830,7 +1862,23 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[common_pb2.KvEventBatch]:
         """Relay vLLM's ZMQ KV cache events, every DP rank's publisher, as one
-        gRPC stream (see ``smg_grpc_servicer.kv_relay``)."""
+        gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
+        records alone when ``request.loads_only`` is set."""
+        if request.loads_only:
+            if not supports_load_records(self.engine):
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: vLLM scheduler statistics are disabled "
+                    "or incompatible",
+                )
+                return
+            async for proto_batch in stream_load_records(
+                self._load_source(),
+                context,
+                ranks=lambda: managed_ranks(self.engine),
+            ):
+                yield proto_batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -1838,6 +1886,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 "--kv-events-config "
                 '\'{"enable_kv_cache_events": true, "publisher": "zmq"}\'',
             )
+            return
 
         config = self._kv_events_config
         async for proto_batch in relay(
@@ -1847,6 +1896,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             context,
             topic=str(getattr(config, "topic", "") or ""),
             hwm=getattr(config, "hwm", None),
-            load_source=self._load_record,
+            load_source=self._load_source(),
+            load_records_before_first_batch=request.load_records_before_first_batch,
         ):
             yield proto_batch

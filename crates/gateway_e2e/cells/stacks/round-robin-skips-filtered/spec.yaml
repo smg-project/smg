@@ -1,8 +1,17 @@
-# The workers the overload verdict leaves open take the turns of the whole
-# list. A turn that falls on a filtered worker goes to the next in a
-# rotation of the workers left open.
+# The workers under the load limit of 8 waiting requests take the turns of
+# the whole list. A turn that falls on a filtered worker goes to the next
+# in a rotation of the workers left open.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [has-capacity]
     pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

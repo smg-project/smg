@@ -1,7 +1,5 @@
-//! Each sink uses a bounded lossy queue so runtime threads never wait for sink I/O or batching.
-//! Even stdout needs a dedicated writer. Synchronous writes to redirected stdout can stall
-//! a runtime thread and its connections for hundreds of milliseconds under file writeback
-//! pressure.
+//! Each sink uses a bounded lossy queue so runtime threads never wait for sink I/O; even stdout
+//! needs a dedicated writer, as redirected stdout can stall under writeback pressure.
 
 mod lossy;
 
@@ -64,7 +62,6 @@ pub struct LoggingConfig {
     pub level: Level,
     pub json_format: bool,
     pub log_dir: Option<String>,
-    /// Console ANSI color defaults to [`color_for_stdout`]. The file sink never uses color.
     pub colorize: bool,
     pub log_file_name: String,
     pub log_targets: Option<Vec<String>>,
@@ -84,9 +81,8 @@ impl Default for LoggingConfig {
     }
 }
 
-/// Default to color on terminals only. A nonempty `NO_COLOR` disables it.
-/// A nonempty `FORCE_COLOR` or `CLICOLOR_FORCE` other than `0` overrides both rules,
-/// even for redirected stdout.
+/// Whether stdout gets color: yes when `FORCE_COLOR` or `CLICOLOR_FORCE` is true, else on a
+/// terminal unless `NO_COLOR` is set.
 pub fn color_for_stdout() -> bool {
     color_for(
         io::stdout().is_terminal(),
@@ -108,22 +104,18 @@ fn truthy(value: Option<&OsStr>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Dropping this guard leaves logging active. Routers in one process (including Python
-/// bindings) share a subscriber, so `SINKS` must outlive the first router.
-/// Call [`close_logging`] at process exit.
+/// Dropping this guard leaves logging active, since routers in one process share a subscriber. Call
+/// [`close_logging`] at process exit.
 pub struct LogGuard(());
 
 struct Sink {
     name: &'static str,
     counter: DroppedLines,
-    /// The count at the last report, for the delta.
     reported: usize,
     ended: Arc<Ended>,
     _guard: WriterGuard,
 }
 
-/// Dropping [`Batched`] signals that the writer has finished its final flush attempt
-/// and will write no more.
 #[derive(Default)]
 struct Ended {
     ended: Mutex<bool>,
@@ -168,27 +160,20 @@ static SINKS: Mutex<Sinks> = Mutex::new(Sinks {
     reporter_started: false,
 });
 
-/// Set by [`close_logging`]; the reporter thread ends at its next tick.
 static CLOSED: AtomicBool = AtomicBool::new(false);
 
 const DROPPED_LINES_REPORT_SECS: u64 = 30;
 
-/// Batching adds up to one window of delay. Exiting without [`close_logging`] risks losing
-/// the buffered batch as well as queued lines.
+/// Exiting without [`close_logging`] risks losing the buffered batch as well as queued lines.
 const BATCH_WINDOW: Duration = Duration::from_millis(5);
 
-/// Write at this byte threshold without closing the window, so a backlog needs no extra wait.
 const BATCH_BYTES: usize = 64 * 1024;
 
-/// Allow throttled or unscheduled writers extra time after the guards' bounded waits.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// Bound the exit delay if stderr shares a stalled pipe with stdout.
 const STDERR_WAIT: Duration = Duration::from_millis(100);
 
-/// The first line after a flush opens a [`BATCH_WINDOW`] so producers can queue more lines
-/// without waking the writer per line. Keep whole lines in arrival order. Write the batch when
-/// it reaches [`BATCH_BYTES`] or the queue drains. Shutdown attempts a final flush.
 struct Batched<W> {
     sink: W,
     buf: Vec<u8>,
@@ -296,7 +281,6 @@ pub fn dropped_lines() -> Vec<(&'static str, usize)> {
         .collect()
 }
 
-/// `smg_log_dropped_lines` tracks each sink's total. Warn only on drops since the last report.
 fn report_dropped_lines() -> Vec<(&'static str, usize, usize)> {
     let mut sinks = SINKS
         .lock()
@@ -323,8 +307,7 @@ fn report_dropped_lines() -> Vec<(&'static str, usize, usize)> {
     reports
 }
 
-/// Call once at the end of `main` to drain queues, flush batches and stop the writers.
-/// Do not log through them afterwards. Writers that miss the deadline may lose their last lines.
+/// Call once at the end of `main`; do not log through the writers afterwards.
 pub fn close_logging() {
     CLOSED.store(true, Ordering::Relaxed);
     let sinks = std::mem::take(
@@ -334,7 +317,6 @@ pub fn close_logging() {
             .sinks,
     );
     if !close_sinks(sinks) {
-        // Only stderr remains. Report off-thread and tolerate write failures during exit.
         let (written, wait) = mpsc::channel();
         // If the OS refuses the thread, `Builder::spawn` drops `written`, ending the wait
         // without panicking or printing the warning.
@@ -352,8 +334,6 @@ pub fn close_logging() {
     }
 }
 
-/// A detached writer can outlast its guard's wait. After dropping all guards, give the
-/// writers one shared [`CLOSE_WAIT`] deadline. Return whether all signaled [`Ended`] in time.
 fn close_sinks(sinks: Vec<Sink>) -> bool {
     let ended: Vec<Arc<Ended>> = sinks.iter().map(|sink| Arc::clone(&sink.ended)).collect();
     drop(sinks);
@@ -415,7 +395,6 @@ fn build_filter_string(targets: &[String], level_filter: &str) -> String {
     filter_string
 }
 
-/// Use the configured level for workspace crates and WARN elsewhere, except [`AUDIO_PROBE_OFF`].
 #[inline]
 fn build_workspace_filter(level_filter: &str) -> String {
     let capacity = 5
@@ -438,10 +417,9 @@ fn build_workspace_filter(level_filter: &str) -> String {
 
 type FilterLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
 
-/// Callers must validate with `EnvFilter` first. Use `Targets` only where the parsers agree.
-/// Strip empty items as `EnvFilter` does. `Targets` treats them as match-all TRACE.
-/// Fall back for span or field syntax (literal targets in `Targets`) and empty levels
-/// (`target=` means TRACE in `EnvFilter` and ERROR in `Targets`).
+/// Callers must validate with `EnvFilter` first. Strip empty items, which `Targets` reads as
+/// match-all TRACE; fall back for span or field syntax and empty levels, where `Targets` parses
+/// differently from `EnvFilter`.
 fn targets_for(directives: &str) -> Option<Targets> {
     let items: Vec<&str> = directives
         .split(',')
@@ -457,9 +435,8 @@ fn targets_for(directives: &str) -> Option<Targets> {
     items.join(",").parse::<Targets>().ok()
 }
 
-/// Prefer the static filter from [`targets_for`] when equivalent. Even without span directives,
-/// `EnvFilter` takes a read lock on every span entry and exit. An enabled request span is
-/// entered for each polled response-body frame. Rejected directives return `None`.
+/// `EnvFilter` takes a read lock on every span entry and exit even without span directives, so
+/// prefer the static filter from [`targets_for`] when equivalent.
 fn build_filter_layer(directives: &str) -> Option<FilterLayer> {
     let env_filter = EnvFilter::try_new(directives).ok()?;
     if let Some(targets) = targets_for(directives) {
@@ -471,7 +448,6 @@ fn build_filter_layer(directives: &str) -> Option<FilterLayer> {
 pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig>) -> LogGuard {
     let level_filter = level_to_str(config.level);
 
-    // A valid, nonblank RUST_LOG overrides the configured level and targets.
     let directives = std::env::var(EnvFilter::DEFAULT_ENV)
         .ok()
         .filter(|directives| {
@@ -519,9 +495,8 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
 
     layers.push(stdout_layer);
 
-    // Before binding, CLI and bindings check the `RouterConfig` log directory for writability,
-    // using the nearest existing ancestor if missing. `ServerConfig` alone can bypass this.
-    // Keep console logging and report directory creation or file open failures on stderr.
+    // `ServerConfig` alone can bypass the CLI's log directory writability check; keep console
+    // logging and report failures on stderr.
     if let Some(log_dir) = &config.log_dir {
         let log_dir = PathBuf::from(log_dir);
 
@@ -605,8 +580,6 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
     LogGuard(())
 }
 
-/// Keep the group's filter consistent with [`init_logging`], including the lenient
-/// `EnvFilter` fallback for rejected directives.
 fn filtered_by<S>(
     layers: Vec<Box<dyn Layer<S> + Send + Sync + 'static>>,
     directives: &str,

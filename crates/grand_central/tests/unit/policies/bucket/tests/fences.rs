@@ -1,5 +1,3 @@
-//! A stale view cannot list a fenced worker until the feed names it again or the fence lapses.
-
 use super::*;
 
 #[test]
@@ -8,13 +6,11 @@ fn a_view_older_than_a_leave_lists_nobody_splits_nothing_and_places_the_others()
     led(&scorer, &pool, 0, 15 * SECOND);
     scorer.on_membership(&Membership::Removed(pool[1].id));
     assert_eq!(ranges(&scorer), [(0, 0, 400), (1, 401, u32::MAX)]);
-    // The stale view still uses the original row numbers for the surviving owners.
     assert_eq!(led(&scorer, &pool, 300, 16 * SECOND), Some(0));
     assert_eq!(led(&scorer, &pool, 2_000, 16 * SECOND), Some(2));
     assert_eq!(ranges(&scorer), [(0, 0, 400), (1, 401, u32::MAX)]);
     assert_eq!(loads(&scorer), (vec![1_000, 3_000], 6_000));
     assert_eq!(scorer.listed.load().len(), 2, "the index names the two");
-    // If only the leaver survives filtering, nobody is seated and the picker draws.
     assert_eq!(
         led_by(&scorer, &prefill("m", 300, 16 * SECOND), &pool, &[1]),
         None
@@ -59,7 +55,6 @@ fn a_leaver_is_fenced_while_its_partition_still_lists_it() {
         "the held partition lists it"
     );
     assert!(fenced, "no fence on the leaver while the walk waited");
-    // Listing needs the fence lock even while the feed waits for the partition.
     let free = (0..10).all(|_| {
         std::thread::sleep(std::time::Duration::from_millis(20));
         scorer
@@ -122,7 +117,6 @@ fn a_snapshot_fences_a_leaver_its_partition_lists_and_the_index_does_not() {
     let scorer = scorer(NEVER, 1.5, 5);
     let pool = pool(3);
     led(&scorer, &pool[..2], 0, SECOND);
-    // Simulate a decision between listing under the partition lock and updating the index.
     of(&scorer, "m").lock().list(&pool, |_| false);
     let gone = pool[2].id;
     assert!(!scorer.listed.load().contains_key(&gone));
@@ -159,7 +153,6 @@ fn a_view_older_than_two_leaves_places_the_rows_behind_them_as_a_new_view_does()
     for (position, row) in new.iter_mut().enumerate() {
         row.position = position as u32;
     }
-    // Only the first leaver passed the filters in the old view.
     let kept = [0, 1, 2, 4, 5];
     for tokens in [0, 1_000, 2_000, 3_000, 4_000] {
         let facts = prefill("m", tokens, 2 * SECOND);
@@ -171,7 +164,6 @@ fn a_view_older_than_two_leaves_places_the_rows_behind_them_as_a_new_view_does()
     assert_eq!(loads(&scorer), (vec![10, 30, 50, 60], 210));
 }
 
-/// Clearing fenced rows on each listing bounds their count by the size of one view.
 #[test]
 fn the_fenced_rows_a_partition_keeps_are_its_last_listings_alone() {
     let (scorer, pool) = booked(NEVER, 1.5, &[10, 20, 30]);
@@ -201,7 +193,6 @@ fn the_feed_naming_a_worker_again_lifts_its_fence() {
     led(&scorer, &pool, 0, 2 * SECOND);
     assert_eq!(loads(&scorer), (vec![100, 0], 140), "named twice");
 
-    // The ID returns as the new handle of a worker this model never listed.
     let (scorer, pool) = booked(NEVER, 1.5, &[100, 40]);
     scorer.on_membership(&Membership::Removed(gone));
     scorer.on_membership(&Membership::Replaced {
@@ -220,7 +211,6 @@ fn the_feed_naming_a_worker_again_lifts_its_fence() {
 
 #[test]
 fn a_replaced_handle_and_a_snapshot_s_leavers_are_fenced_as_a_removed_worker_is() {
-    // The old view must not add a second member under the replaced handle.
     let (scorer, pool) = booked(NEVER, 1.5, &[100, 40]);
     let fresh = WorkerId(900);
     scorer.on_membership(&Membership::Replaced {
@@ -254,7 +244,6 @@ fn the_fence_lapses_after_its_window_and_the_worker_joins_from_a_view_again() {
     led(&scorer, &pool, 0, 2 * SECOND);
     assert_eq!(loads(&scorer), (vec![100], 140), "still fenced");
 
-    // The same leave a whole fence back: the id may be a new worker's.
     let (scorer, pool) = booked(NEVER, 1.5, &[100, 40]);
     let whole = now
         .checked_sub(RETIRED_WORKER_TTL)

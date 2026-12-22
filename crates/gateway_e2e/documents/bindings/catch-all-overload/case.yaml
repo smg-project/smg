@@ -3,6 +3,6 @@ command: smg --check-policy-spec
 spec: spec.yaml
 exit: 1
 contains:
-  - "bindings[1].overload.enabled"
-  - "false is not the true bindings[0] says"
-  - "one default set of overload thresholds"
+  - "bindings[1].overload.shed_when_all_vetoed"
+  - "true is not the false bindings[0] says"
+  - "a gateway's routes read one shed word for the process"

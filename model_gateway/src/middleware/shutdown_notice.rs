@@ -1,9 +1,5 @@
-//! Poll the handler first so a ready response wins. If it still waits and graceful shutdown
-//! has given up draining, return a 503 with [`SERVER_SHUTTING_DOWN_CODE`]. Closing the connection
-//! without a response would look like a crash. Streams whose headers are out are unaffected.
-//!
-//! Install inside the Messages envelope, access log and HTTP metrics so they format, log and
-//! count the refusal like a handler response.
+//! Poll the handler first so a ready response wins; if it still waits and graceful shutdown has
+//! given up draining, return a 503 with [`SERVER_SHUTTING_DOWN_CODE`].
 
 use std::{
     convert::Infallible,
@@ -120,8 +116,6 @@ where
     }
 }
 
-/// Policy admission uses the same response when the step closes on a waiting request
-/// (`routers::common::placement::turn`).
 pub(crate) fn shutting_down() -> Response {
     error::service_unavailable(
         SERVER_SHUTTING_DOWN_CODE,

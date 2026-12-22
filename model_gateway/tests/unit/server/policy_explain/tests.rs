@@ -8,9 +8,6 @@ use crate::{
     server::health::ProbeState,
 };
 
-/// A worker is found by the id the engine knows it by and written with
-/// the address a request's success path shows. A registered URL that
-/// carries a credential is written without it.
 #[test]
 fn a_worker_is_written_with_the_address_a_success_path_shows() {
     let plain = "http://127.0.0.1:8001";
@@ -26,8 +23,6 @@ fn a_worker_is_written_with_the_address_a_success_path_shows() {
     assert!(shown.contains("127.0.0.1:8002"), "{shown}");
 }
 
-/// A gateway's state over `config`, with Grand Central on under a policy
-/// spec that keeps every decision.
 async fn sampling(mut config: RouterConfig) -> Arc<AppState> {
     let mut spec = PolicySpec::preset("round_robin").expect("a built-in preset");
     spec.generation = 1;
@@ -53,8 +48,6 @@ async fn sampling(mut config: RouterConfig) -> Arc<AppState> {
     })
 }
 
-/// The answer to a read of an id nobody stated: its status, its code and
-/// its reason.
 async fn unstated(state: Arc<AppState>) -> (StatusCode, String, String) {
     let response = get(State(state), AdminPath("an-id-nobody-stated".to_owned())).await;
     let status = response.status();
@@ -66,13 +59,8 @@ async fn unstated(state: Arc<AppState>) -> (StatusCode, String, String) {
     (status, field("code"), field("error"))
 }
 
-/// The reason of [`NOT_KEPT`], as it read before a gateway could stand
-/// under a controller.
 const AS_EVER: &str = "No decision of that request id is in the ring";
 
-/// An id that finds no record under a spec that keeps a sample is answered
-/// 404 `DECISION_NOT_KEPT`. With no controller's address the reason reads
-/// as it always did, word for word.
 #[tokio::test]
 async fn with_no_controller_an_id_with_no_record_is_answered_as_ever() {
     let (status, code, reason) = unstated(sampling(RouterConfig::default()).await).await;
@@ -83,12 +71,6 @@ async fn with_no_controller_an_id_with_no_record_is_answered_as_ever() {
     );
 }
 
-/// Under a controller's address the same read is answered with the same
-/// status and code, and its reason says one sentence more: the controller's
-/// own `Explain` call answers for a request the controller placed, by the
-/// request's ID and the gateway's. The reason ends with the name the
-/// gateway's start made to state to its controller. The address here is one
-/// nobody serves: the gateway's keeper dials, and waits.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn under_a_controller_an_id_with_no_record_is_sent_to_the_controllers_call() {
@@ -112,13 +94,6 @@ async fn under_a_controller_an_id_with_no_record_is_sent_to_the_controllers_call
     );
 }
 
-/// The name the 404 ends with is the one a served controller lists this
-/// gateway under: its `GetSnapshot` call, read on its control listener,
-/// holds one gateway's row, and that row's `gateway_id` is the reason's
-/// last word. So an operator who takes the name from the 404 asks the
-/// controller's `Explain` call under the ID the controller keeps this
-/// gateway's decisions by. The controller takes no spec source and pushes
-/// none: the gateway's own spec, which keeps a sample, stays in force.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn the_404_names_the_gateway_as_its_controller_lists_it() {
@@ -163,9 +138,6 @@ async fn the_404_names_the_gateway_as_its_controller_lists_it() {
         };
         let state = sampling(config).await;
 
-        // The controller lists the gateway once its session stands: the
-        // call is asked, for its gateways alone, until it holds that one
-        // row.
         let mut client = GrandCentralClient::connect(format!("http://{control}"))
             .await
             .expect("the control listener accepts");

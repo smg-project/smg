@@ -1,12 +1,3 @@
-//! At admission the controller checks each applicable rate limit once on the first attempt,
-//! before placing either side of a pair or any encode item. It uses the stated body size for
-//! token charges even when the frame names a worker. Retries skip this check (see `trued`).
-//! The controller uses the full rate regardless of `share` because it counts for all gateways.
-//! An enforced rate refusal charges no limit. A count-only shortfall neither charges that
-//! limit nor blocks placement.
-//! When a test skips filing, `take_unfiled` collects any charge record left on the thread.
-//! `take_would_refuse` takes the count-only shortfall a decider collects after each decision.
-
 use serde_json::{json, Value};
 
 use super::*;
@@ -18,6 +9,7 @@ use crate::{
     },
     service::controller::{
         decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
+        replication::election::taken,
         Controller,
     },
 };
@@ -25,7 +17,6 @@ use crate::{
 mod led_before;
 mod trued;
 
-/// The pair uses seeded draws. Single requests take turns.
 fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
     let (profiles, bindings) = if pair {
         (
@@ -49,7 +40,6 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "generation": generation,
-        "view": { "max_report_age_ms": 15000 },
         "profiles": profiles,
         "admissions": { "batch": admission },
         "bindings": bindings
@@ -83,7 +73,6 @@ fn series_of(store: &MemoryStore) -> String {
     page
 }
 
-/// Both `refused` and `would-refuse` split their totals by amount.
 fn counted(page: &str, place: usize, result: &str) -> u64 {
     let name = "smg_policy_admission_rate_limit_requests_total";
     let row = format!(r#"{name}{{admission="batch",rate_limit="{place}",result="{result}""#);
@@ -103,7 +92,6 @@ fn sized(mut frame: proto::DecideRequest, size: u32, attempt: u32) -> proto::Dec
     frame
 }
 
-/// The hint of a shed under the limits' name; `None` for any other answer.
 fn limited(decision: &Decision) -> Option<u16> {
     match decision {
         Decision::Shed(shed) => {
@@ -122,7 +110,6 @@ fn lacking(decision: &Decision) -> Option<LimitAmount> {
     }
 }
 
-/// Here a first attempt without a size costs one request and zero tokens.
 #[test]
 fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
     let store = Arc::new(MemoryStore::new());
@@ -130,7 +117,6 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
     for name in ["w0", "w1"] {
         ready(&store, &objects, name, MODEL, Role::Single, WireModes::HTTP);
     }
-    // `by` defaults to tenant. A frame without a tenant skips that budget.
     let limits = json!([
         { "by": "admission", "requests_per_minute": 100, "tokens_per_minute": 100 },
         { "tokens_per_minute": 50 }
@@ -211,13 +197,11 @@ fn a_frame_over_a_limit_in_enforce_is_refused_at_its_controller() {
     assert_eq!(lacking(&fourth), Some(LimitAmount::Requests));
     let hint = limited(&fourth).expect("the frame is over the whole budget");
     assert!((1..=30).contains(&hint), "{hint} seconds");
-    // A limit with room counts nothing for a frame another limit refused.
     let page = series_of(&store);
     let counts = |place: usize| ["passed", "refused"].map(|result| counted(&page, place, result));
     assert_eq!([counts(0), counts(1)], [[2, 1], [2, 1]]);
 }
 
-/// A full burst bucket can admit a larger frame up to the minute's budget, leaving refill debt.
 #[test]
 fn a_frame_is_judged_by_the_bucket_of_its_limits_seconds_of_burst() {
     let deciding = |amount: &str, a_minute: u32| {
@@ -239,7 +223,6 @@ fn a_frame_is_judged_by_the_bucket_of_its_limits_seconds_of_burst() {
             (limited(&decision), lacking(&decision))
         }
     };
-    // At 60 per minute a two-second bucket holds two and refills one per second.
     let decided = deciding("requests_per_minute", 60);
     assert_eq!(decided(1, 0), (None, None));
     assert_eq!(decided(2, 0), (None, None));
@@ -251,7 +234,6 @@ fn a_frame_is_judged_by_the_bucket_of_its_limits_seconds_of_burst() {
     assert_eq!(decided(3, 1), (Some(3), Some(LimitAmount::Tokens)));
 }
 
-/// An enforced rate refusal applies to the whole pair and names no side.
 #[test]
 fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
     let store = Arc::new(MemoryStore::new());
@@ -288,7 +270,6 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
     assert_eq!(requests, [2, 1]);
 }
 
-/// Gateways need the same spec, so an enforced rate times numeric `share` must be at least one.
 #[test]
 fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     let lacks = |path: &str, what| SpecError::NotInBuild {
@@ -298,7 +279,6 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 5 }]);
     let alone = judged(&limiting(false, 1, 0.25, &limits));
     assert!(alone.is_ok(), "limits alone are taken");
-    // Count-only still runs both the scheduler and the rate limits.
     let lined = |mode: &str| {
         json!({
             "load_limits": { "single": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }] },
@@ -315,7 +295,6 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
         counted.is_ok(),
         "rate limits beside a load limit under count-only"
     );
-    // The controller can hold requests for gateways that advertise support.
     let held = judged(&admitting(false, 1, &lined("enforce")));
     assert!(
         held.is_ok(),
@@ -345,7 +324,6 @@ fn counting(stock: &PolicySpec) -> PolicySpec {
     serde_json::from_value(written).expect("a well-formed document")
 }
 
-/// Leases use term 1. Callers supply the workers.
 fn store_serving(document: &PolicySpec) -> Arc<MemoryStore> {
     let store = Arc::new(MemoryStore::new());
     let applied = store.apply(served_spec(document));
@@ -359,7 +337,6 @@ fn charged(store: &MemoryStore) -> [u64; 2] {
     ["passed", "would-refuse"].map(|result| counted(&page, 0, result))
 }
 
-/// Eleven tokens exceed the count-only limit. Losing the size would turn a shortfall into a pass.
 #[test]
 fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let now = Instant::now();
@@ -375,7 +352,6 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     assert_eq!(charged(&store), [0, 1], "under no target source");
     assert_eq!(take_would_refuse(), Some(LimitAmount::Tokens));
 
-    // The stock hash ring's view names a target source.
     let ring = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
     let store = store_serving(&counting(&ring));
     let objects = holder(&store);
@@ -402,7 +378,6 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     assert_eq!(charged(&store), [0, 2], "where no worker can be counted");
 }
 
-/// The bindings read the worker number on neither side, both sides, then decode alone.
 #[test]
 fn a_pairs_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let now = Instant::now();
@@ -431,7 +406,6 @@ fn a_pairs_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     }
 }
 
-/// Omitted `share` defaults to `auto`. The controller still uses the whole budget.
 fn encoding(generation: u64, limits: &Value) -> PolicySpec {
     let sides = json!({ "encode": "encoders", "prefill": "prefills", "decode": "decodes" });
     let written = json!({
@@ -448,7 +422,6 @@ fn encoding(generation: u64, limits: &Value) -> PolicySpec {
     serde_json::from_value(written).expect("a well-formed document")
 }
 
-/// As at a gateway deciding alone, the encode request is charged by body size.
 #[test]
 fn an_encode_requests_frame_is_charged_and_refused_at_its_controller() {
     let store = Arc::new(MemoryStore::new());
@@ -482,4 +455,61 @@ fn an_encode_requests_frame_is_charged_and_refused_at_its_controller() {
     let page = series_of(&store);
     let counts = ["passed", "refused"].map(|result| counted(&page, 0, result));
     assert_eq!(counts, [1, 2], "each frame is charged the size it states");
+}
+
+#[test]
+fn a_named_tenants_own_amounts_judge_its_frames_at_the_controller() {
+    use crate::{document::TenantSpec, engine::view::fingerprint};
+
+    let limits = json!([{
+        "requests_per_minute": 2,
+        "tokens_per_minute": 1000,
+        "mode": "enforce",
+        "tenants": {
+            "team-a": { "requests_per_minute": 5, "tokens_per_minute": 2100 }
+        }
+    }]);
+    let mut document = limiting(false, 1, 1.0, &limits);
+    document
+        .tenants
+        .insert("team-a".to_owned(), TenantSpec::default());
+    let store = store_serving(&document);
+    let objects = holder(&store);
+    for name in ["w0", "w1"] {
+        ready(&store, &objects, name, MODEL, Role::Single, WireModes::HTTP);
+    }
+    let now = Instant::now();
+    let decided = |id: u8, tenant: proto::identity::Form, size: u32| {
+        let mut frame = sized(frame_for(MODEL, id, u64::from(id)), size, 0);
+        let facts = frame.facts.as_mut().expect("the frame has facts");
+        facts.tenant = Some(proto::Identity { form: Some(tenant) });
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        let _unfiled = take_unfiled();
+        decision
+    };
+    let plain = |name: &str| proto::identity::Form::Plain(name.to_owned());
+    let hashed = |name: &str| proto::identity::Form::Hash(fingerprint(name.as_bytes()));
+
+    let over_plain = decided(1, plain("team-b"), 1001);
+    assert_eq!(limited(&over_plain), Some(0));
+    assert_eq!(lacking(&over_plain), Some(LimitAmount::Tokens));
+
+    for id in 2..=4 {
+        assert!(decided(id, plain("team-a"), 400).pick().is_some());
+    }
+    for id in 5..=6 {
+        assert!(decided(id, hashed("team-a"), 400).pick().is_some());
+    }
+    let sixth = decided(7, hashed("team-a"), 100);
+    assert_eq!(lacking(&sixth), Some(LimitAmount::Requests));
+    let hint = limited(&sixth).expect("team-a spent its own five requests");
+    assert!((8..=12).contains(&hint), "{hint} seconds");
+
+    for id in 8..=9 {
+        assert!(decided(id, plain("team-b"), 400).pick().is_some());
+    }
+    let third = decided(10, plain("team-b"), 100);
+    assert_eq!(lacking(&third), Some(LimitAmount::Requests));
+    let hint = limited(&third).expect("team-b spent the limit's two requests");
+    assert!((25..=30).contains(&hint), "{hint} seconds");
 }

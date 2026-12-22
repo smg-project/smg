@@ -1,32 +1,33 @@
-shows: With the overload block switched off, workers over the host's thresholds still take requests in turn, and nothing is shed or falls back.
+shows: An overload block switched off does not lift the load limit, so requests are shed while every worker is over it.
 
 workers:
   - name: a
   - name: b
 
 script:
-  # Eight waiting requests reach the gateway's default threshold of
-  # --worker-overload-waiting-requests on both workers. With the thresholds
-  # on, every request would be shed with a 503.
+  # Until the load limit counts the workers: see the README (#11676).
+  # The prime can be shed before then.
+  - send: { as: prime }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load }, is: 2 }
+  # Eight waiting requests reach the spec's load limit on both workers.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 8 }
   - until:
       report_read: { worker: b, running: 1, waiting: 8 }
+  # The engine reads the reports after the gateway shows them: 16 of 16.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 1 }
   - send: { as: over, count: 4 }
 
 expect:
+  - answers: { of: prime, status: { 200: { max: 1 }, 503: { max: 1 } } }
   - answers:
       of: over
-      status: 200
-      worker: { a: 2, b: 2 }
-      in_turn: true
-  - received: { a: 2, b: 2 }
-  - metric:
-      name: smg_worker_overload_shed_total
-      labels: { stage: selection }
-      is: 0
+      status: 503
+      code: worker_overload_protection_shed
   - metric:
       name: smg_worker_overload_fallback_total
       labels: { stage: selection }

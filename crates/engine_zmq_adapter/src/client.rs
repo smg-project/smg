@@ -1,6 +1,5 @@
-//! [`ZmqEngineClient`]: the connected engine behind each engine's gRPC client
-//! surface, one connection for any of the four dialects of [`ZmqDialect`],
-//! plus the connect entry points and metadata reads.
+//! `ZmqEngineClient`: one connection to an engine of any [`ZmqDialect`], plus the connect entry
+//! points and metadata reads.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +16,9 @@ use engine_zmq_client::{
     check_engine_layouts,
     codec::{add_request_capacity, tensor::encode_with_aux_frames, OpaqueValue},
     connect_handshake,
-    connector::{Client, EngineCoreClient, SglangClient, TokenSpeedClient, TrtllmClient},
+    connector::{
+        Client, EngineCoreClient, IdleAging, SglangClient, TokenSpeedClient, TrtllmClient,
+    },
     protocol::{
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
@@ -38,7 +39,7 @@ use smg_grpc_client::{
     constraint_refused_status, sglang_managed::proto as managed, sglang_proto, tokenspeed_proto,
     trtllm_proto, vllm_proto as vllm,
 };
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 #[cfg(unix)]
 use crate::sockets::{is_leftover_handshake_socket, unlink_stale_socket};
@@ -82,17 +83,23 @@ use crate::{
     },
 };
 
-/// How long the one-time `get_supported_tasks` utility call may take; the
-/// engine answers it between scheduler steps.
 const SUPPORTED_TASKS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a connection nobody configured enforces of a structured request, by
-/// dialect: the wire that stamps a backend on each structured request ran
-/// the engine's `auto` (xgrammar, every kind) before this support existed
-/// and keeps it, refusing what it refused; the wires that stamp none judged
-/// nothing ahead of their engine and keep that too, so a gateway's direct
-/// link to an engine on another backend refuses nothing the engine would
-/// enforce. The servicer that launched the engine sets the real support.
+/// Reported load snapshot for one connected rank; prefill work stays un-rebased for the reader.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RankLoadSample {
+    pub snapshot: SchedulerLoadSnapshot,
+    /// The engine's queued-token count as this observation stated it; `None` if omitted, which
+    /// `snapshot.num_waiting_uncached_tokens` reads as 0.
+    pub waiting_uncached_tokens: Option<u64>,
+    pub received_at: std::time::Instant,
+    pub age: Duration,
+    pub measured_at: Instant,
+}
+
+/// An unconfigured vLLM wire keeps the engine's `auto` (xgrammar, every kind); the other wires
+/// judged nothing ahead of their engine and keep that, refusing nothing it would enforce.
 pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> StructuredOutputsSupport {
     match dialect {
         ZmqDialect::Vllm => StructuredOutputsSupport::default(),
@@ -102,9 +109,8 @@ pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> Structu
     }
 }
 
-/// The connector params a refused request must still release: NIXL's
-/// `do_remote_prefill` marks a PD decode side whose prefill side holds blocks
-/// for it until told otherwise. `None` for every other request.
+/// What a refused request must still release: NIXL's `do_remote_prefill` marks a PD decode side
+/// whose prefill side holds blocks for it until told otherwise; `None` for every other request.
 pub fn kv_transfer_rejection_params(req: &vllm::GenerateRequest) -> Option<serde_json::Value> {
     let params = kv_transfer_params(req).ok().flatten()?;
     params
@@ -114,26 +120,19 @@ pub fn kv_transfer_rejection_params(req: &vllm::GenerateRequest) -> Option<serde
         .then_some(params)
 }
 
-/// The engine protocol a ZMQ backend speaks — a closed set: the transport has
-/// an adapter for exactly these engines. Resolved once at connect time and
-/// exposed by [`ZmqEngineClient::dialect`] so every per-engine dispatch on the
-/// ZMQ lane (request building, multimodal, EOS) matches on the same variants
-/// with no unreachable arm.
+/// The engine protocol a ZMQ backend speaks, one variant for each engine the ZMQ transport has an
+/// adapter for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZmqDialect {
-    /// vLLM EngineCore.
     Vllm,
-    /// TokenSpeed.
     TokenSpeed,
-    /// SGLang's scheduler, behind the SMG plugin that performs the handshake.
     Sglang,
-    /// TensorRT-LLM's LLM API, behind the shim that performs the handshake.
     Trtllm,
 }
 
 impl ZmqDialect {
-    /// The dialect the ZMQ lane speaks to an engine of `runtime`, or none
-    /// for a runtime with no ZMQ engine adapter.
+    /// The dialect the ZMQ lane speaks to an engine of `runtime`, or none for a runtime with no ZMQ
+    /// engine adapter.
     pub fn for_runtime(runtime: RuntimeType) -> Option<Self> {
         match runtime {
             // vLLM EngineCore is the default ZMQ wire; an unspecified runtime
@@ -146,8 +145,7 @@ impl ZmqDialect {
         }
     }
 
-    /// The prefix-cache partition fields that this dialect's translation gives
-    /// to the engine, comma-separated. `None` means no field.
+    /// Comma-separated; `None` means no field.
     pub fn cache_partition_fields(self) -> Option<&'static str> {
         match self {
             Self::Vllm => Some("cache_salt"),
@@ -157,9 +155,6 @@ impl ZmqDialect {
     }
 }
 
-/// The connected client for a [`ZmqDialect`]. All share the transport and
-/// handshake; only the request/output struct shapes and the translation to/from
-/// SMG proto differ.
 #[derive(Clone)]
 pub(crate) enum ZmqBackend {
     Vllm(Arc<EngineCoreClient>),
@@ -169,7 +164,6 @@ pub(crate) enum ZmqBackend {
 }
 
 impl ZmqBackend {
-    /// The engine's name as the adapter's refusals say it.
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Vllm(_) => "vLLM",
@@ -180,19 +174,14 @@ impl ZmqBackend {
     }
 }
 
-/// The refusal of a call made before an engine is connected.
 pub(crate) fn no_engine() -> tonic::Status {
     tonic::Status::unavailable("no connected ZMQ engine")
 }
 
-/// The refusal of an operation asked of a backend that does not serve it;
-/// `backend` names the backends that do, article included.
 fn only_on(operation: &str, backend: &str) -> tonic::Status {
     tonic::Status::unimplemented(format!("{operation} is only available on {backend}"))
 }
 
-/// The refusal of a request whose wire is another engine's: the connected
-/// backend's name and the wire the request came on.
 fn wrong_wire(backend: &ZmqBackend, wire: &str, request: &str) -> tonic::Status {
     let name = backend.name();
     tonic::Status::internal(format!(
@@ -200,106 +189,29 @@ fn wrong_wire(backend: &ZmqBackend, wire: &str, request: &str) -> tonic::Status 
     ))
 }
 
-/// Per-connection constants of a [`ZmqEngineClient`], fixed at connect time.
 pub(crate) struct ZmqConnectionMeta {
-    /// Model id advertised for metadata (the engine does not report it on the
-    /// wire; it is configured at worker registration).
     model_id: String,
-    /// EOS ids attached to every vLLM request (the engine can't stop at EOS
-    /// without them).
     eos: EosTokenIds,
-    /// Tokenizer-derived EOS ids, adopted once when `eos` came back empty
-    /// (the model id is a repo id, not a local directory). Lives here rather
-    /// than on the client so every clone shares the one adoption.
+    /// Lives here rather than on the client so every clone shares the one adoption.
     tokenizer_eos: OnceLock<EosTokenIds>,
-    /// What the engine enforces of a structured request, set once by the
-    /// caller that knows it (the servicer that launched the engine); unset
-    /// is the engine's `auto`, every kind taken
-    /// ([`StructuredOutputsSupport::default`]).
     structured_outputs: OnceLock<StructuredOutputsSupport>,
-    /// The model's and the tokenizer's vocabulary bounds, set once by the
-    /// caller that knows them (the servicer); unset skips the out-of-vocab
-    /// token-id checks.
     vocab_bounds: OnceLock<VocabBounds>,
-    /// Set once by the caller that knows it (the servicer that launched the
-    /// engine) when the engine's KV connector pulls a PD decode side's prompt
-    /// KV on `do_remote_prefill`: how many trailing prompt tokens the engine
-    /// still computes itself after the pull. Only then does a request's
-    /// handoff claim loosen its prompt bound, and only ahead of that tail
-    /// (see [`ZmqEngineClient::note_kv_transfer_config`]).
     remote_kv_local_tail: OnceLock<NonZeroUsize>,
-    /// The engine's supported tasks (`get_supported_tasks`), fetched on first
-    /// use and kept for the connection, as vLLM's frontend keeps them.
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
-    /// Set once by the caller that knows it (the servicer that launched the
-    /// engine) when the engine was started to cut a long prompt down to its
-    /// own bound instead of refusing it: the prompt admission then applies
-    /// no upper bound on this connection
-    /// (see [`ZmqEngineClient::note_engine_truncates_long_prompts`]).
     engine_truncates_long_prompts: OnceLock<()>,
-    /// Set once by the caller that knows it (the servicer that launched the
-    /// engine) when the engine places a disaggregated request, one carrying
-    /// a rendezvous room, on the data-parallel rank of the room's residue:
-    /// such a request is placed there on this connection, a pin that
-    /// disagrees yielding to it
-    /// (see [`ZmqEngineClient::note_engine_places_by_rendezvous_room`]).
     engine_places_by_rendezvous_room: OnceLock<()>,
-    /// See [`ZmqEngineClient::note_engine_ranks_are_replicas`].
     engine_ranks_are_replicas: OnceLock<()>,
-    /// A pin's yield to the room on this connection: the first is logged at
-    /// WARN, the rest at DEBUG (`PinYieldNote`).
     pin_yield: PinYieldNote,
-    /// The bound on every generate request this connection opens, from its
-    /// dispatch to its last message, set once by the caller that knows it
-    /// (see [`ZmqEngineClient::set_request_timeout`]); unset leaves the
-    /// streams unbounded.
     request_timeout: OnceLock<Duration>,
-    /// What the ranks declared at their handshakes of a batch that goes on
-    /// as one item an image, read once here for every request of the
-    /// connection ([`PerImageItems::declared`]): on the SGLang wire, whose
-    /// translation alone asks it.
     per_image: PerImageItems,
-    /// Whether every rank's scheduler takes the encode dispatch's failure
-    /// notice ([`takes_dispatch_notices`]), read once at the handshake: a
-    /// request whose media goes to the encoders is refused before its
-    /// dispatch on a connection where one does not. Only the SGLang wire's
-    /// generate path asks it.
     ranks_take_dispatch_notices: bool,
-    /// What the ranks declared at their handshakes of where a request is
-    /// placed, of the logprob columns and of an item's grid tensors, read
-    /// once here for every request of the connection
-    /// ([`TokenSpeedHandshakes::declared`]): on the TokenSpeed wire, whose
-    /// generate path and load report alone ask it.
     tokenspeed: TokenSpeedHandshakes,
-    /// Shared by all requests on this connection when idle-child demotion is enabled.
     tokenspeed_session_cache: OnceLock<SessionCache>,
-    /// The caps on distinct stop ids the ranks' releases hold vLLM requests
-    /// to, and the engine's own where the servicer set it
-    /// ([`ZmqEngineClient::set_max_stop_token_ids`]).
     stop_id_caps: StopIdCaps,
-    /// Engines the search of [`ZmqEngineClient::rank_load`] compared: read
-    /// by the tests alone.
     #[cfg(test)]
     engines_compared: AtomicUsize,
 }
 
-/// Bind the SMG-side ZMQ sockets and complete the handshake with the
-/// engine(s): the single connect path for a worker's `ipc://` or `tcp://` URL
-/// (see `zmq_socket_addresses`), driven only by the worker's background
-/// handshake driver. `model_id` is
-/// the config-resolved served model (EngineCore reports none). `engine_count`
-/// is the number of DP engines that will dial this worker's sockets (1 for an
-/// ungrouped worker), or [`EngineCount::Declared`] for as many as the engines
-/// declare. `startup` is the longest any one stage of the handshake
-/// (an engine's HELLO, its READY, its registration on the input socket) may
-/// stay silent: the gateway did not launch the engine and sees no sign of
-/// life from it beside the wire, so this bound alone must cover the engine's
-/// init between its HELLO and its READY. `request_timeout` is the gateway's
-/// bound on a request to a worker (`--request-timeout-secs`), which every
-/// generate stream this connection opens ends at, counted from its dispatch
-/// (see [`ZmqEngineClient::set_request_timeout`]); `None` leaves the
-/// streams unbounded. Errors are plain reasons; the worker layer wraps them
-/// in its own error type.
 pub async fn connect_for_worker(
     base_url: &str,
     model_id: String,
@@ -309,19 +221,16 @@ pub async fn connect_for_worker(
     startup: Duration,
     request_timeout: Option<Duration>,
 ) -> Result<ZmqEngineClient, String> {
-    // This dialect is served through its gRPC servicer: the gateway's direct
-    // lane has no request builder for it, so a worker registered on it is
-    // refused here, at registration, instead of handshaken, counted healthy
-    // and failed on every request.
+    // This dialect is served only through its gRPC servicer; the direct lane has no request
+    // builder, so its worker is refused at registration rather than failing every request.
     if matches!(runtime, RuntimeType::Trtllm) {
         return Err(format!(
             "runtime {runtime} is served through its gRPC servicer, not the gateway's direct \
              ZMQ lane"
         ));
     }
-    // The engine can't stop at EOS on its own (it has no tokenizer or model
-    // config); resolve the EOS ids from the local model dir so every request
-    // carries them.
+    // The engine cannot stop at EOS on its own (no tokenizer or model config); resolve the EOS ids
+    // from the local model dir so every request carries them.
     let model_dir = Path::new(&model_id);
     let is_model_dir = tokio::fs::metadata(model_dir)
         .await
@@ -352,18 +261,8 @@ pub async fn connect_for_worker(
     Ok(client)
 }
 
-/// [`connect_for_worker`] with the EOS set supplied by the caller: bind the
-/// data-plane sockets under `base_url`, clear stale socket files, and complete
-/// the handshake. For a frontend that already knows the model's EOS ids from
-/// the engine's own config (the Rust gRPC servicer) and has no model dir to
-/// read them from. `startup` bounds the handshake: the gateway's connector
-/// passes its configured per-stage bound as a plain [`Duration`]; a servicer
-/// that launches its own engine passes a [`StartupBudget`] shaped by what
-/// that engine's start may take and by the signs of life it sees from the
-/// engine process. `handshake` is
-/// the endpoint the engine dials: a registered worker's is tcp-only
-/// ([`Handshake::registered`]); a servicer's own link may bind an `ipc://`
-/// socket ([`Handshake::TcpOrIpc`]).
+/// [`connect_for_worker`] with the EOS set supplied by the caller: bind the data-plane sockets
+/// under `base_url`, clear stale socket files, and complete the handshake.
 pub async fn connect_with_eos(
     base_url: &str,
     model_id: String,
@@ -376,19 +275,14 @@ pub async fn connect_with_eos(
     let handshake_config = handshake_config.into();
     let (handshake, input, output) = zmq_socket_addresses(base_url, handshake)?;
     ensure_ipc_socket_dir(base_url).await?;
-    // ZMQ refuses to bind over an existing ipc socket file, so leftovers from
-    // a dead gateway would fail every reconnect with a bare transport error.
-    // The dir is verified owner-only above, and a live gateway can't leave
-    // these behind (each worker URL is bound by at most one process), so any
-    // existing socket file here is stale by construction.
+    // ZMQ refuses to bind over an existing ipc socket file; the dir is owner-only and a live
+    // gateway leaves none behind, so any socket file here is stale.
     #[cfg(unix)]
     {
         unlink_stale_socket(&input).await?;
         unlink_stale_socket(&output).await?;
-        // The handshake's directory is the caller's choice and is not
-        // verified above, and nothing keeps its address to one process: its
-        // leftover is swept only where the directory and the socket are this
-        // user's own and no listener answers.
+        // The handshake's directory is the caller's choice and unverified: its leftover is swept
+        // only where the directory and socket are this user's own and no listener answers.
         if is_leftover_handshake_socket(&handshake).await {
             unlink_stale_socket(&handshake).await?;
         }
@@ -427,21 +321,15 @@ pub enum ZmqServerInfo {
     Trtllm(Box<trtllm_proto::GetServerInfoResponse>),
 }
 
-/// Run for a request's caller as each of its frames is queued for the
-/// engine's input writer: a request refused before that never runs it.
 pub use engine_zmq_client::AtSend;
 
-/// Direct ZMQ connection to a same-host engine (vLLM EngineCore or TokenSpeed),
-/// presented behind the vLLM gRPC client surface.
+/// A direct ZMQ connection to one worker's engines, speaking one [`ZmqDialect`].
 #[derive(Clone)]
 pub struct ZmqEngineClient {
     backend: ZmqBackend,
-    /// Connection-constant metadata, shared so cloning the client (once per
-    /// request, via `BackendClient`) stays a pointer bump.
     meta: Arc<ZmqConnectionMeta>,
 }
 
-/// Lowercase hex-encode raw protobuf bytes for the managed plugin control envelope.
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -452,10 +340,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// External encoder assignment for a managed Prefill request.
-///
-/// `encoder_urls` holds the ordered receive endpoints indexed by `image_counts`
-/// and `video_counts`, matching SGLang's `encoder_urls` + `num_items_assigned`.
+/// The counts index `encoder_urls` as SGLang's `num_items_assigned` indexes its `encoder_urls`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedExternalEncode {
     pub encoder_urls: Vec<String>,
@@ -481,8 +366,6 @@ impl ManagedExternalEncode {
 
 impl ZmqEngineClient {
     /// Submit one managed SGLang request through the native plugin.
-    /// `external` is `Some(...)` on Prefill with the ordered encoder receive endpoints
-    /// and per-encoder modality counts.
     pub async fn generate_sglang_managed(
         &self,
         mut req: sglang_proto::GenerateRequest,
@@ -533,9 +416,8 @@ impl ZmqEngineClient {
         let pin = req.data_parallel_rank;
         let replica_dp = self.meta.engine_ranks_are_replicas.get().is_some();
         let placement = if role == "prefill" {
-            // Prefill placement follows `binding.bootstrap.room` authoritatively;
-            // clear any caller pin before translation so `room_residue_rank`
-            // below performs the single pin-yield check without pre-rejecting it.
+            // Prefill placement follows `binding.bootstrap.room`; clear any caller pin before
+            // translation so `room_residue_rank` performs the single pin-yield check.
             req.data_parallel_rank = None;
             if replica_dp {
                 RankPlacement::ReplicaRoomResidue
@@ -676,17 +558,8 @@ impl ZmqEngineClient {
             .map_err(zmq_status)
     }
 
-    /// Bind the frontend sockets and complete the handshake with the engine(s),
-    /// which must already be running and dialing `handshake_address`.
-    ///
-    /// `input_address`/`output_address` are the data-plane endpoints SMG binds
-    /// and the engines connect to (`ipc://` for a same-host engine, `tcp://`
-    /// for engines on other hosts). `handshake_config` carries the number of DP
-    /// ranks to await ([`EngineCount`]; a plain count is exact) and optional
-    /// leader `parallel_config` values for `INIT`. `runtime` selects the wire
-    /// protocol spoken over the shared transport (vLLM EngineCore vs
-    /// TokenSpeed). `startup` bounds the handshake (see [`StartupBudget`]; a
-    /// plain [`Duration`] is a per-message timeout).
+    /// Bind the frontend sockets and complete the handshake with the engine(s), which must already
+    /// be running and dialing `handshake_address`.
     #[expect(
         clippy::too_many_arguments,
         reason = "transport constructor: endpoints, engine count, and runtime are all irreducible connection inputs"
@@ -701,9 +574,8 @@ impl ZmqEngineClient {
         runtime: RuntimeType,
         startup: impl Into<StartupBudget>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // Resolve the dialect before the handshake: no silent fallback for a
-        // runtime with no ZMQ engine adapter, and no such engine ever dials in,
-        // so the handshake would just block for the full timeout.
+        // Resolve the dialect before the handshake: no engine of an unsupported runtime ever dials
+        // in, so the handshake would block for the full timeout.
         let Some(dialect) = ZmqDialect::for_runtime(runtime) else {
             return Err(format!(
                 "ZMQ direct backend has no engine implementation for runtime \
@@ -720,11 +592,8 @@ impl ZmqEngineClient {
             startup,
         )
         .await?;
-        // Once per engine, before its first request: an engine whose request
-        // structs are positional declares their field order at the handshake,
-        // and the protocol compares the prefixes its encoders fill against
-        // it, so a struct that moved under this client is named here instead
-        // of failing every request.
+        // Positional request structs are checked against the field order each engine declared, so a
+        // moved struct is named here instead of failing every request.
         match dialect {
             ZmqDialect::Vllm => check_engine_layouts::<VllmProtocol>(&transport)?,
             ZmqDialect::TokenSpeed => check_engine_layouts::<TokenSpeedProtocol>(&transport)?,
@@ -742,7 +611,24 @@ impl ZmqEngineClient {
             .iter()
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
         let tokenspeed = match dialect {
-            ZmqDialect::TokenSpeed => TokenSpeedHandshakes::declared(&transport.engines),
+            ZmqDialect::TokenSpeed => {
+                let handshakes = TokenSpeedHandshakes::declared(&transport.engines);
+                if handshakes.takes_generate {
+                    if let Some(engine) = transport
+                        .engines
+                        .iter()
+                        .find(|engine| engine.engine_id.engine_index().is_none())
+                    {
+                        return Err(format!(
+                            "TokenSpeed engine connected with non-indexed ZMQ identity {:?}; \
+                             every TokenSpeed peer must use a two-byte engine index",
+                            engine.engine_id
+                        )
+                        .into());
+                    }
+                }
+                handshakes
+            }
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 TokenSpeedHandshakes::declared(&[])
             }
@@ -790,10 +676,6 @@ impl ZmqEngineClient {
                 engines_compared: AtomicUsize::new(0),
             }),
         };
-        // Every wire bounds a prompt by the window the engine reported
-        // (`crate::context_window`); an engine that reported none leaves
-        // prompts unbounded before it, said once here. An encode server runs
-        // no language model, takes no prompt and reports no window.
         let takes_prompts = client
             .engines()
             .iter()
@@ -807,13 +689,8 @@ impl ZmqEngineClient {
         Ok(client)
     }
 
-    /// Adopt the tokenizer's EOS ids when the connect-time model-dir lookup
-    /// found none (the worker's model id is a repo id, not a local path).
-    ///
-    /// Without this the primary EOS id would only ride `stop_token_ids`, and
-    /// an EOS finish would be reported as `matched_stop = <eos id>` — so the
-    /// same model would answer differently depending on whether its files
-    /// happen to be local.
+    /// Without the tokenizer's EOS an EOS finish is reported as `matched_stop = <eos id>`, so
+    /// answers would depend on whether the model files are local.
     pub fn adopt_tokenizer_eos(&self, tokenizer: Option<&Arc<dyn Tokenizer>>) {
         if !self.meta.eos.is_empty() || self.meta.tokenizer_eos.get().is_some() {
             return;
@@ -827,23 +704,12 @@ impl ZmqEngineClient {
         let _ = self.meta.tokenizer_eos.set(EosTokenIds::from_ids(ids));
     }
 
-    /// Set what the engine enforces of a structured request: its grammar
-    /// backend and the constraint kinds that backend compiles, as the
-    /// servicer that launched the engine read them off its configuration.
-    /// Every wire refuses a constraint outside it before the engine
-    /// ([`refuse_unenforceable_constraint`]); the wire that stamps a backend
-    /// on each structured request stamps this one, since such an engine keeps
-    /// the backend of its first structured request for its life. A connection
-    /// nobody configures (the gateway's own worker link) keeps what its wire
-    /// ran before this support existed
-    /// (`default_structured_outputs_support`). The first call wins.
+    /// The vLLM wire stamps this backend on each structured request, as its engine keeps the
+    /// backend of its first one for life; the first call wins.
     pub fn set_structured_outputs_support(&self, support: StructuredOutputsSupport) {
         let _ = self.meta.structured_outputs.set(support);
     }
 
-    /// What the engine enforces of a structured request
-    /// ([`Self::set_structured_outputs_support`]); until set, the wire's own
-    /// default ([`default_structured_outputs_support`]).
     fn structured_outputs_support(&self) -> StructuredOutputsSupport {
         self.meta
             .structured_outputs
@@ -852,57 +718,27 @@ impl ZmqEngineClient {
             .unwrap_or_else(|| default_structured_outputs_support(self.dialect()))
     }
 
-    /// Bound every generate request this connection opens from here on by
-    /// `timeout`, counted from the request's dispatch over the call that
-    /// opens its stream and over every message on it: a merged stream
-    /// ([`ZmqGenerateStream`]) still waiting on the engine at the deadline
-    /// ends there with a `DEADLINE_EXCEEDED` and its engine-side requests
-    /// are aborted, as a dropped stream's are.
-    /// The gateway's worker link sets its `--request-timeout-secs` here, the
-    /// bound its HTTP worker client carries; a connection nobody bounds
-    /// (a servicer's own link, whose caller bounds the gRPC call) leaves its
-    /// streams open for as long as the caller reads them. Set once: a later
-    /// call changes nothing.
+    /// Set once: a later call changes nothing.
     pub fn set_request_timeout(&self, timeout: Duration) {
         let _ = self.meta.request_timeout.set(timeout);
     }
 
-    /// The engine was started to cut a long prompt down to its own bound
-    /// instead of refusing it, as the launcher that started it knows: the
-    /// prompt admission applies no upper bound on this connection from now
-    /// (an empty prompt is still refused; see the `context_window` module).
-    /// Set once: a later call changes nothing.
     pub fn note_engine_truncates_long_prompts(&self) {
         let _ = self.meta.engine_truncates_long_prompts.set(());
     }
 
-    /// The engine places a disaggregated request (one carrying a rendezvous
-    /// room) on the data-parallel rank of the room's residue, as the
-    /// launcher that started it knows: the prefill side of a disaggregated
-    /// pair whose engine follows the room, where the engine's KV sender
-    /// fails a request that runs elsewhere and the decode side looks for the
-    /// KV. A request with a room goes to that rank on this connection from
-    /// now, a pin that disagrees yielding to it (logged at WARN once per
-    /// connection, at DEBUG after); a request without a room, and every
-    /// request on a connection nobody notes this on (an aggregated engine, a
-    /// decode side), is placed by its pin. Set once: a later call changes
-    /// nothing.
+    /// Set once: a request with a room goes to the room's residue rank, since the engine's KV
+    /// sender fails a request that runs elsewhere.
     pub fn note_engine_places_by_rendezvous_room(&self) {
         let _ = self.meta.engine_places_by_rendezvous_room.set(());
     }
 
-    /// The ranks of an engine that places by the room
-    /// ([`Self::note_engine_places_by_rendezvous_room`]) are plain
-    /// data-parallel replicas, as the launcher that started it knows: from
-    /// now a room-placed request names its rank to the engine, whose KV
-    /// sender fails an unnamed one on every replica but the first.
+    /// From now a room-placed request names its rank to the engine, whose KV sender fails an
+    /// unnamed one on every replica but the first.
     pub fn note_engine_ranks_are_replicas(&self) {
         let _ = self.meta.engine_ranks_are_replicas.set(());
     }
 
-    /// The window the prompt admission applies on this connection: the
-    /// engine's context window, or none (`0`) for an engine that cuts long
-    /// prompts down itself ([`Self::note_engine_truncates_long_prompts`]).
     fn prompt_bound(&self) -> Result<u64, tonic::Status> {
         if self.meta.engine_truncates_long_prompts.get().is_some() {
             return Ok(0);
@@ -910,8 +746,6 @@ impl ZmqEngineClient {
         self.context_window()
     }
 
-    /// The deadline of a generate request dispatched now, when the
-    /// connection bounds its requests (see [`Self::set_request_timeout`]).
     fn request_deadline(&self) -> Option<RequestDeadline> {
         self.meta
             .request_timeout
@@ -919,13 +753,8 @@ impl ZmqEngineClient {
             .map(|timeout| RequestDeadline::after(*timeout))
     }
 
-    /// Bound client-supplied token ids (prompt, `stop_token_ids`,
-    /// `logit_bias`) by the model's vocabulary, as vLLM's frontend does: an
-    /// out-of-range id reaching the engine faults the GPU. The tokenizer's
-    /// largest id (added tokens included) widens the bound where vLLM's does,
-    /// at the prompt positions whose embedding comes from elsewhere; unknown,
-    /// those positions get the model's. A zero `model_vocab_size` leaves the
-    /// checks off. The first call wins.
+    /// An out-of-range id reaching the engine faults the GPU; a zero `model_vocab_size` leaves the
+    /// checks off, and the first call wins.
     pub fn set_vocab_size(&self, model_vocab_size: u32, tokenizer_max_token_id: Option<u32>) {
         if model_vocab_size > 0 {
             let _ = self
@@ -935,42 +764,22 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The vocabulary bounds, once [`Self::set_vocab_size`] set them.
     pub(crate) fn vocab_bounds(&self) -> Option<VocabBounds> {
         self.meta.vocab_bounds.get().copied()
     }
 
-    /// Whether a vLLM request of this connection may be held to a cap on
-    /// distinct stop ids: some rank names no release before the cap.
     pub fn stop_token_ids_capped(&self) -> bool {
         self.meta.stop_id_caps.some_rank_held()
     }
 
-    /// Hold the vLLM requests of this connection to the engine's own cap on
-    /// distinct stop ids, `max`, in place of vLLM's default of 128. The
-    /// engine reports none, so only the servicer calls this: it launched the
-    /// engine and reads its `VLLM_MAX_STOP_TOKEN_IDS` as vLLM's own frontend
-    /// does, for the ranks it launched: those below `local_ranks`, or every
-    /// rank where `None`. A rank launched elsewhere is presumed at the
-    /// default, so only a lower `max` holds there. It applies only to a rank
-    /// whose release has the cap. The first call wins.
+    /// Ranks at or past `local_ranks` (none when `None`) were launched elsewhere and are presumed
+    /// at vLLM's default of 128, so only a lower `max` holds there; the first call wins.
     pub fn set_max_stop_token_ids(&self, max: usize, local_ranks: Option<u32>) {
         self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
-    /// Note the engine's KV connector and role, as the servicer reports
-    /// them for PD (`kv_connector` projects a `MultiConnector` onto its one
-    /// P2P child), and `local_tail`: how many trailing prompt tokens a decode
-    /// side still computes itself after the pull (at least the last, which
-    /// is recomputed to sample the next; more where the connector pulls short
-    /// of a speculative drafter's prefill lookahead). When that connector
-    /// pulls a decode side's prompt KV on `do_remote_prefill: true` (NIXL,
-    /// Mooncake, MoRIIO, as a consumer), a request claiming that handoff has
-    /// its prompt ahead of the tail held to vLLM's own bound rather than the
-    /// model's (see `validate_token_ids`). Any other configuration leaves the
-    /// claim changing nothing: such an engine computes the prompt itself. So
-    /// does a zero `local_tail` (unknown): the tail is never assumed to be
-    /// one token. The first matching call wins.
+    /// A zero `local_tail` means unknown and leaves a `do_remote_prefill` claim changing nothing:
+    /// the tail is never assumed to be one token.
     pub fn note_kv_transfer_config(&self, kv_connector: &str, kv_role: &str, local_tail: u32) {
         let Some(tail) = NonZeroUsize::new(local_tail as usize) else {
             return;
@@ -980,9 +789,6 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The tasks the engine's model runner serves (vLLM's
-    /// `get_supported_tasks` utility call, which its frontend makes once and
-    /// validates every request against), fetched on first use.
     pub async fn supported_tasks(&self) -> Result<Arc<[String]>, tonic::Status> {
         let client = self.vllm_client("get_supported_tasks")?;
         let engine_id = client
@@ -1021,8 +827,6 @@ impl ZmqEngineClient {
             .cloned()
     }
 
-    /// The EOS set attached to requests: the connect-time set, or the adopted
-    /// tokenizer set when that one was empty.
     fn effective_eos(&self) -> &EosTokenIds {
         self.meta.tokenizer_eos.get().unwrap_or(&self.meta.eos)
     }
@@ -1037,8 +841,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The engine runtime behind this connection, widened to the open
-    /// [`RuntimeType`] for callers that report it alongside gRPC backends.
+    /// The engine runtime behind this connection, widened to the open [`RuntimeType`] for callers
+    /// that report it alongside gRPC backends.
     pub fn runtime(&self) -> RuntimeType {
         match self.dialect() {
             ZmqDialect::Vllm => RuntimeType::Vllm,
@@ -1048,8 +852,7 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The engines connected on the shared transport (same handshake for both
-    /// protocols), each with the facts its handshake declared.
+    /// The engines connected on this transport, each with the facts its handshake declared.
     pub fn engines(&self) -> &[ConnectedEngine] {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.engines(),
@@ -1059,9 +862,6 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The vLLM EngineCore client behind this connection, for RPCs only the
-    /// vLLM wire defines; `operation` names the RPC in the refusal any other
-    /// backend answers.
     pub(crate) fn vllm_client(&self, operation: &str) -> Result<&EngineCoreClient, tonic::Status> {
         match &self.backend {
             ZmqBackend::Vllm(client) => Ok(client),
@@ -1083,39 +883,41 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The first connected engine's handshake `READY` response: the
-    /// connection-constant engine facts (context length, dtype, parallel
-    /// sizes, KV capacity) a frontend re-exposes as metadata.
+    /// The first connected engine's handshake `READY` response, with the engine facts that hold for
+    /// the whole connection (context length, dtype, parallel sizes, KV capacity).
     pub fn ready_response(&self) -> Option<&EngineCoreReadyResponse> {
         self.engines().first().map(|engine| &engine.ready_response)
     }
 
-    /// The data-parallel ranks this connection serves: one connected engine
-    /// per rank (a pinned request is placed on the engine of its index and
-    /// refused past this count, `get_loads` names an entry per engine). The
-    /// handshake's `data_parallel_size` is not this figure: ranks launched
-    /// independently each report a size of one.
+    /// The handshake `READY` response of the engine serving `dp_rank`, resolving TokenSpeed's
+    /// handshake rank table when running on TokenSpeed and matching by engine index (or a unique
+    /// opaque peer declaring `dp_rank`) otherwise.
+    pub fn ready_response_for_rank(&self, dp_rank: u32) -> Option<&EngineCoreReadyResponse> {
+        let index = self.engine_index_of_rank(dp_rank)?;
+        self.engines()
+            .iter()
+            .find(|engine| engine.engine_id.engine_index() == Some(index))
+            .or_else(|| {
+                if matches!(self.backend, ZmqBackend::TokenSpeed(_)) {
+                    return None;
+                }
+                let mut matches = self.engines().iter().filter(|engine| {
+                    engine.engine_id.engine_index().is_none()
+                        && engine.ready_response.data_parallel_rank == dp_rank
+                });
+                matches.next().filter(|_| matches.next().is_none())
+            })
+            .map(|engine| &engine.ready_response)
+    }
+
+    /// The handshake's `data_parallel_size` is not this figure: ranks launched independently each
+    /// report a size of one.
     pub fn engine_count(&self) -> usize {
         self.engines().len()
     }
 
-    /// Check the disaggregation role every connected engine declared against
-    /// `registered`, the role its worker is registered for
-    /// ([`WorkerType::Regular`] for one that serves whole requests): a prefill
-    /// engine registered as a decode worker, or a whole-request engine as
-    /// either, fails its connection with both roles named instead of failing
-    /// every request it takes. An encode worker needs the wire's encode
-    /// request, so an engine that does not list it (one before the request,
-    /// or a scheduler) fails the connection of an encode registration whatever
-    /// else it declares, as the servicer refuses the same engine at its link.
-    /// A prefill or encode worker's requests name its engine's bootstrap
-    /// rendezvous, which on this lane only the handshake supplies (the
-    /// worker's URL names the frontend's own bind, not the engine's host), so
-    /// an engine that declares no bootstrap address fails the connection of
-    /// either registration, whatever else it declares, instead of sending
-    /// every disaggregated request out with an empty host. An engine that
-    /// predates the declaration (it lists no request types) is otherwise not
-    /// checked.
+    /// An error naming the mismatch when a connected engine's handshake does not fit `registered`,
+    /// the role its worker is registered for ([`WorkerType::Regular`] for whole requests).
     pub fn check_declared_role(&self, registered: WorkerType) -> Result<(), String> {
         for engine in self.engines() {
             let ready = &engine.ready_response;
@@ -1154,10 +956,6 @@ impl ZmqEngineClient {
         Ok(())
     }
 
-    /// The engine's context window as the ready handshake reported it (`0`
-    /// from an engine that reported none), the bound every wire's prompt
-    /// admission applies ([`crate::context_window`]); a connected engine is
-    /// required.
     fn context_window(&self) -> Result<u64, tonic::Status> {
         self.engines()
             .first()
@@ -1165,8 +963,8 @@ impl ZmqEngineClient {
             .ok_or_else(no_engine)
     }
 
-    /// Capture identities from every connected replica, or none if any replica
-    /// has no identity. The first engine alone cannot identify a grouped worker.
+    /// The sorted, deduplicated cache-trace epochs of all connected engines; empty when any engine
+    /// declared none.
     pub fn cache_trace_epochs(&self) -> Vec<String> {
         let engines = self.engines();
         if engines
@@ -1184,11 +982,8 @@ impl ZmqEngineClient {
         epochs
     }
 
-    /// The unmerged half of [`Self::generate_vllm`], one stream per choice: the
-    /// `n > 1` fan-out submitted to the engine, each sub tagged with its proto
-    /// `index`, left unmerged so a caller can end one choice without the
-    /// others (the gRPC servicer matches string stops per choice). vLLM
-    /// dialect only.
+    /// [`Self::generate_vllm`] with one unmerged stream per choice of the `n > 1` fan-out, each
+    /// tagged with its proto `index`, so a caller can end one choice without the others.
     pub async fn generate_vllm_streams(
         &self,
         req: vllm::GenerateRequest,
@@ -1196,12 +991,8 @@ impl ZmqEngineClient {
         self.generate_vllm_streams_with_media(req, None, None).await
     }
 
-    /// [`generate_vllm_streams`](Self::generate_vllm_streams) for a request
-    /// whose `media_refs` a worker-side processor already turned into engine
-    /// features: `processed` is attached in place of the request's own
-    /// multimodal batches (it must carry none). `trace_headers` is the
-    /// caller's W3C trace context, set on every choice's engine request as
-    /// vLLM's own frontend does for its tracer.
+    /// [`Self::generate_vllm_streams`] with `trace_headers`, and with `processed` media attached in
+    /// place of the request's own multimodal batches, which must then be empty.
     pub async fn generate_vllm_streams_with_media(
         &self,
         req: vllm::GenerateRequest,
@@ -1223,19 +1014,15 @@ impl ZmqEngineClient {
         let ZmqBackend::Vllm(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "vLLM", "generate"));
         };
-        // EngineCore needs a concrete `max_tokens`; vLLM's OpenAI frontend
-        // (which the ZMQ path bypasses) defaults an unset value to
-        // `max_model_len - prompt_len`. The context length comes from the
-        // engine's ready handshake, so a connected engine is required.
+        // EngineCore needs a concrete `max_tokens`; vLLM's frontend, which this path bypasses,
+        // defaults it to `max_model_len - prompt_len`.
         let (max_model_len, model_dtype) = client
             .engines()
             .first()
             .map(|e| (e.ready_response.max_model_len, e.ready_response.dtype))
             .ok_or_else(no_engine)?;
-        // Media is translated once for all choices (an SHM payload is read,
-        // and unlinked, a single time) and off the runtime: `/dev/shm` reads
-        // and the dtype casts of multi-megabyte tensors would otherwise hold a
-        // worker thread per request, starving token forwarding and health.
+        // Media is translated once for all choices (an SHM payload is read and unlinked a single
+        // time) and off the runtime, so large reads and casts do not hold a worker thread.
         let mut media = if let Some(processed) = processed {
             if processed.is_batches() {
                 let (returned, media) = tokio::task::spawn_blocking(move || {
@@ -1271,17 +1058,11 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             vllm_send_answer_tag_as_schema(sp, support);
             refuse_greedy_choices(sp).map_err(tonic::Status::invalid_argument)?;
-            // A constraint the engine's grammar backend cannot enforce is
-            // refused here, before anything reaches the engine, as on every
-            // wire.
             refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)
                 .map_err(constraint_refused_status)?;
         }
-        // After the media translation, not before: an SHM payload must be read
-        // (and so unlinked) even when the request is then refused, and the
-        // translation says which prompt positions the media fills. Taken out
-        // of the media: nothing past this check reads them, and the fan-out
-        // below copies the media per choice.
+        // After the media translation: an SHM payload must be read (and so unlinked) even when the
+        // request is then refused, and the translation says which positions the media fills.
         let embed_positions = std::mem::take(&mut media.embed_positions);
         let bounds = self.vocab_bounds();
         if let Some(bounds) = bounds {
@@ -1290,9 +1071,8 @@ impl ZmqEngineClient {
                 .map_err(tonic::Status::invalid_argument)?;
         }
         drop(embed_positions);
-        // The EOS ids every sub carries, past-vocabulary ones dropped: they
-        // ride `_all_stop_token_ids` even under `ignore_eos`, where they would
-        // index the logits as surely as a caller's id the check refused.
+        // Past-vocabulary EOS ids are dropped: they ride `_all_stop_token_ids` even under
+        // `ignore_eos`, where they would index the logits.
         let eos = match bounds {
             Some(bounds) => self.effective_eos().within_vocab(bounds.model),
             None => Cow::Borrowed(self.effective_eos()),
@@ -1302,43 +1082,30 @@ impl ZmqEngineClient {
         let mut media = Some(media);
         let mut streams = Vec::new();
         for (index, sub) in subs.enumerate() {
-            // The last choice takes the translated media; the others share it.
             let sub_media = if index == last {
                 media.take()
             } else {
                 media.clone()
             }
             .unwrap_or_default();
-            // Worker-processed tensors ride as aux frames; each choice's
-            // message carries them (shared bytes, not copies).
             let aux_frames = sub_media.aux_frames.clone();
             let mut request =
                 translate_request_with_media(sub, sub_media, max_model_len, &eos, support)
                     .map_err(tonic::Status::invalid_argument)?;
-            // vLLM counts the stop ids it decodes, so they are counted here
-            // as translated, the engine's extra EOS ids merged in, unlike
-            // `validate_token_ids`, which judges the caller's ids before the
-            // translation. Every choice carries the same stop ids: a request
-            // over the cap is refused on its first, before any is sent.
+            // vLLM counts the stop ids as translated, the engine's extra EOS ids merged in; every
+            // choice carries the same ids, so an over-cap request is refused on its first.
             let cap = self.meta.stop_id_caps.cap_for(request.data_parallel_rank);
             if let (Some(max), Some(sp)) = (cap, &request.sampling_params) {
                 refuse_too_many_stop_token_ids(&sp.stop_token_ids, max)
                     .map_err(tonic::Status::invalid_argument)?;
             }
             request.trace_headers.clone_from(&trace_headers);
-            // The engine returns the sampled/prompt token's logprob
-            // plus the requested ranked candidates per position; carry
-            // the counts so the stream can shape both `top_logprobs`
-            // lists. The first prompt token is reported with a `null`
-            // logprob (nothing precedes it to condition on).
             let sampling = request.sampling_params.as_ref();
             let top_logprobs = ranked_candidate_count(sampling.and_then(|sp| sp.logprobs));
             let prompt_top_logprobs =
                 ranked_candidate_count(sampling.and_then(|sp| sp.prompt_logprobs));
             let prompt_token_ids = request.prompt_token_ids.as_deref().unwrap_or_default();
             let first_prompt_token = prompt_token_ids.first().copied();
-            // The usage's prompt count until the engine's prefill stats
-            // report their own.
             let prompt_tokens = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
             // Sub-streams submitted before a mid-loop failure are dropped with
             // the error, which auto-aborts their engine-side requests.
@@ -1358,12 +1125,7 @@ impl ZmqEngineClient {
         Ok(streams)
     }
 
-    /// vLLM's pre-admission rejection notice
-    /// (`AsyncLLM.notify_kv_transfer_request_rejected`): an immediately
-    /// aborted one-token request carrying the refused request's connector
-    /// params, so the connector's `request_finished` hook runs and the
-    /// prefill side frees the blocks it pinned for this decode. Failures are
-    /// logged, not returned: the caller is already failing the request.
+    /// Failures are logged, not returned: the caller is already failing the request.
     pub async fn notify_kv_transfer_rejected(
         &self,
         request_id: &str,
@@ -1386,7 +1148,6 @@ impl ZmqEngineClient {
             abort_immediately: true,
             ..EngineCoreRequest::default()
         };
-        // The engine finishes the request by itself; its stream is dropped.
         if let Err(error) = client.submit(request).await {
             tracing::warn!(
                 request_id,
@@ -1396,16 +1157,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Submit a vLLM-proto generate request to a vLLM backend and return a
-    /// stream of vLLM-proto responses; the request is translated into the
-    /// EngineCore wire protocol here.
-    ///
-    /// Over gRPC the engine-side frontend (e.g. vLLM's AsyncLLM) fans `n` out
-    /// itself and multiplexes the choices onto one stream. The raw ZMQ wire has
-    /// no such frontend, so `n > 1` is fanned out HERE into `n` independent
-    /// single-sample engine requests (see `fan_out_requests`); their outputs
-    /// are merged back into one stream with each sub tagged via the proto
-    /// `index` field, exactly like the gRPC contract.
+    /// Submit a vLLM-proto generate request to a vLLM backend and stream back vLLM-proto responses,
+    /// the `n > 1` fan-out merged.
     pub async fn generate_vllm(
         &self,
         req: vllm::GenerateRequest,
@@ -1446,8 +1199,7 @@ impl ZmqEngineClient {
             .await
     }
 
-    /// [`Self::generate_tokenspeed_with_session`] for a caller told of its
-    /// sends ([`AtSend`]).
+    /// [`Self::generate_tokenspeed_with_session`] for a caller told of its sends ([`AtSend`]).
     pub async fn generate_tokenspeed_at_send(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1462,15 +1214,7 @@ impl ZmqEngineClient {
         Ok(ZmqGenerateStream::tokenspeed(subs).with_deadline(deadline))
     }
 
-    /// [`Self::generate_vllm_streams`] for a TokenSpeed backend: the `n > 1`
-    /// fan-out submitted to the engine, each sub tagged with its proto
-    /// `index`, left unmerged so a caller can end one choice without the
-    /// others (the gRPC servicer matches string stops per choice).
-    /// A multimodal item's grid tensors are read with the model facts the
-    /// engine declared at its handshake ([`GridTensors::declared`]); an
-    /// engine that declares none keeps the conservative reading, which
-    /// refuses an item with a vision grid. The Rust servicer, which has the
-    /// launcher's facts, calls [`Self::generate_tokenspeed_streams_for_model`].
+    /// [`Self::generate_vllm_streams`] for a TokenSpeed backend and request.
     pub async fn generate_tokenspeed_streams(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1479,10 +1223,8 @@ impl ZmqEngineClient {
             .await
     }
 
-    /// [`Self::generate_tokenspeed_streams`] for the model served:
-    /// `grid_tensors` says what a multimodal item's grid tensors are (MRoPE
-    /// positions, refused on this wire, or a patch layout that passes; see
-    /// [`GridTensors`]).
+    /// [`Self::generate_tokenspeed_streams`] with `grid_tensors` saying how the served model reads
+    /// a multimodal item's grid tensors.
     pub async fn generate_tokenspeed_streams_for_model(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -1502,8 +1244,6 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "TokenSpeed", "generate"));
         };
-        // A disaggregated encode worker lists `encode` alone: it runs no
-        // language model, so the gRPC servicer's words for its Generate.
         let declared = &self.meta.tokenspeed;
         if session.is_some() && !declared.can_tag_sessions {
             return Err(tonic::Status::failed_precondition(
@@ -1524,8 +1264,6 @@ impl ZmqEngineClient {
                 "Generate is unavailable on TokenSpeed encode workers",
             ));
         }
-        // A constraint the engine's grammar backend cannot enforce is refused
-        // here, before anything reaches the engine, as on every wire.
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             tokenspeed_send_answer_tag_as_schema(sp, support);
@@ -1535,15 +1273,11 @@ impl ZmqEngineClient {
         let connection = TokenSpeedConnection {
             grid_tensors,
             max_model_len: self.prompt_bound()?,
-            // The ranks as the engine numbers them: a disaggregated request is
-            // placed on a prefill engine by its room's residue, a pinned one
-            // elsewhere by its pin.
             ranks: &declared.ranks,
             logprobs: declared.logprobs,
             yields: &self.meta.pin_yield,
         };
         let limit = req.top_logprobs_num;
-        // A mid-loop error drops earlier streams and auto-aborts their engine requests.
         let mut streams = Vec::new();
         for (index, sub) in fan_out_tokenspeed_requests(req).enumerate() {
             let request = translate_request_tokenspeed_for(sub, &connection)
@@ -1579,16 +1313,8 @@ impl ZmqEngineClient {
         Ok(streams)
     }
 
-    /// Hand an `Encode` RPC to a TokenSpeed encode worker: the request
-    /// translated with the gRPC servicer's rules
-    /// ([`translate_encode_request`]), sent under the wire's encode request
-    /// type to an engine whose handshake lists `encode` (by the room's
-    /// residue when several do: the embedding's rendezvous is per room, any
-    /// encode worker serves it), with its large tensors as auxiliary frames.
-    /// Nothing answers it: the worker ships the embedding to the prefill
-    /// peer over the transfer engine, as the gRPC servicer's `Encode` acks
-    /// after its send. An engine that lists no encode request (one before
-    /// the wire carried it) is refused by name, nothing sent.
+    /// Send an `Encode` request to a TokenSpeed engine of this connection whose handshake lists
+    /// `encode`, chosen by the room's residue when several do.
     pub async fn encode_tokenspeed(
         &self,
         req: smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest,
@@ -1647,9 +1373,6 @@ impl ZmqEngineClient {
         req: sglang_proto::GenerateRequest,
         at_send: AtSend<'_>,
     ) -> Result<ZmqGenerateStream, tonic::Status> {
-        // This merged direct-ZMQ surface returns vLLM-proto items, which do
-        // not carry selected-token scores. The Rust SGLang servicer uses the
-        // unmerged streams and their native SGLang response conversion.
         if !req.token_ids_logprob.is_empty() {
             return Err(tonic::Status::unimplemented(
                 "selected-token logprobs require the SGLang gRPC servicer",
@@ -1660,9 +1383,7 @@ impl ZmqEngineClient {
         Ok(ZmqGenerateStream::sglang(subs).with_deadline(deadline))
     }
 
-    /// [`Self::generate_tokenspeed_streams`] for an SGLang backend: the
-    /// `n > 1` fan-out submitted to the scheduler, each sub tagged with its
-    /// proto `index`, left unmerged.
+    /// [`Self::generate_vllm_streams`] for an SGLang backend and request.
     pub async fn generate_sglang_streams(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1670,11 +1391,8 @@ impl ZmqEngineClient {
         self.generate_sglang_streams_with_trace(req, None).await
     }
 
-    /// [`generate_sglang_streams`](Self::generate_sglang_streams) with the
-    /// caller's W3C trace context: `trace_headers` ride beside every choice's
-    /// request (the scheduler's struct has no slot for them; the plugin in
-    /// the scheduler starts the request's trace from them), so the engine's
-    /// spans join the caller's trace as they do behind SGLang's own frontend.
+    /// [`Self::generate_sglang_streams`] with the caller's W3C trace context `trace_headers` sent
+    /// beside every choice's request, so the engine's spans join the caller's trace.
     pub async fn generate_sglang_streams_with_trace(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1684,20 +1402,8 @@ impl ZmqEngineClient {
             .await
     }
 
-    /// [`generate_sglang_streams_with_trace`](Self::generate_sglang_streams_with_trace)
-    /// on a language-side worker of an encode/prefill-disaggregated
-    /// deployment: a choice naming media references (and carrying no
-    /// preprocessed tensors) is handed to `dispatcher` before its submit, as
-    /// the engine's own frontend hands the media to the encoders, and the
-    /// scheduler's request carries what the dispatch set
-    /// ([`crate::sglang_encode`]). Without a dispatcher such a request is
-    /// refused: this worker runs no encode dispatch. A dispatch that finds no
-    /// encoder registered leaves the request without embeddings, which this
-    /// worker cannot make itself: refused as well, rather than answered as
-    /// text. Video and audio references on a dispatcher whose transport takes
-    /// images only (the encoders' gRPC service) are refused by name before
-    /// the dispatch: the engine's own receiver would fail them on its
-    /// dispatch thread, after the request went out.
+    /// [`Self::generate_sglang_streams_with_trace`] that first hands each choice naming media
+    /// references and no preprocessed tensors to `dispatcher`, which sends it to the encoders.
     pub async fn generate_sglang_streams_dispatching(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1713,10 +1419,8 @@ impl ZmqEngineClient {
         .await
     }
 
-    /// As above, with bounded off-runtime CPU feature hashing. The caller must
-    /// opt in only for an engine using the SHA256 CPU identity algorithm, not
-    /// its GPU hash buffer or skip-hash path. This is a local option, never an
-    /// identity supplied by an untrusted RPC caller.
+    /// Pass `hasher` only for an engine using the SHA256 CPU identity algorithm, not its GPU hash
+    /// buffer or skip-hash path.
     pub async fn generate_sglang_streams_dispatching_with_mm_hasher(
         &self,
         req: sglang_proto::GenerateRequest,
@@ -1751,10 +1455,6 @@ impl ZmqEngineClient {
                 .map_err(constraint_refused_status)?;
         }
         let max_model_len = self.prompt_bound()?;
-        // The connected scheduler ranks: a request is placed among them as
-        // the engine's own dispatcher would place it, by its data-parallel
-        // pin, or on a prefill side that follows the room by its room's
-        // residue ([`Self::note_engine_places_by_rendezvous_room`]).
         let placement = if self.meta.engine_places_by_rendezvous_room.get().is_none() {
             RankPlacement::Pin
         } else if self.meta.engine_ranks_are_replicas.get().is_some() {
@@ -1819,9 +1519,6 @@ impl ZmqEngineClient {
                             tonic::Status::internal(format!("encode dispatch failed: {error}"))
                         })?;
                     if !outcome.need_wait_for_mm_inputs {
-                        // The engine's frontend would process the media
-                        // locally; a language-side worker has no encoder of
-                        // its own and this servicer never pretends to.
                         if let Some(sent) = outcome.sent {
                             sent.run().await;
                         }
@@ -1844,10 +1541,8 @@ impl ZmqEngineClient {
                 )
                 .await;
             if let Some((notice, sent)) = dispatched {
-                // The rank first, then the dispatcher's release: a failure it
-                // reports from here on finds the rank that holds the request.
-                // A submit that failed releases the dispatcher the same way;
-                // its failures are dropped (nothing holds the request).
+                // The rank first, then the dispatcher's release: a failure it reports from here on
+                // finds the rank that holds the request.
                 if let Ok(stream) = submitted.as_ref() {
                     if let Some(rank) = stream.engine_index() {
                         notice.sent_to(rank);
@@ -1863,10 +1558,8 @@ impl ZmqEngineClient {
         Ok(streams)
     }
 
-    /// Submit an SGLang-proto embed request to an SGLang scheduler and await
-    /// its pooled vector: the scheduler answers an embedding request with one
-    /// finished output. A scheduler abort is the caller's error when it
-    /// carries SGLang's 400, as a generate abort is.
+    /// Submit an SGLang-proto embed request to an SGLang scheduler and await its pooled vector: the
+    /// scheduler answers an embedding request with one finished output.
     pub async fn embed_sglang(
         &self,
         req: sglang_proto::EmbedRequest,
@@ -1875,8 +1568,6 @@ impl ZmqEngineClient {
         let request =
             translate_embed_request_sglang(req).map_err(tonic::Status::invalid_argument)?;
         let request_id = request.rid.clone();
-        // Dropped before the finishing output (an error below, or the caller
-        // giving up), the stream aborts the scheduler-side request.
         let mut stream = client
             .submit(SglangRequest::Embed(request))
             .await
@@ -1908,8 +1599,8 @@ impl ZmqEngineClient {
         )))
     }
 
-    /// Submit a `TrtllmService` generate request to the engine's shim and
-    /// stream back vLLM-proto responses, the `n > 1` fan-out merged.
+    /// Submit a `TrtllmService` generate request to the engine's shim and stream back vLLM-proto
+    /// responses, the `n > 1` fan-out merged.
     pub async fn generate_trtllm(
         &self,
         req: trtllm_proto::GenerateRequest,
@@ -1919,11 +1610,8 @@ impl ZmqEngineClient {
         Ok(ZmqGenerateStream::trtllm(subs).with_deadline(deadline))
     }
 
-    /// [`Self::generate_sglang_streams_with_trace`] for a TensorRT-LLM
-    /// backend: the `n > 1` fan-out submitted to the shim, each sub tagged
-    /// with its proto `sequence_index`, left unmerged. `trace_headers` is the
-    /// caller's W3C trace context, carried on each sub's request for the
-    /// engine's own spans.
+    /// [`Self::generate_sglang_streams_with_trace`] for a TensorRT-LLM backend: one unmerged stream
+    /// per choice of the `n > 1` fan-out, each tagged with its proto `sequence_index`.
     pub async fn generate_trtllm_streams(
         &self,
         mut req: trtllm_proto::GenerateRequest,
@@ -1934,8 +1622,6 @@ impl ZmqEngineClient {
                 "this ZMQ backend is not a TensorRT-LLM engine",
             ));
         };
-        // A constraint the engine's grammar backend cannot enforce is refused
-        // here, before anything reaches the engine, as on every wire.
         let support = self.structured_outputs_support();
         trtllm_send_answer_tag_as_schema(&mut req, support);
         refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)
@@ -1952,18 +1638,15 @@ impl ZmqEngineClient {
         Ok(streams)
     }
 
-    /// Whether the engine's wire carries control calls (the cache flush and
-    /// the profiler): an SGLang scheduler's always does, a TokenSpeed one's
-    /// when every rank declared the control reply, a vLLM engine's never.
+    /// Whether the engine's wire carries control calls such as the cache flush and the profiler:
+    /// always on SGLang, on TokenSpeed when every rank declared the control reply, else never.
     pub fn carries_control_calls(&self) -> bool {
         matches!(&self.backend, ZmqBackend::Sglang(_))
             || self.tokenspeed_wire_carries_control_calls()
     }
 
-    /// Whether every connected TokenSpeed rank declared the control reply at
-    /// its handshake (the control-wire revision), so the scheduler's control
-    /// RPCs can be carried to it; false on a scheduler that declares none and
-    /// on the other backends.
+    /// Whether this is a TokenSpeed connection whose every rank declared the control reply at its
+    /// handshake, so the scheduler's control calls can reach it.
     pub fn tokenspeed_wire_carries_control_calls(&self) -> bool {
         matches!(&self.backend, ZmqBackend::TokenSpeed(_))
             && self
@@ -1972,14 +1655,6 @@ impl ZmqEngineClient {
                 .all(|engine| wire_carries_control_calls(&engine.ready_response.positional_layouts))
     }
 
-    /// One control call (`rpc`, as `method(*args)` on the wire) on every
-    /// connected scheduler rank, each rank's `(success, message)` in engine
-    /// order: the SGLang plugin, or a TokenSpeed scheduler of the control-wire
-    /// revision, dispatches it to the scheduler's own handler. The wait is per
-    /// rank (DEADLINE_EXCEEDED); a dead engine is UNAVAILABLE. A TokenSpeed
-    /// scheduler whose handshake declares no control reply answers
-    /// UNIMPLEMENTED naming the gap, as does a vLLM engine, whose own RPCs
-    /// serve its admin.
     async fn control_calls(
         &self,
         rpc: &str,
@@ -2005,12 +1680,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The scheduler's cache flush (`FlushCacheReqInput(timeout_s)` on
-    /// SGLang; the control-wire revision's `flush_cache` on TokenSpeed) on
-    /// every rank: the scheduler flushes at once when idle, or waits up to
-    /// `timeout_s` for idle when positive; `wait` bounds the reply.
-    /// Aggregated as the Python servicer aggregates its per-rank communicator
-    /// results.
+    /// Flush the scheduler's cache on every rank, at once when idle or after waiting up to a
+    /// positive `timeout_s` for idle; `wait` bounds the reply.
     pub async fn flush_cache_control(
         &self,
         timeout_s: f32,
@@ -2027,10 +1698,8 @@ impl ZmqEngineClient {
         Ok(aggregate_control(&results, "Cache flushed successfully"))
     }
 
-    /// The scheduler's profiler on every rank (`ProfileReq` on SGLang; the
-    /// control-wire revision's `start_profile` / `stop_profile` on
-    /// TokenSpeed): start with the given options, or stop (`None`) and export
-    /// the traces.
+    /// Start the scheduler's profiler on every rank with the given options, or with `None` stop it
+    /// and export the traces.
     pub async fn profile_control(
         &self,
         start: Option<SglangProfileStart>,
@@ -2054,14 +1723,8 @@ impl ZmqEngineClient {
         Ok(aggregate_control(&results, ok_message))
     }
 
-    /// One RL or weight operation on every connected rank: the TokenSpeed
-    /// scheduler's control call `method` (`pause_generation`,
-    /// `update_weights_from_distributed`, ...), its argument `body`, the JSON
-    /// body of the engine's HTTP route of the same name (none when `None`).
-    /// Each rank's `(success, message)`, in engine order; `wait` bounds each
-    /// rank's reply (DEADLINE_EXCEEDED). Only a TokenSpeed scheduler of the
-    /// control-wire revision serves these calls; any other engine answers
-    /// UNIMPLEMENTED naming the gap.
+    /// Run the TokenSpeed scheduler's control call `method` on every connected rank, with `body`,
+    /// the JSON body of the engine's HTTP route of that name, as its argument.
     pub async fn rl_control_call(
         &self,
         method: &str,
@@ -2083,8 +1746,8 @@ impl ZmqEngineClient {
         self.control_calls(method, method, args, wait).await
     }
 
-    /// Local liveness: false once the connection observed `ENGINE_CORE_DEAD` or
-    /// a transport failure. No RPC (the raw ZMQ wire has no health RPC).
+    /// Local liveness: false once the connection observed `ENGINE_CORE_DEAD` or a transport
+    /// failure.
     pub fn is_alive(&self) -> bool {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.is_alive(),
@@ -2107,39 +1770,92 @@ impl ZmqEngineClient {
         }
     }
 
-    /// vLLM's `reset_prefix_cache(reset_running_requests=False,
-    /// reset_connector=False)` on every connected rank, as the Python
-    /// servicer's `admin.py` issues it per rank: `true` only when every rank
-    /// reset. The wait is bounded by `timeout` (DEADLINE_EXCEEDED); an engine
-    /// failure is INTERNAL, a dead engine UNAVAILABLE. TokenSpeed has no such
-    /// RPC on the ZMQ wire.
+    /// `true` only when every rank reset; every rank is awaited to its answer or the shared
+    /// `timeout` deadline even after a failure.
     pub async fn reset_prefix_cache(&self, timeout: Duration) -> Result<bool, tonic::Status> {
+        self.reset_prefix_cache_with_hook(timeout, |_| {}).await
+    }
+
+    /// [`Self::reset_prefix_cache`] calling `on_rank_reset` with each rank's DP index once that
+    /// rank confirms, even when another rank refuses or fails.
+    pub async fn reset_prefix_cache_with_hook<F>(
+        &self,
+        timeout: Duration,
+        mut on_rank_reset: F,
+    ) -> Result<bool, tonic::Status>
+    where
+        F: FnMut(i32),
+    {
         let ZmqBackend::Vllm(client) = &self.backend else {
             return Err(only_on("FlushCache", "a vLLM ZMQ backend"));
         };
         let args = vec![OpaqueValue::from(false), OpaqueValue::from(false)];
-        let calls = client.engines().iter().map(|engine| {
-            client.call_utility(
-                &engine.engine_id,
-                "reset_prefix_cache",
-                args.clone(),
-                timeout,
-            )
-        });
-        let results = futures::future::try_join_all(calls)
-            .await
-            .map_err(utility_status)?;
-        Ok(results.iter().all(|result| result.as_bool() == Some(true)))
+        // Unbounded callers (e.g. FlushCache) pass Duration::MAX; omit the outer
+        // timer on overflow instead of panicking, matching tokio::time::timeout.
+        let deadline = Instant::now().checked_add(timeout);
+        let mut pending: futures::stream::FuturesUnordered<_> = client
+            .engines()
+            .iter()
+            .map(|engine| {
+                let rank_u32 = engine
+                    .engine_id
+                    .engine_index()
+                    .unwrap_or(engine.ready_response.data_parallel_rank);
+                let rank = i32::try_from(rank_u32).unwrap_or(i32::MAX);
+                let call = client.call_utility(
+                    &engine.engine_id,
+                    "reset_prefix_cache",
+                    args.clone(),
+                    timeout,
+                );
+                async move {
+                    let outcome = match deadline {
+                        Some(deadline) => match tokio::time::timeout_at(deadline, call).await {
+                            Ok(outcome) => outcome,
+                            Err(_elapsed) => Err(engine_zmq_client::Error::UtilityTimeout {
+                                method: "reset_prefix_cache".to_string(),
+                                timeout,
+                            }),
+                        },
+                        None => call.await,
+                    };
+                    (rank, outcome)
+                }
+            })
+            .collect();
+        let mut all_reset = true;
+        let mut first_err: Option<tonic::Status> = None;
+        while let Some((rank, outcome)) = pending.next().await {
+            match outcome {
+                Ok(result) => {
+                    if result.as_bool() == Some(true) {
+                        on_rank_reset(rank);
+                    } else {
+                        all_reset = false;
+                    }
+                }
+                Err(error) => {
+                    let status = utility_status(error);
+                    tracing::warn!(
+                        rank,
+                        grpc_code = ?status.code(),
+                        error = status.message(),
+                        "vLLM rank reset_prefix_cache failed"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(status);
+                    }
+                }
+            }
+        }
+        if let Some(status) = first_err {
+            return Err(status);
+        }
+        Ok(all_reset)
     }
 
-    /// vLLM's `profile(is_start)` on every connected rank, as the Python
-    /// servicer's `AsyncLLM.start_profile` / `stop_profile` issue it: the
-    /// engine's own torch profiler, configured at its launch, starts, or
-    /// stops and exports its traces. `Ok` once every rank answered; the wait
-    /// is bounded by `timeout` (DEADLINE_EXCEEDED); an engine failure (a
-    /// profiler the engine was launched without) is INTERNAL with the
-    /// engine's words, a dead engine UNAVAILABLE. TokenSpeed and SGLang have
-    /// control calls of their own ([`Self::profile_control`]).
+    /// Start vLLM's own torch profiler on every connected rank, or when `is_start` is false stop
+    /// it and export the traces.
     pub async fn profile_vllm(
         &self,
         is_start: bool,
@@ -2164,10 +1880,8 @@ impl ZmqEngineClient {
         Ok(())
     }
 
-    /// The latest load tail one rank sent (running, waiting, KV usage),
-    /// `None` before its first batch: every dialect piggybacks it on its
-    /// output batches. What [`Self::get_loads`] lists per rank, for a caller
-    /// that wants one rank's without the whole report.
+    /// The latest load tail one rank sent (running, waiting, KV usage), `None` before its first
+    /// batch: every dialect piggybacks it on its output batches.
     pub fn engine_load(&self, engine_index: u32) -> Option<EngineLoad> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.engine_load(engine_index),
@@ -2177,9 +1891,63 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The engine's silence on the requests in flight on it (the ZMQ client's
-    /// `output_silence`): the time since its last output of any kind, `None`
-    /// while nothing is in flight.
+    /// TokenSpeed resends unchanged load every second, even when idle; engines without idle
+    /// heartbeats rely on polling.
+    pub fn has_load_heartbeat(&self) -> bool {
+        matches!(self.backend, ZmqBackend::TokenSpeed(_))
+    }
+
+    /// Notification that native load reports changed or the connection stopped.
+    pub fn load_updates(&self) -> watch::Receiver<()> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.load_updates(),
+            ZmqBackend::TokenSpeed(client) => client.load_updates(),
+            ZmqBackend::Sglang(client) => client.load_updates(),
+            ZmqBackend::Trtllm(client) => client.load_updates(),
+        }
+    }
+
+    /// The latest load engine `engine_index` reported and its receipt time, read together; `None`
+    /// before its first report.
+    pub fn engine_load_observation(
+        &self,
+        engine_index: u32,
+    ) -> Option<(EngineLoad, std::time::Instant)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::TokenSpeed(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::Sglang(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::Trtllm(client) => client.engine_load_observation(engine_index),
+        }
+    }
+
+    /// The (routing rank, engine index) pairs of the rank `dp_rank` pins, or of every rank when
+    /// `None`.
+    pub fn load_rank_indices(&self, dp_rank: Option<usize>) -> Vec<(i32, u32)> {
+        if let ZmqBackend::TokenSpeed(_) = &self.backend {
+            let ranks = &self.meta.tokenspeed.ranks;
+            return (0..ranks.len())
+                .filter(|&rank| dp_rank.is_none_or(|pin| pin == rank))
+                .filter_map(|rank| {
+                    Some((
+                        i32::try_from(rank).ok()?,
+                        ranks.index_of(u32::try_from(rank).ok()?)?,
+                    ))
+                })
+                .collect();
+        }
+        self.engines()
+            .iter()
+            .filter_map(|engine| {
+                let index = engine.engine_id.engine_index()?;
+                Some((i32::try_from(index).ok()?, index))
+            })
+            .filter(|&(rank, _)| dp_rank.is_none_or(|pin| usize::try_from(rank) == Ok(pin)))
+            .collect()
+    }
+
+    /// The engine's silence on the requests in flight on it (the ZMQ client's `output_silence`):
+    /// the time since its last output of any kind, `None` while nothing is in flight.
     pub fn output_silence(&self) -> Option<Duration> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.output_silence(),
@@ -2189,9 +1957,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// When the engine last sent an output batch of any kind, `None` before
-    /// the first (the ZMQ client's `last_output_at`): read whether or not
-    /// anything is in flight, and never moved by a dispatch.
+    /// When the engine last sent an output batch of any kind, `None` before the first; a dispatch
+    /// never moves it.
     pub fn last_output_at(&self) -> Option<Instant> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.last_output_at(),
@@ -2201,9 +1968,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Whether the engine's wire has shown a scheduler step without any
-    /// token, so its silence is the scheduler's own (the ZMQ client's
-    /// `reports_steps`).
+    /// Whether the engine's wire has shown a scheduler step without any token, so its silence is
+    /// the scheduler's own (the ZMQ client's `reports_steps`).
     pub fn reports_steps(&self) -> bool {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.reports_steps(),
@@ -2213,10 +1979,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The engine's wire reports every scheduler step, as the launcher that
-    /// started the engine knows: `reports_steps` holds from now rather than
-    /// from the first stats-only step batch (see the client's own
-    /// `note_reports_steps`).
+    /// Tell the client the engine's wire reports every scheduler step, so `reports_steps` holds
+    /// from now rather than from the first stats-only step batch.
     pub fn note_reports_steps(&self) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.note_reports_steps(),
@@ -2226,9 +1990,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// A sign of the engine's progress from outside its output wire, a live
-    /// KV-event batch it published: the engine's silence ends now, as on an
-    /// output of any kind (the ZMQ client's `note_progress`).
+    /// Tell the client the engine published a live KV-event batch, which ends its silence as an
+    /// output of any kind does.
     pub fn note_progress(&self) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.note_progress(),
@@ -2238,9 +2001,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Tell `signal` at every write that may move this client's load figures
-    /// (the ZMQ client's `signal_loads`): a reader that pushes them waits on
-    /// it instead of polling.
+    /// Notify `signal` at every write that may move this client's load figures, so a reader can
+    /// wait on it instead of polling.
     pub fn signal_loads(&self, signal: LoadSignal) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.signal_loads(signal),
@@ -2250,8 +2012,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Prompt tokens of the in-flight requests without a first output yet
-    /// (the ZMQ client's `prefill_pending_tokens`).
+    /// Prompt tokens of the in-flight requests without a first output yet (the ZMQ client's
+    /// `prefill_pending_tokens`).
     pub fn prefill_pending_tokens(&self) -> u64 {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.prefill_pending_tokens(),
@@ -2261,9 +2023,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Bound how long the engine may hold requests in flight, in total since
-    /// its last output, with nothing pending prefill, before it is treated as
-    /// dead (the ZMQ client's `set_silence_death_timeout`).
+    /// Treat the engine as dead once it holds requests in flight, none pending prefill, for
+    /// `timeout` since its last output.
     pub fn set_silence_death_timeout(&self, timeout: Duration) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.set_silence_death_timeout(timeout),
@@ -2273,9 +2034,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The prefill rate the silence bound allows the engine for the prompt
-    /// tokens pending prefill; zero allows nothing (the ZMQ client's
-    /// `set_prefill_tokens_per_sec`).
+    /// The prefill rate the silence bound allows the engine for the prompt tokens pending prefill;
+    /// zero allows nothing (the ZMQ client's `set_prefill_tokens_per_sec`).
     pub fn set_prefill_tokens_per_sec(&self, tokens_per_sec: u64) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.set_prefill_tokens_per_sec(tokens_per_sec),
@@ -2285,91 +2045,178 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Per-rank load from the piggybacked scheduler stats (SMG's DP routing
-    /// signal), in the same shape as the gRPC `GetLoads` response. A rank that
-    /// has not reported yet has no entry. An entry is numbered by its
-    /// engine's index.
+    /// Per-rank load from the scheduler stats piggybacked on output batches, numbered by engine
+    /// index, in the shape of the gRPC `GetLoads` response.
     pub fn get_loads(&self) -> WorkerLoadResponse {
         let engines = self.engines();
-        let expected_ranks = engines
-            .iter()
-            .filter(|engine| engine.engine_id.engine_index().is_some())
-            .count();
+        let expected = self.engine_count();
         let loads: Vec<SchedulerLoadSnapshot> = engines
             .iter()
             .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
-        WorkerLoadResponse {
-            timestamp: String::new(),
-            dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
-            loads,
-            ..Default::default()
-        }
+        let all_covered = expected > 0 && loads.len() == expected;
+        Self::load_report(expected, all_covered, loads)
     }
 
-    /// [`get_loads`](Self::get_loads) with each entry numbered by the rank a
-    /// pin reaches, for a reader that scopes the answer to rank workers. A
-    /// TokenSpeed rank is its engine's index only when the ranks dialled in
-    /// at indices 0..n in rank order; the other dialects place a pin by
-    /// index.
+    /// A TokenSpeed rank is its engine's index only when the ranks dialled in at indices 0..n in
+    /// rank order; the other dialects place a pin by index.
     pub fn get_loads_by_rank(&self) -> WorkerLoadResponse {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return self.get_loads();
         };
-        // The rank table was read off the engines of this connection: every
-        // index it holds is a connected engine's.
-        let expected_ranks = self.meta.tokenspeed.ranks.len();
+        let expected = self.engine_count();
+        let expected_ranks = self.meta.tokenspeed.ranks.len().max(expected);
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
             self.reported_load(index)
         });
+        let all_covered = expected > 0
+            && self.meta.tokenspeed.ranks.len() == expected
+            && loads.len() == expected
+            && loads
+                .iter()
+                .enumerate()
+                .all(|(rank, row)| i32::try_from(rank) == Ok(row.dp_rank));
+        Self::load_report(expected_ranks, all_covered, loads)
+    }
+
+    fn load_report(
+        expected_ranks: usize,
+        all_covered: bool,
+        loads: Vec<SchedulerLoadSnapshot>,
+    ) -> WorkerLoadResponse {
         WorkerLoadResponse {
-            timestamp: String::new(),
+            // A shared poll can only acknowledge dispatches through its oldest row.
+            sampled_at: loads.iter().filter_map(|row| row.sampled_at).min(),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
+            dp_rank_count_unverified: !all_covered,
             loads,
             ..Default::default()
         }
     }
 
-    /// One connected rank's entry of [`get_loads`](Self::get_loads), read
-    /// alone: what a per-rank reader (the relay's load record) wants, without
-    /// the vector of the other ranks. `None` for a rank not connected or not
-    /// reported yet.
+    /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
+    /// when no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        self.engines()
-            .iter()
-            .any(|engine| {
-                #[cfg(test)]
-                self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
-                engine.engine_id.engine_index() == Some(dp_rank)
-            })
-            .then(|| self.reported_load(dp_rank))
+        self.has_engine(dp_rank)
+            .then(|| self.relay_load(dp_rank))
             .flatten()
     }
 
-    /// The entry of the engine at `engine_index`, `None` until it has
-    /// reported: for a caller that holds the index of a connected engine,
-    /// which [`rank_load`](Self::rank_load) finds out by a search of the
-    /// engines.
+    fn has_engine(&self, dp_rank: u32) -> bool {
+        self.engines().iter().any(|engine| {
+            #[cfg(test)]
+            self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
+            engine.engine_id.engine_index() == Some(dp_rank)
+        })
+    }
+
+    fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
+        let (mut load, received_at) = self.observed_load(engine_index)?;
+        load.rebase_prefill_work(received_at, std::time::Instant::now());
+        Some(load)
+    }
+
+    /// Reported load of the engine at `dp_rank` (resolved through TokenSpeed's handshake rank table
+    /// on TokenSpeed) paired with its receipt time, sample age, and measurement instant, its
+    /// prefill work left as sampled for the reader to decay; `None` if unknown or cold.
+    pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
+        let aging = if self.has_load_heartbeat() {
+            IdleAging::FromLastBatch
+        } else {
+            IdleAging::ZeroWhileIdle
+        };
+        let sample = match &self.backend {
+            ZmqBackend::TokenSpeed(client) => {
+                client.engine_load_sample(self.engine_index_of_rank(dp_rank)?, aging)
+            }
+            _ if !self.has_engine(dp_rank) => return None,
+            ZmqBackend::Vllm(client) => client.engine_load_sample(dp_rank, aging),
+            ZmqBackend::Sglang(client) => client.engine_load_sample(dp_rank, aging),
+            ZmqBackend::Trtllm(client) => client.engine_load_sample(dp_rank, aging),
+        }?;
+        Some(RankLoadSample {
+            snapshot: Self::snapshot_of(dp_rank, sample.load),
+            waiting_uncached_tokens: sample.load.num_waiting_uncached_tokens,
+            received_at: sample.received_at,
+            age: sample.age,
+            measured_at: sample.measured_at,
+        })
+    }
+
+    fn engine_index_of_rank(&self, dp_rank: u32) -> Option<u32> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return Some(dp_rank);
+        };
+        self.meta.tokenspeed.ranks.index_of(dp_rank)
+    }
+
+    /// [`Self::rank_load`] for the rank a pin reaches, resolved on TokenSpeed through the handshake
+    /// rank table.
+    pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return self.rank_load(dp_rank);
+        };
+        let index = self.engine_index_of_rank(dp_rank)?;
+        let mut load = self.relay_load(index)?;
+        load.dp_rank = i32::try_from(dp_rank).ok()?;
+        Some(load)
+    }
+
+    /// Raw engine load for `dp_rank`, resolved through TokenSpeed's handshake rank table when
+    /// running on TokenSpeed and by engine index otherwise.
+    pub fn engine_load_by_rank(&self, dp_rank: u32) -> Option<EngineLoad> {
+        self.engine_load(self.engine_index_of_rank(dp_rank)?)
+    }
+
+    /// Handshake DP rank for `engine_index`: resolves TokenSpeed's handshake rank table when
+    /// running on TokenSpeed and returns `Some(engine_index)` otherwise.
+    pub fn rank_of_engine(&self, engine_index: u32) -> Option<u32> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return Some(engine_index);
+        };
+        self.meta.tokenspeed.ranks.rank_of_index(engine_index)
+    }
+
+    /// For a caller that holds the index of a connected engine; `None` until it has reported.
     fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        self.engine_load(engine_index)
-            .map(|load| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
-                num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
-                num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
-                token_usage: load.kv_cache_usage,
-                num_resident_tokens: load
-                    .num_resident_tokens
-                    .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
-                num_waiting_uncached_tokens: load
-                    .num_waiting_uncached_tokens
-                    .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
-                ..Default::default()
+        self.observed_load(engine_index)
+            .map(|(mut load, received_at)| {
+                load.sampled_at = self.has_load_heartbeat().then_some(received_at);
+                load
             })
     }
 
-    /// Keep the KV-transfer samples the engines report from now on, for
-    /// [`Self::take_kv_transfer`] ([`Client::keep_kv_transfer`]): the taker
-    /// asks once; a client nobody drains keeps none.
+    fn snapshot_of(engine_index: u32, load: EngineLoad) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
+            num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
+            num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
+            token_usage: load.kv_cache_usage,
+            active_token_usage: load.active_kv_usage,
+            num_resident_tokens: load
+                .num_resident_tokens
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            num_waiting_uncached_tokens: load
+                .num_waiting_uncached_tokens
+                .map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX)),
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
+            ..Default::default()
+        }
+    }
+
+    /// The latest load engine `engine_index` reported, as a [`SchedulerLoadSnapshot`], and its
+    /// receipt time; `None` before its first report.
+    pub fn observed_load(
+        &self,
+        engine_index: u32,
+    ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
+        self.engine_load_observation(engine_index)
+            .map(|(load, received_at)| (Self::snapshot_of(engine_index, load), received_at))
+    }
+
+    /// Keep the KV-transfer samples the engines report from now on, for [`Self::take_kv_transfer`]
+    /// ([`Client::keep_kv_transfer`]): the taker asks once; a client nobody drains keeps none.
     pub fn keep_kv_transfer(&self) {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.keep_kv_transfer(),
@@ -2379,9 +2226,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// The KV-transfer samples every rank's connector reported since the last
-    /// call ([`Client::take_kv_transfer`]), by engine index; empty for an
-    /// engine family whose wire carries none or a client that never asked.
+    /// The KV-transfer samples each engine's connector reported since the last call, by engine
+    /// index; empty unless [`Self::keep_kv_transfer`] was called and the wire carries them.
     pub fn take_kv_transfer(&self) -> Vec<(u32, KvTransferStats)> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.take_kv_transfer(),
@@ -2429,8 +2275,6 @@ impl ZmqEngineClient {
                     ..Default::default()
                 }))
             }
-            // The handshake's window bounds the sequence; the proto's input
-            // bound follows it here (the servicer's facts refine both).
             ZmqBackend::Trtllm(_) => {
                 let max_seq_len = i32::try_from(max_context_length).unwrap_or(i32::MAX);
                 ZmqModelInfo::Trtllm(Box::new(trtllm_proto::GetModelInfoResponse {
@@ -2461,9 +2305,6 @@ impl ZmqEngineClient {
                     .to_string(),
                 ..Default::default()
             })),
-            // TokenSpeed's server-info proto carries no data-parallel size or
-            // server-type field; the ZMQ handshake supplies no `server_args`
-            // either, so only the fields it does expose are surfaced.
             ZmqBackend::TokenSpeed(_) => {
                 ZmqServerInfo::TokenSpeed(Box::<tokenspeed_proto::GetServerInfoResponse>::default())
             }
@@ -2493,8 +2334,6 @@ impl ZmqEngineClient {
                     ..Default::default()
                 }))
             }
-            // The handshake carries the version (as `vllm_version`, prefixed
-            // by the shim) and the parallel sizes.
             ZmqBackend::Trtllm(_) => {
                 let ready = self.ready_response();
                 ZmqServerInfo::Trtllm(Box::new(trtllm_proto::GetServerInfoResponse {
@@ -2518,9 +2357,6 @@ impl ZmqEngineClient {
                     }),
                     world_size: ready
                         .map_or(1, |r| i32::try_from(r.world_size).unwrap_or(i32::MAX)),
-                    // The handshake does not say which structural-tag
-                    // vocabulary the engine's grammar compiler takes, nor
-                    // where the engine starts a grammar.
                     structural_tag_vocabulary: String::new(),
                     constrained_decoding_start: String::new(),
                 }))
@@ -2533,20 +2369,12 @@ pub(crate) fn zmq_status(error: engine_zmq_client::Error) -> tonic::Status {
     zmq_status_of(&error)
 }
 
-/// The status of a connector error, by reference: the connector fans the
-/// failure of its engine out to every request in flight as the one error
-/// shared (`Error::Shared`), and a shared error answers as the bare one.
 fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
     if let engine_zmq_client::Error::Shared(inner) = error {
         return zmq_status_of(inner);
     }
-    // Everything not better served elsewhere is INTERNAL, including the
-    // dispatcher's terminal `Shared(Decode)` after a run of undecodable
-    // output frames. A later submit on that same dead client reads as
-    // `ClientClosed` and so UNAVAILABLE; the asymmetry is intentional. The
-    // requests in flight when decoding failed saw the protocol mismatch
-    // itself, which replaying on another worker of the same build will not
-    // cure, while the later submit only finds a closed link.
+    // A terminal `Shared(Decode)` is INTERNAL while a later submit on the same dead client is
+    // UNAVAILABLE, on purpose: a protocol mismatch is not cured by replaying on another worker.
     if is_served_elsewhere(error) {
         tonic::Status::unavailable(error.to_string())
     } else {
@@ -2554,23 +2382,8 @@ fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
     }
 }
 
-/// Whether `error` says the engine, or the link to it, is gone or not
-/// taking input, rather than anything about the request: such a request is
-/// better served elsewhere.
-///
-/// A failure of the engine link itself (its socket's I/O, the ZMQ
-/// transport, a client closed under the call) says the same as a dead
-/// engine: an engine killed under the servicer surfaces as `Broken pipe` on
-/// the next send. Reporting it as INTERNAL would tell the router the worker
-/// failed on this payload, a definitive answer it does not replay. In-flight
-/// requests see the dispatcher's terminal error wrapped in `Shared`, so the
-/// check looks through it.
-///
-/// A request stream closed without a terminal output is also not served
-/// here, though the engine behind it is healthy: the dispatcher always
-/// delivers a terminal error before it drops the senders on an engine
-/// death, so a bare close only arises when it retires a request vLLM listed
-/// as finished out of band, or when the client itself is dropped.
+/// A failure of the engine link says the same as a dead engine (a killed engine surfaces as `Broken
+/// pipe`); INTERNAL would tell the router not to replay.
 fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
     use engine_zmq_client::Error;
     match error {
@@ -2578,6 +2391,8 @@ fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
         | Error::Io(_)
         | Error::Transport(_)
         | Error::ClientClosed { .. }
+        | Error::CancellationPending { .. }
+        | Error::CancellationCapacity
         | Error::EngineInputBlocked { .. }
         | Error::EngineInputFull { .. }
         | Error::EngineInputBytesFull { .. }
@@ -2587,8 +2402,6 @@ fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
     }
 }
 
-/// `method(*args)` on every rank of `client`, each rank's `(success,
-/// message)` in engine order; the wait is per rank.
 async fn control_on_every_rank<P: EngineProtocol>(
     client: &Client<P>,
     method: &str,
@@ -2646,8 +2459,6 @@ fn queue_idle_children(client: &TokenSpeedClient, ids: Vec<String>) {
     }
 }
 
-/// A JSON value as the msgpack value the engine's control call reads: maps
-/// keep their string keys, an integer stays an integer.
 fn json_to_msgpack(value: serde_json::Value) -> OpaqueValue {
     match value {
         serde_json::Value::Null => OpaqueValue::Nil,
@@ -2674,8 +2485,6 @@ fn json_to_msgpack(value: serde_json::Value) -> OpaqueValue {
     }
 }
 
-/// A utility call's error as a status: the wait expiring is the caller's
-/// deadline, everything else is the engine failing.
 fn utility_status(error: engine_zmq_client::Error) -> tonic::Status {
     match error {
         engine_zmq_client::Error::UtilityTimeout { .. } => {
@@ -2688,13 +2497,8 @@ fn utility_status(error: engine_zmq_client::Error) -> tonic::Status {
     }
 }
 
-/// The disaggregation role an engine declared at its handshake, as the
-/// registry types a worker's role: [`WorkerType::Regular`] for an engine that
-/// serves whole requests (it declares no role), the role for the wire's three
-/// exact names, `None` for anything else (another spelling included), which
-/// no registration matches. The wire keeps the string the engine sent
-/// ([`EngineCoreReadyResponse::disaggregation_role`]); this is its one typed
-/// reading, and it is exact where [`WorkerType`]'s own parser is lenient.
+/// This is the one typed reading of the role string, and it is exact where `WorkerType`'s own
+/// parser is lenient.
 pub(crate) fn declared_worker_type(ready: &EngineCoreReadyResponse) -> Option<WorkerType> {
     match ready.disaggregation_role() {
         None => Some(WorkerType::Regular),
@@ -2705,7 +2509,6 @@ pub(crate) fn declared_worker_type(ready: &EngineCoreReadyResponse) -> Option<Wo
     }
 }
 
-/// A registered role as the connection refusals name it.
 fn registered_words(role: WorkerType) -> String {
     match role {
         WorkerType::Regular => "a regular worker".to_string(),
@@ -2777,7 +2580,6 @@ mod tests {
         }
     }
 
-    /// Managed Abort bypasses the Add byte budget and keeps the terminal output observer alive.
     #[tokio::test]
     async fn managed_abort_bypasses_add_budget_and_preserves_submission_boundary() {
         use engine_zmq_client::{
@@ -2997,10 +2799,6 @@ mod tests {
         assert_eq!(wire.disagg_prefill_dp_rank, Some(1));
     }
 
-    /// A route's JSON body becomes the control call's msgpack argument field
-    /// by field: integers stay integers (one above `i64` included), floats
-    /// floats, strings, booleans and nulls their own kind; arrays and nested
-    /// objects recurse.
     #[test]
     fn a_json_body_becomes_a_msgpack_argument_field_by_field() {
         let value = json_to_msgpack(serde_json::json!({
@@ -3046,11 +2844,6 @@ mod tests {
         );
     }
 
-    /// A request that reaches the connector once it is shutting down (its
-    /// engine died and the servicer is on its way out) is answered the way a
-    /// dead engine core answers it, UNAVAILABLE, so the gateway retries it on
-    /// another worker instead of returning the engine's INTERNAL to the
-    /// client; the engine's own failures keep their INTERNAL.
     #[test]
     fn a_closing_connector_answers_unavailable_like_a_dead_engine_core() {
         let closed = zmq_status(engine_zmq_client::Error::ClientClosed {
@@ -3072,7 +2865,6 @@ mod tests {
         assert_eq!(engine_failure.code(), Code::Internal, "{engine_failure:?}");
     }
 
-    /// Byte-budget rejection remains retryable, including shared errors.
     #[test]
     fn retained_input_exhaustion_answers_unavailable() {
         let status = zmq_status(engine_zmq_client::Error::Shared(Arc::new(
@@ -3086,10 +2878,6 @@ mod tests {
         assert!(status.message().contains("10 bytes"));
     }
 
-    /// The failure the connector fans out to the requests in flight when its
-    /// engine dies (`RequestRegistry::fail_all`) reaches them shared; a
-    /// request that had streamed nothing is as well served elsewhere as one
-    /// that arrived after the close.
     #[test]
     fn a_fanned_out_failure_answers_as_the_bare_one_does() {
         let shared = |error: engine_zmq_client::Error| {
@@ -3116,10 +2904,6 @@ mod tests {
         assert_eq!(nested.code(), Code::Internal, "{nested:?}");
     }
 
-    /// A lost engine link is "not served now", as a dead engine is, never
-    /// the worker's own failure on the payload: the router does not replay
-    /// an INTERNAL on the worker, so a killed engine must not read as one.
-    /// In-flight requests receive the dispatcher's error wrapped in `Shared`.
     #[test]
     fn a_lost_engine_link_is_unavailable_not_internal() {
         use engine_zmq_client::Error;
@@ -3134,11 +2918,15 @@ mod tests {
         let transport = Error::Transport(zeromq::ZmqError::NoMessage);
         assert_eq!(zmq_status(transport).code(), Code::Unavailable);
         // A stream closed without a terminal output is not served here,
-        // but the engine behind it is healthy: see `is_served_elsewhere`.
+        // though the engine behind it is healthy.
         let stream_closed = || Error::RequestStreamClosed {
             request_id: "r".to_string(),
         };
         assert_eq!(zmq_status(stream_closed()).code(), Code::Unavailable);
+        let pending = Error::CancellationPending {
+            request_id: "r".into(),
+        };
+        assert_eq!(zmq_status(pending).code(), Code::Unavailable);
         let shared_dead = Error::Shared(Arc::new(Error::EngineCoreDead));
         assert_eq!(zmq_status(shared_dead).code(), Code::Unavailable);
         let shared_closed = Error::Shared(Arc::new(closed()));
@@ -3148,16 +2936,10 @@ mod tests {
             message: "bad frame".to_string(),
         };
         assert_eq!(zmq_status(decode()).code(), Code::Internal);
-        // The dispatcher's terminal decode failure stays INTERNAL even though
-        // a later submit on the same dead client is UNAVAILABLE: the requests
-        // in flight saw a protocol mismatch, which a replay elsewhere will
-        // not cure (see `zmq_status`).
         let shared_decode = Error::Shared(Arc::new(decode()));
         assert_eq!(zmq_status(shared_decode).code(), Code::Internal);
     }
 
-    /// A connected client over a throwaway ipc endpoint. The mock engine is
-    /// dropped on return: these tests only inspect request-side EOS state.
     async fn connected_client(dir: &Path, prefix: &str, eos: EosTokenIds) -> ZmqEngineClient {
         let ep = |name: &str| format!("ipc://{}", dir.join(format!("{prefix}-{name}")).display());
         let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
@@ -3182,10 +2964,6 @@ mod tests {
         client.expect("adapter connect")
     }
 
-    /// The dialect only its servicer speaks is refused on the gateway's
-    /// connect path before any handshake: a worker registered on it would
-    /// otherwise connect, count healthy and fail every request. The
-    /// servicer's own connect path keeps taking it.
     #[tokio::test]
     async fn the_gateway_connect_path_refuses_the_servicer_only_dialect() {
         let started = std::time::Instant::now();
@@ -3212,10 +2990,6 @@ mod tests {
 
     #[tokio::test]
     async fn tokenizer_eos_is_adopted_when_the_model_dir_is_not_local() {
-        // MockTokenizer's EOS set is {999}. With no local model dir the
-        // connect-time set is empty, so the primary id must come from the
-        // tokenizer — otherwise EOS rides `stop_token_ids` alone and an EOS
-        // finish is reported as `matched_stop = 999`.
         let dir = tempfile::tempdir().unwrap();
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
 
@@ -3224,8 +2998,6 @@ mod tests {
         client.adopt_tokenizer_eos(Some(&tokenizer));
         assert_eq!(client.effective_eos(), &EosTokenIds::new(Some(999), vec![]));
 
-        // A connect-time set resolved from a local model dir wins: adoption is
-        // a backstop, not an override.
         let resolved = EosTokenIds::new(Some(5), vec![7]);
         let client = connected_client(dir.path(), "resolved", resolved.clone()).await;
         client.adopt_tokenizer_eos(Some(&tokenizer));
@@ -3262,22 +3034,12 @@ mod tests {
             .expect("the listener still answers at its path");
     }
 
-    /// The gateway's connect path across a retry: the first handshake greets
-    /// the engine and gives up its READY wait while the engine is still
-    /// loading (the startup bound is shorter than the engine's init); the
-    /// retry binds the same addresses again, and the engine's one READY and
-    /// one registration reach it. The retry takes the engine as its own: an
-    /// engine says HELLO once, so a wait for another would strand it.
     #[tokio::test]
     async fn a_retried_connect_takes_the_engine_the_first_handshake_greeted() {
         let dir = tempfile::tempdir().unwrap();
         let base_url = format!("ipc://{}", dir.path().join("w").display());
         let handshake = format!("ipc://{}", dir.path().join("hs.sock").display());
 
-        // The first connect gives up after one second of silence. Until its
-        // HELLO is answered the engine counts as alive, with a sign of life on
-        // every poll and the engine polled first, so a starved host cannot
-        // spend that second on the greeting: it runs out in the READY wait.
         let alive = EngineLiveness::new();
         let first_startup = StartupBudget {
             silence: Duration::from_secs(1),
@@ -3307,8 +3069,6 @@ mod tests {
         };
         assert!(reason.contains("waiting for READY"), "{reason}");
         let engine = engine.expect("HELLO/INIT with the first connect");
-        // The dropped listeners' socket files go on their own tasks; the
-        // gateway retries a health probe later, the test once they are gone.
         let (greeting, input, output) =
             zmq_socket_addresses(&base_url, Handshake::TcpOrIpc(&handshake)).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -3346,10 +3106,6 @@ mod tests {
         assert_eq!(client.dialect(), ZmqDialect::Vllm);
     }
 
-    /// A loopback port nothing listens on at the moment of asking (bound and
-    /// released): free only until a neighbour binds it, another test's probe
-    /// or a connection's ephemeral port, so a worker told this port can
-    /// still lose it. [`connect_tcp_worker`] probes again when that happens.
     fn probed_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -3358,21 +3114,11 @@ mod tests {
             .port()
     }
 
-    /// Which side of a `tcp://` worker's start finished first.
     enum First<W, E> {
         Worker(W),
         Engine(E),
     }
 
-    /// A `tcp://` worker on a port `probe` names, with one mock engine dialing
-    /// it. The worker's handshake address is the one the engine dials, so the
-    /// test has to name the port before the worker binds it, and a port a
-    /// probe named is free only until a neighbour takes it. The worker's
-    /// connect is raced against the engine's dial: a bind that finds the port
-    /// taken ends that attempt at once, its engine dial abandoned with it,
-    /// and the next attempt starts on a fresh probe. The panic after the last
-    /// attempt carries the last bind error and the address it failed on, the
-    /// bind's own words rather than the neighbour sentence alone.
     async fn connect_tcp_worker(mut probe: impl FnMut() -> u16) -> (ZmqEngineClient, MockEngine) {
         const ATTEMPTS: usize = 8;
         let mut last_bind_error = String::new();
@@ -3419,9 +3165,6 @@ mod tests {
         );
     }
 
-    /// A port held through every attempt exhausts them, and the panic names
-    /// the address the last bind failed on with the bind's own error, not
-    /// the neighbours alone.
     #[tokio::test]
     async fn a_port_held_through_every_attempt_puts_the_bind_error_in_the_panic() {
         let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3446,8 +3189,6 @@ mod tests {
         );
     }
 
-    /// A probed port a neighbour took before the worker bound it is probed
-    /// again: the worker connects on a later probe, the engine with it.
     #[tokio::test]
     async fn a_probed_port_a_neighbour_took_is_probed_again() {
         let neighbour = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3470,9 +3211,6 @@ mod tests {
         );
     }
 
-    /// A `tcp://` worker serves engines on other hosts: they dial its own
-    /// address, and the INIT hands them data-plane addresses on the same
-    /// host with the ports the gateway bound.
     #[tokio::test]
     async fn a_tcp_worker_connects_its_engines_through_its_own_address() {
         let (client, engine) = connect_tcp_worker(probed_port).await;
@@ -3491,18 +3229,6 @@ mod tests {
         }
     }
 
-    /// The gateway's own connection (nothing configures the backend, as
-    /// behind `--worker-urls ipc://...`) against an engine that keeps the
-    /// backend of its first structured request for its life: whichever
-    /// constraint comes first, every later one carries the backend the engine
-    /// settled on, and that backend is the one a structural tag compiles on,
-    /// so the kind of the first request never decides whether a forced tool
-    /// call compiles later; a schema that backend cannot enforce is refused
-    /// before the engine instead of being answered off the schema, whether it
-    /// comes as a JSON-schema constraint or inside the structural tag of a
-    /// forced call (`tool_choice` required or a named function; the tag an
-    /// always-constrained worker takes for `auto` alike), and nothing refused
-    /// reaches the engine; an `auto` call carries no constraint and passes.
     #[tokio::test]
     async fn the_first_structured_request_never_strands_a_later_one() {
         use engine_zmq_client::protocol::vllm::structured_outputs::{
@@ -3532,14 +3258,7 @@ mod tests {
         let client = client.expect("adapter connect");
         let mut engine = engine.expect("mock engine");
 
-        // The engine's rule: the first structured request creates its one
-        // backend; a later request stamped for another would fail at grammar
-        // build (or, for a tag, compile on a backend that has no such format).
         let mut engine_backend: Option<StructuredOutputBackend> = None;
-        // A forced call's structural tag as a parser with structural tags
-        // sends one: a `tag` per tool, its parameters the `json_schema`
-        // content; `at_least_one` for a forced call, off for the tag an
-        // always-constrained worker takes under `auto`.
         let call_tag = |tools: &[(&str, serde_json::Value)], at_least_one: bool| {
             let tags: Vec<serde_json::Value> = tools
                 .iter()
@@ -3559,8 +3278,6 @@ mod tests {
             "plain",
             serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}}),
         );
-        // An array parameter under `uniqueItems`, the shape tool corpora
-        // carry; a string with a length bound beside a pattern.
         let tagged = (
             "tagged",
             serde_json::json!({"type": "object", "properties": {"tags": {"type": "array",
@@ -3639,11 +3356,6 @@ mod tests {
                 ..Default::default()
             };
             let outcome = client.generate_vllm_streams(request).await;
-            // Refused before the engine, as vLLM's frontend refuses a schema
-            // under `backend=xgrammar`: xgrammar would compile it with the
-            // keyword dropped and answer off the schema. The message names
-            // the keyword, where it stands and, in a tag, the call's tag by
-            // its `begin`, which carries the tool's name.
             let refused_at = match id {
                 "required-call-unenforceable" | "auto-tag-unenforceable" => Some((
                     "uniqueItems",
@@ -3678,13 +3390,11 @@ mod tests {
             let EngineInbound::Add(engine_request) = engine.recv().await.expect("inbound") else {
                 panic!("{id}: expected an add request");
             };
-            // Nothing refused reached the engine: its next request is this one.
             assert_eq!(
                 engine_request.request_id, id,
                 "{id}: another request reached the engine"
             );
             if id == "auto-call" {
-                // `auto` carries no constraint, so nothing to refuse.
                 assert!(
                     engine_request
                         .sampling_params
@@ -3704,8 +3414,6 @@ mod tests {
                 "{id}: stamped for a backend the engine does not run"
             );
             if id == "choice" {
-                // xgrammar compiles no choice: it goes as the grammar vLLM's
-                // frontend substitutes.
                 assert!(
                     matches!(
                         structured.constraint,
@@ -3716,15 +3424,10 @@ mod tests {
                 );
             }
         }
-        // The backend the engine settled on is the one the triggered-tags
-        // format compiles on.
         assert_eq!(engine_backend, Some(StructuredOutputBackend::Xgrammar));
         drop(streams);
     }
 
-    /// The dialect is resolved before the handshake, so a runtime with no ZMQ
-    /// adapter fails immediately instead of blocking for the connect timeout
-    /// (this test would hang on the generous timeout otherwise).
     #[tokio::test]
     async fn connect_rejects_a_runtime_without_a_zmq_adapter_before_the_handshake() {
         let dir = tempfile::tempdir().unwrap();
@@ -3749,8 +3452,143 @@ mod tests {
         );
     }
 
-    /// Each runtime's dialect names the cache partition fields that its
-    /// translation gives to the engine. A runtime with no dialect names none.
+    #[tokio::test]
+    async fn tokenspeed_connect_rejects_opaque_generation_identities() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, default_ready_response},
+            EngineId,
+        };
+
+        let explicit = || {
+            vec![
+                "add".to_string(),
+                "abort".to_string(),
+                "control".to_string(),
+            ]
+        };
+        for (specs, named) in [
+            (
+                vec![
+                    (EngineId::from_engine_index(4), 0_u32, Vec::new()),
+                    (EngineId::from(b"opaque-r1"), 1, Vec::new()),
+                ],
+                EngineId::from(b"opaque-r1"),
+            ),
+            (
+                vec![
+                    (EngineId::from_engine_index(1), 1_u32, Vec::new()),
+                    (EngineId::from(b"opaque-r0"), 0, Vec::new()),
+                ],
+                EngineId::from(b"opaque-r0"),
+            ),
+            (
+                vec![
+                    (EngineId::from(b"opaque-a"), 0_u32, Vec::new()),
+                    (EngineId::from(b"opaque-b"), 1, Vec::new()),
+                ],
+                EngineId::from(b"opaque-a"),
+            ),
+            (
+                vec![(EngineId::from(b"opaque-solo"), 0_u32, explicit())],
+                EngineId::from(b"opaque-solo"),
+            ),
+        ] {
+            let count = specs.len();
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let peers = futures::future::join_all(specs.into_iter().map(|(id, rank, kinds)| {
+                connect_to_frontend(
+                    &hs,
+                    id,
+                    EngineCoreReadyResponse {
+                        data_parallel_size: count as u64,
+                        data_parallel_rank: rank,
+                        request_types: kinds,
+                        ..default_ready_response()
+                    },
+                )
+            }));
+            tokio::pin!(peers);
+            let connect = ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                count,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            );
+            tokio::pin!(connect);
+            let result = tokio::select! {
+                result = &mut connect => result,
+                _ = &mut peers => connect.await,
+            };
+            let Err(err) = result else {
+                panic!("opaque TokenSpeed generation peer must be rejected at connect");
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("non-indexed ZMQ identity"), "{msg}");
+            assert!(
+                !msg.contains("unexpected startup handshake message"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!("{named:?}")),
+                "{named:?} not named: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_connect_accepts_and_dispatches_to_opaque_encode_only_peer() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, default_ready_response},
+            EngineId,
+        };
+
+        use crate::tokenspeed::tests::encode_proto;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ready = EngineCoreReadyResponse {
+            num_gpu_blocks: 0,
+            request_types: vec!["encode".to_string()],
+            ..default_ready_response()
+        };
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                1,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from(b"opaque-enc"), ready),
+        );
+        let client = client.expect("opaque encode-only TokenSpeed peer connects");
+        let (mut engine_in, _engine_out) = engine.expect("mock encode peer").split();
+
+        let rendezvous = EncodeRendezvous {
+            bootstrap_host: "127.0.0.1".to_string(),
+            bootstrap_port: 9000,
+        };
+        client
+            .encode_tokenspeed(encode_proto(41), &rendezvous)
+            .await
+            .expect("encode dispatches to opaque peer");
+        let frames = engine_in.recv_frames().await.expect("encode frame arrives");
+        assert_eq!(
+            TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+            Some(TokenSpeedRequestType::Encode)
+        );
+    }
+
     #[test]
     fn each_dialect_names_the_cache_partition_fields_it_forwards() {
         for (runtime, fields) in [
@@ -3769,8 +3607,6 @@ mod tests {
         }
     }
 
-    /// The vLLM lane gives `cache_salt` to the engine, so its server info
-    /// gives the worker the `cache_partition_fields` label.
     #[tokio::test]
     async fn a_direct_zmq_vllm_worker_advertises_the_cache_partition_fields() {
         use smg_grpc_client::engine_labels::ServerInfo;
@@ -3786,13 +3622,10 @@ mod tests {
         );
     }
 
-    /// `count` mock ranks behind one vLLM-dialect client, kept alive so they
-    /// can answer utility calls.
     async fn connected_ranks(dir: &Path, count: usize) -> (ZmqEngineClient, Vec<MockEngine>) {
         connected_ranks_with_eos(dir, count, EosTokenIds::default()).await
     }
 
-    /// [`connected_ranks`] with a connect-time EOS set.
     async fn connected_ranks_with_eos(
         dir: &Path,
         count: usize,
@@ -3830,8 +3663,6 @@ mod tests {
         (client.expect("adapter connect"), engines)
     }
 
-    /// A TokenSpeed connection whose ranks declared `ready` at their
-    /// handshake, one rank per response.
     async fn tokenspeed_ranks(dir: &Path, ready: Vec<EngineCoreReadyResponse>) -> ZmqEngineClient {
         std::fs::create_dir_all(dir).unwrap();
         let ep = |name: &str| format!("ipc://{}", dir.join(name).display());
@@ -3859,10 +3690,6 @@ mod tests {
         client.expect("adapter connect")
     }
 
-    /// A load read of every engine takes each load by its engine's index and
-    /// searches the engine list for none of them, by the list and by rank
-    /// alike; the read of one rank alone still searches it. The entries and
-    /// their order are those of the list and of the rank table.
     #[tokio::test]
     async fn a_load_read_of_every_engine_searches_the_engine_list_for_none() {
         use engine_zmq_client::{
@@ -3874,8 +3701,6 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
             let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            // The ranks dial in against their indices, so the two reads
-            // differ in their order.
             let ranks = (0..count).map(|index| {
                 connect_to_frontend(
                     &handshake,
@@ -3900,7 +3725,12 @@ mod tests {
                 futures::future::join_all(ranks),
             );
             let client = client.expect("adapter connect");
-            // Every engine reports a load that names it.
+            assert_eq!(
+                client.get_loads().dp_rank_count,
+                i32::try_from(count).unwrap()
+            );
+            assert_eq!(client.get_loads().verified_dp_rank_count(), None);
+            assert_eq!(client.get_loads_by_rank().verified_dp_rank_count(), None);
             let mut engines: Vec<MockEngine> = engines
                 .into_iter()
                 .map(|engine| engine.expect("mock engine"))
@@ -3928,6 +3758,7 @@ mod tests {
             let running_of = |index: u32| i32::try_from(index).unwrap() + 1;
             let entries = |read: WorkerLoadResponse| -> Vec<(i32, i32)> {
                 assert_eq!(read.dp_rank_count, i32::try_from(count).unwrap());
+                assert_eq!(read.verified_dp_rank_count(), Some(count));
                 read.loads
                     .iter()
                     .map(|load| (load.dp_rank, load.num_running_reqs))
@@ -3935,7 +3766,6 @@ mod tests {
             };
             let compared = || client.meta.engines_compared.swap(0, Ordering::Relaxed);
             compared();
-            // By the list: an entry an engine, numbered by its index.
             let listed: Vec<u32> = client
                 .engines()
                 .iter()
@@ -3949,7 +3779,6 @@ mod tests {
                     .collect::<Vec<_>>(),
                 "{count} engines by the list"
             );
-            // By rank: a rank's entry is the load of the engine that declared it.
             assert_eq!(
                 entries(client.get_loads_by_rank()),
                 (0..count)
@@ -3957,10 +3786,27 @@ mod tests {
                     .collect::<Vec<_>>(),
                 "{count} engines by rank"
             );
+            let by_rank = client.get_loads_by_rank();
+            let indices = client.load_rank_indices(None);
+            assert_eq!(indices.len(), count as usize);
+            for (rank, index) in indices {
+                let pin = usize::try_from(rank).unwrap();
+                assert_eq!(client.load_rank_indices(Some(pin)), [(rank, index)]);
+                let (_, received_at) = client.engine_load_observation(index).unwrap();
+                assert_eq!(by_rank.loads[pin].sampled_at, Some(received_at));
+            }
+            let sample = client.rank_load_sample_by_rank(0).expect("reported rank 0");
+            assert_eq!(
+                (
+                    sample.snapshot.dp_rank,
+                    sample.snapshot.num_running_reqs,
+                    Some(sample.received_at)
+                ),
+                (0, running_of(count - 1), by_rank.loads[0].sampled_at)
+            );
+            assert!(client.rank_load_sample_by_rank(count).is_none());
             compared_by_both_reads.push((count, compared()));
 
-            // One rank alone: the last engine of the list is found behind
-            // every other, and an index no engine holds behind all of them.
             let last = *listed.last().unwrap();
             assert_eq!(
                 client.rank_load(last).map(|load| load.num_running_reqs),
@@ -4018,7 +3864,6 @@ mod tests {
             engine.send_output(vec![bytes]).await.unwrap();
         }
 
-        // Rank 0 alone: both getters advertise dp_rank_count == 4 so lists_every_rank() is false.
         send_idle(&mut engines[0], 0).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while client.engine_load(0).is_none() {
@@ -4038,7 +3883,6 @@ mod tests {
             );
         }
 
-        // Remaining ranks arrive: both getters report complete.
         for (i, engine) in (1..count).zip(&mut engines[1..]) {
             send_idle(engine, i).await;
         }
@@ -4053,10 +3897,6 @@ mod tests {
         assert!(client.get_loads_by_rank().lists_every_rank());
     }
 
-    /// The handshake's role string, typed once: no role, `null` and an empty
-    /// string read as a whole-request engine; the wire's three names read as
-    /// their roles, exactly; anything else, another spelling or `regular`
-    /// included, matches no registration (as the string compare before it).
     #[test]
     fn the_declared_role_is_read_as_a_worker_type() {
         let declaring = |role: Option<&str>| EngineCoreReadyResponse {
@@ -4091,15 +3931,6 @@ mod tests {
         }
     }
 
-    /// A worker registered for a disaggregated role connects only to engines
-    /// that declared that role: a prefill rank among a decode worker's, or a
-    /// whole-request engine behind a prefill worker, fails the check with both
-    /// roles named. An engine that declares no request types predates the
-    /// declaration and is taken as registered, except for an encode worker,
-    /// which needs the encode request listed and is refused by such an engine.
-    /// A prefill or encode worker also needs the engine's bootstrap address:
-    /// an engine that declares the role without it, or nothing at all, is
-    /// refused with the missing rendezvous named; a decode worker needs none.
     #[tokio::test]
     async fn a_worker_connects_only_to_engines_of_its_registered_role() {
         let declaring = |role: Option<&str>| EngineCoreReadyResponse {
@@ -4149,8 +3980,6 @@ mod tests {
         let error = whole.check_declared_role(WorkerType::Prefill).unwrap_err();
         assert!(error.contains("none (whole requests)"), "{error}");
 
-        // A role this lane does not know matches no registration and is
-        // named as the engine sent it.
         let unknown =
             tokenspeed_ranks(&dir.path().join("k"), vec![declaring(Some("verifier"))]).await;
         let error = unknown
@@ -4163,10 +3992,6 @@ mod tests {
         );
         assert!(unknown.check_declared_role(WorkerType::Prefill).is_err());
 
-        // A prefill worker's requests name the engine's rendezvous: an engine
-        // that declares the role without a bootstrap address, or declares
-        // nothing, is refused with the missing address named; a decode worker
-        // needs none, so an engine that declares nothing serves it.
         let unplaced =
             tokenspeed_ranks(&dir.path().join("u"), vec![declaring(Some("prefill"))]).await;
         let error = unplaced
@@ -4183,11 +4008,6 @@ mod tests {
             .check_declared_role(WorkerType::Decode)
             .expect("an engine that declares nothing serves a decode worker");
 
-        // An encode worker needs the wire's encode request: an engine that
-        // lists none fails the connection whether it declares nothing (one
-        // before the request) or a scheduler's request types, as the servicer
-        // refuses the same engine at its link; one that lists it connects
-        // when it also declares its bootstrap address.
         let error = silent.check_declared_role(WorkerType::Encode).unwrap_err();
         assert!(
             error.contains("lists no encode request") && error.contains("--servicer-impl python"),
@@ -4221,11 +4041,6 @@ mod tests {
             .expect("an encode worker that lists the encode request and declares its address");
     }
 
-    /// What the ranks declared at their handshakes is read when the
-    /// connection is made and kept for its requests: a connection of an
-    /// encode worker alone refuses a generate request in the gRPC servicer's
-    /// words, and two ranks that dialled in against their own numbering are
-    /// reached by that numbering.
     #[tokio::test]
     async fn a_connection_keeps_what_its_ranks_declared() {
         let dir = tempfile::tempdir().unwrap();
@@ -4263,10 +4078,6 @@ mod tests {
         );
     }
 
-    /// An RL operation rides the TokenSpeed control wire as a control call
-    /// named after its route, with the route's JSON body as its one argument
-    /// (a map, integers kept integers), answered on every rank under the call
-    /// id; a call without a body carries no argument.
     #[tokio::test]
     async fn an_rl_operation_rides_the_control_wire_with_its_routes_body() {
         use engine_zmq_client::{
@@ -4354,9 +4165,6 @@ mod tests {
         }
     }
 
-    /// An RL operation on a TokenSpeed connection whose ranks declared no
-    /// control reply is refused by name before anything is sent: the wire
-    /// carries generate and abort only.
     #[tokio::test]
     async fn an_rl_operation_on_a_wire_without_control_calls_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -4380,9 +4188,6 @@ mod tests {
         assert_eq!(client.cache_trace_epochs(), vec!["capture-0", "capture-1"]);
     }
 
-    /// A streamed vLLM request over a tokenized prompt, with `constraint` as
-    /// its grammar when given and `led` saying the gateway led the grammar for
-    /// a first-token start.
     fn vllm_request(
         id: &str,
         constraint: Option<vllm::sampling_params::Constraint>,
@@ -4407,7 +4212,6 @@ mod tests {
         }
     }
 
-    /// The next add-request a mock rank receives.
     async fn next_add(engine: &mut MockEngine) -> EngineCoreRequest {
         let EngineInbound::Add(request) = engine.recv().await.expect("inbound") else {
             panic!("expected an add-request");
@@ -4415,10 +4219,6 @@ mod tests {
         *request
     }
 
-    /// A grammar the gateway led for a first-token start reaches the engine
-    /// with the gate behind its reasoning parser taken as passed
-    /// (`reasoning_ended = true`); a grammar the gateway did not shape, and a
-    /// request without one, carry nothing, and the engine starts where it does.
     #[tokio::test]
     async fn a_grammar_led_for_the_first_token_reaches_the_engine_with_its_gate_passed() {
         let dir = tempfile::tempdir().unwrap();
@@ -4451,9 +4251,6 @@ mod tests {
         );
     }
 
-    /// Once the vocabulary is known, an out-of-vocab id is refused as
-    /// INVALID_ARGUMENT before any frame reaches the engine (where it would
-    /// fault the GPU); unset, the request goes through as before.
     #[tokio::test]
     async fn out_of_vocab_ids_never_reach_the_engine() {
         let dir = tempfile::tempdir().unwrap();
@@ -4487,7 +4284,6 @@ mod tests {
             "a refused request reached the engine: {quiet:?}"
         );
 
-        // The size is set once: a later zero (an unknown size) cannot clear it.
         client.set_vocab_size(0, None);
         assert!(client.generate_vllm_streams(request()).await.is_err());
 
@@ -4504,20 +4300,11 @@ mod tests {
         ));
     }
 
-    /// The vocabulary bound reads the positions the engine's features fill: a
-    /// placeholder id past the model's vocabulary but within the tokenizer's
-    /// reaches the engine where an image is attached, the same id at a text
-    /// position is refused before it does, and so is one under a tensor-less
-    /// identity batch, which attaches nothing. An image position still has a
-    /// bound, the tokenizer's, and `prompt_logprobs`, which scores every
-    /// prompt id against the model's logits, refuses the placeholder.
     #[tokio::test]
     async fn an_out_of_vocab_placeholder_id_passes_only_where_the_image_is() {
         let dir = tempfile::tempdir().unwrap();
         let (client, mut engines) = connected_ranks(dir.path(), 1).await;
-        // The model's 1000 rows; the tokenizer's placeholder token is 1000.
         client.set_vocab_size(1000, Some(1000));
-        // One image, its token 1000 at 1..3, its pixels inline.
         let image = || vllm::MultimodalInputs {
             pixel_values: Some(vllm::TensorData {
                 shape: vec![1, 4],
@@ -4614,12 +4401,6 @@ mod tests {
         assert!(add.mm_features.is_some(), "the image rides along");
     }
 
-    /// EOS ids past the vocabulary never reach the engine: not the primary
-    /// (`_eos_token_id`), not the extras folded into `stop_token_ids`, and not
-    /// `_all_stop_token_ids`, which carries them even under `ignore_eos` and
-    /// which the engine's `min_tokens` mask indexes the logits with. That
-    /// holds for a connect-time set and for one adopted from the tokenizer;
-    /// in-range ids keep their places.
     #[tokio::test]
     async fn eos_ids_past_the_vocabulary_never_reach_the_engine() {
         // Each request its own id: a dropped stream's abort is asynchronous.
@@ -4647,7 +4428,6 @@ mod tests {
             req: vllm::GenerateRequest,
         ) -> EngineCoreSamplingParams {
             let _streams = client.generate_vllm_streams(req).await.expect("accepted");
-            // Skip the abort a previous request's dropped streams sent.
             loop {
                 if let EngineInbound::Add(add) = engine.recv().await.expect("inbound") {
                     return add.sampling_params.expect("sampling params");
@@ -4655,7 +4435,6 @@ mod tests {
             }
         }
 
-        // Connect-time set: primary 1500 and extra 1600 lie past the vocabulary.
         let dir = tempfile::tempdir().unwrap();
         let (client, mut engines) =
             connected_ranks_with_eos(dir.path(), 1, EosTokenIds::new(Some(1500), vec![7, 1600]))
@@ -4670,7 +4449,6 @@ mod tests {
         assert_eq!(sp.stop_token_ids, vec![9]);
         assert_eq!(sp.all_stop_token_ids, [7, 9].into_iter().collect());
 
-        // An in-range primary stays; only the out-of-range extra goes.
         let dir = tempfile::tempdir().unwrap();
         let (client, mut engines) =
             connected_ranks_with_eos(dir.path(), 1, EosTokenIds::new(Some(2), vec![1500, 7])).await;
@@ -4680,8 +4458,6 @@ mod tests {
         assert_eq!(sp.stop_token_ids, vec![9, 7]);
         assert_eq!(sp.all_stop_token_ids, [2, 7, 9].into_iter().collect());
 
-        // Adopted from the tokenizer: MockTokenizer's EOS is 999, past a
-        // vocabulary of 500.
         let dir = tempfile::tempdir().unwrap();
         let (client, mut engines) = connected_ranks(dir.path(), 1).await;
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -4694,7 +4470,6 @@ mod tests {
             assert_eq!(sp.all_stop_token_ids, [9].into_iter().collect());
         }
 
-        // An unknown vocabulary leaves the set as configured.
         let dir = tempfile::tempdir().unwrap();
         let (client, mut engines) =
             connected_ranks_with_eos(dir.path(), 1, EosTokenIds::new(Some(1500), vec![1600])).await;
@@ -4703,20 +4478,6 @@ mod tests {
         assert_eq!(sp.all_stop_token_ids, [9, 1500, 1600].into_iter().collect());
     }
 
-    /// A request shaped like the gateway's language-model-only PD decode
-    /// leg (the prefill side's expanded prompt, image-token run past the
-    /// model's vocabulary included, the per-image hashes, `do_remote_prefill`)
-    /// reaches a NIXL consumer engine, held to the tokenizer's
-    /// bound; the same prompt without the handoff, with an id past the
-    /// tokenizer's too, ending in an id past the model's vocabulary (that
-    /// token is computed locally), with such an id in a longer local tail
-    /// (an MTP drafter's prefill lookahead), or with an out-of-vocab
-    /// `logit_bias` key, does not.
-    /// On an engine that would not pull on the claim (no connector, a
-    /// producer, an unprojected wrapper) or whose local tail is unknown the
-    /// claim changes nothing, nor does the legacy host/port pair on a
-    /// consumer: the engine would compute the prompt itself, so these are
-    /// refused.
     #[tokio::test]
     async fn a_pd_decode_leg_is_held_to_the_tokenizers_bound() {
         let request = |input_ids: Vec<u32>,
@@ -4762,8 +4523,6 @@ mod tests {
                 request(leg(), DECODE, Some(999_999_999)),
                 "[999999999] in logit_bias",
             ),
-            // The last prompt token is computed locally even on a full KV
-            // hit, so it keeps the model's bound.
             (
                 request(vec![5, 1000, 1000], DECODE, None),
                 "Token id 1000 is out of vocabulary",
@@ -4790,9 +4549,6 @@ mod tests {
         };
         assert_eq!(add.prompt_token_ids, Some(vec![5, 1000, 1000, 6]));
 
-        // On the same consumer, the legacy host/port pair alone: the
-        // connector pulls only on `do_remote_prefill`, so the engine would
-        // compute this prompt itself.
         let mut legacy = request(leg(), None, None);
         legacy.kv_transfer_params = Some(vllm::KvTransferParams {
             remote_host: "10.0.0.1".to_string(),
@@ -4803,10 +4559,6 @@ mod tests {
         };
         assert_eq!(status.message(), "Token id 1000 is out of vocabulary");
 
-        // The forged claim on engines that would not pull on it (no KV
-        // connector, a producer, an unprojected wrapper) or whose local tail
-        // is unknown, and the real claim on a consumer that computes the
-        // last three prompt tokens itself (an MTP drafter's lookahead).
         for config in [
             None,
             Some(("NixlConnector", "kv_producer", 1)),
@@ -4836,8 +4588,6 @@ mod tests {
         }
     }
 
-    /// Answer each rank's next utility call with its entry in `answers`,
-    /// returning the calls received.
     async fn answer_reset(
         engines: &mut [MockEngine],
         answers: &[Result<bool, &str>],
@@ -4857,8 +4607,6 @@ mod tests {
         calls
     }
 
-    /// FlushCache's engine half: `reset_prefix_cache(False, False)` goes to
-    /// every rank and succeeds only when every rank reset.
     #[tokio::test]
     async fn reset_prefix_cache_needs_every_rank_to_agree() {
         let dir = tempfile::tempdir().unwrap();
@@ -4883,8 +4631,183 @@ mod tests {
         assert!(result.unwrap());
     }
 
-    /// The wait expiring is the caller's deadline; an engine failure is the
-    /// engine's, with its message.
+    #[tokio::test]
+    async fn reset_prefix_cache_with_hook_reports_each_rank_as_it_confirms() {
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let (result, ()) = tokio::join!(
+            client.reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
+                tx.send(rank).unwrap();
+            }),
+            async {
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 0");
+                };
+                let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 1");
+                };
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("rank 1 hook fires before rank 0 replies"),
+                    Some(1)
+                );
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(result.unwrap());
+        assert_eq!(rx.try_recv().ok(), Some(0));
+        assert!(rx.try_recv().is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 3).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let (result, ()) = tokio::join!(
+            client.reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
+                tx.send(rank).unwrap();
+            }),
+            async {
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 0");
+                };
+                let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 1");
+                };
+                let EngineInbound::Utility(call2) = engines[2].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 2");
+                };
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(false)))
+                    .await
+                    .unwrap();
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("rank 0 hook fires after refusal and before rank 2 replies"),
+                    Some(0)
+                );
+                engines[2]
+                    .send_utility_reply(2, call2.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(!result.unwrap());
+        assert_eq!(rx.try_recv().ok(), Some(2));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reset_prefix_cache_with_hook_logs_all_rank_errors_while_draining() {
+        use tokio::sync::mpsc;
+        use tracing::{
+            field::{Field, Visit},
+            instrument::WithSubscriber,
+            span, Event, Metadata, Subscriber,
+        };
+
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        struct Capture {
+            tx: mpsc::UnboundedSender<String>,
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == "engine_zmq_adapter::client"
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                let _ = self.tx.send(fields.0);
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 3).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+        // Keep a second live dispatcher so tracing-core cannot cache the warn!
+        // callsite as disabled on another parallel test thread.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+
+        let (result, ()) = tokio::join!(
+            client
+                .reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
+                    tx.send(rank).unwrap();
+                })
+                .with_subscriber(Capture { tx: log_tx }),
+            async {
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 0");
+                };
+                let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 1");
+                };
+                let EngineInbound::Utility(call2) = engines[2].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 2");
+                };
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Err("rank 0 boom".to_string()))
+                    .await
+                    .unwrap();
+                let first_log = log_rx.recv().await.expect("rank 0 warning logged");
+                assert!(
+                    first_log.contains("rank=0")
+                        && first_log.contains("grpc_code=Internal")
+                        && first_log.contains("rank 0 boom"),
+                    "expected rank 0 warning first: {first_log}"
+                );
+                engines[2]
+                    .send_utility_reply(2, call2.call_id, Err("rank 2 boom".to_string()))
+                    .await
+                    .unwrap();
+                let second_log = log_rx.recv().await.expect("rank 2 warning logged");
+                assert!(
+                    second_log.contains("rank=2")
+                        && second_log.contains("grpc_code=Internal")
+                        && second_log.contains("rank 2 boom"),
+                    "expected rank 2 warning second: {second_log}"
+                );
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+            }
+        );
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().contains("rank 0 boom"));
+        assert_eq!(rx.try_recv().ok(), Some(1));
+    }
+
     #[tokio::test]
     async fn reset_prefix_cache_maps_timeouts_and_failures_to_statuses() {
         let dir = tempfile::tempdir().unwrap();
@@ -4894,7 +4817,6 @@ mod tests {
             .await
             .expect_err("no answer");
         assert_eq!(status.code(), Code::DeadlineExceeded);
-        // The unanswered call did reach the engine; drain it.
         assert!(matches!(
             engines[0].recv().await.unwrap(),
             EngineInbound::Utility(_)
@@ -4912,7 +4834,83 @@ mod tests {
         assert!(status.message().contains("boom"), "{status:?}");
     }
 
-    /// TokenSpeed has no prefix-cache reset on the ZMQ wire.
+    #[tokio::test]
+    async fn reset_prefix_cache_with_hook_bounds_queued_admission_and_drain_by_shared_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let ZmqBackend::Vllm(ref inner) = client.backend else {
+            panic!("expected vLLM backend");
+        };
+        let stall = vec![OpaqueValue::Binary(vec![0u8; 32 << 20])];
+        let rank1_id = inner.engines()[1].engine_id.clone();
+        let stalls = futures::future::join_all((0..3).map(|_| {
+            inner.call_utility(&rank1_id, "stall", stall.clone(), Duration::from_secs(5))
+        }));
+        tokio::pin!(stalls);
+        tokio::select! {
+            biased;
+            _ = &mut stalls => panic!("stall calls returned while rank 1 was unread"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+
+        let budget = Duration::from_millis(1000);
+        let queue_delay = Duration::from_millis(300);
+        let ((result, reset_elapsed), ()) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let res = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    client.reset_prefix_cache_with_hook(budget, |_| {}),
+                )
+                .await;
+                (res, started.elapsed())
+            },
+            async {
+                tokio::select! {
+                    biased;
+                    _ = &mut stalls => panic!("stall calls returned before rank 1 drained"),
+                    () = tokio::time::sleep(queue_delay) => {}
+                }
+                for _ in 0..3 {
+                    let EngineInbound::Utility(call) = engines[1].recv().await.unwrap() else {
+                        panic!("expected queued stall call on rank 1");
+                    };
+                    assert_eq!(call.method, "stall");
+                }
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected reset call on rank 0");
+                };
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Err("rank 0 boom".to_string()))
+                    .await
+                    .unwrap();
+                let EngineInbound::Utility(_) = engines[1].recv().await.unwrap() else {
+                    panic!("expected reset call on rank 1");
+                };
+            }
+        );
+        let status = result
+            .expect("reset should finish within the shared deadline")
+            .expect_err("rank 0 failure should surface");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().contains("rank 0 boom"), "{status:?}");
+        assert!(
+            reset_elapsed >= budget && reset_elapsed < Duration::from_millis(1200),
+            "reset should drain until the shared deadline ({budget:?}..1200ms): {reset_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_prefix_cache_accepts_unbounded_duration_max_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let (result, _) = tokio::join!(
+            client.reset_prefix_cache(Duration::MAX),
+            answer_reset(&mut engines, &[Ok(true), Ok(true)])
+        );
+        assert!(result.unwrap());
+    }
+
     #[tokio::test]
     async fn reset_prefix_cache_is_unimplemented_for_tokenspeed() {
         let (client, _engine, _dir) = connected_pair(RuntimeType::TokenSpeed).await;
@@ -4923,8 +4921,6 @@ mod tests {
         assert_eq!(status.code(), Code::Unimplemented);
     }
 
-    /// Answer each rank's next utility call with its entry in `answers` (the
-    /// engine's `profile` returns nothing), returning the calls received.
     async fn answer_profile(
         engines: &mut [MockEngine],
         answers: &[Result<(), &str>],
@@ -4944,9 +4940,6 @@ mod tests {
         calls
     }
 
-    /// StartProfile's and StopProfile's engine half: `profile(is_start)` goes
-    /// to every rank, with the start's and the stop's flag; one rank's failure
-    /// fails the whole call, in the engine's words.
     #[tokio::test]
     async fn profile_vllm_reaches_every_rank() {
         let dir = tempfile::tempdir().unwrap();
@@ -4976,8 +4969,6 @@ mod tests {
         assert_eq!(calls.len(), 2);
     }
 
-    /// The wait expiring is the caller's deadline; an engine failure is the
-    /// engine's, with its message.
     #[tokio::test]
     async fn profile_vllm_maps_timeouts_and_failures_to_statuses() {
         let dir = tempfile::tempdir().unwrap();
@@ -4987,7 +4978,6 @@ mod tests {
             .await
             .expect_err("no answer");
         assert_eq!(status.code(), Code::DeadlineExceeded);
-        // The unanswered call did reach the engine; drain it.
         assert!(matches!(
             engines[0].recv().await.unwrap(),
             EngineInbound::Utility(_)
@@ -5002,7 +4992,6 @@ mod tests {
         assert!(status.message().contains("boom"), "{status:?}");
     }
 
-    /// TokenSpeed has no profiler call on the ZMQ wire.
     #[tokio::test]
     async fn profile_vllm_is_unimplemented_for_tokenspeed() {
         let (client, _engine, _dir) = connected_pair(RuntimeType::TokenSpeed).await;
@@ -5013,10 +5002,6 @@ mod tests {
         assert_eq!(status.code(), Code::Unimplemented);
     }
 
-    /// The three refusal families carry their status code and their words:
-    /// a call before any engine is connected is UNAVAILABLE; an operation
-    /// another backend serves is UNIMPLEMENTED and names the backends that
-    /// serve it, for every operation string this file passes.
     #[test]
     fn refusals_carry_their_code_and_their_words() {
         let status = no_engine();
@@ -5043,11 +5028,6 @@ mod tests {
         }
     }
 
-    /// A request on another engine's wire is refused through the methods
-    /// that carry it, naming the connected backend and the wire the request
-    /// came on, whichever of the four engines is connected: a vLLM generate
-    /// request, whole and per-choice, on each of the other three backends;
-    /// a TokenSpeed generate or encode request on each of its other three.
     #[tokio::test]
     async fn a_wrong_wire_refusal_names_the_connected_backend() {
         let wires = [
@@ -5107,6 +5087,87 @@ mod tests {
                     format!("{name} ZMQ backend cannot serve a {wire} {request} request")
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn drained_vllm_rank_forwards_zero_active_token_usage() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{
+                    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
+                    RequestBatchOutputs,
+                },
+                stats::SchedulerStats,
+            },
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let request = vllm::GenerateRequest {
+            request_id: "idle-kv-req".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            ..Default::default()
+        };
+        let mut stream = client
+            .generate_vllm(request)
+            .await
+            .expect("submit vllm request");
+        engine.recv_request().await.expect("engine receives add");
+
+        let done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "idle-kv-req".into(),
+                new_token_ids: vec![4],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.42,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&done).unwrap())])
+            .await
+            .expect("engine sends terminal batch");
+        while let Some(item) = stream.next().await {
+            item.expect("stream chunk");
+        }
+
+        let loads = client.get_loads();
+        assert_eq!(loads.loads.len(), 1);
+        client.meta.engines_compared.store(0, Ordering::Relaxed);
+        let sample = client
+            .rank_load_sample_by_rank(0)
+            .expect("rank 0 load sample");
+        assert_eq!(client.meta.engines_compared.load(Ordering::Relaxed), 1);
+        assert_eq!(sample.age, Duration::ZERO);
+        assert_eq!(sample.waiting_uncached_tokens, None);
+        for snapshot in [
+            &loads.loads[0],
+            &sample.snapshot,
+            &client.rank_load(0).expect("rank 0 load"),
+        ] {
+            assert_eq!(
+                (snapshot.num_running_reqs, snapshot.num_waiting_reqs),
+                (0, 0)
+            );
+            assert!((snapshot.token_usage - 0.42).abs() < 1e-9);
+            assert_eq!(
+                snapshot.active_token_usage,
+                Some(0.0),
+                "drained rank should forward zero active KV usage"
+            );
         }
     }
 }

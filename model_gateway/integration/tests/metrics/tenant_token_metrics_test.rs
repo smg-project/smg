@@ -1,9 +1,3 @@
-//! Full-stack integration tests for opt-in HTTP per-tenant token metrics.
-//!
-//! Drives requests through the real `auth_middleware -> tenant_resolution ->
-//! http::Router -> /metrics` pipeline using `AppTestContext` and `MockWorker`,
-//! reading series from the binary's shared Prometheus recorder.
-
 #![expect(
     clippy::unwrap_used,
     reason = "test failures should panic with clear assertion context"
@@ -91,7 +85,6 @@ async fn full_stack_auth_to_metrics_records_only_named_tenant_keys_when_enabled(
     let ctx = AppTestContext::new_with_config(config, vec![TestWorkerConfig::healthy(0)]).await;
     let app = ctx.create_app();
 
-    // Unauthenticated request must be rejected by auth_middleware.
     let (status, _) = send_json(
         &app,
         "/v1/chat/completions",
@@ -105,7 +98,6 @@ async fn full_stack_auth_to_metrics_records_only_named_tenant_keys_when_enabled(
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Shared --api-key caller succeeds but must not emit tenant token series.
     let (status, _) = send_json(
         &app,
         "/v1/chat/completions",
@@ -135,7 +127,6 @@ async fn full_stack_auth_to_metrics_records_only_named_tenant_keys_when_enabled(
         assert_eq!(status, StatusCode::OK);
     }
 
-    // Named tenant key: buffered + streamed /v1/messages (both reported: 10 input + 5 output each).
     for stream in [false, true] {
         let (status, _) = send_json(
             &app,
@@ -152,7 +143,6 @@ async fn full_stack_auth_to_metrics_records_only_named_tenant_keys_when_enabled(
         assert_eq!(status, StatusCode::OK);
     }
 
-    // Named tenant key: buffered /v1/responses (reported: 10 input + 5 output).
     let (status, _) = send_json(
         &app,
         "/v1/responses",

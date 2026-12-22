@@ -2,9 +2,6 @@
 // Apache-2.0 reference `vllm-engine-core-client` (vllm-project/vllm,
 // rust/src/engine-core-client/src/error.rs). See crate root for provenance.
 
-//! The crate's `Error` variants (encode, decode, transport, a dead engine, the handshake's
-//! deadlines) and its `Result` alias.
-
 use std::{sync::Arc, time::Duration};
 
 use thiserror::Error;
@@ -48,9 +45,8 @@ pub enum Error {
     InputRegistrationTimeout { timeout: Duration },
     #[error("unexpected startup handshake message: {message}")]
     UnexpectedHandshakeMessage { message: String },
-    /// The field order the engine declared for a positional struct at its
-    /// handshake differs from the prefix this client encodes for it: no
-    /// request goes out to be refused one by one.
+    /// The engine's handshake-declared field order for a positional struct differs from the prefix
+    /// this client encodes for it.
     #[error("wire layout mismatch: {message}")]
     WireLayoutMismatch { message: String },
     #[error("unsupported field `{field}` in {context}")]
@@ -62,6 +58,10 @@ pub enum Error {
     InvalidStructuredOutputsParams { message: String },
     #[error("request `{request_id}` is already in flight")]
     DuplicateRequestId { request_id: String },
+    #[error("request `{request_id}` is awaiting cancellation on this engine")]
+    CancellationPending { request_id: String },
+    #[error("engine cancellation tracking capacity exhausted, retry after pending aborts drain")]
+    CancellationCapacity,
     #[error("data parallel rank {rank} is out of range for {num_engines} engine(s)")]
     InvalidDataParallelRank { rank: u32, num_engines: u32 },
     #[error("request output stream for `{request_id}` closed unexpectedly")]
@@ -80,7 +80,6 @@ pub enum Error {
         limit_frames: usize,
         limit_bytes: usize,
     },
-    /// Queued and actively sending payloads would exceed the client's byte budget.
     #[error(
         "engine input retains {retained_bytes} bytes; request of {request_bytes} bytes exceeds the {limit_bytes} byte budget"
     )]
@@ -96,7 +95,6 @@ pub enum Error {
     #[error("utility call `{method}` is not available on this engine protocol")]
     UtilityUnsupported { method: String },
 
-    /// Allows cloning the same error across multiple request streams.
     #[error(transparent)]
     Shared(Arc<Self>),
 }

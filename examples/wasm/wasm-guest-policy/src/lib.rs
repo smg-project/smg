@@ -1,13 +1,5 @@
-//! An example policy plugin for Grand Central: a filter, a scorer and
-//! a picker in one WebAssembly component of the `smg:policy` record world.
-//!
-//! The policy: among the healthy workers that have capacity, prefer the one
-//! with the fewest requests in flight, with a bonus for the worker that
-//! already holds the request's session.
-//!
-//! The host builds one `decision` per request, calls the stages the profile
-//! binds and drops it. Nothing here outlives a decision but the configuration
-//! `init` read: a plugin that keeps state across decisions is another example.
+//! An example policy plugin for Grand Central: a filter, a scorer and a picker in one WebAssembly
+//! component of the `smg:policy` record world.
 
 wit_bindgen::generate!({
     path: "../../../crates/grand_central/contracts/smg-policy.wit",
@@ -21,12 +13,8 @@ use exports::smg::policy::plugin::{
 };
 use smg::policy::{host, types::Health};
 
-/// The session bonus, in thousandths of a score. `init` sets it from the
-/// plugin's configuration; the default is a fifth of the score range.
 static SESSION_BONUS_MILLIS: AtomicU32 = AtomicU32::new(200);
 
-/// The position, in the metrics the spec declares for this plugin, of the
-/// counter of completed dispatches.
 const COMPLETED: u32 = 0;
 
 /// The host's log levels: 0 error, 1 warn, 2 info, 3 debug, 4 trace.
@@ -37,8 +25,6 @@ struct Plugin;
 impl Guest for Plugin {
     type Decision = Decision;
 
-    /// Once per instance, with the plugin's configuration bytes: here one
-    /// byte, the session bonus in percent. An error fails the apply.
     fn init(config: Vec<u8>) -> Result<(), String> {
         match config.as_slice() {
             [] => {}
@@ -61,8 +47,6 @@ impl Guest for Plugin {
         Ok(())
     }
 
-    /// The lifecycle of the decisions the engine issued, outside any
-    /// decision: this plugin counts the dispatches that completed.
     fn observe(event: LifecycleEvent) {
         if let LifecycleEvent::Completed(_) = event {
             host::counter(COMPLETED, 1);
@@ -70,8 +54,6 @@ impl Guest for Plugin {
     }
 }
 
-/// What one decision keeps of its candidates between the stage calls: a row
-/// per candidate, at the candidate's position.
 struct Decision {
     rows: Vec<Row>,
 }
@@ -82,23 +64,11 @@ struct Row {
     session_hit: bool,
 }
 
-/// The three stages. A stage that cannot judge a request answers
-/// `Err(Decline::NotApplicable)` and the profile's fallback stage runs in its
-/// place. With none bound, the stage and the plugin's failure mode decide: a
-/// declined `filter` keeps every candidate under `open` and sheds the request
-/// under `closed`; a declined `pick` ranks by the combined scores under `open`
-/// and sheds under `closed`; a declined `score` is a flat score under either
-/// mode, since a score is a preference and has no veto. This policy judges
-/// every request, so its stages never decline.
 impl GuestDecision for Decision {
-    /// The view of one request: the request, the candidate rows and the
-    /// pool's facts. A stage answers in positions of `cands`.
     fn new(_req: Request, cands: Vec<Candidate>, _pool: Pool) -> Self {
         let rows = cands
             .iter()
             .map(|candidate| Row {
-                // Healthy and no other health flag (not draining, stalled,
-                // overloaded or behind an open breaker), with capacity left.
                 usable: candidate.health == Health::HEALTHY && candidate.has_capacity,
                 in_flight: candidate.in_flight,
                 session_hit: candidate.session_hit,
@@ -107,11 +77,6 @@ impl GuestDecision for Decision {
         Self { rows }
     }
 
-    /// The surviving positions, unique and in range. With no usable
-    /// candidate the list is empty: a filter that empties the pool sheds
-    /// the request, whatever the plugin's failure mode. (Bound as a soft
-    /// filter it steps aside instead, and the profile's other stages
-    /// decide.)
     fn filter(&self) -> Result<Vec<u32>, Decline> {
         let kept: Vec<u32> = self
             .rows
@@ -123,11 +88,6 @@ impl GuestDecision for Decision {
         Ok(kept)
     }
 
-    /// One finite score per candidate (a NaN is a trap), 0 to 1: idle
-    /// workers score high, the session's worker higher. The host clamps a
-    /// score to that range, which would level an idle worker with the
-    /// session's idle worker, so the sum is scaled back into it. The answer
-    /// carries no tie band: the host draws within its default one.
     fn score(&self) -> Result<ScoreAnswer, Decline> {
         let bonus = SESSION_BONUS_MILLIS.load(Ordering::Relaxed) as f32 / 1000.0;
         let scores = self
@@ -145,11 +105,8 @@ impl GuestDecision for Decision {
         })
     }
 
-    /// A position within the surviving set. The host passes the combined
-    /// scores back, and a row the filters removed carries a score below
-    /// zero, so the highest score is a surviving row's; a picker that
-    /// prefers anything else skips those rows itself. The lower position
-    /// wins a tie; `None` declines the pick.
+    /// The host passes the combined scores back, and a row the filters removed carries a score
+    /// below zero, so the highest score is a surviving row's.
     fn pick(&self, scores: Vec<f32>) -> Result<Option<u32>, Decline> {
         let mut best: Option<(u32, f32)> = None;
         for (position, score) in scores.iter().enumerate() {

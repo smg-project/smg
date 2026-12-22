@@ -1,10 +1,5 @@
-//! A new leader starts without its predecessor's tickets. An older ticket presented again
-//! can retain its number and sort ahead of new tickets in the same band.
-
 use super::*;
 
-/// As in lease IDs, the count wraps in the low half. The engine draws the base from the lower
-/// half of that range. Local counts start at one regardless of base and can exceed the low half.
 #[test]
 fn a_number_under_a_term_keeps_the_term_over_its_count() {
     let term = 3 << LeaseId::MINTED_UNDER;
@@ -36,7 +31,6 @@ fn a_number_under_a_term_keeps_the_term_over_its_count() {
     assert!(Tickets::under(&spec).file.lock().base <= COUNT >> 1);
 }
 
-/// Filing a waiting request under its old number leaves the new leader's counter unchanged.
 #[test]
 fn a_ticket_of_an_older_term_keeps_its_place_behind_a_new_leaders_start() {
     let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
@@ -95,7 +89,6 @@ fn an_older_terms_tickets_stand_by_band_then_by_number() {
     }
 }
 
-/// An unfiled older ticket can pass as a new arrival if it fits and no waiting ticket precedes it.
 #[test]
 fn an_older_terms_ticket_passes_no_ticket_ahead_of_its_number() {
     let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
@@ -109,7 +102,6 @@ fn an_older_terms_ticket_passes_no_ticket_ahead_of_its_number() {
     let waits = older | 4;
     let filed = tickets.admit(&under(-100, Some(waits)), spec.pool(), &spec, now);
     assert_eq!(held(filed), waits);
-    // Room for one opens, and no wake ran yet.
     spec.pool().free.set(1);
 
     let behind = tickets.admit(&under(-100, Some(older | 9)), spec.pool(), &spec, now);
@@ -118,7 +110,9 @@ fn an_older_terms_ticket_passes_no_ticket_ahead_of_its_number() {
     assert_eq!(
         first,
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: false,
         },
         "ahead of every ticket that waits"
     );
@@ -133,8 +127,6 @@ fn an_older_terms_ticket_passes_no_ticket_ahead_of_its_number() {
     assert_eq!(stands(&tickets, high), None);
 }
 
-/// A new arrival can keep only an older leader's number absent from the file.
-/// A local host assigns its own number when it must hold a request with a controller ticket.
 #[test]
 fn a_number_no_older_leader_minted_is_a_new_arrivals() {
     let term = 3 << LeaseId::MINTED_UNDER;
@@ -160,8 +152,6 @@ fn a_number_no_older_leader_minted_is_a_new_arrivals() {
     assert_eq!(taken, LeaseId::OWN | ARRIVED | 1);
 }
 
-/// Another gateway cannot claim a filed ticket. Filing an older number still requires room in
-/// the file and a host that holds requests.
 #[test]
 fn an_older_terms_ticket_is_one_more_ticket_of_the_file() {
     let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);

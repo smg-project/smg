@@ -1,14 +1,6 @@
-//! A rate limit by tenant that the controller's spec counts under
-//! `count-only` refuses no gRPC request. The gateway states each request's
-//! tenant with its ask, and the controller counts what that tenant's budget
-//! would refuse.
-
 use super::*;
 use crate::app_context::worker_follower_tests::limit_counted;
 
-/// The stock single spec under one limit of its one admission
-/// ([`placement::hold::limited_spec`]): `amount` requests a minute for each
-/// tenant, under `count-only`.
 fn counting_each_tenant_to(amount: u32) -> PolicySpec {
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let limits = serde_json::json!([
@@ -17,28 +9,10 @@ fn counting_each_tenant_to(amount: u32) -> PolicySpec {
     placement::hold::limited_spec(document, limits)
 }
 
-/// A limit by tenant its controller counts under `count-only` refuses no
-/// gRPC request. The controller's spec takes three requests a minute for
-/// each tenant, under `count-only` ([`counting_each_tenant_to`]). The case
-/// asks one tenant's requests until the controller's own answer has placed
-/// two more than that budget holds ([`asked_until_answered`]): the stage
-/// places every request and refuses none.
-///
-/// The controller's admin page tells what its limit counted
-/// ([`limit_counted`]): each of the tenant's requests that the controller
-/// decided once, under `passed` while the tenant's budget had room and
-/// under `would-refuse` behind it. The budget refills evenly, one request
-/// in twenty seconds, and the asks end inside twenty. So one at least of
-/// the five requests the controller's answer placed stands under
-/// `would-refuse`.
-///
-/// Another tenant's budget is its own. Its requests are asked behind those,
-/// until the controller's own answer has placed one: the page tells more
-/// under `passed` than before. It tells none under `refused`, and none
-/// under `no-tenant`: each ask stated its tenant.
 #[tokio::test]
 async fn a_limit_by_tenant_its_controller_counts_under_count_only_refuses_no_grpc_request() {
     const BUDGET: u32 = 3;
+    // Past the budget and the one refill (one in 20 s) that fits in `WITHIN`.
     const ANSWERED: u64 = 5;
     let served = served_under(counting_each_tenant_to(BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8443").await;

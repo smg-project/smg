@@ -1,13 +1,3 @@
-//! A pick's token charge record stays on the deciding thread until filing. Seeds can coincide
-//! across gateways or threads, so filing keys the record by lease ID. Dispatch leaves it there.
-//! Refused filing and `faulted` must clear the thread's record without refunding the charge.
-//! While the original record stands, a successful completion with counts settles the limits
-//! that charged the request. For pairs, including encode requests, only the decode's counts apply.
-//! Other final events consume the record without adjustment, even if they report counts.
-//! A retry naming a tried worker can rebuild the record without a new charge. The original
-//! charge is unknown, so settlement can only add usage above the stated size. With no tried
-//! worker the retry here follows a refusal, which left no charge to settle.
-
 use std::{cell::Cell, sync::mpsc, thread};
 
 use serde_json::{json, Value};
@@ -20,7 +10,8 @@ use crate::{
     },
     service::{
         controller::{
-            frame_decision::faulted,
+            decision_slots::tests::taken_under,
+            frame_decision::filing::faulted,
             lifecycle::{
                 tests::{a_completed, a_released, completed},
                 OwnFailed,
@@ -39,7 +30,6 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
 const SECOND: &str = "model-b";
 
-/// Refills one token per second.
 fn sixty() -> Value {
     json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }])
 }
@@ -53,12 +43,10 @@ fn bed_of(spec: &PolicySpec) -> Bed {
     (store, objects)
 }
 
-/// This rate-only admission has no queue.
 fn bed(limits: &Value) -> Bed {
     bed_of(&limiting(false, 1, 1.0, limits))
 }
 
-/// The row of the bed's worker `name`: written again where it stood.
 fn worker((store, objects): &Bed, name: &str) -> WorkerId {
     ready(store, objects, name, MODEL, Role::Single, WireModes::HTTP)
 }
@@ -67,32 +55,37 @@ fn asking(id: u8, size: u32) -> proto::DecideRequest {
     sized(frame_for(MODEL, id, u64::from(id)), size, 0)
 }
 
-/// Use one snapshot for decision and filing, as on the deciding thread.
-fn filed(
+fn filed(bed: &Bed, frame: proto::DecideRequest, gateway: GatewayId) -> (Decision, Option<Lease>) {
+    filed_under(bed, frame, gateway, 1)
+}
+
+fn filed_under(
     (store, objects): &Bed,
     frame: proto::DecideRequest,
     gateway: GatewayId,
+    term: u64,
 ) -> (Decision, Option<Lease>) {
     let request = Checked::new(frame).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, gateway, (now, now), None);
+    let taken = taken_under(&request, gateway, term, Instant::now());
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
     store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let lease = issue(store, world, &taken, 1, &decision, booked);
+        let lease = issue(store, world, objects, &taken, term, &decision, booked);
         (decision, lease.expect("the store files under its own term"))
     })
 }
 
 fn leased(bed: &Bed, frame: proto::DecideRequest, gateway: GatewayId) -> Lease {
-    let (decision, lease) = filed(bed, frame, gateway);
+    leased_under(bed, frame, gateway, 1)
+}
+
+fn leased_under(bed: &Bed, frame: proto::DecideRequest, gateway: GatewayId, term: u64) -> Lease {
+    let (decision, lease) = filed_under(bed, frame, gateway, term);
     lease.unwrap_or_else(|| panic!("no pick: {decision:?}"))
 }
 
-/// Tokens spent on the first `batch` limit in force. For an admission-wide limit all tenants
-/// read the same counter.
 fn spent_of(store: &MemoryStore, tenant: u64) -> f64 {
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();
@@ -101,7 +94,6 @@ fn spent_of(store: &MemoryStore, tenant: u64) -> f64 {
     })
 }
 
-/// Counts charge records held by the current engine.
 fn kept(store: &MemoryStore) -> usize {
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();
@@ -113,14 +105,12 @@ fn stands(store: &MemoryStore) -> (f64, usize) {
     (spent_of(store, 0), kept(store))
 }
 
-/// Allow up to five tokens of refill during the test.
 #[track_caller]
 fn about(spent: f64, tokens: f64) {
     let stands = (tokens - 5.0..=tokens).contains(&spent);
     assert!(stands, "{spent} tokens are spent, not about {tokens}");
 }
 
-/// `tokens_in` counts prompt tokens and `tokens_out` counts answer tokens.
 fn ending(lease: &Lease, class: Class, (tokens_in, tokens_out): (u32, u32)) -> proto::Completed {
     proto::Completed {
         class: class.into(),
@@ -221,7 +211,6 @@ fn an_end_that_is_not_good_and_a_release_keep_the_charge_and_take_the_word() {
     assert_eq!(given_up_sent.1, [1, 0], "and so does one behind a dispatch");
 }
 
-/// A successful output-only completion adds the answer tokens to the original prompt charge.
 #[test]
 fn an_end_that_states_no_count_corrects_nothing_and_its_output_alone_is_taken() {
     let ended = |tokens_in: u32, tokens_out: u32| {
@@ -271,7 +260,6 @@ fn a_retry_is_given_nothing_back_and_its_end_takes_beyond_its_size() {
     assert_eq!(words, [0, 0], "no word for a retry behind a refusal");
 }
 
-/// Negative priorities can wait. The load limit is one send per worker.
 fn holding(generation: u64) -> PolicySpec {
     let admission = json!({
         "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
@@ -293,22 +281,26 @@ fn held_frame(id: u8, size: u32, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// Queue entry charges once and retains no record. The controller tick wakes the queue.
-/// The turn rebuilds the record from the size stated at that turn without charging again.
-/// A successful completion with counts can refund excess only under the ticket's issuing spec.
-/// If the same queue and limit carry over to a new spec while the ticket waits, settlement
-/// can only add usage above the size stated at the turn.
-fn turned(pushed: bool, (tokens_in, tokens_out): (u32, u32)) -> ([f64; 3], [usize; 4]) {
+fn turned(
+    pushed: bool,
+    [charged, lead]: [u64; 2],
+    older: Option<u64>,
+    (tokens_in, tokens_out): (u32, u32),
+) -> ([f64; 3], [usize; 4]) {
     let bed = bed_of(&holding(1));
     let store = &bed.0;
+    store.set_term(charged);
     let hand = open(store, GATEWAY);
-    let fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let fitted = [1, 2].map(|id| leased_under(&bed, held_frame(id, 0, None), GATEWAY, charged));
     let ahead = kept(store);
-    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let waits = filed_under(&bed, held_frame(3, 40, older), GATEWAY, charged).0;
     let Decision::Queue(queue) = &waits else {
         panic!("the load limit is full: {waits:?}");
     };
-    let (charged, waiting) = stands(store);
+    if let Some(older) = older {
+        assert_eq!(queue.ticket, older, "an older leader's number is kept");
+    }
+    let (spent_queued, waiting) = stands(store);
     if pushed {
         let next = store.apply(served_spec(&holding(2)));
         next.expect("above the first spec");
@@ -317,19 +309,26 @@ fn turned(pushed: bool, (tokens_in, tokens_out): (u32, u32)) -> ([f64; 3], [usiz
         say_given_up(store, &hand, lease);
     }
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
-    let lease = leased(&bed, held_frame(3, 40, Some(queue.ticket)), GATEWAY);
+    // A replica serves a later term only after it takes the lead.
+    if lead > charged {
+        assert!(taken(store, lead, true), "the log follows no term yet");
+    } else {
+        store.set_term(lead);
+    }
+    let lease = leased_under(&bed, held_frame(3, 40, Some(queue.ticket)), GATEWAY, lead);
     let (at_turn, at_filing) = stands(store);
     say_ended(store, &hand, &good(&lease, tokens_in, tokens_out));
     let (spent, at_end) = stands(store);
     (
-        [charged, at_turn, spent],
+        [spent_queued, at_turn, spent],
         [ahead, waiting, at_filing, at_end],
     )
 }
 
 #[test]
 fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
-    let ([charged, at_turn, spent], [ahead, waiting, at_filing, at_end]) = turned(false, (10, 5));
+    let ([charged, at_turn, spent], [ahead, waiting, at_filing, at_end]) =
+        turned(false, [1, 1], None, (10, 5));
     about(charged, 40.0);
     about(at_turn, 40.0);
     about(spent, 15.0);
@@ -340,12 +339,121 @@ fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
         "the turn's word, which the end takes"
     );
 
-    let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, (10, 5));
+    let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, [1, 1], None, (10, 5));
     about(at_turn, 40.0);
     about(spent, 40.0);
-    let ([.., beyond], _) = turned(true, (40, 30));
+    let ([.., beyond], _) = turned(true, [1, 1], None, (40, 30));
     about(beyond, 70.0);
     assert_eq!([at_filing, at_end], [1, 0], "the word that takes alone");
+}
+
+#[test]
+fn a_tickets_turn_gives_back_only_under_the_term_that_charged_it() {
+    let older = Some((1 << 32) | 7);
+    for (terms, stated, counts, spent) in [
+        ([1, 1], None, (10, 5), 15.0),
+        ([1, 2], None, (10, 5), 40.0),
+        ([1, 3], None, (10, 5), 40.0),
+        ([1, 2], None, (40, 30), 70.0),
+        ([2, 2], older, (10, 5), 15.0),
+        ([2, 3], older, (10, 5), 40.0),
+    ] {
+        let ([charged, _, at_end], _) = turned(false, terms, stated, counts);
+        about(charged, 40.0);
+        about(at_end, spent);
+    }
+}
+
+fn decided_now(bed: &Bed, frame: proto::DecideRequest) -> Decision {
+    let (store, objects) = bed;
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let mut call = taken_at(&request, GATEWAY, (now, now), None);
+    call.term = store.term();
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let decided =
+        store.deciding(|world| decide(store, world, objects, &call, &mut frames, &loads, &own));
+    let (decision, _) = decided.expect("the engine decides");
+    let _unfiled = take_unfiled();
+    decision
+}
+
+fn row_value(page: &str, row: &str) -> u64 {
+    let line = page.lines().find(|line| line.starts_with(row));
+    line.and_then(|line| line.rsplit_once(' '))
+        .map_or(0, |(_, count)| count.parse().expect("a count"))
+}
+
+#[test]
+fn a_held_request_asked_again_after_a_take_of_the_lead_is_charged_no_second_time() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    let _fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let Decision::Queue(queue) = &waits else {
+        panic!("the load limit is full: {waits:?}");
+    };
+    about(spent_of(store, 0), 40.0);
+    let held = r#"smg_policy_admission_held{admission="batch"}"#;
+    let counted =
+        r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="held"}"#;
+    let page = series_of(store);
+    assert_eq!([row_value(&page, held), row_value(&page, counted)], [1, 1]);
+
+    assert!(taken(store, 3, true), "the log follows no term yet");
+    assert_eq!(
+        row_value(&series_of(store), held),
+        0,
+        "the take dropped its ticket"
+    );
+    let again = decided_now(&bed, held_frame(3, 40, Some(queue.ticket)));
+    assert!(
+        matches!(&again, Decision::Queue(held) if held.ticket == queue.ticket),
+        "held under its number, not shed by its own charge: {again:?}"
+    );
+    about(spent_of(store, 0), 40.0);
+    let page = series_of(store);
+    assert_eq!(
+        [row_value(&page, held), row_value(&page, counted)],
+        [1, 1],
+        "held again, counted held once:\n{page}"
+    );
+}
+
+#[test]
+fn a_held_request_that_fits_after_a_take_of_the_lead_is_counted_held_alone() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let Decision::Queue(queue) = &waits else {
+        panic!("the load limit is full: {waits:?}");
+    };
+    let result = |page: &str, result: &str| {
+        let row = format!(
+            r#"smg_policy_admission_requests_total{{admission="batch",band="-100",result="{result}"}}"#
+        );
+        row_value(page, &row)
+    };
+    let before = series_of(store);
+    assert!(taken(store, 3, true), "the log follows no term yet");
+    for lease in &fitted {
+        say_given_up(store, &hand, lease);
+    }
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+
+    let again = decided_now(&bed, held_frame(3, 40, Some(queue.ticket)));
+    assert!(matches!(again, Decision::Pick(_)), "it fits: {again:?}");
+    let after = series_of(store);
+    for kind in ["held", "passed"] {
+        assert_eq!(
+            result(&after, kind),
+            result(&before, kind),
+            "its first answer was counted, not this one:\n{after}"
+        );
+    }
 }
 
 #[test]
@@ -380,7 +488,6 @@ fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     );
 }
 
-/// With the same key, admission name and limit position, the counter survives but the record ends.
 #[test]
 fn a_lease_of_an_earlier_spec_keeps_its_charge() {
     let bed = bed(&sixty());
@@ -405,7 +512,6 @@ fn a_lease_of_an_earlier_spec_keeps_its_charge() {
     );
 }
 
-/// A gateway's `OWN` bit keeps a local completion from consuming a matching controller record.
 #[test]
 fn an_end_under_a_gateways_own_id_trues_nothing_at_its_controller() {
     let bed = bed(&sixty());
@@ -454,7 +560,10 @@ fn a_pick_that_is_filed_no_lease_keeps_no_word() {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let ahead = kept(store);
-        (ahead, issue(store, world, &taken, 9, &decision, booked))
+        (
+            ahead,
+            issue(store, world, objects, &taken, 9, &decision, booked),
+        )
     });
     assert!(
         matches!(refused, Err(LeaseRefused::TermAhead { .. })),
@@ -515,7 +624,7 @@ fn two_requests_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
             let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             between();
-            let filed = issue(store, world, &taken, 1, &decision, booked);
+            let filed = issue(store, world, objects, &taken, 1, &decision, booked);
             let filed = filed.expect("the store files under its own term");
             filed.expect("a pick")
         })
@@ -573,4 +682,39 @@ fn a_spec_that_states_no_limit_of_tokens_keeps_no_word() {
     assert_eq!([at_filing.0, at_dispatch, at_end.0], [0, 0, 0]);
     assert_eq!(at_filing.1, [1, 0], "one request, charged at its ask");
     assert_eq!(at_end.1, [1, 0], "the end moves no count");
+}
+
+#[test]
+fn a_controllers_completed_send_wakes_a_waiting_ticket_without_a_sweep() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    store.set_term(1);
+    let hand = open(store, GATEWAY);
+    // One unbooked priority-0 send fills one worker; one booked priority--100 send fills the other.
+    let unbooked = leased_under(&bed, asking(1, 0), GATEWAY, 1);
+    say_sent(store, &hand, &unbooked);
+    let booked = leased_under(&bed, held_frame(2, 0, None), GATEWAY, 1);
+    say_sent(store, &hand, &booked);
+    let waits = filed_under(&bed, held_frame(3, 0, None), GATEWAY, 1).0;
+    let Decision::Queue(queue) = waits else {
+        panic!("third request must be held while both workers are full: {waits:?}");
+    };
+    let turns = store.with_snapshot(|world| world.front().turned_of(GATEWAY));
+    // Completing the unbooked send must wake the waiting ticket without a sweep.
+    say_ended(store, &hand, &good(&unbooked, 0, 0));
+    assert_eq!(
+        turns.take(),
+        [queue.ticket],
+        "completing the unbooked send must turn the waiting ticket"
+    );
+    let turn = leased_under(&bed, held_frame(3, 0, Some(queue.ticket)), GATEWAY, 1);
+    say_sent(store, &hand, &turn);
+    say_ended(store, &hand, &good(&turn, 0, 0));
+    say_ended(store, &hand, &good(&booked, 0, 0));
+    // Subsequent sequential sends on the same controller must pass without a sweep.
+    for id in 4..=9 {
+        let lease = leased_under(&bed, held_frame(id, 0, None), GATEWAY, 1);
+        say_sent(store, &hand, &lease);
+        say_ended(store, &hand, &good(&lease, 0, 0));
+    }
 }

@@ -104,13 +104,6 @@ fn an_empty_pool_is_emptied_by_no_stage() {
     }
 }
 
-/// The prefills' classes are 7 and 8. Class 7's decode is over its
-/// thresholds, and class 9's healthy decode partners no prefill. The
-/// decode list is not wholly over its thresholds, so the request is not
-/// shed as saturated, under either word of the binding: it has no
-/// endpoint, and the shed names `partnered`, for the decode with room
-/// that pairs with nobody. With that decode over its thresholds too, a
-/// binding that sheds answers saturation.
 #[test]
 fn a_class_over_its_thresholds_beside_a_decode_apart_is_no_saturation() {
     let steering = strict_pair_engine();
@@ -138,9 +131,6 @@ fn a_class_over_its_thresholds_beside_a_decode_apart_is_no_saturation() {
 
 #[test]
 fn an_unroutable_prefills_partners_do_not_name_the_shed() {
-    // A routable prefill of class 1 with an unhealthy partner, a draining
-    // prefill of class 2 with an overloaded one: the routable prefill's
-    // partner names the shed, not the draining prefill's.
     let engine = Engine::new(
         vec![strict_profile()],
         vec![pair_binding()],
@@ -163,8 +153,6 @@ fn an_unroutable_prefills_partners_do_not_name_the_shed() {
         }
         other => panic!("a pool with one routable prefill answered {other:?}"),
     }
-    // Every prefill draining over a saturated decode fleet: the prefill
-    // side's own stage is named.
     prefills[0].health.draining = true;
     decodes[0].health.healthy = true;
     decodes[0].health.overloaded = true;
@@ -179,11 +167,6 @@ fn an_unroutable_prefills_partners_do_not_name_the_shed() {
 
 #[test]
 fn a_routable_prefills_partner_over_its_thresholds_beside_a_free_decode_is_no_saturation() {
-    // The mirror case: the draining prefill's partner is healthy, and
-    // the routable prefill's partner is over its thresholds. The decode
-    // list is not wholly over them: the request has no endpoint, and
-    // the shed names "partnered", for the healthy decode, which pairs
-    // with no prefill that stands.
     let engine = Engine::new(
         vec![strict_profile()],
         vec![pair_binding()],

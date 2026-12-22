@@ -1,0 +1,9 @@
+# Requests go to every healthy worker in turn.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default

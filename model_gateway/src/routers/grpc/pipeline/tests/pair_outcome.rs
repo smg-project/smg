@@ -22,28 +22,20 @@ use crate::routers::{
     },
 };
 
-/// A deadline no case of this file reaches.
 const NO_DEADLINE: Duration = Duration::from_secs(60);
-/// A wait no case of this file sits out.
 const NEVER: Duration = Duration::from_secs(3600);
-/// How far behind its partner's answer a side's late refusal lands.
 const LATE: Duration = Duration::from_millis(150);
 
-/// Both sides of a pair ended well.
 const BOTH_GOOD: [&str; 2] = [
     "completed Decode Ok 200 in 2 out 1",
     "completed Prefill Ok 200",
 ];
-/// A decode that was sent and dropped untold, and one that was never sent.
 const DECODE_DROPPED: &str = "completed Decode Cancelled";
 const DECODE_NEVER_SENT: &str = "released Decode Abandoned";
-/// A prefill that was sent and dropped untold.
 const PREFILL_DROPPED: &str = "completed Prefill Cancelled";
 
 type VllmFrames = Pin<Box<dyn Stream<Item = Result<vllm_proto::GenerateResponse, Status>> + Send>>;
 
-/// The stub's frame on the wire whose pairs go out one behind the other:
-/// the same tokens and counts.
 fn vllm_frame(frame: ts::GenerateResponse) -> vllm_proto::GenerateResponse {
     use ts::generate_response::Response as Own;
     use vllm_proto::generate_response::Response as Other;
@@ -71,9 +63,6 @@ fn unused<T>() -> Result<TonicResponse<T>, Status> {
     Err(Status::unimplemented("the pair stub generates and no more"))
 }
 
-/// The stub engine on the wire whose pairs go out one behind the other.
-/// Each call is answered as the stub answers its own wire's, frame for
-/// frame, under the same knobs.
 #[tonic::async_trait]
 impl VllmEngine for GatedScheduler {
     type GenerateStream = VllmFrames;
@@ -180,14 +169,9 @@ impl VllmEngine for GatedScheduler {
     }
 }
 
-/// How a pair's two sides go out. The runtime its workers are registered
-/// under decides it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
-    /// Both at once.
     Parallel,
-    /// One behind the other: the decode goes out once its prefill is
-    /// drained.
     Sequential,
 }
 
@@ -201,7 +185,6 @@ impl Shape {
         }
     }
 
-    /// `scheduler` served on a loopback port, on this shape's wire.
     async fn serve(self, scheduler: GatedScheduler) -> u16 {
         match self {
             Self::Parallel => spawn_stub(scheduler).await,
@@ -213,9 +196,6 @@ impl Shape {
     }
 }
 
-/// The pair pipeline of `shape` over one prefill stub and the decode stubs,
-/// whose requests `policies` place, with the stubs' workers: the prefill's
-/// first.
 async fn placed_by(
     shape: Shape,
     policies: Arc<PolicyRegistry>,
@@ -252,10 +232,6 @@ async fn placed_by(
     (pipeline, components(registry).await, workers)
 }
 
-/// The pair pipeline of `shape` over one prefill stub and one decode stub. A
-/// Grand Central places its requests, under a stage that names the side of each
-/// end it hears. Answers the pipeline, what the stage heard and the two
-/// workers.
 async fn hearing_within(
     shape: Shape,
     prefill: GatedScheduler,
@@ -274,7 +250,6 @@ async fn hearing_within(
     (pipeline, components, heard, workers)
 }
 
-/// [`hearing_within`] under a deadline no case reaches.
 async fn hearing(
     shape: Shape,
     prefill: GatedScheduler,
@@ -288,22 +263,17 @@ async fn hearing(
     hearing_within(shape, prefill, decode, NO_DEADLINE).await
 }
 
-/// A completion request of `body`, under the cases' model.
 fn request_of(mut body: serde_json::Value) -> Arc<CompletionRequest> {
     body["model"] = MODEL.into();
     Arc::new(serde_json::from_value(body).expect("a completion request"))
 }
 
-/// Read `response`'s body to its end, as its client does.
 async fn read(response: Response) {
     axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("the body is read to its end");
 }
 
-/// What the stage heard of each side's end so far, sorted: a completion or
-/// a release. The two sides of a pair end in an order the cases do not
-/// hold.
 fn ends(heard: &Heard) -> Vec<String> {
     let heard = heard.lock().expect("the stage heard");
     let ends = heard
@@ -314,8 +284,6 @@ fn ends(heard: &Heard) -> Vec<String> {
     ends
 }
 
-/// [`ends`] once the stage heard `count` of them: a reader tells its side's
-/// end from a task of its own.
 async fn ends_at(heard: &Heard, count: usize) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while ends(heard).len() < count && Instant::now() < deadline {
@@ -324,13 +292,11 @@ async fn ends_at(heard: &Heard, count: usize) -> Vec<String> {
     ends(heard)
 }
 
-/// `words`, sorted as [`ends`] sorts what the stage heard.
 fn sorted<const N: usize>(mut words: [&str; N]) -> [&str; N] {
     words.sort_unstable();
     words
 }
 
-/// A stub that refuses every call.
 fn refuses() -> GatedScheduler {
     GatedScheduler {
         fail_always: true,
@@ -338,7 +304,6 @@ fn refuses() -> GatedScheduler {
     }
 }
 
-/// A stub that refuses every call behind its partner's answer.
 fn refuses_late() -> GatedScheduler {
     GatedScheduler {
         fail_after: Some(LATE),
@@ -346,7 +311,6 @@ fn refuses_late() -> GatedScheduler {
     }
 }
 
-/// A stub whose call has not answered when its partner's fails.
 fn answers_late() -> GatedScheduler {
     GatedScheduler {
         answer_after: Some(Duration::from_secs(2)),
@@ -354,7 +318,6 @@ fn answers_late() -> GatedScheduler {
     }
 }
 
-/// A stub whose call never answers.
 fn silent() -> GatedScheduler {
     GatedScheduler {
         answer_after: Some(NEVER),
@@ -362,10 +325,6 @@ fn silent() -> GatedScheduler {
     }
 }
 
-/// A pair that ends well tells both sides the worker's 200, read whole and
-/// streamed, in both shapes. A request of several samples and a batch of
-/// prompts are one placement of each side. The engine hears one end of the
-/// prefill and one of the decode, however many calls each side took.
 #[tokio::test]
 async fn the_engine_hears_both_ends_of_a_pair() {
     let bodies = [
@@ -409,11 +368,6 @@ async fn the_engine_hears_both_ends_of_a_pair() {
     }
 }
 
-/// A pair states its prefill's cached part on its decode's end, in both
-/// shapes, read whole and streamed. The decode's engine counts the prefix
-/// it was handed as cached, and none of its count is stated. Several
-/// samples state the part once, and a batch of prompts states each
-/// prompt's. A prefill that states none leaves none stated.
 #[tokio::test]
 async fn the_engine_hears_a_pairs_cached_part_from_its_prefill() {
     let stating = |cached| GatedScheduler {
@@ -468,9 +422,6 @@ async fn the_engine_hears_a_pairs_cached_part_from_its_prefill() {
     }
 }
 
-/// A streamed pair's decode is told where its stream ends. Nothing of the
-/// decode is heard while the stream stands, and the worker's 200 once it was
-/// read to its end.
 #[tokio::test]
 async fn the_engine_hears_a_pairs_decode_where_its_stream_ends() {
     for shape in SHAPES {
@@ -498,10 +449,6 @@ async fn the_engine_hears_a_pairs_decode_where_its_stream_ends() {
     }
 }
 
-/// A prefill whose call fails is told its failure through its load, where
-/// its dispatch records it, and the client's answer bears no end for the
-/// decode. The decode is told nothing: sent one behind the other it never
-/// went out, and sent beside its prefill it is dropped or retired.
 #[tokio::test]
 async fn a_pairs_failed_prefill_is_told_and_its_decode_is_told_nothing() {
     let rows = [
@@ -546,11 +493,6 @@ async fn a_pairs_failed_prefill_is_told_and_its_decode_is_told_nothing() {
     }
 }
 
-/// A decode whose call fails opened no stream to tell its end: its answer
-/// bears the end it owes, and the stage's plan takes it off and tells the
-/// decode. The prefill keeps its own end. One behind the other it was
-/// drained and told its good answer. Sent beside its decode, its first
-/// response was not waited for, and nobody tells it.
 #[tokio::test]
 async fn a_pairs_failed_decode_is_told_by_the_plan_and_its_prefill_keeps_its_own_end() {
     let rows = [
@@ -595,12 +537,6 @@ async fn a_pairs_failed_decode_is_told_by_the_plan_and_its_prefill_keeps_its_own
     }
 }
 
-/// A prefill stream that fails behind its first frame, with the engine's
-/// own report, is told as its reader samples it. One behind the other the
-/// dispatch drains it: a streamed answer charges the report and tells it,
-/// and a collected answer does neither. Sent beside its decode the prefill
-/// told its good answer at its first response: a streamed answer's reader
-/// tells the failure over it, and a collected answer's leaves it.
 #[tokio::test]
 async fn a_prefill_stream_that_fails_is_told_as_its_reader_samples_it() {
     let rows = [
@@ -631,10 +567,6 @@ async fn a_prefill_stream_that_fails_is_told_as_its_reader_samples_it() {
     }
 }
 
-/// A decode stream that fails is told once, by the status it fails with,
-/// to a collected answer and a streamed one alike. The failure may be the
-/// stream's first item or lie behind its first frame. The prefill had
-/// answered, and keeps its good end.
 #[tokio::test]
 async fn a_decode_stream_that_fails_is_told_once_by_its_status() {
     for shape in SHAPES {
@@ -666,20 +598,6 @@ async fn a_decode_stream_that_fails_is_told_once_by_its_status() {
     }
 }
 
-/// The request's deadline is a timeout of the decode, as the circuit breaker
-/// samples it, where it passes once the decode was sent. Before the decode's
-/// call answered, the stage's plan tells it. Behind that answer, the decode's
-/// stream ends with it and tells it. A prefill still in flight then is told
-/// nothing. A deadline that passes while a pair sent one behind the other still
-/// waits on its prefill tells nobody: the decode never went out. No answer
-/// leaves the stage with an end it owes.
-///
-/// One row is the prefill's. A collected answer reads the prefill's stream
-/// first: a deadline that passes under that reader is the prefill's timeout,
-/// over its good answer, and the decode's stream is dropped unread.
-///
-/// A row whose prefill must have answered runs under a deadline that a
-/// loaded machine's prefill answers inside. The rows run side by side.
 #[tokio::test]
 async fn a_pairs_deadline_is_told_to_its_decode_once_the_decode_was_sent() {
     const TIMED_OUT: &str = "completed Decode Timeout 504";
@@ -768,11 +686,6 @@ async fn a_pairs_deadline_is_told_to_its_decode_once_the_decode_was_sent() {
     futures::future::join_all(rows).await;
 }
 
-/// A batch of prompts says its decode's send with the dispatch, as before
-/// this telling, though each prompt's decode goes out behind its own
-/// prefill. A deadline that passes while the prefills are out is told as
-/// the decode's timeout, as the circuit breaker charges it. No prompt's
-/// decode was called.
 #[tokio::test]
 async fn a_batchs_deadline_behind_its_prefills_is_told_as_its_decodes_timeout() {
     let decode = GatedScheduler::default();
@@ -791,12 +704,6 @@ async fn a_batchs_deadline_behind_its_prefills_is_told_as_its_decodes_timeout() 
     );
 }
 
-/// A pair's decode that moves behind its prefill is told its end on the decode
-/// the request went to. The document here picks the decode behind the prefill,
-/// and the decode named first leaves the pool while the prefill is in flight.
-/// The request goes to the other decode, whose stream tells the worker's 200
-/// through the guard that moved with it. A request moves only to a decode whose
-/// client the gateway holds, so both are connected first.
 #[tokio::test]
 async fn a_moved_decodes_end_is_told_on_the_decode_the_request_went_to() {
     let gate = Arc::new(AtomicBool::new(false));
@@ -836,7 +743,6 @@ async fn a_moved_decodes_end_is_told_on_the_decode_the_request_went_to() {
         assert!(Instant::now() < deadline, "the prefill was never called");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // The decode named first is counted from its selection on.
     let first = workers[1..]
         .iter()
         .position(|decode| decode.load() == 1)
@@ -857,9 +763,6 @@ async fn a_moved_decodes_end_is_told_on_the_decode_the_request_went_to() {
     assert_eq!(ends_at(&heard, 2).await, BOTH_GOOD);
 }
 
-/// A prefill that answered keeps its good end where its client leaves behind
-/// it. The prefill was told the worker's 200 inside its dispatch. The decode's
-/// stream, dropped before its end, tells nothing.
 #[tokio::test]
 async fn a_prefill_that_answered_keeps_its_good_end_where_its_client_leaves() {
     for shape in SHAPES {
@@ -884,9 +787,6 @@ async fn a_prefill_that_answered_keeps_its_good_end_where_its_client_leaves() {
     }
 }
 
-/// Each attempt of a request is a pair of its own. The engine hears the failed
-/// attempt's prefill by its status and its decode dropped, and then both good
-/// ends of the retry.
 #[tokio::test]
 async fn a_pairs_retry_is_a_pair_of_its_own() {
     let prefill = GatedScheduler {
@@ -912,14 +812,6 @@ async fn a_pairs_retry_is_a_pair_of_its_own() {
     );
 }
 
-/// A request of several samples and a batch of prompts tell one end of
-/// each side where a child fails, too. A fan-out child whose prefill is
-/// refused ends the prefill side with that failure, against a sibling's
-/// good answer, and tells the decode nothing. A batch's unit whose decode
-/// is refused ends the decode side with that failure: the unit's answer
-/// bears the end, and the plan tells it. A unit sent one behind the other
-/// whose prefill stream fails behind its sibling's drain ends the prefill
-/// side with the failure, over the sibling's good answer.
 #[tokio::test]
 async fn a_failed_child_of_a_fan_out_or_a_batch_ends_its_side_once() {
     let refuses_second = || GatedScheduler {
@@ -978,15 +870,10 @@ async fn a_failed_child_of_a_fan_out_or_a_batch_ends_its_side_once() {
     );
 }
 
-/// A fan-out of more than thirty samples joins its children in their
-/// order: a child's failure waits for every child ahead of it. Here the
-/// last child's prefill is refused at once and the others answer behind
-/// it. Their good answers do not write the failure over: the request
-/// fails, and the engine hears its prefill side end with the refusal. The
-/// stub refuses the last child by its index, in whatever order the
-/// children's calls arrive.
+/// The stub refuses the last child by its index, in whatever order the children's calls arrive.
 #[tokio::test]
 async fn a_wide_fan_outs_early_failure_stands_against_late_good_answers() {
+    // Over thirty children `try_join_all` joins in order: the last child's failure waits.
     const SAMPLES: u32 = 31;
     let prefill = GatedScheduler {
         fail_sample: Some(SAMPLES - 1),
@@ -1006,10 +893,6 @@ async fn a_wide_fan_outs_early_failure_stands_against_late_good_answers() {
     );
 }
 
-/// A fan-out's prefill stream that fails behind every sample's last
-/// message is told to no load: each sample let its load go at that
-/// message. The client is handed the failure, and the prefill keeps the
-/// good answer its first response told.
 #[tokio::test]
 async fn a_fan_outs_prefill_failure_behind_every_last_message_is_told_to_no_load() {
     let prefill = GatedScheduler {
@@ -1045,16 +928,32 @@ async fn a_prefill_that_falls_silent_is_told_its_timeout_through_its_load() {
         let (pipeline, components, heard, _workers) =
             hearing(shape, silent_stream(), GatedScheduler::default()).await;
 
-        let response = complete(&pipeline, &components, completion_request(false), None).await;
+        // A late poll voids a silence round for up to another bound, so do not race `CASE_CAP`.
+        let response = pipeline
+            .execute_completion(
+                completion_request(false),
+                None,
+                MODEL.to_string(),
+                Arc::clone(&components),
+                None,
+                None,
+                None,
+            )
+            .await;
 
         assert_eq!(
             response.status(),
             http::StatusCode::GATEWAY_TIMEOUT,
             "{shape:?}"
         );
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "prefill_worker_silent",
+            "{shape:?}"
+        );
         assert!(!bears_untold_end(&response), "{shape:?}");
         assert_eq!(
-            ends_at(&heard, 2).await,
+            ends(&heard),
             sorted([decode_end, "completed Prefill Timeout 504"]),
             "{shape:?}"
         );
@@ -1065,9 +964,6 @@ async fn a_prefill_that_falls_silent_is_told_its_timeout_through_its_load() {
     );
 }
 
-/// One request of `body` through a pair pipeline of `shape` that the
-/// classic policies place: it is answered well, and both workers' loads are
-/// released behind its body.
 async fn classic_pair(shape: Shape, body: serde_json::Value) {
     let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
     let decodes = vec![GatedScheduler::default()];
@@ -1091,11 +987,6 @@ async fn classic_pair(shape: Shape, body: serde_json::Value) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
-
-// A pair the classic policies placed owes Grand Central nothing and is
-// served as it was: read whole and streamed in both shapes, as a fan-out and
-// as a batch. Each case below is one such request. What a classic pair pays
-// for the telling is counted on them.
 
 #[tokio::test]
 async fn a_classic_pair_sent_at_once_is_read_whole() {

@@ -1,0 +1,24 @@
+shows: A pd-pair binding's labels restrict both its prefill and decode pools to workers carrying those labels.
+
+workers:
+  - name: p-long
+    role: prefill
+    args: [--context-length, "65536"]
+  - name: p-mid
+    role: prefill
+  - name: d-long
+    role: decode
+    args: [--context-length, "65536"]
+  - name: d-mid
+    role: decode
+
+script:
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { d-long: 6 }
+      attempts: 2
+  - received: { p-long: 6, p-mid: 0, d-long: 6, d-mid: 0 }

@@ -1,11 +1,3 @@
-//! The pixel values the Qwen vision families hand the engine, bit for bit
-//! against the reference image processors (the torchvision-backed ones the
-//! serving engines run): the per-byte normalization table each channel maps
-//! through, the patch bytes, and the normalized tensor as `f32` and as
-//! `bfloat16` (what the engine casts it to), on a synthetic gradient holding
-//! every byte value in every channel at a size neither family resizes
-//! (`fixtures/golden/qwen_pixel_norm.json`, written by
-//! `scripts/generate_qwen_pixel_norm_golden.py`).
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::{fs, path::Path};
@@ -21,8 +13,6 @@ use super::fnv1a;
 
 const GOLDEN: &str = "tests/fixtures/golden/qwen_pixel_norm.json";
 
-/// Channel 0 is the row, channel 1 the column, channel 2 their sum, each
-/// modulo 256: every byte value in every channel.
 fn gradient(width: u32, height: u32) -> DynamicImage {
     DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
         Rgb([(y % 256) as u8, (x % 256) as u8, ((x + y) % 256) as u8])
@@ -66,8 +56,6 @@ fn qwen_pixel_values_match_the_reference_processors() {
             "{name}: shape"
         );
 
-        // The table every byte maps through, per channel, as the reference
-        // computes it.
         let norm = output
             .encoder_input
             .pixel_norm()
@@ -106,8 +94,6 @@ fn qwen_pixel_values_match_the_reference_processors() {
             f32::from_bits(mismatches[0].3),
         );
 
-        // The whole tensor: the bytes in patch order, then the floats the
-        // engine receives in either width.
         let bytes = output.encoder_input.write_as(EncoderDtype::Uint8);
         assert_eq!(
             fnv1a(bytes.iter().copied()),

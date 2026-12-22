@@ -1,7 +1,3 @@
-//! Constraint derivation: what a request asks of the table (`Asks`), the structural tags for a
-//! forced call, a JSON answer or the calls `auto` allows, the whole turn's grammar, and the
-//! decision on the selected worker.
-
 use std::{borrow::Cow, fmt, sync::Arc};
 
 use openai_protocol::{
@@ -32,10 +28,6 @@ use crate::routers::grpc::{
     },
 };
 
-/// The schema a JSON `response_format` asks the answer to follow, borrowed from the request (owned
-/// only for `json_object`'s synthesized object): any object for `json_object`;
-/// none for a structural tag, a grammar of the request's own that no table shapes
-/// (`Asks::own_structural_tag`).
 fn answer_schema(response_format: Option<&ResponseFormat>) -> Option<Cow<'_, Value>> {
     match response_format? {
         ResponseFormat::JsonObject => Some(Cow::Owned(json!({"type": "object"}))),
@@ -44,7 +36,6 @@ fn answer_schema(response_format: Option<&ResponseFormat>) -> Option<Cow<'_, Val
     }
 }
 
-/// Spell a Symphony grammar in the selected worker's xgrammar vocabulary.
 fn structural_tag(
     grammar: Grammar,
     vocabulary: TagVocabulary,
@@ -76,8 +67,6 @@ fn unspelled_tag(
     }
 }
 
-/// Spell the table's grammar for this worker. A template cannot constrain a continued assistant
-/// message from the start of a new turn.
 pub(super) fn tagged(
     grammar: Option<Grammar>,
     vocabulary: TagVocabulary,
@@ -152,11 +141,6 @@ fn calls_tag(
     )
 }
 
-/// What `grammar`, the table's tag of a forced call, comes to in the `vocabulary` the worker's
-/// grammar compiler takes ([`tagged`]), marked where a registry table's tag opens with free text
-/// ([`Prepared::OpensWithFreeText`]). `first_token` says the tag is owed from the first token:
-/// the one built for workers that start there ([`calls_tag`]), and the one that starts inside
-/// the answer a prompt opened, on every worker ([`Format::opened_call_grammar`]).
 fn forced_tag(
     grammar: Option<Grammar>,
     compiled: bool,
@@ -200,15 +184,8 @@ fn opens_with_free_text(grammar: &Grammar) -> bool {
     }
 }
 
-/// Whether `schema`, the JSON schema preparation builds for a forced call to `tools`, keeps what
-/// every reference in the tools' parameters points at: each is a local one (`#` and a JSON
-/// pointer) whose target in `schema` is its target in the tool's own parameters. Preparation
-/// writes a named function's parameters as they are, and for a list of tools one schema that
-/// nests each tool's parameters and lifts their `$defs` to its root, where a reference to
-/// anything else (an entry of `definitions`, the tool's own root) points nowhere or at another
-/// value. A schema that loses a target is not sent in a tag's place ([`Prepared::held_by`]).
-/// A constraint of another kind, which preparation's `forced_call_schema` never gives, is
-/// taken as it is.
+/// Preparation lifts the tools' `$defs` to the schema's root, so a reference to anything else
+/// points nowhere or at another value; a schema that loses a target is not sent in a tag's place.
 pub(crate) fn keeps_references(schema: &ToolConstraint, tools: &[Tool]) -> bool {
     let ToolConstraint::JsonSchema(schema) = schema else {
         return true;
@@ -228,19 +205,11 @@ pub(crate) fn keeps_references(schema: &ToolConstraint, tools: &[Tool]) -> bool 
     })
 }
 
-/// Each reference written in `schema`, one for each target: each `$ref`, `$dynamicRef` and
-/// `$recursiveRef` that stands where a schema does, as its JSON pointer and the target it
-/// reaches in `schema`, or `None` for one that is not local (`#` and a pointer) or reaches
-/// nothing there. A reference that reaches the target of another is left out (two pointers can
-/// spell one target), so [`keeps_references`] compares a target once however many references
-/// reach it. The values of `const`, `enum`, `default` and `examples` are data, and a member
-/// named like a reference there is none. The members of `properties`, `patternProperties`,
-/// `$defs`, `definitions`, `dependentSchemas` and `dependencies` are schemas under names of
-/// their own, so a property named `default` is read. Any other keyword is followed, so one this
-/// does not know cannot hide a reference.
+/// Values of `const`, `enum`, `default` and `examples` are data, not references; members of
+/// `properties`, `$defs` and the like are schemas under their own names, and any other keyword is
+/// followed.
 fn references_in(schema: &Value) -> Vec<Option<(&str, &Value)>> {
     let mut found = Vec::new();
-    // Each value still to read, with whether its members are schemas under names of their own.
     let mut pending = vec![(schema, false)];
     while let Some((value, named)) = pending.pop() {
         match value {
@@ -269,7 +238,6 @@ fn references_in(schema: &Value) -> Vec<Option<(&str, &Value)>> {
             _ => {}
         }
     }
-    // One reference for each target, by its place in `schema`.
     let target = |reference: &Option<(&str, &Value)>| {
         reference.map(|(_, target)| std::ptr::from_ref(target))
     };
@@ -340,9 +308,6 @@ fn answer_tag(
     )
 }
 
-/// Where a worker's engine starts a request's grammar on a prompt that leaves the model inside
-/// its thought, as Symphony's tags take it: the worker's `constrained_decoding_start` label
-/// ([`WorkerDecoding::start`]).
 pub(crate) fn grammar_start_from(start: WorkerGrammarStart) -> GrammarStart {
     match start {
         WorkerGrammarStart::AfterReasoning => GrammarStart::AfterReasoning,
@@ -351,18 +316,8 @@ pub(crate) fn grammar_start_from(start: WorkerGrammarStart) -> GrammarStart {
     }
 }
 
-/// Where the model's `workers` start a grammar, before one is selected: the start every one of
-/// them names in its `constrained_decoding_start` label (parsed once at its construction,
-/// [`WorkerMetadata::decoding`](smg_worker::identity::metadata::WorkerMetadata::decoding): this walk looks
-/// nothing up, and the registry's membership snapshot keeps its answer, so a request runs it only
-/// where none is kept: the first after a membership change), a prefill or encode worker left out
-/// since it generates no token a grammar constrains (the roles that do are allow-listed, so a
-/// role added later is left out until it is named); `Either` when one that starts at the first
-/// token stands beside one that does not, since no one tag fits both (the answer keeps the
-/// prefix a forced call takes: [`Format::answer_grammar_for`]); unknown when none says, and
-/// when workers that start after their reasoning parser stand beside ones that do not say,
-/// since the unknown start's tags fit both (a forced call's tag, or the call's JSON schema
-/// where the table's tag would open with free text; an answer's schema alone).
+/// This walk scans every worker, so the registry's membership snapshot keeps its answer and a
+/// request runs it only when none is kept, the first after a membership change.
 pub(crate) fn grammar_start_of(workers: &[Arc<dyn Worker>]) -> GrammarStart {
     let mut starts = workers
         .iter()
@@ -392,14 +347,8 @@ fn generates(worker: &dyn Worker) -> bool {
     )
 }
 
-/// The vocabulary of structural-tag nodes the model's `workers` take together, before one is
-/// selected, for a tag every one of them takes as it is (a forced call's, [`constraint_for`]):
-/// the older one when any worker that generates tokens ([`generates`]) advertises it in its
-/// `structural_tag_vocabulary` label (read as parsed at its construction, like the start above),
-/// since every compiler takes that spelling and the worker
-/// that needs it may be the one selected; the current one otherwise, the tag then as the table
-/// built it ([`TagVocabulary`]). The tags derived for the selected worker take its own label
-/// ([`WorkerDecoding::vocabulary`]).
+/// The older vocabulary wins when any generating worker advertises it, since every compiler takes
+/// that spelling and that worker may be the one selected.
 pub(crate) fn vocabulary_of(workers: &[Arc<dyn Worker>]) -> TagVocabulary {
     let older = workers
         .iter()
@@ -412,28 +361,19 @@ pub(crate) fn vocabulary_of(workers: &[Arc<dyn Worker>]) -> TagVocabulary {
     }
 }
 
-/// What a request asks of the table, as its API spells it: a chat request's own fields, or a
-/// Messages request's with whether the prompt continues the assistant's message beside it, which
-/// its stage decides (from the request in preparation, from the rendered prompt for the `auto`
-/// tag). Each rule the seam reads off a request is one method here, in both spellings; the
-/// functions that take an `Asks` know neither API.
 #[derive(Clone, Copy)]
 pub(crate) enum Asks<'a> {
     Chat(&'a ChatCompletionRequest),
     Messages {
         request: &'a CreateMessageRequest,
-        /// The prompt continues the assistant's message.
         continues: bool,
-        /// The request declared a `tools` field (an empty list being a declaration), as its
-        /// response spec recorded it: the route takes the tools out of a request it still owns,
-        /// so the request's own field reads `None` past the route.
+        /// The route takes the tools out of a request it still owns, so the request's own `tools`
+        /// field reads `None` past the route; this records whether it declared any.
         has_tools: bool,
     },
 }
 
 impl<'a> Asks<'a> {
-    /// A Messages request's ask over a request that still carries its tools, as the tests build
-    /// theirs: the declaration is the request's own field.
     #[cfg(test)]
     pub(crate) fn for_messages(request: &'a CreateMessageRequest, continues: bool) -> Self {
         Self::Messages {
@@ -450,7 +390,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The prompt continues the assistant's message.
     pub(super) fn continues(self) -> bool {
         match self {
             Self::Chat(request) => request.continues_final_assistant(),
@@ -458,7 +397,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The tool calls the conversation's history already holds.
     pub(super) fn history_tool_calls_count(self) -> usize {
         match self {
             Self::Chat(request) => request.history_tool_calls_count(),
@@ -466,8 +404,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The request carries a `regex` or `ebnf` constraint, which applies outside a template's
-    /// format; a Messages request carries neither.
     fn constrains_outside_the_format(self) -> bool {
         match self {
             Self::Chat(request) => request.regex.is_some() || request.ebnf.is_some(),
@@ -475,12 +411,8 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The request's `response_format` is a structural tag: a grammar of the request's own over
-    /// the sections it names, with the text around them free, which the engine takes whole and as
-    /// it arrived (its request builder sends it, `response_format_constraint`). No table shapes an
-    /// answer's tag, an `auto` tag or a turn's grammar over it; a template's format stands around
-    /// it, so a compiled table does not refuse it as it refuses a `regex` or an `ebnf`. A Messages
-    /// request names none.
+    /// A template's format stands around a request's own structural tag, so a compiled table does
+    /// not refuse it as it refuses a `regex` or an `ebnf`.
     pub(super) fn own_structural_tag(self) -> bool {
         match self {
             Self::Chat(request) => matches!(
@@ -491,9 +423,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The JSON schema the request's answer must fit: a chat request's `response_format`'s, a
-    /// Messages request's `output_config.format`'s, borrowed from the request; a caller that keeps it
-    /// takes the one copy ownership needs.
     pub(super) fn answer_schema(self) -> Option<Cow<'a, Value>> {
         match self {
             Self::Chat(request) => answer_schema(request.response_format.as_ref()),
@@ -501,8 +430,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The Messages answer schema the engine should enforce when the table supplies no structural
-    /// tag. A choice that forces a call has no independent answer schema.
     pub(crate) fn untabled_answer_schema(self, tools: &[Tool]) -> Option<Cow<'a, Value>> {
         match self {
             Self::Chat(_) => None,
@@ -511,14 +438,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// Whether the request's choice forces a call to one of `tools`, and then whether one call at
-    /// most: a chat `tool_choice` that forces a call ([`ToolChoice::forces_call`]; validation holds
-    /// a named function to the declared ones), one call for a named function or
-    /// `parallel_tool_calls: false`; a Messages `tool_choice` of `any`, or one naming a tool among
-    /// `tools` (validation lets it name a tool of another kind, which the custom tools the model
-    /// sees never hold: the list narrowed by the choice at preparation and the declared one at the
-    /// decision then agree that nothing is forced), one call for the named tool or
-    /// `disable_parallel_tool_use`.
     fn forced_call(self, tools: &[Tool]) -> Option<bool> {
         if tools.is_empty() {
             return None;
@@ -544,12 +463,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// Whether the calls the request allows under `auto` may be tagged over `tools`, and then
-    /// whether one call at most. Nothing where the request has no callable tool, forbids the
-    /// calls (`tool_choice: none`), or continues the assistant's message (the tag writes a turn
-    /// from its start). A chat request that carries a constraint of its own, which the tag would
-    /// displace (a JSON or structural-tag `response_format`, a `regex`, an `ebnf`), takes none; a
-    /// Messages choice that forces a call takes none, its tag being [`constraint_for`]'s.
     fn auto_calls(self, tools: &[Tool]) -> Option<bool> {
         if tools.is_empty() || self.continues() {
             return None;
@@ -579,7 +492,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The request's `tool_choice` as a chat one, which a Messages choice converts to.
     pub(crate) fn choice(self) -> Option<Cow<'a, ToolChoice>> {
         match self {
             Self::Chat(request) => request.tool_choice.as_ref().map(Cow::Borrowed),
@@ -598,8 +510,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The answer the request's turn ends in, `schema` being [`Self::answer_schema`]'s: the
-    /// schema, else a chat request's `regex` or `ebnf` (the protocol refuses more than one).
     fn answer<'s>(self, schema: Option<&'s Value>) -> Option<OutputAnswer<'s>>
     where
         'a: 's,
@@ -613,7 +523,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// Whether this request leaves tool-call syntax in the content.
     pub(super) fn no_calls_for(self, provider: ProviderProfile, table_reads: bool) -> bool {
         match self {
             Self::Chat(request) => !scans_for_tool_calls_for(request, provider, table_reads),
@@ -621,16 +530,8 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The calls the request's `tool_choice` forbids among those its response would be scanned
-    /// for (over declared tools, or over a provider that reads calls without any): every call
-    /// under `none`; under a named function, an allowed list or `required`, a call to a function
-    /// outside the tools the choice leaves callable ([`callable`]); none under `auto`. The table
-    /// keeps its calls, so a call the model writes anyway is read whole, and the reader drops
-    /// it, as the engine's own server reads a call under `none` and withholds it. Under `none`
-    /// the prompt declares the tools as under `auto` (`utils::request_as_rendered`), so the
-    /// model may well write one. `provider` is the chat model's profile as the request's
-    /// preparation derived it once, `table_reads` the word of the table at hand, as for
-    /// [`Asks::no_calls_for`].
+    /// The table keeps its calls, so a call the model writes anyway is read whole and the reader
+    /// drops it.
     pub(super) fn forbids_for(self, provider: ProviderProfile, table_reads: bool) -> Forbids {
         let choice = self.choice();
         let forbids = match choice.as_deref() {
@@ -659,7 +560,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// Whether the request keeps reasoning in ordinary content.
     pub(crate) fn no_reasoning(self) -> bool {
         match self {
             Self::Chat(request) => !request.separate_reasoning,
@@ -667,14 +567,8 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The request asked for generation past the model's own end of output (a chat request's
-    /// `ignore_eos`; a Messages request cannot ask it): the engine keeps sampling after the
-    /// end-of-turn token, and the gateway's stop decoder does not stop on it either
-    /// (`utils::create_stop_decoder`), so the output the table reads carries an unconstrained
-    /// tail after the model's answer. A marker of the table in that tail is the tail's doing,
-    /// not a frame the table failed to read, and the tally counts every such marker of the
-    /// output apart, the answer's own included
-    /// ([`Assignment::past_the_end`](super::reader::Assignment::past_the_end)).
+    /// The engine keeps sampling past end-of-turn and the stop decoder does not stop on it, so the
+    /// output carries an unconstrained tail after the answer.
     pub(super) fn past_the_end(self) -> bool {
         match self {
             Self::Chat(request) => request.ignore_eos,
@@ -682,13 +576,6 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// The request holds the answer to JSON: a chat request's `json_object` or `json_schema`
-    /// response format (the response spec's `json_mode`, the one rule both paths read through
-    /// [`ChatResponseSpec::json_mode_of`]; a structural tag is free text around its tags), a
-    /// Messages request's `output_config.format`. The table's engine then reads the answer's
-    /// quote state and keeps a marker the model spells inside one of the answer's strings as
-    /// the answer's text, as the family's own parsers do under their JSON mode
-    /// ([`Assignment::json_answer`](super::reader::Assignment::json_answer)).
     pub(super) fn json_answer(self) -> bool {
         match self {
             Self::Chat(request) => ChatResponseSpec::json_mode_of(request),
@@ -696,31 +583,15 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// [`Self::json_answer`] where the turn has a text answer to format and the model starts it:
-    /// no choice forces a call to one of `tools` ([`Self::forced_call`]), and the prompt does not
-    /// continue the assistant's message ([`Self::continues`]), whose tag stays with the worker's
-    /// start and whose thought stays with the thinking switch. Its prompt is asked whether it
-    /// opened the answer
-    /// ([`PromptThought::answer_opened`](super::names::PromptThought::answer_opened)), as the
-    /// prompt of a request that owes a call is ([`Self::owes_a_call`]).
     pub(crate) fn answers_in_json(self, tools: &[Tool]) -> bool {
         self.json_answer() && self.forced_call(tools).is_none() && !self.continues()
     }
 
-    /// The request owes a call the model starts: a choice forces a call to one of `tools`
-    /// ([`Self::forced_call`]) and the prompt does not continue the assistant's message
-    /// ([`Self::continues`]), whose tag stays with the worker's start and whose thought stays
-    /// with the thinking switch. Its prompt is asked whether it opened the answer as a JSON
-    /// answer's is ([`Self::answers_in_json`]): the call's tag then starts inside that answer
-    /// ([`constraint_for`]).
     pub(crate) fn owes_a_call(self, tools: &[Tool]) -> bool {
         self.forced_call(tools).is_some() && !self.continues()
     }
 }
 
-/// The tools the request's `choice` leaves callable among `declared`: none for a `tool_choice` of
-/// `none`, the ones a named function or `allowed_tools` narrows to ([`ToolChoice::narrow_tools`]),
-/// all of them otherwise.
 pub(super) fn callable<'t>(choice: Option<&ToolChoice>, declared: &'t [Tool]) -> Cow<'t, [Tool]> {
     match choice {
         Some(ToolChoice::Value(ToolChoiceValue::None)) => Cow::Borrowed(&[]),
@@ -731,27 +602,17 @@ pub(super) fn callable<'t>(choice: Option<&ToolChoice>, declared: &'t [Tool]) ->
     }
 }
 
-/// The calls a request's `tool_choice` forbids among those the table reads
-/// ([`Asks::forbids_for`]), which the reader drops: a call is forbidden when its function is
-/// outside the tools the choice leaves callable ([`callable`]). `auto` narrows nothing and
-/// forbids nothing: a call to a function the request did not declare goes out under it.
+/// `auto` narrows and forbids nothing: a call to a function the request did not declare goes out
+/// under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Forbids {
-    /// No call (`auto`, or no choice).
     Nothing,
-    /// Every call (`none`).
     Every,
-    /// A call to a function the request did not declare (`required`: every declared tool is
-    /// callable).
     Undeclared,
-    /// A call to any function but these, the ones the choice names (a named function, an allowed
-    /// list), and a call to one of these the request did not declare.
     AllBut(Arc<[String]>),
 }
 
 impl Forbids {
-    /// Whether the choice forbids a call to `function`, `declared` saying whether the request
-    /// declares that function.
     pub(super) fn call_to(&self, function: &str, declared: bool) -> bool {
         match self {
             Self::Nothing => false,
@@ -761,8 +622,6 @@ impl Forbids {
         }
     }
 
-    /// The choice as a reader of the `declared` tools asks it: with no tool declared none is
-    /// callable, so a choice that forbids some calls forbids them all.
     pub(super) fn over(&self, declared: &[Tool]) -> Self {
         match self {
             Self::Undeclared | Self::AllBut(_) if declared.is_empty() => Self::Every,
@@ -771,7 +630,6 @@ impl Forbids {
     }
 }
 
-/// [`constraint_for`] over the table decision read here ([`reading`]), as the tests ask it.
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
@@ -859,10 +717,7 @@ pub(crate) fn constraint_for(
     }
     let continues = asks.continues();
     if let Some(one_call) = asks.forced_call(tools) {
-        // The tag is a function of the tools and of the parts of the key alone, so a request
-        // reads the one a request of the same tools and parts built before it, kept with the
-        // tools' prepared set (`utils::prepared_tools`) and handed down by the preparation; a
-        // refusal is never kept, and a tool list no template prepared keeps nothing.
+        // A refusal is never kept, and a tool list no template prepared keeps nothing.
         let key_of = |answer_opened: bool| ForcedCallKey {
             table: Arc::downgrade(&format),
             compiled,
@@ -875,9 +730,6 @@ pub(crate) fn constraint_for(
             continues,
             answer_opened,
         };
-        // The prompt opened the answer itself: the call's tag starts inside that answer and is
-        // owed from the first token on every worker, kept apart from the tag of the turn. A
-        // table with no tag from inside its answer keeps the tag of the turn below.
         if answer_opened {
             let key = key_of(true);
             if let Some(call) = kept.and_then(|calls| calls.get(&key)) {
@@ -926,10 +778,8 @@ pub(crate) fn constraint_for(
     }
     Ok(match asks.answer_schema() {
         Some(schema) => {
-            // Past the thought where the prompt closed it in the model's place. The layout read
-            // below is the first arm of `Format::thought_closed` (a template that writes text
-            // after the close), which keeps its tag: the rule is for its other arm alone, the
-            // table that leaves the thought to the model, and an arm added there is weighed here.
+            // This reads the first arm of `Format::thought_closed`, which keeps its tag; the rule
+            // is for the other arm alone, and an arm added there must be weighed here.
             let past_the_thought = thought_closed
                 && !matches!(
                     format.layout().and_then(|layout| layout.thought.as_ref()),
@@ -1025,18 +875,13 @@ pub(super) fn auto_tag(
     grammar.and_then(|grammar| structural_tag(grammar, vocabulary).ok())
 }
 
-/// A constraint an engine decodes under: a JSON schema, or a structural tag. The request builders
-/// take it as its wire pair ([`Self::to_tuple`]).
 #[derive(Debug, Clone)]
 pub(crate) enum ToolConstraint {
-    /// An engine-enforced JSON schema for a response or the arguments of a forced call.
     JsonSchema(String),
-    /// A structural tag: the answer carries the model's own framing, read by the model's parser.
     StructuralTag(String),
 }
 
 impl ToolConstraint {
-    /// The kind and the text, as the request builders take them.
     pub(crate) fn to_tuple(&self) -> (String, String) {
         match self {
             Self::JsonSchema(schema) => ("json_schema".to_string(), schema.clone()),
@@ -1049,46 +894,24 @@ impl ToolConstraint {
     }
 }
 
-/// The output constraint found before worker selection, or the reason the request was refused.
 pub(crate) type PreparedConstraint = Result<Prepared, SymphonyError>;
 
-/// What preparation found for a request's constraint, before its worker is known.
 #[derive(Debug)]
 pub(crate) enum Prepared {
-    /// No output constraint was requested or the table supplied none.
     None,
-    /// A constraint produced by this table or by the request’s forced JSON schema.
     Constraint {
         constraint: ToolConstraint,
-        /// The table built it for an engine that starts the grammar at the first token (the
-        /// thought, closed, ahead of the calls), the start the model's workers name together.
-        /// One no table built is shaped for the worker at request building, which says then
-        /// whether it led the tag; here it is `false` ([`WorkerConstraint::first_token`]).
         first_token: bool,
-        /// Whether the format itself generated the constraint. An externally imposed function
-        /// schema uses the forced JSON reader.
         table: bool,
     },
-    /// A forced call's tag a registry table built that opens with free text ([`calls_tag`]),
-    /// which does not hold the model to the call. Preparation gives the call's JSON schema
-    /// in its place, or keeps the tag as the table's own where that schema cannot be built
-    /// ([`Self::held_by`]).
     OpensWithFreeText {
         constraint: ToolConstraint,
-        /// As [`Self::Constraint`]'s.
         first_token: bool,
     },
-    /// A JSON answer's tag, which derives for the selected worker's own start as the `auto` tag
-    /// does ([`AnswerTag`]): the schema alone behind a reasoning parser's gate or where the engine
-    /// does not say, the closed thought then the schema from the first token. A pool whose
-    /// workers start the grammar at different places so gives each worker its own shape, where
-    /// one tag for the whole pool fit one kind and left the other the free-text prefix, which
-    /// says nothing of where the schema begins.
     Answer(Arc<AnswerTag>),
 }
 
 impl Prepared {
-    /// The forced-call grammar that can be cached for this prepared set of tools.
     fn to_keep(&self) -> Option<KeptCall> {
         let (constraint, opens_with_free_text) = match self {
             Self::Constraint {
@@ -1108,8 +931,6 @@ impl Prepared {
         })
     }
 
-    /// What [`calls_tag`] gave the request `call` was kept from ([`Self::to_keep`]), for a
-    /// request of the same tools and key parts, `start` among them.
     fn of_kept(call: KeptCall, start: GrammarStart) -> Self {
         let constraint = ToolConstraint::StructuralTag(String::from(&*call.text));
         let first_token = start == GrammarStart::FirstToken;
@@ -1127,11 +948,6 @@ impl Prepared {
         }
     }
 
-    /// What holds a forced call where the table's tag opens with free text
-    /// ([`Self::OpensWithFreeText`]): the constraint `schema` gives, the forced call's JSON
-    /// schema, which holds the model to the call wherever the engine starts the grammar; or the
-    /// table's own tag where `schema` gives none, so that a request that schema cannot spell is
-    /// served, not refused. Anything else stays as found, and `schema` is not asked.
     pub(crate) fn held_by(self, schema: impl FnOnce() -> Option<ToolConstraint>) -> Self {
         match self {
             Self::OpensWithFreeText {
@@ -1149,10 +965,6 @@ impl Prepared {
         }
     }
 
-    /// The constraint a worker whose engine starts the grammar at `start` and whose compiler
-    /// takes `vocabulary` takes: a JSON answer's tag derived for it, what was found as it is
-    /// otherwise, a marked tag too. The tests read what preparation found through it; the
-    /// decision ([`worker_constraint`]) reads each variant itself.
     #[cfg(test)]
     pub(crate) fn for_start(
         self,
@@ -1170,7 +982,6 @@ impl Prepared {
 }
 
 impl From<Option<ToolConstraint>> for Prepared {
-    /// A generic JSON schema attached during request preparation.
     fn from(constraint: Option<ToolConstraint>) -> Self {
         constraint.map_or(Self::None, |constraint| Self::Constraint {
             constraint,
@@ -1180,24 +991,10 @@ impl From<Option<ToolConstraint>> for Prepared {
     }
 }
 
-/// The table's tag for a JSON answer, as it derives for where a worker's engine starts the grammar
-/// on a prompt that leaves the thought open ([`answer_tag`]): preparation builds it before the
-/// worker is known, request building derives the tag for the worker it selected
-/// ([`worker_constraint`]), and the attempt stamp for the worker each retry takes, whose start may
-/// differ (`helpers::ToolConstraintStamp`). It owns what [`answer_tag`] reads, since the request
-/// is gone from the pipeline once the plan is built: the table (shared), the request's schema, and
-/// where the prompt leaves the model. Where the answer is the schema alone and the table leaves
-/// its whitespace free, the request's own schema is the engine's constraint
-/// ([`TagForStart::schema`], serialized only when a retry's worker takes it), and the worker a
-/// retry takes gets the one in the other's place; a table that bounds the whitespace sends the
-/// schema alone as the tag of its node, which carries the bound.
 pub(crate) struct AnswerTag {
     format: Arc<Format>,
-    /// The table is the response template's, which takes its tag either way and refuses what it
-    /// cannot constrain ([`tagged`]).
     compiled: bool,
     model: String,
-    /// The request's schema, the one copy, shared with every grammar the tag builds.
     schema: Arc<Value>,
     /// The prompt leaves the model inside its thought.
     reasoning_open: bool,
@@ -1206,26 +1003,20 @@ pub(crate) struct AnswerTag {
     /// The prompt closed the thought in the model's place and its template writes nothing after
     /// the close: the thought is over where the prompt ends.
     past_the_thought: bool,
-    /// The prompt opened the answer itself and leaves the model inside it: the tag is the schema
-    /// and the answer's end alone, with no way in and no thought, whatever the engine's start.
     answer_opened: bool,
-    /// The prompt continues the assistant's message.
     continues: bool,
 }
 
 impl AnswerTag {
-    /// The tag for an engine whose grammar starts at `start`, in the `vocabulary` its compiler
-    /// takes; `None` where the answer is the schema alone with its whitespace free, the engine's
-    /// own constraint, or the table has no tag for it; an error where the response template's
-    /// table cannot constrain the answer.
+    /// `None` where the answer is the schema alone with its whitespace free, the engine's own
+    /// constraint, or the table has no tag for it.
     pub(crate) fn for_start(
         &self,
         start: GrammarStart,
         vocabulary: TagVocabulary,
     ) -> Result<Option<ToolConstraint>, SymphonyError> {
-        // A prompt past the thought leaves the answer to start where the prompt ends, wherever
-        // the engine starts its grammar: asked as after the thought, the table gives the answer
-        // alone, with no thought and no second close before it.
+        // A prompt past the thought starts the answer where the prompt ends, so it is asked as
+        // after the thought, with no second close.
         let (reasoning_open, start) = if self.past_the_thought {
             (true, GrammarStart::AfterReasoning)
         } else {
@@ -1261,10 +1052,6 @@ impl TagForStart for AnswerTag {
         Some(self.schema.as_ref())
     }
 
-    /// A prompt that opened the answer: no thought's close comes for a reasoning parser to hand
-    /// over at, so the grammar starts at once on every engine. A prompt that continues the
-    /// assistant's message is not asked whether it opened the answer
-    /// ([`Asks::answers_in_json`]): it stays with the worker's start, as its tag does.
     fn starts_at_once(&self) -> bool {
         self.answer_opened
     }
@@ -1285,9 +1072,6 @@ impl fmt::Debug for AnswerTag {
     }
 }
 
-/// The text of a table's structural tag; the schema kind, a JSON answer spelled as the schema
-/// alone ([`structural_tag`]), is `None` here, since the attempt stamp writes the answer's own
-/// schema in a tag's place ([`TagForStart::schema`]).
 fn tag_text(constraint: Option<ToolConstraint>) -> Option<String> {
     match constraint? {
         ToolConstraint::StructuralTag(tag) => Some(tag),
@@ -1295,52 +1079,22 @@ fn tag_text(constraint: Option<ToolConstraint>) -> Option<String> {
     }
 }
 
-/// What constrains a request's output on the worker selected for it.
 pub(crate) struct WorkerConstraint {
     pub constraint: Option<ToolConstraint>,
-    /// The constraint is the whole turn's grammar, which holds the request's own format: the
-    /// engine's request carries none beside it.
     pub whole_turn: bool,
-    /// The worker's policy chose the constraint (the whole turn's grammar or the `auto` tag), not
-    /// the request: a worker of another policy would not send it.
     pub by_policy: bool,
-    /// What derives the constraint for a worker's grammar start, where the table shapes it by the
-    /// start: the `auto` tag the policy chose ([`AutoTag::for_start`]) or a JSON answer's
-    /// ([`AnswerTag::for_start`]). The attempt stamp gives the worker a retry takes the shape its
-    /// own start needs (`helpers::ToolConstraintStamp`).
     pub table_tag: Option<Arc<dyn TagForStart>>,
-    /// The constraint is shaped for an engine that starts the grammar at the first generated
-    /// token: the whole turn's grammar, a tag derived for [`GrammarStart::FirstToken`] (the
-    /// thought, closed, ahead of the answer or the calls), or the table's forced-call tag built
-    /// for a pool that starts there ([`Prepared::Constraint`]). The engine's request says so
-    /// where its dialect has a switch for the gate behind a reasoning parser, so an engine that
-    /// gates its grammars there starts this one at once; a constraint shaped for another start,
-    /// or none, starts where the engine does. Never a constraint no table built: request
-    /// building shapes that one for the worker and says whether it led the tag. A JSON answer on
-    /// a prompt that opened the answer itself says so on every worker, the engine's own schema
-    /// included ([`TagForStart::starts_at_once`]).
     pub first_token: bool,
-    /// Whether the format itself generated the constraint. An externally imposed function schema
-    /// uses the forced JSON reader.
     pub table: bool,
 }
 
-/// The table's `auto` tag for a request, derived for where a worker's engine starts the grammar on
-/// a prompt that leaves the thought open: request building shapes it for the worker it selected,
-/// and the attempt stamp for the worker each retry takes, whose start may differ (the retry filter
-/// compares the policy, not the start: [`WorkerDecoding::decides_alike`]). It owns what
-/// [`auto_constraint`] reads, since the request is gone from the pipeline once the plan is built.
-/// It goes with the plan only when the first worker's start got a tag: where the table gives that
-/// start none, the plan carries no tag and no stamp, and a retry to a start the table would give
-/// one is not covered (no registry table gives one of two starts a retry may cross between the tag
-/// and the other none; the whole turn keeps the first token apart).
+/// The tag goes with the plan only when the first worker's start got one, so a retry to a start the
+/// table would give a tag is not covered.
 pub(crate) struct AutoTag {
     /// The model's parser names, both sources owned ([`ModelNames`] borrows the flags from the
     /// resolver, which the stamp outlives).
     pub labels: Names,
     pub flags: Names,
-    /// The served models an alias reads, as the context of the names read them
-    /// ([`ModelNames`]); `None` where it read none.
     pub by_alias: Option<Arc<[ByAlias]>>,
     pub request: AutoRequest,
     /// The prompt leaves the model inside its thought.
@@ -1360,19 +1114,13 @@ pub(crate) enum AutoRequest {
     /// A Messages request's, over `tools` as the template declares them.
     Messages {
         request: Arc<CreateMessageRequest>,
-        /// The tools as the template declares them: the spec's own slice, shared, unless
-        /// `tool_choice` narrows it (then the narrowed list, owned here).
         tools: Arc<[Tool]>,
-        /// The prompt continues the assistant's message.
         continues: bool,
-        /// The request declared tools, as its response spec recorded ([`Asks::Messages`]).
         has_tools: bool,
     },
 }
 
 impl AutoTag {
-    /// The tag for an engine whose grammar starts at `start`, in the `vocabulary` its compiler
-    /// takes; `None` where the table gives that engine none.
     pub(crate) fn for_start(
         &self,
         start: GrammarStart,
@@ -1411,7 +1159,6 @@ impl AutoTag {
         )
     }
 
-    /// The model the tag is for.
     fn model(&self) -> &str {
         match &self.request {
             AutoRequest::Chat(request) => &request.model,
@@ -1431,8 +1178,6 @@ impl TagForStart for AutoTag {
             .map_err(String::from)
     }
 
-    /// The `auto` tag stands in for nothing: a worker the table gives none, or whose grammar
-    /// backend spells none, goes unconstrained.
     fn schema(&self) -> Option<&Value> {
         None
     }
@@ -1456,22 +1201,6 @@ impl fmt::Debug for AutoTag {
     }
 }
 
-/// What constrains a request's output on the worker selected for it, whose engine takes a grammar
-/// on every turn or only when the request asks, starts it where its label says and takes the
-/// tags in the vocabulary its label says (`decoding`, under PD the decode worker's). The one
-/// place a worker's policy decides:
-///
-/// - `requested`, the default: what preparation found (`prepared`), its refusal included; a JSON
-///   answer's tag derived for the worker's start and vocabulary ([`AnswerTag::for_start`]).
-/// - `always`, on an engine that starts the grammar at the first token: the whole turn's grammar
-///   (`turn`, [`turn_constraint`]) where it starts; its refusal refuses the request.
-/// - `always` otherwise, or where the whole turn's grammar does not start: what preparation found,
-///   and when that is nothing, the table's tag for the calls `auto` allows (`auto`, the request's
-///   [`AutoTag`], derived for the worker's start).
-///
-/// When the policy chose the constraint, a retry re-selects only workers that decide alike
-/// ([`WorkerDecoding::decides_alike`]); the `auto` tag and a JSON answer's go with the plan as
-/// they derive, for the retry's worker to take in the shape its own start needs.
 pub(crate) fn worker_constraint(
     decoding: WorkerDecoding,
     prepared: PreparedConstraint,
@@ -1493,9 +1222,6 @@ pub(crate) fn worker_constraint(
     }
     let start = grammar_start_from(decoding.start);
     let vocabulary = decoding.vocabulary;
-    // A tag derived here is shaped for the selected worker's start; a prepared constraint says
-    // for itself whether the table built it for the first token, and one no table built is
-    // shaped and spoken for at request building (`utils::tool_constraints_for_worker`).
     let derived_for_first_token =
         |tag: &Option<ToolConstraint>| tag.is_some() && start == GrammarStart::FirstToken;
     let (constraint, by_policy, table_tag, first_token, table) = match prepared? {
@@ -1542,12 +1268,6 @@ pub(crate) fn worker_constraint(
     })
 }
 
-/// The whole turn's grammar for a request ([`Format::turn_grammar`]), where the response
-/// template's table reads the response ([`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER)); `declared` is the tools the template
-/// sees (a chat request's effective tool list, a Messages request's chat tools) and `prompt` the
-/// rendered prompt; `vocabulary` the one the worker's grammar compiler takes. `Ok(None)` for any
-/// other table, and where the turn's grammar does not start; an error refuses what it cannot
-/// hold.
 pub(crate) fn turn_constraint(
     names: &ModelNames<'_>,
     asks: Asks<'_>,
@@ -1562,11 +1282,6 @@ pub(crate) fn turn_constraint(
     }
 }
 
-/// [`turn_constraint`] over `format`: the request's tools and choice, its parallel use, and the
-/// answer's format, a chat request's `response_format`, `regex` or `ebnf` (the protocol refuses
-/// more than one) or a Messages request's `output_config.format`. `Ok(None)` for a structural-tag
-/// `response_format`: no turn's grammar holds a tag of the request's own, so none starts and the
-/// tag goes to the engine as it arrived.
 pub(super) fn turn_of(
     format: &Format,
     asks: Asks<'_>,
@@ -1595,8 +1310,6 @@ pub(super) fn turn_of(
     )
 }
 
-/// How a tool choice shapes a turn: one call for a named function, one or more where the choice
-/// forces a call, an answer or calls otherwise.
 fn output_choice(choice: Option<&ToolChoice>) -> OutputChoice {
     match choice {
         Some(ToolChoice::Function { .. }) => OutputChoice::One,
@@ -1605,9 +1318,8 @@ fn output_choice(choice: Option<&ToolChoice>) -> OutputChoice {
     }
 }
 
-/// `format`'s grammar for `turn` as the engine's structural tag, in the `vocabulary` the
-/// worker's grammar compiler takes; refused by the backend's name when that backend has no
-/// spelling of it ([`Unspelled`]): the engine takes the whole turn, so there is no going without.
+/// Refused when the backend has no spelling: the engine takes the whole turn, so there is no going
+/// without.
 pub(super) fn whole_turn(
     format: &Format,
     turn: &Turn<'_>,

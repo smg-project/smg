@@ -2496,8 +2496,8 @@ class TestSecretSources:
 
     def test_the_binding_reads_a_key_file_and_refuses_a_key_given_twice(self, tmp_path):
         """A RouterArgs naming a key file alone is taken: the binding reads the
-        file as the CLI does. A key beside its file is refused as given twice,
-        by the two keywords; no refusal carries a key."""
+        file as the CLI does. A key beside a file holding another is refused
+        by the file's path; no refusal carries a key."""
         key_file = tmp_path / "api-key"
         key_file.write_text("file-shared-key\n")
         tenants = tmp_path / "tenants"
@@ -2513,7 +2513,7 @@ class TestSecretSources:
                 control_plane_api_keys_file=str(operators),
             )
         )
-        with pytest.raises(ValueError, match=r"^api_key and api_key_file are both given"):
+        with pytest.raises(ValueError, match=r"^api_key_file \S+ no longer holds the api_key"):
             Router.from_args(
                 RouterArgs(worker_urls=worker_urls, api_key="k", api_key_file=str(key_file))
             )
@@ -2971,6 +2971,45 @@ class TestGrandCentral:
             grand_central_ca_cert_path=root,
         )
         assert keywords["grand_central_ca_cert_path"] == root
+
+    def test_controller_client_cert_and_key_default_parse_and_reach_native(self):
+        cert = "/etc/smg/controller/client.crt"
+        key = "/etc/smg/controller/client.key"
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_client_cert_path is None
+            assert args.grand_central_client_key_path is None
+        defaults = _rust_router_kwargs()
+        assert defaults["grand_central_client_cert_path"] is None
+        assert defaults["grand_central_client_key_path"] is None
+        parsed = parse_router_args(
+            [
+                "--grand-central-client-cert-path",
+                cert,
+                "--grand-central-client-key-path",
+                key,
+            ]
+        )
+        assert parsed.grand_central_client_cert_path == cert
+        assert parsed.grand_central_client_key_path == key
+        prefixed = _prefixed(
+            [
+                "--router-grand-central-client-cert-path",
+                cert,
+                "--router-grand-central-client-key-path",
+                key,
+            ]
+        )
+        assert prefixed.grand_central_client_cert_path == cert
+        assert prefixed.grand_central_client_key_path == key
+        keywords = _rust_router_kwargs(
+            grand_central="on",
+            grand_central_address="controller:30100",
+            grand_central_ca_cert_path="/etc/smg/controller/ca.crt",
+            grand_central_client_cert_path=cert,
+            grand_central_client_key_path=key,
+        )
+        assert keywords["grand_central_client_cert_path"] == cert
+        assert keywords["grand_central_client_key_path"] == key
 
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None

@@ -1,5 +1,3 @@
-//! The steps of a cell's script, as the file writes them.
-
 use std::{collections::BTreeMap, fmt};
 
 use anyhow::{bail, ensure, Result};
@@ -7,13 +5,12 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{each_text, first_written, kind, not_supported_yet, only_one, Bound};
+use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
 };
 
-/// One step of the traffic script.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "StepFile")]
 pub enum Step {
@@ -21,17 +18,12 @@ pub enum Step {
     Wait(Wait),
     Until(Until),
     StateLoad(StateLoad),
-    /// A named point of the script that expectations read from or to.
     Mark(String),
-    /// A worker started and registered, one the cell declares to join later.
     Join(String),
-    /// A worker taken off the gateway's list. Its process keeps running.
     Leave(String),
-    /// A process ended and started again on the same ports.
     Restart(String),
-    /// A process stopped, by name.
+    Replace(String),
     Pause(String),
-    /// A stopped process that goes on.
     Resume(String),
     Kill(Kill),
     Health(Health),
@@ -39,14 +31,11 @@ pub enum Step {
     Spec(SpecChange),
     Load(LoadStep),
     LoadRate(LoadRate),
-    /// The load of that name stops, and its requests are answered.
     EndLoad(String),
-    /// Sends that start at the same instant.
     Together(Vec<TogetherSend>),
 }
 
 impl Step {
-    /// The step's key in the file.
     pub fn word(&self) -> &'static str {
         match self {
             Self::Send(_) => "send",
@@ -57,6 +46,7 @@ impl Step {
             Self::Join(_) => "join",
             Self::Leave(_) => "leave",
             Self::Restart(_) => "restart",
+            Self::Replace(_) => "replace",
             Self::Pause(_) => "pause",
             Self::Resume(_) => "resume",
             Self::Kill(_) => "kill",
@@ -71,7 +61,6 @@ impl Step {
     }
 }
 
-/// A step as the file writes it: a map of exactly one of the kinds.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepFile {
@@ -91,6 +80,8 @@ struct StepFile {
     leave: Written<String>,
     #[serde(default, deserialize_with = "key_written")]
     restart: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    replace: Written<String>,
     #[serde(default, deserialize_with = "key_written")]
     pause: Written<String>,
     #[serde(default, deserialize_with = "key_written")]
@@ -126,6 +117,7 @@ impl TryFrom<StepFile> for Step {
             join,
             leave,
             restart,
+            replace,
             pause,
             resume,
             kill,
@@ -143,75 +135,56 @@ impl TryFrom<StepFile> for Step {
                 kind(wait, Step::Wait),
                 kind(until, Step::Until),
                 kind(state_load, Step::StateLoad),
+                kind(mark, Step::Mark),
+                kind(join, Step::Join),
+                kind(leave, Step::Leave),
+                kind(restart, Step::Restart),
+                kind(replace, Step::Replace),
+                kind(pause, Step::Pause),
+                kind(resume, Step::Resume),
+                kind(kill, Step::Kill),
+                kind(health, Step::Health),
+                kind(spec, Step::Spec),
             ],
             [
-                ("mark", kind(mark, Step::Mark)),
-                ("join", kind(join, Step::Join)),
-                ("leave", kind(leave, Step::Leave)),
-                ("restart", kind(restart, Step::Restart)),
-                ("pause", kind(pause, Step::Pause)),
-                ("resume", kind(resume, Step::Resume)),
-                ("kill", kind(kill, Step::Kill)),
-                ("health", kind(health, Step::Health)),
                 ("reports", kind(reports, Step::Reports)),
-                ("spec", kind(spec, Step::Spec)),
                 ("load", kind(load, Step::Load)),
                 ("load_rate", kind(load_rate, Step::LoadRate)),
                 ("end_load", kind(end_load, Step::EndLoad)),
                 ("together", kind(together, Step::Together)),
             ],
             "a step is one of `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, \
-             `restart`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, `load`, \
-             `load_rate`, `end_load` and `together`",
+             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, \
+             `load`, `load_rate`, `end_load` and `together`",
         )
     }
 }
 
-/// Requests of the harness.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendStep {
-    /// The name the expected answers call these requests by.
     #[serde(rename = "as")]
     pub name: String,
-    /// Where the requests go: unwritten, to the gateway. A worker's name
-    /// sends them to that worker itself, past the gateway.
+    #[serde(default, deserialize_with = "non_null_to")]
     pub to: Option<String>,
-    /// How many requests.
     #[serde(default = "one")]
     pub count: u32,
-    /// Whether the requests leave together. Unwritten, each leaves when the
-    /// one before it was answered.
     #[serde(default)]
     pub at_once: AtOnce,
-    /// Whether the requests stay open: no answer of them is read, and the
-    /// script goes on when the workers have counted them. They end with the
-    /// cell.
     #[serde(default)]
     pub open: bool,
-    /// Whether the gateway holds the open requests: the script goes on when
-    /// the gateway has counted them held, and no worker counts them.
     #[serde(default)]
     pub held: bool,
-    /// The route. Unwritten, the chat route.
     pub path: Option<String>,
-    /// Headers of each request. A value may hold a placeholder.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// The size of the prompt, in tokens, of the chat the harness writes
-    /// where the send states no `body`.
     pub prompt_tokens: Option<u32>,
-    /// The body of each request. Unwritten, a short chat. A text of it may
-    /// hold a placeholder. A `null` that is written is sent as `null`.
     #[serde(default, deserialize_with = "written")]
     pub body: Option<Value>,
-    /// The gateway the requests go to, by name.
     #[serde(default, deserialize_with = "key_written")]
     pub via: Written<String>,
-    /// When the client drops each request.
     #[serde(default, deserialize_with = "key_written")]
     pub cancel: Written<Cancel>,
-    /// The outcomes with which an open request may end by itself.
     #[serde(default, deserialize_with = "key_written")]
     pub ends: Written<Vec<Ending>>,
 }
@@ -220,16 +193,13 @@ fn one() -> u32 {
     1
 }
 
-/// How many requests of a send are in flight at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(
     untagged,
     expecting = "`true`, `false` or the most requests in flight at once"
 )]
 pub enum AtOnce {
-    /// `true`: every request leaves at once.
     Together(bool),
-    /// The most requests in flight at once.
     AtMost(u32),
 }
 
@@ -240,29 +210,22 @@ impl Default for AtOnce {
 }
 
 impl AtOnce {
-    /// Whether the requests leave together, not each when the one before it
-    /// was answered.
     pub fn together(self) -> bool {
         self != Self::Together(false)
     }
 }
 
-/// When the client drops each request of a send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cancel {
-    /// Milliseconds after the request left.
     pub after_ms: Option<u64>,
-    /// After this many events of its stream.
     pub after_events: Option<u64>,
 }
 
-/// An outcome with which an open request may end by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ending {
     pub status: u16,
-    /// The code in the body: `error.code`.
     pub code: Option<String>,
 }
 
@@ -272,30 +235,28 @@ fn written<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error
     Value::deserialize(from).map(Some)
 }
 
-/// A pause of the script.
+/// Rejects an explicit `null` on `send.to` so it cannot silently combine with `via`.
+fn non_null_to<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(from)?
+        .ok_or_else(|| de::Error::custom("`send.to` is null: name a worker, or leave the key out"))
+        .map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Wait {
-    /// How long, in milliseconds.
     pub ms: u64,
 }
 
-/// A load that a mock worker states in its reports, in the place of its own
-/// counts, from the step on: the body of its admin API's
-/// `POST /admin/load/{name}`, `{name}` the worker's name in its process.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateLoad {
-    /// The worker, by the cell's name.
     pub worker: String,
-    /// The fields stated, as `num_waiting_reqs: 8`.
     pub load: serde_json::Map<String, Value>,
-    /// The rank whose load it is, of a worker with data-parallel ranks.
     #[serde(default, deserialize_with = "key_written")]
     pub rank: Written<u32>,
 }
 
-/// The fields a mock worker's `POST /admin/load/{name}` takes.
 const LOAD_FIELDS: [&str; 11] = [
     "num_running_reqs",
     "num_waiting_reqs",
@@ -311,7 +272,6 @@ const LOAD_FIELDS: [&str; 11] = [
 ];
 
 impl StateLoad {
-    /// The step held against the cell's names and the fields a worker takes.
     pub(super) fn check(&self, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
         if self.rank.is_some() {
             return Err(not_supported_yet("`state_load.rank`"));
@@ -329,36 +289,25 @@ impl StateLoad {
     }
 }
 
-/// A pause of the script that ends when a condition holds, and fails the
-/// cell when it does not hold in time.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "UntilFile")]
 pub struct Until {
-    /// What the script waits for.
     pub condition: Condition,
-    /// How long the script waits for it, in milliseconds.
     pub within_ms: u64,
 }
 
-/// What an `until` waits for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Condition {
-    /// What the gateway last read of a worker's load report.
     ReportRead(ReportRead),
-    /// How many workers are held overloaded.
     Overloaded(u64),
-    /// The controller replica that leads.
     Leader(String),
-    /// How many requests of a load have their answer.
     Answered(UntilCount),
-    /// How many requests of an open send have ended by themselves.
     Ended(UntilCount),
-    /// A series of the gateway's metrics page.
     Metric(Metric),
+    Ready(String),
 }
 
 impl Condition {
-    /// The condition's key in the file.
     pub fn word(&self) -> &'static str {
         match self {
             Self::ReportRead(_) => "report_read",
@@ -367,11 +316,11 @@ impl Condition {
             Self::Answered(_) => "answered",
             Self::Ended(_) => "ended",
             Self::Metric(_) => "metric",
+            Self::Ready(_) => "ready",
         }
     }
 }
 
-/// An `until` as the file writes it: one condition and its time.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntilFile {
@@ -387,6 +336,8 @@ struct UntilFile {
     ended: Written<UntilCount>,
     #[serde(default, deserialize_with = "key_written")]
     metric: Written<Metric>,
+    #[serde(default, deserialize_with = "key_written")]
+    ready: Written<String>,
     #[serde(default = "ten_seconds")]
     within_ms: u64,
 }
@@ -399,6 +350,7 @@ impl TryFrom<UntilFile> for Until {
             [
                 kind(file.report_read, Condition::ReportRead),
                 kind(file.metric, Condition::Metric),
+                kind(file.ready, Condition::Ready),
             ],
             [
                 ("overloaded", kind(file.overloaded, Condition::Overloaded)),
@@ -406,8 +358,8 @@ impl TryFrom<UntilFile> for Until {
                 ("answered", kind(file.answered, Condition::Answered)),
                 ("ended", kind(file.ended, Condition::Ended)),
             ],
-            "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended` \
-             and `metric`",
+            "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended`, \
+             `metric` and `ready`",
         )?;
         Ok(Self {
             condition,
@@ -420,8 +372,6 @@ fn ten_seconds() -> u64 {
     10_000
 }
 
-/// The load reports an `until` waits for: one worker's, or `every` listed
-/// worker's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportRead {
     Worker(LoadRead),
@@ -456,55 +406,48 @@ impl<'de> de::Visitor<'de> for ReportReadVisitor {
     }
 }
 
-/// A count of the requests of a load or of a send.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UntilCount {
-    /// The load or the send, by its `as` name.
     pub of: String,
     pub count: u64,
 }
 
-/// What the gateway last read of a worker's load report.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadRead {
-    /// The worker whose report it is.
     pub worker: String,
-    /// The requests the report counts as running.
     pub running: Option<Bound>,
-    /// The requests the report counts as waiting in the worker's own queue.
     pub waiting: Option<Bound>,
 }
 
 impl SendStep {
-    /// The send held against the cell's names.
     pub(super) fn check(
         &self,
         known: &impl Fn(&str) -> Result<()>,
         filled: &impl Fn(&str, bool) -> Result<()>,
     ) -> Result<()> {
-        let unsupported = first_written([
-            (self.via.is_some(), "`send.via`"),
-            (self.cancel.is_some(), "`send.cancel`"),
-            (self.ends.is_some(), "`send.ends`"),
-            (
-                matches!(self.at_once, AtOnce::AtMost(_)),
-                "`send.at_once` as a number",
-            ),
-        ]);
-        if let Some(word) = unsupported {
-            return Err(not_supported_yet(word));
+        if matches!(self.at_once, AtOnce::AtMost(_)) {
+            return Err(not_supported_yet("`send.at_once` as a number"));
         }
+        ensure!(
+            self.via != Some(None),
+            "`send.via` is null: name a gateway, or leave the key out"
+        );
+        ensure!(
+            self.to.is_none() || self.via.is_none(),
+            "a send states `to` or `via`, not both"
+        );
         ensure!(self.count >= 1, "a send of no request");
         if let Some(worker) = &self.to {
             known(worker)?;
         }
-        // Only the gateway holds a request, and only one that stays open.
         ensure!(
             !self.held || (self.open && self.to.is_none()),
             "a send `held` is open and goes to the gateway"
         );
+        self.check_cancel()?;
+        self.check_ends()?;
         ensure!(
             self.body.is_none() || self.prompt_tokens.is_none(),
             "a send states `body` or `prompt_tokens`, not both"
@@ -522,10 +465,8 @@ impl SendStep {
             );
         }
         for (name, value) in &self.headers {
-            // A request with a header that is none would never leave. What
-            // fills a placeholder is an address or a number, so the text
-            // as written tells. The refusal names the header and leaves
-            // its value out: a value may be a credential.
+            // A header that is none would never leave; the refusal names the header and leaves its
+            // value out, as a value may be a credential.
             ensure!(
                 HeaderName::from_bytes(name.as_bytes()).is_ok(),
                 "`{name}` is no name a header can carry"
@@ -541,10 +482,70 @@ impl SendStep {
         }
         Ok(())
     }
+
+    fn check_cancel(&self) -> Result<()> {
+        let cancel = match self.cancel {
+            None => return Ok(()),
+            Some(None) => bail!(
+                "`send.cancel` is null: name `after_ms` or `after_events`, or leave the key out"
+            ),
+            Some(Some(cancel)) => cancel,
+        };
+        ensure!(
+            self.open && self.to.is_none(),
+            "a send with `cancel` is open and goes to the gateway"
+        );
+        match (cancel.after_ms, cancel.after_events) {
+            (Some(0), None) => bail!("`send.cancel.after_ms` is 0: wait at least 1 ms"),
+            (None, Some(0)) => bail!("`send.cancel.after_events` is 0: read at least 1 event"),
+            (Some(_), None) => Ok(()),
+            (None, Some(_)) => {
+                ensure!(
+                    self.body
+                        .as_ref()
+                        .is_some_and(|body| body["stream"] == true),
+                    "`send.cancel.after_events` asks for a stream (`body.stream: true`)"
+                );
+                Ok(())
+            }
+            (None, None) => bail!("`send.cancel` states neither `after_ms` nor `after_events`"),
+            (Some(_), Some(_)) => bail!("`send.cancel` states both `after_ms` and `after_events`"),
+        }
+    }
+
+    fn check_ends(&self) -> Result<()> {
+        let ends = match &self.ends {
+            None => return Ok(()),
+            Some(None) => {
+                bail!("`send.ends` is null: name one or more outcomes, or leave the key out")
+            }
+            Some(Some(ends)) => ends,
+        };
+        ensure!(self.open, "a send with `ends` is open");
+        ensure!(!ends.is_empty(), "`send.ends` names no outcome");
+        for ending in ends {
+            let status = ending.status;
+            ensure!(
+                (100..600).contains(&status),
+                "`send.ends` names status {status}, which is no HTTP status"
+            );
+            ensure!(
+                !(200..300).contains(&status),
+                "`send.ends` names success status {status}: a whole 2xx answer already ends cleanly"
+            );
+            ensure!(
+                ending
+                    .code
+                    .as_deref()
+                    .is_none_or(|code| !code.trim().is_empty()),
+                "`send.ends` names an empty `code`"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl LoadRead {
-    /// The condition held against the cell's names.
     pub(super) fn check(&self, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
         known(&self.worker)?;
         ensure!(
@@ -555,8 +556,6 @@ impl LoadRead {
     }
 }
 
-/// A process killed: by name, or a controller replica at a point of its
-/// lease.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(
     untagged,
@@ -567,7 +566,6 @@ pub enum Kill {
     AtLease(KillAtLease),
 }
 
-/// A controller replica killed at a point of its lease.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KillAtLease {
@@ -575,7 +573,6 @@ pub struct KillAtLease {
     pub at: Renewal,
 }
 
-/// A point of a lease, by its renewal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Renewal {
     #[serde(rename = "after-renewal")]
@@ -584,7 +581,8 @@ pub enum Renewal {
     Before,
 }
 
-/// A worker's health, as its health route answers it from the step on.
+/// Whether a mock worker's health check answers as serving from the step
+/// on, set through its admin API's `POST /admin/serving/{port}`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Health {
@@ -592,7 +590,6 @@ pub struct Health {
     pub serving: bool,
 }
 
-/// Whether a worker sends load reports from the step on.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reports {
@@ -600,26 +597,12 @@ pub struct Reports {
     pub muted: bool,
 }
 
-/// The policy spec replaced by another file of the cell's folder.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpecChange {
-    pub file: String,
-    /// Whether the new spec is to be refused, and the old one kept.
-    #[serde(default)]
-    pub refused: bool,
-}
-
-/// Requests started at a rate, in the background, until an `end_load`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadStep {
-    /// The name the expected answers and later steps call the load by.
     #[serde(rename = "as")]
     pub name: String,
-    /// Requests a second.
     pub rate: u32,
-    /// As a send's.
     pub via: Option<String>,
     pub path: Option<String>,
     #[serde(default)]
@@ -629,19 +612,19 @@ pub struct LoadStep {
     pub body: Option<Value>,
 }
 
-/// A load's new rate.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadRate {
-    /// The load, by its `as` name.
     pub of: String,
-    /// Requests a second.
     pub rate: u32,
 }
 
-/// One send of a `together` step.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TogetherSend {
     pub send: SendStep,
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cell/step/tests.rs"]
+mod tests;

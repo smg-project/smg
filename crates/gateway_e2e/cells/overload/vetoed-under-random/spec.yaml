@@ -1,6 +1,11 @@
 # Each request goes to a worker drawn at random among those under the
 # host's overload thresholds.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   draw:
     filter: [healthy, not-overloaded]
@@ -8,3 +13,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: draw
+    admission: worker_load

@@ -1,26 +1,5 @@
-//! Qwen3: reasoning between `<think>` and `</think>`, each tool call between `<tool_call>` and
-//! `</tool_call>`, everything else content. Inside the call markers the family writes one of two
-//! syntaxes ([`CallSyntax`]): Qwen3 a JSON object, `{"name": …, "arguments": {…}}`; Qwen 3.5
-//! and later and Qwen3-Coder the tags `<function=NAME>` and `<parameter=KEY>` around each value's
-//! text, which the request's tools type, an object or a list written as JSON, one function block
-//! per pair of markers as the template writes it and several in one as a model may write a
-//! parallel answer. Qwen 3.5 puts the
-//! value on a line of its own and MiMo writes it between the tags directly, which the syntax's
-//! [`Placement`] says.
-//!
-//! The table carries the parts of its chat template's layout the tags write: after the
-//! thought's close the Qwen3 and Qwen 3.5 templates write two newlines before the content or the
-//! first call (`</think>\n\n<tool_call>`), so a forced call written where the close left the
-//! engine begins with them, as the template writes it, and the call's marker is not the grammar's
-//! first text ([`Format::grammar_for`]). MiMo's template writes what follows right after the
-//! close, so the table under the direct placement carries none; the NVIDIA Nemotron 3 groups and
-//! Step 3.5 Flash, which read with the tagged table, write one newline there, which their entries
-//! in `groups.json` carry in the table's place (`after`). The thought the model opens and closes
-//! itself: a `<tool_call>` inside it is thought text, as the template reads it. Between two calls
-//! the templates write one newline, which the table carries too; a required turn's tag takes it
-//! once or twice, since the LFM3 templates and d1-2B's write two.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! After `</think>` the Qwen3 and Qwen 3.5 templates write two newlines, which the table carries so
+//! a forced call's marker is not the grammar's first text; MiMo's writes none.
 
 #[cfg(test)]
 use crate::tagged::Spelling;
@@ -29,15 +8,12 @@ use crate::{
     tagged::Placement,
 };
 
-/// The Qwen3 table, with the call syntax the checkpoint writes; under the direct placement
-/// (MiMo) without the thought layout, whose two newlines after the close that template does not
-/// write, and with nothing between two calls, as that template writes them.
+/// Under the direct placement (MiMo) the table has no thought layout and nothing between two calls,
+/// as that template writes them.
 pub fn qwen3(syntax: CallSyntax) -> Format {
     under_call_markers("qwen3", "<tool_call>", "</tool_call>", syntax)
 }
 
-/// The table of [`qwen3()`] under a name and a pair of call markers of its own: what a family
-/// takes that writes Qwen3's turn between other call markers ([`zaya()`](super::zaya())).
 pub(super) fn under_call_markers(
     name: &str,
     call_open: &str,
@@ -82,7 +58,6 @@ mod tests {
         CallIds::from_nonce("0123456789abcdef00000000").expect("24 hex")
     }
 
-    /// An engine whose ids count from the one nonce, so that the events of two engines compare.
     fn engine(format: Format, declared: Declared) -> Engine {
         Engine::with_call_ids(Arc::new(format), declared, ids())
     }
@@ -115,8 +90,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// Events with adjacent text of one kind joined and argument fragments joined per call, so two
-    /// chunkings compare by what they said.
     fn joined(events: Vec<Event<'static>>) -> Vec<Event<'static>> {
         let mut out: Vec<Event<'static>> = Vec::new();
         for event in events {
@@ -150,9 +123,6 @@ mod tests {
         out
     }
 
-    /// A call whose arguments are not JSON carries them as the model wrote them and says once,
-    /// with no bytes, that they are no JSON; nothing leaks into content, and the pieces say what
-    /// the whole says.
     #[test]
     fn arguments_that_are_not_json_stay_the_calls_own_and_are_said_to_be_no_json() {
         let output = "<tool_call>\n{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}\n</tool_call>";
@@ -228,8 +198,6 @@ mod tests {
                 Event::Reasoning(Text::uncounted("\nThe user asks.\n")),
                 dropped("</think>"),
                 Event::ReasoningEnd,
-                // The template's two newlines before the call: held until the call's opener
-                // said they were its spacing, not content.
                 Event::Dropped {
                     text: Text::uncounted("\n\n"),
                     why: DropReason::Whitespace,
@@ -322,8 +290,6 @@ mod tests {
         assert_eq!(bytes(&events), output);
     }
 
-    /// The content text of the events, in order.
-    /// The whitespace the engine dropped as the template's spacing, event by event.
     fn spacing<'a>(events: &'a [Event<'_>]) -> Vec<&'a str> {
         events
             .iter()
@@ -337,8 +303,6 @@ mod tests {
             .collect()
     }
 
-    /// The content deltas a client of the stream receives when `pieces` arrive one by one after
-    /// `prompt`: the content of each feed's events, the end's included, empty ones left out.
     fn content_deltas(format: Format, prompt: &str, pieces: &[&str]) -> Vec<String> {
         let mut parser = Engine::new(format, weather_declared());
         let mut out = Events::new();
@@ -369,8 +333,6 @@ mod tests {
         deltas
     }
 
-    /// `text` cut into the pieces a tokenizer makes of it: at every newline and every marker,
-    /// which the family writes as tokens of their own.
     fn tokens_of(text: &str) -> Vec<&str> {
         let mut pieces = Vec::new();
         let mut rest = text;
@@ -400,8 +362,6 @@ mod tests {
             whole.last(),
             Some(Event::Finish { tool_calls: 2, .. })
         ));
-        // Byte by byte and token by token the events are the same, and no feed's events carry
-        // content: a client of the stream gets no content delta, as the whole answer has none.
         let whole = joined(whole);
         let per_char: Vec<&str> = output
             .char_indices()
@@ -423,7 +383,6 @@ mod tests {
 
     #[test]
     fn the_tagged_syntax_streams_no_content_for_the_spacing_after_the_thought_or_between_calls() {
-        // Qwen 3.5's prompt opens the thought; the model closes it at once and writes two calls.
         let prompt = "<|im_start|>assistant\n<think>\n";
         let output = format!("\n</think>\n\n{TAGGED_CALL}\n{TAGGED_CALL}");
         let whole = after_prompt(prompt, &output);
@@ -443,14 +402,11 @@ mod tests {
                 "{pieces:?}"
             );
         }
-        // Two newlines between two calls, as a group's own template writes them, are spacing too.
         let doubled = format!("\n</think>\n\n{TAGGED_CALL}\n\n{TAGGED_CALL}");
         let events = after_prompt(prompt, &doubled);
         assert_eq!(content(&events), "");
         assert_eq!(spacing(&events), ["\n\n", "\n\n"]);
         assert_eq!(arguments_of(&events, 1), r#"{"city": "Paris", "days": 3}"#);
-        // Text after the thought keeps the spacing around it as content, whole and streamed:
-        // the stream shows the spacing with the text it belongs to.
         let output = format!("\n</think>\n\nSure.\n{TAGGED_CALL}");
         let events = after_prompt(prompt, &output);
         assert_eq!(content(&events), "\n\nSure.\n");
@@ -463,8 +419,6 @@ mod tests {
 
     #[test]
     fn the_tokens_of_a_held_lead_are_counted_where_the_lead_leaves() {
-        // The spacing's own tokens are counted in the whitespace event that drops it, and the
-        // sum over the events is still the number of tokens.
         let tokens = [
             "<think>",
             "\nplan",
@@ -549,8 +503,6 @@ mod tests {
 
     #[test]
     fn a_closing_marker_with_nothing_open_is_content_and_a_fenced_marker_is_a_marker() {
-        // The close stays in the content where the model put it; the event of no bytes before it
-        // says the table read no frame there.
         let events = run(&["a</think>b"], EngineFinish::Stop);
         assert_eq!(
             events[..3],
@@ -743,7 +695,6 @@ mod tests {
         );
     }
 
-    /// The spans of `tokens`, each a run of bytes, as one delta's spans.
     fn spans_of(tokens: &[&str]) -> Vec<TokenSpan> {
         let mut at = 0;
         tokens
@@ -1074,13 +1025,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// A parameter written in XML-attribute style, `<parameter name="city">`, which the tagged
-    /// syntax has no tag for: the call is delivered with no arguments and no close, so its
-    /// arguments are no JSON value (a chat client's own reader refuses them, the Responses item
-    /// says `incomplete`, the Messages block keeps the `{}` a cut call's has) where every client
-    /// read a well-formed `{}` before; the model's lines are refused, byte for byte, the
-    /// whitespace between the words included, never the chat message's content nor a delta, at
-    /// every cut alike.
     #[test]
     fn an_xml_attribute_parameter_is_refused_never_content_and_the_call_is_no_whole_call() {
         let output = concat!(
@@ -1235,8 +1179,6 @@ mod tests {
 
     #[test]
     fn two_function_blocks_in_one_block_are_two_calls_under_either_placement() {
-        // The template writes one `<tool_call>` block per call; a parallel answer may put its
-        // function blocks in one, which the engines' own parsers read as the calls they are.
         let shapes = [
             (
                 Placement::OwnLine,
@@ -1255,8 +1197,6 @@ mod tests {
                 ),
             ),
         ];
-        // Both functions declared: the engine announces a call to an undeclared one, and the
-        // subject here is the block's shape.
         let two_tools = || {
             use openai_protocol::common::{Function, Tool};
             use serde_json::json as value;
@@ -1340,10 +1280,6 @@ mod tests {
     #[test]
     fn a_tagged_block_its_marker_closes_inside_a_string_closes_it_there_and_a_cut_stream_does_not()
     {
-        // The block's closing marker arrives before `</function>`, inside a string: the model
-        // ended the call, so the string is closed with the value's bytes whole, under one
-        // `Malformed { OpenAtTheMarker }` event of no bytes right before the closing quote, and
-        // the arguments read as JSON.
         let output = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar</tool_call>";
         let events = run_tagged(&[output], EngineFinish::Stop);
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Par"}"#);
@@ -1373,7 +1309,6 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 1, .. })
         ));
-        // The stream is cut instead: nothing closes, and the region is unterminated.
         let output = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar";
         let events = run_tagged(&[output], EngineFinish::Length);
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Par"#);
@@ -1413,7 +1348,6 @@ mod tests {
         assert_eq!(arguments_of(&whole, 0), r#"{"city": "Paris", "days": 3}"#);
     }
 
-    /// The prompt, then the whole output in one delta, then the engine's stop.
     fn after_prompt(prompt: &str, output: &str) -> Vec<Event<'static>> {
         let mut parser = engine(
             qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine)),
@@ -1443,8 +1377,7 @@ mod tests {
 
     #[test]
     fn a_prompt_that_opens_the_thought_starts_the_output_in_reasoning() {
-        // Qwen 3.5's generation prompt ends with `<think>\n`. bellwether's qwen3.5-27b parse
-        // cases: an empty thought, closed at once, then the call.
+        // Qwen 3.5's generation prompt ends with `<think>\n`.
         let output = format!("\n</think>\n\n{TAGGED_CALL}");
         let events = after_prompt("<|im_start|>assistant\n<think>\n", &output);
         assert_eq!(
@@ -1463,7 +1396,6 @@ mod tests {
         assert_eq!(bytes(&events), output);
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Paris", "days": 3}"#);
 
-        // A thought the stream ends inside is closed at the end, as one the model opened is.
         let events = after_prompt("<think>\n", "still");
         assert_eq!(
             events[..3],
@@ -1474,12 +1406,9 @@ mod tests {
             ]
         );
 
-        // Thinking disabled: the prompt closed the thought itself, and the output is content.
         let events = after_prompt("<|im_start|>assistant\n<think>\n\n</think>\n\n", "Hello");
         assert_eq!(events[0], Event::Content(Text::uncounted("Hello")));
 
-        // Qwen3's prompt opens nothing, and the model's own `<think>` is read as before; a
-        // thought in an earlier turn of the prompt is closed there and opens nothing either.
         for prompt in [
             "<|im_start|>assistant\n",
             "<think>\nearlier\n</think>\n\nHi<|im_end|>\n<|im_start|>assistant\n",
@@ -1493,8 +1422,6 @@ mod tests {
         }
     }
 
-    /// The prompt, then the whole output in one delta, then the engine's stop, under the JSON
-    /// syntax.
     fn after_prompt_json(prompt: &str, output: &str) -> Vec<Event<'static>> {
         let mut parser = engine(qwen3(CallSyntax::Json), Declared::default());
         let mut out = Events::new();
@@ -1521,9 +1448,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_the_turn_the_model_writes_not_from_its_start() {
-        // A stray `<tool_call>` in the user's turn, and the generation prompt opens the thought:
-        // the output is the thought, not content (smg #2839, Alex's probe against the parser
-        // this table replaced, which read the prompt's tail by its last `<think>`).
         let output = "The user asks about the marker.\n</think>\n\nIt opens a tool call.";
         for prompt in [
             "<|im_start|>user\nWhy did you print <tool_call> there?<|im_end|>\n\
@@ -1544,8 +1468,6 @@ mod tests {
                 );
             }
         }
-        // An earlier call whose arguments hold `<think>`, closed in its own turn: the output is
-        // content, as the model wrote no thought (the replaced parser read it as reasoning).
         let prompt = "<|im_start|>assistant\n<tool_call>\n\
                       {\"name\": \"write\", \"arguments\": {\"text\": \"<think>\"}}\n\
                       </tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n\
@@ -1556,8 +1478,6 @@ mod tests {
 
     #[test]
     fn a_table_whose_first_state_emits_arguments_starts_inside_a_call() {
-        // No marker before the call: the engine opens it at the start, and the output's first
-        // bytes are the call's.
         let bare = Format::new("bare")
             .state("call", Emits::Arguments)
             .calls(CallSyntax::Json);
@@ -1594,10 +1514,8 @@ mod tests {
 
     #[test]
     fn a_model_with_another_chat_template_names_its_own_turn_opener() {
-        // K-EXAONE writes Qwen3's markers under its own template: a turn opens with
-        // `<|assistant|>`, and the generation prompt ends `<|assistant|>\n<think>\n`. With the
-        // table's ChatML opener the whole prompt would be replayed, and a stray `<tool_call>` in
-        // the user's turn would leave the engine in content (smg #2841, Alex's probe).
+        // K-EXAONE writes Qwen3's markers under its own template, whose turn opens with
+        // `<|assistant|>`.
         let prompt = "<|user|>\nWhy did you print <tool_call> there?<|endofturn|>\n\
                       <|assistant|>\n<think>\n";
         let output = "The user asks about the marker.\n</think>\n\nIt opens a tool call.";
@@ -1630,8 +1548,6 @@ mod tests {
         assert_eq!(reasoning(&events), "The user asks about the marker.\n");
     }
 
-    /// The table with the tagged syntax at `placement`, for a `submit_patch` tool whose `patch`
-    /// is a declared string, as bellwether's swebench call cases declare it.
     fn submit_patch(placement: Placement) -> Engine {
         use openai_protocol::common::{Function, Tool};
         use serde_json::json as value;
@@ -1655,11 +1571,6 @@ mod tests {
 
     #[test]
     fn a_value_written_between_the_tags_directly_keeps_the_newline_it_ends_with() {
-        // MiMo writes `<parameter=KEY>`, the value and `</parameter>` with no newline between
-        // them, where Qwen 3.5 puts the value on a line of its own: bellwether's
-        // mimo-v2.5/parse/swebench-*-call-* cases, whose patch ends in a newline, came back a byte
-        // short under the Qwen 3.5 reading (smg-lab #110). Each template's own shape gives the
-        // value back whole under its placement, at every cut.
         let patch = "diff --git a/f b/f\n-x\n+y\n";
         let expected = format!(
             "{{\"patch\": {}}}",
@@ -1710,8 +1621,6 @@ mod tests {
                 assert_eq!(bytes(&events), *output, "{placement:?} cut at {cut}");
             }
         }
-        // Under the direct placement a value of one newline is one newline, spaces are spaces,
-        // and nothing is nothing.
         for (value, expected) in [("\n", "\"\\n\""), ("  ", "\"  \""), ("", "\"\"")] {
             let output = format!(
                 "<tool_call>\n<function=submit_patch>\n<parameter=patch>{value}</parameter>\n\
@@ -1784,8 +1693,6 @@ mod tests {
         ));
     }
 
-    /// The tool `get_weather` of [`weather_declared()`] and one without parameters, as a request lists
-    /// them.
     fn weather_tools() -> Vec<openai_protocol::common::Tool> {
         use openai_protocol::common::{Function, Tool};
         use serde_json::json as value;
@@ -1811,7 +1718,6 @@ mod tests {
         ]
     }
 
-    /// The two tables that carry the thought layout, each with a call as its syntax writes it.
     fn tables_with_a_call() -> [(Format, &'static str); 2] {
         [
             (qwen3(CallSyntax::Json), CALL_WITH_DAYS),
@@ -1825,7 +1731,6 @@ mod tests {
     const CALL_WITH_DAYS: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \
         {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>";
 
-    /// The events of `pieces` after the turn's opener, read by `format` with the weather tool.
     fn read_with(format: &Format, pieces: &[&str]) -> Vec<Event<'static>> {
         drive(
             &mut engine(format.clone(), weather_declared()),
@@ -1836,12 +1741,6 @@ mod tests {
 
     #[test]
     fn a_prompt_with_thinking_off_has_written_the_templates_two_newlines_itself() {
-        // A request with thinking switched off closes an empty thought in the prompt and writes
-        // the two newlines after it (`<think>\n\n</think>\n\n` at the prompt's end): the table
-        // reads that from the prompt, as the gateway does beside `reasoning_open`, and a forced
-        // call written from there is the calls at once on every start, the newlines not written a
-        // second time. The thinking-on prompt has written nothing, and MiMo's table carries no
-        // layout to have written.
         use crate::testing::a_forced_tag_after_a_prompt_that_wrote_the_templates_text;
         let tools = weather_tools();
         let off = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -1862,16 +1761,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_after_the_thoughts_close_begins_with_the_templates_two_newlines() {
-        // The Qwen3 and Qwen 3.5 templates write two newlines after the thought's close before
-        // the content or the first call, and the table carries that part of its layout. Where the
-        // grammar starts after the close (after the gate of the engine's reasoning parser, with
-        // the prompt's thought closed or open; after the thought a free-text prefix or a tag of
-        // the thought wrote), the calls' tag begins with them, so the call's marker is not the
-        // grammar's first text: an engine that takes a marker the model rehearses inside its
-        // thought for the thought's end cannot start the forced call there once the marker cannot
-        // start the grammar. With the thought closed, at the first token or where the engine does
-        // not say, the calls at once, as before. MiMo's table, the direct placement, says no
-        // thought in its layout: its template writes what follows right after the close.
         use crate::grammar::{GrammarStart, Options};
         let tools = weather_tools();
         for format in [
@@ -1909,10 +1798,6 @@ mod tests {
     #[test]
     fn a_forced_call_written_after_the_thoughts_close_reads_as_the_call_with_the_rehearsal_as_thought(
     ) {
-        // The tag's shape on an engine whose grammar starts after the thought's close: the thought
-        // with the call's format rehearsed inside it, its close, the template's two newlines and
-        // the call. The rehearsal is thought text, the newlines the template's, the call the call;
-        // whole, one character at a time and at every cut, under both syntaxes.
         for (format, call) in tables_with_a_call() {
             let rehearsed = format!("\nThe user wants the forecast. The format is {call}. So:\n");
             let output = format!("<think>{rehearsed}</think>\n\n{call}");
@@ -1934,12 +1819,6 @@ mod tests {
 
     #[test]
     fn a_call_marker_inside_the_thought_stays_thought_text() {
-        // An engine whose reasoning gate took the rehearsed marker for the thought's end and
-        // started a forced call there wrote the call inside the thought, the output ending there;
-        // the table reads it as the template does: thought text, no call, `stop`. The tag no
-        // longer lets such an engine start there (its first text after the close is the
-        // template's newlines, not the marker); the reading is pinned here, whole, one character
-        // at a time and at every cut, under both syntaxes.
         for (format, call) in tables_with_a_call() {
             let thought = format!("\nThe user wants the forecast. The format is {call}");
             let output = format!("<think>{thought}");

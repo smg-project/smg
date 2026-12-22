@@ -1,12 +1,3 @@
-//! A count that tracked no ends cannot distinguish earlier sends still in flight. When the
-//! first load limit starts tracking ends or a push lifts a time limit here, the new count
-//! treats such inherited sends as ended, even without a report. Their ends cannot subtract
-//! later sends. When lifting a time limit, another profile's untimed count that tracked
-//! every send and end can preserve both instead.
-//!
-//! With unchanged count settings, both engines share one map even if reversing the filters
-//! rebuilds the profile. `succeed_again` is the last takeover before the new spec takes effect.
-
 use super::*;
 
 /// Use fresh lists because each retains what the spec built for it throughout its lifetime.
@@ -87,7 +78,6 @@ fn a_push_that_lifts_a_time_limit_reads_the_sends_from_the_push_on() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// Here the timed copy keeps the in-flight send past completion until expiry.
 #[test]
 fn a_push_that_sets_a_time_limit_leaves_the_load_limits_sends_as_they_stand() {
     let engine = hosted(&counting(1, None, None));
@@ -173,8 +163,6 @@ fn a_push_that_turns_the_first_load_limit_on_reads_the_sends_from_the_push_on() 
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// No surviving row saw the send during the absence. The return time protects the new row
-/// from its end even without a report.
 #[test]
 fn an_end_of_a_send_made_while_its_worker_was_away_takes_nothing_behind_the_return() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -203,7 +191,6 @@ fn an_end_of_a_send_made_while_its_worker_was_away_takes_nothing_behind_the_retu
     assert_eq!(load_limits_of(engine), [(0.0, 100.0, 1)]);
 }
 
-/// Here the unleased placement tells each count in force at dispatch about the send and its end.
 #[test]
 fn a_send_decided_ahead_of_the_first_load_limit_and_sent_behind_it_leaves_at_its_end() {
     let mut plain = stock("least_load");
@@ -242,8 +229,6 @@ fn a_send_decided_ahead_of_the_first_load_limit_and_sent_behind_it_leaves_at_its
     );
 }
 
-/// After lifting the time limit here, the copy takes ends from the new spec's leases onward.
-/// A send under an earlier lease counts as ended at dispatch.
 #[test]
 fn a_send_decided_ahead_of_a_lifted_time_limit_and_sent_behind_it_reads_as_nothing() {
     let engine = hosted(&counting(1, Some(60_000), None));
@@ -273,7 +258,6 @@ fn a_send_decided_ahead_of_a_lifted_time_limit_and_sent_behind_it_reads_as_nothi
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// Both specs track ends, so changing only the report delay preserves this leased send's end.
 #[test]
 fn a_send_decided_under_another_report_delay_and_sent_behind_the_push_counts_and_ends() {
     let engine = hosted(&counting(1, None, None));
@@ -316,8 +300,6 @@ fn a_send_decided_under_one_line_and_sent_under_the_next_counts_and_ends() {
     );
 }
 
-/// When enabling the first load limit, the final takeover must mark sends received by the
-/// old engine between takeovers as ended, even without a report or completion event.
 #[test]
 fn a_send_told_while_a_push_takes_over_reads_as_nothing() {
     let mut plain = stock("least_load");
@@ -325,7 +307,6 @@ fn a_send_told_while_a_push_takes_over_reads_as_nothing() {
     let engine = hosted(&plain);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
-    // The count holds a row of the worker ahead of the push.
     drop(sent(engine, &members, 0));
     let mut early = decided(engine, &members);
     let mut next = applied(&admitting(stock("least_load"), 2, sends_alone(100)));
@@ -347,8 +328,6 @@ fn a_send_told_while_a_push_takes_over_reads_as_nothing() {
     drop(early);
 }
 
-/// Like the gateway, the store must timestamp a removal even without a row, so an earlier
-/// lease's end cannot subtract a later row's send.
 #[test]
 fn a_stores_word_of_membership_states_its_instant_to_the_counts() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -382,7 +361,6 @@ fn a_stores_word_of_membership_states_its_instant_to_the_counts() {
     assert_eq!(flying, 1, "the row's own send stands");
 }
 
-/// Load limits read in-flight sends on rank zero here.
 fn flying_at(spec: &AppliedSpec, at: usize) -> u32 {
     let row = Candidate {
         id: WorkerId::from_address(&url(at)),
@@ -392,7 +370,6 @@ fn flying_at(spec: &AppliedSpec, at: usize) -> u32 {
     count.pass(&RequestFacts::default()).flying(&row).requests
 }
 
-/// Profile stages read the full count on rank zero here.
 fn held_at(spec: &AppliedSpec, at: usize) -> u32 {
     let row = Candidate {
         id: WorkerId::from_address(&url(at)),
@@ -402,8 +379,6 @@ fn held_at(spec: &AppliedSpec, at: usize) -> u32 {
     count.read(&RequestFacts::default(), &row).requests
 }
 
-/// Lifting the time limit here copies each row twice. Stages see all sends in the final
-/// copy. Load limits exclude them, and the copy misses ends sent to the old engine afterward.
 #[test]
 fn a_copy_reads_no_word_told_around_a_pushs_last_step() {
     let engine = hosted(&counting(1, Some(60_000), None));
@@ -442,8 +417,6 @@ fn a_rank_first_heard_while_a_push_does_its_work_enters_the_one_map() {
     assert_eq!(flying_at(&next, 0), 0, "its end takes its own part");
 }
 
-/// If a worker leaves between decision and dispatch, the second copy can restore its row.
-/// Apply the membership list after copying to drop that row before the push returns.
 #[test]
 fn a_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_step() {
     let engine = hosted(&admitting(stock("least_load"), 1, sends_alone(100)));
@@ -457,7 +430,6 @@ fn a_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_step() {
     late.sent(Side::Single);
     let standing = engine.document.load_full();
     assert_eq!(flying_at(&standing.spec, gone), 1, "the rank is entered");
-    // The new time limit requires a separate count here.
     let later = applied(&counting(2, Some(60_000), None));
     let pushed = engine.apply(later);
     pushed.expect("a number above the standing one");
@@ -476,8 +448,6 @@ fn a_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_step() {
     drop(late);
 }
 
-/// Replayed joins go to rebuilt stages, bypassing send counts. Even without a report, the
-/// new row uses the last real membership change to decide which ends count.
 #[test]
 fn a_send_decided_ahead_of_a_push_ends_on_the_row_it_lays_behind_it() {
     let engine = hosted(&admitting(stock("least_load"), 1, sends_alone(100)));
@@ -505,8 +475,6 @@ fn a_send_decided_ahead_of_a_push_ends_on_the_row_it_lays_behind_it() {
     );
 }
 
-/// Even when every reader is rebuilt, the shared count sees the old engine's first send to
-/// a rank after the final takeover.
 #[test]
 fn a_rank_first_heard_behind_a_pushs_last_step_is_counted_and_ends_on_its_own_row() {
     let engine = hosted(&admitting(stock("least_load"), 1, sends_alone(100)));
@@ -541,4 +509,64 @@ fn a_rank_first_heard_behind_a_pushs_last_step_is_counted_and_ends_on_its_own_ro
     assert_eq!(flying_at(&next, 0), 2, "both sends");
     drop(early);
     assert_eq!(flying_at(&next, 0), 1, "the later send stands whole");
+}
+
+#[test]
+fn a_send_decided_ahead_of_a_report_only_load_limit_is_not_stranded_under_a_later_send_limit() {
+    let report_only = |mut document: PolicySpec, number: u64, sample: u32| {
+        let written = json!({
+            "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }] }] },
+        });
+        let admission: Admission =
+            serde_json::from_value(written).expect("a well-formed admission");
+        document.generation = number;
+        document.explain.sample = sample;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document
+    };
+    for ttl_ms in [Some(60_000), None] {
+        for gen2_sample in [0, 1] {
+            let mut first = under(ttl_ms, None);
+            first.generation = 1;
+            first.explain.sample = 1;
+            let engine = hosted(&first);
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let mut early_done = decided(engine, &members);
+            let mut early_late = decided(engine, &members);
+            let second = applied(&report_only(under(None, None), 2, gen2_sample));
+            engine
+                .apply(second)
+                .expect("a number above the standing one");
+            asked(engine, &members);
+            early_done.sent(Side::Single);
+            early_late.sent(Side::Single);
+            drop(early_done);
+            drop(sent(engine, &members, 0));
+            let in_flight = (gen2_sample != 0).then(|| sent(engine, &members, 0));
+            let expected = if in_flight.is_some() { 1.0 } else { 0.0 };
+            let third = applied(&admitting(under(None, None), 3, sends_alone(100)));
+            engine
+                .apply(third)
+                .expect("a number above the standing one");
+            asked(engine, &members);
+            swept(engine);
+            assert_eq!(
+                load_limits_of(engine),
+                [(expected, 200.0, 2)],
+                "superseded sends must not count (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
+            );
+            drop(early_late);
+            swept(engine);
+            assert_eq!(
+                load_limits_of(engine),
+                [(expected, 200.0, 2)],
+                "completing the superseded send takes nothing (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
+            );
+            drop(in_flight);
+            swept(engine);
+            assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+        }
+    }
 }

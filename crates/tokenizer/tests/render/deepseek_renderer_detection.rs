@@ -703,6 +703,25 @@ DEFAULT_REASONING_EFFORT = "high""#;
         )
     }
 
+    /// A V4.1 checkpoint renders with its encoder whatever template it
+    /// ships, with the encoder's answers (its effort words).
+    #[test]
+    fn a_v41_checkpoint_with_a_chat_template_renders_with_its_encoder() {
+        let (tmp, tok) = write_v41_model_dir(None);
+        fs::write(
+            tmp.path().join("chat_template.jinja"),
+            "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
+        )
+        .unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render_v41_turn(&tokenizer, None, None).unwrap();
+        assert!(
+            out.contains("Reasoning Effort: 75 (range") && out.ends_with("<think>"),
+            "the encoder renders the prompt: {out}"
+        );
+        assert!(!tokenizer.native_reasoning_effort_values().is_empty());
+    }
+
     /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
     /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
     /// template writes 62, its 1017 and 1214 releases' 75, and the encoder
@@ -1229,6 +1248,33 @@ DEFAULT_REASONING_EFFORT = "high""#;
             tokenizer4.chat_template_content_format(),
             ChatTemplateContentFormat::String
         );
+    }
+
+    /// A V4 checkpoint that ships a chat template walking a message's
+    /// content parts renders with the V4 encoder, and the encoder reads a
+    /// message's content as one string: the tokenizer answers the string
+    /// format, so the gateway joins the text parts before the render instead
+    /// of handing the encoder a list it reads as no text.
+    #[test]
+    fn a_v4_checkpoint_with_a_parts_template_answers_the_encoders_string_format() {
+        let (tmp, tok) = write_dir(Some(&["DeepseekV4ForCausalLM"]));
+        fs::write(
+            tmp.path().join("chat_template.jinja"),
+            "{%- for m in messages -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endfor -%}",
+        )
+        .unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        assert_eq!(
+            tokenizer.chat_template_content_format(),
+            ChatTemplateContentFormat::String
+        );
+        for has_tools in [false, true] {
+            assert_eq!(
+                tokenizer.chat_template_content_format_for_request(has_tools),
+                ChatTemplateContentFormat::String,
+                "{has_tools}"
+            );
+        }
     }
 
     #[test]

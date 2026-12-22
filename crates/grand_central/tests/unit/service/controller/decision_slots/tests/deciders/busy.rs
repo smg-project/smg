@@ -1,6 +1,3 @@
-//! The budget checks at intake and handoff both require a whole microsecond.
-//! Both report expiry as `BudgetGoneOnArrival`. Expiry at intake does not raise `outlasted`.
-
 use super::*;
 
 /// A zero budget on the wire means none. Leave 999 ns to test expiry in the queue.
@@ -151,7 +148,6 @@ async fn a_replica_that_does_not_lead_says_so_before_it_reads_a_prompt_as_text()
     assert_eq!(bed.counts.texts.load(Ordering::Relaxed), 0);
 }
 
-/// A leader counts and rejects prompt text before the budget check.
 #[tokio::test]
 async fn a_prompt_as_text_whose_budget_is_gone_is_still_counted_as_a_text() {
     let mut bed = leading([Step::At(BUDGET)]);
@@ -166,7 +162,6 @@ async fn a_prompt_as_text_whose_budget_is_gone_is_still_counted_as_a_text() {
     assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
 }
 
-/// Handoff reuses the fence's clock read. Half the dispatch span isolates budget expiry.
 #[tokio::test]
 async fn a_decision_whose_budget_ended_while_it_was_made_leaves_as_busy_and_is_counted_apart() {
     let budget = DISPATCH_TTL / 2;
@@ -199,17 +194,13 @@ async fn a_decision_whose_budget_ended_while_it_was_made_leaves_as_busy_and_is_c
     assert_eq!(bed.script.readers.lock().len(), 7);
 }
 
-/// The first lead starts over an empty store, leaving the list unproven.
-/// Workers register after the take.
 fn unproven(steps: impl IntoIterator<Item = Step>) -> Bed {
     let journaled = journaled_at(&LeasePlace::Process, 0, 2);
-    // The election reports the take before the term and opening.
-    journaled.0.lead_taken();
+    journaled.0.lead_taken(1, true);
     journaled.0.lead_opened(Instant::now());
     bed_over(journaled, Some(preset("random", 1)), true, (2, 8), steps)
 }
 
-/// The leader still ends the first ask's undispatched lease before answering the retry `Busy`.
 #[tokio::test]
 async fn a_leader_that_holds_a_watch_for_its_unproven_list_answers_busy_until_it_is_proven() {
     let mut bed = unproven([]);
@@ -232,7 +223,6 @@ async fn a_leader_that_holds_a_watch_for_its_unproven_list_answers_busy_until_it
     assert_eq!((unspecified(&bed), bed.store.live(GATEWAY)), (3, 1));
 }
 
-/// Each decider checks the bound at intake without changing the stored word.
 #[tokio::test]
 async fn an_ask_taken_at_the_bound_of_an_unproven_list_is_decided_and_nothing_turned_the_word() {
     let minute = Duration::from_secs(60);
@@ -247,7 +237,6 @@ async fn an_ask_taken_at_the_bound_of_an_unproven_list_is_decided_and_nothing_tu
     assert!(bed.store.decides_nothing(bed.script.taken + minute));
 }
 
-/// The leadership check comes first. Reacquiring leadership proves no row.
 #[tokio::test]
 async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
     let mut bed = unproven([]);
@@ -256,7 +245,7 @@ async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
     assert_eq!(busy(&bed.ask(frame(1, 1)).await), Reason::NotLeader);
     let tick = bed.elector.tick(bed.script.taken).expect("the take");
     assert_eq!(tick, TickOutcome::Acquired { term: 2 });
-    bed.store.lead_taken();
+    bed.store.lead_taken(2, true);
     bed.store.set_term(2);
     let answer = bed.ask(frame(2, 1)).await;
     assert_eq!((busy(&answer), answer.term), (Reason::Unspecified, 2));
@@ -269,7 +258,6 @@ async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
 
 const UNSERVED: &str = "model-b";
 
-/// No watch is held. The worker may still register, so neither a shed nor a cause is counted.
 #[tokio::test]
 async fn a_leader_with_an_unproven_list_answers_busy_where_a_model_has_no_worker_yet() {
     let mut bed = unproven([]);
@@ -305,7 +293,6 @@ async fn a_leader_with_an_unproven_list_answers_busy_where_a_model_has_no_worker
     assert_eq!(unspecified(&bed), 2);
 }
 
-/// The engine counts the shed under `NoEndpoints` with no stage once proven or at the bound.
 #[tokio::test]
 async fn a_model_nobody_serves_is_shed_once_an_unproven_list_is_proven_and_at_its_bound() {
     let none = declined(proto::ShedReason::NoEndpoints, "none");
@@ -335,7 +322,6 @@ async fn a_model_nobody_serves_is_shed_once_an_unproven_list_is_proven_and_at_it
     assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
 }
 
-/// A named stage had workers to judge, so the healthy filter's shed still counts here.
 #[tokio::test]
 async fn a_shed_that_names_a_stage_stands_under_an_unproven_list() {
     let mut bed = unproven([]);

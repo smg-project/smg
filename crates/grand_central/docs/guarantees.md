@@ -102,7 +102,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | An incoming `Decide` frame, unknown fields included | 64 KiB |
 | A request ID | 1 to 256 bytes |
 | The headers of a request | 256, at positions 0 to 255 |
-| The credits of a decide stream | 128 |
+| The credits of a decide stream | 1,024 |
 | The decide streams of a gateway | 256 |
 | The wait for `Hello` | 5 seconds |
 | The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
@@ -346,9 +346,39 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A shared lease keeps a ring of watched events for replication.
   Load reports are not replicated.
 
+- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies`.
+  The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
+  Older peers can still follow without copies.
+
+- On reconnect, the optional request header `x-smg-rate-limit-through-bin` gives the generation followed by one position per limit in policy order.
+  Each field is a big-endian 64-bit integer.
+  Each position covers installed spending in the hello's term.
+  Zero means the limit still needs its first copy.
+
+- With copies enabled, `StepDown` waits for all initial copies, their replacements or the policy that removes the limits.
+  Pointers earn no credit.
+  Later samples preserve reported positions under that policy.
+  Without a valid report, the leader waits for any copies ahead of the hello.
+
+- When both replicas agree to copy spending, the leader samples on connection, on policy changes and about once a second.
+  Only changed limits need another log entry.
+  A snapshot sends each page separately, with at most 32,768 tenants and 2 MiB per page.
+
+- With copies enabled, sync requires all limits for the matching policy generation.
+  Each copy's digest covers effective amounts, burst sizes and refill rates, not the document, so builds that digest documents differently still agree.
+  A standby rejects a copy if it cannot establish the same fixed budget.
+
+- Refill includes the time from sampling to send and from receipt through installation.
+  All pages use the longest observed refill interval.
+  A batch short of the head keeps sync while each limit holds a copy.
+  Debt carries over.
+  Charges and refunds after the last applied sample can be lost.
+
 - History gaps require a snapshot.
 
-- The leader can release a stalled restore after 60 seconds.
+- Snapshots and split samples share four slots on the leader.
+  After 60 seconds without a frame, the leader can release the slot even if the stream stops polling.
+  A standby that loses the rest of a sample needs a snapshot.
 
 - At default lease settings, a synced standby leads within 4 s of the leader's death and an unsynced standby within 6 s.
   These bounds assume the lease stops changing, the standby checks on time and the lease store responds without delay.
@@ -1257,8 +1287,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 `InProcess::apply` puts a spec in force on an engine that stays.
 
-- A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again.
-  A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
+- A host must publish each worker list again after `InProcess::apply`, as the gateway and controller do with `WorkerRegistry::publish_again`.
+  Without republishing, each apply appends a value to the cell's chain, and old values stay allocated and walked past until the list is published again.
 
 - A dispatch can be said behind a new spec for a decision made under an earlier one.
   Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
@@ -1304,8 +1334,12 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   Among them it tells those that hear an issue.
   It tells none where a sessions rule keeps the side from the profile.
 
-- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads.
-  The exception is a profile named `<preset>:<model id>`, the id not empty, that places that model's single requests: the preset's name labels it.
+- Up to 1,024 custom profile names per process (at most 256 bytes each) are kept for the life of the process.
+  Overflow or longer names collapse to `other`, shared with a profile named `other`.
+  Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
+
+- A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
+  The name of a header that a key source reads is kept for the life of the process.
 
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
   Neither may call `forget`, `joined` or `apply`.

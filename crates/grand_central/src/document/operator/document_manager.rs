@@ -1,14 +1,8 @@
-//! The applying writer assigns generation numbers, one apply at a time. On a replica,
-//! one number must never identify two documents. See [`Line`] for each source's rules.
-//!
-//! [`StoreSnapshot::spec`](crate::store::StoreSnapshot::spec) supplies the standing number
-//! and digest. [`DocumentManager`] holds the source's original bytes, format and apply time
-//! for that generation alone. A bound spec store also keeps the last `RETAINED` generations
-//! on file for reads and rollback.
-//!
-//! [`holding`] catches panics during parsing, digest calculation, validation and engine build.
-//! Keep store entry outside it because a panic there may leave a partial write.
+//! On a replica, one number must never identify two documents. Keep store entry outside [`holding`]
+//! because a panic there may leave a partial write.
 
+#[cfg(feature = "controller")]
+use std::collections::VecDeque;
 use std::{
     any::Any,
     fmt,
@@ -38,7 +32,7 @@ use super::{
 #[cfg(feature = "controller")]
 use super::{over_bound, Stored};
 #[cfg(feature = "controller")]
-use crate::store::Position;
+use crate::{document::spec::Needs, store::Position};
 use crate::{
     document::spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     engine::{framework, framework::Engine},
@@ -46,7 +40,6 @@ use crate::{
     store::{MemoryStore, StaleGeneration},
 };
 
-/// Metadata for reads and rollback of a generation on file.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(feature = "controller"),
@@ -59,15 +52,12 @@ struct Retained {
     persisted: Persisted,
     /// None where this build does not read its document.
     digest: Option<Digest>,
-    /// When its file was written.
     applied: SystemTime,
-    /// Whether its document is an audit's ([`audit::marked`]).
     audit: bool,
 }
 
 #[cfg(any(test, feature = "controller"))]
 enum Unrestored {
-    /// Try the next older generation if the document fails its checks.
     Refused(SpecRejected),
     /// An unreadable file or a refused generation number stops the bind without fallback.
     Halts(SpecRejected),
@@ -80,18 +70,15 @@ impl From<StaleGeneration> for Unrestored {
     }
 }
 
-/// The standing generation's document as its source wrote it.
 pub(crate) struct Held {
     pub(crate) generation: u64,
     pub(crate) digest: Digest,
     pub(crate) document: Vec<u8>,
     pub(crate) format: Format,
     pub(crate) applied: SystemTime,
-    /// Base digests for an audit, as in [`Checked::audit`].
     pub(crate) audit: Option<audit::Base>,
 }
 
-/// What a host must feed under `engine`, in the engine's order.
 pub(crate) fn needs_rows(engine: &Engine) -> Vec<NeedsRow> {
     engine
         .needs_rows()
@@ -119,29 +106,27 @@ pub(crate) struct Checked {
     pub(crate) line: u64,
     /// `None` for an unchanged document, even in another format.
     pub(crate) next: Option<AppliedSpec>,
-    /// Base digests for documents bearing the audit mark ([`audit::based`]), otherwise `None`.
     pub(crate) audit: Option<audit::Base>,
 }
 
-/// Validate against the host's allowed stages and denied header names.
 pub(crate) type Validate =
     fn(&PolicySpec, Digest, &StageRegistry, &[&str]) -> Result<AppliedSpec, SpecError>;
 
-/// Optional host callback after entry into the supplied store. See [`DocumentManager::enter`].
 #[cfg(feature = "controller")]
 pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
 
-/// `Claim` and `Next` reject operator profiles under `audit/` by name. A missing or zero
-/// `generation` requests the next number. Other sources ignore the line.
-/// After validation, a matching standing digest with no claim or the standing number means
-/// no change, except for a higher `Record` or the host count case in `pushed_against`.
+#[cfg(feature = "controller")]
+type Commit<'a> = &'a mut dyn FnMut() -> Result<bool, StaleGeneration>;
+#[cfg(feature = "controller")]
+pub(crate) type Preparing =
+    Box<dyn Fn(Needs, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
+
+/// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
+/// ignore it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Line {
-    /// A source may claim any higher number, checked at store entry.
     Claim,
-    /// An operator may claim the next number, or the standing one for the same document.
     Next,
-    /// Reapply retained bytes under the next number.
     Rollback,
     /// Use the host engine's next number because controller numbering restarts with its process.
     #[cfg_attr(
@@ -162,12 +147,10 @@ pub(crate) enum Line {
         )
     )]
     Record(u64),
-    /// Use the next number for a composition with reserved names. A read-back digest different
-    /// from the writer's is a fault.
+    /// A read-back digest different from the writer's is a fault.
     Audit(Digest),
 }
 
-/// A read can inspect a document without allocating a new generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Purpose {
     Run,
@@ -183,7 +166,6 @@ fn digested(document: &[u8], format: Format) -> Result<(PolicySpec, Digest), Spe
     Ok((spec, digest))
 }
 
-/// Check without taking locks, applying or retaining the document.
 fn check(
     validator: (Validate, &StageRegistry, &[&str]),
     standing: (u64, Option<Digest>),
@@ -203,7 +185,6 @@ fn check(
     .map(|(checked, _)| checked)
 }
 
-/// Return the parsed spec with its assigned number for callers that pass it on.
 /// `taken` is the highest number unavailable for a new generation.
 fn check_keeping(
     (validate, catalog, denied_headers): (Validate, &StageRegistry, &[&str]),
@@ -308,7 +289,6 @@ fn fault_text(fault: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "a panic with no message".to_owned())
 }
 
-/// Turn a panic in a document pass or a host's file-watch check into a refusal.
 pub(super) fn holding<T>(
     pass: impl FnOnce() -> Result<T, SpecRejected>,
 ) -> Result<T, SpecRejected> {
@@ -320,7 +300,6 @@ pub(super) fn holding<T>(
     })
 }
 
-/// Check the guard and the proposed generation against the same standing spec.
 fn dry_run_with(
     standing: &AppliedSpec,
     expected: &str,
@@ -346,9 +325,8 @@ fn dry_run_with(
     })
 }
 
-/// Like [`DocumentManager::dry_run`] without a spec store. Supply the host's running spec,
-/// the stages used to validate it and the header names hidden from the document.
-/// A panic during the pass is a rejection.
+/// Predicts an apply of `document` against the host's running spec `standing`, as
+/// [`DocumentManager::dry_run`] does, with no spec store.
 pub fn dry_run_against(
     standing: &AppliedSpec,
     stages: &StageRegistry,
@@ -364,13 +342,8 @@ pub fn dry_run_against(
     })
 }
 
-/// Check a controller push for a host as in [`dry_run_against`], using [`Line::Pushed`].
-/// Return the numbered spec and `None` in place of a new generation for an unchanged document.
-/// A panic in the pass is a rejection. Nothing is applied, held or counted.
-///
-/// Even a matching digest needs a new generation if `share: auto` assumed a lone host and
-/// `stages` now states a host count ([`StageRegistry::stating_hosts`]). This lets a host
-/// that started with its controller's document follow the count on the first push.
+/// Even a matching digest needs a new generation if `share: auto` assumed a lone host and `stages`
+/// now states a host count.
 #[cfg(feature = "follower")]
 pub(crate) fn pushed_against(
     standing: &AppliedSpec,
@@ -409,34 +382,34 @@ fn no_spec_store() -> SpecRejected {
 /// Generation, digest and host requirements. `None` means the document was unchanged.
 type Written = (u64, Digest, Option<Vec<NeedsRow>>);
 
+#[cfg(feature = "controller")]
+const SEEN_DIGESTS_MAX: usize = 64;
+
 /// Manages one policy source and, for a spec store, owns its directory and rollback history.
-/// Each [`SpecRejected`] from an apply or write counts and logs once. [`EnforceRefused`]
-/// means the call gave no verdict.
 pub struct DocumentManager {
     store: Arc<MemoryStore>,
-    /// Stages and plugins supplied by the host at bind time.
     catalog: Arc<StageRegistry>,
     denied_headers: Vec<String>,
     validate: Validate,
+    #[cfg(feature = "controller")]
+    preparing: Option<Preparing>,
     #[cfg(feature = "controller")]
     entered: Option<Entered>,
     /// Serializes writers from the standing read through validation, file writes and entry.
     /// Document readers never take this lock.
     applying: Mutex<Option<SpecStore>>,
-    /// Held from before restoration through directory setup. Dry runs take it to read the
-    /// standing generation and source rule together. Applies and document reads skip it.
+    /// Held through a bind so a dry run reads the standing generation and source rule together.
     binding: Mutex<()>,
-    /// Retained file I/O uses this open directory without holding a manager lock.
     dir: OnceLock<Arc<File>>,
-    /// Ascending by generation. Writers hold `applying` at bind and on writes.
-    /// A retained read copies one entry before file I/O.
+    /// Ascending by generation; writers hold `applying` at bind and on writes.
     on_file: Mutex<Vec<Retained>>,
     /// Locked across store entry and the swap so readers see matching numbers and bytes
     /// without waiting for validation. Initially `None`.
     held: Mutex<Option<Held>>,
+    #[cfg(feature = "controller")]
+    seen: Mutex<VecDeque<Digest>>,
     /// Highest number on file at bind, including refusals. Zero without a spec store.
     highest_at_bind: AtomicU64,
-    /// The generations above the one a spec store's bind ran that it refused.
     #[cfg(any(test, feature = "controller"))]
     refused_at_bind: OnceLock<Vec<u64>>,
     applied: AtomicU64,
@@ -469,12 +442,16 @@ impl DocumentManager {
             denied_headers,
             validate,
             #[cfg(feature = "controller")]
+            preparing: None,
+            #[cfg(feature = "controller")]
             entered: None,
             applying: Mutex::new(None),
             binding: Mutex::new(()),
             dir: OnceLock::new(),
             on_file: Mutex::new(Vec::new()),
             held: Mutex::new(None),
+            #[cfg(feature = "controller")]
+            seen: Mutex::new(VecDeque::new()),
             highest_at_bind: AtomicU64::new(0),
             #[cfg(any(test, feature = "controller"))]
             refused_at_bind: OnceLock::new(),
@@ -483,7 +460,13 @@ impl DocumentManager {
         }
     }
 
-    /// Supply the optional host hook at construction. See [`Self::enter`] for call order.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn preparing(mut self, preparing: Preparing) -> Self {
+        self.preparing = Some(preparing);
+        self
+    }
+
     #[cfg(feature = "controller")]
     #[must_use]
     pub(crate) fn telling(mut self, entered: Entered) -> Self {
@@ -491,22 +474,13 @@ impl DocumentManager {
         self
     }
 
-    /// Apply a source document at startup or reload unless a spec store is bound. Use
-    /// [`Self::enforce`] for operator writes. Without a generation claim, a changed document
-    /// takes the standing number plus one. An explicit claim may skip numbers.
-    /// After validation, the same digest with no claim or the standing number skips publication
-    /// and counting. A different digest under the standing number is rejected.
+    /// Apply a source document at startup or reload unless a spec store is bound.
     pub fn apply(&self, document: Vec<u8>, format: Format) -> Result<ApplyOutcome, SpecRejected> {
         self.apply_where(document, format, |_| None, publish_local)
     }
 
-    /// Like [`Self::apply`], with admission callbacks under the apply lock. `unread` may return
-    /// an outcome based on the standing number before validation or after a successful pass.
-    /// Only a new generation reaches `publish`, under the document lock. It may run the store
-    /// entry or return `false` to defer without changing the store or manager.
-    ///
-    /// Neither callback may reenter this manager. Even reads such as `status` and `document`
-    /// can deadlock on locks held during publication.
+    /// Neither callback may reenter this manager; even reads such as `status` and `document` can
+    /// deadlock on locks held during publication.
     pub fn apply_where(
         &self,
         document: Vec<u8>,
@@ -518,9 +492,6 @@ impl DocumentManager {
             .map_err(|rejected| self.reject(rejected))
     }
 
-    /// Under the apply lock, report the pass or its refusal before any second admission check.
-    /// Under the document lock, report the standing number and digest after publication or on
-    /// reapplying the standing document.
     pub(crate) fn apply_notifying(
         &self,
         document: Vec<u8>,
@@ -575,10 +546,8 @@ impl DocumentManager {
         Ok(ApplyOutcome::Generation(generation))
     }
 
-    /// Callers hold `applying` for all entries (apply, bind, write and follower).
-    /// Report success under `held`, then count and log once. Run the optional hook once after
-    /// logging, outside `held` but under `applying` for entry order. Failed or deferred entries
-    /// skip the hook. A hook panic leaves the generation in force, counted and logged.
+    /// Callers hold `applying` for all entries; a hook panic leaves the generation in force,
+    /// counted and logged.
     fn enter(
         &self,
         next: AppliedSpec,
@@ -588,13 +557,36 @@ impl DocumentManager {
     ) -> Result<bool, StaleGeneration> {
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
-        {
+        #[cfg(feature = "controller")]
+        let (standing, previous) = self.standing();
+        #[cfg(feature = "controller")]
+        let needs = next.needs();
+        let mut run = Some(|| {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
                 return Ok(false);
             }
             *held = Some(kept);
             on_standing(generation, digest);
+            Ok(true)
+        });
+        let mut commit = || run.take().map_or(Ok(false), |run| run());
+        #[cfg(feature = "controller")]
+        let published = match &self.preparing {
+            Some(preparing) if generation > standing => preparing(needs, &mut commit)?,
+            _ => commit()?,
+        };
+        #[cfg(not(feature = "controller"))]
+        let published = commit()?;
+        if !published {
+            return Ok(false);
+        }
+        #[cfg(feature = "controller")]
+        {
+            if let Some(previous) = previous {
+                self.record_digest(previous);
+            }
+            self.record_digest(digest);
         }
         self.applied.fetch_add(1, Ordering::Relaxed);
         info!(
@@ -611,7 +603,6 @@ impl DocumentManager {
         Ok(true)
     }
 
-    /// Check against `standing` with panics contained by [`holding`].
     pub(crate) fn pass(
         &self,
         standing: (u64, Option<Digest>),
@@ -623,7 +614,6 @@ impl DocumentManager {
             .map(|(checked, _)| checked)
     }
 
-    /// [`Self::pass`] of a document read for its digest and line alone.
     #[cfg(feature = "controller")]
     pub(crate) fn look(
         &self,
@@ -659,9 +649,6 @@ impl DocumentManager {
         standing.max(self.highest_at_bind.load(Ordering::Relaxed))
     }
 
-    /// Check a deferred source under the apply lock without applying it, as at shared-lease
-    /// startup. A bound spec store excludes it. If admitted with no standing generation,
-    /// the store remains unbound and the controller makes no decision.
     #[cfg(feature = "controller")]
     pub(crate) fn admit_deferred(
         &self,
@@ -690,7 +677,22 @@ impl DocumentManager {
         &self.catalog
     }
 
-    /// A source or a followed leader can supply the held document.
+    #[cfg(feature = "controller")]
+    fn record_digest(&self, digest: Digest) {
+        let mut seen = self.seen.lock();
+        if let Some(pos) = seen.iter().position(|&existing| existing == digest) {
+            seen.remove(pos);
+        } else if seen.len() == SEEN_DIGESTS_MAX {
+            seen.pop_front();
+        }
+        seen.push_back(digest);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn seen_digests(&self) -> Vec<Digest> {
+        self.seen.lock().iter().copied().collect()
+    }
+
     #[cfg(feature = "controller")]
     pub(crate) fn holds(&self) -> bool {
         self.held.lock().is_some()
@@ -712,8 +714,6 @@ impl DocumentManager {
         })
     }
 
-    /// Run `observe` under the publication lock to order the source's record with every entry.
-    /// Supply the standing generation and digest, with a base only for a held, standing audit.
     #[cfg(feature = "controller")]
     pub(crate) fn observing(&self, observe: impl FnOnce(u64, Option<Digest>, Option<audit::Base>)) {
         let entry = self.held.lock();
@@ -722,17 +722,12 @@ impl DocumentManager {
         observe(number, digest, stands.and_then(|held| held.audit));
     }
 
-    /// Check [`guard`] against one snapshot.
     #[cfg(feature = "controller")]
     pub(crate) fn guarded(&self, expected: &str) -> Result<(u64, Option<Digest>), EnforceRefused> {
         guard(self.store.snapshot().spec(), expected)
     }
 
-    /// Predict an apply from one snapshot, with the source rule from the same side of a bind.
-    /// `expected` guards the standing digest unless empty. Use the generation rules of
-    /// [`Self::enforce`] with a spec store and [`Self::apply`] otherwise.
-    /// Nothing is applied, held, counted or reserved. An intervening apply can take the number.
-    /// Hosts can serialize dry runs to budget one validation alongside the source's apply.
+    /// Nothing is applied, held, counted or reserved; an intervening apply can take the number.
     pub fn dry_run(
         &self,
         expected: &str,
@@ -748,14 +743,6 @@ impl DocumentManager {
         })
     }
 
-    /// Bind a spec store at startup only if no store is bound and no source has applied or
-    /// deferred a document. A successful bind enables writes, even for an empty directory.
-    /// Restore the newest runnable generation by filename. Follow [`Unrestored`] for fallback.
-    /// If all files in a nonempty store fail their document checks, report the newest refusal.
-    ///
-    /// Count and log each refusal above the restored generation once. These files remain on disk
-    /// and reserve their numbers. Try to list their bytes even if this build cannot parse them.
-    /// Older files this build cannot read stay on disk but are omitted from the read list.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn bind_store(
         &self,
@@ -815,6 +802,10 @@ impl DocumentManager {
                 ),
             }
         }
+        #[cfg(feature = "controller")]
+        for digest in on_file.iter().filter_map(|retained| retained.digest) {
+            self.record_digest(digest);
+        }
         *self.on_file.lock() = on_file;
         let highest = dir.newest_first().next().map_or(0, |file| file.generation);
         self.highest_at_bind.store(highest, Ordering::Relaxed);
@@ -825,9 +816,6 @@ impl DocumentManager {
         Ok(())
     }
 
-    /// Use the file's number and write time ([`Line::Record`]). Keep its bytes even if that
-    /// generation already runs the same document. A higher standing number halts restoration
-    /// of an otherwise valid document.
     #[cfg(any(test, feature = "controller"))]
     fn restore(&self, dir: &SpecStore, persisted: Persisted) -> Result<Retained, Unrestored> {
         let Persisted { generation, format } = persisted;
@@ -887,7 +875,6 @@ impl DocumentManager {
         })
     }
 
-    /// For readable files, compute the digest and check for the audit mark without full validation.
     #[cfg(any(test, feature = "controller"))]
     fn told(dir: &SpecStore, persisted: Persisted) -> Result<Retained, SpecRejected> {
         let unreadable = |error: std::io::Error| SpecRejected::Unreadable(error.to_string());
@@ -903,11 +890,7 @@ impl DocumentManager {
     }
 
     /// Under one apply lock, check `expected` against the standing digest unless empty, then
-    /// validate, persist and only then publish. After the guard passes, a missing spec store,
-    /// invalid document or failed write counts as a rejection.
-    /// Omit `generation` or claim the next number above both the standing number and all files
-    /// at bind, including refusals. The standing number is valid only for the same document.
-    /// An unchanged result as in [`Self::apply`] also skips persistence.
+    /// validate, persist and only then publish.
     pub fn enforce(
         &self,
         expected: &str,
@@ -926,17 +909,8 @@ impl DocumentManager {
         Ok(self.enforced(standing, before, written))
     }
 
-    /// Use [`Self::enforce`]'s guard, spec store, write order and rejection counts. Once the
-    /// guard passes and a store is bound, a missing standing document gives
-    /// [`EnforceRefused::NotHeld`]. The candidate must validate alone and fit beside the standing
-    /// document ([`SpecRejected::Audit`]). It serves no requests. Differing profiles run as shadows
-    /// under `audit/` plus their names at matching bindings, replacing any prior audit.
-    ///
-    /// The result uses the composition's digest. Reads return its YAML without the original
-    /// comments or layout. Reads and status recognize the audit until replaced, even after a
-    /// restart or rollback to it. A changed composition must validate and persist before entry
-    /// under the next number. An unchanged composition is a no-op whether the candidate omits
-    /// the line or claims the standing or next number.
+    /// Writes the standing document with the candidate's differing profiles as shadows under
+    /// `audit/`, with [`Self::enforce`]'s guard and write order; the candidate serves no requests.
     pub fn audit(
         &self,
         expected: &str,
@@ -962,14 +936,7 @@ impl DocumentManager {
         Ok(self.enforced(standing, before, written))
     }
 
-    /// Use [`Self::audit`]'s guard, checks, composition and rejection counts for a file source.
-    /// A bound spec store rejects this as a second source. A new audit lives only in memory.
-    /// The next applied file replaces it and a restart reads the file without the audit.
-    ///
-    /// Check leadership with `leads` before the guard and, if publishing, once more under the
-    /// store locks in [`MemoryStore::apply_admitted`]. An initial denial skips the read.
-    /// Either denial returns `None` without entry or count. After entry, `on_standing` receives
-    /// the composed generation, digest and base under `held`.
+    /// Either `leads` denial returns `None` without entry or count.
     #[cfg(feature = "controller")]
     pub(crate) fn audit_unwritten(
         &self,
@@ -1009,9 +976,6 @@ impl DocumentManager {
         stands.ok_or_else(|| EnforceRefused::NotHeld(self.not_held(standing)))
     }
 
-    /// A candidate's generation claim applies to the composition. Check the range without the
-    /// standing digest, then reject a standing claim if the composed digest differs from it.
-    /// Contain composition panics as for a document pass.
     fn composing(
         &self,
         standing: (u64, Option<Digest>),
@@ -1042,11 +1006,8 @@ impl DocumentManager {
         }
     }
 
-    /// Read `wanted` from the bound spec store and write it as in [`Self::enforce`], without
-    /// a digest guard. Ignore its generation line. After validation, a matching standing digest
-    /// changes nothing. Otherwise use the next number. A bound store lacking `wanted` gives
-    /// [`EnforceRefused::NotHeld`]. A missing store, read failure, failed validation or failed
-    /// write counts as a rejection.
+    /// Read `wanted` from the bound spec store and write it as in [`Self::enforce`], without a
+    /// digest guard.
     pub fn roll_back(&self, wanted: u64) -> Result<EnforceOutcome, EnforceRefused> {
         let mut applying = self.applying.lock();
         let Some(dir) = applying.as_mut() else {
@@ -1092,8 +1053,6 @@ impl DocumentManager {
         }
     }
 
-    /// Under the apply lock, check the composition against the writer's digest as in
-    /// [`Self::write`]. Return `None` if the store denies publication.
     #[cfg(feature = "controller")]
     fn unwritten(
         &self,
@@ -1132,8 +1091,6 @@ impl DocumentManager {
     }
 
     /// Caller holds `applying` through validation, persistence, publication and listing.
-    /// Check [`above`] before creating the file, as in a dry run. If entry and cleanup both
-    /// fail, report both errors as a failed write.
     fn write(
         &self,
         dir: &mut SpecStore,
@@ -1169,7 +1126,6 @@ impl DocumentManager {
         };
         if let Err(stale) = self.enter(next, kept, publish_local, |_, _| {}) {
             // Try removal before unlocking because a restart may run a leftover file.
-            // `SpecStore::forget` delists it and queues failed removals for the next write.
             return Err(match dir.forget() {
                 Ok(()) => stale.into(),
                 Err(left) => SpecRejected::Unpersisted(format!("{stale}; {left}")),
@@ -1198,7 +1154,6 @@ impl DocumentManager {
         (world.spec().generation(), world.spec().digest())
     }
 
-    /// Report a running source's own refusal, such as a file read failure, once per document.
     pub(crate) fn reject(&self, rejected: SpecRejected) -> SpecRejected {
         self.count_rejected(&rejected);
         rejected
@@ -1220,14 +1175,13 @@ impl DocumentManager {
         }
     }
 
-    /// Check for a bound spec store before offering enforce or rollback.
+    /// Whether a spec store is bound, which [`Self::enforce`] and [`Self::roll_back`] need.
     pub fn writable(&self) -> bool {
         self.dir.get().is_some()
     }
 
-    /// `None` when neither a bound spec store nor a held document exists. File sources retain
-    /// no history. Hold the document lock across the list read. Publication swaps the document
-    /// before listing its file, so an in-flight generation cannot appear as retained.
+    /// Hold `held` across the list read: publication swaps the document before listing its file,
+    /// so an in-flight generation cannot appear as retained.
     pub fn status(&self) -> Option<Status> {
         let held = self.held.lock();
         let writable = self.writable();
@@ -1255,7 +1209,6 @@ impl DocumentManager {
         })
     }
 
-    /// Count startup refusals still above the running generation, whoever applied it.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn refused_above_standing(&self) -> u64 {
         let standing = self.generation();
@@ -1300,7 +1253,6 @@ impl DocumentManager {
         self.store.snapshot().spec().generation()
     }
 
-    /// The highest term this replica led ([`MemoryStore::led`]).
     #[cfg(feature = "controller")]
     pub(crate) fn led(&self) -> u64 {
         self.store.led()
@@ -1322,8 +1274,6 @@ impl DocumentManager {
         }
     }
 
-    /// Prepare a file read the caller can run off-thread, with the listed metadata.
-    /// For specs this build cannot read, return stored bytes only within the size limit.
     /// `read_at` reads at most one extra byte to detect overflow.
     #[cfg(feature = "controller")]
     pub(crate) fn retained(
@@ -1364,8 +1314,6 @@ impl DocumentManager {
     }
 }
 
-/// Holds the apply lock from before the event's pass until commit or drop. No apply or
-/// second source can intervene. See [`DocumentManager::follower_turn`].
 #[cfg(feature = "controller")]
 #[must_use = "the apply lock is let go when the turn drops"]
 pub(crate) struct FollowerTurn<'a> {
@@ -1375,12 +1323,10 @@ pub(crate) struct FollowerTurn<'a> {
 
 #[cfg(feature = "controller")]
 impl FollowerTurn<'_> {
-    /// Whether a spec store is bound here: no standby follows beside one.
     pub(crate) fn beside_spec_store(&self) -> bool {
         self.applying.is_some()
     }
 
-    /// Commit via [`DocumentManager::enter`]. Journal the leader event's position `at`.
     /// Pass `None` on restore because the whole snapshot shares one position.
     pub(crate) fn enter(
         self,
@@ -1399,7 +1345,6 @@ impl FollowerTurn<'_> {
         self.door.enter(next, kept, publish, on_standing).map(drop)
     }
 
-    /// An unchanged event journals only its position under `number`.
     pub(crate) fn place(self, at: Position, number: u64) {
         self.door.store.follow_generation_place(at, number);
     }

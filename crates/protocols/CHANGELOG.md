@@ -46,6 +46,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
+  the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
+  to `false` and is serialized only when true. The response omits the ids unless requested.
+  The gateway's gRPC path fills the ids and rejects the flag on a stream with HTTP 400
+  (`return_prompt_token_ids_not_supported_with_stream`). The HTTP routers forward the flag and
+  do not fill the ids: through them an answer carries the ids only if the worker returns them.
+  Callers that use a full Rust struct literal for either type must add the new field.
 - `ChatCompletionRequest.return_prompt_text` (a boolean, `false` unless sent, serialized only
   when `true`), `ChatCompletionResponse.prompt_text` and
   `ChatCompletionStreamResponse.prompt_text` (an optional string each, absent unless set): a chat
@@ -66,7 +73,9 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   before. `ChatCompletionRequest` states its own: the same text with a marker of 256 characters at
   the place of each part that is no text (an image, an audio or a video clip, a part of an unknown
   kind), 32 markers a request at most, each made from a digest of the part's reference that reads
-  1,024 bytes at most. The gateway's HTTP routes key a chat request on it.
+  1,024 bytes at most. `CreateMessageRequest` and `CountMessageTokensRequest` state the same for
+  images, documents, container uploads, images and documents nested in tool and MCP tool results,
+  and web-fetch result documents. The gateway's HTTP routes key chat and Messages requests on it.
 - `into_chat_tools` and the by-value `From<CustomTool> for Tool` and `From<InputSchema> for Value`:
   a caller that owns a Messages request's tools converts them into chat tools without copying the
   schemas (the properties and the additional fields move in); the by-reference forms stay for a

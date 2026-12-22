@@ -17,7 +17,6 @@ use crate::routers::{
     },
 };
 
-/// A child that yields a script, then ends.
 struct Scripted {
     items: VecDeque<Result<ProtoGenerateResponse, tonic::Status>>,
     completed: Arc<AtomicBool>,
@@ -91,14 +90,12 @@ async fn fanout_stamps_each_childs_position_and_ends_with_the_last_child() {
     assert_eq!(indices.len(), 5);
     assert_eq!(indices.iter().filter(|&&i| i == 0).count(), 3);
     assert_eq!(indices.iter().filter(|&&i| i == 1).count(), 2);
-    // The rotating cursor lets the second child in before the first drains.
     assert_ne!(indices[0], indices[1]);
     assert_eq!(fanout.open_children(), 0);
     assert!(fanout.next().await.is_none());
 
     assert!(!first_done.load(Ordering::SeqCst));
     fanout.mark_completed();
-    // Ended children were retired; only open children get marked.
     assert!(!first_done.load(Ordering::SeqCst));
     assert!(!second_done.load(Ordering::SeqCst));
 }
@@ -148,8 +145,6 @@ async fn prefill_fanout_retains_unfinished_sample_guards() {
             };
             let guards = guard.replicate_to(2).into_iter().map(Some).collect();
             assert_eq!(worker.load(), if bounded { 1 } else { 2 });
-            // Each n=1 Prefill dispatch returns one terminal response.
-            // The second dispatch is unfinished when the first completes.
             let (first, _) = child(vec![complete()]);
             let (second, _) = child(vec![complete()]);
             let mut stream = FanoutStream::new(vec![first, second]);

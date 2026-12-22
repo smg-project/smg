@@ -2,6 +2,11 @@
 # overload thresholds. Shedding stays off: a request that finds both over
 # them falls back to the turn.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [healthy, not-overloaded]
@@ -9,3 +14,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: default
+    admission: worker_load

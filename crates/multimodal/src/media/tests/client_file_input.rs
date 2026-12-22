@@ -1,8 +1,3 @@
-//! Every ffmpeg and ffprobe run on a client file names the file protocol
-//! alone and the demuxers it may open, ahead of its input, and the OpenCV
-//! decoder is handed only a file whose leading bytes read as a container of
-//! that list. The commands are built and read; no decoder runs.
-
 use super::super::*;
 
 fn args_of(command: &Command) -> Vec<String> {
@@ -13,7 +8,6 @@ fn args_of(command: &Command) -> Vec<String> {
         .collect()
 }
 
-/// Both lists of [`CLIENT_FILE_INPUT`] stand in `args` ahead of `input`.
 fn assert_lists_ahead_of(args: &[String], input: usize) {
     for list in CLIENT_FILE_INPUT.chunks(2) {
         let at = args.windows(2).position(|pair| pair == list);
@@ -49,7 +43,6 @@ fn every_run_on_a_client_file_names_its_lists_ahead_of_the_input() {
 
 #[test]
 fn opencv_takes_a_client_file_only_in_a_listed_container() {
-    // A transport stream: the sync byte at the start of three packets.
     let packets = |first: usize, spacing: usize| {
         let mut bytes = vec![0; first + 2 * spacing + 1];
         for packet in 0..3 {
@@ -82,7 +75,6 @@ fn opencv_takes_a_client_file_only_in_a_listed_container() {
         assert!(CLIENT_FILE_FORMATS.split(',').any(|name| name == demuxer));
     }
 
-    // A sync byte that misses the second packet reads as no stream.
     let mut unsynced = ts.clone();
     unsynced[188] = 0;
     let others: [&[u8]; 5] = [
@@ -97,8 +89,6 @@ fn opencv_takes_a_client_file_only_in_a_listed_container() {
     }
 }
 
-/// A DSD stream file keeps its decode by the external decoder, which the
-/// audio decoder's rate bound names as the reader of DSD rates.
 #[test]
 fn a_dsd_stream_file_is_opened_by_its_demuxer() {
     assert!(CLIENT_FILE_FORMATS.split(',').any(|name| name == "dsf"));

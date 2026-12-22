@@ -5,7 +5,7 @@
 // the refreshed table: that table is the one here, whatever the checkpoint's
 // own file says (the engine never reads it).
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde_json::Value;
 
@@ -31,7 +31,7 @@ use super::{
     RendererProfile,
 };
 use crate::{
-    chat_template::{ThinkingKeyName, ThinkingToggle},
+    chat_template::{ChatTemplateContentFormat, ThinkingKeyName, ThinkingToggle},
     traits::RendererCapabilities,
 };
 
@@ -47,8 +47,11 @@ const NATIVE_EFFORT_VALUES: &[&str] =
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
-    // No opinion on content parts: the (usually absent) template's format.
-    content_format: None,
+    // One string per message: the encoder reads a message's content as text
+    // and has no reading of a part list (V4.1's flattens one itself), so the
+    // gateway joins a message's text parts before the render, whatever
+    // format a chat template the checkpoint ships would take.
+    content_format: Some(ChatTemplateContentFormat::String),
     // Thinking defaults ON like the engine's own server: `thinking: false`,
     // its `enable_thinking` alias or `reasoning_effort: "none"` turns it off.
     thinking_toggle: ThinkingToggle::DefaultOn,
@@ -414,7 +417,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages, thinking_mode, params)
+    render_messages(Cow::Borrowed(messages), thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -424,10 +427,10 @@ pub fn encode_messages(
 /// lose any mark a client wrote into them first.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
-    reason = "the same signature as `encode_messages`"
+    reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
-    messages: &[Value],
+    messages: Cow<'_, [Value]>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
@@ -436,9 +439,15 @@ pub(crate) fn render_messages(
     // to its template path, which this encoder never takes), so the vendor
     // encoding's own rules apply: dropped before the last user turn with the
     // thinking, a user turn otherwise.
-    let messages = marks::without_marks(messages);
+    // A conversation the caller already copied (the shim's, with the tools
+    // and the response format on its leading system message) is moved, not
+    // copied again.
+    let messages = match messages {
+        Cow::Owned(messages) => marks::into_without_marks(messages),
+        Cow::Borrowed(messages) => marks::without_marks(messages).into_owned(),
+    };
     // Preprocess: merge tool messages and sort tool results.
-    let merged = merge_tool_messages(messages.into_owned(), IncomingBlocks::Rebuilt);
+    let merged = merge_tool_messages(messages, IncomingBlocks::Rebuilt);
     let mut full_messages = sort_tool_results_by_call_order(merged);
     let mut prompt = if params.add_default_bos_token {
         BOS.to_string()

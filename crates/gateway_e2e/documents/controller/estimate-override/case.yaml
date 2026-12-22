@@ -1,0 +1,7 @@
+kind: refused
+command: smg-grand-central --spec-file
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[0].override"
+  - "a profile that a request names where its estimated uncached tokens choose its binding"

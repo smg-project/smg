@@ -1,7 +1,16 @@
-# The picker takes the first worker of the list the overload verdict
-# leaves.
+# The picker takes the first worker of the list that the load limit of 8
+# waiting requests leaves.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   first:
     filter: [has-capacity]
     pick: passthrough
+bindings:
+  - match: { model: "*" }
+    profile: first
+    admission: worker_load
