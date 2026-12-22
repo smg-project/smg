@@ -428,7 +428,7 @@ pub(crate) mod fast_json {
         m.push(msg);
     }
 
-    pub(super) struct Cursor<'a>(&'a str, bool, bool);
+    pub(super) struct Cursor<'a>(&'a str, usize, bool);
 
     impl<'a> Cursor<'a> {
         #[inline(always)]
@@ -550,16 +550,18 @@ pub(crate) mod fast_json {
             limit: usize,
             read: impl FnOnce(&'a str) -> Option<(R, usize)>,
         ) -> Option<R> {
-            if self.1 {
+            let (start, bytes) = (self.0, self.0.as_bytes());
+            let big = bytes.len() > MAX_RESUME_BYTES;
+            if big && bytes.len() >= self.1 {
                 self.2 = true;
                 return None;
             }
-            let start = self.0;
+            let obj = matches!(bytes.first(), Some(b'[' | b'{'));
+            (!(obj && big) || !exceeds_depth(bytes, limit)).then_some(())?;
             let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
             let (val, offset) = read(start)?;
-            let slice = start.as_bytes().get(..offset)?;
-            let nested = matches!(slice.first(), Some(b'[' | b'{')) && slice.len() >= limit * 2;
-            (!nested || !exceeds_depth(slice, limit)).then_some(())?;
+            let slice = bytes.get(..offset)?;
+            (!(obj && !big && offset >= limit * 2) || !exceeds_depth(slice, limit)).then_some(())?;
             self.0 = start.get(offset..)?;
             Some(val)
         }
@@ -580,7 +582,9 @@ pub(crate) mod fast_json {
     fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
         let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
         let (chunks, rem) = slice.as_chunks::<224>();
-        if chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit {
+        if slice.len() <= MAX_RESUME_BYTES
+            && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
+        {
             return false;
         }
         let (mut depth, mut i) = (0usize, 0usize);
@@ -609,7 +613,8 @@ pub(crate) mod fast_json {
                 },
                 b'{' | b'[' if depth + 1 >= limit => return true,
                 b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth = depth.saturating_sub(1),
+                b'}' | b']' if depth <= 1 => return false,
+                b'}' | b']' => depth -= 1,
                 _ => {}
             }
         }
@@ -623,11 +628,8 @@ pub(crate) mod fast_json {
             | CreateMessageField::Messages.bit()
             | CreateMessageField::MaxTokens.bit();
 
-        let (mut cur, mut seen, mut model_slice) = (
-            Cursor(text, text.len() > MAX_RESUME_BYTES, false),
-            0u32,
-            None,
-        );
+        let (mut cur, mut seen, mut model_slice) =
+            (Cursor(text, text.len() / 2, false), 0u32, None);
         let mark = |seen: &mut u32, f: CreateMessageField| {
             (*seen & f.bit() == 0).then(|| *seen |= f.bit())
         };
@@ -688,7 +690,6 @@ pub(crate) mod fast_json {
                                     let msg = cur.resume(ARRAY_ELEM_DEPTH, stream_one)?;
                                     push_input_message(&mut req.messages, msg);
                                 }
-                                cur.1 = false;
                                 if !cur.next_or_end(b']')? {
                                     break;
                                 }
@@ -1643,7 +1644,8 @@ fn read_field<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn read_strict_seed<'de, S: de::DeserializeSeed<'de>, A: de::MapAccess<'de>>(
     slot: &mut Option<S::Value>,
     map: &mut A,
@@ -1657,9 +1659,264 @@ fn read_strict_seed<'de, S: de::DeserializeSeed<'de>, A: de::MapAccess<'de>>(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn read_checked_ignored<'de, A: de::MapAccess<'de>>(map: &mut A) -> Result<(), A::Error> {
+    map.next_value_seed(crate::kind_read::Checked)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_sentinel_input_map<'de, A: de::MapAccess<'de>>(
+    first: String,
+    map: A,
+) -> Result<Value, A::Error> {
+    struct ReplayFirst<A>(Option<String>, A);
+    impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ReplayFirst<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            if let Some(k) = self.0.take() {
+                seed.deserialize(de::value::StringDeserializer::new(k))
+                    .map(Some)
+            } else {
+                self.1.next_key_seed(seed)
+            }
+        }
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.1.next_value_seed(seed)
+        }
+    }
+    Value::deserialize(de::value::MapAccessDeserializer::new(ReplayFirst(
+        Some(first),
+        map,
+    )))
+}
+
+#[cold]
+#[inline(never)]
+fn finish_large_input_map<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    staged: [(String, Value); 3],
+    k3: String,
+) -> Result<Value, A::Error> {
+    let v3 = map.next_value_seed(InputValueSeed)?;
+    let next = map.next_key::<String>()?;
+    let mut fields = Map::with_capacity(if next.is_some() { 8 } else { 4 });
+    for (k, v) in staged {
+        fields.insert(k, v);
+    }
+    fields.insert(k3, v3);
+    let mut key = match next {
+        Some(k) => k,
+        None => return Ok(Value::Object(fields)),
+    };
+    loop {
+        let value = map.next_value_seed(InputValueSeed)?;
+        fields.insert(key, value);
+        match map.next_key::<String>()? {
+            Some(k) => key = k,
+            None => return Ok(Value::Object(fields)),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_input_seq<'de, A: SeqAccess<'de>>(
+    seq: &mut A,
+    v0: Value,
+    v1: Value,
+    v2: Value,
+) -> Result<Value, A::Error> {
+    let mut values = Vec::with_capacity(4);
+    values.extend([v0, v1, v2]);
+    while let Some(v) = seq.next_element_seed(InputValueSeed)? {
+        values.push(v);
+    }
+    Ok(Value::Array(values))
+}
+
+struct InputValueSeed;
+impl<'de> de::DeserializeSeed<'de> for InputValueSeed {
+    type Value = Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for InputValueSeed {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    #[inline(always)]
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    #[inline(always)]
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    #[inline(always)]
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    #[inline(always)]
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    #[inline(always)]
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    #[inline(always)]
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    #[inline(always)]
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    #[inline(always)]
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let Some(v0) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        let Some(v1) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(vec![v0]));
+        };
+        let Some(v2) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(vec![v0, v1]));
+        };
+        finish_input_seq(&mut seq, v0, v1, v2)
+    }
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let Some(k0) = map.next_key::<String>()? else {
+            return Ok(Value::Object(Map::new()));
+        };
+        if k0.as_bytes().first() == Some(&b'$') {
+            return finish_sentinel_input_map(k0, map);
+        }
+        let v0 = map.next_value_seed(InputValueSeed)?;
+        let Some(k1) = map.next_key::<String>()? else {
+            let mut m = Map::with_capacity(1);
+            m.insert(k0, v0);
+            return Ok(Value::Object(m));
+        };
+        let v1 = map.next_value_seed(InputValueSeed)?;
+        let Some(k2) = map.next_key::<String>()? else {
+            let mut m = Map::with_capacity(2);
+            m.insert(k0, v0);
+            m.insert(k1, v1);
+            return Ok(Value::Object(m));
+        };
+        let v2 = map.next_value_seed(InputValueSeed)?;
+        if let Some(k3) = map.next_key::<String>()? {
+            return finish_large_input_map(&mut map, [(k0, v0), (k1, v1), (k2, v2)], k3);
+        }
+        let mut m = Map::with_capacity(3);
+        m.insert(k0, v0);
+        m.insert(k1, v1);
+        m.insert(k2, v2);
+        Ok(Value::Object(m))
+    }
+}
+
+struct OptToolResultContentSeed;
+impl<'de> de::DeserializeSeed<'de> for OptToolResultContentSeed {
+    type Value = Option<ToolResultContent>;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for OptToolResultContentSeed {
+    type Value = Option<ToolResultContent>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string or an array of tool result content blocks")
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s.to_owned())))
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s.to_owned())))
+    }
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s)))
+    }
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        crate::kind_read::list_nested(crate::kind_read::Strict(SeqAccessDeserializer::new(seq)))
+            .map(|blocks| Some(ToolResultContent::Blocks(blocks)))
+    }
+}
+
 type InputBlocks = Vec<InputContentBlock>;
 type BlockKind = <InputContentBlock as crate::kind_read::ByKind>::Kind;
+type CowStr<'de> = std::borrow::Cow<'de, str>;
 
+#[inline(never)]
+fn alloc_blocks(out: &mut InputBlocks) {
+    std::mem::forget(std::mem::replace(out, Vec::with_capacity(4)));
+}
+
+#[inline(always)]
+fn ensure_blocks_cap(out: &mut InputBlocks) {
+    if out.capacity() == 0 {
+        alloc_blocks(out);
+    }
+}
+
+#[inline(never)]
+fn push_tool_use_val(out: &mut InputBlocks, block: ToolUseBlock) {
+    ensure_blocks_cap(out);
+    out.push(InputContentBlock::ToolUse(block));
+}
+
+#[inline(never)]
+fn push_tool_result_val(out: &mut InputBlocks, block: ToolResultBlock) {
+    ensure_blocks_cap(out);
+    out.push(InputContentBlock::ToolResult(block));
+}
+
+#[cold]
 #[inline(never)]
 fn push_cold_block<'de, A: de::MapAccess<'de>>(
     out: &mut InputBlocks,
@@ -1667,7 +1924,67 @@ fn push_cold_block<'de, A: de::MapAccess<'de>>(
     map: A,
 ) -> Result<(), A::Error> {
     let kind: BlockKind = Deserialize::deserialize(de::value::StrDeserializer::new(tag))?;
+    ensure_blocks_cap(out);
     crate::kind_read::push_fast_rest::<InputContentBlock, _, _>(kind, map, out)
+}
+
+#[derive(Clone, Copy)]
+enum HotBlockTag {
+    Text,
+    ToolUse,
+    ToolResult,
+    Other,
+}
+
+#[inline(always)]
+fn match_hot_tag(v: &str) -> HotBlockTag {
+    match v {
+        "text" => HotBlockTag::Text,
+        "tool_use" => HotBlockTag::ToolUse,
+        "tool_result" => HotBlockTag::ToolResult,
+        _ => HotBlockTag::Other,
+    }
+}
+
+struct BlockTagSeed<'a, 'de>(&'a mut Option<CowStr<'de>>);
+impl<'de> de::DeserializeSeed<'de> for BlockTagSeed<'_, 'de> {
+    type Value = HotBlockTag;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<HotBlockTag, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+impl<'de> Visitor<'de> for BlockTagSeed<'_, 'de> {
+    type Value = HotBlockTag;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string key")
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Borrowed(v));
+        }
+        Ok(t)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Owned(v.to_owned()));
+        }
+        Ok(t)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_string<E: de::Error>(self, v: String) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(&v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Owned(v));
+        }
+        Ok(t)
+    }
 }
 
 struct TaggedKey<S>(S);
@@ -1722,7 +2039,7 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
     }
     #[inline]
     fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
-        use crate::kind_read::{Checked, Fitted, KEY};
+        use crate::kind_read::{Fitted, KEY};
         let Some(first) = m.next_key_seed(KEY)? else {
             return Err(block_missing("type"));
         };
@@ -1731,9 +2048,9 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                 first, self.1, self.0, m,
             );
         }
-        let tag = m.next_value_seed(KEY)?;
-        match tag.as_ref() {
-            "text" => {
+        let mut cold_tag = None;
+        match m.next_value_seed(BlockTagSeed(&mut cold_tag))? {
+            HotBlockTag::Text => {
                 use TextField as Tf;
                 let (mut t, mut cc, mut cit) = (None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(TextKeySeed))? {
@@ -1745,60 +2062,79 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                         Tf::Citations => {
                             read_strict_seed(&mut cit, &mut m, Fitted(PhantomData), "citations")?;
                         }
-                        Tf::Ignore => m.next_value_seed(Checked)?,
+                        Tf::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
+                let text = t.ok_or_else(|| block_missing("text"))?;
+                ensure_blocks_cap(self.0);
                 self.0.push(InputContentBlock::Text(TextBlock {
-                    text: t.ok_or_else(|| block_missing("text"))?,
+                    text,
                     cache_control: cc.flatten(),
                     citations: cit.flatten(),
                 }));
             }
-            "tool_use" => {
+            HotBlockTag::ToolUse => {
                 use ToolUseField as Tu;
                 let (mut id, mut name, mut input, mut cc) = (None, None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(ToolUseKeySeed))? {
                     match f {
                         Tu::Id => read_field(&mut id, &mut m, "id")?,
                         Tu::Name => read_field(&mut name, &mut m, "name")?,
-                        Tu::Input => read_field(&mut input, &mut m, "input")?,
+                        Tu::Input => {
+                            if input.is_some() {
+                                return Err(block_dup("input"));
+                            }
+                            input = Some(m.next_value_seed(InputValueSeed)?);
+                        }
                         Tu::CacheControl => {
                             read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
                         }
-                        Tu::Ignore => m.next_value_seed(Checked)?,
+                        Tu::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
-                self.0.push(InputContentBlock::ToolUse(ToolUseBlock {
-                    id: id.ok_or_else(|| block_missing("id"))?,
-                    name: name.ok_or_else(|| block_missing("name"))?,
-                    input: input.ok_or_else(|| block_missing("input"))?,
-                    cache_control: cc.flatten(),
-                }));
+                push_tool_use_val(
+                    self.0,
+                    ToolUseBlock {
+                        id: id.ok_or_else(|| block_missing("id"))?,
+                        name: name.ok_or_else(|| block_missing("name"))?,
+                        input: input.ok_or_else(|| block_missing("input"))?,
+                        cache_control: cc.flatten(),
+                    },
+                );
             }
-            "tool_result" => {
+            HotBlockTag::ToolResult => {
                 use ToolResultField as Tr;
                 let (mut uid, mut c, mut err, mut cc) = (None, None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(ToolResultKeySeed))? {
                     match f {
                         Tr::ToolUseId => read_field(&mut uid, &mut m, "tool_use_id")?,
                         Tr::Content => {
-                            read_strict_seed(&mut c, &mut m, PhantomData, "content")?;
+                            if c.is_some() {
+                                return Err(block_dup("content"));
+                            }
+                            c = Some(m.next_value_seed(OptToolResultContentSeed)?);
                         }
                         Tr::IsError => read_field(&mut err, &mut m, "is_error")?,
                         Tr::CacheControl => {
                             read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
                         }
-                        Tr::Ignore => m.next_value_seed(Checked)?,
+                        Tr::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
-                self.0.push(InputContentBlock::ToolResult(ToolResultBlock {
-                    tool_use_id: uid.ok_or_else(|| block_missing("tool_use_id"))?,
-                    content: c.flatten(),
-                    is_error: err.flatten(),
-                    cache_control: cc.flatten(),
-                }));
+                push_tool_result_val(
+                    self.0,
+                    ToolResultBlock {
+                        tool_use_id: uid.ok_or_else(|| block_missing("tool_use_id"))?,
+                        content: c.flatten(),
+                        is_error: err.flatten(),
+                        cache_control: cc.flatten(),
+                    },
+                );
             }
-            other => return push_cold_block(self.0, other, m),
+            HotBlockTag::Other => {
+                let other = cold_tag.unwrap_or(CowStr::Borrowed(""));
+                return push_cold_block(self.0, &other, m);
+            }
         }
         Ok(())
     }
@@ -8066,6 +8402,151 @@ mod tests {
         ] {
             let err = serde_json::from_str::<InputContentBlock>(bad).unwrap_err();
             assert!(err.is_syntax(), "{bad}: {err}");
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn direct_input_blocks_matches_derived_wire_and_error_parity() {
+        let wrap = |content: &str| {
+            format!(
+                r#"{{"model":"m","max_tokens":64,"messages":[{{"role":"user","content":{content}}}]}}"#
+            )
+        };
+        let depth_input = |depth: usize| {
+            let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+            wrap(&format!(
+                r#"[{{"type":"tool_use","id":"t1","name":"f","input":{open}{close}}}]"#
+            ))
+        };
+        let valid_cases = [
+            wrap(r#""plain string""#),
+            wrap(r#""escaped\n\"str\" \u0041""#),
+            wrap("[]"),
+            wrap(r#"[{"type":"text","text":"one"}]"#),
+            wrap(
+                r#"[{"type":"text","text":"cc","cache_control":{"type":"ephemeral"},"citations":[],"extra":1}]"#,
+            ),
+            wrap(r#"[{"\u0074ype":"\u0074ext","text":"esc tag"}]"#),
+            wrap(r#"[{"type":"\u0074hinking","thinking":"esc cold","signature":"s"}]"#),
+            wrap(r#"[{"text":"late tag","type":"text"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t0","name":"f","input":{}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t2","name":"f","input":{"a":"x","b":true}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t3","name":"f","input":{"a":1,"b":-2,"c":3.5}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"t4","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":null}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"t5","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":[0,1,2,3,4]}}]"#,
+            ),
+            wrap(r#"[{"type":"tool_use","id":"td","name":"f","input":{"a":1,"b":2,"a":3}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"td5","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":3,"k1":99,"k4":4}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"te","name":"f","input":{"esc\u005fk":"v\n1","arr0":[],"arr1":[1],"arr2":[1,2]}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"tn","name":"f","input":null,"cache_control":null,"extra":[1,true]}]"#,
+            ),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"t1"}]"#),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":null,"is_error":null,"cache_control":null}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":"18 C and sunny","is_error":false}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":"line1\nline2","is_error":true}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"nested","extra":1}]}]"#,
+            ),
+            wrap(
+                r#"[{"type":"text","text":"1"},{"type":"thinking","thinking":"hmm","signature":"s"},{"type":"tool_use","id":"u","name":"g","input":{"x":1}},{"type":"tool_result","tool_use_id":"u","content":"ok"},{"type":"redacted_thinking","data":"d"}]"#,
+            ),
+            depth_input(122),
+        ];
+        for body in &valid_cases {
+            let derived: CreateMessageRequest =
+                serde_json::from_str(body).expect("derived must accept");
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct: CreateMessageRequest =
+                serde_json::from_str(body).expect("direct must accept");
+            drop(guard);
+            assert_eq!(
+                serde_json::to_string(&direct).expect("serialize direct"),
+                serde_json::to_string(&derived).expect("serialize derived"),
+                "wire mismatch for {body}"
+            );
+        }
+
+        let invalid_cases = [
+            wrap("[{}]"),
+            wrap(r#"[{"type":123}]"#),
+            wrap(r#"[{"type":"unknown","text":"x"}]"#),
+            wrap(r#"[{"type":"text"}]"#),
+            wrap(r#"[{"type":"text","text":"a","text":"b"}]"#),
+            wrap(r#"[{"type":"text","text":"a","type":"text"}]"#),
+            wrap(r#"[{"type":"text","text":"a","cache_control":null,"cache_control":null}]"#),
+            wrap(r#"[{"type":"text","text":"a","citations":null,"citations":null}]"#),
+            wrap(r#"[{"type":"text","text":"a","extra":"\udc00"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"a","name":"f"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"a","name":"f","input":{},"input":{}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"a","name":"f","input":{},"cache_control":null,"cache_control":null}]"#,
+            ),
+            wrap(r#"[{"type":"tool_result"}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":123}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":{}}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":null,"content":"x"}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","is_error":null,"is_error":true}]"#),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"ok","extra":"\udc00"}]}]"#,
+            ),
+            depth_input(126),
+        ];
+        for body in &invalid_cases {
+            let derived = serde_json::from_str::<CreateMessageRequest>(body);
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct = serde_json::from_str::<CreateMessageRequest>(body);
+            drop(guard);
+            assert!(derived.is_err(), "derived should reject {body}");
+            assert!(direct.is_err(), "direct should reject {body}");
+        }
+
+        for input in [
+            r#"{"$serde_json::private::RawValue":"[]"}"#,
+            r#"{"$serde_json::private::RawValue":"not_json"}"#,
+            r#"{"$serde_json::private::RawValue":123}"#,
+            r#"{"$serde_json::private::RawValue":"[1,2]","extra":3}"#,
+            r#"{"a":{"$serde_json::private::RawValue":"[1,2]"}}"#,
+            r#"{"a":1,"$serde_json::private::RawValue":"[]"}"#,
+            r#"{"$serde_json::private::Number":"123"}"#,
+        ] {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":64,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{input}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+            );
+            let derived = serde_json::from_str::<CreateMessageRequest>(&body);
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct = serde_json::from_str::<CreateMessageRequest>(&body);
+            drop(guard);
+            match (direct, derived) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(
+                        serde_json::to_string(&a).expect("serialize direct"),
+                        serde_json::to_string(&b).expect("serialize derived"),
+                        "sentinel wire mismatch for {input}"
+                    );
+                }
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!(
+                    "sentinel outcome mismatch ({} vs {}) for {input}",
+                    a.is_ok(),
+                    b.is_ok()
+                ),
+            }
         }
     }
 }
