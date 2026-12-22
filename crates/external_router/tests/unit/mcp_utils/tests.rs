@@ -2201,6 +2201,30 @@ fn adjacent_quoted_urls_keep_later_spaced_annotations() {
             "url=\"https://token@tools.example:8443?api_key=secret\",env=\"prod west\"",
             "url=\"https://***@tools.example:8443\",env=\"prod west\"",
         ),
+        (
+            "url=\"https://tools.example:8443\",owner=\"team@example.org\"",
+            "url=\"https://tools.example:8443\",owner=\"team@example.org\"",
+        ),
+        (
+            "url=\"https://one/mcp?cursor=YQ==\",backup=\"https://two/mcp\"",
+            "url=\"https://one/mcp\",backup=\"https://two/mcp\"",
+        ),
+        (
+            "\"https://one/mcp?v=1\",\"https://two/mcp\".",
+            "\"https://one/mcp\",\"https://two/mcp\".",
+        ),
+        (
+            "\"https://host/mcp?q=a\",https://x&api_key=secret,\"prod west\"",
+            "\"https://host/mcp west\"",
+        ),
+        (
+            "'https://host/mcp?q=a',https://x&api_key=secret,'prod west'",
+            "'https://host/mcp west'",
+        ),
+        (
+            "`https://host/mcp?q=a`,https://x&api_key=secret,`prod west`",
+            "`https://host/mcp west`",
+        ),
     ] {
         assert_eq!(redact_label(raw), expected, "{raw}");
     }

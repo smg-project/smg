@@ -204,12 +204,14 @@ struct QuoteRun {
     end: usize,
     in_q: bool,
     ok: bool,
+    last_at: Option<usize>,
 }
 
 #[derive(Default)]
 struct ScanCache {
     authority_at: (usize, Option<usize>),
     quote_runs: [[QuoteRun; 2]; 3],
+    auth_runs: [[QuoteRun; 2]; 3],
 }
 
 fn quote_idx(b: u8) -> Option<usize> {
@@ -226,9 +228,74 @@ fn is_quote_opener(prev: u8) -> bool {
 }
 
 fn is_quote_closer_tail(tail: &str) -> bool {
-    tail.chars().next().is_none_or(|c| {
+    tail.trim_start_matches('.').chars().next().is_none_or(|c| {
         c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | ':' | ')' | ']' | '}' | '>')
     })
+}
+
+fn scan_quote_run(
+    runs: &mut [QuoteRun; 2],
+    text: &str,
+    from: usize,
+    close: u8,
+    stop_on_delim: bool,
+) -> QuoteRun {
+    let bytes = text.as_bytes();
+    for run in runs.iter_mut() {
+        if run.pos <= from && from < run.end {
+            for &b in &bytes[run.pos..from] {
+                if b == close {
+                    run.in_q = !run.in_q;
+                }
+            }
+            run.pos = from;
+            if !run.in_q {
+                return *run;
+            }
+        }
+    }
+    let mut in_q = false;
+    let (mut end, mut ok, mut last_at) = (text.len(), true, None);
+    for (offset, ch) in text[from..].char_indices() {
+        let i = from + offset;
+        if !in_q
+            && (ch.is_whitespace()
+                || ch.is_control()
+                || (stop_on_delim && matches!(ch, '/' | '?' | '#')))
+        {
+            end = i;
+            break;
+        }
+        if !in_q && ch == '@' {
+            last_at = Some(i);
+        }
+        if ch == char::from(close) {
+            let valid = if in_q {
+                is_quote_closer_tail(&text[i + 1..])
+            } else {
+                i > 0 && is_quote_opener(bytes[i - 1])
+            };
+            if !valid {
+                end = i + 1;
+                ok = false;
+                break;
+            }
+            in_q = !in_q;
+        }
+    }
+    if ok && in_q {
+        ok = false;
+    }
+    let run = QuoteRun {
+        pos: from,
+        end,
+        in_q: false,
+        ok,
+        last_at,
+    };
+    let slot = usize::from(runs[0].pos <= from && from < runs[0].end);
+    runs[slot] = run;
+    run
 }
 
 impl ScanCache {
@@ -246,55 +313,38 @@ impl ScanCache {
         let Some(idx) = quote_idx(close) else {
             return true;
         };
-        let bytes = text.as_bytes();
-        let runs = &mut self.quote_runs[idx];
-        for run in runs.iter_mut() {
-            if run.pos <= from && from < run.end {
-                for &b in &bytes[run.pos..from] {
-                    if b == close {
-                        run.in_q = !run.in_q;
-                    }
-                }
-                run.pos = from;
-                if !run.in_q {
-                    return run.ok;
-                }
-            }
-        }
-        let mut in_q = false;
-        let (mut end, mut ok) = (text.len(), true);
-        for (offset, ch) in text[from..].char_indices() {
-            let i = from + offset;
-            if !in_q && (ch.is_whitespace() || ch.is_control()) {
-                end = i;
-                break;
-            }
-            if ch == char::from(close) {
-                let valid = if in_q {
-                    is_quote_closer_tail(&text[i + 1..])
-                } else {
-                    i > 0 && is_quote_opener(bytes[i - 1])
-                };
-                if !valid {
-                    end = i + 1;
-                    ok = false;
-                    break;
-                }
-                in_q = !in_q;
-            }
-        }
-        if ok && in_q {
-            ok = false;
-        }
-        let slot = usize::from(runs[0].pos <= from && from < runs[0].end);
-        runs[slot] = QuoteRun {
-            pos: from,
-            end,
-            in_q: false,
-            ok,
-        };
-        ok
+        scan_quote_run(&mut self.quote_runs[idx], text, from, close, false).ok
     }
+
+    fn unquoted_authority_at(&mut self, text: &str, from: usize, close: u8) -> bool {
+        let Some(idx) = quote_idx(close) else {
+            return self.has_authority_at(text, from);
+        };
+        let run = scan_quote_run(&mut self.auth_runs[idx], text, from, close, true);
+        if run.ok {
+            run.last_at.is_some_and(|pos| pos >= from)
+        } else {
+            self.has_authority_at(text, from)
+        }
+    }
+}
+
+fn next_quote_continues_query(rest: &str, close: u8) -> bool {
+    let bytes = rest.as_bytes();
+    bytes
+        .iter()
+        .position(|&b| b == close)
+        .and_then(|i| bytes.get(i + 1))
+        .is_some_and(|b| matches!(b, b'&' | b'#' | b';'))
+}
+
+#[derive(Clone, Copy)]
+struct DelimState {
+    in_query: bool,
+    in_path: bool,
+    nested: bool,
+    invalid_host: bool,
+    eq_close_allowed: bool,
 }
 
 fn starts_with_named_field(rest: &str) -> bool {
@@ -326,12 +376,12 @@ fn is_closing_delim(
     at: usize,
     close: u8,
     allow_bare_http: bool,
-    (in_query, in_path, nested): (bool, bool, bool),
+    state: DelimState,
     skip: &mut (usize, usize),
     cache: &mut ScanCache,
 ) -> bool {
     let rest = &text[at + 1..];
-    if in_query && quote_idx(close).is_some() && rest.as_bytes().first() == Some(&close) {
+    if state.in_query && quote_idx(close).is_some() && rest.as_bytes().first() == Some(&close) {
         return false;
     }
     if at >= skip.0 {
@@ -351,7 +401,7 @@ fn is_closing_delim(
         }
         skip.0 = text.len() - after.len();
     }
-    if nested || at < skip.1 {
+    if state.nested || at < skip.1 {
         return false;
     }
     let after_punct = &text[skip.0..];
@@ -363,25 +413,42 @@ fn is_closing_delim(
         .strip_prefix(['`', '\'', '"'])
         .unwrap_or(after_open);
     let next_bytes = after_open.as_bytes();
+    let next_is_url = starts_with_scheme(next_bytes)
+        || (allow_bare_http && http_scheme_len(next_bytes).is_some());
+    let open = match close {
+        b')' => b'(',
+        b']' => b'[',
+        b'}' => b'{',
+        b'>' => b'<',
+        quote => quote,
+    };
+    let reopened = text.as_bytes()[text.len() - after_open.len() - 1] == open;
     let is_scheme = (had_punct || after_open.len() != after_punct.len())
-        && (starts_with_scheme(next_bytes)
-            || (allow_bare_http && http_scheme_len(next_bytes).is_some()))
-        && (!in_query
-            || cache.suffix_quotes_valid(text, at + 1, close)
-            || (close == b'`' && {
-                let end = after_open
-                    .find(|c: char| c == '`' || c.is_whitespace() || c.is_control())
-                    .unwrap_or(after_open.len());
-                after_open[..end].contains(['?', '#'])
-            }));
+        && next_is_url
+        && (!state.in_query
+            || (reopened
+                && (cache.suffix_quotes_valid(text, at + 1, close)
+                    || (close == b'`' && {
+                        let end = after_open
+                            .find(|c: char| c == '`' || c.is_whitespace() || c.is_control())
+                            .unwrap_or(after_open.len());
+                        after_open[..end].contains(['?', '#'])
+                    }))));
     let is_field = allow_bare_http
         && starts_with_named_field(rest)
-        && if in_query {
-            quote_idx(close).is_some()
-                && text.as_bytes()[at - 1] != b'='
+        && if state.in_query {
+            !next_is_url
+                && quote_idx(close).is_some()
+                && (text.as_bytes()[at - 1] != b'='
+                    || (state.eq_close_allowed && !next_quote_continues_query(rest, close)))
                 && cache.suffix_quotes_valid(text, at + 1, close)
         } else {
-            in_path || !cache.has_authority_at(text, at + 1)
+            state.in_path
+                || !if !state.invalid_host && quote_idx(close).is_some() {
+                    cache.unquoted_authority_at(text, at + 1, close)
+                } else {
+                    cache.has_authority_at(text, at + 1)
+                }
         };
     if is_scheme || is_field {
         return true;
@@ -409,6 +476,17 @@ fn url_span_end(
         Some(b'\'') if allow_bare_http => Some((None, b'\'')),
         _ => None,
     };
+    let is_named_url_field = scheme_start >= 3
+        && text[..scheme_start - 1]
+            .trim_end_matches([' ', '\t'])
+            .as_bytes()
+            .split_last()
+            .is_some_and(|(&sep, before)| {
+                matches!(sep, b'=' | b':')
+                    && before.last().is_some_and(|&b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"' | b'\'')
+                    })
+            });
     let authority_start = after_prefix
         + bytes[after_prefix..]
             .iter()
@@ -416,6 +494,8 @@ fn url_span_end(
             .count();
     let (mut end, mut in_path, mut in_query, mut depth) = (text.len(), false, false, 0usize);
     let (mut query_nested, mut inner_quote_open, mut skip) = ([0usize; 3], false, (0usize, 0usize));
+    let (mut in_brackets, mut in_port, mut invalid_host, mut query_param_state) =
+        (false, false, false, 0u8);
     for (offset, ch) in text[after_prefix..].char_indices() {
         let at = after_prefix + offset;
         in_query |= matches!(ch, '?' | '#');
@@ -436,7 +516,13 @@ fn url_span_end(
                         at,
                         close,
                         allow_bare_http,
-                        (in_query, in_path, nested),
+                        DelimState {
+                            in_query,
+                            in_path,
+                            nested,
+                            invalid_host,
+                            eq_close_allowed: query_param_state == 2 || is_named_url_field,
+                        },
                         &mut skip,
                         cache,
                     );
@@ -472,6 +558,33 @@ fn url_span_end(
         if hard_end {
             end = at;
             break;
+        }
+        if in_query {
+            if matches!(ch, '?' | '&' | '#' | ',' | ';') {
+                query_param_state = 0;
+            } else if ch == '=' {
+                if query_param_state == 0 {
+                    query_param_state = 1;
+                }
+            } else if query_param_state == 1 {
+                query_param_state = 2;
+            }
+        } else if !in_path && at >= authority_start {
+            match ch {
+                '@' => {
+                    in_brackets = false;
+                    in_port = false;
+                    invalid_host = false;
+                }
+                '[' => {
+                    in_brackets = true;
+                    in_port = false;
+                }
+                ']' => in_brackets = false,
+                ':' if !in_brackets && !in_port => in_port = true,
+                _ if in_port && !ch.is_ascii_digit() => invalid_host = true,
+                _ => {}
+            }
         }
         if !in_query {
             if bytes[at..].starts_with(b"://") {
