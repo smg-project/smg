@@ -28,9 +28,9 @@ use tonic::{
 };
 
 use super::{
-    named_leader, next_delay, opens_at_once, replaced, with_sources, ClientIdentity, DialError,
-    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollowerSettings, FIRST_RETRY,
-    REDIRECTS,
+    endpoint_failed, named_leader, next_delay, opens_at_once, replaced, with_sources, Addresses,
+    ClientIdentity, DialError, Error, LinkKeeper, PemFile, Tls, WatchPositionLost,
+    WorkerFollowerSettings, FAILED_COOLDOWN, FIRST_RETRY, MAX_FAILED, MULTI_DIAL_WAIT, REDIRECTS,
 };
 use crate::{
     document::{
@@ -42,7 +42,7 @@ use crate::{
     },
     engine::view::WorkerId,
     service::{
-        client::DecisionUnavailable,
+        client::{DecisionUnavailable, ANSWER_WAIT},
         controller::{
             config::tests::valid, tls::install_crypto_provider, workers::worker_wire, Controller,
             Scope, State, PRINCIPAL_ENTRY,
@@ -1561,4 +1561,128 @@ async fn an_mtls_replaced_session_warning_names_the_certificate_subject() {
     second.stop().await;
     stop.send(()).unwrap();
     time::timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+#[test]
+fn endpoint_failed_separates_unreachable_errors_from_clean_and_reachable_answers() {
+    let status = |status: Status| DialError::from(Error::Status(Box::new(status)));
+    let session = |status: Status| DialError::Session(Arc::new(Error::Status(Box::new(status))));
+    assert!(endpoint_failed(&DialError::from(Error::NoAnswer {
+        what: "the dial",
+        wait: ANSWER_WAIT,
+    })));
+    for code in [
+        Status::unavailable("gone"),
+        Status::unknown("broken pipe"),
+        Status::deadline_exceeded("timeout"),
+        Status::internal("h2 reset"),
+        Status::cancelled("dropped"),
+    ] {
+        assert!(endpoint_failed(&status(code.clone())), "{code:?}");
+        assert!(endpoint_failed(&session(code)), "session");
+    }
+    assert!(!endpoint_failed(&status(Status::ok("clean"))));
+    assert!(!endpoint_failed(&session(Status::ok("clean"))));
+    assert!(!endpoint_failed(&status(Status::aborted(SESSION_REPLACED))));
+    assert!(!endpoint_failed(&status(Status::failed_precondition(
+        "not leading"
+    ))));
+    assert!(!endpoint_failed(&DialError::from(Error::NotLeader(
+        "b:30100".to_owned()
+    ))));
+    assert!(!endpoint_failed(&DialError::from(Error::BelowFloor {
+        term: 1,
+        floor: 2,
+    })));
+    assert!(!endpoint_failed(&DialError::File {
+        setting: "--tls-ca-cert",
+        path: "ca.pem".to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+    }));
+}
+
+#[test]
+fn addresses_skip_recently_failed_peers_bound_entries_and_recover_when_all_fail() {
+    let t0 = time::Instant::now();
+    let mut ring = Addresses::of("a:1,b:2,c:3");
+    assert_eq!(ring.next(t0), Some("a:1"));
+    ring.record_failure("a:1", t0);
+    assert!(ring.is_failed("a:1", t0 + Duration::from_secs(1)));
+    assert!(!ring.is_failed("a:1", t0 + FAILED_COOLDOWN));
+    assert_eq!(ring.next(t0 + Duration::from_millis(250)), Some("b:2"));
+    assert_eq!(ring.next(t0 + Duration::from_millis(500)), Some("c:3"));
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(750)),
+        Some("b:2"),
+        "a:1 skipped while in cooldown"
+    );
+    ring.record_failure("b:2", t0 + Duration::from_millis(750));
+    ring.record_failure("c:3", t0 + Duration::from_secs(1));
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(1_250)),
+        Some("c:3"),
+        "falls back to normal rotation when all configured peers failed"
+    );
+    ring.clear_failure("b:2");
+    assert_eq!(ring.next(t0 + Duration::from_millis(1_500)), Some("b:2"));
+    ring.clear_failures();
+    assert!(!ring.is_failed("a:1", t0 + Duration::from_millis(1_500)));
+
+    for i in 0..(MAX_FAILED + 4) {
+        ring.record_failure(&format!("peer-{i}:1"), t0 + Duration::from_millis(i as u64));
+    }
+    assert!(ring.failed.len() <= MAX_FAILED);
+    assert!(!ring.is_failed("peer-0:1", t0 + Duration::from_millis(100)));
+    assert!(ring.is_failed(
+        &format!("peer-{}:1", MAX_FAILED + 3),
+        t0 + Duration::from_millis(100)
+    ));
+
+    let same = WorkerFollowerSettings::of("a:1,a:1".to_owned(), None, "gw".to_owned());
+    assert_eq!(same.dial_wait(), ANSWER_WAIT);
+    let distinct = WorkerFollowerSettings::of("a:1,b:2".to_owned(), None, "gw".to_owned());
+    assert_eq!(distinct.dial_wait(), MULTI_DIAL_WAIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_endpoint_redial_bounds_connect_time_while_single_keeps_answer_wait() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let authority = Authority::mint("controller-ca");
+    std::fs::write(&ca_path, &authority.pem).unwrap();
+    let tls = Tls::of(
+        PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+        None,
+    );
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let hung = silent.local_addr().unwrap();
+    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, hung.port().wrapping_add(1).max(1)));
+
+    let single = WorkerFollowerSettings::of(hung.to_string(), Some(tls.clone()), "gw".to_owned());
+    let link = super::Link::idle();
+    let single_err = single.redial(&link, &hung.to_string()).await;
+    assert!(
+        matches!(
+            single_err,
+            Err(DialError::Client(Error::NoAnswer {
+                what: "the dial",
+                wait,
+            })) if wait == ANSWER_WAIT
+        ),
+        "single-endpoint dial keeps ANSWER_WAIT: {single_err:?}"
+    );
+
+    let multi = WorkerFollowerSettings::of(format!("{hung},{peer}"), Some(tls), "gw".to_owned());
+    let multi_err = multi.redial(&super::Link::idle(), &hung.to_string()).await;
+    assert!(
+        matches!(
+            multi_err,
+            Err(DialError::Client(Error::NoAnswer {
+                what: "the dial",
+                wait,
+            })) if wait == MULTI_DIAL_WAIT
+        ),
+        "multi-endpoint dial bounds connect timeout to MULTI_DIAL_WAIT: {multi_err:?}"
+    );
 }

@@ -201,6 +201,7 @@ async fn settled(keeper: &LinkKeeper) {
 enum Dial {
     Welcomes,
     Refuses,
+    Names(SocketAddr),
     /// Drop each accepted connection to simulate an unreachable replica without risking
     /// another process taking the port on rebind.
     Dead,
@@ -260,15 +261,15 @@ struct Replica {
 }
 
 impl Replica {
-    async fn start(dial: fn(usize) -> Dial) -> Self {
+    async fn start(dial: impl FnMut(usize) -> Dial + Send + 'static) -> Self {
         Self::taking(dial, first_places, None).await
     }
 
-    async fn watched(dial: fn(usize) -> Dial, watch: Watch) -> Self {
+    async fn watched(dial: impl FnMut(usize) -> Dial + Send + 'static, watch: Watch) -> Self {
         Self::taking(dial, watch, None).await
     }
 
-    async fn late(dial: fn(usize) -> Dial) -> Self {
+    async fn late(dial: impl FnMut(usize) -> Dial + Send + 'static) -> Self {
         let (say, word) = mpsc::channel(1);
         std::thread::spawn(move || {
             while !matches!(say.try_send(()), Err(TrySendError::Closed(()))) {
@@ -279,7 +280,7 @@ impl Replica {
     }
 
     async fn taking(
-        dial: fn(usize) -> Dial,
+        mut dial: impl FnMut(usize) -> Dial + Send + 'static,
         watch: Watch,
         mut word: Option<mpsc::Receiver<()>>,
     ) -> Self {
@@ -350,6 +351,7 @@ impl Replica {
                             opened.send(frames).unwrap();
                             response
                         }
+                        Dial::Names(leader) => grpc([not_leader(leader)], "9"),
                         Dial::Refuses | Dial::Dead => grpc([names_nobody()], "9"),
                     };
                 }
@@ -744,5 +746,134 @@ async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
     assert_eq!(waits[quick..], seconds, "behind the 30 seconds");
     let _welcomed = replica.session().await;
     assert!(replica.sessions.try_recv().is_err(), "one session alone");
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_skips_the_dead_address_when_rotating_to_peers() {
+    let hearing = Hearing::start();
+    let mut dead = Replica::start(|_| Dial::Dead).await;
+    let dead_addr = dead.address;
+    let mut standby = Replica::start(move |turn| match turn {
+        0 => Dial::Names(dead_addr),
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let addresses = format!("{},{}", standby.address, dead.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    let start = standby.dial().await;
+    assert_eq!(
+        dead.dial().await,
+        start,
+        "initial redirect dials named leader"
+    );
+    assert_eq!(
+        standby.watch().await - start,
+        FIRST_RETRY,
+        "next dial skips dead and goes straight to standby"
+    );
+    settled(&keeper).await;
+    assert!(
+        dead.dials.try_recv().is_err(),
+        "dead address is not redialed after redirect failure"
+    );
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_redirect_to_a_recently_failed_leader_is_skipped_until_standby_leads() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Welcomes,
+        _ => Dial::Dead,
+    })
+    .await;
+    let leader_addr = leader.address;
+    let mut standby = Replica::start(move |turn| {
+        if turn < 3 {
+            Dial::Names(leader_addr)
+        } else {
+            Dial::Welcomes
+        }
+    })
+    .await;
+    let addresses = format!("{},{}", leader.address, standby.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = leader.session().await;
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
+    let lost = Instant::now();
+    session.send(Ok(ending("14"))).unwrap();
+
+    let welcomed = standby.watch().await;
+    let expected = Duration::from_millis(1_750) + QUICK_RETRY + part_of("test-gateway");
+    assert_eq!(
+        welcomed.duration_since(lost),
+        expected,
+        "retries stay on standby without burning dials on the failed leader"
+    );
+    assert!(
+        leader.dials.try_recv().is_err(),
+        "failed leader is not redialed while in cooldown"
+    );
+    let _standby_session = standby.session().await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_failed_and_single_endpoint_lists_recover_with_backoff() {
+    let hearing = Hearing::start();
+    let mut first = Replica::start(|turn| if turn < 2 { Dial::Dead } else { Dial::Welcomes }).await;
+    let mut second = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let addresses = format!("{},{}", first.address, second.address);
+    let multi = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(multi);
+
+    let t0 = first.dial().await;
+    assert_eq!(second.dial().await - t0, FIRST_RETRY);
+    assert_eq!(first.dial().await - t0, FIRST_RETRY * 3);
+    assert_eq!(second.watch().await - t0, FIRST_RETRY * 7);
+    settled(&keeper).await;
+    keeper.stop().await;
+
+    let mut only = Replica::start(|turn| if turn < 2 { Dial::Dead } else { Dial::Welcomes }).await;
+    let single = hearing.keeping(settings(only.address));
+    let s0 = only.dial().await;
+    assert_eq!(only.dial().await - s0, FIRST_RETRY);
+    assert_eq!(only.watch().await - s0, FIRST_RETRY * 3);
+    settled(&single).await;
+    single.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_is_followed_again_after_the_cooldown_expires() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let leader_addr = leader.address;
+    let standby = Replica::start(move |_| Dial::Names(leader_addr)).await;
+    let addresses = format!("{},{}", standby.address, leader.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    let first_dead = leader.dial().await;
+    let recovered = leader.watch().await;
+    assert!(
+        recovered.duration_since(first_dead) >= MAX_RETRY,
+        "failed leader stays skipped across the cooldown window before recovering"
+    );
+    settled(&keeper).await;
     keeper.stop().await;
 }

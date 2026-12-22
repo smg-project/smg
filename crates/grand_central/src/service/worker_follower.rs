@@ -29,7 +29,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{view::fingerprint, InProcess},
     service::{
-        client::{plain, Error, Link},
+        client::{plain, Error, Link, ANSWER_WAIT},
         protocol::{certificate_subject, SESSION_REPLACED, WATCH_LEAD_LOST},
         watcher::{WatchPositionLost, WatchStreamEnd, Watcher},
     },
@@ -42,6 +42,9 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 const QUICK_RETRY: Duration = Duration::from_secs(1);
 const QUICK_FOR: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(5);
+const MULTI_DIAL_WAIT: Duration = Duration::from_secs(2);
+const FAILED_COOLDOWN: Duration = MAX_RETRY;
+const MAX_FAILED: usize = 16;
 
 /// A PEM file of the keeper's TLS dial.
 #[derive(Clone, Debug)]
@@ -264,10 +267,22 @@ impl WorkerFollowerSettings {
         Ok(endpoint.tls_config(tls)?)
     }
 
+    fn dial_wait(&self) -> Duration {
+        let mut entries = self.address.split(',');
+        let first = entries.next();
+        if entries.any(|entry| Some(entry) != first) {
+            MULTI_DIAL_WAIT
+        } else {
+            ANSWER_WAIT
+        }
+    }
+
     async fn redial(&self, link: &Link, address: &str) -> Result<(), DialError> {
         let endpoint = self.endpoint(address).await?;
         let mtls = self.tls.as_ref().is_some_and(|t| t.identity.is_some());
-        Ok(link.dial(endpoint, &self.gateway_id, mtls).await?)
+        Ok(link
+            .dial(endpoint, &self.gateway_id, mtls, self.dial_wait())
+            .await?)
     }
 }
 
@@ -523,6 +538,95 @@ impl Waits {
 /// Bounded so two replicas that name each other are not dialed in a loop with no wait.
 const REDIRECTS: u32 = 2;
 
+/// Skips endpoints that failed a dial or transport within [`FAILED_COOLDOWN`] while peers remain.
+struct Addresses<'a> {
+    list: Vec<&'a str>,
+    next: usize,
+    failed: Vec<(String, Instant)>,
+}
+
+impl<'a> Addresses<'a> {
+    fn of(configured: &'a str) -> Self {
+        Self {
+            list: configured.split(',').collect(),
+            next: 0,
+            failed: Vec::new(),
+        }
+    }
+
+    fn record_failure(&mut self, address: &str, now: Instant) {
+        self.prune(now);
+        let until = now + FAILED_COOLDOWN;
+        if let Some((_, existing)) = self.failed.iter_mut().find(|(addr, _)| addr == address) {
+            *existing = until;
+            return;
+        }
+        if self.failed.len() == MAX_FAILED {
+            if let Some((oldest, _)) = self
+                .failed
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, exp))| *exp)
+            {
+                self.failed.swap_remove(oldest);
+            }
+        }
+        self.failed.push((address.to_owned(), until));
+    }
+
+    fn clear_failure(&mut self, address: &str) {
+        self.failed.retain(|(addr, _)| addr != address);
+    }
+
+    fn clear_failures(&mut self) {
+        self.failed.clear();
+    }
+
+    fn is_failed(&self, address: &str, now: Instant) -> bool {
+        self.failed
+            .iter()
+            .any(|(addr, until)| addr == address && *until > now)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.failed.retain(|(_, until)| *until > now);
+    }
+
+    fn next(&mut self, now: Instant) -> Option<&'a str> {
+        let count = self.list.len();
+        if count == 0 {
+            return None;
+        }
+        self.prune(now);
+        for offset in 0..count {
+            let index = (self.next + offset) % count;
+            let candidate = self.list[index];
+            if !self.is_failed(candidate, now) {
+                self.next = (index + 1) % count;
+                return Some(candidate);
+            }
+        }
+        let candidate = self.list[self.next];
+        self.next = (self.next + 1) % count;
+        Some(candidate)
+    }
+}
+
+fn endpoint_failed(error: &DialError) -> bool {
+    match of_client(error) {
+        Some(Error::Connect(_) | Error::NoAnswer { .. }) => true,
+        Some(Error::Status(status)) => matches!(
+            status.code(),
+            Code::Unavailable
+                | Code::Unknown
+                | Code::DeadlineExceeded
+                | Code::Internal
+                | Code::Cancelled
+        ),
+        _ => false,
+    }
+}
+
 fn named_leader(error: &DialError, followed: u32) -> Option<&str> {
     let Some(Error::NotLeader(leader)) = of_client(error) else {
         return None;
@@ -574,7 +678,7 @@ async fn run<G: Generation>(
 ) {
     let mut watcher = Watcher::new(store, objects);
     let mut waits = Waits::of(&settings.gateway_id, Instant::now());
-    let mut addresses = settings.address.split(',').cycle();
+    let mut addresses = Addresses::of(&settings.address);
     let mut redirect: Option<String> = None;
     let mut followed = 0;
     let engine = settings.engine;
@@ -584,9 +688,13 @@ async fn run<G: Generation>(
         }
         after_event();
     };
-    while let Some(address) = redirect.as_deref().or_else(|| addresses.next()) {
+    while let Some(address) = redirect
+        .as_deref()
+        .or_else(|| addresses.next(Instant::now()))
+    {
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
+                addresses.clear_failures();
                 let welcomed = Instant::now();
                 let standing = engine.map(|engine| standing(engine, link.session_end()));
                 let (after, told) = (&after_event, &progress);
@@ -600,12 +708,20 @@ async fn run<G: Generation>(
             }
             Err(error) => error,
         };
-        if let Some(leader) = named_leader(&error, followed) {
+        let now = Instant::now();
+        if endpoint_failed(&error) {
+            addresses.record_failure(address, now);
+        } else if of_client(&error).is_some() {
+            addresses.clear_failure(address);
+        }
+        if let Some(leader) =
+            named_leader(&error, followed).filter(|leader| !addresses.is_failed(leader, now))
+        {
             followed += 1;
             redirect = Some(leader.to_owned());
             continue;
         }
-        let delay = waits.next(Instant::now());
+        let delay = waits.next(now);
         if replaced(&error) {
             let fix = if settings.tls.as_ref().is_some_and(|t| t.identity.is_some()) {
                 "Give each mTLS gateway a distinct client certificate subject"

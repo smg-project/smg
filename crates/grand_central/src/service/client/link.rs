@@ -158,10 +158,16 @@ impl Link {
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order; an
     /// open one is let go ([`Error::Redialed`]) once the dial and `Leader` ask have answered.
     pub async fn redial(&self, endpoint: Endpoint, gateway_id: &str) -> Result<(), Error> {
-        self.dial(endpoint, gateway_id, false).await
+        self.dial(endpoint, gateway_id, false, ANSWER_WAIT).await
     }
 
-    pub(crate) async fn dial(&self, ep: Endpoint, id: &str, mtls: bool) -> Result<(), Error> {
+    pub(crate) async fn dial(
+        &self,
+        ep: Endpoint,
+        id: &str,
+        mtls: bool,
+        connect_wait: Duration,
+    ) -> Result<(), Error> {
         let (endpoint, gateway_id) = (ep, id);
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier one's welcome, so
@@ -169,7 +175,8 @@ impl Link {
         let _dialing = shared.dialing().await;
         let endpoint = kept_alive(endpoint);
         let told = (!mtls).then_some(gateway_id);
-        let (mut stub, floor, offered) = dial_leader(endpoint.connect(), told, ANSWER_WAIT).await?;
+        let (mut stub, floor, offered) =
+            dial_leader(endpoint.connect(), told, connect_wait, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
