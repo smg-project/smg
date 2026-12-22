@@ -577,6 +577,174 @@ mod tests {
         );
     }
 
+    fn may_slice_messages_ref(template: &str) -> bool {
+        let bytes = template.as_bytes();
+        let needle = b"messages";
+        let mut offset = 0;
+        while let Some(rel) = memchr::memmem::find(&bytes[offset..], needle) {
+            let after = offset + rel + needle.len();
+            let rest = &bytes[after..];
+            let trimmed = rest
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .map_or(&[][..], |index| &rest[index..]);
+            if let Some(inside) = trimmed.strip_prefix(b"[") {
+                for &byte in inside {
+                    if byte == b':' {
+                        return true;
+                    }
+                    if byte == b']' {
+                        break;
+                    }
+                }
+            }
+            offset = after;
+        }
+        false
+    }
+
+    #[test]
+    fn may_slice_messages_linear_matches_reference_on_200k_and_fixtures() {
+        for case in [
+            "",
+            "messages[:]",
+            "messages[messages[]:]",
+            "messages[a]messages[:]",
+            "messages[a]:messages[:]",
+            "messages[messages[a]:]",
+            "messages[a]messages[b]:",
+            "messages  \n\t [1:]",
+            "messages  \n\t [1]",
+            "messages[messages[messages[]:]:]",
+        ] {
+            assert_eq!(
+                may_slice_messages(case),
+                may_slice_messages_ref(case),
+                "named case: {case:?}"
+            );
+        }
+
+        let alphabet = ["messages", "[", "]", ":", " ", "\n", "a"];
+        let mut buf = String::with_capacity(256);
+        for seed in 0..200_000u64 {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA24B_AED4_963E_E407;
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as usize
+            };
+            let target_len = next() % 201;
+            buf.clear();
+            while buf.len() < target_len {
+                let tok = alphabet[next() % alphabet.len()];
+                if buf.len() + tok.len() <= 200 {
+                    buf.push_str(tok);
+                } else {
+                    buf.push('a');
+                }
+            }
+            assert_eq!(
+                may_slice_messages(&buf),
+                may_slice_messages_ref(&buf),
+                "seed={seed}: {buf:?}"
+            );
+        }
+
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut fixture_count = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&fixtures_dir) {
+            for entry in entries.flatten() {
+                let jinja = entry.path().join("chat_template.jinja");
+                if let Ok(src) = std::fs::read_to_string(&jinja) {
+                    assert_eq!(
+                        may_slice_messages(&src),
+                        may_slice_messages_ref(&src),
+                        "fixture {}",
+                        jinja.display()
+                    );
+                    fixture_count += 1;
+                }
+            }
+        }
+        assert!(fixture_count > 0, "expected checked-in fixture templates");
+    }
+
+    #[test]
+    fn may_slice_messages_work_is_linear_on_hostile_and_real_shapes() {
+        let rep_open = "messages[".repeat(8_192);
+        let rep_comment = format!("{{# {rep_open} #}}");
+        let rep_then_slice = format!("{rep_open}]messages[:]");
+        let mut rep_far_close = rep_open.clone();
+        rep_far_close.push(']');
+        let rep_spaces = "messages   [".repeat(1_000);
+        let mut rep_spaces_close = rep_spaces.clone();
+        rep_spaces_close.push(']');
+        let minimax = include_str!("../../tests/fixtures/minimax_m2/chat_template.jinja");
+
+        for (label, tmpl, expect) in [
+            ("repeated_open_8192", rep_open.as_str(), false),
+            ("repeated_comment_8192", rep_comment.as_str(), false),
+            ("repeated_then_slice_8192", rep_then_slice.as_str(), true),
+            ("repeated_far_close_8192", rep_far_close.as_str(), false),
+            ("repeated_spaces", rep_spaces.as_str(), false),
+            (
+                "repeated_spaces_far_close",
+                rep_spaces_close.as_str(),
+                false,
+            ),
+            ("minimax_m2_fixture", minimax, true),
+        ] {
+            PREFILTER_SCANNED.with(|n| n.set(0));
+            let got = may_slice_messages(tmpl);
+            let scanned = PREFILTER_SCANNED.with(Cell::get);
+            assert_eq!(got, expect, "{label}: boolean mismatch");
+            assert!(
+                scanned <= 2 * tmpl.len(),
+                "{label}: scanned {scanned} bytes for {} byte input (quadratic)",
+                tmpl.len()
+            );
+        }
+    }
+
+    #[test]
+    fn messages_index_without_slice_skips_ast_walk_and_parse() {
+        // Contains `messages[0]` and `:` elsewhere, but no slice — must skip both AST walk and parse.
+        let tmpl = "{%- if messages[0]['role'] == 'system' -%}{{ {'k': 1} }}{%- endif -%}";
+        let ast = parse(tmpl, "chat", SyntaxConfig, WhitespaceConfig::default()).unwrap();
+
+        AST_WALKS.with(|c| c.set(0));
+        assert!(materialize_indexed_slices_from_ast(tmpl, &ast).is_none());
+        assert_eq!(
+            AST_WALKS.with(Cell::get),
+            0,
+            "materialize_indexed_slices_from_ast must not walk AST when no messages slice exists"
+        );
+
+        PARSE_CALLS.with(|c| c.set(0));
+        AST_WALKS.with(|c| c.set(0));
+        assert!(materialize_indexed_slices(tmpl).is_none());
+        assert_eq!(
+            PARSE_CALLS.with(Cell::get),
+            0,
+            "materialize_indexed_slices must not parse when no messages slice exists"
+        );
+        assert_eq!(AST_WALKS.with(Cell::get), 0);
+
+        // Positive control: a slice look-alike that DOES reach the AST check walks once and refuses.
+        let look_alike = "{%- set v = messages[1::2] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}";
+        let la_ast = parse(
+            look_alike,
+            "chat",
+            SyntaxConfig,
+            WhitespaceConfig::default(),
+        )
+        .unwrap();
+        AST_WALKS.with(|c| c.set(0));
+        assert!(materialize_indexed_slices_from_ast(look_alike, &la_ast).is_none());
+        assert_eq!(AST_WALKS.with(Cell::get), 1);
+    }
+
     #[test]
     fn deep_binop_left_spine_walks_iteratively_and_finds_left_leaf() {
         let mut chain = String::with_capacity(12_000);
