@@ -8314,6 +8314,16 @@ mod pool_tests {
             "[".repeat(125),
             "]".repeat(125)
         );
+        let stop_nested_obj = format!(
+            r#"{{"text":"hi","sampling_params":{{"stop":{}"a\nb"{}}}}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
+        let stop_nested_seq = format!(
+            r#"{{"text":"hi","sampling_params":[null,null,null,null,null,null,null,{}"a\nb"{},null,null,null,null,null,null,null,null,null,null,null,null]}}"#,
+            "[".repeat(126),
+            "]".repeat(126)
+        );
         let flat_130 = {
             let items = std::iter::repeat_n(r#"{"a":1}"#, 130)
                 .collect::<Vec<_>>()
@@ -8355,6 +8365,16 @@ mod pool_tests {
             br#"{"model":"m","text":"sp esc key","sampling_params":{"temperat\u0075re":0.5,"max_new_tokens":4,"top_\u0070":0.9}}"#,
             b"{\n  \"model\" : \"m\",\n  \"text\" : \"pretty\",\n  \"sampling_params\" : {\n    \"max_new_tokens\" : 16,\n    \"temperature\" : 0.7\n  }\n}",
             br#"{"model":"m","text":"seq sp","sampling_params":[0.5,16,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"#,
+            br#"{"model":"m","text":"populated seq sp","sampling_params":[0.5,16,0.9,20,0.0,0.0,1.0,"END",false,true,null,"[a-z]+",null,0.1,2,[1],false,1,7,{"k":1}]}"#,
+            br#"{"model":"m","text":"seq sp stop array","sampling_params":[0.5,16,0.9,20,0.0,0.0,1.0,["\n","END"],true,false,null,null,null,0.1,2,[1],true,1,7,null]}"#,
+            br#"{"model":"m","text":"stop forms","sampling_params":{"stop":"END"}}"#,
+            br#"{"model":"m","text":"stop empty","sampling_params":{"stop":[]}}"#,
+            br#"{"model":"m","text":"stop null","sampling_params":{"stop":null}}"#,
+            br#"{"model":"m","text":"stop trailing comma","sampling_params":{"stop":["a",]}}"#,
+            br#"{"model":"m","text":"stop non-str elem","sampling_params":{"stop":["a",1]}}"#,
+            br#"{"model":"m","text":"stop obj","sampling_params":{"stop":{"a":1}}}"#,
+            stop_nested_obj.as_bytes(),
+            stop_nested_seq.as_bytes(),
             depth_ok.as_bytes(),
             depth_err.as_bytes(),
             dup_depth_err.as_bytes(),
@@ -8438,8 +8458,11 @@ mod pool_tests {
                         );
                     }
                     (Err(a), Err(b)) => {
-                        if raw == br#"{"text":"hi"} {}"# {
-                            assert_eq!(fallbacks, 1, "{label} trailing-object fallback");
+                        if raw == br#"{"text":"hi"} {}"#
+                            || raw == stop_nested_obj.as_bytes()
+                            || raw == stop_nested_seq.as_bytes()
+                        {
+                            assert_eq!(fallbacks, 1, "{label} expected fallback");
                         }
                         assert_eq!(a.status(), b.status(), "{label} status mismatch");
                         assert_eq!(

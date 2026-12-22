@@ -1091,11 +1091,35 @@ pub(crate) mod fast_json {
 
         #[cold]
         #[inline(never)]
+        fn read_opt_stop(&mut self) -> Option<Option<crate::common::StringOrArray>> {
+            use crate::common::StringOrArray as S;
+            self.skip_ws();
+            if self.0.strip_prefix("null").map(|r| self.0 = r).is_some() {
+                return Some(None);
+            }
+            if self.0.starts_with('"') {
+                return Some(Some(S::String(self.read_cow_str()?.into_owned())));
+            }
+            self.sep(b'[')?;
+            let mut out = Vec::new();
+            if self.0.strip_prefix(']').map(|r| self.0 = r).is_none() {
+                loop {
+                    out.push(self.read_cow_str()?.into_owned());
+                    if !self.next_or_end(b']')? {
+                        break;
+                    }
+                }
+            }
+            Some(Some(S::Array(out)))
+        }
+
+        #[cold]
+        #[inline(never)]
         fn sp_seq(&mut self, slot: &mut Option<SamplingParams>) -> Option<()> {
             macro_rules! seq {
-                ($($f:ident),*) => {{ self.sep(b'[')?; let mut p = SamplingParams::default(); $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$f, self.res()?); } self.sep(b',')?;)* if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { matches!(self.0.as_bytes().first(), Some(b'{')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Object(m) => Some(m), _ => return None }); } self.sep(b']')?; write_fresh_field(slot, Some(p)); Some(()) }};
+                ($($a:ident),*; $($b:ident),*) => {{ self.sep(b'[')?; let mut p = SamplingParams::default(); $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$a, self.res()?); } self.sep(b',')?;)* write_fresh_field(&mut p.stop, self.read_opt_stop()?); self.sep(b',')?; $(if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { write_fresh_field(&mut p.$b, self.res()?); } self.sep(b',')?;)* if let Some(r) = self.0.strip_prefix("null") { self.0 = r; } else { matches!(self.0.as_bytes().first(), Some(b'{')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Object(m) => Some(m), _ => return None }); } self.sep(b']')?; write_fresh_field(slot, Some(p)); Some(()) }};
             }
-            seq! { temperature, max_new_tokens, top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty, stop, ignore_eos, skip_special_tokens, json_schema, regex, ebnf, min_p, min_new_tokens, stop_token_ids, no_stop_trim, n, sampling_seed }
+            seq! { temperature, max_new_tokens, top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty; ignore_eos, skip_special_tokens, json_schema, regex, ebnf, min_p, min_new_tokens, stop_token_ids, no_stop_trim, n, sampling_seed }
         }
 
         #[inline(always)]
@@ -1142,30 +1166,21 @@ pub(crate) mod fast_json {
         #[inline(never)]
         fn sp(&mut self, mut k: Cow<'a, str>, p: &mut SamplingParams, mut m: u32) -> Option<()> {
             macro_rules! sp_fields {
-                (f: [$($f:ident => $ff:ident),*], u: [$($u:ident => $fu:ident),*], b: [$($b:ident => $fb:ident),*], s: [$($s:ident => $fs:ident),*]) => {
-                    loop {
-                        if let Some(field) = SamplingField::from_str(&k) {
-                            (m & field.bit() == 0).then(|| m |= field.bit())?;
-                            match field {
-                                $(SamplingField::$f => p.$ff = self.read_opt_f32()?,)*
-                                $(SamplingField::$u => p.$fu = self.read_opt_num(false)?.map(|(v, _)| v as u32),)*
-                                $(SamplingField::$b => p.$fb = self.read_opt_bool()?,)*
-                                $(SamplingField::$s => write_fresh_field(&mut p.$fs, self.res()?),)*
-                                SamplingField::CustomParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Null => None, Value::Object(m) => Some(m), _ => return None }); }
-                            }
-                        } else {
-                            let _: de::IgnoredAny = self.res()?;
-                        }
-                        if !self.next_or_end(b'}')? { return Some(()); }
-                        k = self.read_key()?;
-                    }
-                };
+                (f: [$($f:ident => $ff:ident),*], u: [$($u:ident => $fu:ident),*], b: [$($b:ident => $fb:ident),*], s: [$($s:ident => $fs:ident),*]) => { loop {
+                    if let Some(field) = SamplingField::from_str(&k) { (m & field.bit() == 0).then(|| m |= field.bit())?; match field {
+                        $(SamplingField::$f => p.$ff = self.read_opt_f32()?,)* $(SamplingField::$u => p.$fu = self.read_opt_num(false)?.map(|(v, _)| v as u32),)*
+                        $(SamplingField::$b => p.$fb = self.read_opt_bool()?,)* $(SamplingField::$s => write_fresh_field(&mut p.$fs, self.res()?),)*
+                        SamplingField::Stop => write_fresh_field(&mut p.stop, self.read_opt_stop()?),
+                        SamplingField::CustomParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut p.custom_params, match self.res::<Val<126>>()?.0 { Value::Null => None, Value::Object(m) => Some(m), _ => return None }); }
+                    } } else { let _: de::IgnoredAny = self.res()?; }
+                    if !self.next_or_end(b'}')? { return Some(()); } k = self.read_key()?;
+                } };
             }
             sp_fields! {
                 f: [Temperature => temperature, TopP => top_p, FrequencyPenalty => frequency_penalty, PresencePenalty => presence_penalty, RepetitionPenalty => repetition_penalty, MinP => min_p],
                 u: [MaxNewTokens => max_new_tokens, MinNewTokens => min_new_tokens, N => n],
                 b: [IgnoreEos => ignore_eos, SkipSpecialTokens => skip_special_tokens, NoStopTrim => no_stop_trim],
-                s: [TopK => top_k, Stop => stop, JsonSchema => json_schema, Regex => regex, Ebnf => ebnf, StopTokenIds => stop_token_ids, SamplingSeed => sampling_seed]
+                s: [TopK => top_k, JsonSchema => json_schema, Regex => regex, Ebnf => ebnf, StopTokenIds => stop_token_ids, SamplingSeed => sampling_seed]
             }
         }
 
@@ -1178,17 +1193,12 @@ pub(crate) mod fast_json {
             };
             (*m & field.bit() == 0).then(|| *m |= field.bit())?;
             macro_rules! opt_fields {
-                (nf: [$($nf:ident => $fnf:ident),*], b: [$($b:ident => $fb:ident),*], ob: [$($ob:ident => $fob:ident),*], v: [$($v:ident => $fv:ident),*], s: [$($s:ident => $fs:ident),*]) => {
-                    match field {
-                        $(F::$nf => r.$fnf = self.read_opt_bool()?.unwrap_or(false),)*
-                        $(F::$b => r.$fb = self.read_opt_bool()??,)*
-                        $(F::$ob => r.$fob = self.read_opt_bool()?,)*
-                        $(F::$v => write_fresh_field(&mut r.$fv, match self.res::<Val<127>>()?.0 { Value::Null => None, v => Some(v) }),)*
-                        F::SessionParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut r.session_params, match self.res::<Val<127>>()?.0 { Value::Null => None, Value::Object(m) => Some(m.into_iter().collect()), _ => return None }); }
-                        $(F::$s => write_fresh_field(&mut r.$fs, self.res()?),)*
-                        F::Model | F::Text | F::SamplingParams => return None,
-                    }
-                };
+                (nf: [$($nf:ident => $fnf:ident),*], b: [$($b:ident => $fb:ident),*], ob: [$($ob:ident => $fob:ident),*], v: [$($v:ident => $fv:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
+                    $(F::$nf => r.$fnf = self.read_opt_bool()?.unwrap_or(false),)* $(F::$b => r.$fb = self.read_opt_bool()??,)* $(F::$ob => r.$fob = self.read_opt_bool()?,)*
+                    $(F::$v => write_fresh_field(&mut r.$fv, match self.res::<Val<127>>()?.0 { Value::Null => None, v => Some(v) }),)*
+                    F::SessionParams => { self.skip_ws(); matches!(self.0.as_bytes().first(), Some(b'{' | b'n')).then_some(())?; write_fresh_field(&mut r.session_params, match self.res::<Val<127>>()?.0 { Value::Null => None, Value::Object(m) => Some(m.into_iter().collect()), _ => return None }); }
+                    $(F::$s => write_fresh_field(&mut r.$fs, self.res()?),)* F::Model | F::Text | F::SamplingParams => return None,
+                } };
             }
             opt_fields! {
                 nf: [ReturnPromptTokenIds => return_prompt_token_ids, Stream => stream],
@@ -1208,17 +1218,8 @@ pub(crate) mod fast_json {
 
     macro_rules! seed_vis {
         ($t:ty => $v:ty, $m:ident { $($f:ident($($a:ident: $at:ty)?) => $e:expr;)* } $($extra:tt)*) => {
-            impl<'de> de::DeserializeSeed<'de> for $t {
-                type Value = $v;
-                #[inline(always)]
-                fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<$v, D::Error> { d.$m(self) }
-            }
-            impl<'de> de::Visitor<'de> for $t {
-                type Value = $v;
-                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("json") }
-                $(#[inline(always)] fn $f<E: de::Error>(self, $($a: $at)?) -> Result<$v, E> { Ok($e) })*
-                $($extra)*
-            }
+            impl<'de> de::DeserializeSeed<'de> for $t { type Value = $v; #[inline(always)] fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<$v, D::Error> { d.$m(self) } }
+            impl<'de> de::Visitor<'de> for $t { type Value = $v; fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("json") } $(#[inline(always)] fn $f<E: de::Error>(self, $($a: $at)?) -> Result<$v, E> { Ok($e) })* $($extra)* }
         };
     }
 
