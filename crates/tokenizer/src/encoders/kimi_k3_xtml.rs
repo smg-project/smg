@@ -2057,6 +2057,34 @@ mod tests {
     }
 
     #[test]
+    fn take_movable_value_preserves_string_and_array_variants_and_clones_others() {
+        let mut s = json!("payload");
+        assert_eq!(take_movable_value(&mut s), json!("payload"));
+        assert_eq!(s, Value::String(String::new()));
+        assert!(!s.is_null());
+
+        let mut arr = json!([{"type": "text", "text": "a"}, {"type": "image"}]);
+        assert_eq!(
+            take_movable_value(&mut arr),
+            json!([{"type": "text", "text": "a"}, {"type": "image"}])
+        );
+        assert_eq!(arr, Value::Array(Vec::new()));
+        assert!(!arr.is_null());
+
+        for orig in [
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(42),
+            json!({"k": "v"}),
+        ] {
+            let mut slot = orig.clone();
+            assert_eq!(take_movable_value(&mut slot), orig);
+            assert_eq!(slot, orig);
+        }
+    }
+
+    #[test]
     fn part_way_render_error_matches_borrowed_after_taking_earlier_messages() {
         let p = params(Some(true), None);
         let unresolvable_tool = vec![

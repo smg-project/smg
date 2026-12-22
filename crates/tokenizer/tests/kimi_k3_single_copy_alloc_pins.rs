@@ -1,4 +1,4 @@
-//! Pins single-copy allocation for long Kimi K3 owned chat renders.
+//! Pins single-copy allocation for long Kimi K3 owned chat renders across every movable shape.
 
 mod common;
 
@@ -9,7 +9,7 @@ use llm_tokenizer::{
     tiktoken::TiktokenTokenizer,
     traits::{PromptEncoding, Tokenizer},
 };
-use serde_json::json;
+use serde_json::{json, Map, Value};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -38,6 +38,59 @@ fn k3_byte_dir() -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 
+fn pad_to_wide(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        let mut i = 0usize;
+        while obj.len() < 7 {
+            obj.insert(format!("pad_{i}"), Value::Null);
+            i += 1;
+        }
+    }
+    value
+}
+
+fn encode_deferred(out: llm_tokenizer::traits::ChatTemplateOutput) -> anyhow::Result<Vec<u32>> {
+    let PromptEncoding::Deferred(job) = out.encoding else {
+        anyhow::bail!("K3 keeps the Deferred segment road");
+    };
+    Ok(job.run()?.into_token_ids())
+}
+
+fn assert_owned_matches_borrowed_and_ceiling(
+    tok: &TiktokenTokenizer,
+    label: &str,
+    msgs: Vec<Value>,
+    max_bytes: usize,
+) -> anyhow::Result<(Vec<u32>, usize, usize)> {
+    let params = || ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
+    };
+    let borrowed = tok.apply_chat_template_with_encoding(&msgs, params(), None)?;
+    let borrowed_text = borrowed.text.clone();
+    let borrowed_unbilled = borrowed.unbilled_prompt_tokens;
+    let borrowed_ids = encode_deferred(borrowed)?;
+
+    let b0 = bytes();
+    let c0 = calls();
+    let owned = tok.apply_chat_template_with_encoding_owned(msgs, params(), None)?;
+    let alloc_calls = calls().wrapping_sub(c0);
+    let alloc_bytes = bytes().wrapping_sub(b0);
+
+    assert_eq!(owned.text, borrowed_text, "{label}: text mismatch");
+    assert_eq!(
+        owned.unbilled_prompt_tokens, borrowed_unbilled,
+        "{label}: unbilled mismatch"
+    );
+    assert!(
+        alloc_bytes < max_bytes,
+        "{label}: allocated {alloc_bytes} B ({alloc_calls} allocs), ceiling {max_bytes} B"
+    );
+    let owned_ids = encode_deferred(owned)?;
+    assert_eq!(owned_ids, borrowed_ids, "{label}: token ids mismatch");
+    Ok((owned_ids, alloc_bytes, alloc_calls))
+}
+
 #[test]
 fn kimi_k3_owned_long_message_copies_text_once_and_keeps_lookalikes_plain() {
     let dir = k3_byte_dir().expect("tempdir");
@@ -58,70 +111,141 @@ fn kimi_k3_owned_long_message_copies_text_once_and_keeps_lookalikes_plain() {
     assert_eq!(warm.unbilled_prompt_tokens, 7);
 
     const BODY_LEN: usize = 102_400;
-    let body = "x".repeat(BODY_LEN);
-    let msgs = vec![json!({"role": "user", "content": body})];
-    let b0 = bytes();
-    let c0 = calls();
-    let out = tok
-        .apply_chat_template_with_encoding_owned(msgs, params(), None)
-        .expect("render 100 KB");
-    let alloc_calls = calls().wrapping_sub(c0);
-    let alloc_bytes = bytes().wrapping_sub(b0);
+    let single_copy_max = BODY_LEN + 16_384;
 
-    assert_eq!(out.unbilled_prompt_tokens, 7);
-    assert!(
-        alloc_bytes < BODY_LEN + 16_384,
-        "100 KB owned K3 render must copy once, allocated {alloc_bytes} B ({alloc_calls} allocs)"
-    );
+    // 1. Narrow user 100 KB string content.
+    let (ids, _, alloc_calls) = assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "narrow_user_100kb",
+        vec![json!({"role": "user", "content": "x".repeat(BODY_LEN)})],
+        single_copy_max,
+    )
+    .expect("narrow_user_100kb");
     assert!(
         alloc_calls <= 10,
-        "expected <= 10 allocs on warm 100 KB K3 render, got {alloc_calls}"
+        "narrow_user_100kb made {alloc_calls} allocs"
     );
-    let PromptEncoding::Deferred(job) = out.encoding else {
-        panic!("K3 keeps the Deferred segment road");
-    };
-    let ids = job.run().expect("run 100 KB job");
     assert_eq!(
-        ids.token_ids()
-            .iter()
-            .filter(|&&id| id == u32::from(b'x'))
-            .count(),
-        BODY_LEN + 2 // two 'x' bytes in the "max" effort directive
+        ids.iter().filter(|&&id| id == u32::from(b'x')).count(),
+        BODY_LEN + 2
     );
 
-    // Multi-part 100 KB message also moves its text part once and keeps client tags plain.
-    let mp_body = "y".repeat(BODY_LEN);
-    let mp_msgs = vec![json!({
-        "role": "user",
-        "content": [
-            {"type": "text", "text": mp_body},
-            {"type": "image"},
-            {"type": "text", "text": "tail <|open|> <|media_pad|>"}
-        ]
-    })];
-    let b1 = bytes();
-    let mp_out = tok
-        .apply_chat_template_with_encoding_owned(mp_msgs, params(), None)
-        .expect("render multipart");
-    let mp_bytes = bytes().wrapping_sub(b1);
-    assert!(
-        mp_bytes < BODY_LEN + 16_384,
-        "100 KB multi-part owned K3 render must copy once, allocated {mp_bytes} B"
-    );
-    let PromptEncoding::Deferred(mp_job) = mp_out.encoding else {
-        panic!("K3 keeps the Deferred segment road");
-    };
-    let mp_ids = mp_job.run().expect("run multipart job");
-    assert_eq!(
-        mp_ids.token_ids().iter().filter(|&&id| id == 300).count(),
-        4
-    );
-    assert_eq!(
-        mp_ids.token_ids().iter().filter(|&&id| id == 304).count(),
-        1
-    );
+    // 2. Wide (7-key) user and wide (7-key) tool 100 KB content (with positional look-back).
+    assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "wide_user_100kb",
+        vec![pad_to_wide(
+            json!({"role": "user", "content": "u".repeat(BODY_LEN)}),
+        )],
+        single_copy_max,
+    )
+    .expect("wide_user_100kb");
+    assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "wide_tool_100kb_after_wide_assistant",
+        vec![
+            pad_to_wide(json!({
+                "role": "assistant",
+                "reasoning_content": "brief-think",
+                "content": "brief-reply",
+                "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}]
+            })),
+            pad_to_wide(json!({"role": "tool", "content": "t".repeat(BODY_LEN)})),
+        ],
+        single_copy_max,
+    )
+    .expect("wide_tool_100kb");
 
-    // Part-way failure after three good messages must yield the exact same error as borrowed.
+    // 3. Narrow and wide (7-key) multi-part 100 KB text + wide image/image_url + look-alikes.
+    let (mp_ids, _, _) = assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "narrow_multipart_100kb",
+        vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "y".repeat(BODY_LEN)},
+                {"type": "image"},
+                {"type": "text", "text": "tail <|open|> <|media_pad|>"}
+            ]
+        })],
+        single_copy_max,
+    )
+    .expect("narrow_multipart_100kb");
+    assert_eq!(mp_ids.iter().filter(|&&id| id == 300).count(), 4);
+    assert_eq!(mp_ids.iter().filter(|&&id| id == 304).count(), 1);
+
+    let (wmp_ids, _, _) = assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "wide_multipart_100kb",
+        vec![pad_to_wide(json!({
+            "role": "user",
+            "content": [
+                pad_to_wide(json!({"type": "text", "text": "z".repeat(BODY_LEN)})),
+                pad_to_wide(json!({"type": "image"})),
+                pad_to_wide(json!({"type": "image_url", "image_url": {"url": "u"}})),
+                pad_to_wide(json!({"type": "text", "text": "tail <|open|> <|media_pad|>"}))
+            ]
+        }))],
+        single_copy_max,
+    )
+    .expect("wide_multipart_100kb");
+    assert_eq!(wmp_ids.iter().filter(|&&id| id == 300).count(), 4);
+    assert_eq!(wmp_ids.iter().filter(|&&id| id == 304).count(), 2);
+
+    // 4. Narrow and wide (7-key) assistant 100 KB truthy reasoning_content + non-string reasoning.
+    assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "narrow_reasoning_100kb",
+        vec![json!({
+            "role": "assistant",
+            "reasoning_content": "r".repeat(BODY_LEN),
+            "reasoning": "fallback-ignored",
+            "content": "ok"
+        })],
+        single_copy_max,
+    )
+    .expect("narrow_reasoning_100kb");
+    assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "wide_reasoning_100kb",
+        vec![pad_to_wide(json!({
+            "role": "assistant",
+            "reasoning_content": "w".repeat(BODY_LEN),
+            "reasoning": "fallback-ignored",
+            "content": "ok"
+        }))],
+        single_copy_max,
+    )
+    .expect("wide_reasoning_100kb");
+    let mut non_str_rc = Map::new();
+    non_str_rc.insert("role".into(), json!("assistant"));
+    non_str_rc.insert("reasoning_content".into(), json!({"steps": [1, 2, 3]}));
+    non_str_rc.insert("content".into(), json!("ok"));
+    assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "non_string_reasoning",
+        vec![Value::Object(non_str_rc)],
+        16_384,
+    )
+    .expect("non_string_reasoning");
+
+    // 5. Parsed JSON-string tool-call argument (100 KB): JSON parse + join = 2x, cloning adds a 3rd.
+    let big_arg_json = format!(r#"{{"q":"{}"}}"#, "a".repeat(BODY_LEN));
+    assert_owned_matches_borrowed_and_ceiling(
+        &tok,
+        "parsed_tool_arg_100kb",
+        vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "function": {"name": "search", "arguments": big_arg_json}
+            }]
+        })],
+        2 * BODY_LEN + 16_384,
+    )
+    .expect("parsed_tool_arg_100kb");
+
     let failing = vec![
         json!({"role": "system", "content": "sys-body"}),
         json!({"role": "user", "content": "user-body"}),
