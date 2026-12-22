@@ -12,9 +12,7 @@ use image::DynamicImage;
 use ndarray::Array4;
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-use crate::vision::rgb_runs::avx2::deinterleave16;
-#[cfg(target_arch = "x86_64")]
-use crate::vision::rgb_runs::avx2::kernel_or_plain;
+use crate::vision::rgb_runs::avx2::{deinterleave16, kernel_or_plain};
 use crate::{
     buffer_pool,
     encoder_inputs::{
@@ -124,8 +122,8 @@ pub struct PixtralProcessor {
     /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
     /// reproduces `PixelNorm::table_f32` bit-for-bit.
     bf16_formula: Option<PatchFormula>,
-    /// Precomputed `float32` planar formula (AVX2 `deinterleave16` at runtime; channel-outer
-    /// auto-vectorized scalar loop on static `+avx2` builds) where it reproduces `table_f32`.
+    /// Precomputed runtime-dispatched AVX2 `float32` planar formula where it reproduces
+    /// `table_f32`; `None` on static `+avx2` builds, non-AVX2 hosts, and non-x86 targets.
     f32_planes: Option<F32PlanesFormula>,
     bf16_writer: Option<Arc<WireWriter>>,
     f32_writer: Option<Arc<WireWriter>>,
@@ -901,7 +899,7 @@ impl PlanesFormula<'_> {
 /// Interleaved-RGB to planar `float32` formula validated against `PixelNorm::table_f32`.
 /// Preserves `(v - offset) / divisor` because reciprocal and affine forms mismatch `f32` bits
 /// on CLIP byte-unit norms; `float16` stays on the striped road to avoid three-plane store stall.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[derive(Debug, Clone, Copy)]
 struct F32PlanesFormula {
     scale: f32,
@@ -909,18 +907,18 @@ struct F32PlanesFormula {
     divisor: [f32; 3],
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
 #[derive(Debug, Clone, Copy)]
 enum F32PlanesFormula {}
 
 impl F32PlanesFormula {
     fn reproducing(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
         {
             let _ = (norm, table);
             None
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         {
             if !std::arch::is_x86_feature_detected!("avx2")
                 || !norm.scale.is_finite()
@@ -957,9 +955,9 @@ impl F32PlanesFormula {
     }
 
     fn write_planes(self, dst: &mut [u8], rgb: &[u8]) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         write_f32_planes_fused(dst, rgb, self.scale, self.offset, self.divisor);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
         {
             let _ = (dst, rgb);
             match self {}
@@ -967,7 +965,7 @@ impl F32PlanesFormula {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[multiversion::multiversion(targets("x86_64+avx2"))]
 fn write_f32_planes_fused(
     dst: &mut [u8],
@@ -1070,7 +1068,7 @@ fn write_f32_planes_loop<const UNIT_SCALE: bool>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[inline]
 fn write_f32_planes_split(
     planes: [&mut [u8]; 3],
@@ -1093,7 +1091,7 @@ fn write_f32_planes_split(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 fn write_f32_planes_scalar(
     dst: &mut [u8],
     rgb: &[u8],
@@ -2215,11 +2213,11 @@ mod tests {
     }
 
     fn f32_fused_runs() -> bool {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         {
             std::arch::is_x86_feature_detected!("avx2")
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
         {
             false
         }
@@ -2280,7 +2278,7 @@ mod tests {
                     f.write_planes(&mut got, &rgb);
                     assert_eq!(got, expected, "{label}: lane shift {shift}");
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                 {
                     let mut scalar = vec![0xA5u8; expected.len()];
                     write_f32_planes_scalar(
