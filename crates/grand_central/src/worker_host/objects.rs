@@ -4,7 +4,7 @@
 #[cfg(feature = "controller")]
 use std::any::Any;
 #[cfg(feature = "in-process")]
-use std::any::TypeId;
+use std::{any::TypeId, sync::Weak};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -148,6 +148,10 @@ struct Held {
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     rows: HashMap<ObjectId, Laid>,
     by_object: FxHashMap<usize, WorkerId>,
+    #[cfg(feature = "in-process")]
+    outgoing: FxHashMap<usize, (Weak<dyn Worker>, Stated)>,
+    #[cfg(feature = "in-process")]
+    outgoing_guards: usize,
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
@@ -230,21 +234,53 @@ impl Held {
         }
     }
 
+    #[cfg(feature = "in-process")]
+    fn retain_outgoing(&mut self, stood: &Laid) {
+        if self.outgoing_guards > 0 {
+            self.outgoing.insert(
+                place_of(&stood.object),
+                (Arc::downgrade(&stood.object), stood.stated),
+            );
+        }
+    }
+
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
     /// writes one object twice keeps its entry.
     fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
         let Some((id, laid)) = laid else {
             let (id, stood) = self.objects.remove(&row)?;
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "in-process")]
+            self.retain_outgoing(&stood);
             return self.rows.remove(&id);
         };
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
         if let Some((_, stood)) = &stood {
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "in-process")]
+            if !Arc::ptr_eq(&stood.object, &laid.object) {
+                self.retain_outgoing(stood);
+            }
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
         self.rows.insert(id, laid)
+    }
+}
+
+#[cfg(feature = "in-process")]
+struct OutgoingGuard<'a, G>(&'a Objects<G>);
+
+#[cfg(feature = "in-process")]
+impl<G> Drop for OutgoingGuard<'_, G> {
+    fn drop(&mut self) {
+        let drained = {
+            let mut held = self.0.held.write();
+            held.outgoing_guards -= 1;
+            (held.outgoing_guards == 0 && !held.outgoing.is_empty())
+                .then(|| std::mem::take(&mut held.outgoing))
+        };
+        drop(drained);
     }
 }
 
@@ -864,10 +900,8 @@ impl<G: Generation> Objects<G> {
             rows.iter().map(|row| row.facts.key.as_str()).collect()
         };
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
-        #[cfg(feature = "controller")]
-        if !gone.is_empty() && rows.len() + gone.len() > 1 {
-            self.cut_outgoing_fleet();
-        }
+        #[cfg(feature = "in-process")]
+        let _outgoing = self.retain_outgoing();
         let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
             let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
 
@@ -939,6 +973,8 @@ impl<G: Generation> Objects<G> {
         }
         let stood = self.held.write().end(id);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
+        #[cfg(all(test, feature = "controller"))]
+        notify_after_end(id);
     }
 
     fn lay(&self, row: &WorkerRow, old: OldLife) {
@@ -1059,6 +1095,8 @@ impl<G: Generation> Objects<G> {
         beside: RowRemainder,
         old: OldLife,
     ) {
+        #[cfg(feature = "in-process")]
+        let _outgoing = self.retain_outgoing();
         // The id first, then the entry, then the registry's write: its event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
@@ -1069,8 +1107,6 @@ impl<G: Generation> Objects<G> {
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
                 handed = true;
-                #[cfg(feature = "controller")]
-                self.cut_outgoing_fleet();
                 let stood = {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
@@ -1084,12 +1120,8 @@ impl<G: Generation> Objects<G> {
             self.put_alone(row, object, beside);
             return;
         }
-        if let Some(own) = self.object(row.id) {
-            #[cfg(feature = "controller")]
-            self.cut_outgoing_fleet();
-            if own != id {
-                self.end(row.id);
-            }
+        if self.object(row.id).is_some_and(|own| own != id) {
+            self.end(row.id);
         }
         let since = {
             let entries = self.held.read();
@@ -1502,12 +1534,22 @@ impl<G: Generation> Objects<G> {
         let stated = members
             .iter()
             .map(|member| {
+                let ptr = Arc::as_ptr(member).cast::<()>();
+                let addr = ptr.addr();
                 let stated = held
                     .by_object
-                    .get(&place_of(member))
+                    .get(&addr)
                     .and_then(|row| held.objects.get(row))
                     .filter(|(_, laid)| Arc::ptr_eq(&laid.object, member))
-                    .map(|(_, laid)| laid.stated);
+                    .map(|(_, laid)| laid.stated)
+                    .or_else(|| {
+                        held.outgoing
+                            .get(&addr)
+                            .filter(|(w, _)| {
+                                w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast(), ptr)
+                            })
+                            .map(|(_, stated)| *stated)
+                    });
                 missed += u64::from(stated.is_none());
                 stated
             })
@@ -1538,23 +1580,12 @@ impl<G: Generation> Objects<G> {
         let _ = ptr;
     }
 
-    #[cfg(feature = "controller")]
-    fn cut_outgoing_fleet(&self) {
-        let Some(this) = (self as &dyn Any).downcast_ref::<Objects<Members>>() else {
-            return;
-        };
-        let fleet = this.registry.global_generation();
-        if fleet.is_staged_cut() {
-            return;
-        }
-        let _ = fleet.try_cut_staged(
-            |members| this.lookup_stated(members),
-            |missed| {
-                if missed > 0 {
-                    this.unstated.fetch_add(missed, Relaxed);
-                }
-            },
-        );
+    #[cfg(feature = "in-process")]
+    fn retain_outgoing(&self) -> Option<OutgoingGuard<'_, G>> {
+        (TypeId::of::<G>() == TypeId::of::<Members>()).then(|| {
+            self.held.write().outgoing_guards += 1;
+            OutgoingGuard(self)
+        })
     }
 
     fn remove_staged(&self, id: &ObjectId) -> Option<Arc<dyn Worker>> {
@@ -1677,9 +1708,27 @@ impl Objects<Members> {
 }
 
 #[cfg(all(test, feature = "controller"))]
+type AfterEndHook = Box<dyn FnMut(WorkerId)>;
+
+#[cfg(all(test, feature = "controller"))]
 thread_local! {
     static ROW_LENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMAINDERS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AFTER_END: std::cell::RefCell<Option<AfterEndHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_after_end(id: WorkerId) {
+    let mut hook = AFTER_END.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook.as_mut() {
+        hook(id);
+    }
+    AFTER_END.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = hook;
+        }
+    });
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -1713,6 +1762,23 @@ impl<G> Objects<G> {
     #[cfg(feature = "controller")]
     pub(crate) fn lock_staged_for_test(&self) -> impl Drop + '_ {
         self.staged.lock()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_after_end_for_test(hook: impl FnMut(WorkerId) + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_END.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        AFTER_END.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_fixed_facts_calls() -> usize {
+        take_fixed_facts_calls()
     }
 
     #[cfg(feature = "controller")]

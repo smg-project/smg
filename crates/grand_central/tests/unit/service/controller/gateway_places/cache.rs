@@ -1481,7 +1481,7 @@ fn paused_relabel_and_replace_publication_builds_zero_wire_indexes() {
     );
 
     // Pause incarnation replacement between held.leave and registry.register_or_replace.
-    thread::scope(|scope| {
+    let new_id = thread::scope(|scope| {
         let staged_guard = objects.lock_staged_for_test();
         let writer = scope.spawn(|| upsert("a-http", MODEL, any(HTTP), 2));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1500,10 +1500,14 @@ fn paused_relabel_and_replace_publication_builds_zero_wire_indexes() {
         assert_paused_zero_builds(&after_relabel, &mut buffers, "replace");
 
         drop(staged_guard);
-        assert!(matches!(
-            writer.join().expect("replace writer"),
-            MembershipChange::Replaced { old, .. } if old == row.id
-        ));
+        match writer.join().expect("replace writer") {
+            MembershipChange::Replaced { old, new } => {
+                assert_eq!(old, row.id);
+                assert_ne!(new, row.id);
+                new
+            }
+            other => panic!("expected incarnation replacement, got {other:?}"),
+        }
     });
 
     let after_replace = objects.registry().global_generation();
@@ -1515,7 +1519,412 @@ fn paused_relabel_and_replace_publication_builds_zero_wire_indexes() {
             Some(objects.registry().global_generation())
         })
         .expect("published fleet generation");
+    let final_lent = objects.lent(&final_gen, Role::Single);
     let final_reach = objects.reach(&final_gen, Role::Single);
+    assert_eq!(
+        Answer::from(buffers.taken(final_reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    let final_facts = final_lent.facts.expect("final generation facts");
+    let Taken::Held(http_held) =
+        buffers.taken(final_reach, stating(ASKER, HTTP), std::iter::empty())
+    else {
+        panic!("expected held HTTP projection after replacement");
+    };
+    let http_ids: Vec<WorkerId> = http_held
+        .places
+        .expect("narrowed HTTP places")
+        .iter()
+        .filter_map(|&place| final_facts[place as usize].id)
+        .collect();
+    assert!(
+        http_ids.contains(&new_id),
+        "final HTTP projection must include replacement worker {new_id:?}: {http_ids:?}"
+    );
+    assert!(
+        !http_ids.contains(&row.id),
+        "final HTTP projection must exclude old incarnation {:?}: {http_ids:?}",
+        row.id
+    );
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            final_reach.takes_calls()
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use smg_worker::test_support::ready_worker;
+
+    use crate::store::{MembershipChange, WorkerPatch};
+
+    let upsert = |store: &MemoryStore,
+                  objects: &Objects<Members>,
+                  name: &str,
+                  model: &str,
+                  reach: Reach,
+                  incarnation: u64| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation,
+            role: Role::Single,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            wire_modes: reach.wires,
+            reachable_from: reach.from,
+            ..WorkerFacts::default()
+        };
+        objects
+            .upsert(store, facts, Registrant::Control)
+            .expect("the store takes the write")
+    };
+    let seed = |store: &MemoryStore, objects: &Objects<Members>| {
+        upsert(store, objects, "a-http", MODEL, any(HTTP), 1);
+        upsert(store, objects, "b-http", "model-b", any(HTTP), 1);
+        upsert(store, objects, "c-http", "model-c", any(HTTP), 1);
+        upsert(store, objects, "a-grpc", MODEL, any(GRPC), 1);
+        upsert(store, objects, "local-http", MODEL, local(ASKER, HTTP), 1);
+        upsert(
+            store,
+            objects,
+            "local-grpc",
+            "model-b",
+            local(ASKER, GRPC),
+            1,
+        );
+    };
+
+    let leader_store = MemoryStore::new();
+    let leader: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    seed(&leader_store, &leader);
+
+    let standby_store = MemoryStore::new();
+    let standby: Arc<Objects<Members>> = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    assert!(standby.restore_from(&standby_store, leader.checkpoint(&leader_store)));
+
+    let patch_label = |url: &str| {
+        let row = leader.read_row_under(url).expect("leader row");
+        let patch = WorkerPatch {
+            labels: Some(BTreeMap::from([("tier".to_owned(), "canary".to_owned())])),
+            ..WorkerPatch::default()
+        };
+        assert_eq!(
+            leader.patch(&leader_store, row.id, patch, row.revision),
+            Some(MembershipChange::Relabelled { id: row.id })
+        );
+    };
+    patch_label("http://a-http:8000");
+    let (old_b_id, new_b_id) =
+        match upsert(&leader_store, &leader, "b-http", "model-b", any(HTTP), 2) {
+            MembershipChange::Replaced { old, new } => (old, new),
+            other => panic!("expected replacement for b-http, got {other:?}"),
+        };
+    assert_ne!(old_b_id, new_b_id);
+    patch_label("http://c-http:8000");
+    let mixed_cut = leader.checkpoint(&leader_store);
+
+    // 1. Paused mid-restore after A's relabel publishes G1 and B's OldLife::Ends drops B from held.
+    let before_restore = standby.registry().global_generation();
+    assert!(!before_restore.is_cut());
+    let expected_total = before_restore.members().len();
+    let old_b_obj_id = standby.object(old_b_id).expect("standby b-http object id");
+    let old_b_worker = standby
+        .registry()
+        .get(&old_b_obj_id)
+        .expect("standby b-http worker");
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let standby_in_hook = Arc::clone(&standby);
+    let before_in_hook = Arc::clone(&before_restore);
+    let hook_ran_in_hook = Arc::clone(&hook_ran);
+    let hook = Objects::<Members>::on_after_end_for_test(move |ended_id| {
+        if ended_id != old_b_id {
+            return;
+        }
+        hook_ran_in_hook.store(true, Ordering::SeqCst);
+        let mid_fleet = standby_in_hook.registry().global_generation();
+        assert!(
+            !Arc::ptr_eq(&mid_fleet, &before_in_hook),
+            "A's relabel must have published an intermediate fleet"
+        );
+        assert!(
+            standby_in_hook.standing(&old_b_obj_id).is_none(),
+            "B's old incarnation must already be dropped from held"
+        );
+        assert!(
+            mid_fleet
+                .members()
+                .iter()
+                .any(|w| Arc::ptr_eq(w, &old_b_worker)),
+            "deferred batch publication keeps B's old incarnation in the intermediate fleet"
+        );
+        let unstated_before = standby_in_hook.unstated();
+        let _ = ListReach::take_wire_index_builds();
+        let _ = Members::take_staged_reach_misses();
+        let mut buffers = GatewayPlaces::default();
+        let first_gen = standby_in_hook
+            .ready_generation(Arc::clone(&mid_fleet), || {
+                Some(standby_in_hook.registry().global_generation())
+            })
+            .expect("intermediate fleet for unfiltered ask");
+        assert!(Arc::ptr_eq(&first_gen, &mid_fleet));
+        let first_lent = standby_in_hook.lent(&first_gen, Role::Single);
+        let first_reach = standby_in_hook.reach(&first_gen, Role::Single);
+        assert_eq!(
+            Answer::from(buffers.taken(first_reach, plain(ASKER), std::iter::empty())),
+            held(None, &[], &[])
+        );
+        let unfiltered_builds = ListReach::take_wire_index_builds();
+
+        let second_gen = standby_in_hook
+            .ready_generation(Arc::clone(&mid_fleet), || {
+                Some(standby_in_hook.registry().global_generation())
+            })
+            .expect("intermediate fleet for HTTP ask");
+        assert!(Arc::ptr_eq(&second_gen, &mid_fleet));
+        let second_lent = standby_in_hook.lent(&second_gen, Role::Single);
+        let second_reach = standby_in_hook.reach(&second_gen, Role::Single);
+        let expected_http: Vec<u32> = (0_u32..)
+            .zip(second_lent.workers.iter())
+            .filter(|(_, w)| w.url().contains("-http"))
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            Answer::from(buffers.taken(second_reach, stating(ASKER, HTTP), std::iter::empty())),
+            held(Some(&expected_http), &[], &[])
+        );
+        let filtered_builds = ListReach::take_wire_index_builds();
+        assert_eq!(
+            (
+                unfiltered_builds,
+                filtered_builds,
+                Members::take_staged_reach_misses(),
+                standby_in_hook.unstated() - unstated_before,
+                first_lent.workers.len(),
+                second_reach.takes_calls(),
+            ),
+            (0, 0, 0, 0, expected_total, 0),
+            "mid-restore OldLife::Ends must keep staged reach and build zero wire indexes"
+        );
+    });
+    assert!(standby.restore_from(&standby_store, mixed_cut.clone()));
+    drop(hook);
+    assert!(
+        hook_ran.load(Ordering::SeqCst),
+        "OldLife::Ends hook must run"
+    );
+
+    let final_fleet = standby.registry().global_generation();
+    assert!(!final_fleet.is_cut(), "final restored fleet starts uncut");
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    let advanced = standby
+        .ready_generation(Arc::clone(&before_restore), || {
+            Some(standby.registry().global_generation())
+        })
+        .expect("stale pre-restore fleet advances to final fleet");
+    assert!(
+        Arc::ptr_eq(&advanced, &final_fleet),
+        "outgoing facts must clear after restore so stale uncut fleets advance"
+    );
+    assert!(!before_restore.is_cut());
+    let final_lent = standby.lent(&advanced, Role::Single);
+    let final_reach = standby.reach(&advanced, Role::Single);
+    let final_facts = final_lent.facts.expect("final restored facts");
+    let mut buffers = GatewayPlaces::default();
+    let Taken::Held(http_held) =
+        buffers.taken(final_reach, stating(ASKER, HTTP), std::iter::empty())
+    else {
+        panic!("expected held HTTP projection after mixed restore");
+    };
+    let http_ids: Vec<WorkerId> = http_held
+        .places
+        .expect("narrowed HTTP places")
+        .iter()
+        .filter_map(|&place| final_facts[place as usize].id)
+        .collect();
+    assert!(http_ids.contains(&new_b_id));
+    assert!(!http_ids.contains(&old_b_id));
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            final_reach.takes_calls()
+        ),
+        (0, 0, 0)
+    );
+
+    // 2. Unpaused mixed restore with a stray worker does not scan initial or intermediate fleets.
+    let lazy_store = MemoryStore::new();
+    let lazy: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let initial_cut = {
+        let s = MemoryStore::new();
+        let o: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        seed(&s, &o);
+        o.checkpoint(&s)
+    };
+    assert!(lazy.restore_from(&lazy_store, initial_cut));
+    assert!(lazy
+        .registry()
+        .register(ready_worker("http://stray-restore:8000", "model-idle"))
+        .is_some());
+    let unstated_before = lazy.unstated();
+    let _ = Objects::<Members>::take_fixed_facts_calls();
+    assert!(lazy.restore_from(&lazy_store, mixed_cut));
+    assert_eq!(
+        (
+            Objects::<Members>::take_fixed_facts_calls(),
+            lazy.unstated() - unstated_before
+        ),
+        (0, 0),
+        "unpaused mixed restore must not eagerly scan initial or intermediate fleets"
+    );
+}
+
+#[test]
+fn address_swap_restore_preserves_outgoing_facts_during_old_life_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = MemoryStore::new();
+    let objects: Arc<Objects<Members>> = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let upsert = |name: &str, model: &str, reach: Reach| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            wire_modes: reach.wires,
+            reachable_from: reach.from,
+            ..WorkerFacts::default()
+        };
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("the store takes the write")
+    };
+    upsert("a-http", MODEL, any(HTTP));
+    upsert("b-http", "model-b", any(HTTP));
+    upsert("a-grpc", MODEL, any(GRPC));
+    upsert("local-http", MODEL, local(ASKER, HTTP));
+    upsert("local-grpc", "model-b", local(ASKER, GRPC));
+
+    let mut cut = objects.checkpoint(&store);
+    let idx_a = cut
+        .rows
+        .iter()
+        .position(|r| r.facts.key == "http://a-http:8000")
+        .expect("a-http row");
+    let idx_b = cut
+        .rows
+        .iter()
+        .position(|r| r.facts.key == "http://b-http:8000")
+        .expect("b-http row");
+    let row_b_id = cut.rows[idx_b].id;
+    let row_b_obj_id = objects.object(row_b_id).expect("b-http object id");
+    let (facts_a, facts_b) = (cut.rows[idx_a].facts.clone(), cut.rows[idx_b].facts.clone());
+    cut.rows[idx_a].facts = facts_b;
+    cut.rows[idx_b].facts = facts_a;
+
+    let before_swap = objects.registry().global_generation();
+    assert!(!before_swap.is_cut());
+    let expected_total = before_swap.members().len();
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let objects_in_hook = Arc::clone(&objects);
+    let before_in_hook = Arc::clone(&before_swap);
+    let hook_ran_in_hook = Arc::clone(&hook_ran);
+    let hook = Objects::<Members>::on_after_end_for_test(move |ended_id| {
+        if ended_id != row_b_id {
+            return;
+        }
+        hook_ran_in_hook.store(true, Ordering::SeqCst);
+        let current = objects_in_hook.registry().global_generation();
+        assert!(
+            Arc::ptr_eq(&current, &before_in_hook),
+            "address swap with deferred batch removal keeps initial fleet published"
+        );
+        assert!(
+            objects_in_hook.standing(&row_b_obj_id).is_none(),
+            "displaced row must already be dropped from held"
+        );
+        let unstated_before = objects_in_hook.unstated();
+        let _ = ListReach::take_wire_index_builds();
+        let _ = Members::take_staged_reach_misses();
+        let mut buffers = GatewayPlaces::default();
+        let first_gen = objects_in_hook
+            .ready_generation(Arc::clone(&before_in_hook), || {
+                Some(objects_in_hook.registry().global_generation())
+            })
+            .expect("swapping fleet for unfiltered ask");
+        assert!(Arc::ptr_eq(&first_gen, &before_in_hook));
+        let first_lent = objects_in_hook.lent(&first_gen, Role::Single);
+        let first_reach = objects_in_hook.reach(&first_gen, Role::Single);
+        assert_eq!(
+            Answer::from(buffers.taken(first_reach, plain(ASKER), std::iter::empty())),
+            held(None, &[], &[])
+        );
+        let unfiltered_builds = ListReach::take_wire_index_builds();
+
+        let second_gen = objects_in_hook
+            .ready_generation(Arc::clone(&before_in_hook), || {
+                Some(objects_in_hook.registry().global_generation())
+            })
+            .expect("swapping fleet for HTTP ask");
+        assert!(Arc::ptr_eq(&second_gen, &before_in_hook));
+        let second_lent = objects_in_hook.lent(&second_gen, Role::Single);
+        let second_reach = objects_in_hook.reach(&second_gen, Role::Single);
+        let expected_http: Vec<u32> = (0_u32..)
+            .zip(second_lent.workers.iter())
+            .filter(|(_, w)| w.url().contains("-http"))
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            Answer::from(buffers.taken(second_reach, stating(ASKER, HTTP), std::iter::empty())),
+            held(Some(&expected_http), &[], &[])
+        );
+        let filtered_builds = ListReach::take_wire_index_builds();
+        assert_eq!(
+            (
+                unfiltered_builds,
+                filtered_builds,
+                Members::take_staged_reach_misses(),
+                objects_in_hook.unstated() - unstated_before,
+                first_lent.workers.len(),
+                second_reach.takes_calls(),
+            ),
+            (0, 0, 0, 0, expected_total, 0),
+            "address swap OldLife::Ends must keep staged reach and build zero wire indexes"
+        );
+    });
+    assert!(objects.restore_from(&store, cut));
+    drop(hook);
+    assert!(
+        hook_ran.load(Ordering::SeqCst),
+        "address-swap OldLife::Ends hook must run"
+    );
+
+    let after_swap = objects.registry().global_generation();
+    assert!(!Arc::ptr_eq(&after_swap, &before_swap));
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    let final_gen = objects
+        .ready_generation(Arc::clone(&after_swap), || {
+            Some(objects.registry().global_generation())
+        })
+        .expect("swapped fleet generation");
+    let final_reach = objects.reach(&final_gen, Role::Single);
+    let mut buffers = GatewayPlaces::default();
     assert_eq!(
         Answer::from(buffers.taken(final_reach, plain(ASKER), std::iter::empty())),
         held(None, &[], &[])
