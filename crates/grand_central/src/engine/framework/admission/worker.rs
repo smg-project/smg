@@ -75,7 +75,7 @@ impl Admitted {
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
         if due(through) {
-            let mut kept = self.kept.lock();
+            let mut kept = self.lock_kept();
             if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, None, clock, now);
             }
@@ -91,11 +91,12 @@ impl Held {
         now: u64,
         columns: &[SignalColumn],
         changed: bool,
+        owed: &mut bool,
     ) -> (u64, bool) {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return (self.valid_through, false);
         }
-        let reopened = self.restate(key, now, true);
+        let reopened = self.restate(key, now, true, owed);
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -363,16 +364,26 @@ struct PendingFree<'a> {
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
     any: bool,
+    owed: Option<&'a mut bool>,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(load_limits: &'a LoadLimits, pool: usize, owed: Option<&'a mut bool>) -> Self {
         Self {
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
             any: false,
+            owed,
+        }
+    }
+
+    fn owe(&mut self) {
+        if let Some(owed) = self.owed.as_deref_mut() {
+            *owed |= self.load_limits.has_waiters();
+        } else {
+            self.load_limits.owe();
         }
     }
 
@@ -427,10 +438,6 @@ impl<'a> PendingFree<'a> {
         decreased
     }
 
-    fn flush(mut self) -> bool {
-        self.apply()
-    }
-
     fn apply(&mut self) -> bool {
         if !self.any {
             return false;
@@ -459,7 +466,7 @@ impl Drop for PendingFree<'_> {
     fn drop(&mut self) {
         if self.apply() {
             self.load_limits.latched();
-            self.load_limits.owe();
+            self.owe();
         }
     }
 }
@@ -595,7 +602,7 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+                return self.stabilize(false, None);
             }
         }
         false
@@ -666,7 +673,14 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true)
+        self.stabilize(true, None)
+    }
+
+    /// Variant of [`Self::rejudged`] called under `Admitted::kept`, keeping wakes pass-local.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejudged_quiet(&self, owed: &mut bool) -> bool {
+        self.stabilize(true, Some(owed))
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -677,11 +691,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        let cleared = self.stabilize(false, None);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false, None);
         }
         if cleared {
             return true;
@@ -697,8 +711,8 @@ impl Since {
     /// marks (revalidated on live `sent.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+    fn stabilize(&self, notify_resized: bool, owed: Option<&mut bool>) -> bool {
+        let mut pending = PendingFree::new(&self.load_limits, self.pool, owed);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
@@ -720,10 +734,10 @@ impl Since {
                 break;
             }
         }
-        let flushed = pending.flush();
+        let flushed = pending.apply();
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
-            self.load_limits.owe();
+            pending.owe();
             return true;
         }
         false
@@ -786,7 +800,11 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 if notify_resized {
-                    let _ = load_limits.resized(self.pool);
+                    if let Some(owed) = pending.owed.as_deref_mut() {
+                        *owed |= load_limits.sized_pool(self.pool) && load_limits.has_waiters();
+                    } else {
+                        let _ = load_limits.resized(self.pool);
+                    }
                 }
                 return RecheckStep {
                     cleared: 0,

@@ -2711,14 +2711,13 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
-        let _deferred = self.held(|| self.admitted_swept(now));
+        let deferred = self.held(|| self.admitted_swept(now));
         let document = self.in_force();
-        if _deferred.is_none() {
-            let _ = document
-                .spec
-                .engine()
-                .admitted()
-                .is_some_and(|admitted| admitted.takes_owed());
+        if deferred.is_none() {
+            // The ticket sweep below wakes every order, settling what the failed pass owed.
+            if let Some(admitted) = document.spec.engine().admitted() {
+                let _ = admitted.takes_owed();
+            }
         }
         self.tickets.sweep(&*document, now);
         self.listings.swept();

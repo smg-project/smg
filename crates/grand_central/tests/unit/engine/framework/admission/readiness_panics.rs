@@ -3,6 +3,7 @@
 
 use std::{
     future::Future,
+    num::NonZeroU32,
     panic::{catch_unwind, AssertUnwindSafe},
     pin::pin,
     sync::{
@@ -43,17 +44,23 @@ use super::{
 use crate::{
     document::spec::{Admission, AppliedSpec, PolicySpec, QueueOrder},
     engine::{
-        decision::Target,
-        framework::admission::{
-            booked::{Key as BookedKey, Under},
-            BandTerms,
+        decision::{Target, Targets},
+        framework::{
+            admission::{
+                at_the_in_flight_read,
+                booked::{Key as BookedKey, Under},
+                BandTerms,
+            },
+            Picker, TieBand,
         },
         in_process::{lists::PublishedList, InProcess, WorkerLists},
+        view::{Candidate, RequestFacts},
         DecisionEngine, PlaceRequest, Ticket, Turn, Unplaced,
     },
-    stages::registry::StageRegistry,
+    policies::random::Random,
+    stages::{registry::StageRegistry, Lifecycle},
     tracking::{
-        lease::{Lease, Side},
+        lease::{Lease, ReleaseReason, Side},
         Placed, Placement,
     },
 };
@@ -1997,18 +2004,23 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
         let rt = tokio::runtime::Handle::current();
         let releaser = thread::spawn(move || {
             let _entered = rt.enter();
-            go_drop_rx.recv().expect("wait for restate turn hook");
-            drop(guard);
-            dropped_tx.send(()).expect("signal guard dropped");
+            if go_drop_rx.recv().is_ok() {
+                drop(guard);
+                let _ = dropped_tx.send(());
+            }
         });
 
         let fired = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
         let fired_hook = Arc::clone(&fired);
+        let completed_hook = Arc::clone(&completed);
         let _clear = ClearSetStepGuard;
         on_set_step(move || {
-            if !fired_hook.swap(true, SeqCst) {
-                go_drop_tx.send(()).expect("trigger deferred guard drop");
-                dropped_rx.recv().expect("wait for deferred guard drop");
+            if !fired_hook.swap(true, SeqCst)
+                && go_drop_tx.send(()).is_ok()
+                && dropped_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            {
+                completed_hook.store(true, SeqCst);
             }
         });
 
@@ -2019,6 +2031,10 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
         releaser.join().expect("releaser thread completes");
 
         assert!(fired.load(SeqCst), "restate turn hook must run");
+        assert!(
+            completed.load(SeqCst),
+            "deferred guard drop handshake must complete without blocking on kept"
+        );
         assert_eq!(worker_a.load(), 0);
         assert_eq!(engine.upkeep_faults(), 1);
         assert!(
@@ -2030,5 +2046,515 @@ async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readines
             res = turn => assert_eq!(res, Turn::Now),
             () = tokio::task::yield_now() => panic!("waiting ticket missed owed wake after failed publication"),
         }
+    }
+}
+
+#[derive(Debug)]
+struct PanicsAtItsDrop(Arc<AtomicBool>);
+
+impl Lifecycle for PanicsAtItsDrop {}
+
+impl Picker for PanicsAtItsDrop {
+    fn name(&self) -> &'static str {
+        "panics-at-its-drop"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+impl Drop for PanicsAtItsDrop {
+    fn drop(&mut self) {
+        assert!(!self.0.load(SeqCst), "retired stage drop panicked");
+    }
+}
+
+fn reload_spec(generation: u64, pick: &str) -> PolicySpec {
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": generation,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": pick }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("reload policy spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 5, "metrics": [{ "name": "load.queued" }] }]
+        }
+    }))
+    .expect("batch admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+    spec
+}
+
+#[tokio::test]
+async fn load_publication_after_policy_reload_catches_retired_stage_drop_panic() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker = ready_worker("http://reload-drop:8000", MODEL);
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &PlainQueuedSample(0), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &PlainQueuedSample(1),
+        t0 + Duration::from_secs(1),
+    );
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+
+    // Path 1: direct `reported` catches a retired stage's drop panic inside `in_force()`.
+    let armed_direct = Arc::new(AtomicBool::new(false));
+    let mut stages_direct = StageRegistry::builtin().holding_requests();
+    let flag_direct = Arc::clone(&armed_direct);
+    stages_direct
+        .picker("panics-at-its-drop", move || {
+            Box::new(PanicsAtItsDrop(Arc::clone(&flag_direct)))
+        })
+        .expect("free picker name");
+    let gen1_direct =
+        AppliedSpec::validate_in(&reload_spec(1, "panics-at-its-drop"), &stages_direct, &[])
+            .expect("gen1 validates");
+    let gen2_direct = AppliedSpec::validate_in(&reload_spec(2, "random"), &stages_direct, &[])
+        .expect("gen2 validates");
+    let engine_direct = InProcess::new(gen1_direct);
+    engine_direct.reported(&s0, t0);
+    assert_eq!(engine_direct.upkeep_faults(), 0);
+    engine_direct.apply(gen2_direct).expect("apply gen2");
+    armed_direct.store(true, SeqCst);
+    let direct_res = catch_unwind(AssertUnwindSafe(|| {
+        engine_direct.reported(&s1, t0 + Duration::from_secs(1));
+    }));
+    armed_direct.store(false, SeqCst);
+
+    // Path 2: shared upkeep task feed branch survives a retired stage drop panic on publication.
+    let armed_task = Arc::new(AtomicBool::new(false));
+    let mut stages_task = StageRegistry::builtin().holding_requests();
+    let flag_task = Arc::clone(&armed_task);
+    stages_task
+        .picker("panics-at-its-drop", move || {
+            Box::new(PanicsAtItsDrop(Arc::clone(&flag_task)))
+        })
+        .expect("free picker name");
+    let gen1_task =
+        AppliedSpec::validate_in(&reload_spec(1, "panics-at-its-drop"), &stages_task, &[])
+            .expect("gen1 task validates");
+    let gen2_task = AppliedSpec::validate_in(&reload_spec(2, "random"), &stages_task, &[])
+        .expect("gen2 task validates");
+    let engine_task: &'static InProcess = Box::leak(Box::new(InProcess::new(gen1_task)));
+    engine_task.set_loads(monitor.subscribe());
+    let mut tasks = JoinSet::new();
+    let handle = tasks.spawn(async move {
+        engine_task.run().await;
+    });
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!handle.is_finished(), "upkeep task running");
+    assert_eq!(engine_task.upkeep_faults(), 0);
+
+    engine_task
+        .apply(gen2_task)
+        .expect("apply gen2 on task engine");
+    armed_task.store(true, SeqCst);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &PlainQueuedSample(2),
+        t0 + Duration::from_secs(2),
+    );
+    monitor.flush_pushed_for_test();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine_task.upkeep_faults() == 0 && !handle.is_finished() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    armed_task.store(false, SeqCst);
+    assert!(
+        !handle.is_finished(),
+        "load publication after reload must not terminate the shared upkeep task"
+    );
+    assert_eq!(engine_task.upkeep_faults(), 1);
+    assert!(
+        direct_res.is_ok(),
+        "engine.reported must catch retired stage drop panic in in_force()"
+    );
+    assert_eq!(engine_direct.upkeep_faults(), 1);
+
+    let list = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    drop(
+        engine_task
+            .place(&PlaceRequest {
+                priority: -100,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+            })
+            .expect("seed worker under gen2"),
+    );
+    let id = worker_id(&*worker);
+    let gen2_verdict = || {
+        engine_task.with_spec(|spec| {
+            let admitted = spec.engine().admitted().expect("gen2 admitted");
+            let limits = admitted.load_limits(0, MODEL).expect("gen2 batch limits");
+            overloaded(admitted, &limits, id)
+        })
+    };
+    assert_eq!(gen2_verdict(), Some(false));
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &PlainQueuedSample(10),
+        t0 + Duration::from_secs(3),
+    );
+    monitor.flush_pushed_for_test();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while gen2_verdict() != Some(true) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tasks.abort_all();
+    assert_eq!(
+        gen2_verdict(),
+        Some(true),
+        "shared upkeep task must continue applying load publications after caught drop panic"
+    );
+}
+
+#[tokio::test]
+async fn reopening_worker_before_nested_guard_drop_during_peer_live_load_read_does_not_deadlock() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker_a = ready_worker("http://nested-lock-a:8000", MODEL);
+    let worker_b = ready_worker("http://nested-lock-b:8000", "model-b");
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_c = panicking_readiness(
+        ready_worker("http://nested-lock-c:8000", "model-c"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    assert!(registry.register(Arc::clone(&worker_b)).is_some());
+    assert!(registry.register(Arc::clone(&worker_c)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let t_poll = Instant::now();
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(10), t_poll);
+    monitor.apply_pushed_load(&worker_b, 0, &PlainQueuedSample(0), t_poll);
+    monitor.apply_pushed_load(&worker_c, 0, &PlainQueuedSample(0), t_poll);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let t_step = t_poll + Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(0), t_step);
+    monitor.flush_pushed_for_test();
+    monitor.apply_pushed_load(&worker_b, 0, &PlainQueuedSample(1), t_step);
+    monitor.flush_pushed_for_test();
+    monitor.apply_pushed_load(&worker_c, 0, &PlainQueuedSample(1), t_step);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let changed: Vec<&str> = s1
+        .changed_since(s0.cursor())
+        .expect("three updates stay in incremental replay window")
+        .collect();
+    assert_eq!(
+        changed,
+        vec![worker_a.url(), worker_b.url(), worker_c.url()]
+    );
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "random" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "batch_b" },
+            { "match": { "model": "model-c" }, "profile": "p", "admission": "batch_c" }
+        ]
+    }))
+    .expect("three-model policy spec");
+    let adm_a: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [
+                { "limit": 5, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }
+            ]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+        }
+    }))
+    .expect("admission a");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [
+                { "limit": 5, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+            ]
+        }
+    }))
+    .expect("admission b");
+    let adm_c: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 5, "metrics": [{ "name": "load.queued" }] }]
+        }
+    }))
+    .expect("admission c");
+    spec.admissions.insert("batch_a".to_owned(), adm_a);
+    spec.admissions.insert("batch_b".to_owned(), adm_b);
+    spec.admissions.insert("batch_c".to_owned(), adm_c);
+
+    for panic_flag in [None, Some(&panic_rs), Some(&panic_st)] {
+        let engine = counting_hosted(&spec);
+        let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+        let list_c = PublishedList::new(Arc::from([Arc::clone(&worker_c)]));
+
+        drop(
+            engine
+                .place(&PlaceRequest {
+                    priority: 0,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+                })
+                .expect("seed a"),
+        );
+        let guard_b = placed_guard(
+            engine
+                .place(&PlaceRequest {
+                    priority: -100,
+                    ..PlaceRequest::of("model-b", WorkerLists::Single(list_b.lent()))
+                })
+                .expect("seed b with active in-flight guard"),
+        );
+        drop(
+            engine
+                .place(&PlaceRequest {
+                    priority: -100,
+                    ..PlaceRequest::of("model-c", WorkerLists::Single(list_c.lent()))
+                })
+                .expect("seed c"),
+        );
+        assert_eq!(worker_b.load(), 1);
+
+        let t0 = Instant::now();
+        engine.reported(&s0, t0);
+        assert_eq!(engine.upkeep_faults(), 0);
+
+        let Err(Unplaced::Held(ticket_a)) = engine.place(&PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+        }) else {
+            panic!("worker_a at queued=10 must hold incoming request");
+        };
+        let mut turn_a = Box::pin(engine.turn(ticket_a));
+        let (woke_a, waker_a) = recording_waker();
+        let mut cx_a = Context::from_waker(&waker_a);
+        assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+        assert!(!woke_a.0.load(SeqCst));
+
+        if let Some(flag) = panic_flag {
+            flag.store(true, SeqCst);
+        }
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_c = Arc::clone(&hook_ran);
+        let (done_tx, done_rx) = mpsc::channel();
+        let rt = tokio::runtime::Handle::current();
+        let s1_t = Arc::clone(&s1);
+        let t1 = t0 + Duration::from_secs(1);
+        let runner = thread::spawn(move || {
+            let _entered = rt.enter();
+            at_the_in_flight_read(move || {
+                hook_ran_c.store(true, SeqCst);
+                drop(guard_b);
+            });
+            engine.reported(&s1_t, t1);
+            let _ = done_tx.send(());
+        });
+
+        let finished = done_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        if let Some(flag) = panic_flag {
+            flag.store(false, SeqCst);
+        }
+        if !finished {
+            // Avoid blocking test unwind on the ticket file lock held by the deadlocked runner.
+            std::mem::forget(turn_a);
+            panic!(
+                "nested guard drop during peer live-load read must not deadlock reported() on kept"
+            );
+        }
+        runner.join().expect("reported thread finishes cleanly");
+        assert!(hook_ran.load(SeqCst), "live-load read hook must run");
+        assert_eq!(worker_b.load(), 0);
+        let expected_faults = u64::from(panic_flag.is_some());
+        assert_eq!(engine.upkeep_faults(), expected_faults);
+        assert!(
+            woke_a.0.load(SeqCst),
+            "reopened worker_a must wake its waiter after kept unlocks"
+        );
+        tokio::select! {
+            biased;
+            res = turn_a => assert_eq!(res, Turn::Now),
+            () = tokio::task::yield_now() => panic!("waiting ticket missed wake after publication"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_sweep_after_host_share_tightening_does_not_grant_aged_ticket() {
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker = panicking_readiness(
+        ready_worker("http://share-panic:8000", MODEL),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "random" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("share auto policy spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
+                {
+                    "priority": 0,
+                    "size": 4,
+                    "timeout_ms": 60_000,
+                    "limit_percent": 50,
+                    "starvation_threshold_ms": 100
+                }
+            ]
+        }
+    }))
+    .expect("auto-share banded admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
+    for panic_flag in [&panic_rs, &panic_st] {
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+        let t0 = Instant::now();
+        engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+        engine.upkeep(t0);
+        assert!(!engine.awaits_hosts());
+
+        let mut active = Vec::new();
+        for _ in 0..5 {
+            let mut placement = engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+                })
+                .expect("first five picks fit within 1-host limit 10");
+            placement.sent(Side::Single);
+            active.push(placement);
+        }
+
+        let Err(Unplaced::Held(aged_ticket)) = engine.place(&PlaceRequest {
+            priority: 0,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        }) else {
+            panic!("50% band must hold when 5/10 active picks fill the 50% ceiling");
+        };
+        let mut turn = pin!(engine.turn(aged_ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!woke.0.load(SeqCst));
+
+        // Switch from 1 host to 2 hosts (full-band ceiling drops from 10 to 5) and panic readiness.
+        engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+        let t_aged = Instant::now() + Duration::from_secs(1);
+        panic_flag.store(true, SeqCst);
+        engine.upkeep(t_aged);
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        assert!(
+            !woke.0.load(SeqCst),
+            "failed sweep after share tightening must not grant aged ticket against stale free"
+        );
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+
+        // A full-band arrival also must not bypass into a 6th request while the room is unreconciled.
+        let sixth = engine.place(&PlaceRequest {
+            priority: 100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        });
+        let Err(Unplaced::Held(sixth_ticket)) = sixth else {
+            panic!(
+                "full-band arrival must be held while tightened share is unreconciled: {sixth:?}"
+            );
+        };
+        engine.give_up(sixth_ticket, ReleaseReason::ClientGone);
+
+        // Once readiness recovers, the next sweep reconciles free=0 under the 2-host share of 5.
+        panic_flag.store(false, SeqCst);
+        engine.upkeep(t_aged + Duration::from_secs(1));
+        assert_eq!(engine.upkeep_faults(), 1);
+        assert!(
+            !woke.0.load(SeqCst),
+            "5 active picks still fill the reconciled 2-host limit of 5"
+        );
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Releasing one active pick drops active sends to 4/5 so the next sweep wakes the aged ticket.
+        active.pop();
+        engine.upkeep(t_aged + Duration::from_secs(2));
+        assert!(
+            woke.0.load(SeqCst),
+            "releasing one active pick opens the 5th slot"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        let mut fifth = engine
+            .place(&PlaceRequest {
+                priority: 0,
+                ticket: Some(aged_ticket),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+            })
+            .expect("aged ticket places into the freed 5th slot under 2 hosts");
+        fifth.sent(Side::Single);
+        drop(fifth);
+        drop(active);
     }
 }
