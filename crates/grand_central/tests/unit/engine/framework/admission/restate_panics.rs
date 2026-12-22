@@ -2189,6 +2189,7 @@ fn post_turn_rejudge_live_load_panic_payload_drops_after_kept_unlocks() {
                 Part {
                     tokens: 1,
                     uncached: 0,
+                    output: 0,
                 },
                 FIRST,
             ),

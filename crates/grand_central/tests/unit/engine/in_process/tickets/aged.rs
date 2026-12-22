@@ -136,6 +136,7 @@ fn the_order_goes_on_past_a_starved_ticket_that_does_not_fit() {
         part: Part {
             tokens: 64,
             uncached: 0,
+            output: 0,
         },
         ..asked(-100, 1)
     };

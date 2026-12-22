@@ -2070,9 +2070,9 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
     drop((b1, b2));
     drop((p_b, kept_a));
 
-    // `sent.in_flight = 1`: unsent unit and live load observer reattach on rejoin.
+    // `candidate.in_flight = 1`: unsent unit and live load observer reattach on rejoin.
     let in_flight_limits =
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let engine_if =
         in_flight::counting_hosted(&holding(stock("round_robin"), 1, in_flight_limits, 8));
     let w_if: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://rejoin-if:8000", MODEL)]);
@@ -2233,7 +2233,7 @@ async fn relisting_after_other_model_join_expires_publication_wakes_unsized_fifo
     };
 
     let load_limits =
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let engine = in_flight::counting_hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let workers_a: Arc<[Arc<dyn Worker>]> =
         Arc::from([ready_worker("http://relist-wake-a:8000", MODEL)]);
@@ -2246,7 +2246,7 @@ async fn relisting_after_other_model_join_expires_publication_wakes_unsized_fifo
         let pub_a = PublishedList::new(Arc::clone(&workers_a));
         let req_a = request(-100, 0, None, WorkerLists::Single(pub_a.lent()));
         let Err(Unplaced::Held(ticket)) = engine.place(&req_a) else {
-            panic!("first request must queue while raw load guard fills sent.in_flight = 1");
+            panic!("first request must queue while raw load guard fills candidate.in_flight = 1");
         };
         ticket
     };
@@ -2861,7 +2861,7 @@ async fn persistently_panicking_automatic_rebind_does_not_block_other_model_join
     let mut doc = stock("round_robin");
     doc.generation = 1;
     let adm_a: Admission = serde_json::from_value(json!({
-        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] },
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
@@ -3157,7 +3157,7 @@ async fn failed_automatic_rebind_excludes_expired_worker_from_capacity_until_rec
     let mut doc = stock("round_robin");
     doc.generation = 1;
     let adm: Admission = serde_json::from_value(json!({
-        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] },
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
@@ -3332,7 +3332,7 @@ fn rebind_and_load_panic_payload_destructors_reentering_admission_load_limits_do
     // (b) Restate `worker.load()` panic payload (`unread`) dropping under `swept`.
     {
         let load_limits = json!({
-            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }],
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
         });
         let engine = in_flight::counting_hosted(&holding(stock("round_robin"), 1, load_limits, 4));
         let w = ready_worker("http://restate-deadlock:8000", MODEL);
@@ -3365,7 +3365,7 @@ fn rebind_and_load_panic_payload_destructors_reentering_admission_load_limits_do
     // (c) Usage scrape `worker.load()` panic payload (`usage_unread`) under `admission_load_limits`.
     {
         let load_limits = json!({
-            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }],
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
         });
         let engine = in_flight::counting_hosted(&holding(stock("round_robin"), 1, load_limits, 4));
         let w = ready_worker("http://usage-deadlock:8000", MODEL);
