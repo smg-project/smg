@@ -5046,24 +5046,27 @@ fn write_fresh_responses_field<T>(slot: &mut T, value: T) {
     std::mem::forget(std::mem::replace(slot, value));
 }
 
-// Every slot must stay heap-free: `write_fresh_responses_field` forgets the default it replaces.
 #[inline(always)]
-fn wire_default_responses_request() -> ResponsesRequest {
+fn wire_default_responses_request_with(
+    model: String,
+    input: ResponseInput,
+    store: Option<bool>,
+) -> ResponsesRequest {
     ResponsesRequest {
         include: None,
         background: None,
-        input: ResponseInput::Text(String::new()),
+        input,
         instructions: None,
         max_output_tokens: None,
         max_tool_calls: None,
         metadata: None,
-        model: String::new(),
+        model,
         conversation: None,
         parallel_tool_calls: None,
         previous_response_id: None,
         reasoning: None,
         service_tier: None,
-        store: None,
+        store,
         stream: None,
         temperature: default_temperature(),
         tool_choice: None,
@@ -5094,6 +5097,12 @@ fn wire_default_responses_request() -> ResponsesRequest {
         min_p: 0.0,
         repetition_penalty: default_repetition_penalty(),
     }
+}
+
+// Every slot must stay heap-free: `write_fresh_responses_field` forgets the default it replaces.
+#[inline(always)]
+fn wire_default_responses_request() -> ResponsesRequest {
+    wire_default_responses_request_with(String::new(), ResponseInput::Text(String::new()), None)
 }
 
 macro_rules! responses_seq_field {
@@ -5176,6 +5185,23 @@ macro_rules! responses_request_fields {
                 seen |= bit;
                 field = next;
             }
+        }
+
+        #[cfg(feature = "axum")]
+        #[inline(never)]
+        fn read_responses_serde_field<const TAG: u8>(
+            req: &mut ResponsesRequest,
+            field: ResponsesRequestField,
+            cursor: &mut fast_json::Cursor<'_>,
+        ) -> Option<()> {
+            match field {
+                $(
+                    ResponsesRequestField::$variant => {
+                        write_fresh_responses_field(&mut req.$field, cursor.resume_value()?);
+                    }
+                )*
+            }
+            Some(())
         }
 
         #[cold]
@@ -5326,9 +5352,12 @@ fn missing_required_responses_field<E: serde::de::Error>(seen: u64) -> E {
     }
 }
 
-impl<'de> Deserialize<'de> for ResponsesRequest {
+impl ResponsesRequest {
     #[inline(always)]
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize_into<'de, D: serde::Deserializer<'de>>(
+        &mut self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
         struct ResponsesRequestVisitor<'a>(&'a mut ResponsesRequest);
 
         impl<'de> serde::de::Visitor<'de> for ResponsesRequestVisitor<'_> {
@@ -5377,15 +5406,387 @@ impl<'de> Deserialize<'de> for ResponsesRequest {
             }
         }
 
-        let mut req = wire_default_responses_request();
         deserializer.deserialize_struct(
             "ResponsesRequest",
             RESPONSES_REQUEST_FIELDS,
-            ResponsesRequestVisitor(&mut req),
-        )?;
+            ResponsesRequestVisitor(self),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponsesRequest {
+    #[inline(always)]
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut req = wire_default_responses_request();
+        req.deserialize_into(deserializer)?;
         Ok(req)
     }
 }
+
+#[cfg(feature = "axum")]
+mod fast_json {
+    use std::borrow::Cow;
+
+    use serde::Deserialize;
+
+    use super::{
+        read_responses_serde_field, wire_default_responses_request,
+        wire_default_responses_request_with, write_fresh_responses_field, ResponseInput,
+        ResponsesRequest, ResponsesRequestField,
+    };
+
+    pub(crate) type ResponsesPoll = std::task::Poll<
+        Result<crate::validated::ValidatedJson<ResponsesRequest>, axum::response::Response>,
+    >;
+
+    struct PollSlot<'a> {
+        model: Cow<'a, str>,
+        input: Cow<'a, str>,
+        cold: ResponsesPoll,
+    }
+
+    pub(super) struct Cursor<'a> {
+        text: &'a str,
+        pos: usize,
+        depth_safe: bool,
+    }
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) -> Option<u8> {
+            let b = *self.text.as_bytes().get(self.pos)?;
+            if b > b' ' {
+                Some(b)
+            } else {
+                self.skip_ws_slow()
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn skip_ws_slow(&mut self) -> Option<u8> {
+            let rest = self.text.as_bytes().get(self.pos..)?;
+            let n = rest
+                .iter()
+                .position(|&b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))?;
+            self.pos += n;
+            Some(rest[n])
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_escaped(&mut self, quote_pos: usize) -> Option<String> {
+            let mut stream = serde_json::Deserializer::from_str(self.text.get(quote_pos..)?)
+                .into_iter::<String>();
+            let text = stream.next()?.ok()?;
+            self.pos = quote_pos + stream.byte_offset();
+            Some(text)
+        }
+
+        #[inline(always)]
+        fn read_key(&mut self) -> Option<Cow<'a, str>> {
+            (self.skip_ws()? == b'"').then_some(())?;
+            let key = self.read_str()?;
+            (self.skip_ws()? == b':').then(|| {
+                self.pos += 1;
+                key
+            })
+        }
+
+        #[inline(always)]
+        fn read_str(&mut self) -> Option<Cow<'a, str>> {
+            self.pos += 1;
+            let start = self.pos;
+            let rest = self.text.as_bytes().get(start..)?;
+            let mut i = 0;
+            for c in rest.as_chunks::<16>().0 {
+                if c.iter()
+                    .fold(false, |h, &b| h | (b < 0x20) | (b == b'"') | (b == b'\\'))
+                {
+                    break;
+                }
+                i += 16;
+            }
+            while let Some(&b) = rest.get(i) {
+                match b {
+                    b'"' => {
+                        self.pos = start + i + 1;
+                        return Some(Cow::Borrowed(self.text.get(start..start + i)?));
+                    }
+                    b'\\' => return Some(Cow::Owned(self.read_escaped(start - 1)?)),
+                    0..0x20 => return None,
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+
+        #[inline]
+        fn read_opt_bool(&mut self) -> Option<Option<bool>> {
+            let _ = self.skip_ws()?;
+            let (v, n) = match self.text.as_bytes().get(self.pos..)? {
+                [b't', b'r', b'u', b'e', ..] => (Some(true), 4),
+                [b'f', b'a', b'l', b's', b'e', ..] => (Some(false), 5),
+                [b'n', b'u', b'l', b'l', ..] => (None, 4),
+                _ => return None,
+            };
+            self.pos += n;
+            Some(v)
+        }
+
+        #[inline(always)]
+        fn next_delim(&mut self) -> Option<bool> {
+            let b = self.skip_ws()?;
+            self.pos += 1;
+            if b == b',' {
+                Some(true)
+            } else {
+                (b == b'}' && self.skip_ws().is_none()).then_some(false)
+            }
+        }
+
+        #[inline(never)]
+        pub(super) fn resume_value<T: for<'de> Deserialize<'de>>(&mut self) -> Option<T> {
+            if !self.depth_safe && (self.skip_ws()? | 0x20) == b'{' {
+                let rest = &self.text.as_bytes()[self.pos..];
+                if rest.len() >= 254 && exceeds_depth(rest, 126) {
+                    return None;
+                }
+                self.depth_safe = true;
+            }
+            let mut stream =
+                serde_json::Deserializer::from_str(self.text.get(self.pos..)?).into_iter::<T>();
+            let val = stream.next()?.ok()?;
+            self.pos += stream.byte_offset();
+            Some(val)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exceeds_depth(bytes: &[u8], max_depth: usize) -> bool {
+        let (mut depth, mut i) = (0usize, 0usize);
+        while let Some(&b) = bytes.get(i) {
+            i += 1;
+            if b == b'"' {
+                for c in bytes[i..].as_chunks::<16>().0 {
+                    if c.iter().fold(false, |h, &x| h | (x == b'"') | (x == b'\\')) {
+                        break;
+                    }
+                    i += 16;
+                }
+                while let Some(&c) = bytes.get(i) {
+                    i += 1 + usize::from(c == b'\\');
+                    if c == b'"' {
+                        break;
+                    }
+                }
+            } else if (b | 0x20) == b'{' {
+                depth += 1;
+                if depth > max_depth {
+                    return true;
+                }
+            } else if (b | 0x20) == b'}' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn slice_has_brace(slice: &[u8]) -> bool {
+        let (chunks, rem) = slice.as_chunks::<16>();
+        chunks
+            .iter()
+            .any(|c| c.iter().fold(false, |h, &b| h | ((b | 0x20) == b'{')))
+            || rem.iter().any(|&b| (b | 0x20) == b'{')
+    }
+
+    #[inline(never)]
+    fn check_poll(out: &mut ResponsesPoll) {
+        if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = out {
+            if let Err(err) = crate::validated::check(req) {
+                *out = std::task::Poll::Ready(Err(err));
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn poll_serde_direct<const TAG: u8>(bytes: bytes::Bytes) -> ResponsesPoll {
+        let mut out = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+            wire_default_responses_request(),
+        )));
+        let mut ok = false;
+        if let (Ok(text), std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req)))) =
+            (std::str::from_utf8(&bytes), &mut out)
+        {
+            let mut de = serde_json::Deserializer::from_str(text);
+            let guard = crate::kind_read::enter_direct::<ResponsesRequest>();
+            ok = req.deserialize_into(&mut de).is_ok() && de.end().is_ok();
+            drop(guard);
+        }
+        if ok {
+            drop(bytes);
+            check_poll(&mut out);
+            return out;
+        }
+        drop(out);
+        crate::validated::poll_stock_ready(bytes)
+    }
+
+    #[inline(never)]
+    fn finish_cold<const TAG: u8>(
+        cursor: &mut Cursor<'_>,
+        slot: &mut PollSlot<'_>,
+        mut seen: u64,
+        mut field: ResponsesRequestField,
+    ) -> Option<()> {
+        const REQUIRED_MASK: u64 =
+            ResponsesRequestField::Input.bit() | ResponsesRequestField::Model.bit();
+
+        slot.cold = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+            wire_default_responses_request_with(
+                std::mem::take(&mut slot.model).into_owned(),
+                ResponseInput::Text(std::mem::take(&mut slot.input).into_owned()),
+                None,
+            ),
+        )));
+        let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = &mut slot.cold
+        else {
+            return None;
+        };
+        let guard = crate::kind_read::enter_direct::<ResponsesRequest>();
+        let parsed = (|| -> Option<()> {
+            loop {
+                match field {
+                    ResponsesRequestField::Instructions if cursor.skip_ws()? == b'"' => {
+                        let s = cursor.read_str()?.into_owned();
+                        write_fresh_responses_field(&mut req.instructions, Some(s));
+                    }
+                    ResponsesRequestField::Store
+                    | ResponsesRequestField::Stream
+                    | ResponsesRequestField::Background => {
+                        let dst = match field {
+                            ResponsesRequestField::Store => &mut req.store,
+                            ResponsesRequestField::Stream => &mut req.stream,
+                            _ => &mut req.background,
+                        };
+                        write_fresh_responses_field(dst, cursor.read_opt_bool()?);
+                    }
+                    other => read_responses_serde_field::<TAG>(req, other, cursor)?,
+                }
+                if !cursor.next_delim()? {
+                    return (seen & REQUIRED_MASK == REQUIRED_MASK).then_some(());
+                }
+                let next = ResponsesRequestField::from_str(&cursor.read_key()?)?;
+                (seen & next.bit() == 0).then_some(())?;
+                seen |= next.bit();
+                field = next;
+            }
+        })();
+        drop(guard);
+        parsed
+    }
+
+    #[inline(never)]
+    fn scan_poll<'a, const TAG: u8>(text: &'a str, slot: &mut PollSlot<'a>) -> Option<bool> {
+        const MODEL_BIT: u64 = ResponsesRequestField::Model.bit();
+        const INPUT_BIT: u64 = ResponsesRequestField::Input.bit();
+        const REQUIRED_MASK: u64 = MODEL_BIT | INPUT_BIT;
+
+        let mut cursor = Cursor {
+            text,
+            pos: 0,
+            depth_safe: false,
+        };
+        (cursor.skip_ws()? == b'{').then_some(())?;
+        cursor.pos += 1;
+        let mut seen = 0u64;
+        loop {
+            let tail = cursor.text.as_bytes().get(cursor.pos..)?;
+            let key = if tail.starts_with(b"\"model\":") {
+                cursor.pos += 8;
+                Cow::Borrowed("model")
+            } else if tail.starts_with(b"\"input\":") {
+                cursor.pos += 8;
+                Cow::Borrowed("input")
+            } else {
+                cursor.read_key()?
+            };
+            match key.as_ref() {
+                "model" if seen & MODEL_BIT == 0 && cursor.skip_ws()? == b'"' => {
+                    seen |= MODEL_BIT;
+                    slot.model = cursor.read_str()?;
+                }
+                "input" if seen & INPUT_BIT == 0 && cursor.skip_ws()? == b'"' => {
+                    seen |= INPUT_BIT;
+                    slot.input = cursor.read_str()?;
+                }
+                other => {
+                    let field = match other {
+                        "input" if seen & INPUT_BIT == 0 => ResponsesRequestField::Input,
+                        "model" | "input" => return None,
+                        _ => ResponsesRequestField::from_str(other)?,
+                    };
+                    finish_cold::<TAG>(&mut cursor, slot, seen | field.bit(), field)?;
+                    return Some(false);
+                }
+            }
+            if !cursor.next_delim()? {
+                return (seen == REQUIRED_MASK).then_some(true);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn typed_poll_responses<B: Into<bytes::Bytes>>(bytes: B) -> ResponsesPoll {
+        let bytes = bytes.into();
+        let n = bytes.len();
+        if n >= 256
+            && (slice_has_brace(&bytes[(n - 256).max(1)..n - 1])
+                || (n > 256 && slice_has_brace(&bytes[1..256])))
+        {
+            return poll_serde_direct::<0>(bytes);
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let mut slot = PollSlot {
+                model: Cow::Borrowed(""),
+                input: Cow::Borrowed(""),
+                cold: std::task::Poll::Pending,
+            };
+            if let Some(is_hot) = scan_poll::<0>(text, &mut slot) {
+                if !is_hot {
+                    let mut cold = slot.cold;
+                    drop(bytes);
+                    check_poll(&mut cold);
+                    return cold;
+                }
+                if !slot.input.is_empty() {
+                    let (m, i) = (slot.model.into_owned(), slot.input.into_owned());
+                    drop(bytes);
+                    #[cfg(debug_assertions)]
+                    {
+                        let req = wire_default_responses_request_with(
+                            m,
+                            ResponseInput::Text(i),
+                            Some(true),
+                        );
+                        debug_assert!(validator::Validate::validate(&req).is_ok());
+                        return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req)));
+                    }
+                    #[cfg(not(debug_assertions))]
+                    return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+                        wire_default_responses_request_with(m, ResponseInput::Text(i), Some(true)),
+                    )));
+                }
+            }
+        }
+        crate::validated::poll_stock_ready(bytes)
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) use fast_json::typed_poll_responses;
 
 /// The request's `input`: the conversation as an array of input items, or
 /// one text.
