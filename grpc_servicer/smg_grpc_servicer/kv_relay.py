@@ -127,6 +127,9 @@ _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
 # The most physical copies of one block counted per record: the gateway's cap.
 COPIES_CAP = 8
+# Cap candidate groups tracked per (tier, block_hash) across groupless removals.
+KINDLESS_GROUPS_CAP = COPIES_CAP
+_MAIN_GROUP = object()
 _RESIDENCY_AGENT = "kvcr"
 
 _TIER_BY_MEDIUM = {
@@ -495,8 +498,14 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
     )
 
 
+@dataclass(slots=True)
+class _KindlessLayer:
+    cap: int
+    counts: dict[object, int]
+
+
 class _RankState:
-    __slots__ = ("tiers", "groups", "kindless_copies", "kindless_groups", "kindless_budget")
+    __slots__ = ("tiers", "groups", "kindless_by_group", "kindless_layers")
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -508,76 +517,189 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
-        # group_idx -> (tier, block_hash) -> per-group fallback copy cap
-        self.kindless_copies: dict[int, dict[tuple[int, int], int]] = {}
-        # (tier, block_hash) -> groups holding fallback copies
-        self.kindless_groups: dict[tuple[int, int], set[int]] = {}
-        # (tier, block_hash) -> shared fallback removal budget across groups
-        self.kindless_budget: dict[tuple[int, int], int] = {}
+        # group_idx -> keys tracked in kindless_layers for that group
+        self.kindless_by_group: dict[int, set[tuple[int, int]]] = {}
+        # (tier, block_hash) -> nested prefix-capped layers; last cap <= aggregate copies
+        self.kindless_layers: dict[tuple[int, int], list[_KindlessLayer]] = {}
 
-    def record_kindless(self, group_idx: int, tier: int, block_hash: int) -> None:
-        key = (tier, block_hash)
-        bucket = self.kindless_copies.setdefault(group_idx, {})
-        bucket[key] = bucket.get(key, 0) + 1
-        self.kindless_groups.setdefault(key, set()).add(group_idx)
-        self.kindless_budget[key] = self.kindless_budget.get(key, 0) + 1
+    def _drop_group_key(self, group_idx: object, key: tuple[int, int]) -> None:
+        if not isinstance(group_idx, int):
+            return
+        bucket = self.kindless_by_group.get(group_idx)
+        if bucket is not None:
+            bucket.discard(key)
+            if not bucket:
+                del self.kindless_by_group[group_idx]
 
     def _purge_kindless_key(self, key: tuple[int, int]) -> None:
-        self.kindless_budget.pop(key, None)
-        for g in self.kindless_groups.pop(key, ()):
-            bucket = self.kindless_copies[g]
-            bucket.pop(key, None)
-            if not bucket:
-                del self.kindless_copies[g]
+        for layer in self.kindless_layers.pop(key, ()):
+            for g in layer.counts:
+                self._drop_group_key(g, key)
+
+    def _normalize_layers(
+        self, key: tuple[int, int], layers: list[_KindlessLayer], removed: object | None = None
+    ) -> None:
+        out: list[_KindlessLayer] = []
+        dropped: set[object] = set() if removed is None else {removed}
+        prev_cap = 0
+        for layer in layers:
+            if layer.cap <= 0:
+                for old in out:
+                    dropped.update(old.counts)
+                out.clear()
+                dropped.update(layer.counts)
+                prev_cap = 0
+                continue
+            if not layer.counts:
+                continue
+            cap = min(layer.cap, prev_cap + sum(layer.counts.values()))
+            cur = layer
+            while out and out[-1].cap >= cap:
+                older = out.pop()
+                for g, c in cur.counts.items():
+                    older.counts[g] = min(older.counts.get(g, 0) + c, cap)
+                cur = older
+            prev_cap = out[-1].cap if out else 0
+            cap = min(cap, prev_cap + sum(cur.counts.values()))
+            for g, c in cur.counts.items():
+                if c > cap:
+                    cur.counts[g] = cap
+            cur.cap = cap
+            out.append(cur)
+            prev_cap = cap
+        if out and any(g is not _MAIN_GROUP for layer in out for g in layer.counts):
+            self.kindless_layers[key] = out
+        else:
+            for layer in out:
+                dropped.update(layer.counts)
+            self.kindless_layers.pop(key, None)
+            out.clear()
+        for layer in out:
+            dropped.difference_update(layer.counts)
+        for g in dropped:
+            self._drop_group_key(g, key)
+
+    @staticmethod
+    def _shrink_layers(layers: list[_KindlessLayer], target: int) -> None:
+        for idx, base in enumerate(layers):
+            if base.cap < target:
+                continue
+            if base.cap > target:
+                base.cap = target
+                for g, c in base.counts.items():
+                    if c > target:
+                        base.counts[g] = target
+            for later in layers[idx + 1 :]:
+                for g, c in later.counts.items():
+                    base.counts[g] = min(base.counts.get(g, 0) + c, target)
+            del layers[idx + 1 :]
+            return
+
+    def _evict_overflow_group(self, key: tuple[int, int], layers: list[_KindlessLayer]) -> None:
+        protected: set[object] = {_MAIN_GROUP}
+        prev_cap = 0
+        for layer in layers:
+            if len(layer.counts) <= layer.cap - prev_cap:
+                protected.update(layer.counts)
+            prev_cap = layer.cap
+        victim = next((g for layer in layers for g in layer.counts if g not in protected), None)
+        if victim is None:
+            return
+        for layer in layers:
+            layer.counts.pop(victim, None)
+        self._drop_group_key(victim, key)
+
+    @staticmethod
+    def _append_copy(layers: list[_KindlessLayer], member: object) -> None:
+        top = layers[-1]
+        prev_cap = layers[-2].cap if len(layers) >= 2 else 0
+        if top.cap == prev_cap + sum(top.counts.values()):
+            top.counts[member] = top.counts.get(member, 0) + 1
+            top.cap += 1
+        else:
+            layers.append(_KindlessLayer(top.cap + 1, {member: 1}))
+
+    def record_main(self, tier: int, block_hash: int) -> None:
+        layers = self.kindless_layers.get((tier, block_hash))
+        if layers:
+            self._append_copy(layers, _MAIN_GROUP)
+
+    def record_kindless(
+        self, group_idx: int, tier: int, block_hash: int, prior_copies: int
+    ) -> None:
+        key = (tier, block_hash)
+        layers = self.kindless_layers.get(key)
+        if not layers:
+            init: dict[object, int] = (
+                {_MAIN_GROUP: prior_copies, group_idx: 1} if prior_copies > 0 else {group_idx: 1}
+            )
+            self.kindless_layers[key] = [_KindlessLayer(prior_copies + 1, init)]
+        else:
+            bucket = self.kindless_by_group.get(group_idx)
+            if bucket is None or key not in bucket:
+                if len(layers) == 1:
+                    counts = layers[0].counts
+                    n_groups = len(counts) - (_MAIN_GROUP in counts)
+                else:
+                    n_groups = len(
+                        {g for layer in layers for g in layer.counts if g is not _MAIN_GROUP}
+                    )
+                if n_groups >= KINDLESS_GROUPS_CAP:
+                    self._evict_overflow_group(key, layers)
+            self._append_copy(layers, group_idx)
+        self.kindless_by_group.setdefault(group_idx, set()).add(key)
+
+    def available_kindless(self, group_idx: int, key: tuple[int, int]) -> int:
+        avail = 0
+        for layer in self.kindless_layers.get(key, ()):
+            avail = min(avail + layer.counts.get(group_idx, 0), layer.cap)
+        return avail
 
     def clear_kindless_group(self, group_idx: int) -> None:
-        for key in self.kindless_copies.pop(group_idx, ()):
-            groups = self.kindless_groups.get(key)
-            if groups is None:
+        for key in self.kindless_by_group.pop(group_idx, ()):
+            layers = self.kindless_layers.get(key)
+            if not layers:
                 continue
-            groups.discard(group_idx)
-            if not groups:
-                del self.kindless_groups[key]
-                self.kindless_budget.pop(key, None)
-                continue
-            budget = self.kindless_budget[key]
-            if len(groups) < budget:
-                total = sum(self.kindless_copies[g][key] for g in groups)
-                if total < budget:
-                    self.kindless_budget[key] = total
+            for layer in layers:
+                count = layer.counts.pop(group_idx, 0)
+                if count:
+                    layer.counts[_MAIN_GROUP] = min(
+                        layer.counts.get(_MAIN_GROUP, 0) + count, layer.cap
+                    )
+            self._normalize_layers(key, layers)
 
     def consume_kindless(
         self, group_idx: int | None, tier: int, block_hash: int, remaining_copies: int
     ) -> None:
         key = (tier, block_hash)
-        budget = self.kindless_budget.get(key)
-        if budget is None:
+        layers = self.kindless_layers.get(key)
+        if not layers:
             return
         if remaining_copies <= 0:
             self._purge_kindless_key(key)
             return
-        groups = self.kindless_groups[key]
-        if group_idx is not None and group_idx in groups:
-            bucket = self.kindless_copies[group_idx]
-            left = bucket[key] - 1
-            if left > 0:
-                bucket[key] = left
-            else:
-                del bucket[key]
-                if not bucket:
-                    del self.kindless_copies[group_idx]
-                groups.discard(group_idx)
-            budget -= 1
-        new_budget = min(budget, remaining_copies)
-        if new_budget <= 0 or not groups:
-            self._purge_kindless_key(key)
-            return
-        if new_budget < self.kindless_budget[key]:
-            self.kindless_budget[key] = new_budget
-            for g in groups:
-                bucket = self.kindless_copies[g]
-                if bucket[key] > new_budget:
-                    bucket[key] = new_budget
+        member: object | None = (
+            _MAIN_GROUP
+            if group_idx is not None and self.groups.get(group_idx) is True
+            else group_idx
+        )
+        if member is not None:
+            for idx in range(len(layers) - 1, -1, -1):
+                counts = layers[idx].counts
+                if member in counts:
+                    if counts[member] > 1:
+                        counts[member] -= 1
+                    else:
+                        del counts[member]
+                    for j in range(idx, len(layers)):
+                        layers[j].cap -= 1
+                    self._normalize_layers(key, layers, removed=member)
+                    layers = self.kindless_layers.get(key)
+                    if not layers:
+                        return
+                    break
+        if layers[-1].cap > remaining_copies:
+            self._shrink_layers(layers, remaining_copies)
 
 
 class Normalizer:
@@ -686,14 +808,18 @@ class Normalizer:
                 # Forward removals of unknown-group fallback copies (Rust kv_wire does not track).
                 matched: list[int] = []
                 if not learn_group:
-                    bucket = state.kindless_copies.get(event.group_idx)
+                    bucket = state.kindless_by_group.get(event.group_idx)
                     if bucket:
                         remaining: dict[tuple[int, int], int] = {}
                         for block_hash in event.block_hashes:
                             key = (tier, block_hash)
                             avail = remaining.get(key)
                             if avail is None:
-                                avail = min(bucket.get(key, 0), state.kindless_budget.get(key, 0))
+                                avail = (
+                                    state.available_kindless(event.group_idx, key)
+                                    if key in bucket
+                                    else 0
+                                )
                             if avail > 0:
                                 matched.append(block_hash)
                                 remaining[key] = avail - 1
@@ -784,15 +910,20 @@ class Normalizer:
             record = blocks_state.get(block_hash)
             if record is None:
                 all_seen = False
+                prior_copies = 0
                 blocks_state[block_hash] = (namespace, None, 1)
                 increased = True
             else:
                 # A second physical copy: the digest stays, one more copy counted.
-                new_copies = min(record[2] + 1, COPIES_CAP)
-                increased = new_copies > record[2]
+                prior_copies = record[2]
+                new_copies = min(prior_copies + 1, COPIES_CAP)
+                increased = new_copies > prior_copies
                 blocks_state[block_hash] = (namespace, record[1], new_copies)
-            if kindless_fallback and increased and event.group_idx is not None:
-                state.record_kindless(event.group_idx, tier, block_hash)
+            if increased:
+                if kindless_fallback and event.group_idx is not None:
+                    state.record_kindless(event.group_idx, tier, block_hash, prior_copies)
+                elif state.kindless_layers:
+                    state.record_main(tier, block_hash)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -834,7 +965,7 @@ class Normalizer:
                         else:
                             remaining_copies = record[2] - 1
                             blocks_state[block_hash] = (record[0], record[1], remaining_copies)
-                if state.kindless_budget:
+                if state.kindless_layers:
                     state.consume_kindless(event.group_idx, tier, block_hash, remaining_copies)
         self.counts.forwarded_removed += 1
         return removed
