@@ -164,7 +164,8 @@ pub enum ReleaseReason {
     ClientGone,
     /// The commit refused every target (a removed worker, a lost room).
     CommitFailed,
-    /// The stream rule's grace passed without a completion.
+    /// The stream rule's grace passed without a completion. Of a ticket: its longest wait
+    /// passed at its host, and its controller counts that end as `waited`.
     Expired,
     /// An immediate deregistration released the worker's leases.
     WorkerRemoved,

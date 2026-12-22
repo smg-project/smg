@@ -6,7 +6,11 @@ fn apply_owned(
     params: ChatTemplateParams,
 ) -> Result<String> {
     state
-        .apply_messages(Cow::Owned(messages.to_vec()), params)
+        .apply_messages(
+            Cow::Owned(messages.to_vec()),
+            params,
+            WideOwnedMessage::Lazy,
+        )
         .map(|(s, _)| s)
 }
 
@@ -221,20 +225,30 @@ fn zero_copy_filters_preserve_value_semantics_and_python_edges() {
     );
 
     let plain = Value::from("HELLO");
-    assert!(!python_trim_filter(plain.clone(), None).is_safe());
-    assert_eq!(python_trim_filter(plain.clone(), None), plain);
-    assert_eq!(python_upper_filter(plain.clone()), plain);
+    assert!(!python_trim_filter(plain.clone(), None).unwrap().is_safe());
+    assert_eq!(python_trim_filter(plain.clone(), None).unwrap(), plain);
+    assert_eq!(python_upper_filter(plain.clone()).unwrap(), plain);
     assert_eq!(
-        python_lower_filter(Value::from("hello")),
+        python_lower_filter(Value::from("hello")).unwrap(),
         Value::from("hello")
     );
-    assert_eq!(python_upper_filter(Value::from("ß")), Value::from("SS"));
     assert_eq!(
-        python_lower_filter(Value::from("İ")),
+        python_upper_filter(Value::from("ß")).unwrap(),
+        Value::from("SS")
+    );
+    assert_eq!(
+        python_lower_filter(Value::from("İ")).unwrap(),
         Value::from("i\u{307}")
     );
-    assert_eq!(python_lower_filter(Value::from("ΟΣ")), Value::from("ος"));
-    assert!(!python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None).is_safe());
+    assert_eq!(
+        python_lower_filter(Value::from("ΟΣ")).unwrap(),
+        Value::from("ος")
+    );
+    assert!(
+        !python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None)
+            .unwrap()
+            .is_safe()
+    );
 }
 
 /// Each filter's fast path hands back the input's own buffer rather than allocating a copy.
@@ -250,13 +264,17 @@ fn zero_copy_filters_return_the_input_buffer() {
             "{name} allocated a copy instead of returning the input buffer"
         );
     };
-    same("upper", &upper, python_upper_filter(upper.clone()));
-    same("lower", &lower, python_lower_filter(lower.clone()));
-    same("trim", &lower, python_trim_filter(lower.clone(), None));
+    same("upper", &upper, python_upper_filter(upper.clone()).unwrap());
+    same("lower", &lower, python_lower_filter(lower.clone()).unwrap());
+    same(
+        "trim",
+        &lower,
+        python_trim_filter(lower.clone(), None).unwrap(),
+    );
     same(
         "replace",
         &lower,
-        python_replace_filter(lower.clone(), "missing".into(), "x".into(), None),
+        python_replace_filter(lower.clone(), "missing".into(), "x".into(), None).unwrap(),
     );
     let no_kwargs = Kwargs::from_iter(iter::empty::<(&str, Value)>());
     let joined = python_join_filter(
@@ -265,6 +283,1127 @@ fn zero_copy_filters_return_the_input_buffer() {
         no_kwargs,
     );
     same("join", &lower, joined.unwrap());
+}
+
+fn eval_method_pair(
+    receiver: &Value,
+    method: &str,
+    args: &[Value],
+) -> (
+    std::result::Result<Value, MinijinjaError>,
+    std::result::Result<Value, MinijinjaError>,
+) {
+    let mut env = Environment::new();
+    env.add_template("t", "").unwrap();
+    let tmpl = env.get_template("t").unwrap();
+    let captured = tmpl.render_captured(Value::UNDEFINED).unwrap();
+    let state = captured.state();
+    let ours = python_method_callback(state, receiver, method, args);
+    let fallback =
+        minijinja_contrib::pycompat::unknown_method_callback(state, receiver, method, args);
+    (ours, fallback)
+}
+
+fn assert_value_eq_strict(ours: &Value, fallback: &Value, label: &str) {
+    assert_eq!(ours.kind(), fallback.kind(), "kind mismatch: {label}");
+    assert_eq!(ours.is_safe(), fallback.is_safe(), "safe mismatch: {label}");
+    assert_eq!(ours, fallback, "content mismatch: {label}");
+    if ours.kind() == ValueKind::Seq {
+        let a: Vec<Value> = ours.try_iter().unwrap().collect();
+        let b: Vec<Value> = fallback.try_iter().unwrap().collect();
+        assert_eq!(a.len(), b.len(), "seq len mismatch: {label}");
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.kind(), y.kind(), "seq[{i}] kind: {label}");
+            assert_eq!(x.is_safe(), y.is_safe(), "seq[{i}] safe: {label}");
+            assert_eq!(x, y, "seq[{i}] val: {label}");
+        }
+    }
+}
+
+#[test]
+fn python_string_methods_match_pycompat_across_edges_and_errors() {
+    let c15 = "abcdefghijklmno";
+    let c16 = "abcdefghijklmnop";
+    let c17 = "abcdefghijklmnopq";
+    let mb15 = "αβγδεζηθικλμνξο";
+    let mb16 = "αβγδεζηθικλμνξοπ";
+    let mb17 = "αβγδεζηθικλμνξοπρ";
+    let plain = Value::from("hello,world");
+    let safe = Value::from_safe_string("<b>hello</b>".to_owned());
+    let kw = Value::from(Kwargs::from_iter([("k", Value::from(1))]));
+    let cases: Vec<(Value, &str, Vec<Value>, bool)> = vec![
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from("<channel|>")],
+            true,
+        ),
+        (plain.clone(), "split", vec![Value::from(",")], true),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(0)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(1)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(-1)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(())],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::UNDEFINED],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(false)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(true)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(0.0f64)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(u64::MAX)],
+            false,
+        ),
+        (plain.clone(), "split", vec![kw.clone()], false),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), kw.clone()],
+            false,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(0), kw.clone()],
+            false,
+        ),
+        (Value::from(",abc"), "split", vec![Value::from(",")], true),
+        (Value::from("abc,"), "split", vec![Value::from(",")], true),
+        (Value::from(",abc,"), "split", vec![Value::from(",")], true),
+        (Value::from("a,,b"), "split", vec![Value::from(",")], true),
+        (Value::from(","), "split", vec![Value::from(",")], true),
+        (Value::from(",,"), "split", vec![Value::from(",")], true),
+        (Value::from(",,a,,"), "split", vec![Value::from(",")], true),
+        (
+            Value::from("αβaαβbαβ"),
+            "split",
+            vec![Value::from("αβ")],
+            true,
+        ),
+        (Value::from("αβ"), "split", vec![Value::from("αβ")], true),
+        (
+            Value::from("a,b,c"),
+            "split",
+            vec![Value::from(","), Value::from(2)],
+            true,
+        ),
+        (
+            Value::from("a,b,c"),
+            "split",
+            vec![Value::from(","), Value::from(5)],
+            true,
+        ),
+        (
+            Value::from("a,b,c"),
+            "split",
+            vec![Value::from(","), Value::from(i64::MAX)],
+            true,
+        ),
+        (
+            Value::from_safe_string("<b>a</b><b>b</b>".to_owned()),
+            "split",
+            vec![Value::from("</b>")],
+            true,
+        ),
+        (Value::from(""), "split", vec![Value::from(",")], true),
+        (Value::from("ab"), "split", vec![Value::from("")], true),
+        (
+            Value::from("ab"),
+            "split",
+            vec![Value::from(""), Value::from(0)],
+            true,
+        ),
+        (
+            Value::from("ab"),
+            "split",
+            vec![Value::from(""), Value::from(1)],
+            true,
+        ),
+        (Value::from("  a  b  "), "split", vec![], true),
+        (
+            Value::from("  a  b  "),
+            "split",
+            vec![Value::from(())],
+            true,
+        ),
+        (
+            Value::from("  a  b  "),
+            "split",
+            vec![Value::UNDEFINED],
+            true,
+        ),
+        (
+            Value::from("  a  b  "),
+            "split",
+            vec![Value::from(()), Value::from(0)],
+            true,
+        ),
+        (safe.clone(), "split", vec![Value::from("<channel|>")], true),
+        (safe.clone(), "split", vec![Value::from("e")], true),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from("bad")],
+            false,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(1.5)],
+            false,
+        ),
+        (plain.clone(), "split", vec![Value::from(123)], false),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(1), Value::from(2)],
+            false,
+        ),
+        (Value::from("clean"), "strip", vec![], true),
+        (Value::from("clean"), "strip", vec![Value::from(())], true),
+        (Value::from("clean"), "strip", vec![Value::UNDEFINED], true),
+        (Value::from("  pad  "), "strip", vec![], true),
+        (Value::from("  pad  "), "lstrip", vec![], true),
+        (Value::from("  pad  "), "rstrip", vec![], true),
+        (
+            Value::from("\u{001c}\u{001d}mid\u{001e}\u{001f}"),
+            "strip",
+            vec![],
+            true,
+        ),
+        (
+            Value::from("\u{001c}\u{001d}mid\u{001e}\u{001f}"),
+            "lstrip",
+            vec![],
+            true,
+        ),
+        (
+            Value::from("\u{001c}\u{001d}mid\u{001e}\u{001f}"),
+            "rstrip",
+            vec![],
+            true,
+        ),
+        (Value::from("  pad  "), "strip", vec![Value::from("")], true),
+        (
+            Value::from("\0clean\0"),
+            "strip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (
+            Value::from("\0clean\0"),
+            "lstrip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (
+            Value::from("\0clean\0"),
+            "rstrip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (
+            Value::from("clean"),
+            "strip",
+            vec![Value::from("xyz")],
+            true,
+        ),
+        (
+            Value::from("clean"),
+            "lstrip",
+            vec![Value::from("xyz")],
+            true,
+        ),
+        (
+            Value::from("clean"),
+            "rstrip",
+            vec![Value::from("xyz")],
+            true,
+        ),
+        (
+            Value::from("xycleanxy"),
+            "strip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (
+            Value::from("xycleanxy"),
+            "lstrip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (
+            Value::from("xycleanxy"),
+            "rstrip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (Value::from("ZZZZ"), "strip", vec![Value::from(c15)], true),
+        (Value::from("ZZZZ"), "strip", vec![Value::from(c16)], true),
+        (Value::from("ZZZZ"), "strip", vec![Value::from(c17)], true),
+        (Value::from("abZop"), "strip", vec![Value::from(c15)], true),
+        (Value::from("apZpa"), "strip", vec![Value::from(c16)], true),
+        (Value::from("aqZqa"), "strip", vec![Value::from(c17)], true),
+        (Value::from("aqZqa"), "lstrip", vec![Value::from(c17)], true),
+        (Value::from("aqZqa"), "rstrip", vec![Value::from(c17)], true),
+        (Value::from("αοZοα"), "strip", vec![Value::from(mb15)], true),
+        (
+            Value::from("αοZοα"),
+            "lstrip",
+            vec![Value::from(mb15)],
+            true,
+        ),
+        (
+            Value::from("αοZοα"),
+            "rstrip",
+            vec![Value::from(mb15)],
+            true,
+        ),
+        (Value::from("απZπα"), "strip", vec![Value::from(mb16)], true),
+        (
+            Value::from("απZπα"),
+            "lstrip",
+            vec![Value::from(mb16)],
+            true,
+        ),
+        (
+            Value::from("απZπα"),
+            "rstrip",
+            vec![Value::from(mb16)],
+            true,
+        ),
+        (Value::from("αρZρα"), "strip", vec![Value::from(mb17)], true),
+        (
+            Value::from("αρZρα"),
+            "lstrip",
+            vec![Value::from(mb17)],
+            true,
+        ),
+        (
+            Value::from("αρZρα"),
+            "rstrip",
+            vec![Value::from(mb17)],
+            true,
+        ),
+        (safe.clone(), "strip", vec![], true),
+        (safe.clone(), "lstrip", vec![], true),
+        (safe.clone(), "rstrip", vec![], true),
+        (plain.clone(), "strip", vec![Value::from(42)], false),
+        (plain.clone(), "strip", vec![kw.clone()], false),
+        (plain.clone(), "lstrip", vec![kw.clone()], false),
+        (plain.clone(), "rstrip", vec![kw.clone()], false),
+        (
+            plain.clone(),
+            "strip",
+            vec![Value::from("a"), kw.clone()],
+            false,
+        ),
+        (
+            plain.clone(),
+            "strip",
+            vec![Value::from("a"), Value::from("b")],
+            false,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("z"), Value::from("Z")],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("l")],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(0)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(false)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(true)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(0.0f64)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(u64::MAX)],
+            false,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(1)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(-1)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(())],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::UNDEFINED],
+            true,
+        ),
+        (
+            Value::from("ab"),
+            "replace",
+            vec![Value::from(""), Value::from("-")],
+            true,
+        ),
+        (
+            Value::from(""),
+            "replace",
+            vec![Value::from(""), Value::from("-")],
+            true,
+        ),
+        (
+            Value::from("ab"),
+            "replace",
+            vec![Value::from(""), Value::from("-"), Value::from(2)],
+            true,
+        ),
+        (
+            Value::from("ab"),
+            "replace",
+            vec![Value::from(""), Value::from("-"), Value::from(0)],
+            true,
+        ),
+        (
+            Value::from("ab"),
+            "replace",
+            vec![Value::from(""), Value::from("")],
+            true,
+        ),
+        (
+            Value::from("aaa"),
+            "replace",
+            vec![Value::from("aa"), Value::from("b")],
+            true,
+        ),
+        (
+            Value::from("aaaa"),
+            "replace",
+            vec![Value::from("aa"), Value::from("b")],
+            true,
+        ),
+        (
+            Value::from("aaaa"),
+            "replace",
+            vec![Value::from("aa"), Value::from("b"), Value::from(1)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X")],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(2)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(5)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(-5)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(i32::MIN)],
+            true,
+        ),
+        (
+            Value::from("aXbX"),
+            "replace",
+            vec![Value::from("X"), Value::from("")],
+            true,
+        ),
+        (
+            Value::from("x"),
+            "replace",
+            vec![Value::from("x"), Value::from("yyyyy")],
+            true,
+        ),
+        (
+            Value::from("αβγ"),
+            "replace",
+            vec![Value::from("β"), Value::from("Β")],
+            true,
+        ),
+        (
+            safe.clone(),
+            "replace",
+            vec![Value::from("z"), Value::from("Z")],
+            true,
+        ),
+        (
+            safe.clone(),
+            "replace",
+            vec![Value::from("hello"), Value::from("HI")],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![
+                Value::from("z"),
+                Value::from("Z"),
+                Value::from(5_000_000_000i64),
+            ],
+            false,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("z"), Value::from("Z"), Value::from("bad")],
+            false,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("z"), Value::from("Z"), kw.clone()],
+            false,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("z"), Value::from("Z"), Value::from(0), kw],
+            false,
+        ),
+        (plain.clone(), "replace", vec![Value::from("z")], false),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from(1), Value::from("Z")],
+            false,
+        ),
+    ];
+
+    for (idx, (recv, method, args, expect_ok)) in cases.iter().enumerate() {
+        let label = format!("case {idx} {method}({args:?}) on {recv:?}");
+        let (ours, fallback) = eval_method_pair(recv, method, args);
+        assert_eq!(fallback.is_ok(), *expect_ok, "fixture expectation: {label}");
+        match (ours, fallback) {
+            (Ok(a), Ok(b)) => assert_value_eq_strict(&a, &b, &label),
+            (Err(a), Err(b)) => {
+                assert_eq!(a.kind(), b.kind(), "err kind: {label}");
+                assert_eq!(a.to_string(), b.to_string(), "err msg: {label}");
+            }
+            (a, b) => panic!("result mismatch on {label}: ours={a:?} fallback={b:?}"),
+        }
+    }
+
+    let non_strings = [
+        Value::UNDEFINED,
+        Value::from(()),
+        Value::from(42),
+        Value::from_bytes(b"hello".to_vec()),
+        Value::from(vec!["a"]),
+        Value::from_serialize(serde_json::json!({"a": 1})),
+    ];
+    for recv in &non_strings {
+        for (method, args) in [
+            ("split", vec![Value::from(",")]),
+            ("strip", vec![]),
+            ("lstrip", vec![]),
+            ("rstrip", vec![]),
+            ("replace", vec![Value::from("a"), Value::from("b")]),
+        ] {
+            let ctx = format!("{method} on {recv:?}");
+            let (ours, fallback) = eval_method_pair(recv, method, &args);
+            let fb_err = fallback
+                .err()
+                .unwrap_or_else(|| panic!("fallback must fail for {ctx}"));
+            let our_err = ours
+                .err()
+                .unwrap_or_else(|| panic!("ours must match fallback error for {ctx}"));
+            assert_eq!(our_err.kind(), fb_err.kind(), "err kind for {ctx}");
+            assert_eq!(our_err.to_string(), fb_err.to_string(), "err msg for {ctx}");
+        }
+    }
+
+    let sf = memchr::memmem::Finder::new(b",");
+    assert_eq!(
+        split_from_first("a,b,c", false, Some(0), 1, &sf),
+        Value::from(vec![Value::from("a"), Value::from("b,c")])
+    );
+    let rf = memchr::memmem::Finder::new(b"aa");
+    assert_eq!(
+        replace_from_first("aaaa", "X", 0, 0, &rf),
+        Value::from("Xaa")
+    );
+}
+
+#[test]
+fn python_string_methods_seeded_sweep_matches_pycompat() {
+    let mut env = Environment::new();
+    env.add_template("t", "").unwrap();
+    let tmpl = env.get_template("t").unwrap();
+    let captured = tmpl.render_captured(Value::UNDEFINED).unwrap();
+    let state = captured.state();
+
+    let alphabet = [
+        "a",
+        "aa",
+        "b",
+        ",",
+        " ",
+        "\n",
+        "\0",
+        "\u{001c}",
+        "\u{001f}",
+        "\u{0085}",
+        "\u{200b}",
+        "α",
+        "αβ",
+        "日",
+        "\u{fdd0}",
+        "\u{fdd1}",
+        "<channel|>",
+    ];
+    let hit_patterns = ["a", "aa", ",", "α", "αβ", "<channel|>", ""];
+    let methods = ["split", "strip", "lstrip", "rstrip", "replace"];
+    let mut rng = 0x5EED_CAFE_1234_5678u64;
+    let next = |r: &mut u64| {
+        *r ^= *r << 13;
+        *r ^= *r >> 7;
+        *r ^= *r << 17;
+        *r
+    };
+    let rand_str = |r: &mut u64, max_pieces: usize| {
+        let n = (next(r) as usize) % (max_pieces + 1);
+        let mut s = String::new();
+        for _ in 0..n {
+            s.push_str(alphabet[(next(r) as usize) % alphabet.len()]);
+        }
+        s
+    };
+    let kw = Value::from(Kwargs::from_iter([("k", Value::from(1))]));
+
+    for step in 0..300_000usize {
+        let method = methods[(next(&mut rng) as usize) % methods.len()];
+        let mut seeded_hit: Option<&str> = None;
+        let recv = match (next(&mut rng) as usize) % 10 {
+            0..=3 => Value::from(rand_str(&mut rng, 8)),
+            4..=5 => {
+                let pat = hit_patterns[(next(&mut rng) as usize) % hit_patterns.len()];
+                seeded_hit = Some(pat);
+                let base = rand_str(&mut rng, 5);
+                let s = match (next(&mut rng) as usize) % 4 {
+                    0 => format!("{pat}{base}"),
+                    1 => format!("{base}{pat}{pat}"),
+                    2 => format!("{base}{pat}"),
+                    _ => format!("{pat}{base}{pat}"),
+                };
+                Value::from(s)
+            }
+            6 => Value::from_safe_string(rand_str(&mut rng, 6)),
+            7 => Value::from(format!("{}{}", "x".repeat(26), rand_str(&mut rng, 4))),
+            8 => Value::from_bytes(rand_str(&mut rng, 4).into_bytes()),
+            _ => match (next(&mut rng) as usize) % 4 {
+                0 => Value::UNDEFINED,
+                1 => Value::from(()),
+                2 => Value::from(7),
+                _ => Value::from(vec!["a"]),
+            },
+        };
+        let arity = if seeded_hit.is_some() && matches!(method, "split" | "replace") {
+            match method {
+                "split" => 1 + ((next(&mut rng) as usize) % 2),
+                _ => 2 + ((next(&mut rng) as usize) % 2),
+            }
+        } else {
+            (next(&mut rng) as usize) % 4
+        };
+        let mut args = Vec::with_capacity(arity);
+        for arg_idx in 0..arity {
+            let v = if arg_idx == 0 {
+                if let Some(pat) = seeded_hit {
+                    Value::from(pat)
+                } else {
+                    Value::from(rand_str(&mut rng, 4))
+                }
+            } else {
+                match (next(&mut rng) as usize) % 14 {
+                    0..=4 => Value::from(rand_str(&mut rng, 4)),
+                    5 => Value::from(()),
+                    6 => Value::UNDEFINED,
+                    7 => Value::from(0i64),
+                    8 => Value::from(-1i64),
+                    9 => Value::from(2i64),
+                    10 => Value::from((next(&mut rng) & 1) == 0),
+                    11 => Value::from(0.0f64),
+                    12 => Value::from(u64::MAX),
+                    _ => kw.clone(),
+                }
+            };
+            args.push(v);
+        }
+        let ours = python_method_callback(state, &recv, method, &args);
+        let fallback =
+            minijinja_contrib::pycompat::unknown_method_callback(state, &recv, method, &args);
+        match (ours, fallback) {
+            (Ok(a), Ok(b)) => {
+                if a != b || a.kind() != b.kind() || a.is_safe() != b.is_safe() {
+                    let label = format!("step={step} {method}({args:?}) on {recv:?}");
+                    assert_value_eq_strict(&a, &b, &label);
+                } else if a.kind() == ValueKind::Seq {
+                    assert_value_eq_strict(&a, &b, "seq item kind/safe");
+                }
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(
+                    a.kind(),
+                    b.kind(),
+                    "step={step} {method}({args:?}) on {recv:?}"
+                );
+                assert_eq!(
+                    a.to_string(),
+                    b.to_string(),
+                    "step={step} {method}({args:?}) on {recv:?}"
+                );
+            }
+            (a, b) => panic!(
+                "mismatch step={step} {method}({args:?}) on {recv:?}: ours={a:?} fallback={b:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn zero_copy_string_methods_return_the_input_buffer() {
+    // Longer than MiniJinja's 22-byte SmallStr so the buffer lives in a shared `Arc<str>`.
+    let long = Value::from("unchanged_shared_arc_string_payload_12345");
+    let safe_long = Value::from_safe_string("<b>unchanged_safe_arc_payload_12345</b>".to_owned());
+    let c17 = "ABCDEFGHIJKLMNOPQ";
+    let ptr_of = |v: &Value| v.as_str().unwrap().as_ptr();
+    let check_same = |name: &str, input: &Value, method: &str, args: &[Value]| {
+        let (ours, fallback) = eval_method_pair(input, method, args);
+        let ours = ours.unwrap();
+        let fallback = fallback.unwrap();
+        assert_value_eq_strict(&ours, &fallback, name);
+        let elem = if method == "split" {
+            ours.get_item(&Value::from(0)).unwrap()
+        } else {
+            ours
+        };
+        assert_eq!(
+            ptr_of(&elem),
+            ptr_of(input),
+            "{name} copied the input buffer"
+        );
+    };
+    check_same("split absent", &long, "split", &[Value::from("<channel|>")]);
+    check_same(
+        "split maxsplit=0",
+        &long,
+        "split",
+        &[Value::from("_"), Value::from(0)],
+    );
+    check_same(
+        "split maxsplit=None",
+        &long,
+        "split",
+        &[Value::from("<channel|>"), Value::from(())],
+    );
+    check_same(
+        "split maxsplit=undef",
+        &long,
+        "split",
+        &[Value::from("<channel|>"), Value::UNDEFINED],
+    );
+    check_same(
+        "split safe",
+        &safe_long,
+        "split",
+        &[Value::from("<channel|>")],
+    );
+    check_same("strip", &long, "strip", &[]);
+    check_same("strip None", &long, "strip", &[Value::from(())]);
+    check_same("strip undef", &long, "strip", &[Value::UNDEFINED]);
+    check_same("strip c17", &long, "strip", &[Value::from(c17)]);
+    check_same("lstrip", &long, "lstrip", &[Value::from("xyz")]);
+    check_same("lstrip None", &long, "lstrip", &[Value::from(())]);
+    check_same("lstrip undef", &long, "lstrip", &[Value::UNDEFINED]);
+    check_same("rstrip empty", &long, "rstrip", &[Value::from("")]);
+    check_same("rstrip chars", &long, "rstrip", &[Value::from("xyz")]);
+    check_same("rstrip None", &long, "rstrip", &[Value::from(())]);
+    check_same("rstrip undef", &long, "rstrip", &[Value::UNDEFINED]);
+    check_same(
+        "replace absent",
+        &long,
+        "replace",
+        &[Value::from("missing"), Value::from("X")],
+    );
+    check_same(
+        "replace same",
+        &long,
+        "replace",
+        &[Value::from("arc"), Value::from("arc")],
+    );
+    check_same(
+        "replace count=0",
+        &long,
+        "replace",
+        &[Value::from("arc"), Value::from("X"), Value::from(0)],
+    );
+    check_same(
+        "replace count=None",
+        &long,
+        "replace",
+        &[Value::from("missing"), Value::from("X"), Value::from(())],
+    );
+    check_same(
+        "replace count=undef",
+        &long,
+        "replace",
+        &[Value::from("missing"), Value::from("X"), Value::UNDEFINED],
+    );
+}
+
+#[test]
+fn marked_strings_keep_control_marks_through_python_string_methods() {
+    let specs = [crate::native::Added::plain("<|ctrl|>".to_owned(), 100)];
+    let controls = AddedTokens::build(&specs).unwrap().unwrap();
+    let tmpl = concat!(
+        "{% set m = '<|ctrl|>' ~ messages[0].content %}",
+        "{{ m.split('<channel|>')[0] }}|",
+        "{{ m.split('h')[0] }}|",
+        "{{ m.strip() }}|{{ m.lstrip() }}|{{ m.rstrip() }}|",
+        "{{ m.replace('missing', 'X') }}|",
+        "{{ m.replace('hi', 'HI') }}|",
+        "{{ m.replace('<|ctrl|>', 'REPL') }}|",
+        "{{ m.replace('ctrl', 'CTRL') }}",
+    );
+    let mut state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+    state.mark_controls(&controls).unwrap();
+    let msg = [serde_json::json!({"role": "user", "content": "hi"})];
+    let rendered = state.apply(&msg, ChatTemplateParams::default()).unwrap();
+    let marked = format!("{}<|ctrl|>{}", marks::START, marks::END);
+    let expected = format!(
+        "{marked}hi|{marked}|{marked}hi|{marked}hi|{marked}hi|{marked}hi|{marked}HI|REPLhi|<|CTRL|>hi"
+    );
+    assert_eq!(rendered, expected);
+}
+
+#[test]
+fn python_formatter_matches_escape_formatter_across_autoescape_modes() {
+    let mut env = Environment::new();
+    env.add_template("t", "").unwrap();
+    let tmpl = env.get_template("t").unwrap();
+    let captured = tmpl.render_captured(Value::UNDEFINED).unwrap();
+    let state = captured.state();
+    let marked = format!("{}<|ctrl|>{}hi", marks::START, marks::END);
+    let plain_values = [
+        Value::from(""),
+        Value::from("plain text"),
+        Value::from("42"),
+        Value::from("3.14"),
+        Value::from("nan"),
+        Value::from("1e-05"),
+        Value::from("<b>a & \"b\"</b>"),
+        Value::from_safe_string("<b>safe</b>".to_owned()),
+        Value::from(marked),
+        Value::from_bytes(b"utf8-bytes".to_vec()),
+        Value::from_bytes(vec![0xff, b'a']),
+        Value::from(42),
+        Value::from(true),
+        Value::from(()),
+        Value::UNDEFINED,
+    ];
+    for val in &plain_values {
+        let mut ours = String::new();
+        let mut base = String::new();
+        let mut out_ours = make_string_output(&mut ours);
+        let mut out_base = make_string_output(&mut base);
+        python_formatter(&mut out_ours, state, val).unwrap();
+        minijinja::escape_formatter(&mut out_base, state, val).unwrap();
+        assert_eq!(ours, base, "AutoEscape::None mismatch for {val:?}");
+    }
+
+    let auto_tmpl = concat!(
+        "{% autoescape true %}",
+        "{{ messages[0].html }}|{{ messages[0].html | safe }}|",
+        "{{ (messages[0].html | safe).split('missing')[0] }}|",
+        "{{ (messages[0].html | safe).strip() }}|",
+        "{{ (messages[0].html | safe).lstrip() }}|",
+        "{{ (messages[0].html | safe).rstrip() }}|",
+        "{{ (messages[0].html | safe).replace('z', 'y') }}",
+        "{% endautoescape %}|",
+        "{% autoescape 'json' %}{{ messages[0].quoted }}{% endautoescape %}",
+    );
+    let msg = [serde_json::json!({
+        "role": "user",
+        "content": "ok",
+        "html": "<b>a & b</b>",
+        "quoted": "hi \"there\""
+    })];
+    let escaped = render_with_mode(auto_tmpl, &msg, ChatTemplateParams::default(), true).unwrap();
+    let html_esc = "&lt;b&gt;a &amp; b&lt;&#x2f;b&gt;";
+    assert_eq!(
+        escaped,
+        format!(
+            "{html_esc}|<b>a & b</b>|<b>a & b</b>|{html_esc}|{html_esc}|{html_esc}|{html_esc}|\"hi \\\"there\\\"\""
+        )
+    );
+
+    let mut custom_env = Environment::new();
+    custom_env.set_auto_escape_callback(|_| AutoEscape::Custom("custom"));
+    custom_env.set_formatter(python_formatter);
+    custom_env.add_template("c", "{{ x }}").unwrap();
+    let custom_err = custom_env
+        .get_template("c")
+        .unwrap()
+        .render(minijinja::context!(x => "<b>"))
+        .unwrap_err();
+    let mut base_custom_env = Environment::new();
+    base_custom_env.set_auto_escape_callback(|_| AutoEscape::Custom("custom"));
+    base_custom_env.add_template("c", "{{ x }}").unwrap();
+    let base_custom_err = base_custom_env
+        .get_template("c")
+        .unwrap()
+        .render(minijinja::context!(x => "<b>"))
+        .unwrap_err();
+    assert_eq!(custom_err.kind(), base_custom_err.kind());
+    assert_eq!(custom_err.to_string(), base_custom_err.to_string());
+
+    struct FailIoWriter;
+    impl io::Write for FailIoWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("sink full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut ours_env = Environment::new();
+    ours_env.set_formatter(python_formatter);
+    ours_env.add_template("w", "{{ x }}").unwrap();
+    let mut base_env = Environment::new();
+    base_env.add_template("w", "{{ x }}").unwrap();
+    let ours_err = ours_env
+        .get_template("w")
+        .unwrap()
+        .render_captured_to(minijinja::context!(x => "hello"), FailIoWriter)
+        .unwrap_err();
+    let base_err = base_env
+        .get_template("w")
+        .unwrap()
+        .render_captured_to(minijinja::context!(x => "hello"), FailIoWriter)
+        .unwrap_err();
+    assert_eq!(ours_err.kind(), ErrorKind::WriteFailure);
+    assert_eq!(ours_err.kind(), base_err.kind());
+    assert_eq!(ours_err.to_string(), base_err.to_string());
+}
+
+#[test]
+fn all_render_entries_agree_on_string_methods_and_formatter() {
+    let tmpl = concat!(
+        "{% if tools %}[T:{{ tools | length }}]{% endif %}",
+        "{% for m in messages %}",
+        "{{ m.role }}:{{ m.content.split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }}",
+        "{% if m[wide_key] is defined %}/{{ m[wide_key].split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }}{% endif %};",
+        "{% endfor %}",
+        "{% if tag is defined %}[K:{{ tag }}]{% endif %}",
+        "{% if add_generation_prompt %}<gen>{% endif %}",
+    );
+    let state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+    const {
+        assert!(OWNED_MESSAGE_INLINE_MAX >= 2 && OWNED_MESSAGE_INLINE_MAX < OWNED_MAP_LINEAR_MAX);
+    };
+    let make_msg = |role: &str, content: &str, width: usize| {
+        let mut map = serde_json::Map::new();
+        map.insert("role".to_owned(), serde_json::json!(role));
+        map.insert("content".to_owned(), serde_json::json!(content));
+        for i in 0..(width - 2) {
+            map.insert(format!("f{i}"), serde_json::json!(format!("  !tail{i}?  ")));
+        }
+        JsonValue::Object(map)
+    };
+    let wide_width = OWNED_MAP_LINEAR_MAX + 1;
+    let wide_last = OWNED_MAP_LINEAR_MAX - 2;
+    let messages = vec![
+        make_msg("user", "  !hello?  ", OWNED_MESSAGE_INLINE_MAX),
+        make_msg("assistant", "  !box?  ", OWNED_MESSAGE_INLINE_MAX + 1),
+        make_msg("assistant", "pref", wide_width),
+    ];
+    let tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
+    let prep = PreparedTools::new(tools.clone());
+    let mut kw = HashMap::new();
+    kw.insert("tag".to_owned(), serde_json::json!("v1"));
+    kw.insert(
+        "wide_key".to_owned(),
+        serde_json::json!(format!("f{wide_last}")),
+    );
+
+    for add_gen in [false, true] {
+        for use_tools in [false, true] {
+            let expected = format!(
+                "{}user:hello;assistant:box;assistant:pref/tail{wide_last};[K:v1]{}",
+                if use_tools { "[T:1]" } else { "" },
+                if add_gen { "<gen>" } else { "" },
+            );
+            let mk_raw = || ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                tools: use_tools.then_some(&tools),
+                template_kwargs: Some(&kw),
+                ..Default::default()
+            };
+            let params_prep = ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                tools: use_tools.then_some(prep.tools()),
+                prepared_tools: use_tools.then_some(&prep),
+                template_kwargs: Some(&kw),
+                ..Default::default()
+            };
+            assert_eq!(
+                state.apply(&messages, mk_raw()).unwrap(),
+                expected,
+                "apply add_gen={add_gen} use_tools={use_tools}"
+            );
+
+            let (in0, bx0, hs0) = (
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get),
+            );
+            assert_eq!(
+                state
+                    .apply_messages(
+                        Cow::Owned(messages.clone()),
+                        params_prep,
+                        WideOwnedMessage::Lazy
+                    )
+                    .unwrap()
+                    .0,
+                expected,
+                "Lazy add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get) - in0,
+                1,
+                "Lazy inline count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get) - bx0,
+                2,
+                "Lazy boxed count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get) - hs0,
+                0,
+                "Lazy hashed count add_gen={add_gen} use_tools={use_tools}"
+            );
+
+            let (in1, bx1, hs1) = (
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get),
+            );
+            assert_eq!(
+                state
+                    .apply_messages(
+                        Cow::Owned(messages.clone()),
+                        mk_raw(),
+                        WideOwnedMessage::Hashed
+                    )
+                    .unwrap()
+                    .0,
+                expected,
+                "Hashed add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get) - in1,
+                1,
+                "Hashed inline count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get) - bx1,
+                1,
+                "Hashed boxed count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get) - hs1,
+                1,
+                "Hashed hashed count add_gen={add_gen} use_tools={use_tools}"
+            );
+        }
+    }
 }
 
 /// `strftime_now` reads the clock per render and preserves injected clocks and format errors.
@@ -471,4 +1610,449 @@ fn errors_keep_exact_variant_and_message_across_entries() {
     let uo = apply_owned(&undef_state, &msg, ChatTemplateParams::default()).unwrap_err();
     assert_eq!(ub.to_string(), uo.to_string());
     assert_eq!(ub.is::<TemplateFailure>(), uo.is::<TemplateFailure>());
+}
+
+#[test]
+fn owned_message_inline_preserves_order_and_parity() {
+    use serde_json::json;
+
+    let tpl = "{% for m in messages %}\
+               R={{ m.get('role', '-') }}|M={{ m.get('missing', 'none') }}|\
+               K={% for k, v in m|items %}{{ k }}={{ v }},{% endfor %}|\
+               REV={{ m|reverse|list }}|D={{ m }}\n\
+               {% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![
+        json!({}),
+        json!({ "role": "system" }),
+        json!({ "role": "user", "content": "hi" }),
+        json!({ "role": "user", "unused": [1, 2, 3] }),
+        json!({ "role": "assistant", "content": "ok", "extra": { "a": 1 } }),
+    ];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    assert_eq!(owned, borrowed);
+}
+
+#[test]
+fn owned_message_inline_converts_fields_lazily() {
+    use serde_json::json;
+
+    let count_converted_inline = |tpl: &str, expected_out: &str| -> usize {
+        let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+        let env = state.env.as_ref().unwrap();
+        let msg = OwnedMessage::value(
+            json!({
+                "role": "user",
+                "unused": { "a": [1, 2, 3] },
+            }),
+            WideOwnedMessage::Lazy,
+        );
+        let inline = msg
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .expect("two-field message uses inline OwnedMessage");
+        let (out, _) = render_values(
+            env,
+            vec![msg.clone()],
+            ChatTemplateParams::default(),
+            &state.output_len,
+        )
+        .unwrap();
+        assert_eq!(out, expected_out);
+        inline
+            .values
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    };
+
+    assert_eq!(
+        count_converted_inline("{% for m in messages %}x{% endfor %}", "x"),
+        0
+    );
+    assert_eq!(
+        count_converted_inline("{% for m in messages %}{{ m.role }}{% endfor %}", "user"),
+        1
+    );
+
+    let role_only = ChatTemplateState::new(Some(
+        "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
+    ))
+    .unwrap();
+    let boxed_msg = OwnedMessage::value(
+        json!({ "role": "assistant", "content": "x", "never_read": { "nested": [1, 2, 3] } }),
+        WideOwnedMessage::Lazy,
+    );
+    let boxed = boxed_msg
+        .downcast_object_ref::<OwnedMessage>()
+        .expect("three-field message uses boxed OwnedMessage");
+    let (out, _) = render_values(
+        role_only.env.as_ref().unwrap(),
+        vec![boxed_msg.clone()],
+        ChatTemplateParams::default(),
+        &role_only.output_len,
+    )
+    .unwrap();
+    assert_eq!(out, "assistant:");
+    assert_eq!(
+        boxed
+            .values
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count(),
+        1,
+        "only the read role field of a 3-field OwnedMessage converts"
+    );
+    assert!(
+        boxed.values[2].get().is_none(),
+        "unread third field must remain unconverted"
+    );
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..3)
+        .map(|i| (format!("k{i}"), serde_json::json!(i)))
+        .collect();
+    assert!(
+        std::panic::catch_unwind(|| {
+            OwnedMessage::new(
+                too_many,
+                [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+            )
+        })
+        .is_err(),
+        "OwnedMessage::new must reject slot storage shorter than fields"
+    );
+}
+
+#[test]
+fn owned_message_wide_fields_fall_back_to_hashed_map() {
+    let make_wide = |n: usize| -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| (format!("f{i}"), serde_json::Value::from(i)))
+            .collect();
+        serde_json::Value::Object(map)
+    };
+
+    let at_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX), WideOwnedMessage::Hashed);
+    assert!(
+        at_cap.downcast_object_ref::<OwnedMessage>().is_some(),
+        "messages at OWNED_MAP_LINEAR_MAX keep boxed OwnedMessage"
+    );
+    let above_cap_hashed = OwnedMessage::value(
+        make_wide(OWNED_MAP_LINEAR_MAX + 1),
+        WideOwnedMessage::Hashed,
+    );
+    assert!(
+        above_cap_hashed
+            .downcast_object_ref::<OwnedMessage>()
+            .is_none()
+            && above_cap_hashed
+                .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+                .is_none(),
+        "Hashed mode falls back to a hashed map above OWNED_MAP_LINEAR_MAX"
+    );
+    let above_cap_lazy =
+        OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX + 1), WideOwnedMessage::Lazy);
+    assert!(
+        above_cap_lazy
+            .downcast_object_ref::<OwnedMessage>()
+            .is_some(),
+        "Lazy mode keeps boxed OwnedMessage above OWNED_MAP_LINEAR_MAX"
+    );
+
+    let tpl = "{% for m in messages %}{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![make_wide(64)];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned_lazy = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    let owned_hashed = state
+        .apply_messages(
+            Cow::Owned(messages),
+            ChatTemplateParams::default(),
+            WideOwnedMessage::Hashed,
+        )
+        .unwrap()
+        .0;
+    assert_eq!(owned_lazy, borrowed);
+    assert_eq!(owned_hashed, borrowed);
+    assert!(owned_hashed.starts_with("f0=0;f1=1;") && owned_hashed.ends_with("f63=63;"));
+}
+
+#[test]
+fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
+    let make_msg = |n_fields: usize| -> serde_json::Value {
+        let mut map = serde_json::Map::with_capacity(n_fields);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert(
+            "content".to_string(),
+            serde_json::json!(format!("w{n_fields}")),
+        );
+        for i in 2..n_fields {
+            map.insert(
+                format!("f{i:02}"),
+                serde_json::json!(format!("v{n_fields}_{i}")),
+            );
+        }
+        serde_json::Value::Object(map)
+    };
+    let make_tools = |over_cap: bool| -> Vec<serde_json::Value> {
+        let n_props = if over_cap { LINEAR_MAP_MAX + 1 } else { 4 };
+        let desc = if over_cap {
+            "x".repeat(400)
+        } else {
+            "ok".to_string()
+        };
+        let mut props = serde_json::Map::with_capacity(n_props);
+        for i in 0..n_props {
+            props.insert(
+                format!("p{i:02}"),
+                serde_json::json!({ "type": "string", "description": format!("{desc}_{i}") }),
+            );
+        }
+        vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": if over_cap { "wide_fn" } else { "small_fn" },
+                "parameters": { "type": "object", "properties": serde_json::Value::Object(props) }
+            }
+        })]
+    };
+
+    let tpl_under = concat!(
+        "{{ tools | tojson }}|{{ tools[0] | tojson }}|",
+        "{{ tools[0].function.parameters.properties.keys() | list | join(',') }}|",
+        "{{ tools[0].function.parameters.properties.get('p00').type }}|",
+        "{% for m in messages %}",
+        "LAST={{ m[last_key] }}|",
+        "{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}",
+        "{% endfor %}"
+    );
+    let tpl_over = concat!(
+        "{{ tools | tojson }}|{{ tools | tojson(indent=1) }}|",
+        "{{ tools | tojson(indent=2) }}|{{ tools | tojson(indent=3) }}|",
+        "{{ tools | tojson(indent=4) }}|",
+        "{{ tools[0] | tojson }}|{{ tools[0] | tojson(indent=1) }}|",
+        "{{ tools[0] | tojson(indent=2) }}|{{ tools[0] | tojson(indent=3) }}|",
+        "{{ tools[0] | tojson(indent=4) }}|",
+        "{{ tools[0].function.parameters.properties.keys() | list | join(',') }}|",
+        "{{ tools[0].function.parameters.properties.get('p24').type }}|",
+        "{% for m in messages %}",
+        "LAST={{ m[last_key] }}|",
+        "{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}",
+        "{% endfor %}"
+    );
+
+    let widths = [
+        OWNED_MESSAGE_INLINE_MAX,
+        OWNED_MESSAGE_INLINE_MAX + 1,
+        OWNED_MAP_LINEAR_MAX,
+        OWNED_MAP_LINEAR_MAX + 1,
+        40,
+    ];
+    let py_json = |v: &serde_json::Value, indent: Option<&[u8]>| -> String {
+        serialize_with_python_json(
+            v,
+            indent,
+            JsonSeparators {
+                item: Cow::Borrowed(if indent.is_some() {
+                    b",".as_slice()
+                } else {
+                    b", ".as_slice()
+                }),
+                key: Cow::Borrowed(b": ".as_slice()),
+            },
+            true,
+        )
+        .unwrap()
+    };
+
+    for (over_cap, tpl) in [(false, tpl_under), (true, tpl_over)] {
+        let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+        let raw_tools = make_tools(over_cap);
+        let reused = PreparedTools::new(raw_tools.clone());
+        assert_eq!(reused.kept_tojson_texts(), vec![0]);
+
+        let tools_val = serde_json::Value::Array(raw_tools.clone());
+        let props_keys = raw_tools[0]["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let tools_prefix = if over_cap {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|string|",
+                py_json(&tools_val, None),
+                py_json(&tools_val, Some(b" ")),
+                py_json(&tools_val, Some(b"  ")),
+                py_json(&tools_val, Some(b"   ")),
+                py_json(&tools_val, Some(b"    ")),
+                py_json(&raw_tools[0], None),
+                py_json(&raw_tools[0], Some(b" ")),
+                py_json(&raw_tools[0], Some(b"  ")),
+                py_json(&raw_tools[0], Some(b"   ")),
+                py_json(&raw_tools[0], Some(b"    ")),
+                props_keys,
+            )
+        } else {
+            format!(
+                "{}|{}|{}|string|",
+                py_json(&tools_val, None),
+                py_json(&raw_tools[0], None),
+                props_keys,
+            )
+        };
+
+        for width in widths {
+            let msg = make_msg(width);
+            let obj = msg.as_object().unwrap();
+            let last_key = obj.keys().next_back().unwrap().clone();
+            let last_val = obj[&last_key].as_str().unwrap();
+            let mut plain = format!("{tools_prefix}LAST={last_val}|");
+            for (k, v) in obj {
+                plain.push_str(&format!("{k}={};", v.as_str().unwrap()));
+            }
+            let messages = vec![msg];
+            let mut kw = HashMap::new();
+            kw.insert("last_key".to_string(), serde_json::json!(last_key));
+
+            let expected_kept = vec![if over_cap {
+                KEPT_TOJSON_TEXTS_PER_TOOL
+            } else {
+                1
+            }];
+            let raw_params = || ChatTemplateParams {
+                tools: Some(&raw_tools),
+                template_kwargs: Some(&kw),
+                ..Default::default()
+            };
+            fn prep_params<'a>(
+                p: &'a PreparedTools,
+                kw: &'a HashMap<String, serde_json::Value>,
+            ) -> ChatTemplateParams<'a> {
+                ChatTemplateParams {
+                    tools: Some(p.tools()),
+                    prepared_tools: Some(p),
+                    template_kwargs: Some(kw),
+                    ..Default::default()
+                }
+            }
+
+            let bor_raw = state
+                .apply_messages(
+                    Cow::Borrowed(&messages),
+                    raw_params(),
+                    WideOwnedMessage::Lazy,
+                )
+                .unwrap()
+                .0;
+            let bor_hits_before = TOJSON_HIT_CALLS.with(std::cell::Cell::get);
+            let bor_reused = state
+                .apply_messages(
+                    Cow::Borrowed(&messages),
+                    prep_params(&reused, &kw),
+                    WideOwnedMessage::Lazy,
+                )
+                .unwrap()
+                .0;
+            if !over_cap && width > 2 {
+                assert_eq!(
+                    TOJSON_HIT_CALLS.with(std::cell::Cell::get) - bor_hits_before,
+                    2,
+                    "over={over_cap} width={width} bor_reused must hit list and tool caches"
+                );
+            }
+            assert_eq!(
+                reused.kept_tojson_texts(),
+                expected_kept,
+                "over={over_cap} width={width} bor_reused"
+            );
+            let fresh_bor = PreparedTools::new(raw_tools.clone());
+            assert_eq!(fresh_bor.kept_tojson_texts(), vec![0]);
+            let bor_fresh = state
+                .apply_messages(
+                    Cow::Borrowed(&messages),
+                    prep_params(&fresh_bor, &kw),
+                    WideOwnedMessage::Lazy,
+                )
+                .unwrap()
+                .0;
+            assert_eq!(
+                fresh_bor.kept_tojson_texts(),
+                expected_kept,
+                "over={over_cap} width={width} bor_fresh"
+            );
+            assert_eq!(bor_raw, plain, "over={over_cap} width={width} bor_raw");
+            assert_eq!(
+                bor_reused, plain,
+                "over={over_cap} width={width} bor_reused"
+            );
+            assert_eq!(bor_fresh, plain, "over={over_cap} width={width} bor_fresh");
+
+            for wide in [WideOwnedMessage::Lazy, WideOwnedMessage::Hashed] {
+                let own_raw = state
+                    .apply_messages(Cow::Owned(messages.clone()), raw_params(), wide)
+                    .unwrap()
+                    .0;
+                let stores_before = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+                let hits_before = TOJSON_HIT_CALLS.with(std::cell::Cell::get);
+                let own_reused = state
+                    .apply_messages(
+                        Cow::Owned(messages.clone()),
+                        prep_params(&reused, &kw),
+                        wide,
+                    )
+                    .unwrap()
+                    .0;
+                if !over_cap {
+                    assert_eq!(
+                        TOJSON_STORE_CALLS.with(std::cell::Cell::get),
+                        stores_before,
+                        "over={over_cap} width={width} wide={wide:?} own_reused must not store"
+                    );
+                    assert_eq!(
+                        TOJSON_HIT_CALLS.with(std::cell::Cell::get) - hits_before,
+                        2,
+                        "over={over_cap} width={width} wide={wide:?} own_reused must hit list and tool caches"
+                    );
+                }
+                let fresh_own = PreparedTools::new(raw_tools.clone());
+                assert_eq!(fresh_own.kept_tojson_texts(), vec![0]);
+                let own_fresh = state
+                    .apply_messages(
+                        Cow::Owned(messages.clone()),
+                        prep_params(&fresh_own, &kw),
+                        wide,
+                    )
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    fresh_own.kept_tojson_texts(),
+                    expected_kept,
+                    "over={over_cap} width={width} wide={wide:?} own_fresh"
+                );
+                assert_eq!(
+                    own_raw, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_raw"
+                );
+                assert_eq!(
+                    own_reused, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_reused"
+                );
+                assert_eq!(
+                    own_fresh, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_fresh"
+                );
+            }
+        }
+
+        if over_cap {
+            assert_eq!(reused.kept_tojson_texts(), vec![KEPT_TOJSON_TEXTS_PER_TOOL]);
+        } else {
+            assert_eq!(reused.kept_tojson_texts(), vec![1]);
+        }
+    }
 }

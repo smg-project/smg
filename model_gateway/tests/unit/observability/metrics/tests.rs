@@ -540,6 +540,45 @@ fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
     );
 }
 
+/// A selection label at a second address keeps a kept handle of its own in each
+/// address-keyed map, and both handles count into the one series. Run it with
+/// `cargo test -p smg --lib a_selection_label_at_two_addresses`.
+#[test]
+fn a_selection_label_at_two_addresses_counts_into_one_series() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let copy: &'static str = String::from("cache_aware").leak();
+    let kept = metrics::with_local_recorder(&recorder, || {
+        handles::force_on_this_thread(Some(true));
+        for selection in ["cache_aware", copy] {
+            Metrics::record_worker_cache_aware_policy_branch(selection, "spill");
+            Metrics::record_cache_aware_match_ratio(selection, 0.5);
+            Metrics::record_selection_decision(PickClass {
+                selection,
+                outcome: "miss",
+            });
+        }
+        [
+            handles::CACHE_AWARE_BRANCHES.with_borrow(HashMap::len),
+            handles::CACHE_AWARE_MATCH_RATIO.with_borrow(HashMap::len),
+            handles::SELECTION_DECISIONS.with_borrow(HashMap::len),
+        ]
+    });
+    handles::reset();
+    assert_eq!(kept, [2, 2, 2], "a kept handle for each address");
+    let rendered = handle.render();
+    for series in [
+        "smg_cache_aware_policy_branch_total{selection=\"cache_aware\",branch=\"spill\"} 2",
+        "smg_cache_aware_match_ratio_count{selection=\"cache_aware\"} 2",
+        "smg_selection_decisions_total{selection=\"cache_aware\",outcome=\"miss\"} 2",
+    ] {
+        assert!(
+            rendered.lines().any(|l| l == series),
+            "{series} missing; rendered:\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn first_token_and_per_output_token_families_render_on_their_own_edges() {
     let mut builder = PrometheusBuilder::new();
@@ -1517,6 +1556,9 @@ fn test_record_pd_rendezvous_failure_by_side_and_phase() {
     );
 }
 
+#[path = "response_codes.rs"]
+mod response_codes;
+
 #[test]
 fn kept_handles_update_the_recorders_series() {
     let rendered = render_with_recorder(|| {
@@ -1525,10 +1567,6 @@ fn kept_handles_update_the_recorders_series() {
             Metrics::record_http_request("POST", "/v1/chat/completions");
         }
         Metrics::record_http_request("GET", "/v1/models");
-        for _ in 0..2 {
-            Metrics::record_http_response("/v1/chat/completions", 200, "");
-        }
-        Metrics::record_http_response("/v1/chat/completions", 429, "rate_limited");
         Metrics::record_http_duration("POST", "/v1/chat/completions", Duration::from_millis(5));
         Metrics::record_http_rate_limit("allowed");
         Metrics::record_http_rate_limit("allowed");
@@ -1539,8 +1577,6 @@ fn kept_handles_update_the_recorders_series() {
     for expected in [
         "smg_http_requests_total{method=\"POST\",path=\"/v1/chat/completions\"} 3",
         "smg_http_requests_total{method=\"GET\",path=\"/v1/models\"} 1",
-        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\",error_code=\"\"} 2",
-        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"429\",error_code=\"rate_limited\"} 1",
         "smg_http_rate_limit_total{result=\"allowed\"} 2",
         "smg_http_connections_active 7",
         "smg_http_connections_rejected_total 1",
@@ -1668,6 +1704,73 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
         "model=\"m2\",endpoint=\"generate\",token_type=\"cached\"",
     ] {
         assert!(!kept.contains(absent), "unexpected {absent} in:\n{kept}");
+    }
+}
+
+/// Two addresses keep separate handles for the same series.
+#[test]
+fn a_static_label_at_two_addresses_counts_into_one_series() {
+    let copy = |label: &str| -> &'static str { String::from(label).leak() };
+    // An overlong model's handle is not kept, but its labels leave an empty bucket: count
+    // handles, not buckets.
+    let overlong: &str = &"m".repeat(257);
+    let streams = [("chat", "m"), (copy("chat"), "m"), ("generate", overlong)];
+    let labels = [
+        ("round_robin", "allowed", "pure_forward"),
+        (copy("round_robin"), copy("allowed"), copy("pure_forward")),
+    ];
+    let (mut kept, mut rounds) = ([0; 4], 0);
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        // A spec another test applies mid-round may drop the selection handles: count again.
+        loop {
+            let specs = handles::SPECS_APPLIED.load(Ordering::Relaxed);
+            rounds += 1;
+            for (endpoint, model_id) in streams {
+                Metrics::record_streaming_metrics(StreamingMetricsParams {
+                    router_type: "grpc",
+                    backend_type: "regular",
+                    model_id,
+                    endpoint,
+                    ttft: None,
+                    dispatch_wait: None,
+                    dispatch_wait_after_body: None,
+                    generation_duration: Duration::from_millis(1),
+                    input_tokens: None,
+                    cached_tokens: None,
+                    output_tokens: 1,
+                    selection: None,
+                });
+            }
+            for (policy, result, reason) in labels {
+                Metrics::record_worker_selection("regular", "http", "m", policy);
+                Metrics::record_http_rate_limit(result);
+                Metrics::record_request_body_path("streamed", reason);
+            }
+            kept = [
+                handles::STREAMS.with_borrow(|maps| maps.values().map(HashMap::len).sum()),
+                selection_handles(),
+                handles::HTTP_RATE_LIMITS.with_borrow(HashMap::len),
+                handles::REQUEST_BODY_PATHS.with_borrow(HashMap::len),
+            ];
+            if handles::SPECS_APPLIED.load(Ordering::Relaxed) == specs {
+                break;
+            }
+        }
+        handles::reset();
+    });
+    assert_eq!(kept, [2, 2, 2, 2], "a kept handle for each address");
+    let count = 2 * rounds;
+    for series in [
+        format!("smg_router_generation_duration_seconds_count{{router_type=\"grpc\",backend_type=\"regular\",model=\"m\",endpoint=\"chat\"}} {count}"),
+        format!("smg_worker_selection_total{{worker_type=\"regular\",connection_mode=\"http\",model=\"m\",policy=\"round_robin\"}} {count}"),
+        format!("smg_http_rate_limit_total{{result=\"allowed\"}} {count}"),
+        format!("smg_router_request_body_path_total{{path=\"streamed\",reason=\"pure_forward\"}} {count}"),
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == series),
+            "{series} missing; rendered:\n{rendered}"
+        );
     }
 }
 
@@ -2378,4 +2481,30 @@ fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() 
         }),
         "metrics past the cache cap must still be recorded"
     );
+}
+
+#[test]
+fn init_startup_series_registers_embeddings_and_classify_retry_series() {
+    let rendered = render_with_recorder(init_startup_series);
+    for worker_type in ["regular", "prefill", "decode"] {
+        let worker_label = format!("worker_type=\"{worker_type}\"");
+        for endpoint in ["embeddings", "classify"] {
+            let endpoint_label = format!("endpoint=\"{endpoint}\"");
+            for family in [
+                "smg_worker_retries_total",
+                "smg_worker_retries_exhausted_total",
+            ] {
+                let prefix = format!("{family}{{");
+                assert!(
+                    rendered.lines().any(|line| {
+                        line.starts_with(&prefix)
+                            && line.contains(&worker_label)
+                            && line.contains(&endpoint_label)
+                            && line.ends_with(" 0")
+                    }),
+                    "missing {family} for {worker_label} {endpoint_label}:\n{rendered}"
+                );
+            }
+        }
+    }
 }

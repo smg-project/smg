@@ -26,6 +26,17 @@ fn create_test_tool(name: &str) -> McpTool {
         Arc::new(serde_json::Map::new()),
     )
 }
+
+fn streamable(name: &str, url: &str) -> McpServerConfig {
+    McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.to_string(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server(name, url)
+    }
+}
 #[test]
 fn tools_are_listed_in_the_servers_listing_order() {
     let orchestrator = McpOrchestrator::new_test();
@@ -412,15 +423,7 @@ async fn request_context_add_dynamic_server_registers_tools_and_client() {
         TenantContext::new("tenant-1"),
         ApprovalMode::PolicyOnly,
     );
-    let config = McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: server.url.clone(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server("dyn-late", &server.url)
-    };
-    ctx.add_dynamic_server(&config)
+    ctx.add_dynamic_server(&streamable("dyn-late", &server.url))
         .await
         .expect("adding dynamic server succeeds");
 
@@ -1447,6 +1450,32 @@ fn read_only_tool(server: &str) -> ToolEntry {
     ToolEntry::from_server_tool(server, tool)
 }
 
+fn read_http_request(socket: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    use std::io::Read;
+
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buf[..n]);
+        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if request.len() >= end + 4 + length {
+            return Some((head, request.split_off(end + 4)));
+        }
+    }
+}
+
 struct LateServer {
     url: String,
     handshakes: Arc<AtomicUsize>,
@@ -1494,26 +1523,8 @@ impl LateServer {
             thread,
         };
 
-        let mut request = Vec::new();
-        let mut buf = [0u8; 4096];
-        let (head, body) = loop {
-            let n = socket.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                return;
-            }
-            request.extend_from_slice(&buf[..n]);
-            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|length| length.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if request.len() >= end + 4 + length {
-                break (head, request.split_off(end + 4));
-            }
+        let Some((head, body)) = read_http_request(&mut socket) else {
+            return;
         };
         if !head.starts_with("post ") {
             let _ = socket.write_all(
@@ -1524,6 +1535,7 @@ impl LateServer {
         let request: Value = serde_json::from_slice(&body).unwrap_or_default();
         let method = request["method"].as_str().unwrap_or_default();
         if method == "initialize" && handshakes.fetch_add(1, Ordering::AcqRel) < unanswered {
+            let mut buf = [0u8; 4096];
             let _ = socket.read(&mut buf);
             return;
         }
@@ -2436,7 +2448,7 @@ async fn list_paging(
     let (server_io, client_io) = tokio::io::duplex(4096);
     let (server, client) = tokio::join!(server.serve(server_io), ().serve(client_io));
     let (_server, client) = (server.unwrap(), client.unwrap());
-    let listing = tools_of(&client, "paging", ToolCategory::Dynamic);
+    let listing = tools_of(&client, "paging", "paging", ToolCategory::Dynamic);
     let listed = timeout(Duration::from_secs(20), listing)
         .await
         .expect("the listing ends");
@@ -2637,10 +2649,61 @@ async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
     assert!(refreshed.is_ok(), "the refresh behind never ran");
 }
 
-#[derive(Clone, Default)]
-struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+struct CapturedEvent {
+    level: tracing::Level,
+    target: &'static str,
+    message: String,
+}
 
-impl tracing::Subscriber for Warnings {
+#[derive(Clone, Default)]
+struct LogCapture(Arc<parking_lot::Mutex<Vec<CapturedEvent>>>);
+
+struct LogCaptureGuard {
+    _default: tracing::subscriber::DefaultGuard,
+    // A second live dispatcher prevents tracing's single-dispatcher callsite cache from disabling
+    // events when parallel unsubscribed tests reach the same callsite first.
+    _second: tracing::Dispatch,
+}
+
+impl LogCapture {
+    fn install(&self) -> LogCaptureGuard {
+        use tracing::subscriber::NoSubscriber;
+
+        let second = tracing::Dispatch::new(NoSubscriber::default());
+        let default = tracing::subscriber::set_default(self.clone());
+        LogCaptureGuard {
+            _default: default,
+            _second: second,
+        }
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .map(|event| event.message.clone())
+            .collect()
+    }
+
+    fn smg_mcp_events(&self) -> Vec<(tracing::Level, String)> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|event| {
+                matches!(event.level, tracing::Level::INFO | tracing::Level::WARN)
+                    && event.target.starts_with("smg_mcp")
+            })
+            .map(|event| (event.level, event.message.clone()))
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
     }
@@ -2664,11 +2727,13 @@ impl tracing::Subscriber for Warnings {
             }
         }
 
-        if *event.metadata().level() == tracing::Level::WARN {
-            let mut message = String::new();
-            event.record(&mut Message(&mut message));
-            self.0.lock().push(message);
-        }
+        let mut message = String::new();
+        event.record(&mut Message(&mut message));
+        self.0.lock().push(CapturedEvent {
+            level: *event.metadata().level(),
+            target: event.metadata().target(),
+            message,
+        });
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -2678,8 +2743,8 @@ impl tracing::Subscriber for Warnings {
 
 #[tokio::test]
 async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
-    let warnings = Warnings::default();
-    let _default = tracing::subscriber::set_default(warnings.clone());
+    let logs = LogCapture::default();
+    let _guard = logs.install();
 
     let listed = listed_within(
         Duration::from_millis(1),
@@ -2691,7 +2756,769 @@ async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
 
     assert!(listed.is_none());
     assert_eq!(
-        *warnings.0.lock(),
+        logs.warnings(),
         ["Listing prompts from 'slow' did not end in time"]
     );
+}
+
+#[derive(Clone, Copy)]
+enum ListToolsOutcome {
+    Empty,
+    Error(&'static str),
+    Stall,
+    StallOnce,
+    DropConnection,
+    HttpStatus(u16),
+}
+
+struct DynamicListServer {
+    url: String,
+    deletes: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    addr: std::net::SocketAddr,
+}
+
+impl DynamicListServer {
+    fn start(outcome: ListToolsOutcome) -> Self {
+        use std::{net::TcpListener, thread};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (counted, calls, stopped) = (
+            Arc::clone(&deletes),
+            Arc::clone(&list_calls),
+            Arc::clone(&stop),
+        );
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { break };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let counted = Arc::clone(&counted);
+                let calls = Arc::clone(&calls);
+                let stopped = Arc::clone(&stopped);
+                thread::spawn(move || Self::answer(socket, &counted, &calls, &stopped, outcome));
+            }
+        });
+        Self {
+            url: format!("http://{addr}/mcp"),
+            deletes,
+            stop,
+            addr,
+        }
+    }
+
+    fn hold_until_closed(socket: &mut std::net::TcpStream, stop: &AtomicBool) {
+        use std::io::{ErrorKind, Read};
+
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut buf = [0u8; 64];
+        while !stop.load(Ordering::Acquire) {
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn answer(
+        mut socket: std::net::TcpStream,
+        deletes: &AtomicUsize,
+        list_calls: &AtomicUsize,
+        stop: &AtomicBool,
+        outcome: ListToolsOutcome,
+    ) {
+        use std::io::Write;
+
+        let Some((head, body)) = read_http_request(&mut socket) else {
+            return;
+        };
+        if head.starts_with("delete ") {
+            deletes.fetch_add(1, Ordering::AcqRel);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if !head.starts_with("post ") {
+            let _ = socket.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if request.get("id").is_none() {
+            let _ = socket.write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let method = request["method"].as_str().unwrap_or_default();
+        let (extra_header, payload) = match method {
+            "initialize" => (
+                "Mcp-Session-Id: dyn-session\r\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "dyn-list", "version": "0" },
+                    },
+                }),
+            ),
+            "tools/list" => match outcome {
+                ListToolsOutcome::Empty => (
+                    "",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": { "tools": [] },
+                    }),
+                ),
+                ListToolsOutcome::Error(message) => (
+                    "",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": -32603, "message": message },
+                    }),
+                ),
+                ListToolsOutcome::Stall => {
+                    Self::hold_until_closed(&mut socket, stop);
+                    return;
+                }
+                ListToolsOutcome::StallOnce => {
+                    if list_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        Self::hold_until_closed(&mut socket, stop);
+                        return;
+                    }
+                    (
+                        "",
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": {
+                                "tools": [{
+                                    "name": "lookup",
+                                    "description": "Dynamic lookup tool",
+                                    "inputSchema": { "type": "object" },
+                                }],
+                            },
+                        }),
+                    )
+                }
+                ListToolsOutcome::DropConnection => return,
+                ListToolsOutcome::HttpStatus(status) => {
+                    let answer = format!(
+                        "HTTP/1.1 {status} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(answer.as_bytes());
+                    return;
+                }
+            },
+            _ => (
+                "",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {},
+                }),
+            ),
+        };
+        let body = payload.to_string();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(answer.as_bytes());
+    }
+}
+
+impl Drop for DynamicListServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+    }
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_propagates_list_tools_error_and_does_not_register() {
+    let server = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-fail",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+
+    let err = ctx
+        .add_dynamic_server(&streamable("dyn-failing", &server.url))
+        .await
+        .expect_err("failed tools/list must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-failing") && message.contains("catalog unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(ctx.dynamic_server_keys().is_empty());
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(server.deletes.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_allows_empty_tool_list() {
+    let server = DynamicListServer::start(ListToolsOutcome::Empty);
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-empty",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+
+    ctx.add_dynamic_server(&streamable("dyn-empty", &server.url))
+        .await
+        .expect("empty tools/list must succeed");
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-empty".to_string()]);
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(server.deletes.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_replaces_stale_tools_when_reregistered_empty() {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let empty_server = DynamicListServer::start(ListToolsOutcome::Empty);
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-rereg-empty",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    ctx.add_dynamic_server(&streamable("dyn-other", &with_tools.url))
+        .await
+        .expect("other server registration succeeds");
+
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &empty_server.url))
+        .await
+        .expect("re-registration with empty tools succeeds");
+
+    let mut listed: Vec<(String, String)> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.server_key().to_string(),
+                entry.tool_name().to_string(),
+            )
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            ("dyn-other".to_string(), "lookup".to_string()),
+            ("static".to_string(), "base_tool".to_string()),
+        ]
+    );
+    let mut keys = ctx.dynamic_server_keys();
+    keys.sort();
+    assert_eq!(keys, vec!["dyn-other".to_string(), "dyn-rereg".to_string()]);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_preserves_existing_tools_and_client_when_reregistration_fails(
+) {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let failing = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
+    let orchestrator = McpOrchestrator::new_test();
+
+    let ctx = orchestrator.create_request_context(
+        "req-rereg-fail",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    let before_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-rereg").unwrap());
+
+    let err = ctx
+        .add_dynamic_server(&streamable("dyn-rereg", &failing.url))
+        .await
+        .expect_err("failed re-registration must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-rereg") && message.contains("catalog unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+    let after_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-rereg").unwrap());
+    assert!(Arc::ptr_eq(&before_client, &after_client));
+    let listed: Vec<(String, String)> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.server_key().to_string(),
+                entry.tool_name().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![("dyn-rereg".to_string(), "lookup".to_string())]
+    );
+    assert_eq!(failing.deletes.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_context_add_dynamic_server_holds_tools_lock_across_client_insert() {
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new_test();
+    let ctx = orchestrator.create_request_context(
+        "req-lock-order",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let config = streamable("dyn-lock", &server.url);
+
+    let handle = tokio::runtime::Handle::current();
+    let (writer_queued, held_across_client_lock, result) = std::thread::scope(|scope| {
+        let clients_guard = ctx.dynamic_clients.read();
+        let waiter = scope.spawn(|| handle.block_on(ctx.add_dynamic_server(&config)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut writer_queued = false;
+        while Instant::now() < deadline && !waiter.is_finished() {
+            if ctx.dynamic_clients.try_read().is_none() {
+                writer_queued = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let held_across_client_lock = writer_queued && ctx.dynamic_tools.try_read().is_none();
+        drop(clients_guard);
+        (
+            writer_queued,
+            held_across_client_lock,
+            waiter.join().unwrap(),
+        )
+    });
+    result.expect("adding dynamic server succeeds");
+    assert!(writer_queued, "timed out waiting for dynamic_clients write");
+    assert!(
+        held_across_client_lock,
+        "dynamic_tools lock was released before dynamic_clients was updated"
+    );
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-lock".to_string()]);
+}
+
+#[tokio::test]
+async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
+    let server = DynamicListServer::start(ListToolsOutcome::StallOnce);
+    let mut orchestrator = McpOrchestrator::new_test();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+
+    let first = timeout(
+        Duration::from_secs(5),
+        orchestrator.connect_dynamic_server(streamable("dyn-stalled", &server.url)),
+    )
+    .await
+    .expect("stalled tools/list must time out at listing bound")
+    .expect("stalled listing returns ConnectedServer with list_error");
+    assert_eq!(
+        first.list_error.as_deref(),
+        Some("the tool listing did not end in time")
+    );
+    assert!(!orchestrator.connection_pool.is_listed(&first.pool_key));
+    assert_eq!(
+        orchestrator
+            .pooled_tools(&first.pool_key)
+            .expect("pooled entry exists after timeout")
+            .len(),
+        0
+    );
+    assert!(orchestrator
+        .list_tools_for_servers(std::slice::from_ref(&first.server_key))
+        .is_empty());
+
+    orchestrator.reconnect_attempt_bound = Duration::from_secs(5);
+    let second = timeout(
+        Duration::from_secs(5),
+        orchestrator.connect_dynamic_server(streamable("dyn-stalled", &server.url)),
+    )
+    .await
+    .expect("subsequent connect retries listing")
+    .expect("second listing succeeds");
+    assert_eq!(second.list_error, None);
+    assert!(orchestrator.connection_pool.is_listed(&second.pool_key));
+    let pooled = orchestrator
+        .pooled_tools(&second.pool_key)
+        .expect("pooled entry exists after retry");
+    assert_eq!(pooled.len(), 1);
+    assert_eq!(pooled[0].tool_name(), "lookup");
+    assert_eq!(pooled[0].category, ToolCategory::Dynamic);
+    let listed = orchestrator.list_tools_for_servers(std::slice::from_ref(&second.server_key));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tool_name(), "lookup");
+    assert_eq!(listed[0].category, ToolCategory::Dynamic);
+}
+
+#[tokio::test]
+async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes() {
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+
+    let cases = [
+        (ListToolsOutcome::Stall, tracing::Level::WARN),
+        (ListToolsOutcome::Empty, tracing::Level::INFO),
+        (
+            ListToolsOutcome::Error("catalog unavailable"),
+            tracing::Level::WARN,
+        ),
+        (ListToolsOutcome::DropConnection, tracing::Level::WARN),
+        (ListToolsOutcome::HttpStatus(503), tracing::Level::WARN),
+    ];
+
+    for (outcome, expected_level) in cases {
+        let server = DynamicListServer::start(outcome);
+        let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+
+        for (name, expected_label) in [
+            ("dyn-secret", "dyn-secret"),
+            (secret_url.as_str(), "unnamed"),
+        ] {
+            let mut orchestrator = McpOrchestrator::new_test();
+            orchestrator.reconnect_attempt_bound = match outcome {
+                ListToolsOutcome::Stall => Duration::from_millis(100),
+                _ => Duration::from_secs(5),
+            };
+            logs.clear();
+
+            let connected = timeout(
+                Duration::from_secs(5),
+                orchestrator.connect_dynamic_server(streamable(name, &secret_url)),
+            )
+            .await
+            .expect("dynamic tools/list must complete within timeout")
+            .expect("connect_dynamic_server returns ConnectedServer");
+            assert_eq!(connected.server_key, secret_url);
+
+            let logged = logs.smg_mcp_events();
+            assert_eq!(logged.len(), 1, "unexpected logs: {logged:?}");
+            assert_eq!(logged[0].0, expected_level);
+            match outcome {
+                ListToolsOutcome::Stall => {
+                    assert_eq!(
+                        connected.list_error.as_deref(),
+                        Some("the tool listing did not end in time")
+                    );
+                    assert_eq!(
+                        logged[0].1,
+                        format!("Listing tools from '{expected_label}' did not end in time")
+                    );
+                }
+                ListToolsOutcome::Empty => {
+                    assert_eq!(connected.list_error, None);
+                    assert_eq!(
+                        logged[0].1,
+                        format!("Discovered 0 tools from '{expected_label}'")
+                    );
+                }
+                ListToolsOutcome::Error(message) => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    assert!(list_err.contains(message), "unexpected error: {list_err}");
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::DropConnection => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    assert!(!list_err.is_empty(), "dropped connection must fail listing");
+                    assert!(
+                        !list_err.contains("s3cr3t")
+                            && !list_err.contains("tok123")
+                            && !list_err.contains("api_key"),
+                        "list_error leaked URL secrets: {list_err}"
+                    );
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::HttpStatus(status) => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    let status_text = status.to_string();
+                    assert!(
+                        list_err.contains(&status_text),
+                        "list_error dropped HTTP status {status}: {list_err}"
+                    );
+                    assert!(
+                        !list_err.contains("s3cr3t")
+                            && !list_err.contains("tok123")
+                            && !list_err.contains("api_key"),
+                        "list_error leaked URL secrets: {list_err}"
+                    );
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )) && logged[0].1.contains(&status_text),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::StallOnce => panic!("unexpected outcome"),
+            }
+            assert!(
+                !logged[0].1.contains("s3cr3t")
+                    && !logged[0].1.contains("tok123")
+                    && !logged[0].1.contains("api_key"),
+                "log leaked URL secrets: {}",
+                logged[0].1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn listing_error_message_redacts_reqwest_status_url() {
+    use std::any::TypeId;
+
+    use rmcp::transport::DynamicTransportError;
+
+    let server = DynamicListServer::start(ListToolsOutcome::HttpStatus(503));
+    let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+    let err = build_http_client(None, None, &HashMap::new())
+        .expect("HTTP client builds")
+        .post(&secret_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        }))
+        .send()
+        .await
+        .expect("503 response arrives")
+        .error_for_status()
+        .expect_err("503 is an HTTP status error");
+    let raw = err.to_string();
+    assert!(
+        raw.contains("api_key=tok123"),
+        "expected reqwest Display to include query string: {raw}"
+    );
+    let service_err = ServiceError::TransportSend(DynamicTransportError::from_parts(
+        "streamable",
+        TypeId::of::<()>(),
+        Box::new(StreamableHttpError::Client(err)),
+    ));
+    let redacted = listing_error_message(&service_err);
+    assert_eq!(
+        redacted,
+        "Transport send error: HTTP status 503 Service Unavailable"
+    );
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_times_out_when_tool_listing_stalls() {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let stalled = DynamicListServer::start(ListToolsOutcome::Stall);
+    let mut orchestrator = McpOrchestrator::new_test();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(300);
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-timeout",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+
+    let err = timeout(
+        Duration::from_secs(5),
+        ctx.add_dynamic_server(&streamable("dyn-stalled", &stalled.url)),
+    )
+    .await
+    .expect("stalled tools/list must time out at listing bound")
+    .expect_err("stalled tools/list must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-stalled")
+                    && message.contains("the tool listing did not end in time")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(ctx.dynamic_server_keys().is_empty());
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(stalled.deletes.load(Ordering::Acquire), 1);
+
+    ctx.add_dynamic_server(&streamable("dyn-existing", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    let before_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-existing").unwrap());
+    let existing_tool = ctx
+        .list_tools()
+        .into_iter()
+        .find(|entry| entry.server_key() == "dyn-existing")
+        .expect("registered dynamic tool present");
+    assert_eq!(existing_tool.category, ToolCategory::Dynamic);
+
+    let rereg_err = timeout(
+        Duration::from_secs(5),
+        ctx.add_dynamic_server(&streamable("dyn-existing", &stalled.url)),
+    )
+    .await
+    .expect("stalled re-registration must time out at listing bound")
+    .expect_err("stalled re-registration must propagate an error");
+    assert!(
+        matches!(
+            &rereg_err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-existing")
+                    && message.contains("the tool listing did not end in time")
+        ),
+        "unexpected error: {rereg_err:?}"
+    );
+    let after_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-existing").unwrap());
+    assert!(Arc::ptr_eq(&before_client, &after_client));
+    assert!(ctx
+        .list_tools()
+        .iter()
+        .any(|entry| entry.server_key() == "dyn-existing" && entry.tool_name() == "lookup"));
+    assert_eq!(stalled.deletes.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn tools_within_times_out_at_bound_and_tags_category() {
+    use rmcp::{
+        model::{ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig},
+        service::RequestContext,
+        RoleServer, ServerHandler, ServiceExt,
+    };
+
+    struct Silent;
+    impl ServerHandler for Silent {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, rmcp::ErrorData> {
+            std::future::pending().await
+        }
+    }
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (silent_server, silent_client) = tokio::join!(Silent.serve(server_io), ().serve(client_io));
+    let (_silent_server, silent_client) = (silent_server.unwrap(), silent_client.unwrap());
+
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+    let bound = Duration::from_millis(20);
+    let err = timeout(
+        Duration::from_secs(5),
+        tools_within(
+            bound,
+            &silent_client,
+            "http://user:secret@slow.example/mcp?k=1",
+            "slow-dyn",
+            ToolCategory::Dynamic,
+        ),
+    )
+    .await
+    .expect("tools_within must end at its bound")
+    .expect_err("stalled tools/list must time out");
+    assert_eq!(err, "the tool listing did not end in time");
+    assert_eq!(
+        logs.warnings(),
+        ["Listing tools from 'slow-dyn' did not end in time"]
+    );
+
+    let pages = Arc::new(AtomicUsize::new(0));
+    let paging = Paging {
+        pages: Arc::clone(&pages),
+        last: Some(1),
+        description_len: 1,
+    };
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (fast_server, fast_client) = tokio::join!(paging.serve(server_io), ().serve(client_io));
+    let (_fast_server, fast_client) = (fast_server.unwrap(), fast_client.unwrap());
+    for category in [ToolCategory::Static, ToolCategory::Dynamic] {
+        pages.store(0, Ordering::SeqCst);
+        let entries = tools_within(
+            Duration::from_secs(5),
+            &fast_client,
+            "http://fast.example/mcp",
+            "fast",
+            category,
+        )
+        .await
+        .expect("fast tools/list succeeds");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].server_key(), "http://fast.example/mcp");
+        assert_eq!(entries[0].category, category);
+    }
 }

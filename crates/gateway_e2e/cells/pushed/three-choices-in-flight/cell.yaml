@@ -1,0 +1,43 @@
+shows: While a chat of three choices runs on a gRPC worker, the gateway holds one active load guard and counts one request in flight under a `candidate.in_flight` load limit.
+
+not_under:
+  - file: not-under-three-in-flight.yaml
+    why: Counted three in flight, as a guard for each choice would read, the load limit reads 0.75.
+
+workers:
+  # The realistic engine emits the first token on prefill and runs four
+  # three-second decode passes (`max_tokens: 5`), so the request stays in
+  # flight past the default ten-second wait while reporting three running choices.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: sampled
+      open: true
+      body: { model: mock-model, n: 3, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  # The worker's realistic engine runs all three choices at once, proving `n: 3` reached it.
+  - until:
+      report_read: { worker: a, running: 3 }
+  # The gateway holds one load guard while the three-choice request runs.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 1 }
+  # Wait until the load limit counts the worker before the script's end reads its use ratio.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+
+expect:
+  - received: { a: 1 }
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${a}" }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 1
+  - metric:
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: gate }
+      is: 0.25

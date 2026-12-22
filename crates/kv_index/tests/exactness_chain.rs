@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kv_index::{
-    ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, SequenceHash, ShardedChainIndex,
-    StoredBlock,
+    ApplyError, ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, SequenceHash,
+    ShardedChainIndex, StoredBlock,
 };
 use rustc_hash::FxHashMap;
 
@@ -1056,6 +1056,136 @@ fn matching_mid_run_store_under_stale_twin_descends_into_suffix() {
             reference.find_matches(&chain)
         );
     }
+}
+
+#[test]
+fn stale_twin_store_into_recycled_run_is_rejected_without_splitting_or_phantoms() {
+    for recycled_len in [2usize, 1usize] {
+        let production = ChainIndex::with_max_workers(8);
+        let mut reference = ReferenceIndexer::new();
+        let w0 = production.intern_worker("w0").unwrap();
+        let w1 = production.intern_worker("w1").unwrap();
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+        let a_chain = [content(51, 0)];
+        let a_blocks = blocks_of(&a_chain);
+        let a_twins = twins_for(&a_blocks);
+        production
+            .apply_stored(w0, &a_blocks, None, &mut m0)
+            .unwrap();
+        production
+            .apply_stored(w0, &a_twins, None, &mut m0)
+            .unwrap();
+        let stale_ref = m0.get(a_twins[0].seq_hash).expect("stale twin mapped");
+        production.apply_removed(w0, &[a_blocks[0].seq_hash], &mut m0);
+        assert_eq!(production.stats().runs_live, 0);
+        assert_eq!(production.stats().runs_free, 1);
+
+        let b_chain: Vec<ContentHash> = (0..recycled_len).map(|p| content(52, p)).collect();
+        let b_blocks = blocks_of(&b_chain);
+        production
+            .apply_stored(w1, &b_blocks, None, &mut m1)
+            .unwrap();
+        reference.apply_stored(w1, &b_blocks, None).unwrap();
+        assert_eq!(production.stats().runs_free, 0);
+        assert_eq!(m1.get(b_blocks[0].seq_hash), Some(stale_ref));
+
+        let x_block = blocks_of(&[content(53, 0)])[0];
+        let err = production.apply_stored(w0, &[x_block], Some(a_twins[0].seq_hash), &mut m0);
+        assert!(
+            matches!(err, Err(ApplyError::ParentBlockNotFound)),
+            "recycled_len={recycled_len}: expected ParentBlockNotFound, got {err:?}"
+        );
+        assert!(!production.is_held(&m0, a_twins[0].seq_hash));
+        assert_eq!(production.stats().splits_by_mid_run_store, 0);
+        assert_eq!(production.stats().runs_live, 1);
+
+        production
+            .apply_stored(w0, &b_blocks[..1], None, &mut m0)
+            .unwrap();
+        reference.apply_stored(w0, &b_blocks[..1], None).unwrap();
+
+        let probe = [b_chain[0], x_block.content_hash];
+        let scores = sorted_scores(&production, &probe);
+        assert_eq!(scores.get(&w0), Some(&1));
+        assert_eq!(scores, reference.find_matches(&probe));
+        assert_eq!(
+            sorted_scores(&production, &b_chain),
+            reference.find_matches(&b_chain)
+        );
+        assert_eq!(production.debug_blocks(), reference.blocks());
+    }
+}
+
+#[test]
+fn stale_twin_removal_after_same_worker_reuses_run_keeps_live_blocks() {
+    let production = ChainIndex::with_max_workers(8);
+    let mut reference = ReferenceIndexer::new();
+    let w0 = production.intern_worker("w0").unwrap();
+    let mut m0 = ChainBlockMap::default();
+
+    let a_blocks = blocks_of(&[content(61, 0)]);
+    let a_twins = twins_for(&a_blocks);
+    production
+        .apply_stored(w0, &a_blocks, None, &mut m0)
+        .unwrap();
+    production
+        .apply_stored(w0, &a_twins, None, &mut m0)
+        .unwrap();
+    let stale_ref = m0.get(a_twins[0].seq_hash).expect("stale twin mapped");
+    production.apply_removed(w0, &[a_blocks[0].seq_hash], &mut m0);
+    assert_eq!(production.stats().runs_free, 1);
+
+    let b_chain = [content(62, 0)];
+    let b_blocks = blocks_of(&b_chain);
+    production
+        .apply_stored(w0, &b_blocks, None, &mut m0)
+        .unwrap();
+    reference.apply_stored(w0, &b_blocks, None).unwrap();
+    assert_eq!(production.stats().runs_free, 0);
+    assert_eq!(m0.get(b_blocks[0].seq_hash), Some(stale_ref));
+
+    production.apply_removed(w0, &[a_twins[0].seq_hash], &mut m0);
+    assert!(!production.is_held(&m0, a_twins[0].seq_hash));
+    assert!(production.is_held(&m0, b_blocks[0].seq_hash));
+    assert_eq!(production.worker_block_count(w0), 1);
+    assert_eq!(
+        sorted_scores(&production, &b_chain),
+        reference.find_matches(&b_chain)
+    );
+    assert_eq!(production.debug_blocks(), reference.blocks());
+
+    let production2 = ChainIndex::with_max_workers(8);
+    let mut reference2 = ReferenceIndexer::new();
+    let w = production2.intern_worker("w0").unwrap();
+    let mut m = ChainBlockMap::default();
+    let c_blocks = blocks_of(&[content(63, 0)]);
+    let c_twins = twins_for(&c_blocks);
+    production2
+        .apply_stored(w, &c_blocks, None, &mut m)
+        .unwrap();
+    production2.apply_stored(w, &c_twins, None, &mut m).unwrap();
+    let stale_ref2 = m.get(c_twins[0].seq_hash).expect("stale twin mapped");
+    production2.apply_removed(w, &[c_blocks[0].seq_hash], &mut m);
+    let d_chain = [content(64, 0), content(64, 1)];
+    let d_blocks = blocks_of(&d_chain);
+    production2
+        .apply_stored(w, &d_blocks, None, &mut m)
+        .unwrap();
+    reference2.apply_stored(w, &d_blocks, None).unwrap();
+    assert_eq!(m.get(d_blocks[0].seq_hash), Some(stale_ref2));
+
+    production2.apply_removed(w, &[c_twins[0].seq_hash, d_blocks[1].seq_hash], &mut m);
+    reference2.apply_removed(w, &[d_blocks[1].seq_hash]);
+    assert!(!production2.is_held(&m, c_twins[0].seq_hash));
+    assert!(!production2.is_held(&m, d_blocks[1].seq_hash));
+    assert!(production2.is_held(&m, d_blocks[0].seq_hash));
+    assert_eq!(production2.worker_block_count(w), 1);
+    assert_eq!(
+        sorted_scores(&production2, &d_chain),
+        reference2.find_matches(&d_chain)
+    );
+    assert_eq!(production2.debug_blocks(), reference2.blocks());
 }
 
 #[test]

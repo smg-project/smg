@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::LoadSnapshot,
-    runtime::{published_word, PoolRoutingSummary, WorkerRuntime},
+    runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -41,7 +41,7 @@ pub(crate) use self::{
 };
 use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
-use super::decision::{PairSide, Targets};
+use super::decision::PairSide;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -178,27 +178,40 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
-    pub(crate) fn decode_kv(&self, engine: &Engine, rows: usize) -> Option<DecodeKv<'a>> {
+    pub(crate) fn decode_kv(
+        &self,
+        engine: &Engine,
+        decode_records: &PoolRecords,
+        model: &str,
+    ) -> Option<DecodeKv<'a>> {
         if !engine.needs_for_phase(Phase::Decode).loads {
             return None;
         }
-        reserve_decode_waits(rows);
+        reserve_decode_waits(decode_records.ids.len());
         let loads = self.loads?;
         let pages = loads.decode_pages();
-        (!pages.is_empty()).then(|| DecodeKv {
+        if pages.is_empty() {
+            return None;
+        }
+        let members = decode_records.decode_members;
+        let (mean_active_tokens, pool_rows) = if members.count() > 0 {
+            let (mean, matches) = loads.decode_active_kv_mean_for_pool(model, members);
+            (mean, if matches { members.count() } else { 0 })
+        } else {
+            (0, 0)
+        };
+        Some(DecodeKv {
             pages,
             covered: loads.all_decodes_measured(),
+            mean_active_tokens,
+            pool_rows,
         })
     }
 
     #[must_use]
-    pub(crate) fn judged_by(
-        mut self,
-        role: Role,
-        verdicts: Option<&'a impl WorkerVerdict>,
-    ) -> Self {
+    pub(crate) fn judged_by(mut self, role: Role, verdicts: Option<&'a dyn WorkerVerdict>) -> Self {
         self.role = role;
-        self.verdicts = verdicts.map(|v| v as &dyn WorkerVerdict);
+        self.verdicts = verdicts;
         self
     }
 
@@ -261,32 +274,21 @@ impl<'a> Live<'a> {
         self.verdicts.is_none() && stands()
     }
 
-    /// The word is read here, before any list asks its workers under it and before any record is
-    /// written. `stand` must say every list of the decision stands under it and no veto is stated
-    /// beside the rows: rows at rest are written ready.
+    /// Read after any host admission answers are stamped and before live worker state is written
+    /// ([`PoolRecords::finish_kept`] or [`PoolRecords::write`]), so a state published during
+    /// admission is read by this decision. `stand` must say every list of the decision stands
+    /// and no veto is stated beside the rows: rows at rest are written ready.
     #[must_use]
-    pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
+    #[inline(always)]
+    pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce() -> bool) -> Self {
         Self {
-            rest: stands && self.can_rest(|| stand(published_word())),
+            rest: stands && self.can_rest(stand),
             ..self
         }
     }
 
     pub(crate) const fn rests(&self) -> bool {
         self.rest
-    }
-
-    #[must_use]
-    pub(crate) fn stands_still(&self, word: u64) -> bool {
-        !self.rest || published_word() == word
-    }
-
-    #[must_use]
-    pub(crate) fn read_whole(self) -> Self {
-        Self {
-            rest: false,
-            ..self
-        }
     }
 
     #[must_use]
@@ -485,9 +487,9 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch ([`LoadSnapshot::report_or_kept_for_worker`]). A decode worker's row
-/// takes it from [`LoadSnapshot::decode_report`], with the row's decode
-/// position. The decision sets its age ([`Live::age`]).
+/// fetch, with its publication number ([`LoadSnapshot::scored_for`]). A
+/// decode worker's row takes its decode position too. The decision sets its
+/// age ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &Arc<dyn Worker>,
@@ -495,20 +497,16 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let (report, sampled_at) = if row.role == Role::Decode {
-        let Some((report, at, slot)) = loads.decode_report(worker.as_ref()) else {
-            return false;
-        };
-        row.decode_slot = slot;
-        (report, at)
-    } else if let Some(report) = loads.report_or_kept_for_worker(worker) {
-        report
-    } else {
+    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
         return false;
     };
-    let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    if row.role == Role::Decode {
+        row.decode_slot = slot;
+    }
+    let (load, sampled_at_micros) = stated_report(sample.load, sample.sampled_at, row.role, clock);
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
+    row.load_publication = sample.publication;
     true
 }
 
@@ -520,7 +518,7 @@ pub(crate) fn stated_rank(spec: &WorkerSpec) -> u16 {
     u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX)
 }
 
-pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
+pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
     match (spec.dp_rank, spec.dp_size) {
         (None, Some(width)) => width.max(1),
         _ => 1,
@@ -603,7 +601,43 @@ impl Reported {
 struct Cut {
     mask: u64,
     places: Box<[u32]>,
+    #[cfg(feature = "in-process")]
+    bits: Box<[u64]>,
     key: u64,
+}
+
+#[cold]
+#[inline(never)]
+fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
+    masks
+        .into_iter()
+        .map(|mask| {
+            let carries = |row: &&Candidate| row.labels & mask == mask;
+            let places: Box<[u32]> = fixed
+                .iter()
+                .filter(carries)
+                .map(|row| row.position)
+                .collect();
+            #[cfg(feature = "in-process")]
+            let bits = {
+                let mut words = vec![0u64; fixed.len().div_ceil(64)];
+                for &r in &places {
+                    if let Some(w) = words.get_mut(r as usize / 64) {
+                        *w |= 1 << (r as usize % 64);
+                    }
+                }
+                words.into()
+            };
+            let key = RoundRobin::set_key(fixed, &places);
+            Cut {
+                mask,
+                places,
+                #[cfg(feature = "in-process")]
+                bits,
+                key,
+            }
+        })
+        .collect()
 }
 
 type Held = Guard<Option<Arc<Reported>>>;
@@ -629,11 +663,8 @@ pub struct PoolRecords {
     converting: Mutex<LookUps>,
     conversions: AtomicU64,
     serial: NonZeroU64,
-    /// The word shifted left by one, with whether every worker said available in the low bit. Zero
-    /// before the first question, because the word starts at one.
-    standing: AtomicU64,
-    asking: Mutex<()>,
     summary: Option<Arc<PoolRoutingSummary>>,
+    decode_members: DecodeMembers,
     /// The word shifted left by eight, with the remaining skips in the low eight bits. Zero from
     /// the build, because the word starts at one.
     #[cfg(feature = "in-process")]
@@ -717,14 +748,12 @@ impl PoolRecords {
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
-        let carrying = spec.engine().label_masks().into_iter().map(|mask| {
-            let carries = |row: &&Candidate| row.labels & mask == mask;
-            let rows = fixed.iter().filter(carries).map(|row| row.position);
-            let places: Box<[u32]> = rows.collect();
-            let key = RoundRobin::set_key(&fixed, &places);
-            Cut { mask, places, key }
-        });
-        let carrying = carrying.collect();
+        let masks = spec.engine().label_masks();
+        let carrying = if masks.is_empty() {
+            Box::default()
+        } else {
+            cuts_of(&fixed, masks)
+        };
         let number = clock.next_pool();
         let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
             .iter()
@@ -771,9 +800,8 @@ impl PoolRecords {
             converting: Mutex::new(LookUps::default()),
             conversions: AtomicU64::new(0),
             serial: serial(),
-            standing: AtomicU64::new(0),
-            asking: Mutex::new(()),
             summary: None,
+            decode_members: DecodeMembers::default(),
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
@@ -781,73 +809,51 @@ impl PoolRecords {
     }
 
     pub(crate) fn set_summary(&mut self, summary: &Arc<PoolRoutingSummary>) {
+        debug_assert_eq!(summary.len(), self.fixed.len());
+        self.decode_members = summary.decode_members();
         if !self.states.is_empty() {
             self.summary = Some(Arc::clone(summary));
         }
     }
 
-    /// The process's word is read here, before the question and every row, so a state published
-    /// after it is read by the next write.
+    pub(crate) fn set_decode_members(&mut self, members: DecodeMembers) {
+        self.decode_members = members;
+    }
+
     #[inline]
-    fn counted(&self, workers: &[Arc<dyn Worker>]) -> Option<&[Arc<WorkerRuntime>]> {
-        if self.states.is_empty() {
-            return None;
-        }
-        self.stands(workers, published_word())
+    fn counted(&self) -> Option<&[Arc<WorkerRuntime>]> {
+        self.summary
+            .as_ref()?
+            .all_available()
             .then_some(&*self.states)
     }
 
-    /// The claim is never waited for: a decision that finds it taken is answered no and reads its
-    /// workers' objects.
     #[inline]
-    pub(crate) fn stands(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
-        let standing = self.standing.load(Ordering::Acquire);
-        if standing >> 1 == word {
-            return standing & 1 == 1;
+    pub(crate) fn stands(&self) -> bool {
+        match &self.summary {
+            Some(summary) => summary.all_available(),
+            None => self.fixed.is_empty(),
         }
-        self.ask(workers, word)
     }
 
+    #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn stood(&self, word: u64) -> bool {
-        let standing = self.standing.load(Ordering::Acquire);
-        if standing >> 1 == word {
-            return standing & 1 == 1;
+    pub(crate) fn both_stand(&self, other: &Self) -> bool {
+        match (&self.summary, &other.summary) {
+            (Some(a), Some(b)) => PoolRoutingSummary::all_available_in([a, b]),
+            _ => self.stands() && other.stands(),
         }
-        self.summary
-            .as_deref()
-            .is_some_and(|summary| self.summed(summary, word))
     }
 
-    /// The word was read before the workers are asked, so an answer left under it is never newer
-    /// than it says.
-    #[cold]
-    #[inline(never)]
-    fn ask(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
-        if let Some(summary) = &self.summary {
-            return self.summed(summary, word);
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn all_three_stand(&self, second: &Self, third: &Self) -> bool {
+        match (&self.summary, &second.summary, &third.summary) {
+            (Some(a), Some(b), Some(c)) => PoolRoutingSummary::all_available_in([a, b, c]),
+            (Some(_), None, Some(_)) => second.stands() && self.both_stand(third),
+            (None, Some(_), Some(_)) => self.stands() && second.both_stand(third),
+            _ => self.both_stand(second) && third.stands(),
         }
-        let Some(_claim) = self.asking.try_lock() else {
-            return false;
-        };
-        let available = workers.iter().all(|worker| worker.published_available());
-        self.standing
-            .store(word << 1 | u64::from(available), Ordering::Release);
-        available
-    }
-
-    /// A summary in flight answers no and leaves nothing: it can settle with no move of the word
-    /// behind it.
-    #[cold]
-    #[inline(never)]
-    fn summed(&self, summary: &PoolRoutingSummary, word: u64) -> bool {
-        let Some(states) = summary.try_snapshot() else {
-            return false;
-        };
-        let available = states.all_available();
-        self.standing
-            .store(word << 1 | u64::from(available), Ordering::Release);
-        available
     }
 
     #[cfg(feature = "in-process")]
@@ -1091,6 +1097,19 @@ impl PoolRecords {
         cut.map_or(&[], |cut| &cut.places)
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn bits_of(&self, places: &[u32]) -> Option<&[u64]> {
+        if places.is_empty() {
+            return Some(&[]);
+        }
+        self.carrying
+            .iter()
+            .find(|cut| {
+                ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
+            })
+            .map(|cut| &*cut.bits)
+    }
+
     pub(crate) fn cut_at(&self, at: u8) -> Option<(&[u32], u64)> {
         let cut = self.carrying.get(usize::from(at))?;
         Some((&cut.places, cut.key))
@@ -1114,7 +1133,7 @@ impl PoolRecords {
         self.converting.lock()
     }
 
-    fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
+    pub(crate) fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
         PoolFacts {
             pool_size: self.fixed.len() as u32,
             membership_epoch: live.clock.membership_epoch(),
@@ -1161,30 +1180,133 @@ impl PoolRecords {
         }
     }
 
-    /// Rows that stand keep the last decision's pair class and admission bits, so the caller
-    /// stamps every row after this call.
+    /// Prepares `kept` with fixed or reported rows before admission stamps pair fields.
     #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn write_kept<'a, 'f>(
-        &'f self,
-        workers: &[Arc<dyn Worker>],
-        live: &Live<'f>,
+    #[inline(always)]
+    pub(crate) fn prepare_kept(
+        &self,
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
+        (kept, keyed, keep): (&mut KeptRows, bool, bool),
+    ) -> KeptPrep {
+        if live.loads.is_none() && keep && kept.rows.len() == workers.len() {
+            let s = kept.stands;
+            if (s.source, s.keyed, s.sessions) == (Some(self.serial), keyed, live.row.sessions()) {
+                return KeptPrep::Standing(self.fixed.is_empty());
+            }
+        }
+        self.prepare_kept_slow((workers, live), (kept, keyed, keep))
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn prepare_kept_slow(
+        &self,
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
+        (kept, keyed, keep): (&mut KeptRows, bool, bool),
+    ) -> KeptPrep {
+        debug_assert_eq!(workers.len(), self.fixed.len());
+        let (held, converted);
+        let (source, serial, reported) = match live.loads {
+            Some(loads) => {
+                held = self.reported.load();
+                let r = if let Some(r) = held.as_deref().filter(|r| r.is_of(loads)) {
+                    r
+                } else {
+                    converted = self.convert(workers, loads, live, &held, self.fixed.len() as u32);
+                    let Some(r) = converted.as_deref() else {
+                        let rows = kept.taken();
+                        rows.clear();
+                        rows.extend_from_slice(&self.fixed);
+                        return KeptPrep::Unreported;
+                    };
+                    r
+                };
+                (&*r.rows, r.serial, r.all)
+            }
+            None => (&*self.fixed, self.serial, self.fixed.is_empty()),
+        };
+        let of = Standing {
+            source: Some(serial),
+            keyed,
+            sessions: live.row.sessions(),
+        };
+        if keep && kept.stands == of && kept.rows.len() == workers.len() {
+            return KeptPrep::Standing(reported);
+        }
+        let rows = kept.taken();
+        rows.clear();
+        rows.extend_from_slice(source);
+        kept.stands = if keep { of } else { Standing::default() };
+        KeptPrep::Copied(reported)
+    }
+
+    /// Writes live health, counts, and age over [`Self::prepare_kept`] rows, keeping stamped fields.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn finish_kept<'a>(
+        &self,
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
         kept: &'a mut KeptRows,
-    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-        let KeptRows {
-            rows,
-            stands,
-            rested,
-        } = kept;
-        if *rested != live.rest {
-            *stands = Standing::default();
-            *rested = live.rest;
+        prep: KeptPrep,
+    ) -> (&'a mut [Candidate], bool) {
+        if let KeptPrep::Standing(reported) = prep {
+            if live.rest && kept.rested && (live.loads.is_none() || !live.stamps()) {
+                return (kept.rows.as_mut_slice(), reported);
+            }
         }
+        self.finish_kept_slow((workers, live), kept, prep)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn finish_kept_slow<'a>(
+        &self,
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
+        kept: &'a mut KeptRows,
+        prep: KeptPrep,
+    ) -> (&'a mut [Candidate], bool) {
+        let (aged, rows) = (live.loads.is_some() && live.stamps(), &mut kept.rows);
+        let (copied, reported) = match prep {
+            KeptPrep::Standing(reported) => (false, reported),
+            KeptPrep::Copied(reported) => (true, reported),
+            KeptPrep::Unreported => {
+                kept.rested = false;
+                let s = (!live.rest).then(|| self.counted()).flatten();
+                let mut all = true;
+                for (at, (r, w)) in rows.iter_mut().zip(workers).enumerate() {
+                    all &= match s.and_then(|s| s.get(at)) {
+                        Some(st) => live.write_counted(st.as_ref(), w, r),
+                        None if live.rest => live.write::<true>(w, r),
+                        None => live.write::<false>(w, r),
+                    };
+                }
+                return (rows.as_mut_slice(), all);
+            }
+        };
         if live.rest {
-            self.write_over::<true, true>(workers, live, rows, stands)
+            if !kept.rested || copied {
+                kept.rested = false;
+                for (r, w) in rows.iter_mut().zip(workers) {
+                    live.object_as::<true>(None, w.as_ref(), r);
+                    (r.in_flight, r.session_in_flight, r.active_sessions) = (0, 0, 0);
+                }
+                kept.rested = kept.stands.source.is_some();
+            }
+            if aged {
+                rows.iter_mut().for_each(|r| live.stamp(r));
+            }
         } else {
-            self.write_over::<true, false>(workers, live, rows, stands)
+            kept.rested = false;
+            match (self.counted(), aged) {
+                (Some(s), true) => live.states_over::<true>(rows, workers, s),
+                (Some(s), false) => live.states_over::<false>(rows, workers, s),
+                (None, _) => rows.iter_mut().zip(workers).for_each(|(r, w)| {
+                    live.object_as::<false>(None, w.as_ref(), r);
+                    aged.then(|| live.stamp(r));
+                }),
+            }
         }
+        (rows.as_mut_slice(), reported)
     }
 
     /// [`Self::write`] into `rows`, where `stands` says which rows they
@@ -1205,7 +1327,7 @@ impl PoolRecords {
     ///
     /// `REST`: whether the decision's records are written at rest
     /// ([`Live::rested_where`]), asked once a list and of no row. Rows
-    /// stand at rest only after a write at rest ([`Self::write_kept`]): only
+    /// stand at rest only after a write at rest ([`Self::finish_kept`]): only
     /// the report's age is written over them, and nothing where the decision
     /// stamps none.
     fn write_over<'a, 'f, const KEEPS: bool, const REST: bool>(
@@ -1220,7 +1342,7 @@ impl PoolRecords {
             self.fixed.len(),
             "the records are those of the list they are written from"
         );
-        let counted = if REST { None } else { self.counted(workers) };
+        let counted = if REST { None } else { self.counted() };
         // A row at rest carries the copy's counts whatever the request counts: its word names none.
         let of = |source| Standing {
             source: Some(source),
@@ -1407,7 +1529,7 @@ impl PoolRecords {
         // the places, and under a snapshot alone. Rows that stand under
         // none were copied from the list's fixed rows and carry no report.
         let stamps = live.loads.is_some() && live.stamps();
-        match self.counted(workers) {
+        match self.counted() {
             Some(states) => {
                 for &place in places {
                     let at = place as usize;
@@ -1639,11 +1761,18 @@ struct Singly<'a> {
 
 impl<'a> Singly<'a> {
     fn new(records: &'a PoolRecords, workers: &'a [Arc<dyn Worker>], live: &'a Live<'a>) -> Self {
-        let states = if live.rest {
-            None
-        } else {
-            records.counted(workers)
-        };
+        let states = if live.rest { None } else { records.counted() };
+        Self::with(states, records, workers, live)
+    }
+
+    #[inline(always)]
+    fn standing(
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
+        debug_assert!(records.states.is_empty() || records.summary.is_some());
+        let states = (!live.rest && !records.states.is_empty()).then_some(&*records.states);
         Self::with(states, records, workers, live)
     }
 
@@ -1800,6 +1929,14 @@ struct Standing {
 }
 
 #[cfg(feature = "in-process")]
+#[derive(Clone, Copy)]
+pub(crate) enum KeptPrep {
+    Standing(bool),
+    Copied(bool),
+    Unreported,
+}
+
+#[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
 pub(crate) struct KeptRows {
     rows: Vec<Candidate>,
@@ -1809,9 +1946,16 @@ pub(crate) struct KeptRows {
 
 #[cfg(feature = "in-process")]
 impl KeptRows {
+    /// Stamping only (`pair_class`, `has_capacity`, `has_room`); other writes use [`Self::taken`].
+    #[inline(always)]
+    pub(crate) fn stamp_rows(&mut self) -> &mut [Candidate] {
+        &mut self.rows
+    }
+
     #[inline]
     pub(crate) fn taken(&mut self) -> &mut Vec<Candidate> {
         self.stands = Standing::default();
+        self.rested = false;
         &mut self.rows
     }
 }
@@ -1824,7 +1968,6 @@ struct Buffers {
     whole: Vec<Candidate>,
     stands: Standing,
     scratch: Scratch,
-    targets: Targets,
 }
 
 impl Buffers {

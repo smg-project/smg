@@ -70,6 +70,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "load_sampled_at_micros",
                 "engine",
                 "decode_slot",
+                "load_publication",
             ],
             wire_only: affinity_record(),
             wire: &[
@@ -118,7 +119,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "signal_cells",
                 "ring",
                 "decode_ring_positions",
-                "held_blocks",
+                "held_tokens",
                 "decode_kv",
             ],
             wire_only: &["prompt_text"],
@@ -657,6 +658,33 @@ fn the_frames_count_of_gateways_is_pinned() {
         field.name() == "gateways" && within == Some(members)
     });
     assert!(!member, "the count stands on the envelope");
+}
+
+/// The member that tells the block sizes of record again, by name and number, and its
+/// message's one field: a list of the entries that a `Welcome` states in `hashing`.
+#[test]
+fn the_frames_block_sizes_told_again_are_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let frame = message(controller, "ControllerFrame").expect("the frame is a message");
+    let member = frame.field.iter().find(|field| field.name() == "hashing");
+    let member = member.expect("the frame states the member");
+    assert_eq!(
+        (member.number(), member.type_name()),
+        (9, ".smg.policy.v1.HashingPush"),
+        "the member moved"
+    );
+    let push = message(controller, "HashingPush").expect("the push is a message");
+    let pinned = ("models".to_owned(), 1, Type::Message, true, false);
+    assert_eq!(fields(push), [pinned], "the push's list moved");
+    let listed = message(controller, "Welcome").expect("the welcome is a message");
+    let listed = listed.field.iter().find(|field| field.name() == "hashing");
+    assert_eq!(
+        push.field[0].type_name(),
+        listed.expect("the welcome lists the sizes").type_name(),
+        "a push lists what a welcome lists"
+    );
 }
 
 /// The word by which a gateway says that it reads its counts, by name and

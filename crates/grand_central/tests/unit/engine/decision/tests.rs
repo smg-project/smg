@@ -37,7 +37,7 @@ fn a_target_names_the_records_it_is_made_of() {
     targets.pair_under(
         &Target::of(&prefill),
         SessionVerdict::None,
-        Placing::Stages,
+        Placing::Stages as u8,
         false,
     );
     assert_eq!(targets.first(), Some(&pair));
@@ -348,6 +348,161 @@ fn a_booked_word_reads_as_its_plain_word() {
     }
 }
 
+/// Selection class bits sit above `Placing` in the same byte (offsets `[160, 166, 167]`): sizes,
+/// placement and booking stay intact while equality and `Debug` distinguish class codes.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_selection_class_costs_the_pick_no_byte() {
+    use std::mem::offset_of;
+
+    use crate::engine::{CacheAwareBranch as B, SelectionClass, SelectionOutcome as O};
+
+    assert_eq!(size_of::<Targets>(), MAX_TARGETS * size_of::<Target>() + 8);
+    assert_eq!(size_of::<Pick>(), 256);
+    let bytes = [
+        offset_of!(Targets, overlap),
+        offset_of!(Targets, placing),
+        offset_of!(Targets, len),
+    ];
+    assert_eq!(bytes, [160, 166, 167], "overlap, placing, len");
+    let target = |position: u32| Target {
+        position,
+        id: WorkerId(u64::from(position) + 1),
+        dp_rank: 0,
+        pair: None,
+    };
+    let stated = Overlap {
+        blocks: 1,
+        of: 4,
+        source: OverlapSource::Index,
+        margin_held: false,
+    };
+    // A code is one more than its outcome, and five more for each road:
+    // the expected wait's, a tree or predictor match, then cache events.
+    let roads = [
+        [B::ExpectedWaitFallback; 5],
+        [B::Spill, B::TreeMatch, B::TreeMatch, B::Spill, B::Spill],
+        [
+            B::EventMiss,
+            B::EventHit,
+            B::EventHit,
+            B::EventSpill,
+            B::EventSpill,
+        ],
+    ];
+    for code in 0..32u8 {
+        let class = code.checked_sub(1).and_then(|at| {
+            let (road, outcome) = (usize::from(at / 5), usize::from(at % 5));
+            Some(SelectionClass::new(
+                *roads.get(road)?.get(outcome)?,
+                O::ALL[outcome],
+            ))
+        });
+        assert_eq!(class.is_some(), (1..=15).contains(&code), "code {code}");
+        for kept in [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)] {
+            let mut pick = Pick::default();
+            pick.targets.push(target(0));
+            pick.targets.push(target(1));
+            if let Some(kept) = kept {
+                pick.targets.by_rule(kept);
+            }
+            let plain = (pick.placed_by(), pick.untold());
+            assert_eq!(pick.selection(), None, "a pick that states nothing");
+            pick.targets.state(stated);
+            assert_eq!(pick.selection(), None, "an overlap stated with no class");
+            let unclassed = pick;
+            pick.targets.classed(code << Placing::BITS);
+            assert_eq!(pick.selection(), class, "code {code}");
+            assert_eq!(pick == unclassed, code == 0, "code {code}");
+            let prints = |pick: &Pick| format!("{pick:?}");
+            assert_eq!(prints(&pick) == prints(&unclassed), code == 0);
+            assert_eq!((pick.placed_by(), pick.untold()), plain, "code {code}");
+            assert!(!pick.targets.booked() && pick.targets.book());
+            assert_eq!(pick.selection(), class, "booked, code {code}");
+            assert_eq!((pick.placed_by(), pick.untold()), plain, "code {code}");
+            assert!(pick.targets.booked() && !pick.targets.book());
+            let (mut led, mut cleared) = (pick, pick);
+            led.targets.lead(target(1));
+            cleared.targets.clear();
+            assert_eq!((led.selection(), cleared.selection()), (None, None));
+            assert_eq!((led.placed_by(), led.untold()), plain, "code {code}");
+        }
+    }
+}
+
+/// Reclassifying a pick replaces its class bits, and `state`, `lead` and `clear` drop them while
+/// keeping the three placement and booking bits.
+#[cfg(feature = "in-process")]
+#[test]
+fn reclassifying_or_clearing_a_pick_drops_its_earlier_class() {
+    use crate::engine::{CacheAwareBranch as B, SelectionClass, SelectionOutcome as O};
+
+    let target = |position: u32| Target {
+        position,
+        id: WorkerId(u64::from(position) + 1),
+        dp_rank: 0,
+        pair: None,
+    };
+    let stated = Overlap {
+        blocks: 1,
+        of: 4,
+        source: OverlapSource::Index,
+        margin_held: false,
+    };
+    let event_hit = SelectionClass::new(B::EventHit, O::DeepestHolder);
+    let event_miss = SelectionClass::new(B::EventMiss, O::Miss);
+
+    for kept in [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)] {
+        let mut pick = Pick::default();
+        pick.targets.push(target(0));
+        pick.targets.push(target(1));
+        if let Some(kept) = kept {
+            pick.targets.by_rule(kept);
+        }
+        assert!(pick.targets.book());
+        let plain = (pick.placed_by(), pick.untold(), pick.targets.booked());
+
+        // Code 12 (EventHit/DeepestHolder) then 11 (EventMiss/Miss): OR would yield 15.
+        pick.targets.state(stated);
+        pick.targets.classed(12 << Placing::BITS);
+        assert_eq!(pick.selection(), Some(event_hit));
+        pick.targets.classed(11 << Placing::BITS);
+        assert_eq!(pick.selection(), Some(event_miss));
+        assert_eq!(
+            (pick.placed_by(), pick.untold(), pick.targets.booked()),
+            plain
+        );
+
+        let mut restated = pick;
+        restated.targets.state(stated);
+        assert_eq!(restated.selection(), None);
+        assert_eq!(restated.targets.placing() >> Placing::BITS, 0);
+        assert_eq!(
+            (
+                restated.placed_by(),
+                restated.untold(),
+                restated.targets.booked()
+            ),
+            plain
+        );
+
+        let (mut led, mut cleared) = (pick, pick);
+        led.targets.lead(target(1));
+        cleared.targets.clear();
+        assert_eq!(led.targets.placing() >> Placing::BITS, 0);
+        assert_eq!(cleared.targets.placing() >> Placing::BITS, 0);
+        assert_eq!((led.placed_by(), led.untold(), led.targets.booked()), plain);
+        assert_eq!(
+            (
+                cleared.placed_by(),
+                cleared.untold(),
+                cleared.targets.booked()
+            ),
+            plain
+        );
+    }
+}
+
 /// Each side of a pair states its own word of who placed it, and the
 /// word costs the pair no byte: the decode side's sits in the last
 /// byte the pair had spare, beside that side's verdict, and the
@@ -408,7 +563,7 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
                 }
             }
             pick.targets
-                .pair_under(&target(2), SessionVerdict::None, prefill, false);
+                .pair_under(&target(2), SessionVerdict::None, prefill as u8, false);
             let pairs: Vec<Pair> = pick.targets.iter().filter_map(|t| t.pair).collect();
             assert_eq!(pairs.len(), 2);
             assert!(pairs.iter().all(|pair| pair.decode_placing == in_pair));
@@ -420,9 +575,12 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
             let mut again = Pick::default();
             again.targets.push(target(3));
             again.targets.by_rule(RulePlaced::Untold);
-            again
-                .targets
-                .pair_under(&target(2), SessionVerdict::None, Placing::Stages, false);
+            again.targets.pair_under(
+                &target(2),
+                SessionVerdict::None,
+                Placing::Stages as u8,
+                false,
+            );
             assert_eq!(again.placed_by(), PlacedBy::Stages);
             again.targets.placed_as(&pick.targets);
             assert_eq!((again.placed_by(), again.untold()), prefill_word);
@@ -444,7 +602,7 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
             found.targets.by_rule(RulePlaced::Untold);
             found
                 .targets
-                .pair_under(&target(2), SessionVerdict::None, prefill, false);
+                .pair_under(&target(2), SessionVerdict::None, prefill as u8, false);
             let held = Pair {
                 decode_id: WorkerId(4),
                 ..pairs[1]
@@ -492,7 +650,7 @@ fn a_pairs_decode_byte_says_its_canary_beside_each_word() {
         }
         let (prefill, verdict) = (Target::default(), SessionVerdict::None);
         pick.targets
-            .pair_under(&prefill, verdict, Placing::Stages, canary);
+            .pair_under(&prefill, verdict, Placing::Stages as u8, canary);
         pick
     };
     let pair_of = |pick: &Pick| pick.targets.first().and_then(|first| first.pair);
@@ -710,7 +868,7 @@ fn a_decodes_targets_turn_into_a_pairs_where_they_stand() {
     turned.pair_under(
         &prefill,
         SessionVerdict::Claimed(decode(0).id),
-        Placing::Stages,
+        Placing::Stages as u8,
         false,
     );
     assert_eq!(turned, pushed);
@@ -732,13 +890,13 @@ fn a_decodes_targets_turn_into_a_pairs_where_they_stand() {
     ] {
         let mut list = Targets::new();
         list.push(decode(0));
-        list.pair_under(&prefill, verdict, Placing::Stages, false);
+        list.pair_under(&prefill, verdict, Placing::Stages as u8, false);
         let pair = list.as_slice()[0].pair.expect("a pair");
         assert_eq!(pair.decode_verdict.on(pair.decode_id), verdict);
     }
     // An empty list stays empty.
     let mut none = Targets::new();
-    none.pair_under(&prefill, SessionVerdict::None, Placing::Stages, false);
+    none.pair_under(&prefill, SessionVerdict::None, Placing::Stages as u8, false);
     assert_eq!(none, Targets::new());
 }
 
@@ -862,7 +1020,7 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     const NAME_FILES: [&str; 2] = ["engine/decision.rs", "names.rs"];
-    const OTHER_WORDS: [(&str, &str); 15] = [
+    const OTHER_WORDS: [(&str, &str); 16] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -922,6 +1080,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/service/protocol.rs:",
             ": the constant PRINCIPAL_ENTRY spells \"x-smg-principal\"",
+        ),
+        (
+            "src/service/protocol.rs:",
+            ": the constant WATCH_CAUGHT_UP spells \"x-smg-watch-caught-up\"",
         ),
     ];
     const HINT: &str = "A name the engine refuses under goes in `KEPT` (src/engine/decision.rs); \

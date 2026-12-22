@@ -16,7 +16,7 @@ use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
     document::{operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
-    service::worker_follower::{LinkKeeper, PemFile, Tls},
+    service::worker_follower::{ClientIdentity, LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
 };
 use smg_mcp::McpOrchestrator;
@@ -437,15 +437,37 @@ fn gateway_name(hostname: Option<String>, port: u16) -> String {
 }
 
 const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
+const CONTROLLER_CERT: &str = "--grand-central-client-cert-path";
+const CONTROLLER_KEY: &str = "--grand-central-client-key-path";
 
-fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
-    let Some(path) = &config.grand_central_ca_cert_path else {
-        return Ok(None);
+pub(crate) fn controller_tls(cfg: &RouterConfig) -> Result<(Option<Tls>, Option<String>), String> {
+    let paths = (
+        cfg.grand_central_ca_cert_path.as_ref(),
+        cfg.grand_central_client_cert_path.as_ref(),
+        cfg.grand_central_client_key_path.as_ref(),
+    );
+    let req = |a, b| Err(format!("Grand Central: {a} requires {b}"));
+    let (ca, pair) = match paths {
+        (None, None, None) => return Ok((None, None)),
+        (None, Some(_), _) => return req(CONTROLLER_CERT, CONTROLLER_ROOT),
+        (None, None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_ROOT),
+        (Some(ca), None, None) => (ca, None),
+        (Some(ca), Some(c), Some(k)) => (ca, Some((c, k))),
+        (Some(_), Some(_), None) => return req(CONTROLLER_CERT, CONTROLLER_KEY),
+        (Some(_), None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_CERT),
     };
-    let root = PemFile::of(CONTROLLER_ROOT, path.clone());
+    let root = PemFile::of(CONTROLLER_ROOT, ca.clone());
     root.check_as_root()
-        .map_err(|unusable| format!("Grand Central: {unusable}"))?;
-    Ok(Some(Tls::of(root, None)))
+        .map_err(|e| format!("Grand Central: {e}"))?;
+    let Some((c, k)) = pair else {
+        return Ok((Some(Tls::of(root, None)), None));
+    };
+    let id = ClientIdentity::of(
+        PemFile::of(CONTROLLER_CERT, c.clone()),
+        PemFile::of(CONTROLLER_KEY, k.clone()),
+    );
+    let subject = id.check().map_err(|e| format!("Grand Central: {e}"))?;
+    Ok((Some(Tls::of(root, Some(id))), Some(subject)))
 }
 
 type SpecInForce = (PolicySpec, AppliedSpec);
@@ -621,6 +643,7 @@ impl AppContextBuilder {
         // before that build (`from_config` and the test harness do).
         // This call covers a context assembled without such a constructor.
         liveness::configure_from(router_config.worker_liveness_budgets());
+        crate::rayon_pool::build().map_err(AppContextBuildError::InvalidConfig)?;
         let configured_reasoning_parser = router_config.reasoning_parser.clone();
         let configured_tool_parser = router_config.tool_call_parser.clone();
 
@@ -718,16 +741,20 @@ impl AppContextBuilder {
             .and_then(|follower| follower.http_client_cache())
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
         let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        let tokenizer_registry = self
+            .tokenizer_registry
+            .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?;
+        let multimodal_config_registry = Arc::new(
+            MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
+        );
         Ok(AppContext {
             gateway_auth,
             client,
             router_config,
             rate_limiter: self.rate_limiter,
             rate_limit_manager: self.rate_limit_manager,
-            tokenizer_registry: self
-                .tokenizer_registry
-                .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?,
-            multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            tokenizer_registry,
+            multimodal_config_registry,
             media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
@@ -829,6 +856,8 @@ impl AppContextBuilder {
         // registry is built below (the first call wins; `build` keeps its
         // call for a context assembled without this constructor).
         liveness::configure_from(router_config.worker_liveness_budgets());
+        // Ahead of the first work on rayon's pool: the storage hook's compile.
+        crate::rayon_pool::build()?;
         Ok(Self::new_with_connector(connector)
             .with_client(&router_config, request_timeout_secs)?
             .maybe_rate_limiter(&router_config)
@@ -1207,8 +1236,8 @@ impl AppContextBuilder {
         };
         {
             use smg_grand_central::{
-                service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
-                worker_host::Objects,
+                document::OverloadSwitch, service::worker_follower::WorkerFollowerSettings,
+                store::MemoryStore, worker_host::Objects,
             };
 
             let unset = |field: &str| format!("{field} must be set before the worker follower");
@@ -1229,9 +1258,14 @@ impl AppContextBuilder {
                 .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::clone(&followed_cache));
             let objects = Arc::new(objects);
-            let tls = controller_tls(config)?;
-            let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
-            let dial = if tls.is_some() { ", under TLS" } else { "" };
+            let (tls, subject) = controller_tls(config)?;
+            let name = subject
+                .unwrap_or_else(|| gateway_name(std::env::var("HOSTNAME").ok(), config.port));
+            let dial = match &tls {
+                Some(tls) if tls.identity.is_some() => ", under mutual TLS",
+                Some(_) => ", under TLS",
+                None => "",
+            };
             info!(
                 "Grand Central: gateway {name} follows the workers of the controller at {address}{dial}"
             );
@@ -1240,8 +1274,19 @@ impl AppContextBuilder {
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
+            objects.state_overload_switch(
+                &store,
+                engine.spec().overload_switch() != OverloadSwitch::Off,
+                &|| false,
+            );
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
-            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
+            let followed_windows =
+                pd_admission::FollowedDecodeWindows::new(registry, config.disable_pd_admission);
+            let followed_registry = Arc::clone(registry);
+            let followed_objects = Arc::clone(&objects);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
+                followed_windows.drain(&followed_registry, &followed_objects);
+            });
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
@@ -2837,6 +2882,10 @@ pub(crate) mod testing {
         worker_registry: Arc<WorkerRegistry>,
     ) -> Arc<AppContext> {
         let job_queue = Arc::new(std::sync::OnceLock::new());
+        let tokenizer_registry = Arc::new(llm_tokenizer::registry::TokenizerRegistry::new());
+        let multimodal_config_registry = Arc::new(
+            MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
+        );
 
         Arc::new(AppContext {
             gateway_auth: AuthConfig::new(None),
@@ -2871,8 +2920,8 @@ pub(crate) mod testing {
             workflow_engines: Arc::new(WorkflowEnginesSlot::new()),
             mcp_orchestrator: Arc::new(std::sync::OnceLock::new()),
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
-            tokenizer_registry: Arc::new(llm_tokenizer::registry::TokenizerRegistry::new()),
-            multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            tokenizer_registry,
+            multimodal_config_registry,
             media_connector: std::sync::OnceLock::new(),
             tokenizer_load_failures: Arc::default(),
             worker_loaded_tokenizers: Arc::default(),

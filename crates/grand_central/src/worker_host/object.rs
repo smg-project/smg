@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{basic::Worker, builder::BasicWorkerBuilder, endpoint::strip_scheme},
     worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
@@ -72,6 +72,12 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
             *field = spec.labels.remove(label);
         }
     }
+    // The base comes before the cards: a card's warning names the row by the spec's own mask.
+    let address = dial_address(&row.facts);
+    let ranked = address != key;
+    if ranked {
+        spec.dp_base_url = Some(address.to_owned());
+    }
     // Rows hold no operator cards or aliases. Host aliases map to model ids. No ids means
     // a wildcard. Labels can supply card windows independently of the row's demand window.
     let cards = {
@@ -92,11 +98,6 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
     spec.runtime_type = engine_kind.parse().unwrap_or_default();
     spec.kv_block_size = kv_block_size.and_then(|size| usize::try_from(size).ok());
     spec.bootstrap_port = *bootstrap_port;
-    let address = dial_address(&row.facts);
-    let ranked = address != key;
-    if ranked {
-        spec.dp_base_url = Some(address.to_owned());
-    }
     if *dp_size > 1 {
         // Rank zero at the engine's own address represents the whole engine at this width.
         let whole = !ranked && *dp_rank == 0;
@@ -217,11 +218,16 @@ pub(super) fn dials_http(row: &WorkerRow) -> bool {
     wire(row.facts.wire_modes) == ConnectionMode::Http
 }
 
+pub(crate) fn is_https_url(url: &str) -> bool {
+    strip_scheme(url, "https://").is_some()
+}
+
 /// HTTPS negotiates regardless of the row.
 pub(super) fn answers_http2(row: &WorkerRow) -> bool {
     row.facts.http_version == HttpVersion::Http2
         && dials_http(row)
-        && !row.facts.key.starts_with("https://")
+        && !is_https_url(&row.facts.key)
+        && !is_https_url(dial_address(&row.facts))
 }
 
 /// An omitted drain window uses the worker default. The health machine treats a zero

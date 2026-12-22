@@ -1434,6 +1434,23 @@ mod in_process {
         Box::leak(Box::new(InProcess::new(spec)))
     }
 
+    #[test]
+    fn publishing_with_a_routing_summary_allocates_nothing() {
+        use smg_grand_central::engine::PublishedList;
+        use smg_worker::runtime::PoolRoutingSummary;
+
+        for n in [8, 64, 512] {
+            let workers: Arc<[Arc<dyn Worker>]> = (0..n)
+                .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
+                .collect();
+            let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
+            let (list, calls) =
+                allocations_during(|| PublishedList::with_summary(workers, Some(summary)));
+            assert_eq!(calls, 0, "publishing {n} workers");
+            assert_eq!(list.workers().len(), n);
+        }
+    }
+
     #[cfg(feature = "follower")]
     #[test]
     fn an_answer_allocates_a_box_for_a_count_only_where_it_keeps_nothing_else() {
@@ -2123,17 +2140,17 @@ mod status_tells {
 
     /// A worker has one routing summary per model plus the fleet's; a state move allocates once
     /// when any live summary sits past the four inline slots. A write attaches each new summary
-    /// before its old one drops, and overflow entries never move back. Behind writes that none of
-    /// its models sees, a 3-model worker alternates allocating and not (4+ models always allocate).
+    /// before its old one drops, and the state move puts it into the slot that frees. So writes
+    /// add nothing to what a 3-model worker allocates (4+ models always allocate).
     #[cfg(feature = "in-process")]
     #[test]
     fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
         let tell = |models, joins| a_connect_signal_behind(false, models, joins);
         let (three, four) = (tell(3, 0), tell(4, 0));
         assert_eq!(four, three + 1, "four models and the fleet: five summaries");
-        assert_eq!(tell(3, 1), three + 1, "behind one write of the fleet");
-        assert_eq!(tell(3, 2), three, "behind the write after it");
-        assert_eq!(tell(3, 3), three + 1, "behind a third");
+        for joins in 1..=3 {
+            assert_eq!(tell(3, joins), three, "behind {joins} writes of the fleet");
+        }
     }
 }
 

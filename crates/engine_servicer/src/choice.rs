@@ -3,7 +3,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Instant,
 };
 
 use engine_zmq_adapter::{
@@ -13,6 +12,7 @@ use engine_zmq_adapter::{
 use futures::Stream;
 use llm_tokenizer::stop::StopSequenceDecoder;
 use smg_grpc_client::vllm_proto as vllm;
+use tokio::time::Instant;
 use tonic::Status;
 
 use crate::{
@@ -187,10 +187,21 @@ impl<S: Shape> Plain<S> {
         response
     }
 
-    /// End the choice with the engine's parked `Complete` or a synthesized `abort` one, converted
-    /// while the stream is still readable. `None` once the choice has ended.
-    fn terminal(&mut self) -> Option<S::Response> {
-        let complete = self.inner.as_mut()?.complete_aborted();
+    /// End the choice with the engine's parked `Complete` (checked by [`Shape::completed`]) or a
+    /// synthesized `abort` one, converted while the stream is still readable. `None` once ended.
+    fn terminal(&mut self) -> Option<Result<S::Response, Status>> {
+        let inner = self.inner.as_mut()?;
+        let parked = inner.has_parked_complete();
+        let complete = inner.complete_aborted();
+        if parked {
+            if let Some(vllm::generate_response::Response::Complete(complete)) =
+                complete.response.as_ref()
+            {
+                if let Err(status) = self.shape.completed(&self.state, complete) {
+                    return Some(Err(self.failed(status)));
+                }
+            }
+        }
         if let Some(reason) = complete_finish_reason(&complete) {
             self.metrics.ended(reason);
         }
@@ -198,7 +209,7 @@ impl<S: Shape> Plain<S> {
             .shape
             .convert(&self.request_id, self.inner.as_ref(), complete);
         self.inner = None;
-        Some(response)
+        Some(Ok(response))
     }
 
     fn ended_with(&mut self, complete: vllm::GenerateResponse) -> S::Response {
@@ -231,7 +242,7 @@ where
 }
 
 impl<S: Shape> Choice for Plain<S> {
-    fn abort(&mut self) -> Option<S::Response> {
+    fn abort(&mut self) -> Option<Result<S::Response, Status>> {
         self.terminal()
     }
 }
@@ -239,7 +250,7 @@ impl<S: Shape> Choice for Plain<S> {
 impl<S: Shape> HeldTerminal for Plain<S> {
     type Response = S::Response;
 
-    fn finished(&mut self) -> Option<S::Response> {
+    fn finished(&mut self) -> Option<Result<S::Response, Status>> {
         if !self.inner.as_ref()?.has_parked_complete() {
             return None;
         }
@@ -304,9 +315,9 @@ impl<S: Shape> Choice for StopMatched<S>
 where
     S::Engine: MatchesStops,
 {
-    fn abort(&mut self) -> Option<S::Response> {
+    fn abort(&mut self) -> Option<Result<S::Response, Status>> {
         if let Some(response) = self.take_pending() {
-            return Some(response);
+            return Some(Ok(response));
         }
         self.choice.terminal()
     }
@@ -318,9 +329,9 @@ where
 {
     type Response = S::Response;
 
-    fn finished(&mut self) -> Option<S::Response> {
+    fn finished(&mut self) -> Option<Result<S::Response, Status>> {
         if let Some(response) = self.take_pending() {
-            return Some(response);
+            return Some(Ok(response));
         }
         self.choice.finished()
     }
@@ -368,3 +379,7 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/choice/tests.rs"]
+mod tests;

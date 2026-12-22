@@ -1,6 +1,11 @@
 use std::{
+    any::Any,
     collections::{hash_map::Entry, BTreeSet, VecDeque},
+    iter::once,
+    mem,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
+    thread::panicking,
     time::Duration,
 };
 
@@ -23,8 +28,8 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::admission::put_out::Mark,
-        in_process::{DigestInForce, Waiter},
+        framework::{admission::put_out::Mark, contained},
+        in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -107,12 +112,16 @@ pub enum DecisionUnavailable {
 /// The specs a controller pushes over a link, for its holder ([`Link::spec_pushes`]).
 #[derive(Debug)]
 pub struct SpecPushes {
-    last: watch::Receiver<Option<Arc<SpecPush>>>,
+    last: watch::Receiver<Option<(u64, Arc<SpecPush>)>>,
 }
 
 impl SpecPushes {
     /// Waits for an unread push and returns the latest; `None` once no push can come.
     pub async fn next(&mut self) -> Option<Arc<SpecPush>> {
+        self.next_in_session().await.map(|(_, push)| push)
+    }
+
+    pub(super) async fn next_in_session(&mut self) -> Option<(u64, Arc<SpecPush>)> {
         loop {
             self.last.changed().await.ok()?;
             if let Some(push) = self.last.borrow_and_update().clone() {
@@ -149,13 +158,18 @@ impl Link {
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order; an
     /// open one is let go ([`Error::Redialed`]) once the dial and `Leader` ask have answered.
     pub async fn redial(&self, endpoint: Endpoint, gateway_id: &str) -> Result<(), Error> {
+        self.dial(endpoint, gateway_id, false).await
+    }
+
+    pub(crate) async fn dial(&self, ep: Endpoint, id: &str, mtls: bool) -> Result<(), Error> {
+        let (endpoint, gateway_id) = (ep, id);
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier one's welcome, so
         // the controller and the link keep the same session.
         let _dialing = shared.dialing().await;
         let endpoint = kept_alive(endpoint);
-        let (mut stub, floor, offered) =
-            dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
+        let told = (!mtls).then_some(gateway_id);
+        let (mut stub, floor, offered) = dial_leader(endpoint.connect(), told, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
@@ -166,8 +180,11 @@ impl Link {
             Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
                 .await
                 .inspect_err(|why| shared.refused(why))?;
+        if mtls {
+            super::require_mtls(&welcome, gateway_id)?;
+        }
         // Kept now: a decide stream that fails to open starts no session.
-        shared.welcomed(session, term, gateways);
+        shared.welcomed(session, term, gateways, &welcome.hashing);
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -190,6 +207,12 @@ impl Link {
     /// Whether a session and its decide stream are open.
     pub fn stands(&self) -> bool {
         self.shared.stands()
+    }
+
+    /// The open session's non-zero sequence number, incremented on each dial; `None` while no
+    /// session stands.
+    pub fn session(&self) -> Option<u64> {
+        self.shared.standing_session().map(|(session, _)| session)
     }
 
     /// Why the last session ended: the first cause, with its whole status (a clean end is an `OK`
@@ -226,10 +249,29 @@ impl Link {
         self.shared.gateways()
     }
 
+    #[inline]
+    pub(crate) fn hashing_block_size(&self, model: &str) -> Option<u32> {
+        self.shared.hashing_block_size(model)
+    }
+
+    pub(crate) fn hashing(&self) -> Arc<ToldBlockSizes> {
+        self.shared.hashing()
+    }
+
     /// Answers the push of `generation`: accepted (every later hello states it) or refused. Sent
     /// on the open session only (the next hello states what the holder runs); a full queue ends it.
+    /// After a redial, an earlier push's answer goes to the new session; `apply_pushes` drops it.
     pub fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
-        self.shared.spec_ack(generation, taken);
+        self.shared.spec_ack(None, generation, taken);
+    }
+
+    pub(super) fn spec_ack_in_session(
+        &self,
+        session: u64,
+        generation: u64,
+        taken: Result<(), String>,
+    ) {
+        self.shared.spec_ack(Some(session), generation, taken);
     }
 
     /// Opens a watch of the controller's workers in a stream of its own on the link's channel,
@@ -256,7 +298,9 @@ impl Link {
         request: DecideRequest,
         budget: Duration,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
-        self.ask_cut(request, 0, budget, &mut false).await
+        self.ask_cut(request, 0, budget, &mut false)
+            .await
+            .map(|(decision, encode, _)| (decision, encode))
     }
 
     pub(crate) async fn ask_cut(
@@ -265,7 +309,7 @@ impl Link {
         left_out: usize,
         budget: Duration,
         queued: &mut bool,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
             Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
@@ -273,12 +317,13 @@ impl Link {
         };
         let deadline = Instant::now().checked_add(budget);
         let pending = self.shared.begin(request, deadline, cut + left_out)?;
+        let session = pending.session;
         *queued = true;
         if budget.is_zero() {
             return Err(DecisionUnavailable::Late);
         }
         match pending.wait().await? {
-            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Decision(decision, encode) => Ok((decision, encode, session)),
             Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }
@@ -290,7 +335,7 @@ impl Link {
         (budget, keep): (Duration, Duration),
         kept: &mut Option<Kept>,
         queued: &mut bool,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
             Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
@@ -299,10 +344,11 @@ impl Link {
         let now = Instant::now();
         let (registered, cut) = (now.checked_add(keep), cut + left_out);
         let mut pending = self.shared.begin_kept(request, registered, cut)?;
+        let session = pending.session;
         *queued = true;
         let answer = pending.answered_by(now.checked_add(budget)).await;
         match answer {
-            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
+            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode, session)),
             Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
             Ok(Err(_)) => Err(DecisionUnavailable::Ended),
             Err(_) => {
@@ -388,6 +434,16 @@ impl Link {
         self.shared.lets_go(id);
     }
 
+    /// [`Self::lets_go`] and queues `frame` under one lock, ahead of any late answer for `id`.
+    pub(crate) fn lets_go_with(&self, id: u64, frame: gateway_frame::Frame) {
+        self.shared.lets_go_with(id, Some(frame));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_after_lets_go(hook: impl FnOnce(u64) + 'static) -> session::test_hook::Clear {
+        session::test_hook::on_after_lets_go(hook)
+    }
+
     pub(crate) fn forgets(&self, id: u64) {
         self.shared.forgets(id);
     }
@@ -468,6 +524,75 @@ struct State {
     roomless: BTreeSet<u64>,
 }
 
+/// Waiters marked under `Shared::state`, notified on drop or [`Self::flush`]: made before the
+/// guard, so the lock is released first.
+#[derive(Debug, Default)]
+pub(super) struct Wakes {
+    one: Option<Arc<Waiter>>,
+    many: Vec<Arc<Waiter>>,
+}
+
+impl Wakes {
+    fn mark(&mut self, waiter: &Arc<Waiter>) -> bool {
+        if !waiter.mark_turned() {
+            return false;
+        }
+        let waiter = Arc::clone(waiter);
+        if self.one.is_none() {
+            self.one = Some(waiter);
+        } else {
+            self.many.push(waiter);
+        }
+        true
+    }
+
+    pub(super) fn notify_if(turned: bool, waiter: &Waiter) {
+        if turned {
+            if panicking() {
+                contained(|| waiter.notify());
+            } else {
+                waiter.notify();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn flush(&mut self) -> Option<Box<dyn Any + Send>> {
+        if self.one.is_some() {
+            self.flush_cold()
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    fn flush_cold(&mut self) -> Option<Box<dyn Any + Send>> {
+        let one = self.one.take()?;
+        let many = mem::take(&mut self.many);
+        let mut first = None;
+        for waiter in once(one).chain(many) {
+            catching(&mut first, || waiter.notify());
+        }
+        first
+    }
+
+    #[cold]
+    fn notify_cold(&mut self) {
+        if let Some(panic) = self.flush_cold() {
+            resume_unwind(panic);
+        }
+    }
+}
+
+impl Drop for Wakes {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.one.is_some() {
+            self.notify_cold();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Filed {
     waiter: Arc<Waiter>,
@@ -501,9 +626,9 @@ impl State {
     }
 
     /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
-    fn turn(&mut self, id: u64, now: Instant) -> bool {
+    fn turn(&mut self, id: u64, now: Instant, wakes: &mut Wakes) -> bool {
         if let Some(filed) = self.tickets.get_mut(&id) {
-            filed.turned |= !filed.waiter.turned();
+            filed.turned |= !wakes.mark(&filed.waiter);
             return true;
         }
         if self.gone.contains(&id) {
@@ -520,16 +645,16 @@ impl State {
     }
 
     /// Lowest ticket first, as a new leader holds no ticket until asked.
-    fn asks_again(&mut self) {
+    fn asks_again(&mut self, wakes: &mut Wakes) {
         let mut tickets: Vec<_> = self.tickets.iter_mut().collect();
         tickets.sort_unstable_by_key(|(id, _)| **id);
         for (_, filed) in tickets {
-            filed.turned |= !filed.waiter.turned();
+            filed.turned |= !wakes.mark(&filed.waiter);
         }
         self.roomless.clear();
     }
 
-    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) {
+    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) -> bool {
         let early = self.turned.iter().position(|(turn, _)| *turn == id);
         if let Some(early) = early {
             self.turned.swap_remove(early);
@@ -539,19 +664,17 @@ impl State {
             turned: false,
         };
         let before = self.tickets.insert(id, filed);
-        if early.is_some() || before.is_some_and(|before| before.turned) {
-            waiter.turned();
-        }
+        (early.is_some() || before.is_some_and(|before| before.turned)) && waiter.mark_turned()
     }
 
-    fn has_room(&mut self) {
+    fn has_room(&mut self, wakes: &mut Wakes) {
         let mut room = self.open.as_ref().map_or(0, |open| open.credit);
         while room > 0 {
             let Some(id) = self.roomless.pop_first() else {
                 return;
             };
-            let notify = |filed: &Filed| filed.waiter.turned();
-            room -= u32::from(self.tickets.get(&id).is_some_and(notify));
+            let mark = |filed: &Filed| wakes.mark(&filed.waiter);
+            room -= u32::from(self.tickets.get(&id).is_some_and(mark));
         }
     }
 
@@ -756,6 +879,44 @@ struct Open {
     _stop: watch::Sender<()>,
 }
 
+impl Open {
+    /// Drops each waking handle under its own catch, containing secondary or unwinding panics and
+    /// resuming the first. A waker panic still stops Tokio from waking later slots on the same
+    /// `watch`, so containment prevents an abort rather than waking every waiter.
+    pub(super) fn drop_contained(self) {
+        let Self {
+            stub,
+            reports,
+            unread,
+            requests,
+            credit: _,
+            pending,
+            _stop: stop,
+        } = self;
+        let mut first = None;
+        catching(&mut first, move || drop(stub));
+        catching(&mut first, move || drop(reports));
+        catching(&mut first, move || drop(unread));
+        catching(&mut first, move || drop(requests));
+        for (_, waiting) in pending {
+            catching(&mut first, move || drop(waiting));
+        }
+        catching(&mut first, move || drop(stop));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
+    }
+}
+
+/// Keeps the first panic of `f` in `first`; contains the rest, and every panic while unwinding.
+fn catching(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
+    if panicking() || first.is_some() {
+        contained(f);
+    } else {
+        *first = catch_unwind(AssertUnwindSafe(f)).err();
+    }
+}
+
 #[derive(Debug)]
 struct Waiting {
     deadline: Option<Instant>,
@@ -789,9 +950,10 @@ impl Kept {
 
     pub(crate) async fn wait(
         self,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
+        let session = self.0.session;
         match self.0.wait().await? {
-            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Decision(decision, encode) => Ok((decision, encode, session)),
             Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }

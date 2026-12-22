@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock, Weak,
+    },
 };
 
 use arc_swap::{ArcSwap, Guard};
@@ -20,6 +23,8 @@ use crate::{identity::basic::Worker, metrics::intern_model_label};
 pub const KV_EVENT_LAG_SECONDS: &str = "smg_kv_event_lag_seconds";
 /// `smg_kv_event_apply_seconds`, named for the exporter's bucket list.
 pub const KV_EVENT_APPLY_SECONDS: &str = "smg_kv_event_apply_seconds";
+/// `smg_pd_admission_window`, shared by gateway writers and registry role-change cleanup.
+pub const PD_ADMISSION_WINDOW: &str = "smg_pd_admission_window";
 
 // Interned strings are never freed; only intern low-cardinality, server-controlled
 // labels (model IDs, worker URLs, normalized paths), never user-controlled input.
@@ -50,6 +55,22 @@ fn rank_label(dp_rank: i32) -> Arc<str> {
         .map_or_else(|| intern_string(&dp_rank.to_string()), Arc::clone)
 }
 
+/// `disagg_mode` is engine-reported, so a role outside the engines' own spellings gets a fresh
+/// label rather than an interned one: the interner never frees.
+pub(crate) fn pd_role_label(role: &str) -> Arc<str> {
+    static PREFILL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("prefill"));
+    static DECODE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("decode"));
+    static ENCODE: Lazy<Arc<str>> = Lazy::new(|| Arc::from("encode"));
+    static NULL: Lazy<Arc<str>> = Lazy::new(|| Arc::from("null"));
+    match role {
+        "prefill" => Arc::clone(&PREFILL),
+        "decode" => Arc::clone(&DECODE),
+        "encode" => Arc::clone(&ENCODE),
+        "null" => Arc::clone(&NULL),
+        other => Arc::from(other),
+    }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 pub fn interner_size() -> usize {
     STRING_INTERNER.len()
@@ -66,6 +87,7 @@ pub fn is_interned(s: &str) -> bool {
 pub struct WorkerHandles {
     url: String,
     kept: ArcSwap<handles::Kept>,
+    pd_window_published: AtomicBool,
 }
 
 impl WorkerHandles {
@@ -75,7 +97,16 @@ impl WorkerHandles {
         Self {
             url: url.into(),
             kept: ArcSwap::new(handles::Kept::none()),
+            pd_window_published: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn mark_pd_window_published(&self) {
+        self.pd_window_published.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_pd_window_published(&self) -> bool {
+        self.pd_window_published.swap(false, Ordering::AcqRel)
     }
 
     /// The worker URL the set's series carry.
@@ -111,16 +142,19 @@ mod handles {
     use parking_lot::Mutex;
     use rustc_hash::FxHashMap;
 
-    use super::{intern_model_label, intern_string, rank_label};
+    use super::{intern_model_label, intern_string, pd_role_label, rank_label};
     #[cfg(test)]
     pub(super) use crate::metrics::handles::force_on_this_thread;
     pub(super) use crate::metrics::handles::{is_sentinel, keep_handles, kept, nested};
+    use crate::metrics::MAX_LABEL_BYTES;
+
+    pub(super) const MAX_KEPT_PD_ROLES: usize = 8;
 
     #[derive(Default)]
     pub(super) struct EngineRankHandles {
         pub(super) core: Option<EngineCoreHandles>,
         pub(super) kv_capacity: Option<Gauge>,
-        pd: Option<EnginePdHandles>,
+        pd: Vec<EnginePdHandles>,
     }
 
     #[derive(Default)]
@@ -176,14 +210,19 @@ mod handles {
     }
 
     impl EngineRankHandles {
-        pub(super) fn pd(&mut self, role: &str) -> &mut EnginePdHandles {
-            let kept = self
-                .pd
-                .get_or_insert_with(|| EnginePdHandles::new(intern_string(role)));
-            if kept.role.as_ref() != role {
-                *kept = EnginePdHandles::new(intern_string(role));
+        pub(super) fn pd(&mut self, role: &str) -> Option<&mut EnginePdHandles> {
+            if role.len() > MAX_LABEL_BYTES {
+                return None;
             }
-            kept
+            if let Some(index) = self.pd.iter().position(|kept| kept.role.as_ref() == role) {
+                return self.pd.get_mut(index);
+            }
+            if self.pd.len() >= MAX_KEPT_PD_ROLES {
+                return None;
+            }
+            self.pd.reserve_exact(1);
+            self.pd.push(EnginePdHandles::new(pd_role_label(role)));
+            self.pd.last_mut()
         }
     }
 
@@ -203,7 +242,7 @@ mod handles {
     }
 
     impl EnginePdHandles {
-        fn new(role: Arc<str>) -> Self {
+        pub(super) fn new(role: Arc<str>) -> Self {
             Self {
                 role,
                 kv_transfer_latency: None,
@@ -402,6 +441,55 @@ mod handles {
             assert!(engine_rank(&mut by_model, "one-more-model", 0).is_none());
             assert_eq!(by_model.len(), MAX_KEPT_PER_MAP);
         }
+
+        #[test]
+        fn engine_pd_handles_keep_one_slot_per_role_across_alternations() {
+            let mut rank = EngineRankHandles::default();
+            for role in ["prefill", "decode", "encode"] {
+                let slot = rank.pd(role).expect("role within cap");
+                slot.kv_transfer_latency = Some(Gauge::noop());
+            }
+            assert_eq!(rank.pd.len(), 3);
+            for role in ["prefill", "decode", "encode", "prefill", "decode"] {
+                let slot = rank.pd(role).expect("kept role stays cached");
+                assert!(
+                    slot.kv_transfer_latency.is_some(),
+                    "{role} slot was evicted"
+                );
+            }
+            assert_eq!(rank.pd.len(), 3);
+        }
+
+        #[test]
+        fn engine_pd_handles_keep_nothing_past_the_cap() {
+            let mut rank = EngineRankHandles::default();
+            for held in 0..MAX_KEPT_PD_ROLES {
+                let slot = rank
+                    .pd(&format!("pd-cap-held-{held}"))
+                    .expect("role within cap");
+                slot.prefill_queue = Some(Gauge::noop());
+            }
+            assert!(rank.pd("pd-cap-overflow").is_none());
+            assert_eq!(rank.pd.len(), MAX_KEPT_PD_ROLES);
+            for held in 0..MAX_KEPT_PD_ROLES {
+                let slot = rank
+                    .pd(&format!("pd-cap-held-{held}"))
+                    .expect("existing kept role stays cached");
+                assert!(slot.prefill_queue.is_some());
+            }
+        }
+
+        #[test]
+        fn engine_pd_handles_skip_roles_longer_than_max_label_bytes() {
+            let mut rank = EngineRankHandles::default();
+            let oversized = "x".repeat(MAX_LABEL_BYTES + 1);
+            assert!(rank.pd(&oversized).is_none());
+            assert!(rank.pd.is_empty());
+
+            let at_cap = "x".repeat(MAX_LABEL_BYTES);
+            assert!(rank.pd(&at_cap).is_some());
+            assert_eq!(rank.pd.len(), 1);
+        }
     }
 }
 
@@ -437,8 +525,8 @@ pub fn describe_series() {
     );
     describe_counter!(
         "smg_kv_event_subscription_failures_total",
-        "KV event subscription task failures by worker and reason \
-         (panic, join_error, intern_failed)"
+        "KV event subscription failures by worker and reason: a failed task (panic, join_error) \
+         or a row the model's KV index refused (intern_failed); a refused retry counts again"
     );
     describe_counter!(
         "smg_kv_event_subscriptions_total",
@@ -894,6 +982,11 @@ impl Metrics {
     /// An `increment(0)` creates a series and leaves an existing one alone, so a worker added again
     /// keeps its counts.
     pub fn init_kv_event_series(worker_url: &str) {
+        Self::init_kv_event_counters(worker_url);
+        gauge!("smg_kv_event_degraded_ranks", "worker" => intern_string(worker_url)).set(0.0);
+    }
+
+    pub(crate) fn init_kv_event_counters(worker_url: &str) {
         let worker = intern_string(worker_url);
         for outcome in [
             "replay_requested",
@@ -940,13 +1033,11 @@ impl Metrics {
             .increment(0);
         counter!("smg_kv_event_cap_refused_stores_total", "worker" => Arc::clone(&worker))
             .increment(0);
-        counter!("smg_kv_event_cap_refused_blocks_total", "worker" => Arc::clone(&worker))
-            .increment(0);
-        gauge!("smg_kv_event_degraded_ranks", "worker" => worker).set(0.0);
+        counter!("smg_kv_event_cap_refused_blocks_total", "worker" => worker).increment(0);
     }
 
-    /// Record a KV event subscription task failure (panic, join error, or
-    /// worker-id intern failure)
+    /// Record a KV event subscription failure: a failed task, or a row the
+    /// model's index refused (`intern_failed`), where a refused retry counts again.
     pub fn record_kv_event_subscription_failure(worker_url: &str, reason: &'static str) {
         let worker_interned = intern_string(worker_url);
         counter!(
@@ -955,6 +1046,14 @@ impl Metrics {
             "reason" => reason
         )
         .increment(1);
+    }
+
+    pub(crate) fn kv_event_join_error_counter(worker_url: &str) -> metrics::Counter {
+        counter!(
+            "smg_kv_event_subscription_failures_total",
+            "worker" => intern_string(worker_url),
+            "reason" => "join_error"
+        )
     }
 
     /// Count a KV event stream connecting, the first time and at every reconnect.
@@ -974,6 +1073,10 @@ impl Metrics {
             "error" => error
         )
         .increment(1);
+    }
+
+    pub(crate) fn kv_events_unavailable_gauge(worker_url: &str) -> metrics::Gauge {
+        gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
     }
 
     /// Set whether a worker's backend serves no KV events (`UNIMPLEMENTED` or a latched
@@ -1483,45 +1586,39 @@ impl Metrics {
                 Some(ranks) => Some(ranks.entry(dp_rank).or_default()),
                 None => handles::engine_rank(by_model, model_id, dp_rank),
             };
-            let recorded = rank
-                .map(|rank| {
-                    Self::set_engine_rank_gauges(rank, worker_url, model_id, role, dp_rank, view);
-                })
-                .is_some();
-            if recorded {
+            if let Some(rank) = rank {
+                Self::set_engine_rank_gauges(Some(rank), worker_url, model_id, role, dp_rank, view);
                 return;
             }
         }
-        Self::set_engine_rank_gauges(
-            &mut handles::EngineRankHandles::default(),
-            worker_url,
-            model_id,
-            role,
-            dp_rank,
-            view,
-        );
+        Self::set_engine_rank_gauges(None, worker_url, model_id, role, dp_rank, view);
     }
 
     fn set_engine_rank_gauges(
-        rank: &mut handles::EngineRankHandles,
+        mut rank: Option<&mut handles::EngineRankHandles>,
         worker_url: &str,
         model_id: &str,
         role: &'static str,
         dp_rank: i32,
         view: &RankMetricsView<'_>,
     ) {
+        let mut unkept_core = None;
+        let mut unkept_kv_capacity = None;
+        let (core_slot, kv_capacity_slot) = match rank.as_deref_mut() {
+            Some(rank) => (&mut rank.core, &mut rank.kv_capacity),
+            None => (&mut unkept_core, &mut unkept_kv_capacity),
+        };
         // A worker of another role at the URL is another registration, which drops the kept
         // handles: one that still names another role here is not this writer's.
-        if rank
-            .core
+        if core_slot
             .as_ref()
             .is_some_and(|core| !std::ptr::eq(core.registered, role) && core.role.as_ref() != role)
         {
-            rank.core = None;
-            rank.kv_capacity = None;
+            *core_slot = None;
+            *kv_capacity_slot = None;
         }
         let mut labels = None;
-        let core = rank.core.get_or_insert_with(|| {
+        let core = core_slot.get_or_insert_with(|| {
             handles::EngineCoreHandles::new(
                 handles::engine_labels(&mut labels, worker_url, model_id, dp_rank),
                 role,
@@ -1533,7 +1630,7 @@ impl Metrics {
         core.gen_throughput.set(view.gen_throughput);
         core.cache_hit_rate.set(view.cache_hit_rate);
         if let Some(capacity) = view.kv_capacity_tokens {
-            rank.kv_capacity
+            kv_capacity_slot
                 .get_or_insert_with(|| {
                     handles::engine_gauge(
                         "smg_engine_kv_capacity_tokens",
@@ -1548,7 +1645,14 @@ impl Metrics {
             if rank_pd_mask(pd_load) == 0 {
                 continue;
             }
-            let pd = rank.pd(pd_load.role);
+            let mut unkept_pd;
+            let pd = match rank.as_deref_mut().and_then(|rank| rank.pd(pd_load.role)) {
+                Some(kept) => kept,
+                None => {
+                    unkept_pd = handles::EnginePdHandles::new(pd_role_label(pd_load.role));
+                    &mut unkept_pd
+                }
+            };
             for (slot, name, value) in [
                 (
                     &mut pd.kv_transfer_latency,
@@ -1610,6 +1714,49 @@ impl Metrics {
         }
         handles::worker_set_changed();
         STRING_INTERNER.remove(worker_url);
+    }
+
+    /// Records `smg_pd_admission_window` for `worker` and marks its metric handles so
+    /// plain-recorder cleanup resets only previously published gauges.
+    pub fn set_pd_admission_window(worker: &dyn Worker, window: Option<u16>) {
+        if let Some(handles) = worker.metric_handles() {
+            handles.mark_pd_window_published();
+        }
+        let label = intern_string(worker.url());
+        gauge!(PD_ADMISSION_WINDOW, "worker" => label).set(window.map_or(0.0, f64::from));
+    }
+
+    /// Drops `smg_pd_admission_window` from the per-worker series store, or resets it to zero on a
+    /// plain recorder when `worker` previously published a window gauge.
+    pub(crate) fn clear_pd_admission_window(worker: &dyn Worker, remove_from_series: bool) {
+        let store = series::installed().map(Arc::as_ref);
+        if remove_from_series || store.is_none() {
+            Self::clear_pd_admission_window_with(worker, store);
+        }
+    }
+
+    /// Transfers the `smg_pd_admission_window` published flag across a same-URL Decode-to-Decode
+    /// replacement so plain-recorder removal resets the gauge even before republication runs.
+    pub(crate) fn carry_pd_admission_window_published(old: &dyn Worker, new: &dyn Worker) {
+        if old
+            .metric_handles()
+            .is_some_and(WorkerHandles::take_pd_window_published)
+        {
+            if let Some(handles) = new.metric_handles() {
+                handles.mark_pd_window_published();
+            }
+        }
+    }
+
+    fn clear_pd_admission_window_with(worker: &dyn Worker, store: Option<&series::WorkerSeries>) {
+        let published = worker
+            .metric_handles()
+            .is_some_and(WorkerHandles::take_pd_window_published);
+        if let Some(store) = store {
+            store.remove_gauge(PD_ADMISSION_WINDOW, worker.url());
+        } else if published {
+            gauge!(PD_ADMISSION_WINDOW, "worker" => worker.url().to_owned()).set(0.0);
+        }
     }
 
     /// Callers pass an existing `Arc<str>` URL label so clearing never re-interns a removed

@@ -147,6 +147,8 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
     replica.write(ENCODE, Role::Encode, any(GRPC));
     let generation = replica.generation();
     assert_eq!(generation.members().len(), 8);
+    let unstated_before = replica.objects.unstated();
+    assert!(unstated_before >= 1);
 
     let singles = [
         (SINGLE_0, any(HTTP)),
@@ -165,7 +167,7 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
         replica.lent(&generation, Role::Encode),
         [(ENCODE, any(GRPC))]
     );
-    assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
+    assert_eq!(replica.objects.unstated(), unstated_before, "no cut on ask");
 
     let single = replica.objects.reach(&generation, Role::Single);
     assert!(!single.whole(None), "one gateway alone dials a single");
@@ -185,11 +187,12 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     assert_eq!(before.members().len(), 2);
 
     replica.remove(SINGLE_0);
-    let reach = replica.objects.reach(&before, Role::Single);
+    let lazy = Members::of(Arc::clone(before.members()));
+    let reach = replica.objects.reach(&lazy, Role::Single);
     assert_eq!(reach.workers.as_ref(), [local(3, HTTP)]);
     assert_eq!(replica.objects.unstated(), 1);
     let stood = [(SINGLE_1, local(3, HTTP))];
-    assert_eq!(replica.lent(&before, Role::Single), stood);
+    assert_eq!(replica.lent(&lazy, Role::Single), stood);
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
 
     let next = replica.generation();
@@ -223,8 +226,8 @@ fn a_built_holders_next_generation_states_a_reach_that_moved() {
 #[test]
 fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
     let replica = Replica::new();
-    replica.register_stray();
     replica.write(SINGLE_0, Role::Single, local(3, HTTP));
+    replica.register_stray();
     let generation = replica.generation();
     let start = Barrier::new(8);
     let ask = |reach_first: bool| {

@@ -9,20 +9,28 @@ fn options(include_usage: Option<bool>, continuous: Option<bool>) -> StreamOptio
 }
 
 #[test]
-fn wire_follows_the_profile_alone() {
-    assert_eq!(Wire::of(ProviderProfile::DeepSeek), Wire::DeepSeek);
-    assert_eq!(Wire::of(ProviderProfile::Minimax), Wire::Minimax);
+fn the_model_refines_only_the_selected_profile() {
+    assert_eq!(
+        Wire::of(ProviderProfile::DeepSeek, "MiniMax-M3.1-Flash"),
+        Wire::DeepSeek
+    );
+    assert_eq!(Wire::of(ProviderProfile::Minimax, "opaque"), Wire::Minimax);
     for profile in [
         ProviderProfile::Generic,
         ProviderProfile::OpenAi,
         ProviderProfile::Kimi,
         ProviderProfile::Zai,
     ] {
-        assert_eq!(Wire::of(profile), Wire::OpenAi, "{profile:?}");
+        assert_eq!(
+            Wire::of(profile, "MiniMax-M3.1-Flash"),
+            Wire::OpenAi,
+            "{profile:?}"
+        );
     }
     for (model, wire) in [
         ("deepseek-flash", Wire::DeepSeek),
         ("MiniMax-M3", Wire::Minimax),
+        ("MiniMax-M3.1-Flash", Wire::MinimaxM31Flash),
         ("gpt-4o", Wire::OpenAi),
         ("self-hosted-model", Wire::OpenAi),
     ] {
@@ -38,7 +46,7 @@ fn openai_stream_reads_the_clients_options() {
         continuous_usage,
         final_usage_on: FinalUsageOn::UsageChunk,
     };
-    for wire in [Wire::OpenAi, Wire::Minimax] {
+    for wire in [Wire::OpenAi, Wire::Minimax, Wire::MinimaxM31Flash] {
         assert_eq!(wire.stream(None), shape(false, false), "{wire:?}");
         for (include, continuous, expected) in [
             (Some(true), Some(true), shape(true, true)),
@@ -80,10 +88,15 @@ fn deepseek_stream_closes_on_the_last_finish_chunk() {
 
 #[test]
 fn rechunk_names_its_vendor() {
-    for wire in [Wire::OpenAi, Wire::DeepSeek, Wire::Minimax] {
+    for wire in [
+        Wire::OpenAi,
+        Wire::DeepSeek,
+        Wire::Minimax,
+        Wire::MinimaxM31Flash,
+    ] {
         assert_eq!(
             wire.rechunk_policy().is_some(),
-            wire == Wire::Minimax,
+            matches!(wire, Wire::Minimax | Wire::MinimaxM31Flash),
             "{wire:?}"
         );
     }

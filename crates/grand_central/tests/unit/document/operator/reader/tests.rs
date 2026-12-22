@@ -334,12 +334,12 @@ fn a_read_is_the_bound_and_then_the_forms_reader() {
 #[test]
 fn a_refusal_names_its_place_and_what_a_writer_does() {
     const QUOTES: &str = "text that reads as a number, a boolean or a null is written in quotes";
-    const EMPTY: &str =
-        "a key with nothing under it is a null: take the key out, or write [] or {}";
+    const EMPTY_SEQ: &str = "a key with nothing under it is a null: take the key out, or write []";
+    const EMPTY_MAP: &str = "a key with nothing under it is a null: take the key out, or write {}";
     const NO_TEXT: &str =
         "a key with nothing under it is a null: take the key out, or write its text in quotes";
-    const EMPTY_ITEM: &str =
-        "a list item with nothing in it is a null: take the item out, or write [] or {}";
+    const EMPTY_MAP_ITEM: &str =
+        "a list item with nothing in it is a null: take the item out, or write {}";
     const NO_TEXT_ITEM: &str =
         "a list item with nothing in it is a null: take the item out, or write its text in quotes";
     let document = |profile: &str, more: &str| {
@@ -366,11 +366,15 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         ),
         (
             document("{pick: random, score: }", ""),
-            format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY}"),
+            format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY_SEQ}"),
         ),
         (
             document("{pick: random}", "signals:\n"),
-            format!("signals: invalid type: null, expected a map: {EMPTY}"),
+            format!("signals: invalid type: null, expected a map: {EMPTY_MAP}"),
+        ),
+        (
+            document("{pick: random}", "view:\n"),
+            format!("view: invalid type: null, expected struct ViewSpec: {EMPTY_MAP}"),
         ),
         (
             document("{pick: random}", "view:\n  headers: [~]\n"),
@@ -382,11 +386,11 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         ),
         (
             document("{pick: random}", "bindings:\n-\n"),
-            format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_ITEM}"),
+            format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_MAP_ITEM}"),
         ),
         (
             document("{pick: random}", "bindings:\n- labels:\n"),
-            format!("bindings[0].labels: invalid type: null, expected a sequence: {EMPTY}"),
+            format!("bindings[0].labels: invalid type: null, expected a sequence: {EMPTY_SEQ}"),
         ),
         (
             document("{pick: random}", "view:\n  boundaries: [~]\n"),
@@ -416,7 +420,9 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         document("{pick: random}", "more: 1\n").as_bytes(),
     );
     assert!(unknown.starts_with("not a policy spec in yaml: more: unknown field `more`"));
-    assert!(!unknown.contains(QUOTES) && !unknown.contains(EMPTY));
+    assert!(
+        !unknown.contains(QUOTES) && !unknown.contains(EMPTY_SEQ) && !unknown.contains(EMPTY_MAP)
+    );
     let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"bindings":[{"match":{"model":123},"profile":"default"}]}"#;
     assert_eq!(
         refusal(Format::Json, json),
@@ -521,6 +527,41 @@ fn an_admission_that_writes_a_list_under_its_old_key_is_told_the_new_one() {
     let refused = refusal(Format::Yaml, elsewhere.as_bytes());
     assert!(
         refused.starts_with("not a policy spec in yaml: lines: unknown field `lines`"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_sessions_rule_that_writes_sticky_header_or_headers_is_told_view_routing_key() {
+    for (old, yaml_val, json_val) in [
+        ("sticky_header", "x-session-id", r#""x-session-id""#),
+        ("headers", "[x-session-id]", r#"["x-session-id"]"#),
+    ] {
+        let yaml = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nsessions:\n  sticky:\n    {old}: {yaml_val}\n"
+        );
+        assert_eq!(
+            refusal(Format::Yaml, yaml.as_bytes()),
+            format!(
+                "not a policy spec in yaml: sessions.sticky.{old}: the key `{old}` moved to `view.routing_key.sources`"
+            )
+        );
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}},"sessions":{{"sticky":{{"{old}":{json_val}}}}}}}"#
+        );
+        assert_eq!(
+            refusal(Format::Json, json.as_bytes()),
+            format!(
+                "not a policy spec in json: sessions.sticky.{old}: the key `{old}` moved to `view.routing_key.sources`"
+            )
+        );
+    }
+    let elsewhere =
+        "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\nsticky_header: x-session-id\n";
+    let refused = refusal(Format::Yaml, elsewhere.as_bytes());
+    assert!(
+        refused
+            .starts_with("not a policy spec in yaml: sticky_header: unknown field `sticky_header`"),
         "{refused}"
     );
 }
@@ -991,5 +1032,271 @@ fn the_crates_manifest_asks_the_json_library_for_its_exact_reading() {
             .split(',')
             .any(|feature| feature.trim() == "\"float_roundtrip\""),
         "{entry}"
+    );
+}
+
+#[test]
+fn a_list_in_a_structs_place_is_refused_in_both_forms() {
+    let base_yaml = |more: &str| {
+        format!("apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\n{more}")
+    };
+    let base_json = |more: &str| {
+        format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}}{more}}}"#
+        )
+    };
+    let cases = [
+        (
+            base_yaml("tenants:\n  \"ip:127.0.0.1\": [9]\n"),
+            base_json(r#","tenants":{"ip:127.0.0.1":[9]}"#),
+            "tenants.ip:127.0.0.1",
+            "invalid type: sequence, expected struct TenantSpec",
+        ),
+        (
+            base_yaml("tenants:\n  \"ip:127.0.0.1\": [1, 9]\n"),
+            base_json(r#","tenants":{"ip:127.0.0.1":[1,9]}"#),
+            "tenants.ip:127.0.0.1",
+            "invalid type: sequence, expected struct TenantSpec",
+        ),
+        (
+            base_yaml("tenants:\n  \"ip:127.0.0.1\": []\n"),
+            base_json(r#","tenants":{"ip:127.0.0.1":[]}"#),
+            "tenants.ip:127.0.0.1",
+            "invalid type: sequence, expected struct TenantSpec",
+        ),
+        (
+            base_yaml("plans:\n  pd-pair: [strict, after-prefill]\n"),
+            base_json(r#","plans":{"pd-pair":["strict","after-prefill"]}"#),
+            "plans.pd-pair",
+            "invalid type: sequence, expected struct PdPairPlanSpec",
+        ),
+        (
+            base_yaml("view: []\n"),
+            base_json(r#","view":[]"#),
+            "view",
+            "invalid type: sequence, expected struct ViewSpec",
+        ),
+        (
+            base_yaml("bindings: [[]]\n"),
+            base_json(r#","bindings":[[]]"#),
+            "bindings[0]",
+            "invalid type: sequence, expected struct BindingSpec",
+        ),
+        (
+            base_yaml("bindings:\n- match: []\n  profile: default\n"),
+            base_json(r#","bindings":[{"match":[],"profile":"default"}]"#),
+            "bindings[0].match",
+            "invalid type: sequence, expected struct Match",
+        ),
+        (
+            base_yaml("bindings:\n- match: {model: \"*\"}\n  profile: default\n  overload: []\n"),
+            base_json(r#","bindings":[{"match":{"model":"*"},"profile":"default","overload":[]}]"#),
+            "bindings[0].overload",
+            "invalid type: sequence, expected struct OverloadSpec",
+        ),
+        (
+            base_yaml("admissions:\n  held:\n    rate_limits: [[true]]\n"),
+            base_json(r#","admissions":{"held":{"rate_limits":[[true]]}}"#),
+            "admissions.held.rate_limits[0]",
+            "invalid type: sequence, expected struct Fields",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [{has-room: [{load.running: 1}, 10, 0.25]}]\n    pick: random\n".to_owned(),
+            r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"filter":[{"has-room":[{"load.running":1},10,0.25]}],"pick":"random"}}}"#.to_owned(),
+            "profiles.default.filter[0].has-room",
+            "invalid type: sequence, expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{least-cost: {terms: {load.queued: 1}, unreported: {over-least: [1.5]}}}]\n    pick: best\n".to_owned(),
+            r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":{"over-least":[1.5]}}}],"pick":"best"}}}"#.to_owned(),
+            "profiles.default.score[0].least-cost.unreported.over-least",
+            "invalid type: sequence, expected struct RequestCost",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{least-cost: {terms: {load.queued: 1}, unreported: [[1.5]]}}]\n    pick: best\n".to_owned(),
+            r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":[[1.5]]}}],"pick":"best"}}}"#.to_owned(),
+            "profiles.default.score[0].least-cost.unreported",
+            "invalid type: sequence, expected `missing-as-zero` or `{ over-least: { request_cost } }`",
+        ),
+        (
+            "[]\n".to_owned(),
+            "[]".to_owned(),
+            "",
+            "invalid type: sequence, expected struct PolicySpec",
+        ),
+    ];
+    for (yaml, json, path, message) in cases {
+        for (format, bytes) in [
+            (Format::Yaml, yaml.as_bytes()),
+            (Format::Json, json.as_bytes()),
+        ] {
+            let err = format
+                .read(bytes)
+                .expect_err("a list where a struct map is required must be refused");
+            assert_eq!(err.field_path(), path, "{format:?} {yaml}");
+            let expected = if path.is_empty() {
+                format!("not a policy spec in {}: {message}", format.as_str())
+            } else {
+                format!(
+                    "not a policy spec in {}: {path}: {message}",
+                    format.as_str()
+                )
+            };
+            assert_eq!(err.to_string(), expected, "{format:?} {yaml}");
+        }
+    }
+}
+
+#[test]
+fn sequence_fields_still_read_lists_in_both_forms() {
+    let yaml = "\
+apiVersion: smg.policy/v1
+view:
+  boundaries: [128, 512]
+  headers: [x-tenant]
+  zones: [us-east]
+  runtimes: [sglang]
+  routing_key:
+    sources:
+    - header: x-tenant
+profiles:
+  default:
+    filter:
+    - healthy
+    - has-room:
+        used: {load.running: 1}
+        capacity_per_worker: 10
+    score:
+    - least-cost:
+        terms: {load.queued: 1}
+        unreported:
+          over-least: {request_cost: 1.5}
+    pick: best
+admissions:
+  held:
+    rate_limits:
+    - shared: true
+      requests_per_minute: 600
+    load_limits:
+      single:
+      - limit: 4
+        metrics: [{name: load.running}]
+bindings:
+- match: {model: \"*\"}
+  profile: default
+";
+    let json = r#"{
+        "apiVersion": "smg.policy/v1",
+        "view": {
+            "boundaries": [128, 512],
+            "headers": ["x-tenant"],
+            "zones": ["us-east"],
+            "runtimes": ["sglang"],
+            "routing_key": { "sources": [{ "header": "x-tenant" }] }
+        },
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-room": { "used": { "load.running": 1 }, "capacity_per_worker": 10 } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": { "over-least": { "request_cost": 1.5 } } } }],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "held": {
+                "rate_limits": [{ "shared": true, "requests_per_minute": 600 }],
+                "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "load.running" }] }] }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    }"#;
+    let from_yaml = Format::Yaml.read(yaml.as_bytes()).expect("yaml reads");
+    let from_json = Format::Json.read(json.as_bytes()).expect("json reads");
+    assert_eq!(from_yaml, from_json);
+    assert_eq!(from_yaml.view.boundaries, [128, 512]);
+    assert_eq!(from_yaml.admissions["held"].rate_limits.len(), 1);
+    from_yaml.validate().expect("validates");
+}
+
+#[test]
+fn unreported_refuses_bad_words_colon_slip_and_bad_map_keys() {
+    let yaml_doc = |unreported: &str| {
+        format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score:\n    - least-cost:\n        terms: {{load.queued: 1}}\n        unreported: {unreported}\n    pick: best\n"
+        )
+    };
+    let json_doc = |unreported: &str| {
+        format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"score":[{{"least-cost":{{"terms":{{"load.queued":1}},"unreported":{unreported}}}}}],"pick":"best"}}}}}}"#
+        )
+    };
+    let base = "profiles.default.score[0].least-cost.unreported";
+    let cases = [
+        (
+            "over-least",
+            r#""over-least""#,
+            base.to_owned(),
+            r#"invalid value: string "over-least", expected `missing-as-zero` or `{ over-least: { request_cost } }`"#,
+        ),
+        (
+            "nonsense",
+            r#""nonsense""#,
+            base.to_owned(),
+            r#"invalid value: string "nonsense", expected `missing-as-zero` or `{ over-least: { request_cost } }`"#,
+        ),
+        (
+            "\n          missing-as-zero:",
+            r#"{"missing-as-zero":null}"#,
+            format!("{base}.missing-as-zero"),
+            "write `missing-as-zero` as a bare string with no colon, or `{ over-least: { request_cost } }`",
+        ),
+        (
+            "{}",
+            "{}",
+            format!("{base}.over-least"),
+            "missing field `over-least`",
+        ),
+        (
+            "{over-least: {request_cost: 1.5}, typo: 1}",
+            r#"{"over-least":{"request_cost":1.5},"typo":1}"#,
+            format!("{base}.typo"),
+            "unknown field `typo`, expected `over-least`",
+        ),
+    ];
+    for (yaml_val, json_val, path, message) in cases {
+        for (format, bytes) in [
+            (Format::Yaml, yaml_doc(yaml_val).into_bytes()),
+            (Format::Json, json_doc(json_val).into_bytes()),
+        ] {
+            let err = format
+                .read(&bytes)
+                .expect_err("malformed unreported must be refused");
+            assert_eq!(err.field_path(), path, "{format:?} {yaml_val}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "not a policy spec in {}: {path}: {message}",
+                    format.as_str()
+                ),
+                "{format:?} {yaml_val}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fraction_of_a_queues_limit_percent_is_refused_at_the_words_path() {
+    let refused = "admissions.held.scheduler.queues[0].limit_percent: invalid type: floating \
+                   point `5.1`, expected u8";
+    let yaml = "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\n\
+                admissions:\n  held:\n    scheduler:\n      queues:\n        \
+                - {size: 8, timeout_ms: 1000, limit_percent: 5.1}\n";
+    let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"admissions":{"held":{"scheduler":{"queues":[{"size":8,"timeout_ms":1000,"limit_percent":5.1}]}}}}"#;
+    assert_eq!(
+        refusal(Format::Yaml, yaml.as_bytes()),
+        format!("not a policy spec in yaml: {refused}")
+    );
+    assert_eq!(
+        refusal(Format::Json, json),
+        format!("not a policy spec in json: {refused}")
     );
 }

@@ -4,7 +4,6 @@ use super::*;
 use crate::{
     document::spec::tests::spec_with_score,
     engine::view::{Candidate, Constraints, Health, LoadRow, RequestFacts, WorkerId},
-    load::load_report_reader::LoadReportReader,
     stages::registry::StageRegistry,
 };
 
@@ -17,7 +16,6 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
     let entry = &spec.profiles["p"].score[0];
     let from = StageInputs {
         catalog: &catalog,
-        reports: LoadReportReader::new(None),
         signals: &[],
         plugins: &BTreeMap::new(),
     };
@@ -48,9 +46,8 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
 }
 
 #[test]
-fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
+fn built_in_stages_read_reports_at_any_age() {
     let spec = spec_with_score(r#"{"resident-work":{"request_tokens":0}}"#);
-    assert_eq!(spec.view.max_report_age_ms, None);
     let catalog = StageRegistry::builtin();
     let facts = RequestFacts {
         now_micros: 5_000_000,
@@ -84,60 +81,48 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
         headroom: 0.0,
         capacity: None,
     });
-    for (limit_ms, reads_the_old_report) in [(None, true), (Some(1_000), false)] {
-        let from = StageInputs {
-            catalog: &catalog,
-            reports: LoadReportReader::new(limit_ms),
-            signals: &[],
-            plugins: &BTreeMap::new(),
-        };
-        let Scored::Typed(stage) = scored(
-            &spec.profiles["p"].score[0],
-            "p",
-            &At::new("profiles.p.score[0]"),
-            from,
-            SentSettings::default(),
-            &mut SentSlot::default(),
-        )
-        .expect("a built-in scorer") else {
-            panic!("a typed scorer");
-        };
-        let scorer = scorer_of(
-            &stage,
-            Gates::of(None, None, None),
-            false,
-            &spec.view.boundaries,
-            from,
-            || panic!("resident-work reads no sends"),
-            &At::new("profiles.p.score[0].resident-work"),
-        )
-        .expect("valid parameters");
-        let scores = |rows: &[Candidate]| {
-            let mut out = [0.0; 3];
-            scorer.score(&facts, rows, &[0, 1, 2], &mut out);
-            out
-        };
-        let (of_old, of_fresh) = (scores(&old), scores(&fresh));
-        assert_eq!(
-            of_old == of_fresh,
-            reads_the_old_report,
-            "the scorer under the limit {limit_ms:?} scores {of_old:?} and {of_fresh:?}"
-        );
-        let filter = filter_of(
-            &room,
-            from,
-            || panic!("the rule reads no sends"),
-            &At::new("profiles.p.filter[0].has-room"),
-        )
-        .expect("a valid rule");
-        let cx = Constraints::default();
-        assert_eq!(
-            filter.keep(&facts, &old[0], &cx),
-            reads_the_old_report,
-            "the filter under the limit {limit_ms:?}"
-        );
-        assert!(filter.keep(&facts, &fresh[0], &cx));
-    }
+    let from = StageInputs {
+        catalog: &catalog,
+        signals: &[],
+        plugins: &BTreeMap::new(),
+    };
+    let Scored::Typed(stage) = scored(
+        &spec.profiles["p"].score[0],
+        "p",
+        &At::new("profiles.p.score[0]"),
+        from,
+        SentSettings::default(),
+        &mut SentSlot::default(),
+    )
+    .expect("a built-in scorer") else {
+        panic!("a typed scorer");
+    };
+    let scorer = scorer_of(
+        &stage,
+        Gates::of(None, None, None),
+        false,
+        &spec.view.boundaries,
+        from,
+        || panic!("resident-work reads no sends"),
+        &At::new("profiles.p.score[0].resident-work"),
+    )
+    .expect("valid parameters");
+    let scores = |rows: &[Candidate]| {
+        let mut out = [0.0; 3];
+        scorer.score(&facts, rows, &[0, 1, 2], &mut out);
+        out
+    };
+    assert_eq!(scores(&old), scores(&fresh));
+    let filter = filter_of(
+        &room,
+        from,
+        || panic!("the rule reads no sends"),
+        &At::new("profiles.p.filter[0].has-room"),
+    )
+    .expect("a valid rule");
+    let cx = Constraints::default();
+    assert!(filter.keep(&facts, &old[0], &cx));
+    assert!(filter.keep(&facts, &fresh[0], &cx));
 }
 
 #[test]
@@ -146,7 +131,6 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
     let catalog = StageRegistry::builtin();
     let from = StageInputs {
         catalog: &catalog,
-        reports: LoadReportReader::new(None),
         signals: &[],
         plugins: &BTreeMap::new(),
     };

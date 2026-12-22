@@ -409,6 +409,9 @@ impl Config {
                 "--prefill-first" => {
                     cfg.engine.prefill_first = parse(value(&mut args, &flag)?, &flag)?;
                 }
+                "--prefill-plan-ahead" => {
+                    cfg.engine.prefill_plan_ahead = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--reserve-full-isl" => {
                     cfg.engine.reserve_full_isl = parse(value(&mut args, &flag)?, &flag)?;
                 }
@@ -488,7 +491,7 @@ impl Config {
             }
             // The decode fit was measured against the calibration's pool: a
             // smaller pool from the flags changes room, not step time.
-            if c.kv_capacity_tokens.is_some() {
+            if c.kv_capacity_tokens.is_some() && cfg.engine.timing.reads_utilisation() {
                 cfg.engine.decode_reference_tokens = c.kv_capacity_tokens;
             }
             if !overhead_given {
@@ -497,6 +500,9 @@ impl Config {
         }
         if let Some(blocks) = kv_blocks {
             cfg.engine.kv_capacity_tokens = blocks * u64::from(cfg.engine.block_size);
+        }
+        if cfg.engine.block_size == 0 {
+            return Err("--block-size must be at least 1".to_string());
         }
         if cfg.http_count == 0 && cfg.grpc_count == 0 && cfg.zmq_count == 0 {
             return Err(format!(
@@ -538,6 +544,13 @@ impl Config {
         cfg.check_worker_overrides()?;
         cfg.check_load_values()?;
         cfg.check_global_l3()?;
+        if cfg.engine.prefill_plan_ahead && !cfg.engine.prefill_first {
+            return Err(
+                "--prefill-plan-ahead true fixes the next pass when a prefill-only pass runs or \
+                 prefill work waits: it needs --prefill-first true"
+                    .to_string(),
+            );
+        }
         if cfg.kv_events_wire == Wire::Sglang && cfg.engine.kv_cache_groups.len() > 1 {
             return Err(
                 "--kv-cache-groups names several groups, but the SGLang wire (--kv-events-wire \
@@ -554,6 +567,9 @@ impl Config {
         }
         if cfg.zmq_count > 0 && cfg.zmq_handshake.is_none() {
             return Err("--zmq-handshake <ipc://…> is required when --zmq-count > 0".to_string());
+        }
+        if cfg.zmq_count > 0 && cfg.context_length == 0 {
+            return Err("--context-length must be at least 1 when --zmq-count > 0".to_string());
         }
         if cfg.zmq_lockstep && cfg.zmq_count < 2 {
             return Err(
@@ -658,18 +674,27 @@ impl Config {
 
 impl Config {
     pub fn engine_for(&self, worker: &str) -> EngineParams {
+        let mut params = self.engine_params_for(worker);
+        if !worker.starts_with("http:") {
+            params.output_table = crate::script::output_table(self);
+        }
+        params
+    }
+
+    /// The worker's limits and overrides, without the tokenizer's output table (so no tokenizer
+    /// load); spawn an engine from [`Config::engine_for`], which attaches it.
+    pub(crate) fn engine_params_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine.clone();
         if let Some(&tokens) = self.worker_kv_tokens.get(worker) {
-            params
-                .decode_reference_tokens
-                .get_or_insert(params.kv_capacity_tokens);
+            if params.timing.reads_utilisation() {
+                params
+                    .decode_reference_tokens
+                    .get_or_insert(params.kv_capacity_tokens);
+            }
             params.kv_capacity_tokens = tokens;
         }
         if let Some(&scale) = self.worker_pass_time_scale.get(worker) {
             params.pass_time_scale = scale;
-        }
-        if !worker.starts_with("http:") {
-            params.output_table = crate::script::output_table(self);
         }
         params
     }
@@ -744,7 +769,7 @@ impl Config {
             }
         }
         let block = u64::from(self.engine.block_size);
-        let reads_utilisation = !matches!(self.engine.timing, TimingModel::Linear { .. });
+        let reads_utilisation = self.engine.timing.reads_utilisation();
         let fleet = self.engine.kv_capacity_tokens;
         let cap = self
             .engine
@@ -1082,8 +1107,8 @@ pub fn usage() -> String {
        --output-seed <request-id|prompt>  synthetic output identity (default request-id);\n\
                                 prompt ignores transport IDs for repeatable cross-router output\n\
        --timing <polynomial|linear|fit:<path>>  pass duration model (default polynomial);\n\
-                                fit:<path> reads a hardware calibration JSON (polynomials, KV capacity,\n\
-                                block size, per-request overhead; flags given explicitly win)\n\
+                                fit:<path> reads a hardware calibration JSON (point tables or polynomials,\n\
+                                KV capacity, block size, per-request overhead; flags given explicitly win)\n\
        --prefill-poly <a,b,c>   prefill ms = a + b*T + c*T^2 over uncached tokens T in the pass\n\
                                 (default 16.50142,1.518344e-2,4.209989e-7)\n\
        --decode-poly <a,b,c>    decode ms = max(1, a + b*u + c*u^2) over KV utilisation u\n\
@@ -1117,6 +1142,10 @@ pub fn usage() -> String {
        --block-size <n>         cache block/page size in tokens (default 16)\n\
        --prefix-cache <bool>    enable prefix caching + KV events (default true)\n\
        --prefill-first <bool>   SGLang-style: a pass with prefill runs prefill only (default false)\n\
+       --prefill-plan-ahead <bool>  with --prefill-first true: fix the next pass when a\n\
+                                prefill-only pass is put together or prefill work is left waiting,\n\
+                                so arrivals during that pass wait until the pass after (default\n\
+                                false; needs --prefill-first true)\n\
        --reserve-full-isl <bool>  admit a prompt only with KV room for all of it beyond its cached\n\
                                 blocks, head-of-line (vLLM's scheduler_reserve_full_isl; default true)\n\
        --context-length <n>     advertised context length (default 32768)\n\
@@ -1564,6 +1593,60 @@ mod tests {
             let err = zmq(worker).expect_err("not a rank of the process");
             assert!(err.contains("no worker of this process"), "{worker}: {err}");
         }
+    }
+
+    #[test]
+    fn fit_with_decode_table_skips_utilisation_cap_and_reference() {
+        let dir = tempfile::tempdir().expect("tempdir for calibration");
+        let fit = dir.path().join("fit-batch.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[1, 6], [8, 7], [32, 10], [128, 14]],
+                "kv_capacity_tokens": 393216}"#,
+        )
+        .expect("write calibration");
+        let timing = format!("fit:{}", fit.display());
+        let cfg = parse(&[
+            "--engine",
+            "realistic",
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--timing",
+            &timing,
+            "--kv-blocks",
+            "8192",
+            "--worker-kv-tokens",
+            "grpc:19000=400000",
+        ])
+        .expect("decode table reads no utilisation, so larger worker pool is allowed");
+        assert!(!cfg.engine.timing.reads_utilisation());
+        assert_eq!(cfg.engine.decode_reference_tokens, None);
+        let worker = cfg.engine_for("grpc:19000");
+        assert_eq!(worker.kv_capacity_tokens, 400_000);
+        assert_eq!(worker.decode_reference_tokens, None);
+
+        let bad = dir.path().join("fit-bad.json");
+        std::fs::write(
+            &bad,
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[0, 6], [8, 7]]}"#,
+        )
+        .expect("write bad calibration");
+        let err = parse(&[
+            "--engine",
+            "realistic",
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--timing",
+            &format!("fit:{}", bad.display()),
+        ])
+        .expect_err("zero batch in decode table is rejected");
+        assert!(err.contains("decode_table_vs_batch_ms"), "{err}");
     }
 
     #[test]
@@ -2334,5 +2417,77 @@ mod tests {
         let no_period =
             parse(&[&two[..], &["--zmq-lockstep"]].concat()).expect_err("no step period");
         assert!(no_period.contains("--zmq-step-ms"), "{no_period}");
+    }
+
+    #[test]
+    fn block_size_must_be_at_least_one() {
+        let flag = parse(&["--http-count", "1", "--block-size", "0"])
+            .expect_err("zero --block-size is refused");
+        assert!(flag.contains("--block-size"), "{flag}");
+
+        let dir = tempfile::tempdir().expect("tempdir for calibration");
+        let fit = dir.path().join("zero-block.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill": [16.5, 0.015, 4e-7], "decode": [5.7, 54.0, -25.7], "block_size": 0}"#,
+        )
+        .expect("write calibration");
+        let timing = format!("fit:{}", fit.display());
+        let from_fit = parse(&["--http-count", "1", "--timing", &timing])
+            .expect_err("zero calibration block_size is refused");
+        assert!(from_fit.contains("--block-size"), "{from_fit}");
+
+        let overridden = parse(&[
+            "--http-count",
+            "1",
+            "--timing",
+            &timing,
+            "--block-size",
+            "16",
+        ])
+        .expect("explicit --block-size overrides zero in calibration");
+        assert_eq!(overridden.engine.block_size, 16);
+    }
+
+    #[test]
+    fn zmq_context_length_must_be_at_least_one() {
+        let err = parse(&[
+            "--zmq-handshake",
+            "ipc:///tmp/mock-handshake",
+            "--zmq-count",
+            "1",
+            "--context-length",
+            "0",
+        ])
+        .expect_err("zero --context-length is refused for ZMQ ranks");
+        assert!(err.contains("--context-length"), "{err}");
+
+        let ok = parse(&["--http-count", "1", "--context-length", "0"])
+            .expect("HTTP keeps zero --context-length accepted");
+        assert_eq!(ok.context_length, 0);
+    }
+
+    #[test]
+    fn prefill_plan_ahead_defaults_off_and_needs_prefill_first() {
+        let with = |flags: &[&str]| parse(&[&["--http-count", "1"][..], flags].concat());
+        assert!(!with(&[]).expect("defaults").engine.prefill_plan_ahead);
+        assert!(
+            !with(&["--prefill-plan-ahead", "false"])
+                .expect("explicit false")
+                .engine
+                .prefill_plan_ahead
+        );
+        let on = with(&["--prefill-first", "true", "--prefill-plan-ahead", "true"]).expect("on");
+        assert!(on.engine.prefill_first && on.engine.prefill_plan_ahead);
+        for flags in [
+            &["--prefill-plan-ahead", "true"][..],
+            &["--prefill-first", "false", "--prefill-plan-ahead", "true"][..],
+        ] {
+            let err = with(flags).expect_err("needs --prefill-first true");
+            assert!(
+                err.contains("--prefill-plan-ahead") && err.contains("--prefill-first"),
+                "{err}"
+            );
+        }
     }
 }

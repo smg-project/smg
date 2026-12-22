@@ -1,17 +1,20 @@
-use std::{mem, sync::Arc, time::Instant};
+use std::{cell::RefCell, mem, sync::Arc, thread, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{Asked, Counts, GatewayId, Room, Rooms, TicketEnd, DISPATCH_TTL};
 #[cfg(any(test, feature = "controller"))]
-use super::{Stands, Ticket};
+use super::Stands;
+use super::{
+    Asked, Carried, Counts, GatewayId, Room, Rooms, SpareWaiters, Ticket, TicketEnd, Tickets,
+    DISPATCH_TTL,
+};
 
 #[derive(Debug)]
-pub(super) struct Paid {
+pub(crate) struct Paid {
     pub(super) under: u64,
     pub(super) filed_under: u64,
     pub(super) cached: u32,
-    pub(super) held_blocks: u16,
+    pub(super) held_tokens: u32,
     issued: Instant,
     gateway: GatewayId,
     admission: Arc<str>,
@@ -24,9 +27,46 @@ pub(super) struct Paid {
     counts: Counts,
     /// Kept when its end is counted: a request whose turn came starved is never put out.
     starved: bool,
+    /// Set on unwind-restored records whose admission decision was already counted once.
+    unwound: bool,
 }
 
 impl Paid {
+    pub(super) fn from_turned(ticket: Ticket, turned: Instant, spares: &mut SpareWaiters) -> Self {
+        let deadline = ticket.waiter.deadline;
+        spares.keep(ticket.waiter);
+        Self {
+            under: ticket.under,
+            filed_under: ticket.filed_under,
+            cached: ticket.charged_cached,
+            held_tokens: ticket.held_tokens,
+            issued: ticket.issued,
+            gateway: ticket.gateway,
+            admission: ticket.admission,
+            band: ticket.stated,
+            model: ticket.model,
+            pools: ticket.pools,
+            turned: Some(turned),
+            deadline,
+            counts: Counts::Nothing,
+            starved: ticket.starved,
+            unwound: false,
+        }
+    }
+
+    pub(in crate::engine::in_process) fn carried(&self, seed: u64, now: Instant) -> Carried {
+        let waited = self
+            .turned
+            .unwrap_or(now)
+            .saturating_duration_since(self.issued);
+        Carried {
+            seed,
+            waited,
+            held_tokens: self.held_tokens,
+            under: Some(self.under),
+        }
+    }
+
     fn is_of(&self, gateway: GatewayId, admission: &str, model: &str, pools: u8) -> bool {
         let named = self.turned.is_some() || *self.admission == *admission;
         self.gateway == gateway && *self.model == *model && self.pools == pools && named
@@ -34,6 +74,10 @@ impl Paid {
 
     pub(super) fn owed(&self) -> bool {
         self.counts != Counts::Nothing
+    }
+
+    pub(super) fn returned(&self) -> bool {
+        self.owed() || self.unwound
     }
 
     pub(super) fn starved(&self) -> bool {
@@ -81,7 +125,7 @@ impl ChargedHere {
                 under: ticket.under,
                 filed_under: ticket.filed_under,
                 cached: ticket.charged_cached,
-                held_blocks: ticket.held_blocks,
+                held_tokens: ticket.held_tokens,
                 issued: ticket.issued,
                 gateway: ticket.gateway,
                 admission: Arc::clone(&ticket.admission),
@@ -92,6 +136,7 @@ impl ChargedHere {
                 deadline: ticket.waiter.deadline,
                 counts: ticket.counts,
                 starved: ticket.starved,
+                unwound: false,
             };
             Some((id, paid))
         };
@@ -124,12 +169,12 @@ impl ChargedHere {
         }
     }
 
-    /// The gateway gave request `id` up: its charge is no one's to claim.
-    #[cfg(feature = "controller")]
+    /// The gateway gave request `id` up, counted as `end`: its charge is no one's to claim.
     pub(super) fn release(
         &mut self,
         id: u64,
         gateway: GatewayId,
+        end: TicketEnd,
         rooms: &impl Rooms,
         now: Instant,
     ) {
@@ -137,7 +182,12 @@ impl ChargedHere {
             return;
         }
         if let Some(mut paid) = self.0.remove(&id) {
-            paid.ended(rooms, TicketEnd::Client, now);
+            let until = if end == TicketEnd::Waited {
+                paid.deadline.min(now)
+            } else {
+                now
+            };
+            paid.ended(rooms, end, until);
         }
     }
 
@@ -169,9 +219,9 @@ impl ChargedHere {
             .then_some((paid.under, paid.filed_under))
     }
 
-    pub(super) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+    pub(super) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
         let paid = self.0.get(&id)?;
-        (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_blocks)
+        (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_tokens)
     }
 
     pub(super) fn take(
@@ -190,5 +240,40 @@ impl ChargedHere {
         }
         paid.ended(rooms, TicketEnd::Client, now);
         None
+    }
+
+    pub(super) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
+        let p = self.0.get(&id)?;
+        (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", model, pools))
+            .then_some((p.under, p.cached))
+    }
+
+    pub(super) fn take_cached(&mut self, id: u64) -> Option<u32> {
+        self.0.get_mut(&id).map(|p| mem::replace(&mut p.cached, 0))
+    }
+}
+
+thread_local! {
+    /// Strict LIFO stack paired with `!Send` `Booking`: every [`push_taken`] is popped once by
+    /// `Booking::end_turn` or `Booking::drop_turn` on the same thread.
+    static TAKEN: RefCell<Vec<(Arc<Tickets>, u64, Paid)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(in crate::engine::in_process) fn push_taken(tickets: Arc<Tickets>, id: u64, paid: Paid) {
+    TAKEN.with_borrow_mut(|s| s.push((tickets, id, paid)));
+}
+
+pub(in crate::engine::in_process) fn clear_taken_cached() {
+    TAKEN.with_borrow_mut(|s| _ = s.last_mut().map(|(_, _, p)| p.cached = 0));
+}
+
+pub(in crate::engine::in_process) fn pop_taken(restore: bool) {
+    let popped = TAKEN.with_borrow_mut(Vec::pop);
+    if let Some((t, id, mut p)) = popped.filter(|_| restore && thread::panicking()) {
+        p.unwound = true;
+        let mut file = t.file.lock();
+        if !file.tickets.contains_key(&id) {
+            file.charged_here.0.entry(id).or_insert(p);
+        }
     }
 }

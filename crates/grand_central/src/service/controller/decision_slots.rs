@@ -22,6 +22,7 @@ use tokio::sync::{
 use tracing::{error, info, warn};
 
 use super::{
+    frame_block_sizes::{FrameBlockSizes, SharedSaid},
     frame_decision::{
         self,
         filing::{self, DecodeUnissued},
@@ -434,6 +435,7 @@ struct Mark {
 struct Shared {
     mark: Mark,
     samples: OnceLock<Box<[Mutex<Samples>]>>,
+    block_sizes: SharedSaid,
 }
 
 type Answered = Result<(u64, Decision, Option<wire::Leased>), Reason>;
@@ -466,11 +468,7 @@ impl Shared {
             let read = lists.of(request);
             let mut facts = request.facts(&read, 0, 0);
             if estimates {
-                let (held, block) = frame_decision::estimate_taken();
-                if held != 0 {
-                    facts.held_blocks = held;
-                    facts.block_size = block;
-                }
+                facts.held_tokens = frame_decision::estimate_taken();
             }
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position_of(&facts),
@@ -541,7 +539,7 @@ impl DecisionSlots {
         }
         // A replica's shared state gave the store its word already, and the
         // first stays: this gives it for deciders started with no such state.
-        lifecycle::tells(&reads.store, &reads.objects);
+        lifecycle::tells(&reads.store, &reads.objects, reads.loads.clone());
         let told = Arc::new(watch::Sender::new(false));
         let shared = Arc::new(Shared::default());
         let queues = (0..deciders)
@@ -551,6 +549,7 @@ impl DecisionSlots {
                     reads: reads.clone(),
                     frames: FrameBuffers::default(),
                     loads: FrameLoads::of(reads.loads.clone()),
+                    block_sizes: FrameBlockSizes::of(reads.objects.kv_tables()),
                     sample_count: SampleCount::default(),
                     faulted: false,
                     caught: false,
@@ -649,6 +648,7 @@ struct Deciding {
     reads: Reads,
     frames: FrameBuffers,
     loads: FrameLoads,
+    block_sizes: FrameBlockSizes,
     sample_count: SampleCount,
     faulted: bool,
     caught: bool,
@@ -748,15 +748,15 @@ impl Deciding {
         let wire::Decided::Decision { lease, minted, .. } = answer else {
             return;
         };
+        let abandoned = ReleaseReason::Abandoned;
         // A ticket the answer minted goes too: no gateway heard its number.
         if let Some(ticket) = minted {
-            lifecycle::ticket_given_up(&self.reads.store, gateway, ticket);
+            lifecycle::ticket_given_up(&self.reads.store, gateway, ticket, abandoned);
         }
         let Some(leased) = lease else {
             return;
         };
         let hand = Hand::new(gateway);
-        let abandoned = ReleaseReason::Abandoned;
         leased.given_up(&self.reads.store, &hand, abandoned);
         // The decider is at work at that file, so the hand left the frame
         // to it: it takes the turn here.
@@ -1066,11 +1066,11 @@ impl Deciding {
             }
             // The gateway never hears the number of a ticket minted here.
             if let Some(ticket) = wire::minted(&decision, taken.request.ticket()) {
-                world.front().given_up_by(taken.gateway, ticket);
+                world.front().given_up_by(taken.gateway, ticket, ended);
             }
             Err(busy)
         };
-        store.deciding(|world| {
+        let answered = store.deciding(|world| {
             if world.samples_decisions() {
                 self.shared.sampled(
                     (self.index, store.decision_slots()),
@@ -1082,7 +1082,18 @@ impl Deciding {
             } else {
                 order(world)
             }
-        })
+        })?;
+        let stated = request.token_block_size();
+        if stated != 0 {
+            let (first, second) = self.frames.index_models(request.model());
+            self.block_sizes
+                .check(first, stated, &self.shared.block_sizes);
+            if let Some(second) = second {
+                self.block_sizes
+                    .check(second, stated, &self.shared.block_sizes);
+            }
+        }
+        Ok(answered)
     }
 }
 
@@ -1270,7 +1281,7 @@ fn decode_call(
     caught: &mut bool,
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let held = store.held_pair(taken.gateway, lease).map_err(busy_of)?;
-    if frame_decision::names_decode(world, objects, taken, frames) {
+    if frame_decision::names_decode(world, objects, taken, held.held_tokens, frames) {
         return Err(busy_of(DecodeRefused::NotChosen));
     }
     let decided =
