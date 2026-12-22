@@ -178,12 +178,12 @@ pub(crate) struct One<T>(pub(crate) T);
 impl<'de, T: ByKind + Deserialize<'de>> Deserialize<'de> for One<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let (mut items, mut before) = (FirstSlot(None), None);
-        Item::<T, Outer, _> {
+        let seed = Item::<T, Outer, _> {
             items: &mut items,
             before: &mut before,
             of: PhantomData,
-        }
-        .deserialize(d)?;
+        };
+        seed.deserialize(d)?;
         items
             .0
             .ok_or_else(|| de::Error::missing_field(T::KEY))

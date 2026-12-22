@@ -8018,6 +8018,20 @@ mod pool_tests {
         let text_space_after_colon = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text": "hello world"}]}]}"#;
         let escaped_raw_sentinel = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"\u0024serde_json::private::RawValue":"[]"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
         let escaped_non_sentinel = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"\u0024price":10}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+        let multi_escaped_sentinel = {
+            let uses = (0..16)
+                .map(|i| format!(r#"{{"type":"tool_use","id":"t{i}","name":"f","input":{{"$\u0073erde_json::private::RawValue":"{{}}"}}}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let res = (0..16)
+                .map(|i| format!(r#"{{"type":"tool_result","tool_use_id":"t{i}","content":"ok"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{uses}]}},{{"role":"user","content":[{res},{{"type":"text","text":"{}serde_json::private::tail"}}]}}],"ext":"ok"}}"#,
+                "x".repeat(4000)
+            )
+        };
         let mixed_plain_block = format!(
             r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":[{{"type":"text","text":"blocks second"}}]}}]}}"#,
             "p".repeat(4000)
@@ -8041,6 +8055,7 @@ mod pool_tests {
             text_space_after_colon,
             escaped_raw_sentinel,
             escaped_non_sentinel,
+            multi_escaped_sentinel.as_str(),
         ] {
             let mut slot = CreateMessageRequest::wire_default();
             assert_eq!(fast_json::try_deserialize(fast_ok, &mut slot), Some(true));
@@ -8093,6 +8108,7 @@ mod pool_tests {
             (text_space_after_colon.as_bytes(), 0),
             (escaped_raw_sentinel.as_bytes(), 0),
             (escaped_non_sentinel.as_bytes(), 0),
+            (multi_escaped_sentinel.as_bytes(), 0),
             (large_plain_then_deep_ext.as_bytes(), 1),
             (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"$serde_json::private::RawValue":"[]"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),
             (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":{"$serde_json::private::RawValue":"[1,2]"}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),

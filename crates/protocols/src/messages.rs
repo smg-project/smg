@@ -413,22 +413,29 @@ create_message_optional_fields! {
 #[cfg(feature = "axum")]
 pub(crate) mod fast_json {
     use super::*;
-    use crate::decisions::fast_json::Cursor as DecCursor;
+    use crate::decisions::fast_json::{mark as mark_bit, Cursor as DecCursor};
 
     // `serde_json` caps nesting at 128 levels; subtract open containers around resumed values.
     pub(super) const ROOT_VALUE_DEPTH: usize = 127;
     const ARRAY_ELEM_DEPTH: usize = 126;
     const BLOCK_ELEM_DEPTH: usize = 124;
-    const BLOCK_VALUE_REM: usize = 122;
     pub(super) const MAX_RESUME_BYTES: usize = 2048;
+
+    const COLD: u8 = 1;
+    const GIVE_UP: u8 = 2;
+    const NO_DEFER: u8 = 3;
+    const DEFERRED: u8 = 4;
+
+    #[derive(PartialEq, Eq)]
+    enum DepthScan {
+        Ok,
+        TooDeep,
+        TooBig,
+    }
 
     #[inline(always)]
     fn swar_zero(v: u64) -> u64 {
         v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
-    }
-
-    fn mark_bit(seen: &mut u8, bit: u8) -> Option<()> {
-        (*seen & bit == 0).then(|| *seen |= bit)
     }
 
     #[inline]
@@ -443,16 +450,6 @@ pub(crate) mod fast_json {
             write_fresh_field(m, Vec::with_capacity(4));
         }
         m.push(msg);
-    }
-
-    #[inline(never)]
-    fn reserve_messages(m: &mut Vec<InputMessage>, rem: &str) {
-        let cap = if rem.starts_with(']') {
-            1
-        } else {
-            4 << (usize::from(rem.len() >= 256) + usize::from(rem.len() >= 4096))
-        };
-        write_fresh_field(m, Vec::with_capacity(cap));
     }
 
     pub(super) struct Cursor<'a>(pub(super) &'a str, usize, u8);
@@ -599,18 +596,8 @@ pub(crate) mod fast_json {
         }
 
         fn cold<T>(&mut self) -> Option<T> {
-            self.2 = 1;
+            self.2 = COLD;
             None
-        }
-
-        fn parse_value(&mut self, rem: usize) -> Option<Value> {
-            let mut c = DecCursor(self.0);
-            c.value(rem).inspect(|_| self.0 = c.0).or_else(|| {
-                self.0
-                    .contains("serde_json::private::")
-                    .then(|| self.2 = 1)
-                    .and(None)
-            })
         }
 
         fn opt_cc(&mut self, s: &mut u8, b: u8, d: usize) -> Option<Option<CacheControl>> {
@@ -618,18 +605,13 @@ pub(crate) mod fast_json {
             self.lit(r#"{"type":"ephemeral"}"#, Some(CacheControl::Ephemeral))
                 .or_else(|| self.lit("null", None))
                 .or_else(|| {
-                    self.2 = 3;
+                    self.2 = NO_DEFER;
                     self.resume(d, stream_one)
                 })
         }
 
-        fn read_text(
-            &mut self,
-            mut text: Option<String>,
-            mut s: u8,
-            d: usize,
-        ) -> Option<TextBlock> {
-            let mut cache_control = None;
+        fn read_text(&mut self, mut text: Option<String>, d: usize) -> Option<TextBlock> {
+            let (mut s, mut cache_control) = (u8::from(text.is_some()), None);
             self.read_obj(|c, k| match k {
                 "text" => c.str_field(&mut s, 1, &mut text),
                 "cache_control" => c.opt_cc(&mut s, 2, d).map(|v| cache_control = v),
@@ -652,7 +634,7 @@ pub(crate) mod fast_json {
             self.skip_ws();
             let text = self.read_str_owned()?;
             if self.lit("}", ()).is_none() && self.next_or_end(b'}')? {
-                return self.read_text(Some(text), 1, d);
+                return self.read_text(Some(text), d);
             }
             Some(TextBlock {
                 text,
@@ -664,8 +646,6 @@ pub(crate) mod fast_json {
         fn read_block_fast(&mut self) -> Option<InputContentBlock> {
             const CC: usize = BLOCK_ELEM_DEPTH - 1;
             use InputContentBlock as B;
-            use ToolResultContent as Tc;
-            use ToolResultContentBlock as Tb;
             if self.0.starts_with(r#"{"type":"text","text":"#) {
                 return self.compact_text(CC).map(B::Text);
             }
@@ -677,15 +657,19 @@ pub(crate) mod fast_json {
                 .or_else(|| self.cold())?;
             self.next_or_end(b'}')?.then_some(())?;
             match tag {
-                "text" => self.read_text(None, 0, CC).map(B::Text),
+                "text" => self.read_text(None, CC).map(B::Text),
                 "tool_use" => {
                     let (mut s, mut id, mut name, mut input, mut cc) = (0, None, None, None, None);
                     self.read_obj(|c, k| match k {
                         "id" => c.str_field(&mut s, 1, &mut id),
                         "name" => c.str_field(&mut s, 2, &mut name),
-                        "input" => mark_bit(&mut s, 4)
-                            .and_then(|()| c.parse_value(BLOCK_VALUE_REM))
-                            .map(|v| input = Some(v)),
+                        "input" => mark_bit(&mut s, 4).and_then(|()| {
+                            let mut d = DecCursor(c.0);
+                            d.value(BLOCK_ELEM_DEPTH - 2)
+                                .inspect(|_| c.0 = d.0)
+                                .or_else(|| c.cold())
+                                .map(|v| input = Some(v))
+                        }),
                         "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
                         "type" => None,
                         _ => c.cold(),
@@ -698,17 +682,19 @@ pub(crate) mod fast_json {
                     }))
                 }
                 "tool_result" => {
-                    let (mut s, mut uid, mut content, mut is_err, mut cc) =
-                        (0, None, None, None, None);
+                    let (mut s, mut uid, mut body, mut err, mut cc) = (0, None, None, None, None);
+                    use ToolResultContent as Tc;
                     self.read_obj(|c, k| match k {
                         "tool_use_id" => c.str_field(&mut s, 1, &mut uid),
                         "content" => mark_bit(&mut s, 2).and_then(|()| {
-                            content = match *c.0.as_bytes().first()? {
+                            body = match *c.0.as_bytes().first()? {
                                 b'"' => Some(Tc::String(c.read_str_owned()?)),
                                 b'n' => c.lit("null", None)?,
                                 b'[' => {
                                     let p = c.0;
-                                    let v = c.read_seq(|x| x.compact_text(CC - 2).map(Tb::Text));
+                                    let v = c.read_seq(|x| {
+                                        x.compact_text(CC - 2).map(ToolResultContentBlock::Text)
+                                    });
                                     Some(Tc::Blocks(v.or_else(|| {
                                         c.0 = p;
                                         c.cold()
@@ -720,15 +706,15 @@ pub(crate) mod fast_json {
                         }),
                         "is_error" => mark_bit(&mut s, 4)
                             .and_then(|()| c.opt_bool())
-                            .map(|v| is_err = v),
+                            .map(|v| err = v),
                         "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
                         "type" => None,
                         _ => c.cold(),
                     })?;
                     Some(B::ToolResult(ToolResultBlock {
                         tool_use_id: uid?,
-                        content,
-                        is_error: is_err,
+                        content: body,
+                        is_error: err,
                         cache_control: cc,
                     }))
                 }
@@ -753,36 +739,29 @@ pub(crate) mod fast_json {
             }
         }
 
-        fn read_blocks(&mut self, defer: bool) -> Option<Vec<InputContentBlock>> {
-            self.read_seq(|cur| {
+        #[inline(never)]
+        fn finish_blocks_msg(&mut self, role: Role, m: &mut Vec<InputMessage>) -> Option<()> {
+            let defer = m.len() <= 1;
+            let blocks = self.read_seq(|cur| {
                 let start = cur.0;
                 cur.2 = 0;
                 cur.read_block_fast().or_else(|| {
-                    (cur.2 == 1).then_some(())?;
-                    (cur.2, cur.0) = (if defer { 0 } else { 3 }, start);
+                    (cur.2 == COLD).then_some(())?;
+                    (cur.2, cur.0) = (if defer { 0 } else { NO_DEFER }, start);
                     cur.resume(BLOCK_ELEM_DEPTH, stream_one::<crate::kind_read::One<_>>)
                         .map(|o| o.0)
                 })
-            })
-        }
-
-        #[inline(never)]
-        fn finish_blocks_msg(
-            &mut self,
-            role: Role,
-            q: &'a str,
-            m: &mut Vec<InputMessage>,
-        ) -> Option<()> {
-            self.0 = q;
-            let Some(blocks) = self
-                .read_blocks(m.len() <= 1)
-                .filter(|_| self.sep(b'}').is_some())
-            else {
-                self.2 = if self.2 == 4 { 4 } else { 2 };
+            });
+            let Some(blocks) = blocks.filter(|_| self.sep(b'}').is_some()) else {
+                if self.2 != DEFERRED {
+                    self.2 = GIVE_UP;
+                }
                 return None;
             };
             if m.capacity() == 0 {
-                reserve_messages(m, self.0);
+                let c = 4 << (usize::from(self.0.len() >= 256) + usize::from(self.0.len() >= 4096));
+                let cap = if self.0.starts_with(']') { 1 } else { c };
+                write_fresh_field(m, Vec::with_capacity(cap));
             }
             let content = InputContent::Blocks(blocks);
             push_input_message(m, InputMessage { role, content });
@@ -800,9 +779,10 @@ pub(crate) mod fast_json {
             };
             let quoted = rest.strip_prefix(r#"","content":"#)?;
             let Some(body) = quoted.strip_prefix('"') else {
+                self.0 = quoted;
                 return quoted
                     .starts_with('[')
-                    .then(|| self.finish_blocks_msg(role, quoted, messages))?;
+                    .then(|| self.finish_blocks_msg(role, messages))?;
             };
             let s = match self.read_str_body(body) {
                 Some(s) => s.to_owned(),
@@ -824,23 +804,28 @@ pub(crate) mod fast_json {
             limit: usize,
             read: impl FnOnce(&'a str) -> Option<(R, usize)>,
         ) -> Option<R> {
-            let defer = std::mem::take(&mut self.2) != 3;
+            let defer = std::mem::take(&mut self.2) != NO_DEFER;
             let (start, bytes) = (self.0, self.0.as_bytes());
             let big = bytes.len() > MAX_RESUME_BYTES;
             let obj = matches!(bytes.first(), Some(b'[' | b'{'));
             if defer && big && bytes.len() >= self.1 {
-                let mut over = true;
-                if !obj || exceeds_depth(bytes, limit, &mut over) {
-                    over.then(|| self.2 = 4);
-                    return None;
+                let scan = if obj {
+                    exceeds_depth(bytes, limit, true)
+                } else {
+                    DepthScan::TooBig
+                };
+                if scan == DepthScan::TooBig {
+                    self.2 = DEFERRED;
                 }
-            } else if obj && big && exceeds_depth(bytes, limit, &mut false) {
+                (scan == DepthScan::Ok).then_some(())?;
+            } else if obj && big && exceeds_depth(bytes, limit, false) != DepthScan::Ok {
                 return None;
             }
             let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
             let (val, offset) = read(start)?;
             let slice = bytes.get(..offset)?;
-            (!(obj && !big && offset >= limit * 2) || !exceeds_depth(slice, limit, &mut false))
+            (!(obj && !big && offset >= limit * 2)
+                || exceeds_depth(slice, limit, false) == DepthScan::Ok)
                 .then_some(())?;
             self.0 = start.get(offset..)?;
             Some(val)
@@ -859,25 +844,30 @@ pub(crate) mod fast_json {
     }
 
     #[inline(never)]
-    fn exceeds_depth(slice: &[u8], limit: usize, over: &mut bool) -> bool {
+    fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
         let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
         let (chunks, rem) = slice.as_chunks::<224>();
-        if !*over
+        if !bound
             && slice.len() <= MAX_RESUME_BYTES
             && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
         {
-            return false;
+            return DepthScan::Ok;
         }
+        let end = if bound {
+            slice.len().min(MAX_RESUME_BYTES + 1)
+        } else {
+            slice.len()
+        };
         let (mut depth, mut i) = (0usize, 0usize);
         while let Some(&b) = slice.get(i) {
-            if *over && i > MAX_RESUME_BYTES {
-                return true;
+            if bound && i > MAX_RESUME_BYTES {
+                return DepthScan::TooBig;
             }
             i += 1;
             match b {
                 b'"' => loop {
                     #[cfg(target_endian = "little")]
-                    for &c in slice.get(i..).unwrap_or(&[]).as_chunks::<8>().0 {
+                    for &c in slice.get(i..end).unwrap_or(&[]).as_chunks::<8>().0 {
                         let w = u64::from_le_bytes(c);
                         let m = swar_zero(w ^ 0x2222_2222_2222_2222)
                             | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
@@ -887,25 +877,25 @@ pub(crate) mod fast_json {
                         }
                         i += 8;
                     }
+                    if bound && i > MAX_RESUME_BYTES {
+                        return DepthScan::TooBig;
+                    }
                     let Some(&c) = slice.get(i) else {
-                        return false;
+                        return DepthScan::Ok;
                     };
                     i += 1 + usize::from(c == b'\\');
                     if c == b'"' {
                         break;
                     }
                 },
-                b'{' | b'[' if depth + 1 >= limit => {
-                    *over = false;
-                    return true;
-                }
+                b'{' | b'[' if depth + 1 >= limit => return DepthScan::TooDeep,
                 b'{' | b'[' => depth += 1,
-                b'}' | b']' if depth <= 1 => return false,
+                b'}' | b']' if depth <= 1 => return DepthScan::Ok,
                 b'}' | b']' => depth -= 1,
                 _ => {}
             }
         }
-        false
+        DepthScan::Ok
     }
 
     #[inline(never)]
@@ -966,7 +956,7 @@ pub(crate) mod fast_json {
                             loop {
                                 let elem = cur.0;
                                 if cur.try_plain_input_message(&mut req.messages).is_none() {
-                                    if cur.2 >= 2 {
+                                    if matches!(cur.2, GIVE_UP | DEFERRED) {
                                         return None;
                                     }
                                     if req.messages.is_empty() {
@@ -1008,7 +998,7 @@ pub(crate) mod fast_json {
         })();
         parsed
             .map(|()| true)
-            .or_else(|| (cur.2 == 4).then_some(false))
+            .or_else(|| (cur.2 == DEFERRED).then_some(false))
     }
 
     #[cfg(test)]
@@ -1029,7 +1019,17 @@ pub(crate) mod fast_json {
                 panic!("reader must not run when oversized container exceeds depth");
             });
             assert!(res.is_none());
-            assert_ne!(cur.2, 4);
+            assert_ne!(cur.2, DEFERRED);
+        }
+
+        #[test]
+        fn bounded_depth_probe_stops_inside_large_quoted_string() {
+            let big_img = format!(
+                r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}"#,
+                "A".repeat(MAX_RESUME_BYTES * 8),
+            );
+            assert!(exceeds_depth(big_img.as_bytes(), BLOCK_ELEM_DEPTH, true) == DepthScan::TooBig);
+            assert!(exceeds_depth(big_img.as_bytes(), BLOCK_ELEM_DEPTH, false) == DepthScan::Ok);
         }
     }
 }
