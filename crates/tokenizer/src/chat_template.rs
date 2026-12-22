@@ -955,6 +955,9 @@ struct RenderedKey {
     thinking_mode_words: bool,
 }
 
+/// `(source, emit_split_rewrote)` from load-time lowering.
+type LoweredTemplate = (String, bool);
+
 /// What a template's text says before it is compiled: the answers a
 /// [`ChatTemplateState`] keeps per template.
 #[derive(Default)]
@@ -974,8 +977,8 @@ struct Detected {
     /// Whether the root `set` statements build values and the template only
     /// writes them ([`built_values_read_plainly`]).
     writes_built_constants: bool,
-    /// Pre-lowered template source from the single detection AST parse, when rewritten.
-    lowered: Option<String>,
+    /// Pre-lowered template source `(source, emit_split_rewrote)` from the single detection parse.
+    lowered: Option<LoweredTemplate>,
 }
 
 /// Single-pass detection of content format, think-in-prefill, thinking toggle,
@@ -1020,7 +1023,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
-    Option<String>,
+    Option<LoweredTemplate>,
 ) {
     let template = plain_generation_blocks(template);
     let ast = match parse(
@@ -1048,11 +1051,12 @@ fn detect_all_with_ast(
     let emit_lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
     let slice_lowered = lower::materialize_indexed_slices_from_ast(&template, &ast);
     let lowered = match (emit_lowered, slice_lowered) {
-        (None, slice) => slice,
-        (Some(emit_src), None) => Some(emit_src),
-        (Some(emit_src), Some(_)) => {
-            Some(lower::materialize_indexed_slices(&emit_src).into_owned())
-        }
+        (None, slice) => slice.map(|s| (s, false)),
+        (Some(emit_src), None) => Some((emit_src, true)),
+        (Some(emit_src), Some(_)) => Some((
+            lower::materialize_indexed_slices(&emit_src).into_owned(),
+            true,
+        )),
     };
     (
         content_format,
@@ -3726,10 +3730,15 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 fn build_environment(template: String) -> Result<Environment<'static>> {
     let plain = plain_generation_blocks(&template);
     let emit_lowered = emit_split::split_emit_concats(&plain);
-    let base = emit_lowered.as_deref().unwrap_or(&plain);
-    let lowered = match lower::materialize_indexed_slices(base) {
-        Cow::Owned(rewritten) => Some(rewritten),
-        Cow::Borrowed(_) => emit_lowered,
+    let slice_lowered =
+        match lower::materialize_indexed_slices(emit_lowered.as_deref().unwrap_or(&plain)) {
+            Cow::Owned(rewritten) => Some(rewritten),
+            Cow::Borrowed(_) => None,
+        };
+    let lowered = match (emit_lowered, slice_lowered) {
+        (Some(_), Some(s)) | (Some(s), None) => Some((s, true)),
+        (None, Some(s)) => Some((s, false)),
+        (None, None) => None,
     };
     build_environment_with_lowered(template, lowered)
 }
@@ -3738,7 +3747,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 /// the original template if compiling the rewritten source fails.
 fn build_environment_with_lowered(
     template: String,
-    lowered: Option<String>,
+    lowered: Option<LoweredTemplate>,
 ) -> Result<Environment<'static>> {
     let template = match plain_generation_blocks(&template) {
         Cow::Borrowed(_) => template,
@@ -3758,9 +3767,10 @@ fn build_environment_with_lowered(
     env.set_formatter(python_formatter);
 
     // Register the template with owned storage (no lifetime dependency on caller)
-    let (compiled, was_lowered) = match lowered {
-        Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
-            Ok(()) => (Ok(()), true),
+    let (compiled, register_emit_split) = match lowered {
+        Some((rewritten, emit_split)) => match env.add_template_owned("chat".to_owned(), rewritten)
+        {
+            Ok(()) => (Ok(()), emit_split),
             Err(error) => {
                 tracing::debug!(
                     error = %error,
@@ -3780,7 +3790,7 @@ fn build_environment_with_lowered(
     // This overrides minijinja's built-in tojson to support additional kwargs
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
-    if was_lowered {
+    if register_emit_split {
         use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
