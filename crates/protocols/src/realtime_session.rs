@@ -218,37 +218,20 @@ macro_rules! realtime_session_optional_fields {
             }
         }
 
-        #[cfg(feature = "axum")]
-        #[inline(always)]
-        pub(crate) fn typed_poll_realtime_session<B: Into<bytes::Bytes>>(bytes: B) -> crate::interactions::direct_json::DirectPoll<RealtimeSessionCreateRequest> {
-            use crate::interactions::direct_json as dj; use RealtimeSessionField as F; type R = RealtimeSessionCreateRequest;
-            #[inline(never)]
-            fn cold(rest: &str, seen: u16, seed: impl FnOnce(&mut R)) -> Result<dj::DirectPoll<R>, bool> {
-                dj::cold_obj(rest, seen, wire_default_realtime_session, seed, |req, seen, key, v| {
-                    let Some(f) = F::from_str(key) else { return dj::skip_val(v); };
-                    let bit = f.bit(); (*seen & bit == 0).then_some(()).ok_or(false)?; *seen |= bit;
-                    if matches!(f, F::Instructions) { return dj::opt_str(v, &mut req.instructions); }
-                    let g = matches!(f, F::Tools | F::Prompt | F::Tracing) && v.starts_with('{');
-                    match f { F::Type => { let mut s = String::new(); dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false) } F::Model => dj::opt_str(v, &mut req.model), $( F::$variant => dj::into(v, &mut req.$field, g), )* }
-                }, |req, seen| { if seen & F::OutputModalities.bit() == 0 { req.output_modalities = audio(); } seen & F::Type.bit() != 0 })
+        #[cfg(feature = "axum")] #[inline(always)]
+        fn read_realtime_optional<'a>(f: RealtimeSessionField, req: &mut RealtimeSessionCreateRequest, v: &'a str, g: bool) -> Result<&'a str, bool> {
+            if matches!(f, RealtimeSessionField::Instructions) { return dj::opt_str(v, &mut req.instructions); }
+            match f {
+                RealtimeSessionField::Type => { let mut s = String::new(); dj::read_str(v, &mut s).filter(|_| s == "realtime").ok_or(false) }
+                RealtimeSessionField::Model => dj::opt_str(v, &mut req.model),
+                $( RealtimeSessionField::$variant => dj::into(v, &mut req.$field, g), )*
             }
-            let bytes = bytes.into(); let Ok(text) = std::str::from_utf8(&bytes) else { return dj::poll_stock_ready(bytes); };
-            let model = match dj::pair(text, "\"type\"", "\"model\"", Some("\"realtime\"")) {
-                Some(Ok((_, m))) if has_non_whitespace(m) => m.to_owned(),
-                None => return dj::poll_stock_ready(bytes),
-                Some(res) => {
-                    if let Err(((t, m), rest)) = res { if rest.len() < 254 || !matches!(dj::starts_compound(rest), Some(("tools" | "prompt" | "tracing", b'{'))) { let s = (u16::from(t.is_some()) * F::Type.bit()) | (u16::from(m.is_some()) * F::Model.bit()); match cold(rest, s, |r| r.model = m.map(str::to_owned).or_else(|| r.model.take())) { Ok(p) => return p, Err(false) => return dj::poll_stock_ready(bytes), Err(true) => {} } } }
-                    let out = dj::poll_in_place(text, wire_default_realtime_session, |r, d| r.deserialize_into(d));
-                    if out.is_ready() { return out; }
-                    drop(out); return dj::poll_stock_ready(bytes);
-                }
-            };
-            drop(bytes); let mut out = dj::Poll::Ready(Ok(dj::ValidatedJson(wire_default_realtime_session())));
-            if let dj::Poll::Ready(Ok(dj::ValidatedJson(req))) = &mut out { (req.model, req.output_modalities) = (Some(model), audio()); }
-            out
         }
     };
 }
+
+#[cfg(feature = "axum")]
+use crate::interactions::direct_json as dj;
 
 realtime_session_optional_fields! {
     Audio => audio,
@@ -261,6 +244,76 @@ realtime_session_optional_fields! {
     Tools => tools,
     Tracing => tracing,
     Truncation => truncation,
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+pub(crate) fn typed_poll_realtime_session<B: Into<bytes::Bytes>>(
+    bytes: B,
+) -> dj::DirectPoll<RealtimeSessionCreateRequest> {
+    use RealtimeSessionField as F;
+    type R = RealtimeSessionCreateRequest;
+
+    #[inline(never)]
+    fn cold(rest: &str, seen: u16, seed: impl FnOnce(&mut R)) -> Result<dj::DirectPoll<R>, bool> {
+        dj::cold_obj(
+            rest,
+            seen,
+            wire_default_realtime_session,
+            seed,
+            |req, seen, key, v| {
+                let Some(f) = F::from_str(key) else {
+                    return dj::skip_val(v);
+                };
+                let bit = f.bit();
+                (*seen & bit == 0).then_some(()).ok_or(false)?;
+                *seen |= bit;
+                read_realtime_optional(f, req, v, v.starts_with(['{', '[']))
+            },
+            |req, seen| {
+                if seen & F::OutputModalities.bit() == 0 {
+                    req.output_modalities = audio();
+                }
+                seen & F::Type.bit() != 0
+            },
+        )
+    }
+
+    let bytes = bytes.into();
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return dj::poll_stock_ready(bytes);
+    };
+    let model = match dj::pair(text, "\"type\"", "\"model\"", Some("\"realtime\"")) {
+        Some(Ok((_, m))) if has_non_whitespace(m) => m.to_owned(),
+        None => return dj::poll_stock_ready(bytes),
+        Some(res) => {
+            if let Err(((t, m), rest)) = res {
+                if rest.len() < 254
+                    || !dj::starts_compound(rest).is_some_and(|(k, _)| F::from_str(k).is_some())
+                {
+                    let s = (u16::from(t.is_some()) * F::Type.bit())
+                        | (u16::from(m.is_some()) * F::Model.bit());
+                    match cold(rest, s, |r| {
+                        r.model = m.map(str::to_owned).or_else(|| r.model.take());
+                    }) {
+                        Ok(p) => return p,
+                        Err(false) => return dj::poll_stock_ready(bytes),
+                        Err(true) => {}
+                    }
+                }
+            }
+            return dj::poll_in_place(bytes, wire_default_realtime_session, |r, d| {
+                r.deserialize_into(d)
+            });
+        }
+    };
+    drop(bytes);
+    let mut out = dj::Poll::Ready(Ok(dj::ValidatedJson(wire_default_realtime_session())));
+    if let dj::Poll::Ready(Ok(dj::ValidatedJson(req))) = &mut out {
+        (req.model, req.output_modalities) = (Some(model), audio());
+        debug_assert!(req.validate().is_ok());
+    }
+    out
 }
 
 struct RealtimeKeySeed<const FAST: bool>;

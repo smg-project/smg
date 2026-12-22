@@ -342,16 +342,7 @@ pub(crate) mod direct_json {
 
     pub(crate) use crate::{
         rerank::fast_json::{self as fj, read_str},
-        validated::{poll_stock_ready, validation_rejection, Normalizable, ValidatedJson},
-    };
-
-    const PLAIN: [bool; 256] = {
-        let (mut t, mut i) = ([false; 256], 0x20);
-        while i < 256 {
-            t[i] = i != b'"' as usize && i != b'\\' as usize;
-            i += 1;
-        }
-        t
+        validated::{check, poll_stock_ready, Normalizable, ValidatedJson},
     };
 
     pub(crate) type DirectPoll<T> = Poll<Result<ValidatedJson<T>, axum::response::Response>>;
@@ -360,18 +351,8 @@ pub(crate) mod direct_json {
         Option<Result<(&'a str, &'a str), ((Option<&'a str>, Option<&'a str>), &'a str)>>;
 
     #[inline(always)]
-    fn scan_plain(s: &str) -> Option<(&str, &str)> {
-        for (i, &c) in s.as_bytes().iter().enumerate() {
-            if !PLAIN[usize::from(c)] {
-                return (c == b'"').then_some((&s[..i], &s[i + 1..]));
-            }
-        }
-        None
-    }
-
-    #[inline(always)]
     pub(crate) fn starts_compound(s: &str) -> Option<(&str, u8)> {
-        let (k, ak) = s.strip_prefix('"').and_then(scan_plain)?;
+        let (k, ak) = s.strip_prefix('"').and_then(fj::read_str_body)?;
         let &v = fj::skip_ws(fj::skip_ws(ak).strip_prefix(':')?)
             .as_bytes()
             .first()?;
@@ -384,10 +365,7 @@ pub(crate) mod direct_json {
             *slot = None;
             return Ok(n);
         }
-        let mut v = String::new();
-        let n = read_str(s, &mut v).ok_or(false)?;
-        *slot = Some(v);
-        Ok(n)
+        read_str(s, slot.insert(String::new())).ok_or(false)
     }
 
     #[inline(always)]
@@ -418,52 +396,16 @@ pub(crate) mod direct_json {
 
     #[inline(never)]
     pub(crate) fn skip_val(s: &str) -> Result<&str, bool> {
-        fn go(s: &str, d: u8) -> Option<&str> {
-            let b = s.as_bytes();
-            let slow = || serde_val::<de::IgnoredAny>(s).map(|(_, n)| n);
-            match *b.first()? {
-                b'"' => scan_plain(&s[1..]).map(|(_, n)| n).or_else(slow),
-                b'{' | b'[' if d < 128 => {
-                    let (obj, end) = (b[0] == b'{', if b[0] == b'{' { '}' } else { ']' });
-                    let mut c = fj::skip_ws(&s[1..]);
-                    if let Some(r) = c.strip_prefix(end) {
-                        return Some(r);
-                    }
-                    loop {
-                        if obj {
-                            let k = c.starts_with('"').then(|| go(c, d + 1))??;
-                            c = fj::skip_ws(fj::skip_ws(k).strip_prefix(':')?);
-                        }
-                        c = fj::skip_ws(go(c, d + 1)?);
-                        let Some(n) = c.strip_prefix(',') else {
-                            return c.strip_prefix(end);
-                        };
-                        c = fj::skip_ws(n);
-                    }
-                }
-                b't' => s.strip_prefix("true"),
-                b'f' => s.strip_prefix("false"),
-                b'n' => s.strip_prefix("null"),
-                b'0'..=b'9' => {
-                    let n = b.iter().take_while(|c| c.is_ascii_digit()).count();
-                    let ok = (n == 1 || b[0] != b'0')
-                        && n <= 18
-                        && !b.get(n).is_some_and(|c| matches!(c, b'.' | b'e' | b'E'));
-                    ok.then(|| &s[n..]).or_else(slow)
-                }
-                _ => slow(),
-            }
-        }
-        go(s, 0).ok_or(false)
+        fj::skip_unknown(s)
+            .or_else(|| serde_val::<de::IgnoredAny>(s).map(|(_, n)| n))
+            .ok_or(false)
     }
 
     #[inline(always)]
     fn pair_val<'a>(s: &'a str, k: &str, q: Option<&'static str>) -> Option<(&'a str, &'a str)> {
-        let v = fj::skip_ws(s.strip_prefix(k)?)
-            .strip_prefix(':')
-            .map(fj::skip_ws)?;
+        let v = fj::skip_ws(fj::skip_ws(s.strip_prefix(k)?).strip_prefix(':')?);
         q.map_or_else(
-            || scan_plain(v.strip_prefix('"')?),
+            || fj::read_str_body(v.strip_prefix('"')?),
             |l| Some(("", v.strip_prefix(l)?)),
         )
     }
@@ -499,7 +441,7 @@ pub(crate) mod direct_json {
         let mut out = Poll::Ready(Ok(ValidatedJson(make())));
         if let Poll::Ready(Ok(ValidatedJson(req))) = &mut out {
             loop {
-                let (key, vp) = match s.strip_prefix('"').and_then(scan_plain) {
+                let (key, vp) = match s.strip_prefix('"').and_then(fj::read_str_body) {
                     Some((k, ak)) => (
                         Cow::Borrowed(k),
                         fj::skip_ws(fj::skip_ws(ak).strip_prefix(':').ok_or(false)?),
@@ -513,8 +455,8 @@ pub(crate) mod direct_json {
                 s = r;
             }
             seed(req);
-            if let Err(err) = req.validate() {
-                out = Poll::Ready(Err(validation_rejection(&err)));
+            if let Err(err) = check(req) {
+                out = Poll::Ready(Err(err));
             }
         }
         Ok(out)
@@ -522,23 +464,26 @@ pub(crate) mod direct_json {
 
     #[inline(never)]
     pub(crate) fn poll_in_place<T: DeserializeOwned + Validate + Normalizable + 'static>(
-        text: &str,
+        bytes: bytes::Bytes,
         make: fn() -> T,
         fill: fn(&mut T, &mut StrDe<'_>) -> serde_json::Result<()>,
     ) -> DirectPoll<T> {
         let mut out = Poll::Ready(Ok(ValidatedJson(make())));
-        if let Poll::Ready(Ok(ValidatedJson(req))) = &mut out {
+        if let (Ok(text), Poll::Ready(Ok(ValidatedJson(req)))) =
+            (std::str::from_utf8(&bytes), &mut out)
+        {
             let mut de = serde_json::Deserializer::from_str(text);
             if fill(req, &mut de).is_ok() && de.end().is_ok() {
                 drop(de);
-                if let Err(err) = req.validate() {
-                    out = Poll::Ready(Err(validation_rejection(&err)));
+                drop(bytes);
+                if let Err(err) = check(req) {
+                    out = Poll::Ready(Err(err));
                 }
                 return out;
             }
         }
         drop(out);
-        Poll::Pending
+        poll_stock_ready(bytes)
     }
 }
 
@@ -582,7 +527,11 @@ pub(crate) fn typed_poll_interactions<B: Into<bytes::Bytes>>(
                     F::Stream => dj::bool_val(v, &mut req.stream, true),
                     F::Store => dj::bool_val(v, &mut req.store, false),
                     F::Background => dj::bool_val(v, &mut req.background, false),
-                    _ => v.strip_prefix("null").ok_or(comp),
+                    F::Tools
+                    | F::ResponseFormat
+                    | F::GenerationConfig
+                    | F::AgentConfig
+                    | F::ResponseModalities => v.strip_prefix("null").ok_or(comp),
                 }
             },
             |_, seen| seen & (1u16 << (F::Input as u8)) != 0,
@@ -612,12 +561,7 @@ pub(crate) fn typed_poll_interactions<B: Into<bytes::Bytes>>(
                     }
                 }
             }
-            let out = dj::poll_in_place(text, R::default, |r, d| r.deserialize_into(d));
-            if out.is_ready() {
-                return out;
-            }
-            drop(out);
-            return dj::poll_stock_ready(bytes);
+            return dj::poll_in_place(bytes, R::default, |r, d| r.deserialize_into(d));
         }
     };
     drop(bytes);
@@ -627,6 +571,7 @@ pub(crate) fn typed_poll_interactions<B: Into<bytes::Bytes>>(
         if let InteractionsInput::Text(slot) = &mut req.input {
             *slot = x;
         }
+        debug_assert!(req.validate().is_ok());
     }
     out
 }

@@ -2055,19 +2055,15 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
     false
 }
 
-/// Direct `Poll::Ready` fill path for `direct_poll_fn` types (`ChatCompletionRequest`,
-/// `CompletionRequest`, `InteractionsRequest`, `RealtimeSessionCreateRequest`), `GenerateRequest`
-/// (in-place `wire_default` + `deserialize_into`), and `is_fast_direct` types (`RerankRequest`,
-/// `TokenizeRequest`, `EmbeddingRequest`, `ClassifyRequest`, `DecisionsRequest`,
-/// `SystemOneRequest`; fallback via `poll_stock_ready`).
+/// Direct `Poll::Ready` fill path for `GenerateRequest` (in-place `wire_default` +
+/// `deserialize_into`) and `is_fast_direct` types (`RerankRequest`, `TokenizeRequest`,
+/// `EmbeddingRequest`, `ClassifyRequest`, `DecisionsRequest`, `SystemOneRequest`; fallback via
+/// `poll_stock_ready`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
-    if let Some(poll_fn) = direct_poll_fn::<T>() {
-        return poll_fn(bytes);
-    }
     type PollRes<U> = std::task::Poll<Result<ValidatedJson<U>, Response>>;
     if is_fast_direct::<T>() {
         let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -8485,6 +8481,15 @@ mod pool_tests {
         for depth in 125..=129 {
             let raw = format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, arr(depth));
             check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), 0).await;
+        }
+        for (depth, fb) in [(125, 0), (126, 1)] {
+            for prefix in ["", r#""instructions":"hi","#] {
+                let raw = format!(
+                    r#"{{"type":"realtime","model":"m",{prefix}"tool_choice":{{"type":"function","name":"f","x":{}}}}}"#,
+                    arr(depth)
+                );
+                check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), fb).await;
+            }
         }
     }
 }
