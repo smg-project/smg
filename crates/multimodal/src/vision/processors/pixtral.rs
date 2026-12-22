@@ -11,6 +11,10 @@ use std::{
 use image::DynamicImage;
 use ndarray::Array4;
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use crate::vision::rgb_runs::avx2::deinterleave16;
+#[cfg(target_arch = "x86_64")]
+use crate::vision::rgb_runs::avx2::kernel_or_plain;
 use crate::{
     buffer_pool,
     encoder_inputs::{
@@ -966,10 +970,7 @@ impl F32PlanesFormula {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(
-    not(target_feature = "avx2"),
-    multiversion::multiversion(targets("x86_64+avx2"))
-)]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
 fn write_f32_planes_fused(
     dst: &mut [u8],
     rgb: &[u8],
@@ -977,16 +978,13 @@ fn write_f32_planes_fused(
     offset: [f32; 3],
     divisor: [f32; 3],
 ) {
-    #[cfg(target_feature = "avx2")]
-    write_f32_planes_avx2(dst, rgb, scale, offset, divisor);
-    #[cfg(not(target_feature = "avx2"))]
-    multiversion::target::match_target! {
-        "x86_64+avx2" => write_f32_planes_avx2(dst, rgb, scale, offset, divisor),
-        _ => write_f32_planes_scalar(dst, rgb, scale, offset, divisor),
-    }
+    kernel_or_plain!(
+        write_f32_planes_avx2(dst, rgb, scale, offset, divisor),
+        write_f32_planes_scalar(dst, rgb, scale, offset, divisor)
+    );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 fn write_f32_planes_avx2(
     dst: &mut [u8],
@@ -1002,7 +1000,7 @@ fn write_f32_planes_avx2(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn write_f32_planes_loop<const UNIT_SCALE: bool>(
@@ -1043,7 +1041,7 @@ fn write_f32_planes_loop<const UNIT_SCALE: bool>(
         .zip(g_chunks.iter_mut())
         .zip(b_chunks.iter_mut())
     {
-        let lanes = crate::vision::rgb_runs::avx2::deinterleave16(*chunk);
+        let lanes = deinterleave16(*chunk);
         let outs = [ro, go, bo];
         for c in 0..3 {
             let raw: __m128i = bytemuck::must_cast(lanes[c]);
@@ -1080,7 +1078,7 @@ fn write_f32_planes_loop<const UNIT_SCALE: bool>(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", any(test, not(target_feature = "avx2"))))]
+#[cfg(target_arch = "x86_64")]
 fn write_f32_planes_scalar(
     dst: &mut [u8],
     rgb: &[u8],
