@@ -597,6 +597,7 @@ impl<'a> MessageFields<'a> {
                 name,
                 content,
                 tool_calls,
+                // Mirrors Python's `reasoning_content or reasoning`: fall back only when falsy.
                 thinking.then(|| rc.filter(|v| is_truthy(v)).or(reasoning)),
             ),
             _ => Self::Other,
@@ -994,6 +995,10 @@ fn push_internal_system_owned(
     push_end_of_msg(out);
 }
 
+fn is_image_part_type(ty: Option<&Value>) -> bool {
+    matches!(ty.and_then(Value::as_str), Some("image" | "image_url"))
+}
+
 /// Render `content` (string, or an OpenAI content-part array) into `out`.
 ///
 /// Parts render positionally with no separator, as the reference does; each
@@ -1007,9 +1012,9 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
                     continue;
                 };
                 let (ty, text) = small_map::get_pair(obj, "type", "text", SMALL_OBJECT_MAX, |ty| {
-                    !matches!(ty.and_then(Value::as_str), Some("image" | "image_url"))
+                    !is_image_part_type(ty)
                 });
-                if matches!(ty.and_then(Value::as_str), Some("image" | "image_url")) {
+                if is_image_part_type(ty) {
                     push_static_control(out, MEDIA_ANCHOR);
                 } else if let Some(text) = text.and_then(Value::as_str) {
                     push_message_text(out, text);
@@ -1487,12 +1492,12 @@ fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallInde
             let cur = msg
                 .as_object()
                 .and_then(|o| {
-                    let (tool, name) =
+                    let (tool, own_name) =
                         small_map::get_pair(o, "tool", "name", SMALL_OBJECT_MAX, |t| {
                             t.and_then(Value::as_str).is_none()
                         });
                     tool.and_then(Value::as_str)
-                        .or_else(|| name.and_then(Value::as_str))
+                        .or_else(|| own_name.and_then(Value::as_str))
                 })
                 .or_else(|| name_by_position(calls, base + off + 1));
             let changed = dirty || pos < prev || name.is_some_and(|nm| cur != Some(nm));
