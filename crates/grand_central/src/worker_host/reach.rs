@@ -4,7 +4,7 @@
 #[cfg(all(test, feature = "controller"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "controller")]
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::remainder::RowRemainder;
 #[cfg(feature = "controller")]
@@ -90,15 +90,43 @@ mod cache {
     const MAX_LOCAL_ENTRIES: usize = 4_096;
     const LOCAL_PLACES: usize = 1 << 20;
     type LocalKey = (GatewayId, u8);
-    pub(super) type WireSlots = [OnceLock<Box<[u32]>>; WIRE_SETS as usize];
+    type WireSlots = [Box<[u32]>; WIRE_SETS as usize];
 
-    pub(super) fn wire_slot(
-        cell: &OnceLock<Box<WireSlots>>,
-        wires: WireModes,
-        build: impl FnOnce() -> Box<[u32]>,
-    ) -> &[u32] {
-        let slots = cell.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
-        slots[usize::from(wires.bits())].get_or_init(build)
+    #[derive(Debug, Default)]
+    pub(super) struct WireIndex {
+        pub(super) or: WireModes,
+        pub(super) slots: Option<Box<WireSlots>>,
+    }
+
+    impl WireIndex {
+        pub(super) fn build(
+            miss: u8,
+            places: impl Clone + Iterator<Item = (u32, WireModes)>,
+        ) -> Self {
+            let or = places.clone().fold(WireModes::NONE, |a, (_, w)| a.union(w));
+            let split = (1..WIRE_SETS).fold(0_u8, |h, m| {
+                h | (u8::from(m & !or.bits() == 0 && miss & (1 << m) != 0) << m)
+            });
+            let slots = (split != 0).then(|| {
+                let mut built: [Vec<u32>; WIRE_SETS as usize] = Default::default();
+                for (place, wires) in places {
+                    for m in 1..WIRE_SETS {
+                        if split & (1 << m) != 0 && wires.bits() & m != 0 {
+                            built[usize::from(m)].push(place);
+                        }
+                    }
+                }
+                Box::new(built.map(Vec::into_boxed_slice))
+            });
+            Self { or, slots }
+        }
+
+        pub(super) fn get(&self, wires: WireModes) -> (&[u32], u8) {
+            let eff = wires.bits() & self.or.bits();
+            let slice: &[u32] = self.slots.as_deref().map_or(&[], |s| &s[usize::from(eff)]);
+            debug_assert!(eff == 0 || !slice.is_empty());
+            (slice, eff)
+        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -114,37 +142,24 @@ mod cache {
         pub(super) all: Vec<u32>,
         /// Bit `m` is set when at least one worker in `all` misses mask `m`.
         miss: u8,
-        or: WireModes,
-        by_wire: OnceLock<Box<WireSlots>>,
+        pub(super) index: WireIndex,
     }
 
     impl WireSet {
         fn push(&mut self, place: u32, wires: WireModes) {
             self.all.push(place);
             self.miss |= (0..WIRE_SETS).fold(0, |h, m| h | (u8::from(wires.bits() & m == 0) << m));
-            self.or = self.or.union(wires);
         }
 
-        fn places(&self, reach: &ListReach, wires: Option<WireModes>) -> (&[u32], u64, u8) {
+        fn places(&self, wires: Option<WireModes>) -> (&[u32], u64, u8) {
             if self.all.is_empty() {
                 return (&[], 0, 0);
             }
             let Some(w) = wires.filter(|w| self.miss & (1 << w.bits()) != 0) else {
                 return (&self.all, 0, WIRE_SETS);
             };
-            if !w.intersects(self.or) {
-                return (&[], self.all.len() as u64, 0);
-            }
-            let slice = wire_slot(&self.by_wire, w, || {
-                #[cfg(test)]
-                reach.stats[0].fetch_add(1, Ordering::Relaxed);
-                self.all
-                    .iter()
-                    .copied()
-                    .filter(|&p| reach.workers[p as usize].wires.intersects(w))
-                    .collect()
-            });
-            (slice, (self.all.len() - slice.len()) as u64, w.bits())
+            let (slice, eff) = self.index.get(w);
+            (slice, (self.all.len() - slice.len()) as u64, eff)
         }
     }
 
@@ -184,7 +199,7 @@ mod cache {
         }
     }
 
-    fn merge_sorted(a: &[u32], b: &[u32]) -> Arc<[u32]> {
+    fn merge_sorted(a: &[u32], b: &[u32], #[cfg(test)] merges: &AtomicU64) -> Arc<[u32]> {
         let (mut out, mut i, mut j) = (Vec::with_capacity(a.len() + b.len()), 0, 0);
         while i < a.len() && j < b.len() {
             let take_a = a[i] < b[j];
@@ -193,7 +208,10 @@ mod cache {
         }
         out.extend_from_slice(&a[i..]);
         out.extend_from_slice(&b[j..]);
-        Arc::from(out)
+        let merged = Arc::from(out);
+        #[cfg(test)]
+        merges.fetch_add(1, Ordering::Release);
+        merged
     }
 
     #[derive(Debug)]
@@ -213,6 +231,10 @@ mod cache {
                     Reachability::Gateway(gw) => owners.entry(gw).or_default().push(place, w.wires),
                 }
             }
+            for set in std::iter::once(&mut any).chain(owners.values_mut()) {
+                let places = set.all.iter().map(|&p| (p, workers[p as usize].wires));
+                set.index = WireIndex::build(set.miss, places);
+            }
             Self {
                 any,
                 merged: RwLock::new(LocalTable {
@@ -231,7 +253,7 @@ mod cache {
             wires: Option<WireModes>,
             hold: &'a mut Option<Arc<[u32]>>,
         ) -> Projected<'a> {
-            let (any, any_u, any_s) = self.any.places(reach, wires);
+            let (any, any_u, any_s) = self.any.places(wires);
             let Some(owner) = self.owners.get(&gateway) else {
                 return if self.any.all.is_empty() {
                     Projected::Unreached
@@ -241,7 +263,7 @@ mod cache {
                     Projected::Narrowed(any, any_u)
                 };
             };
-            let (own, own_u, own_s) = owner.places(reach, wires);
+            let (own, own_u, own_s) = owner.places(wires);
             if any.len() + own.len() == reach.workers.len() {
                 return Projected::Whole;
             }
@@ -255,8 +277,10 @@ mod cache {
                     let cached = self.merged.read().entries.get(&key).cloned();
                     let merged = cached.unwrap_or_else(|| {
                         #[cfg(test)]
-                        reach.stats[1].fetch_add(1, Ordering::Relaxed);
-                        self.merged.write().insert(key, merge_sorted(any, own))
+                        let built = merge_sorted(any, own, &reach.stats[0]);
+                        #[cfg(not(test))]
+                        let built = merge_sorted(any, own);
+                        self.merged.write().insert(key, built)
                     });
                     Projected::Narrowed(hold.insert(merged), undialed)
                 }
@@ -271,11 +295,11 @@ pub(crate) struct ListReach {
     locals: bool,
     dialed_whole: u8,
     #[cfg(feature = "controller")]
-    by_wire: OnceLock<Box<cache::WireSlots>>,
+    by_wire: cache::WireIndex,
     #[cfg(feature = "controller")]
     local: Option<Box<cache::LocalReach>>,
     #[cfg(all(test, feature = "controller"))]
-    stats: [AtomicU64; 3],
+    stats: [AtomicU64; 2],
 }
 
 impl Clone for ListReach {
@@ -307,13 +331,22 @@ impl ListReach {
             })
             .fold(0, |whole, stated| whole | (1 << stated));
         #[cfg(feature = "controller")]
+        let by_wire = if locals {
+            cache::WireIndex::default()
+        } else {
+            cache::WireIndex::build(
+                !dialed_whole,
+                (0_u32..).zip(workers.iter().map(|w| w.wires)),
+            )
+        };
+        #[cfg(feature = "controller")]
         let local = locals.then(|| Box::new(cache::LocalReach::of(&workers)));
         Self {
             workers,
             locals,
             dialed_whole,
             #[cfg(feature = "controller")]
-            by_wire: OnceLock::new(),
+            by_wire,
             #[cfg(feature = "controller")]
             local,
             #[cfg(all(test, feature = "controller"))]
@@ -343,7 +376,7 @@ impl ListReach {
     #[inline]
     pub(crate) fn takes(&self, place: u32, gateway: GatewayId, wires: Option<WireModes>) -> bool {
         #[cfg(test)]
-        self.stats[2].fetch_add(1, Ordering::Relaxed);
+        self.stats[1].fetch_add(1, Ordering::Relaxed);
         self.workers
             .get(place as usize)
             .is_some_and(|worker| worker.taken_by(gateway, wires) == Take::Place)
@@ -372,15 +405,7 @@ impl ListReach {
         let Some(wires) = wires.filter(|&w| !self.whole(Some(w))) else {
             return Projected::Whole;
         };
-        let places = cache::wire_slot(&self.by_wire, wires, || {
-            #[cfg(test)]
-            self.stats[0].fetch_add(1, Ordering::Relaxed);
-            (0_u32..)
-                .zip(self.workers.iter())
-                .filter(|(_, w)| w.wires.intersects(wires))
-                .map(|(p, _)| p)
-                .collect()
-        });
+        let (places, _) = self.by_wire.get(wires);
         let undialed = (self.workers.len() - places.len()) as u64;
         if places.is_empty() {
             Projected::Emptied(WIRES, undialed)

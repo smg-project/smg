@@ -168,7 +168,7 @@ impl GatewayPlaces {
         debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
         debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
         let made;
-        let kept = match joins.held(asking.gateway, tag, vetoes, list) {
+        let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
             Some(kept) => kept,
             None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
                 !narrowed || reach.takes(p, asking.gateway, asking.wires)
@@ -257,11 +257,20 @@ impl Joins {
         &self,
         gateway: GatewayId,
         tag: usize,
+        places: Option<&[u32]>,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
     ) -> Option<&Kept> {
         let join = self.joins.get(&(gateway, list.ids.as_ptr().addr() | tag))?;
         let held = join.run == vetoes.address() && ptr::eq(join.of.as_ptr(), Arc::as_ptr(list.of));
+        let _ = places;
+        debug_assert!(
+            !held
+                || join.kept
+                    == vetoes.kept_among(list.ids, |p| {
+                        places.is_none_or(|places| places.binary_search(&p).is_ok())
+                    })
+        );
         held.then_some(&join.kept)
     }
 

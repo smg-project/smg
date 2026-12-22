@@ -650,3 +650,42 @@ fn warm_mixed_wire_veto_join_skips_per_request_reach_takes() {
     assert_eq!(list.reach.takes_calls(), takes_after_warm);
     counts_hold(&table);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "assertion failed")]
+fn held_debug_assert_catches_mismatched_join_places() {
+    let (store, ids) = fleet(4);
+    let t0 = Instant::now();
+    let until = Some(t0 + Duration::from_secs(60));
+    for &id in &ids {
+        assert_eq!(
+            store.gateway_veto_noted(ASKER, id, until, None, false, t0),
+            VetoWrite::Written
+        );
+    }
+    let mut list = List::of(&ids);
+    list.reach = ListReach::new([any(HTTP), any(GRPC), any(HTTP), any(GRPC)]);
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let mut table = Joins::default();
+    let mut buffers = GatewayPlaces::default();
+    assert_eq!(
+        Answer::from(buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, HTTP),
+            vetoes,
+            list.listed(),
+            t0,
+        )),
+        held(Some(&[0, 2]), &[0, 2], &[])
+    );
+    let _ = table.held(
+        ASKER,
+        usize::from(HTTP.bits()),
+        Some(&[1, 3]),
+        vetoes,
+        list.listed(),
+    );
+}

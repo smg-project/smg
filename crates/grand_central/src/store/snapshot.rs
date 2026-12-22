@@ -168,8 +168,8 @@ impl GatewayVetoes<'_> {
         self.run.map(|run| PinnedRun(Arc::clone(run)))
     }
 
-    /// Read at an instant it equals what `standing_among` hands, only while the run and the list's
-    /// ids are the ones joined.
+    /// Read at an instant it equals the subset of what `standing_among` hands that `takes` keeps,
+    /// only while the run and the list's ids are the ones joined.
     pub(crate) fn kept_among(
         self,
         listed: &[(WorkerId, u32)],
