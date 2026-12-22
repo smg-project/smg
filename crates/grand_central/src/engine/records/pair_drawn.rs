@@ -1,6 +1,6 @@
 use std::sync::{atomic::Ordering, Arc};
 
-use smg_worker::{identity::basic::Worker, runtime::published_word};
+use smg_worker::identity::basic::Worker;
 
 use super::{Live, PoolRecords, Singly};
 use crate::engine::{
@@ -86,10 +86,7 @@ impl PoolRecords {
         let Some(drawn) = engine.pair_drawn_for::<RESTS>(facts, &unsaid, sizes, cx) else {
             return Err(PairFallback::NoRetry);
         };
-        let stand = || {
-            let word = published_word();
-            prefills.stands(prefill_workers, word) && decodes.stands(decode_workers, word)
-        };
+        let stand = || prefills.both_stand(decodes);
         if !RESTS && !stand() {
             return Err(PairFallback::NoRetry);
         }
@@ -107,8 +104,8 @@ impl PoolRecords {
             )
         } else {
             (
-                Singly::new(prefills, prefill_workers, prefill_live),
-                Singly::new(decodes, decode_workers, decode_live),
+                Singly::standing(prefills, prefill_workers, prefill_live),
+                Singly::standing(decodes, decode_workers, decode_live),
             )
         };
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {

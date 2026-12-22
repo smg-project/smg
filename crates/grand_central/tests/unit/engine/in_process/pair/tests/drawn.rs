@@ -620,29 +620,36 @@ fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_pair_wi
 }
 
 fn turns_inside_the_admission(summed: bool) {
-    use smg_worker::runtime::PoolRoutingSummary;
-
     use crate::engine::records::RECORDS_WRITTEN;
 
     for (preset, drawn) in [("random", 5), ("passthrough", 5), ("power_of_two", 4)] {
         let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
-        if summed {
-            host.lists = [&host.prefills, &host.decodes].map(|list| {
-                let summary = PoolRoutingSummary::from_workers(list);
-                PublishedList::with_summary(Arc::clone(list), summary)
-            });
+        if !summed {
+            host.lists =
+                [&host.prefills, &host.decodes].map(|list| PublishedList::new(Arc::clone(list)));
         }
+        assert!(host
+            .lists
+            .iter()
+            .all(|list| list.summary().is_some() == summed));
+        let expected = if summed { drawn } else { 16 };
         let turned = host.prefills[..7].iter().chain(&host.decodes[..7]);
         let turning = Turning(turned.cloned().collect());
         for seed in 0..32 {
             for worker in &turning.0 {
                 worker.set_status(WorkerStatus::Ready);
             }
+            RECORDS_WRITTEN.with(|written| written.set(0));
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
+            assert_eq!(
+                RECORDS_WRITTEN.with(Cell::get),
+                expected,
+                "{preset}, first, summed={summed}"
+            );
             RECORDS_WRITTEN.with(|written| written.set(0));
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
             let written = RECORDS_WRITTEN.with(Cell::get);
-            assert_eq!(written, drawn, "{preset}: decided by its draws");
+            assert_eq!(written, expected, "{preset}, summed={summed}");
             let decision = host.decide(&turning, seed, None);
             assert_eq!(host.picked(&decision), (7, 7), "{preset}, seed {seed}");
         }
@@ -1504,13 +1511,19 @@ fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
         let whole = over_its_rows(preset);
         assert_eq!(written, whole, "{preset}: inside the list's window");
         let others = Host::under((presets(preset, preset), Arc::default()), 8, 8);
-        let another = PublishedList::new(Arc::clone(&others.prefills));
+        let another = PublishedList::with_summary(
+            Arc::clone(&others.prefills),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&others.prefills),
+        );
         let refused = std::mem::replace(&mut host.lists[0], another);
         stamped_at(&host, start, 2_000);
         assert!(host.decide(&OPEN, 3, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 4);
         assert!(by_its_draws(written), "{preset}: another list, {written}");
-        host.lists[0] = PublishedList::new(Arc::clone(&host.prefills));
+        host.lists[0] = PublishedList::with_summary(
+            Arc::clone(&host.prefills),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&host.prefills),
+        );
         stamped_at(&host, start, 3_000);
         assert!(host.decide(&OPEN, 5, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 6);
@@ -2411,7 +2424,7 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
 
     use smg_worker::test_support::{count_worker_reads, ready_worker};
 
-    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
+    use crate::engine::records::RECORDS_WRITTEN;
 
     let reads = Arc::new(AtomicUsize::new(0));
     let mut host = Host::under((presets("least_load", "least_load"), Arc::default()), 8, 8);
@@ -2452,38 +2465,46 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
     let gates = RevalidationGates::new(8, 8, false, || {
         unrelated.set_status(WorkerStatus::NotReady);
     });
-    AVAILABILITY_PROBED.with(|probed| probed.set(0));
     RECORDS_WRITTEN.with(|written| written.set(0));
     assert!(rested.decide(&gates, 1, None).pick().is_some());
-    assert_eq!(
-        AVAILABILITY_PROBED.with(Cell::get),
-        0,
-        "resting summed pair must probe no worker availability when an unrelated pool publishes"
-    );
     assert_eq!(
         RECORDS_WRITTEN.with(Cell::get),
         0,
         "resting summed pair must keep standing in O(1) when an unrelated pool publishes"
     );
 
+    let drawn_reads = Arc::new(AtomicUsize::new(0));
     let mut drawn = Host::under(
         (presets("power_of_two", "power_of_two"), Arc::default()),
         8,
         8,
     );
-    with_optional_summary(&mut drawn, false);
     drawn.decodes[7].set_status(WorkerStatus::Draining);
+    let drawn_prefills: Arc<[Arc<dyn Worker>]> = drawn
+        .prefills
+        .iter()
+        .map(|w| count_worker_reads(Arc::clone(w), Arc::clone(&drawn_reads)))
+        .collect();
+    let drawn_decodes: Arc<[Arc<dyn Worker>]> = drawn
+        .decodes
+        .iter()
+        .map(|w| count_worker_reads(Arc::clone(w), Arc::clone(&drawn_reads)))
+        .collect();
+    drawn.lists = [
+        PublishedList::new(drawn_prefills),
+        PublishedList::new(drawn_decodes),
+    ];
     let unrelated = ready_worker("http://unrelated-c:8000", "other");
     let gates = RevalidationGates::new(8, 8, false, || {
         unrelated.set_status(WorkerStatus::NotReady);
     });
-    AVAILABILITY_PROBED.with(|probed| probed.set(0));
+    drawn_reads.store(0, Ordering::Relaxed);
     RECORDS_WRITTEN.with(|written| written.set(0));
     assert!(drawn.decide(&gates, 0, None).pick().is_some());
     assert_eq!(
-        AVAILABILITY_PROBED.with(Cell::get),
+        drawn_reads.load(Ordering::Relaxed),
         16,
-        "unsummarized power_of_two draw fallback must not repeat availability scans after admission"
+        "unsummarized power_of_two draw fallback must read each worker once with no availability scan"
     );
     assert_eq!(
         RECORDS_WRITTEN.with(Cell::get),
@@ -2496,7 +2517,7 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
 fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at_rest() {
     use std::cell::Cell;
 
-    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
+    use crate::engine::records::RECORDS_WRITTEN;
 
     let places = [0u32, 1, 2, 3, 4, 5, 6, 7];
     let mut host = Host::under((presets("random", "random"), Arc::default()), 8, 8);
@@ -2518,7 +2539,6 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
         let gates = RevalidationGates::new(8, 8, true, || {
             restore.set_status(WorkerStatus::Ready);
         });
-        AVAILABILITY_PROBED.with(|probed| probed.set(0));
         RECORDS_WRITTEN.with(|written| written.set(0));
         let decision = host.decide_among(
             &gates,
@@ -2529,18 +2549,13 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
         );
         assert!(decision.pick().is_some(), "seed={seed}");
         assert_eq!(
-            AVAILABILITY_PROBED.with(Cell::get),
-            0,
-            "seed={seed}: summary-backed recovery must not scan worker availability"
-        );
-        assert_eq!(
             RECORDS_WRITTEN.with(Cell::get),
             0,
             "seed={seed}: summary-backed recovery after failed draw probe must stay at rest"
         );
     }
 
-    for (prefill_summed, expected_probes) in [(false, 16), (true, 8)] {
+    for prefill_summed in [false, true] {
         let mut fallback = Host::under((presets("random", "random"), Arc::default()), 8, 8);
         with_optional_summary(&mut fallback, false);
         if prefill_summed {
@@ -2553,7 +2568,6 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
         let gates = RevalidationGates::new(8, 8, true, || {
             restore.set_status(WorkerStatus::Ready);
         });
-        AVAILABILITY_PROBED.with(|probed| probed.set(0));
         RECORDS_WRITTEN.with(|written| written.set(0));
         assert!(fallback
             .decide_among(
@@ -2565,11 +2579,6 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
             )
             .pick()
             .is_some());
-        assert_eq!(
-            AVAILABILITY_PROBED.with(Cell::get),
-            expected_probes,
-            "prefill_summed={prefill_summed}: failed draw probe must not repeat availability scans after admission"
-        );
         assert_eq!(
             RECORDS_WRITTEN.with(Cell::get),
             16,

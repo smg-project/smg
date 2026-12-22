@@ -63,10 +63,10 @@ fn assert_drawn_as_written(
     named: Option<AffinityRows<'_>>,
     seeds: u64,
     converted: bool,
-) -> usize {
+) -> (usize, usize) {
     let (drawing, writing) = (applied_of(document.clone()), applied_of(document.clone()));
     let clock = DecisionClock::new();
-    let drawn_pool = PoolRecords::new(workers, &drawing, &clock);
+    let drawn_pool = pool_records(workers, &drawing, &clock);
     let written_pool = PoolRecords::new(workers, &writing, &clock);
     let cx = Constraints::default();
     let mut rows = Vec::new();
@@ -76,7 +76,7 @@ fn assert_drawn_as_written(
     }
     assert_eq!(held(&drawn_pool).is_some(), converted);
     let mut scratch = Scratch::default();
-    let mut draws = 0;
+    let (mut draws, mut drew) = (0, 0);
     let mut widened = false;
     for seed in 0..seeds {
         let now = Instant::now();
@@ -103,7 +103,9 @@ fn assert_drawn_as_written(
             &mut facts,
             &cx,
         );
-        widened |= !drawn.trace().drew_first();
+        let drew_first = drawn.trace().drew_first();
+        drew += usize::from(drew_first);
+        widened |= !drew_first;
 
         let live = Live::at(writing.engine(), &clock, now, Some(loads), None);
         let mut facts = request;
@@ -126,7 +128,7 @@ fn assert_drawn_as_written(
     if draws as u64 == seeds {
         assert_eq!(drawn_pool.conversions(), u64::from(converted || widened));
     }
-    draws
+    (draws, drew)
 }
 
 #[test]
@@ -145,7 +147,8 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
         ("round_robin", preset("round_robin")),
     ] {
         for converted in [false, true] {
-            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            let (draws, _) =
+                assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
             assert_eq!(draws, 400, "{name}: every decision is its draw's");
         }
     }
@@ -169,7 +172,7 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
     };
     let document = preset("cache_aware");
     for converted in [false, true] {
-        let draws =
+        let (draws, _) =
             assert_drawn_as_written(&document, &workers, &loads, Some(named), 400, converted);
         assert_eq!(
             draws, 400,
@@ -178,7 +181,7 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
     }
     assert_eq!(
         assert_drawn_as_written(&document, &workers, &loads, None, 50, false),
-        0
+        (0, 0)
     );
 }
 
@@ -215,14 +218,18 @@ fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample
         assert_eq!(sample, 16, "{temperature:?} {decay:?}: the sample stands");
         for converted in [false, true] {
             let within = Some(named(16, 16));
-            let draws =
+            let (draws, _) =
                 assert_drawn_as_written(&document, &workers, &loads, within, 400, converted);
             assert_eq!(draws, 400, "{temperature:?} {decay:?}: within the sample");
         }
         for past in [named(17, 1), named(2, 17)] {
-            let draws =
+            let (draws, drew) =
                 assert_drawn_as_written(&document, &workers, &loads, Some(past), 100, false);
-            assert_eq!(draws, 0, "{temperature:?} {decay:?}: past the sample");
+            assert_eq!(
+                (draws, drew),
+                (0, 0),
+                "{temperature:?} {decay:?}: past the sample"
+            );
         }
     }
 }
@@ -259,7 +266,7 @@ fn a_draw_that_keeps_nobody_widens_to_every_record() {
 fn a_pick_of_two_draws_under_the_floor_only_over_a_list_that_stands() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let decided = |workers: &Vec<Arc<dyn Worker>>| {
-        let pool = PoolRecords::new(workers, &spec, &clock);
+        let pool = pool_records(workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         decide(
             spec.engine(),
@@ -297,7 +304,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     facts.now_micros = live.now_micros();
 
     let seven = fleet(7);
-    let pool = PoolRecords::new(&seven, &spec, &clock);
+    let pool = pool_records(&seven, &spec, &clock);
     let unsaid = pool.facts(&live, false);
     assert!(engine.drawn_for(&facts, &unsaid, pool.len()).is_none());
     let whole = decide(engine, &pool, &seven, &live, &mut single(), &cx);
@@ -305,7 +312,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     assert_eq!(whole.pick().expect("a pick").targets.len(), 2);
 
     let eight = fleet(8);
-    let pool = PoolRecords::new(&eight, &spec, &clock);
+    let pool = pool_records(&eight, &spec, &clock);
     let unsaid = pool.facts(&live, false);
     let drawn = engine.drawn_for(&facts, &unsaid, pool.len());
     let written = Cell::new(0);
@@ -362,7 +369,7 @@ fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() 
         let workers = fleet(size);
         let ids: Vec<WorkerId> = (0..2).map(|at| WorkerId::from_address(&url(at))).collect();
         let decided = |spec: &AppliedSpec, facts: RequestFacts<'_>, cx: &Constraints<'_>| {
-            let pool = PoolRecords::new(&workers, spec, &clock);
+            let pool = pool_records(&workers, spec, &clock);
             let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
             let mut facts = facts;
             decide(spec.engine(), &pool, &workers, &live, &mut facts, cx)
@@ -448,7 +455,7 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
     let ((alone, mixed), clock) = (pair_alone_and_beside(), DecisionClock::new());
     let decided = |spec: &AppliedSpec, model: &'static str, size: usize| {
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, spec, &clock);
+        let pool = pool_records(&workers, spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         let mut facts = RequestFacts { model, ..single() };
         let cx = Constraints::default();
@@ -479,7 +486,7 @@ fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_pro
                    seed: u64,
                    workers: &Vec<Arc<dyn Worker>>,
                    loads: &Arc<LoadSnapshot>| {
-        let pool = PoolRecords::new(workers, spec, &clock);
+        let pool = pool_records(workers, spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), Some(loads), None);
         let mut facts = RequestFacts {
             model,
@@ -543,9 +550,13 @@ fn a_pick_of_two_under_the_floor_hands_out_the_whole_writes_targets_over_loads_t
             ("power-of-two-count-first", count_first.clone()),
         ] {
             for converted in [false, true] {
-                let draws =
+                let (draws, drew) =
                     assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
-                assert_eq!(draws, 400, "{name}, {size} workers, each available");
+                assert_eq!(
+                    (draws, drew),
+                    (400, 400),
+                    "{name}, {size} workers, each available"
+                );
             }
         }
     }
@@ -632,7 +643,8 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
     for pick in ["power-of-two", "power-of-two-count-first"] {
         let document = by_sessions(pick);
         for converted in [false, true] {
-            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            let (draws, _) =
+                assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
             assert_eq!(draws, 400, "{pick}: every decision is its draw's");
         }
     }

@@ -596,7 +596,10 @@ fn a_seed_reading_scorer_matches_the_ordinary_draw_across_pool_sizes() {
         }
         for size in [2usize, 8, 16, 64] {
             let list = pool(size);
-            let members = PublishedList::new(Arc::clone(&list));
+            let members = PublishedList::with_summary(
+                Arc::clone(&list),
+                smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+            );
             let loaded = engine.loaded();
             let spec = &loaded.document.spec;
             let own = loaded.members_of(members.lent());
