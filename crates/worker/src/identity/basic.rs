@@ -718,7 +718,6 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
         self.known_card_provider(model_id)
             .flatten()
-            .or_else(|| self.provider_for_model(model_id).cloned())
             .or_else(|| self.default_provider().cloned())
     }
 

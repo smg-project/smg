@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
-use openai_protocol::worker::ProviderType;
+use openai_protocol::{model_type::Endpoint, worker::ProviderType};
 
 use super::resolve_provider;
 use crate::{
@@ -138,9 +138,34 @@ fn resolve_provider_prefers_effective_provider_override_over_spec_and_name_heuri
         ProviderType::XAI,
         "missing effective provider falls back to model-name heuristic"
     );
+    let resolved_default = resolve_provider(&registry, &fallback, "custom-model");
+    assert!(
+        Arc::ptr_eq(&resolved_default, &registry.default_provider_arc()),
+        "unrecognized model must fall back to the default passthrough provider"
+    );
+    let mut passthrough_payload = serde_json::json!({"model": "custom-model", "rid": "req-1"});
+    resolved_default
+        .transform_request(&mut passthrough_payload, Endpoint::Chat)
+        .expect("default passthrough transform succeeds");
     assert_eq!(
-        resolve_provider(&registry, &fallback, "custom-model").provider_type(),
-        ProviderType::OpenAI,
-        "unrecognized model falls back to default provider"
+        passthrough_payload
+            .get("rid")
+            .and_then(serde_json::Value::as_str),
+        Some("req-1"),
+        "default passthrough provider must preserve SGLang fields"
+    );
+
+    let resolved_openai = resolve_provider(&registry, &fallback, "gpt-4o");
+    assert!(
+        !Arc::ptr_eq(&resolved_openai, &registry.default_provider_arc()),
+        "recognized OpenAI model must resolve to OpenAIProvider, not default passthrough"
+    );
+    let mut openai_payload = serde_json::json!({"model": "gpt-4o", "rid": "req-1"});
+    resolved_openai
+        .transform_request(&mut openai_payload, Endpoint::Chat)
+        .expect("OpenAI provider transform succeeds");
+    assert!(
+        openai_payload.get("rid").is_none(),
+        "OpenAIProvider must strip SGLang-only fields"
     );
 }

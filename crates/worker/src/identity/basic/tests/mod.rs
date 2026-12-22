@@ -2890,13 +2890,17 @@ fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to
 }
 
 #[test]
-fn worker_trait_default_effective_provider_reads_known_card_then_spec_fallback() {
+fn worker_trait_default_effective_provider_reads_known_card_then_default_in_one_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::worker::ProviderType;
 
     #[derive(Debug)]
     struct KnownCardWrapper {
         inner: BasicWorker,
         fallback_provider: Option<ProviderType>,
+        known_card_calls: AtomicUsize,
+        provider_for_model_calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -2970,13 +2974,19 @@ fn worker_trait_default_effective_provider_reads_known_card_then_spec_fallback()
         fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
             self.inner.http_client_handle_if_initialized()
         }
+        fn default_provider(&self) -> Option<&ProviderType> {
+            self.inner
+                .default_provider()
+                .or(self.fallback_provider.as_ref())
+        }
         fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+            self.known_card_calls.fetch_add(1, Ordering::Relaxed);
             self.inner.known_card_provider(model_id)
         }
         fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
-            self.inner
-                .provider_for_model(model_id)
-                .or(self.fallback_provider.as_ref())
+            self.provider_for_model_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.provider_for_model(model_id)
         }
         async fn check_health_async(&self) -> WorkerResult<()> {
             self.inner.check_health_async().await
@@ -2995,6 +3005,8 @@ fn worker_trait_default_effective_provider_reads_known_card_then_spec_fallback()
     let wrapper = KnownCardWrapper {
         inner,
         fallback_provider: Some(ProviderType::XAI),
+        known_card_calls: AtomicUsize::new(0),
+        provider_for_model_calls: AtomicUsize::new(0),
     };
 
     assert_eq!(
@@ -3004,5 +3016,11 @@ fn worker_trait_default_effective_provider_reads_known_card_then_spec_fallback()
     assert_eq!(
         wrapper.effective_provider_for_model("unlisted"),
         Some(ProviderType::XAI)
+    );
+    assert_eq!(wrapper.known_card_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        wrapper.provider_for_model_calls.load(Ordering::Relaxed),
+        0,
+        "default effective_provider_for_model must not re-scan via provider_for_model"
     );
 }

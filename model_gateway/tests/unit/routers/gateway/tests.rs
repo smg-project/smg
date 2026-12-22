@@ -1792,6 +1792,169 @@ fn select_router_for_model_honors_set_models_provider_overrides_and_fallback() {
     );
 }
 
+#[tokio::test]
+async fn select_router_and_worker_honors_set_models_provider_override_in_mixed_fleet() {
+    use smg_external_router::{known, ExternalRouterSpec};
+    use smg_worker::test_support::no_health_check;
+
+    use crate::routers::common::worker_selection::{SelectWorkerRequest, WorkerSelector};
+
+    #[derive(Debug)]
+    struct SpecRouter(ExternalRouterSpec);
+
+    #[async_trait]
+    impl RouterTrait for SpecRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn router_type(&self) -> &'static str {
+            self.0.backend
+        }
+    }
+
+    let make_worker = |spec: serde_json::Value| -> Arc<dyn Worker> {
+        let spec: openai_protocol::worker::WorkerSpec = serde_json::from_value(spec).unwrap();
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        )
+    };
+
+    let build_gateway = |registry: &Arc<WorkerRegistry>| {
+        let mut gateway = Gateway::new(Arc::clone(registry));
+        gateway.enable_igw = true;
+        let gateway = Arc::new(gateway);
+        gateway.register_router(router_ids::HTTP_OPENAI, Arc::new(SpecRouter(known::OPENAI)));
+        gateway.register_router(
+            router_ids::HTTP_ANTHROPIC,
+            Arc::new(SpecRouter(known::ANTHROPIC)),
+        );
+        gateway.register_router(router_ids::HTTP_GEMINI, Arc::new(SpecRouter(known::GEMINI)));
+        gateway
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let proxy = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18120",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "proxy-claude", "aliases": ["proxy-claude-alias"]}],
+    }));
+    let gemini = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18121",
+        "runtime_type": "external",
+        "provider": "gemini",
+        "models": [{"id": "gemini-2.5"}],
+    }));
+    registry.register(Arc::clone(&proxy)).unwrap();
+    registry.register(Arc::clone(&gemini)).unwrap();
+    assert!(registry.refresh_models(
+        &proxy,
+        vec![ModelCard::new("proxy-claude")
+            .with_alias("proxy-claude-alias")
+            .with_provider(ProviderType::Anthropic)],
+    ));
+
+    let gateway = build_gateway(&registry);
+    let selector = WorkerSelector::new(&registry);
+
+    for model in ["proxy-claude", "proxy-claude-alias"] {
+        let chosen = gateway
+            .select_router_for_request(Some(model))
+            .expect("gateway selects provider router for overridden model");
+        let spec = chosen
+            .as_any()
+            .downcast_ref::<SpecRouter>()
+            .expect("chosen router carries spec")
+            .0;
+        assert_eq!(spec.router_id, known::ANTHROPIC.router_id);
+
+        let picked = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: model,
+                router: Some(spec),
+                ..Default::default()
+            })
+            .await
+            .expect("chosen provider router must select the overridden proxy in a mixed fleet");
+        assert_eq!(picked.url(), "http://127.0.0.1:18120");
+    }
+
+    assert!(
+        selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxy-claude",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .is_err(),
+        "OpenAI router must not take a card overridden to Anthropic in a mixed fleet"
+    );
+
+    assert!(registry.refresh_models(&proxy, vec![]));
+    let chosen_after_clear = gateway
+        .select_router_for_request(Some("proxy-claude"))
+        .expect("cleared override falls back to OpenAI router");
+    let spec_after_clear = chosen_after_clear
+        .as_any()
+        .downcast_ref::<SpecRouter>()
+        .expect("chosen router carries spec")
+        .0;
+    assert_eq!(spec_after_clear.router_id, known::OPENAI.router_id);
+    let picked_after_clear = selector
+        .select_worker(&SelectWorkerRequest {
+            model_id: "proxy-claude",
+            router: Some(spec_after_clear),
+            ..Default::default()
+        })
+        .await
+        .expect("OpenAI router selects proxy once override is cleared");
+    assert_eq!(picked_after_clear.url(), "http://127.0.0.1:18120");
+
+    let registry2 = Arc::new(WorkerRegistry::new());
+    let providerless = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18122",
+        "runtime_type": "external",
+        "models": [{"id": "providerless-claude"}],
+    }));
+    let openai = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18123",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "gpt-4o"}],
+    }));
+    registry2.register(Arc::clone(&providerless)).unwrap();
+    registry2.register(Arc::clone(&openai)).unwrap();
+    assert!(registry2.refresh_models(
+        &providerless,
+        vec![ModelCard::new("providerless-claude").with_provider(ProviderType::Anthropic)],
+    ));
+
+    let gateway2 = build_gateway(&registry2);
+    let chosen2 = gateway2
+        .select_router_for_request(Some("providerless-claude"))
+        .expect("gateway selects Anthropic router for providerless proxy override");
+    let spec2 = chosen2
+        .as_any()
+        .downcast_ref::<SpecRouter>()
+        .expect("chosen router carries spec")
+        .0;
+    assert_eq!(spec2.router_id, known::ANTHROPIC.router_id);
+    let picked2 = WorkerSelector::new(&registry2)
+        .select_worker(&SelectWorkerRequest {
+            model_id: "providerless-claude",
+            router: Some(spec2),
+            ..Default::default()
+        })
+        .await
+        .expect("Anthropic router must select providerless proxy with Anthropic override");
+    assert_eq!(picked2.url(), "http://127.0.0.1:18122");
+}
+
 #[test]
 fn weighted_routing_accepts_model_alias() {
     let registry = Arc::new(WorkerRegistry::new());

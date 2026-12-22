@@ -84,6 +84,14 @@ fn router_takes(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -
     router.is_none_or(|router| router.takes(worker.default_provider()))
 }
 
+fn router_takes_model(
+    router: Option<&ExternalRouterSpec>,
+    worker: &Arc<dyn Worker>,
+    model_id: &str,
+) -> bool {
+    router.is_none_or(|router| router.takes(worker.effective_provider_for_model(model_id).as_ref()))
+}
+
 impl<'a> WorkerSelector<'a> {
     pub fn new(registry: &'a WorkerRegistry) -> Self {
         Self { registry }
@@ -200,18 +208,24 @@ impl<'a> WorkerSelector<'a> {
         );
         let readiness_before = self.registry.external_readiness_generation(scope);
         let fleet = self.registry.global_generation();
-        let in_scope = |w: &Arc<dyn Worker>| router_takes(req.router.as_ref(), w);
+        let in_scope = |w: &Arc<dyn Worker>| router_takes_model(router, w, req.model_id);
         let eligible = |w: &Arc<dyn Worker>| {
             Self::matches_worker_filters(w, req)
                 && (!req.require_realtime_capable || w.is_realtime_capable())
         };
         let (mut could_serve, mut others) = (Vec::new(), Vec::new());
+        let mut has_override_outside_default = false;
         for w in fleet.pool(RoutingPool::External).iter() {
-            if in_scope(w) && w.is_healthy() {
-                if eligible(w) {
-                    could_serve.push(Arc::clone(w));
-                } else {
-                    others.push(Arc::clone(w));
+            if in_scope(w) {
+                if router.is_some_and(|r| !r.takes(w.default_provider())) {
+                    has_override_outside_default = true;
+                }
+                if w.is_healthy() {
+                    if eligible(w) {
+                        could_serve.push(Arc::clone(w));
+                    } else {
+                        others.push(Arc::clone(w));
+                    }
                 }
             }
         }
@@ -232,7 +246,8 @@ impl<'a> WorkerSelector<'a> {
             } else if complete && {
                 let after = self.registry.global_generation();
                 let same_readiness = req.runtime_type.is_some_and(|r| r != RuntimeType::External)
-                    || (readiness_before.is_some()
+                    || (!has_override_outside_default
+                        && readiness_before.is_some()
                         && readiness_before == self.registry.external_readiness_generation(scope));
                 (same_readiness && Arc::ptr_eq(fleet.members(), after.members())) || {
                     let mut now: Vec<_> = after
@@ -269,7 +284,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
+            Some(router) => filter_by_router(workers, router, req.model_id),
             None => workers,
         };
         candidates
@@ -328,7 +343,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
+            Some(router) => filter_by_router(workers, router, req.model_id),
             None => workers,
         };
         candidates.iter().any(|w| {
@@ -378,32 +393,30 @@ impl<'a> WorkerSelector<'a> {
     }
 }
 
-/// In multi-provider setups, keep only the workers `router` takes. In
+/// In multi-provider setups, keep only the workers `router` takes for `model_id`. In
 /// single-provider (or no-provider) setups, return all workers unchanged.
 fn filter_by_router(
-    workers: Vec<Arc<dyn Worker>>,
+    mut workers: Vec<Arc<dyn Worker>>,
     router: &ExternalRouterSpec,
+    model_id: &str,
 ) -> Vec<Arc<dyn Worker>> {
-    let mut first_provider: Option<Option<ProviderType>> = None;
-    let has_multiple_providers = workers.iter().any(|w| {
-        let provider = w.default_provider().cloned();
-        match first_provider {
-            None => {
-                first_provider = Some(provider);
-                false
-            }
-            Some(ref first) => *first != provider,
-        }
+    let Some((first, rest)) = workers.split_first() else {
+        return workers;
+    };
+    if rest.is_empty() {
+        return workers;
+    }
+    let first_default = first.default_provider();
+    let first_effective = first.effective_provider_for_model(model_id);
+    let has_multiple_providers = rest.iter().any(|w| {
+        w.default_provider() != first_default
+            || w.effective_provider_for_model(model_id) != first_effective
     });
 
     if has_multiple_providers {
-        workers
-            .into_iter()
-            .filter(|w| router.takes(w.default_provider()))
-            .collect()
-    } else {
-        workers
+        workers.retain(|w| router.takes(w.effective_provider_for_model(model_id).as_ref()));
     }
+    workers
 }
 
 async fn refresh_worker_models(
@@ -2687,5 +2700,228 @@ mod tests {
         );
         assert_eq!(openai_seen.lock().expect("openai lock").len(), 1);
         assert_eq!(anthropic_seen.lock().expect("anthropic lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn effective_provider_override_isolates_wildcards_handles_breaker_and_refresh_scope() {
+        use std::sync::{Mutex, OnceLock};
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap},
+            routing::get,
+            Json, Router,
+        };
+        use smg_worker::{
+            health::circuit_breaker::CircuitBreakerConfig, registry::WorkerId, worker::WorkerStatus,
+        };
+
+        let wildcard_registry = WorkerRegistry::new();
+        let overridden_proxy = provider_worker(
+            "http://127.0.0.1:18130",
+            "openai",
+            "proxy-claude-wildcard-test",
+        );
+        for _ in 0..4 {
+            overridden_proxy.increment_load();
+        }
+        let wildcard_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:18131",
+            "runtime_type": "external",
+            "provider": "openai",
+        }))
+        .expect("wildcard spec");
+        let wildcard_openai: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(wildcard_spec)
+                .health_config(no_health_check())
+                .build(),
+        );
+        wildcard_registry
+            .register(Arc::clone(&overridden_proxy))
+            .expect("register overridden proxy");
+        wildcard_registry
+            .register(Arc::clone(&wildcard_openai))
+            .expect("register wildcard openai");
+        assert!(wildcard_registry.refresh_models(
+            &overridden_proxy,
+            vec![
+                ModelCard::new("proxy-claude-wildcard-test").with_provider(ProviderType::Anthropic)
+            ],
+        ));
+
+        let picked = WorkerSelector::new(&wildcard_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxy-claude-wildcard-test",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic router selects overridden proxy over wildcard OpenAI worker");
+        assert_eq!(picked.url(), "http://127.0.0.1:18130");
+
+        let breaker_registry = WorkerRegistry::new();
+        let broken_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:18132",
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "breaker-claude"}],
+        }))
+        .expect("breaker spec");
+        let broken_proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(broken_spec)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        breaker_registry
+            .register(Arc::clone(&broken_proxy))
+            .expect("register broken proxy");
+        breaker_registry
+            .register(provider_worker(
+                "http://127.0.0.1:18133",
+                "gemini",
+                "gemini-2.5",
+            ))
+            .expect("register gemini");
+        assert!(breaker_registry.refresh_models(
+            &broken_proxy,
+            vec![ModelCard::new("breaker-claude").with_provider(ProviderType::Anthropic)],
+        ));
+        broken_proxy.record_circuit_breaker_outcome(false);
+        assert!(!broken_proxy.is_available());
+
+        let refusal = WorkerSelector::new(&breaker_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "breaker-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("circuit-broken overridden proxy must fail with 503");
+        assert_eq!(status_and_code(&refusal), (503, "service_unavailable"));
+
+        let proxy_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let gemini_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let demote_registry = Arc::new(WorkerRegistry::new());
+        let demote_id: Arc<OnceLock<WorkerId>> = Arc::new(OnceLock::new());
+        let app = Router::new()
+            .route(
+                "/proxy/v1/models",
+                get({
+                    let seen = Arc::clone(&proxy_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock()
+                                .expect("proxy lock")
+                                .push(recorded_credentials(&headers));
+                            Json(serde_json::json!({"data": [{"id": "refresh-claude"}]}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/gemini/v1/models",
+                get({
+                    let seen = Arc::clone(&gemini_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock()
+                                .expect("gemini lock")
+                                .push(recorded_credentials(&headers));
+                            Json(serde_json::json!({"data": [{"id": "gemini-2.5"}]}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/demote/v1/models",
+                get({
+                    let registry = Arc::clone(&demote_registry);
+                    let id = Arc::clone(&demote_id);
+                    move || {
+                        let id = id.get().expect("worker registered before refresh");
+                        registry.transition_status(id, WorkerStatus::NotReady);
+                        std::future::ready(Json(serde_json::json!({"data": [{"id": "other"}]})))
+                    }
+                }),
+            );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let refresh_registry = WorkerRegistry::new();
+        let refresh_proxy_url = format!("http://{addr}/proxy");
+        let refresh_proxy_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": refresh_proxy_url,
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "refresh-claude", "provider": "anthropic"}],
+        }))
+        .expect("refresh proxy spec");
+        let refresh_proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(refresh_proxy_spec)
+                .health_config(no_health_check())
+                .build(),
+        );
+        refresh_registry
+            .register(Arc::clone(&refresh_proxy))
+            .expect("register refresh proxy");
+        refresh_registry
+            .register(provider_worker(
+                &format!("http://{addr}/gemini"),
+                "gemini",
+                "gemini-2.5",
+            ))
+            .expect("register gemini");
+        assert!(refresh_registry.refresh_models(&refresh_proxy, vec![ModelCard::new("other")]));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller-override-key"),
+        );
+        let refreshed = WorkerSelector::new(&refresh_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "refresh-claude",
+                headers: Some(&headers),
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic miss refresh must include proxy with Anthropic card override");
+        assert_eq!(refreshed.url(), refresh_proxy_url);
+        assert_eq!(proxy_seen.lock().expect("proxy lock").len(), 1);
+        assert!(gemini_seen.lock().expect("gemini lock").is_empty());
+
+        let demote_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{addr}/demote"),
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "demote-claude", "provider": "anthropic"}],
+        }))
+        .expect("demote spec");
+        let demote_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(demote_spec)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let wid = demote_registry
+            .register(Arc::clone(&demote_worker))
+            .expect("register demote worker");
+        demote_id.set(wid).expect("set demote worker id");
+        assert!(demote_registry.refresh_models(&demote_worker, vec![ModelCard::new("other")]));
+
+        let demote_refusal = WorkerSelector::new(&demote_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "demote-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("demoted override worker must not confirm 404");
+        server.abort();
+        assert_eq!(status_and_code(&demote_refusal), INVENTORY_UNAVAILABLE);
     }
 }
