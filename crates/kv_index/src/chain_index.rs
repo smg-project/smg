@@ -24,7 +24,7 @@
 //!   unlinking. A decode extension of the worker's own leaf appends in place; a split shares the
 //!   hash array and leaves a forwarding record so other lanes' maps stay untouched. On a hot run
 //!   (`hot.rs`), whole-run joins and non-witness leaves skip `meta`, so `meta` alone does not
-//!   freeze coverage: a version step plus `drain_hot` does.
+//!   freeze coverage: a version step or witness gate plus `drain_hot` does.
 //! - **Memory is recycled**: headers, hash arrays (reference-counted across the runs a split
 //!   leaves sharing one) and child tables return to free lists; a run id carries a generation so
 //!   a stale child entry or forwarding record to a reused id is recognised. Children are an
@@ -1424,7 +1424,7 @@ impl ChainIndex {
                     };
                     set(self.slab.coverage(new_id), worker);
                     let mut claim = self.insert_child(run_id, new_id, at, head, rev);
-                    if matches!(claim, Claim::Changed) {
+                    if matches!(claim, Claim::Changed | Claim::Full) {
                         claim = self.claim_locked(run_id, expected, at, new_id, head);
                     }
                     match claim {

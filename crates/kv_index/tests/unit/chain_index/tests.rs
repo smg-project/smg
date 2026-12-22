@@ -4877,7 +4877,7 @@ fn hot_run_write_locked_version_witness_and_clear_all() {
         index.set_full(run_id, cov, w1, Flip::Join);
         index.set_full(run_id, cov, w0, Flip::Leave);
         assert_eq!(hot.witness.0.load(Ordering::Acquire), w1);
-        assert_eq!(run.version.load(Ordering::Relaxed), v0 + 2);
+        assert_eq!(run.version.load(Ordering::Relaxed), v0);
 
         index.set_full(run_id, cov, w0, Flip::Join);
         run.begin_update();
@@ -5914,10 +5914,29 @@ fn hot_run_delayed_switch_hot_preserves_unread_replacement_direct_mode() {
 
 #[test]
 fn hot_run_rejected_join_under_witness_churn_does_not_starve() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        Barrier,
+    };
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct ClearActive<'a>(&'a AtomicU32);
+    impl Drop for ClearActive<'_> {
+        fn drop(&mut self) {
+            self.0.store(GONE, Ordering::SeqCst);
+        }
+    }
+
+    let _wrap_lock = WRAP_TEST_LOCK.lock();
     let index = ChainIndex::with_max_workers(64);
     let w0 = index.intern_worker("w0").expect("w0");
     let w1 = index.intern_worker("w1").expect("w1");
     let w2 = index.intern_worker("w2").expect("w2");
+    let w_blk = index.intern_worker("blk").expect("blk");
     let chain: Vec<ContentHash> = (0..8).map(|p| content(4310, p)).collect();
     let blocks = blocks_of(&chain);
     let seqs: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
@@ -5928,32 +5947,237 @@ fn hot_run_rejected_join_under_witness_churn_does_not_starve() {
     index.apply_stored(w0, &blocks, None, &mut m0).expect("s0");
     let run_id = m0.get(blocks[0].seq_hash).expect("run").run;
     promote(&index, run_id);
+    assert_eq!(scores(&index, &chain), vec![(w0, 8)]);
     index.apply_stored(w1, &blocks, None, &mut m1).expect("s1");
+    let (run, writer) = index.slab.run_and_writer(run_id);
+    let (_, rev0) = run.snapshot_full(writer);
+    assert_eq!(rev0.0 & HOT_DIRECT, 0);
+    let hot = index.slab.hot_get(rev0.0).expect("hot");
+    assert_eq!(hot.witness.0.load(Ordering::Acquire), w0);
 
-    use std::sync::atomic::AtomicBool;
+    let handoff_done = AtomicBool::new(false);
+    let join_started = AtomicBool::new(false);
+    let join_done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let clear = ClearActive(&index.active_runs[w_blk as usize]);
+        index.active_runs[w_blk as usize].store(run_id, Ordering::SeqCst);
+        s.spawn(|| {
+            let _done = Done(&handoff_done);
+            index.apply_removed(w0, &seqs, &mut m0);
+        });
+        while hot.witness.0.load(Ordering::Acquire) != GONE && !handoff_done.load(Ordering::Acquire)
+        {
+            std::hint::spin_loop();
+        }
+        assert!(!handoff_done.load(Ordering::Acquire));
+        assert!(run.confirm(rev0));
+        assert!(!index.try_hot_flip(w2, run_id, rev0, 8, Flip::Join));
+        assert!(!index.try_hot_flip(w1, run_id, rev0, 8, Flip::Leave));
+        s.spawn(|| {
+            join_started.store(true, Ordering::Release);
+            index
+                .apply_stored(w2, &blocks, None, &mut m2)
+                .expect("s2_mid");
+            join_done.store(true, Ordering::Release);
+        });
+        while !join_started.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        for _ in 0..64 {
+            assert!(!join_done.load(Ordering::Acquire));
+            std::thread::yield_now();
+        }
+        drop(clear);
+    });
+    assert!(handoff_done.load(Ordering::Acquire));
+    assert!(join_done.load(Ordering::Acquire));
+    assert_eq!(hot.witness.0.load(Ordering::Acquire), w1);
+    assert_eq!(index.worker_block_count(w2), 8);
+    assert!(run.confirm(rev0));
+    index.apply_removed(w2, &seqs, &mut m2);
+    index
+        .apply_stored(w0, &blocks, None, &mut m0)
+        .expect("s0_re");
+
+    let mut ext = chain.clone();
+    ext.push(content(4311, 0));
+    let ext_bl = blocks_of(&ext);
+    index
+        .apply_stored(w0, &ext_bl[8..], Some(seqs[7]), &mut m0)
+        .expect("child");
+    let (_, rev_child) = run.snapshot_full(writer);
+    index.apply_removed(w0, &seqs, &mut m0);
+    index.apply_removed(w1, &seqs, &mut m1);
+    assert_eq!(hot.witness.0.load(Ordering::Acquire), GONE);
+    assert!(run.confirm(rev_child));
+    index
+        .apply_stored(w2, &blocks, None, &mut m2)
+        .expect("s2_empty");
+    assert_eq!(hot.witness.0.load(Ordering::Acquire), w2);
+    assert_eq!(index.worker_block_count(w2), 8);
+    assert!(run.confirm(rev_child));
+    index.apply_removed(w0, &[ext_bl[8].seq_hash], &mut m0);
+    index
+        .apply_stored(w0, &blocks, None, &mut m0)
+        .expect("s0_c");
+    index
+        .apply_stored(w1, &blocks, None, &mut m1)
+        .expect("s1_c");
+    index.apply_removed(w2, &seqs, &mut m2);
+    let (_, rev_churn) = run.snapshot_full(writer);
+
     let done = AtomicBool::new(false);
+    let handoffs = AtomicUsize::new(0);
+    let gate = Barrier::new(2);
+    let mut start_handoffs = 0usize;
     std::thread::scope(|s| {
         s.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
+            let _done = Done(&done);
+            gate.wait();
+            while !done.load(Ordering::Acquire) {
                 index.apply_removed(w0, &seqs, &mut m0);
                 index.apply_stored(w0, &blocks, None, &mut m0).expect("r0");
                 index.apply_removed(w1, &seqs, &mut m1);
                 index.apply_stored(w1, &blocks, None, &mut m1).expect("r1");
+                handoffs.fetch_add(1, Ordering::Release);
             }
         });
+        let _done = Done(&done);
+        gate.wait();
+        while handoffs.load(Ordering::Acquire) == 0 && !done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        start_handoffs = handoffs.load(Ordering::Acquire);
         for _ in 0..200 {
             index.apply_stored(w2, &blocks, None, &mut m2).expect("s2");
             assert_eq!(index.worker_block_count(w2), 8);
             index.apply_removed(w2, &seqs, &mut m2);
             assert_eq!(index.worker_block_count(w2), 0);
         }
-        done.store(true, Ordering::Relaxed);
+        while handoffs.load(Ordering::Acquire) <= start_handoffs && !done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
     });
 
+    assert!(start_handoffs > 0);
+    assert!(handoffs.load(Ordering::Acquire) > start_handoffs);
+    assert!(run.confirm(rev_churn));
     assert_eq!(scores(&index, &chain), vec![(w0, 8), (w1, 8)]);
     index.apply_removed(w0, &seqs, &mut m0);
     index.apply_removed(w1, &seqs, &mut m1);
     assert_eq!(index.current_size(), 0);
     assert_eq!(index.entry_count(), 0);
     assert_eq!(index.stats().runs_live, 0);
+}
+
+#[test]
+fn hot_run_witness_handoff_preserves_version_for_lookups_and_plan_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        Barrier,
+    };
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let _wrap_lock = WRAP_TEST_LOCK.lock();
+    let index = ChainIndex::with_max_workers(64);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(4320, p)).collect();
+    let blocks = blocks_of(&chain);
+    let seqs: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
+    let mut m0 = ChainBlockMap::default();
+    let mut m1 = ChainBlockMap::default();
+    let mut m2 = ChainBlockMap::default();
+
+    index.apply_stored(w0, &blocks, None, &mut m0).expect("s0");
+    let run_id = m0.get(blocks[0].seq_hash).expect("run").run;
+    promote(&index, run_id);
+    index.apply_stored(w1, &blocks, None, &mut m1).expect("s1");
+    index.apply_stored(w2, &blocks, None, &mut m2).expect("s2");
+
+    let (run, writer) = index.slab.run_and_writer(run_id);
+    let (_, rev_dir) = run.snapshot_full(writer);
+    assert_ne!(rev_dir.0 & HOT_DIRECT, 0);
+    let hot = index.slab.hot_get(rev_dir.0).expect("hot");
+    assert_eq!(hot.witness.0.load(Ordering::Acquire), w0);
+
+    for _ in 0..10 {
+        index.apply_removed(w0, &seqs, &mut m0);
+        assert_eq!(hot.witness.0.load(Ordering::Acquire), w1);
+        assert_eq!(run.version.load(Ordering::Acquire), rev_dir.0);
+        assert!(run.confirm(rev_dir));
+        index
+            .apply_stored(w0, &blocks, None, &mut m0)
+            .expect("d_r0");
+        index.apply_removed(w1, &seqs, &mut m1);
+        assert_eq!(hot.witness.0.load(Ordering::Acquire), w0);
+        assert_eq!(run.version.load(Ordering::Acquire), rev_dir.0);
+        assert!(run.confirm(rev_dir));
+        index
+            .apply_stored(w1, &blocks, None, &mut m1)
+            .expect("d_r1");
+    }
+
+    assert_eq!(scores(&index, &chain), vec![(w0, 8), (w1, 8), (w2, 8)]);
+    index.switch_hot(run_id, false);
+    let (_, rev_comb) = run.snapshot_full(writer);
+    assert_eq!(rev_comb.0 & HOT_DIRECT, 0);
+    assert_eq!(run.snapshot().1, rev_comb);
+
+    let done = AtomicBool::new(false);
+    let handoffs = AtomicUsize::new(0);
+    let gate = Barrier::new(2);
+    let mut start_handoffs = 0usize;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _done = Done(&done);
+            gate.wait();
+            while !done.load(Ordering::Acquire) {
+                index.apply_removed(w0, &seqs, &mut m0);
+                index.apply_stored(w0, &blocks, None, &mut m0).expect("r0");
+                index.apply_removed(w1, &seqs, &mut m1);
+                index.apply_stored(w1, &blocks, None, &mut m1).expect("r1");
+                handoffs.fetch_add(1, Ordering::Release);
+            }
+        });
+        let _done = Done(&done);
+        gate.wait();
+        while handoffs.load(Ordering::Acquire) == 0 && !done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        start_handoffs = handoffs.load(Ordering::Acquire);
+        for _ in 0..500 {
+            let (_, r_snap) = run.snapshot();
+            assert_eq!(r_snap, rev_comb);
+            assert!(scores(&index, &chain).contains(&(w2, 8)));
+            assert!(run.confirm(r_snap));
+            let (_, w_snap) = run.snapshot_full(writer);
+            assert_eq!(w_snap, rev_comb);
+            assert!(run.confirm(w_snap));
+        }
+        while handoffs.load(Ordering::Acquire) <= start_handoffs && !done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+    });
+    assert!(start_handoffs > 0);
+    assert!(handoffs.load(Ordering::Acquire) > start_handoffs);
+    assert_eq!(run.version.load(Ordering::Acquire), rev_comb.0);
+
+    let died_before = index.stats().runs_died;
+    for k in 0..16u64 {
+        let mut full = chain.clone();
+        full.push(content(4330 + k, 0));
+        let bl = blocks_of(&full);
+        index
+            .apply_stored(w2, &bl[8..], Some(seqs[7]), &mut m2)
+            .expect("grow_child");
+        assert_eq!(scores(&index, &full), vec![(w0, 8), (w1, 8), (w2, 9)]);
+    }
+    assert_eq!(index.stats().runs_died, died_before);
 }

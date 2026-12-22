@@ -1,9 +1,9 @@
 //! Adaptive hot-run coverage: 64 cache-line-padded stripes (`HOT_DIRECT`) switching on
 //! the writer side to flat-combined contiguous coverage words once a reader visits.
-//! - Witness: `witness.0 == GONE` iff all stripes are 0; a departing witness drains and
-//!   hands off under `meta` (installing a first witness needs no version step).
-//! - Dekker: `try_hot_flip` stores `active_runs[w]` then loads `version`, paired with
-//!   `begin_update` + `drain_hot` before any window, mode, slot, or departing-witness change.
+//! - Witness: outside a handoff, `witness.0 == GONE` iff all stripes are 0; a departing
+//!   witness stores `witness.0 = GONE` (`SeqCst`) and drains without stepping `version`.
+//! - Dekker: `try_hot_flip` stores `active_runs[w]` then loads `version` and `witness.0`,
+//!   paired with `drain_hot` in splits, kills, the combined-mode switch, and witness handoffs.
 
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
@@ -212,8 +212,8 @@ impl ChainIndex {
             let (wit, even) = (h.witness.0.load(Relaxed), v & 1 == 0);
             let handoff = matches!(change, Some((w, Flip::Leave)) if wit == w);
             let switch = even && v & HOT_DIRECT != 0 && (force || h.hinted());
-            let top = switch || (handoff && even);
-            top.then(|| run.begin_update());
+            switch.then(|| run.begin_update());
+            handoff.then(|| h.witness.0.store(GONE, SeqCst));
             (handoff || switch).then(|| self.drain_hot(id, v));
             if let Some((w, op)) = change {
                 h.flip(cov, &self.slab, &self.interned_workers, w, op, v);
@@ -221,7 +221,7 @@ impl ChainIndex {
             }
             handoff.then(|| h.witness.0.store(h.any_holder(), Release));
             switch.then(|| h.copy_into(cov, &self.slab, &self.interned_workers));
-            top.then(|| run.end_update_flags(if switch { HOT_DIRECT } else { 0 }, 0));
+            switch.then(|| run.end_update_flags(HOT_DIRECT, 0));
         } else if let Some((w, op)) = change {
             (if op == Flip::Join { set } else { clear })(cov, w);
         }
@@ -236,7 +236,7 @@ impl ChainIndex {
             let ok = (run.version.load(SeqCst), SEQLOCK_WRAPS.load(Relaxed)) == r
                 && (run.len.load(Relaxed) as usize, run.partials.load(Relaxed)) == (n, NONE)
                 && (j || (wr.forwards.load(Relaxed) == NONE && h.has(w)))
-                && matches!(h.witness.0.load(Acquire), t if t != GONE && (j || t != w));
+                && matches!(h.witness.0.load(SeqCst), t if t != GONE && (j || t != w));
             ok.then(|| h.flip(cov, &self.slab, &self.interned_workers, w, op, r.0));
             self.active_runs[w as usize].store(GONE, Release);
             ok.then(|| (if j { Self::credit } else { Self::debit })(self, w, n));

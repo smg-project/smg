@@ -72,7 +72,7 @@ locks a run only when it has to change it: a join, a promotion, a split, an in-p
 worker's own leaf (one lock, no allocation) or a new child, which is claimed in the child table by
 compare-and-swap and published with a release store, so a new chain costs the root no lock. On a
 hot run (`src/chain_index/hot.rs`), whole-run joins and non-witness leaves skip `meta`, so `meta`
-alone does not freeze coverage: a version step followed by `drain_hot` does. A
+alone does not freeze coverage: a version step (or witness gate) followed by `drain_hot` does. A
 walk whose plan is invalidated by a concurrent split gives up and restarts from the parent block.
 A run is matched by the engine hash at the end of a window, with a bisection to the first
 differing position on a mismatch; the content hash at the landing is checked, and a store that
