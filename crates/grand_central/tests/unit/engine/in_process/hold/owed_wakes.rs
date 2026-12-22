@@ -5315,3 +5315,192 @@ async fn pinned_rank_release_on_sole_wide_unobservable_member_preserves_keyed_fi
     engine.give_up(t_arr, ReleaseReason::ClientGone);
     engine.give_up(t_50, ReleaseReason::ClientGone);
 }
+
+#[tokio::test]
+async fn failed_sweep_routing_state_panic_preserves_partial_and_withheld_across_keyed_wake() {
+    use std::sync::atomic::{AtomicU64, AtomicU8};
+
+    use smg_worker::test_support::{panicking_reads, without_runtime_state, PANIC_ROUTING_STATE};
+
+    use crate::engine::framework::admission::booked::tests::at_the_set_step_once;
+
+    let limits = json!({
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut spec = holding(presets, 1, limits, 8);
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let p1_panic = Arc::new(AtomicU8::new(0));
+    let p0 = without_runtime_state(side("prefill", WorkerType::Prefill, 1)[0].clone());
+    let p1 = panicking_reads(
+        without_runtime_state(side("prefill_2", WorkerType::Prefill, 1)[0].clone()),
+        Arc::clone(&p1_panic),
+    );
+    let d0 = side("decode", WorkerType::Decode, 1)[0].clone();
+    let p0_url = p0.url().to_owned();
+    let d0_url = d0.url().to_owned();
+    let sides: &'static Sides = Box::leak(Box::new(Sides {
+        published: [
+            PublishedList::new(Arc::from([Arc::clone(&p0), Arc::clone(&p1)])),
+            PublishedList::new(Arc::from([Arc::clone(&d0)])),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..], &[0][..]]),
+    }));
+
+    let pin_p0 = |w: &dyn Worker| w.url() == p0_url || w.url() == d0_url;
+    let mut fill_p0 = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p0),
+            ..sides.request(true)
+        })
+        .expect("fill p0 fits")
+        .kept();
+    fill_p0.sent(Side::Decode);
+    let fill_slot = Rc::new(RefCell::new(Some(fill_p0)));
+    let fill_end = Rc::clone(&fill_slot);
+
+    let ended = Rc::new(Cell::new(false));
+    let mark_ended = Rc::clone(&ended);
+    let d0_served = worker_id(d0.as_ref());
+    let ticket = late_mark_with(
+        move || {
+            if let Some(fill) = fill_end.borrow_mut().as_mut() {
+                fill.ended(
+                    Side::Decode,
+                    Outcome {
+                        side: Side::Decode,
+                        served: d0_served,
+                        status: 200,
+                        class: TransportClass::Ok,
+                        ttft_micros: 0,
+                        duration_micros: 0,
+                        tokens_in: 1,
+                        tokens_out: 1,
+                        tokens_cached: 0,
+                    },
+                );
+            }
+            mark_ended.set(true);
+        },
+        move || queue_on_step(engine, FIRST | DECODES),
+    );
+
+    let g_p0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let g_p1: Arc<parking_lot::Mutex<Vec<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let swept_faults = Arc::new(AtomicU64::new(0));
+    let g_p0_hook = Arc::clone(&g_p0);
+    let g_p1_hook = Arc::clone(&g_p1);
+    let p0_hook = Arc::clone(&p0);
+    let p1_hook = Arc::clone(&p1);
+    let p1_panic_hook = Arc::clone(&p1_panic);
+    let faults_hook = Arc::clone(&swept_faults);
+    at_the_wake_one(move || {
+        *g_p0_hook.lock() = Some(Placed::from(p0_hook).guard(None));
+        let mut guards = g_p1_hook.lock();
+        for _ in 0..3 {
+            guards.push(Placed::from(Arc::clone(&p1_hook)).guard(None));
+        }
+        drop(guards);
+        p1_panic_hook.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
+
+        let faults_bg = Arc::clone(&faults_hook);
+        at_the_set_step_once(move || {
+            std::thread::spawn(move || {
+                let doc = engine.in_force();
+                let admitted = doc.spec.engine().admitted().expect("admitted");
+                let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+                faults_bg.store(faults, Ordering::SeqCst);
+            })
+            .join()
+            .expect("concurrent failed sweep thread");
+        });
+    });
+
+    let first = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p0),
+            ..sides.request(true)
+        })
+        .expect("first pair on P0 + D0 fits");
+    assert!(ended.get(), "fill_p0 decode send ended during crossing");
+    assert_eq!(
+        swept_faults.load(Ordering::SeqCst),
+        1,
+        "concurrent admitted.swept must hit P1's routing_state() panic"
+    );
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST | DECODES).expect("batch room");
+    let ticket = ticket
+        .take()
+        .expect("pair ticket must queue while decode late mark stands");
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "failed sweep with P1 routing_state() panic must not let wake_partial raw retry grant a FIFO turn while P0 and P1 are both 3/3 full"
+    );
+    assert!(
+        room.unobservable_partial(),
+        "failed sweep must preserve unobservable_partial for the room containing panicking P1"
+    );
+
+    // A second failed sweep while partial and withheld are both set must preserve both flags.
+    let (_deferred, second_faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(second_faults, 1);
+    assert!(
+        room.unobservable_partial(),
+        "repeated failed sweep must keep unobservable_partial set"
+    );
+    assert!(
+        room.set_unobservable_withheld(true),
+        "repeated failed sweep must preserve unobservable_withheld"
+    );
+
+    engine.tickets.woken(&*doc, Instant::now());
+    assert!(
+        turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "non-refresh wake must keep FIFO turn pending while P1 remains unvalidated"
+    );
+
+    // Once P1 stops panicking, a full sweep revalidates P1 at 3/3, clears partial, and keeps the
+    // waiter pending until P1 genuinely reopens.
+    p1_panic.store(0, Ordering::SeqCst);
+    engine.sweep(Instant::now());
+    assert!(
+        !room.unobservable_partial(),
+        "clean full sweep clears unobservable_partial once all unobservable members revalidate"
+    );
+    assert!(
+        turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "revalidated P1 at 3/3 keeps FIFO turn pending"
+    );
+
+    drop(g_p1.lock().pop());
+    engine.sweep(Instant::now());
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "FIFO ticket wakes once P1 genuinely opens"
+    );
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("pair ticket places once P1 opens");
+    drop((fill_slot, first, placed, g_p0, g_p1));
+}

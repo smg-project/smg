@@ -3510,7 +3510,8 @@ impl Tickets {
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
     /// `Wake::Keyed` revalidates only its pool-0 key and excludes other unobservable members'
-    /// cached capacity until reconciliation; `Wake::Checked` reuses a prior check.
+    /// cached capacity until reconciliation; on a sized room it sizes on that member alone and
+    /// leaves other fits to the next arrival or sweep. `Wake::Checked` reuses a prior check.
     pub(crate) fn wake_one(
         &self,
         (room, model): (&Arc<LoadLimits>, &str),

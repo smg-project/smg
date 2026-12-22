@@ -1109,8 +1109,10 @@ struct WorkerLoad {
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
     tx_epoch: AtomicU64,
-    /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
+    /// Set when a recheck or unverified sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
+    /// Set when a verified fit meets a restate under way: its end hands this member's key to a
+    /// caller that takes keyed retries, else wakes every order.
     keyed_rejudge: AtomicBool,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
@@ -1374,6 +1376,8 @@ impl WorkerLoad {
         self.restating.load(SeqCst) == turn
     }
 
+    /// Like [`Self::leave_to_restate`], for a verified sized fit: stores `keyed_rejudge` before
+    /// rereading `restating` so the exiting restate sees the ask or this caller sees `turn` ended.
     pub(super) fn leave_verified_to_restate(&self, turn: u32) -> bool {
         self.keyed_rejudge.store(true, SeqCst);
         self.restating.load(SeqCst) == turn
@@ -3502,6 +3506,7 @@ impl Admitted {
         } else {
             Vec::new()
         };
+        let mut failed_unobservable: Vec<u64> = Vec::new();
         let incremental = if whole {
             None
         } else {
@@ -3564,6 +3569,16 @@ impl Admitted {
                 let (until, woke, ok) = held.step_update(key, (given, pub_snap), ctx, flags, out);
                 if !ok {
                     keep_stale(&mut stale_gens, known, held);
+                    if whole {
+                        for m in &held.of {
+                            if m.unobservable {
+                                let n = m.load_limits.number();
+                                if !failed_unobservable.contains(&n) {
+                                    failed_unobservable.push(n);
+                                }
+                            }
+                        }
+                    }
                 }
                 if whole || published.is_some() || !ok {
                     update_expiry(expiries, key, old, until);
@@ -3583,6 +3598,9 @@ impl Admitted {
         };
         if whole {
             for known in known.iter() {
+                if failed_unobservable.contains(&known.load_limits.number()) {
+                    continue;
+                }
                 let was_partial = known.load_limits.unobservable_partial();
                 let (confirmed_reopened, consistent) = Self::confirm_unobservable(
                     unobservable.get(&known.load_limits.number()),
@@ -3683,6 +3701,9 @@ impl Admitted {
         (wake_all, faults)
     }
 
+    /// Restates after an added guard and returns `(wake_all, keyed_retries, faults)` with `kept`
+    /// released. When `wake_all` is false, the caller must wake each `(room, key)` with
+    /// `Wake::Keyed` so deferred verified fits do not wait for the next arrival or sweep.
     #[inline(never)]
     #[must_use]
     pub(crate) fn restated_of_added_keyed(
