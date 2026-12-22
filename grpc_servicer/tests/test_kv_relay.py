@@ -904,12 +904,159 @@ def test_oversized_block_size_preserves_non_main_group_classification():
                 "group_idx": 4,
                 "kv_cache_spec_kind": "sliding_window",
             },
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx=5,
+                kv_cache_spec_kind="full_attention",
+            ),
+            _store(
+                [42],
+                [1, 2, 3, 4],
+                block_size=1 << 63,
+                group_idx=6,
+                kv_cache_spec_kind="sliding_window",
+                locality="REMOTE",
+            ),
         ]
     )
     normalizer.normalize_batch(kv_relay.decode_batch(gated_malformed), 4, 0)
     assert 2 not in normalizer.ranks[0].groups
     assert 3 not in normalizer.ranks[0].groups
     assert 4 not in normalizer.ranks[0].groups
+    assert 5 not in normalizer.ranks[0].groups
+    assert 6 not in normalizer.ranks[0].groups
+
+
+@pytest.mark.parametrize("discovery", ["malformed", "valid"])
+def test_late_non_main_group_discovery_evicts_prior_kindless_copies(discovery):
+    normalizer = kv_relay.Normalizer()
+    initial = _batch(
+        [
+            _store(
+                [42, 99], [1, 2, 3, 4, 5, 6, 7, 8], group_idx=0, kv_cache_spec_kind="full_attention"
+            ),
+            _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+        ]
+    )
+    proto1 = normalizer.normalize_batch(kv_relay.decode_batch(initial), 1, 0)
+    assert len(proto1.events) == 2
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 2
+    assert normalizer.ranks[0].tiers[TIERS["device"]][99][2] == 1
+
+    late_non_main = _batch(
+        [
+            _store(
+                [99],
+                None if discovery == "malformed" else [1, 2, 3, 4],
+                group_idx=1,
+                kv_cache_spec_kind="sliding_window",
+                kv_cache_spec_sliding_window=128,
+            )
+        ]
+    )
+    proto2 = normalizer.normalize_batch(kv_relay.decode_batch(late_non_main), 2, 0)
+    assert list(proto2.events) == []
+    assert normalizer.ranks[0].groups[1] is False
+
+    # A different tier must not consume the device-tier kindless copy.
+    wrong_tier_remove = _batch(
+        [{"type": "BlockRemoved", "block_hashes": [42], "medium": "CPU", "group_idx": 1}]
+    )
+    proto3 = normalizer.normalize_batch(kv_relay.decode_batch(wrong_tier_remove), 3, 0)
+    assert list(proto3.events) == []
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 2
+
+    # Mixed and duplicate hashes: only the single prior kindless copy of 42 passes; 99 stays intact.
+    mixed_remove = _batch(
+        [{"type": "BlockRemoved", "block_hashes": [42, 99, 42], "medium": "GPU", "group_idx": 1}]
+    )
+    proto4 = normalizer.normalize_batch(kv_relay.decode_batch(mixed_remove), 4, 0)
+    assert len(proto4.events) == 1
+    assert list(proto4.events[0].removed.block_hashes) == [42]
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+    assert normalizer.ranks[0].tiers[TIERS["device"]][99][2] == 1
+
+    # Subsequent genuine non-main removals stay dropped and leave group 0's copy alive.
+    extra_non_main_remove = _batch(
+        [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]
+    )
+    proto5 = normalizer.normalize_batch(kv_relay.decode_batch(extra_non_main_remove), 5, 0)
+    assert list(proto5.events) == []
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+    # Removing group 0's copy leaves nothing stranded.
+    main_remove = _batch(
+        [{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 0}]
+    )
+    proto6 = normalizer.normalize_batch(kv_relay.decode_batch(main_remove), 6, 0)
+    assert len(proto6.events) == 1
+    assert 42 not in normalizer.ranks[0].tiers[TIERS["device"]]
+    assert normalizer.ranks[0].tiers[TIERS["device"]][99][2] == 1
+
+
+def test_kindless_copy_tracking_clears_on_removal_confirmation_and_clear():
+    # Pre-discovery removal decrements the kindless copy so a later non-main removal is dropped.
+    normalizer = kv_relay.Normalizer()
+    batches = [
+        _batch(
+            [
+                _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+                {"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1},
+                _store([99], None, group_idx=1, kv_cache_spec_kind="sliding_window"),
+            ]
+        ),
+        _batch([{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]),
+    ]
+    normalizer.normalize_batch(kv_relay.decode_batch(batches[0]), 1, 0)
+    second = normalizer.normalize_batch(kv_relay.decode_batch(batches[1]), 2, 0)
+    assert list(second.events) == []
+    assert normalizer.ranks[0].tiers[TIERS["device"]][42][2] == 1
+
+    # Main-group confirmation clears only that group's kindless tracking.
+    normalizer2 = kv_relay.Normalizer()
+    confirm_batch = _batch(
+        [
+            _store([10], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+            _store([20], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind=None),
+            _store([11], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind="full_attention"),
+            _store([21], None, group_idx=2, kv_cache_spec_kind="sliding_window"),
+        ]
+    )
+    normalizer2.normalize_batch(kv_relay.decode_batch(confirm_batch), 1, 0)
+    assert normalizer2.ranks[0].kindless_copies == {(2, TIERS["device"], 20): 1}
+    g2_remove = normalizer2.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [20], "medium": "GPU", "group_idx": 2}]
+            )
+        ),
+        2,
+        0,
+    )
+    assert len(g2_remove.events) == 1
+    assert 20 not in normalizer2.ranks[0].tiers[TIERS["device"]]
+    assert normalizer2.ranks[0].kindless_copies == {}
+
+    # AllBlocksCleared drops prior kindless tracking so post-clear non-main removals stay dropped.
+    normalizer3 = kv_relay.Normalizer()
+    reset_batches = [
+        _batch(
+            [
+                _store([42], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind=None),
+                {"type": "AllBlocksCleared"},
+                _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                _store([99], None, group_idx=1, kv_cache_spec_kind="sliding_window"),
+            ]
+        ),
+        _batch([{"type": "BlockRemoved", "block_hashes": [42], "medium": "GPU", "group_idx": 1}]),
+    ]
+    normalizer3.normalize_batch(kv_relay.decode_batch(reset_batches[0]), 1, 0)
+    after_clear = normalizer3.normalize_batch(kv_relay.decode_batch(reset_batches[1]), 2, 0)
+    assert list(after_clear.events) == []
+    assert normalizer3.ranks[0].tiers[TIERS["device"]][42][2] == 1
 
 
 def test_overflowing_lora_id_marks_vllm_hash_check_unverifiable():

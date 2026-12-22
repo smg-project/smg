@@ -495,7 +495,7 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
 
 
 class _RankState:
-    __slots__ = ("tiers", "groups")
+    __slots__ = ("tiers", "groups", "kindless_copies")
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -507,6 +507,8 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
+        # (group_idx, tier, block_hash) -> copies forwarded via unknown-group fallback
+        self.kindless_copies: dict[tuple[int, int, int], int] = {}
 
 
 class Normalizer:
@@ -551,6 +553,7 @@ class Normalizer:
             self._drop("unknown_type", event_id)
             return None
         if event.kind == "malformed":
+            # Learn non-main groups from malformed stores (Rust kv_wire drops the tail).
             if (
                 event.group_idx is not None
                 and event.kv_cache_spec_kind is not None
@@ -603,20 +606,37 @@ class Normalizer:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
                 if learn_group:
                     state.groups[event.group_idx] = main
+                    if main and state.kindless_copies:
+                        state.kindless_copies = {
+                            k: v
+                            for k, v in state.kindless_copies.items()
+                            if k[0] != event.group_idx
+                        }
             else:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
                 main = state.groups.get(event.group_idx, True)
             if not main:
-                self._drop("non_main_attention_group", event_id)
-                return None
-        return tier, locality
+                matched: list[int] = []
+                if not learn_group and state.kindless_copies:
+                    remaining: dict[tuple[int, int, int], int] = {}
+                    for block_hash in event.block_hashes:
+                        key = (event.group_idx, tier, block_hash)
+                        avail = remaining.get(key, state.kindless_copies.get(key, 0))
+                        if avail > 0:
+                            matched.append(block_hash)
+                            remaining[key] = avail - 1
+                if not matched:
+                    self._drop("non_main_attention_group", event_id)
+                    return None
+                return tier, locality, matched
+        return tier, locality, event.block_hashes
 
     def _stored(self, event: WireEvent, rank: int, event_id: int):
         admitted = self._admit(event, rank, event_id, learn_group=True)
         if admitted is None:
             return None
-        tier, locality = admitted
+        tier, locality, _ = admitted
         if not event.block_hashes or not event.token_ids:
             self._drop("placeholder", event_id)
             return None
@@ -680,7 +700,13 @@ class Normalizer:
             if value is not None:
                 setattr(stored, name, value)
 
-        blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
+        state = self.ranks.setdefault(rank, _RankState())
+        blocks_state = state.tiers.setdefault(tier, {})
+        kindless_fallback = (
+            event.group_idx is not None
+            and event.kv_cache_spec_kind is None
+            and event.group_idx not in state.groups
+        )
         namespace = (lora_name, cache_salt)
         all_seen = True
         for block_hash in event.block_hashes:
@@ -691,6 +717,9 @@ class Normalizer:
             else:
                 # A second physical copy: the digest stays, one more copy counted.
                 blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
+            if kindless_fallback and event.group_idx is not None:
+                key = (event.group_idx, tier, block_hash)
+                state.kindless_copies[key] = min(state.kindless_copies.get(key, 0) + 1, COPIES_CAP)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -704,9 +733,9 @@ class Normalizer:
         admitted = self._admit(event, rank, event_id, learn_group=False)
         if admitted is None:
             return None
-        tier, locality = admitted
+        tier, locality, block_hashes = admitted
         removed = common_pb2.KvBlocksRemoved(
-            block_hashes=event.block_hashes, tier=tier, locality=locality
+            block_hashes=block_hashes, tier=tier, locality=locality
         )
         cache_level = _CACHE_LEVEL[tier]
         if cache_level is not None:
@@ -723,7 +752,7 @@ class Normalizer:
             blocks_state = state.tiers.get(tier)
             if blocks_state:
                 # One physical copy goes; the record goes with the last.
-                for block_hash in event.block_hashes:
+                for block_hash in block_hashes:
                     record = blocks_state.get(block_hash)
                     if record is None:
                         continue
@@ -731,6 +760,14 @@ class Normalizer:
                         del blocks_state[block_hash]
                     else:
                         blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
+            if event.group_idx is not None and state.kindless_copies:
+                for block_hash in block_hashes:
+                    key = (event.group_idx, tier, block_hash)
+                    copies = state.kindless_copies.get(key, 0)
+                    if copies > 1:
+                        state.kindless_copies[key] = copies - 1
+                    elif copies == 1:
+                        del state.kindless_copies[key]
         self.counts.forwarded_removed += 1
         return removed
 
@@ -750,6 +787,7 @@ class Normalizer:
             prior = sglang_salt_seed(cache_salt)
         else:
             prior = None  # vllm_block applies NONE_HASH itself
+        # Rust kv_wire drops overflowed lora_id to None and verifies as base-model.
         if check == "vllm-sha256-cbor" and (
             lora_name is not None
             or event.lora_id is not None
