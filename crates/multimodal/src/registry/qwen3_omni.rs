@@ -265,7 +265,11 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         match modality {
             Modality::Image => vec!["image_grid_thw".to_string()],
             Modality::Video => vec!["video_grid_thw".to_string()],
-            Modality::Audio | Modality::ImageEmbeds => vec![],
+            Modality::Audio => vec![
+                "audio_feature_lengths".to_string(),
+                "feature_attention_mask".to_string(),
+            ],
+            Modality::ImageEmbeds => vec![],
         }
     }
 }
@@ -477,9 +481,10 @@ mod tests {
             Qwen3OmniSpec.keep_on_cpu_keys_for(Modality::Video),
             vec!["video_grid_thw"]
         );
-        assert!(Qwen3OmniSpec
-            .keep_on_cpu_keys_for(Modality::Audio)
-            .is_empty());
+        assert_eq!(
+            Qwen3OmniSpec.keep_on_cpu_keys_for(Modality::Audio),
+            vec!["audio_feature_lengths", "feature_attention_mask"]
+        );
     }
 
     #[test]

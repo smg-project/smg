@@ -315,6 +315,10 @@ impl ModelProcessorSpec for LlavaNextSpec {
         // image_sizes is [num_images, 2] (batched), matching the reference processor's kwargs.
         batched_with_image_sizes()
     }
+
+    fn keep_on_cpu_keys(&self) -> Vec<String> {
+        vec!["image_sizes".to_string()]
+    }
 }
 
 #[cfg(test)]
@@ -588,6 +592,16 @@ mod tests {
             assert!(!spec.worker_expandable(Modality::Video), "{}", spec.name());
             assert!(!spec.worker_expandable(Modality::Audio), "{}", spec.name());
         }
+    }
+
+    #[test]
+    fn llava_next_image_sizes_stay_on_cpu() {
+        use crate::{registry::ModelProcessorSpec, types::Modality};
+
+        assert_eq!(
+            super::LlavaNextSpec.keep_on_cpu_keys_for(Modality::Image),
+            ["image_sizes"]
+        );
     }
 
     #[test]
