@@ -1021,7 +1021,7 @@ impl Slots {
         }
         let slot = Arc::new(BookedSlot {
             on: super::Tally::default(),
-            sent: super::Tally::default(),
+            sent: super::SentTally::default(),
             overlapped: super::Tally::default(),
             dup_epoch: AtomicU64::new(0),
             convert_entered: super::Tally::default(),

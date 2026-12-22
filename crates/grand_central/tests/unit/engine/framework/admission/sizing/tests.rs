@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use smg_worker::identity::basic::{BasicWorker, Worker};
 
 use super::{
-    super::{BookedSlot, LoadLimits, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
+    super::{BookedSlot, LoadLimits, SentTally, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
     DirtyPage, Sizing, NO_SLOT, PAGE_SLOTS,
 };
 use crate::engine::view::WorkerId;
@@ -16,7 +16,7 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
     let worker: Weak<dyn Worker> = Weak::<BasicWorker>::new();
     let slot = Arc::new(BookedSlot {
         on: Tally::default(),
-        sent: Tally::default(),
+        sent: SentTally::default(),
         overlapped: Tally::default(),
         dup_epoch: AtomicU64::new(0),
         convert_entered: Tally::default(),

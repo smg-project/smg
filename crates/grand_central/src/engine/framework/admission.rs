@@ -147,6 +147,15 @@ struct Tally {
     left: AtomicI64,
 }
 
+/// Sent tallies since the last restate; the upper 32 bits of `requests` hold the drain epoch so
+/// lock-free `went` adds record the exact drain epoch they landed in.
+#[derive(Debug, Default)]
+struct SentTally {
+    requests: AtomicU64,
+    tokens: AtomicI64,
+    left: AtomicI64,
+}
+
 pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
     // Two to the 53rd: every whole number under it is a double.
     const EXACT: f64 = 9_007_199_254_740_992.0;
@@ -1360,7 +1369,7 @@ struct BookedSlot {
     /// Unsent picks plus sends since the last restate.
     on: Tally,
     /// Only the owning `generation` drains `sent` at restate; unsent picks stay in `on`.
-    sent: Tally,
+    sent: SentTally,
     /// Subset of `sent` whose credit may already appear in `stated.sends`; drained with `sent`.
     overlapped: Tally,
     /// Odd while updating `on`, `overlapped`, or `convert_exited` together under `owner`.

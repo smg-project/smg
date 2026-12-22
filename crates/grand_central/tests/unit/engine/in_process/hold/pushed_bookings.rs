@@ -3204,3 +3204,331 @@ fn a_non_overlapping_sibling_send_closes_finite_in_flight_band_after_load_panic(
     assert_eq!(list[0].load(), 0);
     assert_eq!(record_count(engine), 0);
 }
+
+#[test]
+fn a_finite_ttl_reload_during_dispatch_republishes_has_capacity_room() {
+    let cap_ttl_spec = |generation: u64, ttl_ms: u32| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": generation,
+            "profiles": {
+                "default": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                    "pick": "best",
+                    "sent_ttl_ms": ttl_ms,
+                }
+            },
+            "admissions": {
+                "batch": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 3,
+                            "metrics": [
+                                { "name": "sent.requests" },
+                                { "name": "request.max_output_tokens" },
+                            ],
+                        }]
+                    },
+                    "scheduler": {
+                        "mode": "enforce",
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                    },
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }],
+        }))
+        .expect("valid has-capacity finite-TTL spec")
+    };
+
+    for (ttl2, before_epoch) in [(60_000, false), (30_000, false), (60_000, true)] {
+        let engine = hosted(&cap_ttl_spec(1, 60_000));
+        let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(1))));
+        let req = |max_output_tokens: u32| PlaceRequest {
+            max_output_tokens,
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        };
+
+        let mut a = engine.place(&req(0)).expect("A books in gen 1");
+        let gen2 = cap_ttl_spec(2, ttl2);
+        let reload_and_staff = move || {
+            engine.apply(validated(&gen2)).expect("applies gen 2");
+            let probe = engine.place(&PlaceRequest {
+                max_output_tokens: 2,
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            });
+            assert!(
+                matches!(
+                    probe,
+                    Err(Unplaced::Shed {
+                        reason: ShedReason::Saturated,
+                        ..
+                    })
+                ),
+                "ttl2={ttl2} before_epoch={before_epoch}: probe must staff gen 2 and shed before A retires: {probe:?}"
+            );
+        };
+        if before_epoch {
+            at_the_after_credit_write(reload_and_staff);
+        } else {
+            at_the_credit(reload_and_staff);
+        }
+        a.sent(Side::Single);
+
+        let fits = engine.place(&req(1)).unwrap_or_else(|err| {
+            panic!(
+                "ttl2={ttl2} before_epoch={before_epoch}: one-token output cap reaches 2/3 and must fit without waiting for a sweep: {err:?}"
+            )
+        });
+        drop(fits);
+
+        let full = engine.place(&req(2));
+        assert!(
+            matches!(
+                full,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::Saturated,
+                    ..
+                })
+            ),
+            "ttl2={ttl2} before_epoch={before_epoch}: two-token output cap reaches 3/3 and must still shed: {full:?}"
+        );
+        drop(a);
+        assert_eq!(record_count(engine), 0);
+    }
+}
+
+#[test]
+fn a_room_publication_load_panic_closes_a_newly_staffed_siblings_queue() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let two_spec = |generation: u64| {
+        let mut doc = single_spec(generation, 1);
+        let mut other = doc.admissions["batch"].clone();
+        other.load_limits = serde_json::from_value(json!({
+            "single": [{
+                "limit": 8,
+                "metrics": [
+                    { "name": "sent.requests" },
+                    { "name": "candidate.in_flight" },
+                    { "name": "request.max_output_tokens" },
+                ],
+            }]
+        }))
+        .expect("sibling B limits");
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+    let validate = |generation: u64| {
+        AppliedSpec::validate_in(&two_spec(generation), &catalog, &[])
+            .expect("validates two-admission spec")
+    };
+
+    // Part 1: panic on the second load read during publish_request_room must close sibling B's queue.
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(validate(1))));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = PublishedList::new(Arc::clone(&list));
+    let other_req = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+    };
+
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let replaced = engine.in_force();
+
+    engine.apply(validate(2)).expect("applies gen 2");
+    drop(engine.place(&other_req()).expect("gen 2 staffs B at 0/8"));
+    let Err(Unplaced::Held(probe_a)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 2 staffs A closed at 1/1 behind gen 1's booking");
+    };
+    engine.give_up(probe_a, ReleaseReason::Abandoned);
+
+    let lent = HeldDecision {
+        decision: &outcome.decision,
+        lease: &lease,
+        index: 0,
+        target: &target,
+        decode: HeldDecode {
+            session: lease.session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    let dispatch = Dispatch {
+        target_index: 0,
+        side: Side::Single,
+        since_decision_micros: 0,
+    };
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let reads_cb = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.load(SeqCst) && reads_cb.fetch_add(1, SeqCst) == 1 {
+            panic_any("worker load panic during room publication");
+        }
+    });
+    engine.told_in_line(&replaced, &lent, Said::Dispatched(dispatch, Instant::now()));
+    armed.store(false, SeqCst);
+    assert_eq!(
+        reads.load(SeqCst),
+        2,
+        "threshold read succeeds and room-publication read panics"
+    );
+
+    let Err(Unplaced::Held(held_b)) = engine.place(&other_req()).map(|_| ()) else {
+        panic!("room-publication load panic must close newly staffed sibling B's queue");
+    };
+    engine.give_up(held_b, ReleaseReason::Abandoned);
+
+    let done = Outcome {
+        served: target.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    engine.told_in_line(&replaced, &lent, Said::Completed(done));
+    engine.sweep(Instant::now());
+    drop(
+        engine
+            .place(&other_req())
+            .expect("B reopens after load panic heals on sweep"),
+    );
+    assert_eq!(record_count(engine), 0);
+
+    // Part 2: panic payload destructor re-entering sweep must see closed marks and unlocked room_lock.
+    struct ReenterOnDrop {
+        engine: &'static InProcess,
+        other_members: &'static PublishedList,
+        armed: Arc<AtomicBool>,
+        saw_closed: Arc<AtomicBool>,
+        reentered: Arc<AtomicBool>,
+    }
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            let req = PlaceRequest {
+                model: "other-model",
+                ..request(
+                    -100,
+                    0,
+                    None,
+                    WorkerLists::Single(self.other_members.lent()),
+                )
+            };
+            if let Err(Unplaced::Held(ticket)) = self.engine.place(&req) {
+                self.saw_closed.store(true, SeqCst);
+                self.engine.give_up(ticket, ReleaseReason::Abandoned);
+            }
+            self.engine.sweep(Instant::now());
+            self.reentered.store(true, SeqCst);
+        }
+    }
+
+    let saw_closed = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicBool::new(false));
+    let saw_closed_bg = Arc::clone(&saw_closed);
+    let reentered_bg = Arc::clone(&reentered);
+    let gen1_spec = validate(1);
+    let gen2_spec = validate(2);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let engine2: &'static InProcess = Box::leak(Box::new(InProcess::new(gen1_spec)));
+        let list2 = pool(1);
+        let members2 = PublishedList::new(Arc::clone(&list2));
+        let other_members2: &'static PublishedList = Box::leak(Box::new(PublishedList::new(list2)));
+        let other_req2 = || PlaceRequest {
+            model: "other-model",
+            ..request(-100, 0, None, WorkerLists::Single(other_members2.lent()))
+        };
+        let mut asks2 = Asks::of(stated(), Some(&members2));
+        asks2.request.facts.priority = -100;
+        let outcome2 = decided(engine2, &asks2);
+        let lease2 = outcome2.lease.expect("a lease").lease;
+        let target2 = *outcome2
+            .decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .expect("a target");
+        let replaced2 = engine2.in_force();
+        engine2.apply(gen2_spec).expect("applies gen 2");
+        drop(engine2.place(&other_req2()).expect("gen 2 staffs B at 0/8"));
+        let Err(Unplaced::Held(probe_a2)) = place_now(engine2, &members2).map(|_| ()) else {
+            panic!("gen 2 staffs A closed at 1/1 behind gen 1's booking");
+        };
+        engine2.give_up(probe_a2, ReleaseReason::Abandoned);
+
+        let lent2 = HeldDecision {
+            decision: &outcome2.decision,
+            lease: &lease2,
+            index: 0,
+            target: &target2,
+            decode: HeldDecode {
+                session: lease2.session,
+                tokens: lease2.tokens,
+                chars: lease2.chars,
+                bytes: lease2.bytes,
+                chosen: false,
+            },
+        };
+        let armed2 = Arc::new(AtomicBool::new(true));
+        let reads2 = Arc::new(AtomicUsize::new(0));
+        let armed2_cb = Arc::clone(&armed2);
+        let reads2_cb = Arc::clone(&reads2);
+        let _hook2 = on_worker_load(move |_| {
+            if armed2_cb.load(SeqCst) && reads2_cb.fetch_add(1, SeqCst) == 1 {
+                panic_any(ReenterOnDrop {
+                    engine: engine2,
+                    other_members: other_members2,
+                    armed: Arc::clone(&armed2_cb),
+                    saw_closed: Arc::clone(&saw_closed_bg),
+                    reentered: Arc::clone(&reentered_bg),
+                });
+            }
+        });
+        engine2.told_in_line(
+            &replaced2,
+            &lent2,
+            Said::Dispatched(dispatch, Instant::now()),
+        );
+        let done2 = Outcome {
+            served: target2.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        };
+        engine2.told_in_line(&replaced2, &lent2, Said::Completed(done2));
+        drop(
+            engine2
+                .place(&other_req2())
+                .expect("B reopens after re-entrant sweep heals panic"),
+        );
+        assert_eq!(record_count(engine2), 0);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("re-entrant sweep during room-publication panic payload drop must not deadlock");
+    assert!(
+        saw_closed.load(SeqCst),
+        "queue must already be closed before panic payload drops"
+    );
+    assert!(
+        reentered.load(SeqCst),
+        "panic payload drop must re-enter sweep cleanly"
+    );
+}
