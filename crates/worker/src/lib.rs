@@ -25,6 +25,8 @@ pub mod model_type;
 pub mod models;
 pub mod pd;
 #[cfg(feature = "runtime")]
+mod peer_index;
+#[cfg(feature = "runtime")]
 pub mod periodic_task;
 #[cfg(feature = "runtime")]
 pub mod registry;

@@ -15,6 +15,8 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
+#[cfg(test)]
+pub(crate) use self::holds::take_stands_beside_probes;
 use self::{
     holds::{
         among, columns_fit, encode_holds, holds, object_in, on_held_runtime, pair_holds, sends,
@@ -1008,7 +1010,7 @@ fn decode_holds<G: Generation>(
     let found = |link| Found {
         objects,
         link,
-        list: lists.decode.workers,
+        list: lists.decode,
     };
     let sent = || match link {
         Some(link) => sends(found(link), request, row, decode.as_ref()),

@@ -77,6 +77,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
     pub(crate) explicit_card_fields: ExplicitCardFields,
+    peer_entry: Option<crate::peer_index::PeerEntry>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -111,6 +112,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             discovered_labels: HashMap::new(),
             #[cfg(feature = "workflow")]
             explicit_card_fields: ExplicitCardFields::empty(),
+            peer_entry: None,
         }
     }
 
@@ -156,6 +158,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             {
                 builder.explicit_card_fields = previous.explicit_card_fields;
             }
+            builder.peer_entry = previous.peer_entry;
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -175,6 +178,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder = builder.zmq_request_timeout(timeout);
         }
         builder
+    }
+
+    /// Attach host row identity and reachability key for O(1) peer eligibility lookups.
+    pub fn peer_entry(mut self, entry: crate::peer_index::PeerEntry) -> Self {
+        self.peer_entry = Some(entry);
+        self
     }
 
     /// Set the bootstrap port (for prefill workers in PD disaggregation)
@@ -557,6 +566,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             metric_handles,
             #[cfg(feature = "workflow")]
             explicit_card_fields: self.explicit_card_fields,
+            peer_entry: self.peer_entry,
         }
     }
 }

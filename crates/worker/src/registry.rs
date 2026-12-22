@@ -39,6 +39,7 @@ use crate::{
     metrics::writers::Metrics,
     metrics_labels,
     model_card::ModelCard,
+    peer_index::{basic_peer_entry, PoolPeerIndex},
     registry::event::{WorkerEvent, WorkerSignal},
     runtime::{ReadinessNotifyDefer, WorkerRuntime},
     settings::RetryConfig,
@@ -304,6 +305,8 @@ impl GroupSummaryEntry {
 type ModelGroupSummaries =
     DashMap<String, FxHashMap<(WorkerType, ConnectionMode), GroupSummaryEntry>, FxBuildHasher>;
 
+type ModelPeerIndexes = DashMap<(String, WorkerType), Arc<PoolPeerIndex>, FxBuildHasher>;
+
 type WorkerIndexedModels = DashMap<usize, (Weak<dyn Worker>, FxHashSet<String>), FxBuildHasher>;
 type WorkerRegisteredModels = DashMap<usize, (Weak<dyn Worker>, Arc<[Arc<str>]>), FxBuildHasher>;
 
@@ -434,6 +437,8 @@ pub struct WorkerRegistry<G> {
 
     model_group_summaries: ModelGroupSummaries,
 
+    model_peer_indexes: ModelPeerIndexes,
+
     worker_indexed_models: WorkerIndexedModels,
     worker_registered_models: WorkerRegisteredModels,
 
@@ -518,6 +523,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 FxBuildHasher,
                 capped_shards,
             ),
+            model_peer_indexes: DashMap::with_hasher_and_shard_amount(FxBuildHasher, capped_shards),
             worker_indexed_models: DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -1311,6 +1317,28 @@ impl<G: Generation> WorkerRegistry<G> {
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    pub fn extra_model_peer_indexes(&self, worker: &dyn Worker) -> Option<Vec<Arc<PoolPeerIndex>>> {
+        let ptr = std::ptr::from_ref(worker).cast::<()>().addr();
+        let models: Vec<String> = {
+            let entry = self.worker_indexed_models.get(&ptr)?;
+            let (stored, models) = entry.value();
+            (stored.strong_count() > 0
+                && std::ptr::addr_eq(stored.as_ptr(), std::ptr::from_ref(worker))
+                && models.len() > 1)
+                .then(|| models.iter().cloned().collect())?
+        };
+        let role = *worker.worker_type();
+        let indexes: Vec<_> = models
+            .into_iter()
+            .filter_map(|m| {
+                self.model_peer_indexes
+                    .get(&(m, role))
+                    .map(|e| Arc::clone(e.value()))
+            })
+            .collect();
+        (!indexes.is_empty()).then_some(indexes)
     }
 
     pub(crate) fn registered_models(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
@@ -2781,6 +2809,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         self.track_worker_indexed_model(added, model_id);
+        self.record_peer_index_add(model_id, added, evicted);
     }
 
     fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>, count: usize) {
@@ -2800,6 +2829,40 @@ impl<G: Generation> WorkerRegistry<G> {
                 .remove_if(model_id, |_, groups| groups.is_empty());
         }
         self.untrack_worker_indexed_model(worker, model_id);
+        self.record_peer_index_remove(model_id, worker);
+    }
+
+    fn record_peer_index_add(
+        &self,
+        model: &str,
+        added: &Arc<dyn Worker>,
+        evicted: &[&Arc<dyn Worker>],
+    ) {
+        for old in evicted.iter().filter(|old| !Arc::ptr_eq(old, added)) {
+            self.record_peer_index_remove(model, old);
+        }
+        if basic_peer_entry(added.as_ref()).is_some() {
+            let key = (model.to_string(), *added.worker_type());
+            let index = Arc::clone(self.model_peer_indexes.entry(key).or_default().value());
+            index.insert_worker(added);
+        }
+    }
+
+    fn record_peer_index_remove(&self, model: &str, worker: &Arc<dyn Worker>) {
+        if let Some((basic, entry)) = basic_peer_entry(worker.as_ref()) {
+            let key = (model.to_string(), *worker.worker_type());
+            if let Some(index) = self
+                .model_peer_indexes
+                .get(&key)
+                .map(|e| Arc::clone(e.value()))
+            {
+                index.remove_worker(entry.0, std::ptr::from_ref(basic).addr());
+                if index.is_empty() {
+                    self.model_peer_indexes
+                        .remove_if(&key, |_, c| Arc::ptr_eq(c, &index) && c.is_empty());
+                }
+            }
+        }
     }
 
     fn track_worker_indexed_model(&self, worker: &Arc<dyn Worker>, model_id: &str) {

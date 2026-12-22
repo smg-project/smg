@@ -1,7 +1,10 @@
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 
 use super::*;
-use crate::engine::LiftedVeto;
+use crate::{
+    document::spec::Pairing,
+    engine::{LiftedVeto, Role},
+};
 
 fn overload_fallback(mut answer: Answer) -> Answer {
     let Answer::Decision(decision) = &mut answer else {
@@ -619,6 +622,331 @@ async fn a_worker_beside_one_of_fewer_wires_says_no_veto() {
             panic!("the dispatch, and no veto ahead of it: {refused:?} beside {beside:?}");
         };
         assert_eq!(sent.target_index, 1);
+        assert!(silent(&mut peer));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_pool_checks_peer_eligibility_in_constant_steps_when_standing_peer_is_last_or_absent(
+) {
+    use crate::engine::in_process::place::asked::take_stands_beside_probes;
+
+    const POOL: usize = 256;
+    const BOUND: usize = 16;
+
+    // 1. Only standing peer is last or absent by health.
+    for (last_ready, turn) in [(true, "\u{1}"), (false, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let host = Host::new(POOL, &peer);
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        for other in &host.workers[1..POOL - 1] {
+            other.set_status(WorkerStatus::NotReady);
+        }
+        if !last_ready {
+            host.workers[POOL - 1].set_status(WorkerStatus::NotReady);
+        }
+        let generation = host.objects.registry().generation(MODEL);
+        let lent = host.objects.lent(&generation, Role::Single);
+        let stated = PlaceRequest {
+            request_id: Some(turn),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        let told = pick_of(&[host.rows[0], host.rows[POOL - 1]]);
+        let (_, asked) = host.asked(&mut peer, &stated, told).await;
+        let _ = take_stands_beside_probes();
+        let placed = asked.place(&stated);
+        let probes = take_stands_beside_probes();
+        assert!(
+            probes <= BOUND,
+            "health last_ready={last_ready}: expected <= {BOUND} probes, got {probes}"
+        );
+        if last_ready {
+            let mut placement = placed.expect("last worker stands");
+            assert!(Arc::ptr_eq(&placement.worker, &host.workers[POOL - 1]));
+            placement.sent(Side::Single);
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+            assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+            placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+            assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+        } else {
+            assert!(placed.is_err(), "no worker stands");
+            given_up_with_no_veto(&mut peer).await;
+        }
+        assert!(silent(&mut peer));
+    }
+
+    // 2. Only standing peer is last or absent by wire-mode coverage.
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    for (last_covers, turn) in [(true, "\u{3}"), (false, "\u{4}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let reach = |at: usize| {
+            let wires = if at == 0 || (last_covers && at == POOL - 1) {
+                both
+            } else {
+                WireModes::HTTP
+            };
+            (wires, Reachability::Any)
+        };
+        let host = Host::reached(
+            preset("round_robin"),
+            POOL,
+            &peer,
+            |_| vec![MODEL.to_owned()],
+            reach,
+        );
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        let generation = host.objects.registry().generation(MODEL);
+        let lent = host.objects.lent(&generation, Role::Single);
+        let stated = PlaceRequest {
+            request_id: Some(turn),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        let told = pick_of(&[host.rows[0], host.rows[POOL - 1]]);
+        let (_, asked) = host.asked(&mut peer, &stated, told).await;
+        let _ = take_stands_beside_probes();
+        let mut placement = asked.place(&stated).expect("last worker healthy");
+        let probes = take_stands_beside_probes();
+        assert!(
+            probes <= BOUND,
+            "wires last_covers={last_covers}: expected <= {BOUND} probes, got {probes}"
+        );
+        placement.sent(Side::Single);
+        if last_covers {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+        assert!(silent(&mut peer));
+    }
+
+    // 3. All middle peers vetoed on the link; only last peer unvetoed, then all vetoed, then expired.
+    {
+        let mut peer = Peer::new(3);
+        peer.read_hello().await;
+        let host = Host::new(POOL, &peer);
+        host.link.say_breaker_vetoes();
+        let liveness = proto::gateway_veto::Kind::Liveness;
+        for &row in &host.rows[1..POOL - 1] {
+            host.link
+                .veto(row, liveness, Duration::from_secs(120))
+                .expect("liveness veto");
+            assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+        }
+        trip(&host.workers[0]);
+        let generation = host.objects.registry().generation(MODEL);
+        let lent = host.objects.lent(&generation, Role::Single);
+
+        // 3a. All peers 1..POOL-1 vetoed, last peer free -> veto emitted in O(1).
+        let stated = PlaceRequest {
+            request_id: Some("\u{5}"),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        let told = pick_of(&[host.rows[0], host.rows[POOL - 1]]);
+        let (_, asked) = host.asked(&mut peer, &stated, told).await;
+        let _ = take_stands_beside_probes();
+        let mut placement = asked.place(&stated).expect("last worker stands");
+        let probes = take_stands_beside_probes();
+        assert!(
+            probes <= BOUND,
+            "vetoed middle peers: expected <= {BOUND} probes, got {probes}"
+        );
+        placement.sent(Side::Single);
+        let left = veto_said(&mut peer, host.rows[0]).await;
+        assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+        // 3b. Now veto last peer too and trip it: every peer 0..POOL-1 is vetoed -> no veto.
+        host.link
+            .veto(host.rows[POOL - 1], liveness, Duration::from_secs(30))
+            .expect("last peer veto");
+        assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+        trip(&host.workers[POOL - 1]);
+        let stated_all = PlaceRequest {
+            request_id: Some("\u{6}"),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        let told_all = pick_of(&[host.rows[POOL - 1], host.rows[1]]);
+        let (_, asked_all) = host.asked(&mut peer, &stated_all, told_all).await;
+        let _ = take_stands_beside_probes();
+        let mut placement_all = asked_all.place(&stated_all).expect("worker 1 healthy");
+        let probes_all = take_stands_beside_probes();
+        assert!(
+            probes_all <= BOUND,
+            "all peers vetoed: expected <= {BOUND} probes, got {probes_all}"
+        );
+        placement_all.sent(Side::Single);
+        assert!(
+            matches!(report(&mut peer).await, Frame::Dispatched(_)),
+            "no veto when every peer is vetoed"
+        );
+        placement_all.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+        // 3c. Advance past worker 0's 60s breaker veto (middle peers still vetoed for 59s):
+        // expired veto on worker 0 is discovered in O(1) and allows vetoing last peer.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        host.workers[0].reset_circuit_breaker();
+        host.workers[POOL - 1].reset_circuit_breaker();
+        trip(&host.workers[POOL - 1]);
+        let stated_exp = PlaceRequest {
+            request_id: Some("\u{7}"),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        let told_exp = pick_of(&[host.rows[POOL - 1], host.rows[0]]);
+        let (_, asked_exp) = host.asked(&mut peer, &stated_exp, told_exp).await;
+        let _ = take_stands_beside_probes();
+        let mut placement_exp = asked_exp.place(&stated_exp).expect("worker 0 stands");
+        let probes_exp = take_stands_beside_probes();
+        assert!(
+            probes_exp <= BOUND,
+            "expired peer veto: expected <= {BOUND} probes, got {probes_exp}"
+        );
+        placement_exp.sent(Side::Single);
+        let left = veto_said(&mut peer, host.rows[POOL - 1]).await;
+        assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+        placement_exp.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+        assert!(silent(&mut peer));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_multi_model_worker_in_a_large_pool_checks_extra_models_in_constant_steps() {
+    use crate::engine::in_process::place::asked::take_stands_beside_probes;
+
+    const POOL: usize = 256;
+    const BOUND: usize = 48;
+
+    for (beside, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        // Worker 1 serves only MODEL (and stays Ready) so the primary list always passes and
+        // `stands_beside` must inspect SECOND_MODEL where only the last worker may stand.
+        let models = |at: usize| {
+            let mut named = vec![MODEL.to_owned()];
+            if at != 1 {
+                named.push(SECOND_MODEL.to_owned());
+            }
+            named
+        };
+        let host = Host::serving(preset("round_robin"), POOL, &peer, models);
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        for other in &host.workers[2..POOL - 1] {
+            other.set_status(WorkerStatus::NotReady);
+        }
+        if !beside {
+            host.workers[POOL - 1].set_status(WorkerStatus::NotReady);
+        }
+        let generation = host.objects.registry().generation(MODEL);
+        let lent = host.objects.lent(&generation, Role::Single);
+        let stated = PlaceRequest {
+            request_id: Some(turn),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        let told = pick_of(&[host.rows[0], host.rows[1]]);
+        let (_, asked) = host.asked(&mut peer, &stated, told).await;
+        let _ = take_stands_beside_probes();
+        let mut placement = asked.place(&stated).expect("worker 1 stands in MODEL");
+        let probes = take_stands_beside_probes();
+        assert!(
+            probes <= BOUND,
+            "extra model beside={beside}: expected <= {BOUND} probes, got {probes}"
+        );
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        placement.sent(Side::Single);
+        if beside {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+        assert!(silent(&mut peer));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_window_pair_with_tripped_decode_checks_peer_eligibility_in_constant_steps() {
+    use crate::engine::in_process::place::asked::take_stands_beside_probes;
+
+    #[derive(Debug)]
+    struct AllFull;
+    impl PairAdmission for AllFull {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            false
+        }
+    }
+
+    const POOL: usize = 128;
+    const BOUND: usize = 16;
+
+    for (last_ready, turn) in [(true, "\u{1}"), (false, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let host = Host::stating(paired(), 2 * POOL, &peer, |at, stated| {
+            stated.role = if at < POOL {
+                Role::Prefill
+            } else {
+                Role::Decode
+            };
+        });
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[POOL]);
+        for at in (POOL + 1)..(2 * POOL - 1) {
+            host.workers[at].set_status(WorkerStatus::NotReady);
+        }
+        if !last_ready {
+            host.workers[2 * POOL - 1].set_status(WorkerStatus::NotReady);
+        }
+        let generation = host.objects.registry().generation(MODEL);
+        let prefills = host.objects.lent(&generation, Role::Prefill);
+        let decodes = host.objects.lent(&generation, Role::Decode);
+        let classes = host.objects.pair_classes(&generation, Pairing::Off);
+        let lists = PairLists::of(prefills, decodes, classes, &AllFull);
+        let stated = PairHost::request(turn, lists);
+        let told = pairs_of(&[
+            (host.rows[0], host.rows[POOL]),
+            (host.rows[POOL - 1], host.rows[2 * POOL - 1]),
+        ]);
+        let (_, asked) = host.asked(&mut peer, &stated, told).await;
+        let _ = take_stands_beside_probes();
+        let placed = asked.place(&stated);
+        let probes = take_stands_beside_probes();
+        assert!(
+            probes <= BOUND,
+            "full-window pair decode veto last_ready={last_ready}: expected <= {BOUND} probes, got {probes}"
+        );
+        if last_ready {
+            let mut placement = placed.expect("last pair kept when full");
+            assert!(Arc::ptr_eq(&placement.worker, &host.workers[POOL - 1]));
+            let left = veto_said(&mut peer, host.rows[POOL]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+            placement.sent(Side::Prefill);
+            assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+            placement.sent(Side::Decode);
+            assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+            placement.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+            placement.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+            assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+            assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+        } else {
+            assert!(placed.is_err(), "no decode stands");
+            assert_eq!(
+                report(&mut peer).await,
+                released_whole(Reason::CommitFailed)
+            );
+        }
         assert!(silent(&mut peer));
     }
 }

@@ -5,6 +5,8 @@ use std::{
 
 #[cfg(feature = "follower")]
 use rustc_hash::{FxBuildHasher, FxHashMap};
+#[cfg(feature = "follower")]
+use smg_worker::runtime::PoolPeerIndex;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
     runtime::{DecodeMembers, PoolRoutingSummary},
@@ -197,6 +199,19 @@ impl ListCell {
         );
         places.place_of(workers, worker)
     }
+
+    pub(super) fn peer_index(
+        &self,
+        workers: &Arc<[Arc<dyn Worker>]>,
+    ) -> Option<&Arc<PoolPeerIndex>> {
+        self.summary().and_then(|s| s.peer_index()).or_else(|| {
+            self.2
+                .get_or_init(|| Box::new(Places::of(workers)))
+                .peers
+                .get_or_init(|| PoolPeerIndex::from_workers(workers))
+                .as_ref()
+        })
+    }
 }
 
 struct Made {
@@ -213,6 +228,7 @@ pub(super) const WALKED: usize = 21;
 struct Places {
     list: Arc<[Arc<dyn Worker>]>,
     by_address: FxHashMap<usize, usize>,
+    peers: OnceLock<Option<Arc<PoolPeerIndex>>>,
 }
 
 #[cfg(feature = "follower")]
@@ -225,6 +241,7 @@ impl Places {
         Self {
             list: Arc::clone(workers),
             by_address,
+            peers: OnceLock::new(),
         }
     }
 

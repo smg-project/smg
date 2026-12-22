@@ -220,6 +220,7 @@ impl Shared {
                 running: None,
                 breaker: None,
                 vetoes: FxHashMap::default(),
+                peer_indexes: Vec::new(),
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
                 decodes: FxHashMap::default(),
@@ -402,7 +403,17 @@ impl Shared {
         let before = (state.close(Error::Redialed), state.seated.take());
         if self.says_breaker.load(Ordering::Relaxed) {
             let breaker = gateway_veto::Kind::Breaker;
-            state.vetoes.retain(|(_, kind), _| *kind != breaker);
+            let mut cleared = Vec::new();
+            state.vetoes.retain(|&(w, k), _| {
+                (k != breaker) || {
+                    cleared.push(w);
+                    false
+                }
+            });
+            let (src, now) = (std::ptr::from_ref(self).addr(), Instant::now());
+            for w in cleared {
+                state.notify_peer_indexes(src, w, now);
+            }
         }
         state.floor = state.floor.max(floor);
         state.session += 1;
@@ -734,8 +745,33 @@ impl Shared {
         frames
     }
 
+    #[cfg(test)]
     pub(super) fn vetoed(&self, worker: WorkerId) -> bool {
         self.state.lock().vetoed(worker, Instant::now())
+    }
+
+    pub(super) fn find_peer(
+        &self,
+        index: &Arc<smg_worker::runtime::PoolPeerIndex>,
+        q: (u8, Option<u64>, u64, Instant),
+    ) -> Option<u64> {
+        let src = std::ptr::from_ref(self).addr();
+        if let Some(hit) = index.try_find_peer(src, q) {
+            return hit;
+        }
+        let mut st = self.state.lock();
+        st.peer_indexes.retain(|w| w.strong_count() > 0);
+        if !st
+            .peer_indexes
+            .iter()
+            .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(index)))
+        {
+            st.peer_indexes.push(Arc::downgrade(index));
+        }
+        let active = st.vetoes.iter().filter_map(|(&(r, _), &e)| {
+            (e > q.3).then(|| st.veto_end(r, q.3).map(|e| (r.0, e)))?
+        });
+        index.sync_and_find_peer(src, q, active)
     }
 
     pub(super) fn breaker_vetoes(&self) -> Vec<WorkerId> {
@@ -791,6 +827,7 @@ impl Shared {
             }
             state.vetoes.insert(key, end);
         }
+        state.notify_peer_indexes(std::ptr::from_ref(self).addr(), worker, now);
         let frame = gateway_frame::Frame::Veto(GatewayVeto {
             worker_id: worker.0,
             kind: kind.into(),

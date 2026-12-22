@@ -4,13 +4,13 @@ use std::{
     iter::once,
     mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{Arc, Weak},
     thread::panicking,
     time::Duration,
 };
 
 use rustc_hash::FxHashMap;
-use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, runtime::PoolPeerIndex};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -406,8 +406,17 @@ impl Link {
             .veto(worker, breaker, left, Some((beside, session)));
     }
 
+    #[cfg(test)]
     pub(crate) fn vetoed(&self, worker: WorkerId) -> bool {
         self.shared.vetoed(worker)
+    }
+
+    pub(crate) fn find_peer(
+        &self,
+        index: &Arc<PoolPeerIndex>,
+        q: (u8, Option<u64>, u64, Instant),
+    ) -> Option<u64> {
+        self.shared.find_peer(index, q)
     }
 
     pub(crate) fn gateway(&self) -> Option<GatewayId> {
@@ -538,6 +547,7 @@ struct State {
     running: Option<Arc<DigestInForce>>,
     breaker: Option<CircuitBreakerConfig>,
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
+    peer_indexes: Vec<Weak<PoolPeerIndex>>,
     unanswered: Unanswered,
     leases: FxHashMap<u64, Held>,
     decodes: FxHashMap<u64, Decode>,
@@ -692,6 +702,24 @@ impl State {
             end.is_some_and(|end| *end > now)
         };
         VETO_KINDS.iter().any(in_force)
+    }
+
+    fn veto_end(&self, worker: WorkerId, now: Instant) -> Option<Instant> {
+        VETO_KINDS
+            .iter()
+            .filter_map(|k| self.vetoes.get(&(worker, *k)).copied().filter(|&e| e > now))
+            .max()
+    }
+
+    fn notify_peer_indexes(&mut self, source: usize, worker: WorkerId, now: Instant) {
+        if let Some(end) = (!self.peer_indexes.is_empty()).then(|| self.veto_end(worker, now)) {
+            self.peer_indexes.retain(|w| {
+                w.upgrade().is_some_and(|i| {
+                    i.set_excluded_until(source, worker.0, end);
+                    true
+                })
+            });
+        }
     }
 
     fn observe(&mut self, term: u64) -> Option<&mut Open> {

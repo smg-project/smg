@@ -1120,6 +1120,7 @@ pub struct BasicWorker {
     /// and replaced on registration.
     #[cfg(feature = "workflow")]
     pub(crate) explicit_card_fields: ExplicitCardFields,
+    pub(crate) peer_entry: Option<crate::peer_index::PeerEntry>,
 }
 
 impl Clone for BasicWorker {
@@ -1155,6 +1156,7 @@ impl Clone for BasicWorker {
             status_tables: self.status_tables.clone(),
             #[cfg(feature = "workflow")]
             explicit_card_fields: self.explicit_card_fields,
+            peer_entry: self.peer_entry,
         }
     }
 }
@@ -2399,6 +2401,11 @@ impl Worker for BasicWorker {
     fn abort_background_tasks(&self) {
         self.superseded.store(true, Ordering::Release);
         self.liveness_retired.store(true, Ordering::Release);
+        if self.peer_entry.is_some() {
+            self.runtime
+                .load()
+                .retire_peer_worker(std::ptr::from_ref(self).addr());
+        }
         if let Some(handle) = self.zmq_connect_abort.swap(None) {
             handle.abort();
             // The bound sockets are released with the cancelled future; reset

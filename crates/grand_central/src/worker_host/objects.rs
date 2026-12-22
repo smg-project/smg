@@ -23,6 +23,8 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
+#[cfg(feature = "follower")]
+use smg_worker::runtime::PeerEntry;
 use smg_worker::{
     connection::{
         engine::EngineConnector,
@@ -783,7 +785,7 @@ impl<G: Generation> Objects<G> {
 
     #[cfg(feature = "in-process")]
     #[cfg_attr(
-        not(any(test, feature = "follower")),
+        not(test),
         expect(dead_code, reason = "a host under a controller reads it")
     )]
     pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
@@ -1068,6 +1070,15 @@ impl<G: Generation> Objects<G> {
                 Err(reason) => say_no_host_client(&reason),
             }
         }
+        #[cfg(feature = "follower")]
+        let worker = worker.peer_entry(PeerEntry(
+            row.id.0,
+            row.facts.wire_modes.bits(),
+            match row.facts.reachable_from {
+                Reachability::Any => None,
+                Reachability::Gateway(gateway) => Some(gateway.0),
+            },
+        ));
         worker.build()
     }
 

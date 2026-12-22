@@ -48,6 +48,7 @@ impl Reach {
 
     /// A veto outlives the frame it was said behind, so the frame at hand is not what is asked.
     #[cfg(any(test, feature = "follower"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "tested directly"))]
     pub(crate) fn stands_in_for(self, other: Self, gateway: GatewayId) -> bool {
         let place = |wires: Option<WireModes>| self.taken_by(gateway, wires) == Take::Place;
         let stated = |wire: &WireModes| other.wires.intersects(*wire);

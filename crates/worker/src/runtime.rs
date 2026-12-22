@@ -145,6 +145,9 @@ pub(crate) struct LivenessGuard<'a> {
     _defer: ReadinessNotifyDefer,
 }
 
+#[cfg(any(test, feature = "test-util"))]
+pub use crate::peer_index::take_peer_bucket_probes;
+pub use crate::peer_index::{PeerEntry, PoolPeerIndex};
 use crate::{
     identity::basic::{BasicWorker, Worker, WorkerLivenessGuard, WorkerRoutingKeyLoad},
     kv_events::{
@@ -458,17 +461,27 @@ pub struct PoolRoutingSummary {
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
+    peers: Option<Arc<PoolPeerIndex>>,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
+    fn new_empty(
+        len: usize,
+        decode_members: DecodeMembers,
+        peers: Option<Arc<PoolPeerIndex>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
+            peers,
         })
+    }
+
+    pub fn peer_index(&self) -> Option<&Arc<PoolPeerIndex>> {
+        self.peers.as_ref()
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -497,7 +510,7 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default(), None);
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
@@ -520,7 +533,11 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
+        let summary = Self::new_empty(
+            workers.len(),
+            DecodeMembers::from_workers(workers),
+            PoolPeerIndex::from_workers(workers),
+        );
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
@@ -956,6 +973,8 @@ pub struct WorkerRuntime {
     has_pending_summaries: AtomicBool,
     routing_summaries: Mutex<RoutingSummaries>,
     pending_summaries: ArcSwapOption<PendingSummary>,
+    has_peer_indexes: AtomicBool,
+    peer_indexes: Mutex<Vec<(Weak<PoolPeerIndex>, u64, usize)>>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
     last_sibling_contact_ms: AtomicU64,
@@ -1432,6 +1451,8 @@ impl WorkerRuntime {
                 ..Default::default()
             }),
             pending_summaries: ArcSwapOption::empty(),
+            has_peer_indexes: AtomicBool::new(false),
+            peer_indexes: Mutex::new(Vec::new()),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
@@ -2230,7 +2251,54 @@ impl WorkerRuntime {
         if status == WorkerStatus::Draining && self.status() != WorkerStatus::Draining {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
-        self.status.store(status as u8, Ordering::Release);
+        let prev = WorkerStatus::from_u8(self.status.swap(status as u8, Ordering::SeqCst));
+        if (prev == WorkerStatus::Ready) != (status == WorkerStatus::Ready) {
+            self.visit_peers(|i, r, p, h| {
+                i.set_worker_healthy(r, p, h);
+                true
+            });
+        }
+    }
+
+    fn visit_peers(&self, f: impl Fn(&PoolPeerIndex, u64, usize, bool) -> bool) {
+        if self.has_peer_indexes.load(Ordering::SeqCst) {
+            let mut list = self.peer_indexes.lock();
+            let healthy = self.status() == WorkerStatus::Ready;
+            list.retain(|&(ref w, r, p)| w.upgrade().is_some_and(|i| f(&i, r, p, healthy)));
+        }
+    }
+
+    pub(crate) fn attach_peer_index(
+        &self,
+        index: &Arc<PoolPeerIndex>,
+        ptr: usize,
+        entry: PeerEntry,
+        superseded: &AtomicBool,
+    ) {
+        self.has_peer_indexes.store(true, Ordering::SeqCst);
+        let mut list = self.peer_indexes.lock();
+        if superseded.load(Ordering::Acquire) {
+            return;
+        }
+        list.retain(|(w, _, _)| w.strong_count() > 0);
+        if !list
+            .iter()
+            .any(|(w, _, a)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(index)) && *a == ptr)
+        {
+            list.push((Arc::downgrade(index), entry.0, ptr));
+        }
+        index.insert_slot(ptr, entry, self.status() == WorkerStatus::Ready);
+    }
+
+    pub(crate) fn retire_peer_worker(&self, ptr: usize) {
+        self.visit_peers(|i, r, p, _| {
+            if p == ptr {
+                i.remove_worker(r, p);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     #[cfg(feature = "workflow")]
