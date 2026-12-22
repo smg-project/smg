@@ -1093,32 +1093,35 @@ async fn remap_poll_merge_recomputes_sampled_at_after_final_exclusions() {
     );
     assert_eq!(at, expected_aged);
 
-    let known = worker_with_mode(
-        "grpc://remap-poll-known-window.invalid:50051",
-        "llama-3",
-        ConnectionMode::Grpc,
-    );
-    registry.register(Arc::clone(&known)).expect("register");
-    for rank in [1, 2] {
-        monitor.apply_pushed_load(&known, rank, &old_rep, t_old);
+    let poll_cap = t0 + Duration::from_millis(60);
+    for (url, poll_at, expected_at, reason) in [
+        (
+            "grpc://remap-poll-known-window.invalid:50051",
+            poll_early,
+            expected_old,
+            "known-window mixed remap poll must not advance cutoff past retained pushes",
+        ),
+        (
+            "grpc://remap-poll-known-window-capped.invalid:50051",
+            poll_cap,
+            poll_cap,
+            "known-window mixed remap poll must cap cutoff at surviving polled rank's timestamp",
+        ),
+    ] {
+        let known = worker_with_mode(url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&known)).expect("register");
+        for rank in [1, 2] {
+            monitor.apply_pushed_load(&known, rank, &old_rep, t_old);
+        }
+        publish_poll_at(&monitor, &known, poll_asked, poll_with(&[0], poll_at, 64));
+        let snap = monitor.load_snapshot();
+        let (report, at) = snap
+            .report(known.url())
+            .expect("known-window mixed remap poll published");
+        let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
+        assert_eq!(current, [0, 1, 2], "{url}");
+        assert_eq!(report.source, LoadReportSource::Poll, "{url}");
+        assert_eq!(report.sampled_at, Some(expected_at), "{reason}");
+        assert_eq!(at, expected_at, "{url}");
     }
-    publish_poll_at(
-        &monitor,
-        &known,
-        poll_asked,
-        poll_with(&[0], poll_early, 64),
-    );
-    let snap = monitor.load_snapshot();
-    let (report, at) = snap
-        .report(known.url())
-        .expect("known-window mixed remap poll published");
-    let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
-    assert_eq!(current, [0, 1, 2]);
-    assert_eq!(report.source, LoadReportSource::Poll);
-    assert_eq!(
-        report.sampled_at,
-        Some(expected_old),
-        "known-window mixed remap poll must not advance cutoff past retained pushes"
-    );
-    assert_eq!(at, expected_old);
 }
