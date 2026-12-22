@@ -1,10 +1,24 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    ptr,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
-use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
+use rustc_hash::FxHashMap;
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{LoadCursor, LoadReceiver, LoadSnapshot},
+};
 use tokio::sync::watch;
 
 use crate::{
-    engine::records::{stated_rank, stated_ranks},
+    engine::{
+        in_process::Joined,
+        records::{stated_rank, stated_ranks},
+        view::WorkerId,
+    },
+    load::SignalCells,
+    stages::Lifecycle,
     store::{LeaseState, MemoryStore, Sides, StoreSnapshot},
     tracking::lease::{Outcome, Side, TransportClass},
     worker_host::{Members, Objects},
@@ -38,23 +52,186 @@ impl FrameLoads {
 
 /// Run one task per replica because the controller's engine lacks the gateway's channel reader.
 /// On each observed change, [`Applied::reported`](crate::store::applied::Applied::reported)
-/// lets active admission load limits reassess workers with new reports in the latest snapshot.
-/// The monitor publishes while the replica leads. Keep the task until `stop`, even on
-/// followers or after the monitor exits.
+/// lets active admission load limits reassess workers, and stages declaring
+/// [`Lifecycle::keeps_loads`] hear each worker's new report before decisions read the snapshot.
+/// Keep the task until `stop`, even on followers or after the monitor exits.
 pub(crate) async fn tell_engine(
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
     mut channel: LoadReceiver,
     mut stop: watch::Receiver<bool>,
 ) {
+    let mut told = ToldLoads::default();
+    let (mut gens, mut members) = (store.generations(), objects.member_changes());
+    let (_, _) = (*gens.borrow_and_update(), *members.borrow_and_update());
+    let initial = Arc::clone(&channel.borrow_and_update());
+    if !initial.is_empty() {
+        store.deciding(|w| told.tell_all(w, &objects, &initial, Instant::now(), &mut members));
+    }
+    let mut open = [true; 3];
     loop {
+        let keeps = store.with_snapshot(|w| w.spec().engine().keeps_loads());
         tokio::select! {
-            Ok(()) = channel.changed() => {
-                let newest = Arc::clone(&channel.borrow_and_update());
-                store.deciding(|world| tell(world, &objects, &newest, Instant::now()));
+            ok = channel.changed(), if open[0] => {
+                if ok.is_ok() {
+                    let newest = Arc::clone(&channel.borrow_and_update());
+                    store.deciding(|w| {
+                        told.tell_all(w, &objects, &newest, Instant::now(), &mut members);
+                    });
+                } else {
+                    open[0] = false;
+                }
+            }
+            ok = gens.changed(), if open[1] => {
+                if ok.is_ok() {
+                    let _ = *gens.borrow_and_update();
+                    let newest = Arc::clone(&channel.borrow());
+                    store.deciding(|w| told.tell_keepers(w, &objects, &newest, &mut members));
+                } else {
+                    open[1] = false;
+                }
+            }
+            ok = members.changed(), if keeps && open[2] => {
+                if ok.is_ok() {
+                    let newest = Arc::clone(&channel.borrow());
+                    store.deciding(|w| told.tell_keepers(w, &objects, &newest, &mut members));
+                } else {
+                    open[2] = false;
+                }
             }
             _ = stop.wait_for(|stop| *stop) => break,
         }
+    }
+}
+
+struct ToldWorker {
+    object: Weak<dyn Worker>,
+    joined: Joined,
+    seen: u64,
+}
+
+#[derive(Default)]
+struct ToldLoads {
+    generation: u64,
+    members_version: u64,
+    scan: u64,
+    workers: FxHashMap<WorkerId, ToldWorker>,
+    by_address: FxHashMap<Box<str>, Vec<WorkerId>>,
+    untold: Vec<WorkerId>,
+    cursor: LoadCursor,
+    cells: SignalCells,
+}
+
+impl ToldLoads {
+    fn unindex(by_address: &mut FxHashMap<Box<str>, Vec<WorkerId>>, addr: &str, id: WorkerId) {
+        if let Some(ids) = by_address.get_mut(addr) {
+            ids.retain(|&stored| stored != id);
+            if ids.is_empty() {
+                by_address.remove(addr);
+            }
+        }
+    }
+
+    fn sync_members(&mut self, objects: &Objects<Members>, track_untold: bool) {
+        self.scan = self.scan.wrapping_add(1);
+        let stamp = self.scan;
+        self.members_version = objects.each_member_at(|id, worker| {
+            if let Some(existing) = self.workers.get_mut(&id) {
+                if ptr::addr_eq(existing.object.as_ptr(), Arc::as_ptr(worker)) {
+                    existing.seen = stamp;
+                    return;
+                }
+                Self::unindex(&mut self.by_address, &existing.joined.address, id);
+            }
+            let joined = Joined::of(worker.as_ref());
+            self.by_address
+                .entry(joined.address.clone())
+                .or_default()
+                .push(id);
+            let object = Arc::downgrade(worker);
+            self.workers.insert(
+                id,
+                ToldWorker {
+                    object,
+                    joined,
+                    seen: stamp,
+                },
+            );
+            if track_untold {
+                self.untold.push(id);
+            }
+        });
+        self.workers.retain(|&id, w| {
+            if w.seen != stamp {
+                Self::unindex(&mut self.by_address, &w.joined.address, id);
+            }
+            w.seen == stamp
+        });
+        if self.workers.capacity() > self.workers.len().saturating_mul(4).saturating_add(64) {
+            self.workers.shrink_to(self.workers.len().saturating_mul(2));
+            self.by_address
+                .shrink_to(self.by_address.len().saturating_mul(2));
+        }
+    }
+
+    fn tell_all(
+        &mut self,
+        world: &StoreSnapshot,
+        objects: &Objects<Members>,
+        newest: &Arc<LoadSnapshot>,
+        now: Instant,
+        members: &mut watch::Receiver<u64>,
+    ) {
+        tell(world, objects, newest, now);
+        self.tell_keepers(world, objects, newest, members);
+    }
+
+    fn tell_keepers(
+        &mut self,
+        world: &StoreSnapshot,
+        objects: &Objects<Members>,
+        newest: &Arc<LoadSnapshot>,
+        members: &mut watch::Receiver<u64>,
+    ) {
+        if !world.spec().engine().keeps_loads() {
+            if self.generation != 0 {
+                let _ = *members.borrow_and_update();
+                *self = Self::default();
+            }
+            return;
+        }
+        let generation = world.spec().generation();
+        if self.generation != generation {
+            *self = Self {
+                generation,
+                ..Self::default()
+            };
+        }
+        if *members.borrow() != self.members_version {
+            let _ = *members.borrow_and_update();
+            self.sync_members(objects, self.cursor != LoadCursor::default());
+        }
+        let (front, cursor) = (world.front(), newest.cursor());
+        if let Some(changed) = newest.changed_since(self.cursor) {
+            let ids = self.untold.drain(..).chain(changed.flat_map(|url| {
+                self.by_address
+                    .get(url)
+                    .into_iter()
+                    .flat_map(|ids| ids.iter().copied())
+            }));
+            for id in ids {
+                if let Some(w) = self.workers.get(&id) {
+                    front.tell_load(id, &w.joined, newest, &mut self.cells);
+                }
+            }
+        } else {
+            self.untold.clear();
+            for (&id, w) in &self.workers {
+                front.tell_load(id, &w.joined, newest, &mut self.cells);
+            }
+        }
+        self.cursor = cursor;
+        front.keep_loads_if_reads(newest);
     }
 }
 

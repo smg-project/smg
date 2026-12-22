@@ -699,8 +699,8 @@ fn decide_named(
     }
 }
 
-/// A stage that keeps reports is told each report by its engine's own task, which a controller does
-/// not run, so its document's decisions read no report here.
+/// Decisions under a stage that keeps reports read the snapshot kept on the engine after
+/// `frame_loads::tell_engine` tells those stages, never the channel's newer snapshot directly.
 fn hands_reports(spec: &AppliedSpec) -> bool {
     let needs = spec.needs();
     (needs.loads || needs.signal_cells) && !spec.engine().keeps_loads()

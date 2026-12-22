@@ -421,7 +421,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
-| Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
 | Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
 | Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |

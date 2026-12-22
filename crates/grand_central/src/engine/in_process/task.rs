@@ -87,6 +87,23 @@ impl Loads {
             self.newest.store(Some(newest));
         }
     }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn keep_for(&self, is_current: impl FnOnce() -> bool, newest: &Arc<LoadSnapshot>) {
+        let _feed = self.feed.lock();
+        if is_current() {
+            self.has_loads.store(true, Ordering::Release);
+            self.newest.store(Some(Arc::clone(newest)));
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn clear_kept(&self) {
+        let mut feed = self.feed.lock();
+        feed.0 += 1;
+        self.has_loads.store(false, Ordering::Release);
+        self.newest.store(None);
+    }
 }
 
 pub(super) enum LoadsRead<'a> {

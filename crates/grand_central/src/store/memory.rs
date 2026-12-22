@@ -12,6 +12,8 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
 
 #[cfg(feature = "worker-host")]
 use crate::engine::view::fingerprint;
@@ -79,6 +81,8 @@ pub struct MemoryStore {
     journal: Option<Arc<dyn Journal>>,
     #[cfg(feature = "controller")]
     list_word: AtomicU64,
+    #[cfg(feature = "controller")]
+    generations: watch::Sender<u64>,
 }
 
 /// The replicated rows at one position of the log, cut from a host's worker objects by their holder
@@ -147,6 +151,8 @@ impl MemoryStore {
             journal: None,
             #[cfg(feature = "controller")]
             list_word: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            generations: watch::Sender::new(0),
         }
     }
 
@@ -642,6 +648,11 @@ impl MemoryStore {
         self.world.load().front().affinity().set_indexes(indexes);
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn generations(&self) -> watch::Receiver<u64> {
+        self.generations.subscribe()
+    }
+
     fn apply_at(
         &self,
         at: Option<Position>,
@@ -676,6 +687,8 @@ impl MemoryStore {
             drop(loads);
             let shown = self.world.load();
             Self::tell_members(&workers, |list| shown.applied().tell_built_new(list));
+            #[cfg(feature = "controller")]
+            self.generations.send_replace(generation);
             if let Some(journal) = &self.journal {
                 journal.generation(at, generation);
             }

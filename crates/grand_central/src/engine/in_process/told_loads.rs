@@ -5,6 +5,8 @@ use std::{mem, sync::Arc};
 
 use smg_worker::load::state::LoadSnapshot;
 
+#[cfg(feature = "controller")]
+use super::Loaded;
 use super::{
     document::InForce,
     membership::{Follow, Joined},
@@ -110,6 +112,33 @@ impl InProcess {
             };
             Signal::load(id, worker.dp_rank, row, sampled_at_micros).with_signals(signals)
         })
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn clear_kept_loads(&self) {
+        self.loads.clear_kept();
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Loaded<'_, '_> {
+    pub(crate) fn tell_load(
+        self,
+        id: WorkerId,
+        worker: &Joined,
+        newest: &LoadSnapshot,
+        cells: &mut SignalCells,
+    ) {
+        self.object
+            .tell_one(self.document, id, worker, newest, cells);
+    }
+
+    pub(crate) fn keep_loads_if_reads(self, newest: &Arc<LoadSnapshot>) {
+        if self.document.reads_loads {
+            let generation = self.document.spec.generation();
+            let current = || self.object.document.load().spec.generation() == generation;
+            self.object.loads.keep_for(current, newest);
+        }
     }
 }
 

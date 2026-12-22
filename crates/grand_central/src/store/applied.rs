@@ -9,7 +9,7 @@ use smg_worker::load::state::LoadSnapshot;
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
-#[cfg(not(feature = "in-process"))]
+#[cfg(any(not(feature = "in-process"), feature = "controller"))]
 use crate::stages::Lifecycle;
 use crate::{document::spec::AppliedSpec, store::StaleGeneration, tracking::lease::Membership};
 
@@ -57,7 +57,13 @@ impl Applied {
     pub(crate) fn next(&self, spec: AppliedSpec) -> Result<Self, StaleGeneration> {
         #[cfg(feature = "in-process")]
         let next = {
+            #[cfg(feature = "controller")]
+            let clear_loads = self.spec.engine().keeps_loads() || spec.engine().keeps_loads();
             self.engine.apply(spec)?;
+            #[cfg(feature = "controller")]
+            if clear_loads {
+                self.engine.clear_kept_loads();
+            }
             Self {
                 engine: Arc::clone(&self.engine),
                 spec: self.engine.spec(),
