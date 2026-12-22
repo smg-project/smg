@@ -134,21 +134,21 @@ fn a_look_neither_charges_a_tenant_nor_reserves_a_slot() {
         .enforcing(true)];
     let look = |tenant, tokens| look_ahead(&limits, tenant, tokens, MINUTE);
     let one = tenant(1);
-    assert_eq!(look(NOBODY, 101), None);
+    assert_eq!(look(NOBODY, 101), Some(out_of(LimitAmount::InputTokens, 0)));
     assert_eq!(look(one, 101), Some(out_of(LimitAmount::InputTokens, 0)));
     assert_eq!(look(one, 100), None);
-    assert_eq!(limits[0].tally(), ([0, 1, 0, 0, 0], 0));
+    assert_eq!(limits[0].tally(), ([0, 2, 0, 0, 0], 0));
     let charged = judge_estimated(&limits, one, Held::of(60, 0), MINUTE, |_| ());
     assert_eq!(charged, Ok(1));
     assert_eq!(look(one, 60), Some(out_of(LimitAmount::InputTokens, 12)));
     assert_eq!(look(one, 61), None, "the uncached part may lack room");
     assert_eq!(look(tenant(2), 60), None);
     assert_eq!(limits[0].spent(one), Some(60.0));
-    assert_eq!(limits[0].tally(), ([1, 2, 0, 0, 0], 1));
+    assert_eq!(limits[0].tally(), ([1, 3, 0, 0, 0], 1));
 }
 
 #[test]
-fn a_full_table_defers_a_new_tenants_refusal_until_the_estimate() {
+fn a_full_table_inspects_the_overflow_fallback_bucket_before_and_at_the_estimate() {
     use LimitAmount::{InputTokens, UncachedTokens};
 
     let count = u64::try_from(TENANTS).expect("a count that fits");
@@ -171,28 +171,34 @@ fn a_full_table_defers_a_new_tenants_refusal_until_the_estimate() {
         let mut limits = [by_tenant, shared];
         for (who, tokens, early) in [
             (new, 60, None),
-            (new, 50, None),
-            (NOBODY, 60, Some(out_of(InputTokens, 12))),
+            (new, 50, Some(out_of(InputTokens, 6))),
+            (NOBODY, 60, None),
+            (NOBODY, 50, Some(out_of(InputTokens, 6))),
             (tenant(0), 50, Some(out_of(InputTokens, 6))),
         ] {
             let answer = look_ahead(&limits, who, tokens, MINUTE);
             assert_eq!(answer, early, "{who} asking {tokens}");
         }
-        assert_eq!(limits[1].counted("refused"), 2);
+        assert_eq!(limits[1].counted("refused"), 3);
         let full = judge_estimated(&limits, new, Held::of(60, 0), MINUTE, |_| ());
-        assert_eq!(full, Err(out_of(InputTokens, 12)));
-        assert_eq!(limits[0].counted(result), 0);
+        let expected_full = if enforces {
+            out_of(UncachedTokens, 0)
+        } else {
+            out_of(InputTokens, 12)
+        };
+        assert_eq!(full, Err(expected_full));
+        assert_eq!(limits[0].counted(result), 1);
 
         limits.reverse();
         let [shared, by_tenant] = &limits;
         assert_eq!(look_ahead(&limits, new, 60, MINUTE), None);
-        assert_eq!(shared.counted("refused"), 3);
+        assert_eq!(shared.counted("refused"), 4);
         by_tenant.sweep(MINUTE);
         let judge = |tokens| judge_estimated(&limits, new, Held::of(tokens, 0), MINUTE, |_| ());
         assert_eq!(judge(20), Ok(0b11));
         assert_eq!(judge(60), Err(refusal));
-        assert_eq!(by_tenant.counted(result), 1);
-        assert_eq!(shared.counted("refused"), 4);
+        assert_eq!(by_tenant.counted(result), 2);
+        assert_eq!(shared.counted("refused"), 5);
         assert_eq!(by_tenant.spent(new), Some(20.0));
         assert_eq!(shared.spent(new), Some(80.0));
     }

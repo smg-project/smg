@@ -457,7 +457,9 @@ fn requests(
                     receipts.rebind(&send.name, number, selected);
                 }
             }
-            let request = if typed {
+            let request = if send.path.as_deref() == Some("/health_generate") {
+                client.get(&url)
+            } else if typed {
                 client.post(&url).body(body.to_string())
             } else {
                 http::with_json(client.post(&url), &body)

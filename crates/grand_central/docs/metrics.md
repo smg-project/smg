@@ -775,7 +775,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   An end that trues a request up counts no answer.
 
 - A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+  A `no-tenant` or `past-bound` count marks a request that passed that limit on its shared no-tenant or overflow fallback budget; requests that exceed either fallback budget count under `refused` or `would-refuse` with their `amount`.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
   It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
@@ -787,9 +787,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
   A limit starts at zero if it changes scope, gains its first token kind or loses its last.
 
-- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
+- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the tracked counters the limit holds now.
   A limit with `shared: true` holds one counter.
-  A per-tenant limit holds one counter per tracked tenant.
+  A per-tenant limit holds one counter per tracked tenant (up to 65,536, excluding its two fixed fallback buckets).
   Upkeep drops counters whose budgets have refilled.
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
@@ -833,7 +833,7 @@ A gateway under a controller writes none of these lines for a load limit that re
 
 It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 
-It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
+It warns once a spec for each cause when a rate limit by tenant routes requests to a shared fallback budget: requests with no tenant, and new tenants past that limit's 65,536 tracked tenants.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.

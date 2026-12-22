@@ -262,11 +262,17 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
 
     let passed = judge_marking(&limits, NOBODY, 100, MINUTE, |_| ())
         .expect("no limit that enforces refuses");
-    assert_eq!(passed, 0b0101);
+    assert_eq!(passed, 0b1101);
     let word = Charged::first(&limits, 0, passed, NOBODY, 100);
-    assert_eq!(word.limits(), 0b0100);
+    assert_eq!(word.limits(), 0b1100);
+    true_up(&limits, word, 120, 30, || MINUTE);
+    assert_eq!(limits[3].spent(NOBODY), Some(150.0));
     let again = Charged::again(&limits, 0, NOBODY, 100, false);
-    assert_eq!(again.limits(), 0b0100, "no limit by tenant reads it");
+    assert_eq!(
+        again.limits(),
+        0b1110,
+        "no-tenant settles tenant limits too"
+    );
 
     let counted = [Limit::new(RateLimitBy::Admission, Some(10), None, 1.0)];
     let passed = judge_marking(&counted, a, 100, MINUTE, |_| ()).expect("counted alone");
@@ -277,7 +283,7 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
 }
 
 #[test]
-fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
+fn a_tenant_past_the_bound_marks_and_trues_up_the_shared_overflow_bucket() {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
@@ -287,9 +293,16 @@ fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
         );
     }
     let new = tenant(tenants);
-    let passed = judge_marking(&limits, new, 100, MINUTE, |_| ()).expect("it passes uncounted");
-    assert_eq!(passed, 0, "the limit took nothing of it");
-    assert!(!Charged::first(&limits, 0, passed, new, 100).any());
+    let passed =
+        judge_marking(&limits, new, 100, MINUTE, |_| ()).expect("charged to overflow fallback");
+    assert_eq!(passed, 0b0001_0001, "charged and marked as overflow");
+    let word = Charged::first(&limits, 0, passed, new, 100);
+    assert!(word.any());
+    true_up(&limits, word, 120, 30, || MINUTE);
+    let Slot::Plain(Counters::Tenants(table)) = &limits[0].state().counters else {
+        panic!("a tenant table");
+    };
+    assert_eq!(table.past_bound_spent()[1], 150.0);
 }
 
 fn overflowed() -> ([Limit; 1], u64) {
@@ -302,8 +315,8 @@ fn overflowed() -> ([Limit; 1], u64) {
         );
     }
     let late = tenant(tenants);
-    let passed = judge_marking(&limits, late, 40, MINUTE, |_| ()).expect("it passes uncounted");
-    assert!(!Charged::first(&limits, 0, passed, late, 40).any());
+    let passed = judge_marking(&limits, late, 40, MINUTE, |_| ()).expect("charged to overflow");
+    assert!(Charged::first(&limits, 0, passed, late, 40).any());
     limits[0].sweep(3 * MINUTE);
     assert_eq!(limits[0].held(), 0, "every counter has filled again");
     (limits, late)

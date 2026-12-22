@@ -889,7 +889,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than its booked estimate: the room is then owed.
 
 - A limit states one amount at least, of the six.
-  A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
+  Under a limit by tenant, requests that state no tenant share one fallback budget of the limit's default amounts, and new tenants past 65,536 share another; named tenant overrides apply to neither.
 
 - A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#kinds-of-tokens) says what each kind is.
 

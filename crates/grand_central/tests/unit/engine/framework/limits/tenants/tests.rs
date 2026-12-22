@@ -26,8 +26,15 @@ impl<const N: usize> Tenants<N> {
     }
 
     pub(in crate::engine::framework::limits) fn spent(&self, tenant: u64) -> Option<[f64; N]> {
+        if tenant == 0 {
+            return Some(self.fallbacks[0].lock().0.spent);
+        }
         let shard = self.shard(tenant).0.lock();
         shard.counters.get(&tenant).map(|counter| counter.spent)
+    }
+
+    pub(in crate::engine::framework::limits) fn past_bound_spent(&self) -> [f64; N] {
+        self.fallbacks[1].lock().0.spent
     }
 
     pub(in crate::engine::framework::limits) fn told_beside(&self, tenant: u64) -> Told {
