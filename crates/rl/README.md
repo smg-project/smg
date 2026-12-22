@@ -48,6 +48,15 @@ A worker with no control endpoint is reported in `failed[]` as
 such a fleet answers 207 and `smg.rl.RL.fanout` raises `FanoutError` unless
 `allow_partial=True`.
 
+When a cache-flushing call (`flush_cache` or flushing `update_weights_*`) hits a
+gateway cache cleanup error, the per-worker route answers HTTP 500 with
+`error: "cache_cleanup_failed"`, `cache_cleanup_error`, and either `outcome`
+(when the engine answered) or `upstream_error` (when a peer transport error also
+occurred). A fan-out answers 207 with the worker in `failed[]`: when the engine
+answered, `error` is `cache_cleanup_failed`, `status` is the engine status, and
+the outcome stays in `results`; when a transport failure also occurred, `error`
+keeps the transport error code and `message` carries both errors.
+
 Capabilities come from the `rl.*` labels when an engine (or operator) supplies
 them (`"source": "label"`), else from the built-in table (`"source": "static"`).
 

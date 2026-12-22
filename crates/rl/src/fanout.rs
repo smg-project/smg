@@ -8,7 +8,7 @@ use axum::{
     Json,
 };
 use futures::{stream, StreamExt};
-use openai_protocol::rl::{RlCallOutcome, RlFailedCall, RlFanoutResponse};
+use openai_protocol::rl::{RlFailedCall, RlFanoutResponse};
 use serde::Deserialize;
 use tracing::info;
 
@@ -16,7 +16,7 @@ use crate::{
     discovery::{collapse, merged_labels},
     error::RlError,
     metrics::record_fanout,
-    proxy::{call_worker_matching, ProxyRequest},
+    proxy::{call_worker_matching, ProxyCallError, ProxyRequest},
     selector::Selector,
     state::RlState,
     view::{RlWorkerInfo, RlWorkerView},
@@ -62,13 +62,13 @@ pub async fn run_fanout_with_selector(
     selector: Option<&Selector>,
 ) -> RlFanoutResponse {
     let total = targets.len();
-    let outcomes: Vec<(RlWorkerInfo, Result<RlCallOutcome, RlError>)> = stream::iter(targets)
+    let outcomes = stream::iter(targets)
         .map(|w| async move {
             let r = call_worker_matching(state, &w, req, selector).await;
             (w, r)
         })
         .buffer_unordered(state.config.fanout_concurrency.max(1))
-        .collect()
+        .collect::<Vec<_>>()
         .await;
 
     let mut report = RlFanoutResponse {
@@ -77,33 +77,48 @@ pub async fn run_fanout_with_selector(
     };
     for (w, r) in outcomes {
         match r {
-            Ok(o) if o.is_success() => {
+            Ok((o, None)) if o.is_success() => {
                 report.succeeded += 1;
                 report.results.insert(w.id.clone(), o);
             }
-            Ok(o) => {
+            Ok((o, cleanup_error)) => {
+                let (error, message) = match cleanup_error {
+                    Some(err) if o.is_success() => (
+                        "cache_cleanup_failed",
+                        format!("gateway cache cleanup failed: {err}"),
+                    ),
+                    Some(err) => (
+                        "cache_cleanup_failed",
+                        format!("HTTP {}; gateway cache cleanup failed: {err}", o.status),
+                    ),
+                    None => ("upstream_error", format!("HTTP {}", o.status)),
+                };
                 report.failed.push(RlFailedCall {
                     worker_id: w.id.clone(),
                     url: w.url.clone(),
-                    error: "upstream_error".to_string(),
-                    message: format!("HTTP {}", o.status),
+                    error: error.to_string(),
+                    message,
                     status: Some(o.status),
                     connection_mode: None,
                 });
                 report.results.insert(w.id.clone(), o);
             }
-            Err(e) => {
+            Err(ProxyCallError(e, cleanup_error)) => {
                 let connection_mode = match &e {
                     RlError::NoControlEndpoint {
                         connection_mode, ..
                     } => Some(connection_mode.clone()),
                     _ => None,
                 };
+                let message = match cleanup_error {
+                    Some(err) => format!("{e}; gateway cache cleanup failed: {err}"),
+                    None => e.to_string(),
+                };
                 report.failed.push(RlFailedCall {
                     worker_id: w.id.clone(),
                     url: w.url.clone(),
                     error: e.code().to_string(),
-                    message: e.to_string(),
+                    message,
                     status: None,
                     connection_mode,
                 });

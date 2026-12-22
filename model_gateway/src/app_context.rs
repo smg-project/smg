@@ -740,7 +740,12 @@ impl AppContextBuilder {
             .as_ref()
             .and_then(|follower| follower.http_client_cache())
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
-        let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        let rl = rl_adapter::build_rl_state(
+            &worker_registry,
+            &rl_client_cache,
+            &policy_registry,
+            &router_config,
+        );
         let tokenizer_registry = self
             .tokenizer_registry
             .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?;

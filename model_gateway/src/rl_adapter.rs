@@ -6,20 +6,22 @@ use std::{
 };
 
 use async_trait::async_trait;
+use engine_zmq_adapter::ZmqEngineClient;
 use openai_protocol::worker::{ConnectionMode, HttpPoolConfig, RuntimeType};
 use smg_rl::{
-    resolve_control_url, CallFailure, RankReply, RlControlCalls, RlState, RlWorkerInfo,
-    RlWorkerView,
+    resolve_control_url, CallFailure, RankReply, RankedOutcome, RlCacheClear, RlControlCalls,
+    RlState, RlWorkerInfo, RlWorkerView,
 };
 use smg_worker::{
     connection::http_client::{LazyHttpClient, WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
     identity::basic::{is_tls_policy_current, try_http_client, Worker},
     registry::WorkerId,
 };
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{
     config::RouterConfig,
+    policies::PolicyRegistry,
     routers::{
         common::snapshot::WorkerRegistry,
         grpc::backend_client::{connected_backend_client, get_backend_client, BackendClient},
@@ -180,6 +182,32 @@ impl fmt::Debug for EngineConnectionControl {
     }
 }
 
+// Missing wire support maps to HTTP 422, distinct from a reachable engine's failure.
+fn map_control_status(status: tonic::Status) -> CallFailure {
+    match status.code() {
+        tonic::Code::DeadlineExceeded => CallFailure::Timeout,
+        tonic::Code::Unimplemented => CallFailure::Unsupported(status.message().to_string()),
+        _ => CallFailure::Failed(status.message().to_string()),
+    }
+}
+
+impl EngineConnectionControl {
+    async fn connected_zmq_client(&self) -> Result<ZmqEngineClient, CallFailure> {
+        let client = get_backend_client(self.worker.as_ref())
+            .await
+            .map_err(|e| CallFailure::Failed(format!("the engine is not connected: {e}")))?
+            .ok_or_else(|| {
+                CallFailure::Failed("the worker has no engine connection".to_string())
+            })?;
+        let BackendClient::Zmq(zmq) = client.as_ref() else {
+            return Err(CallFailure::Failed(
+                "the worker is not a direct-ZMQ worker".to_string(),
+            ));
+        };
+        Ok(zmq.clone())
+    }
+}
+
 #[async_trait]
 impl RlControlCalls for EngineConnectionControl {
     async fn call(
@@ -188,31 +216,43 @@ impl RlControlCalls for EngineConnectionControl {
         body: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
-        let client = get_backend_client(self.worker.as_ref())
+        let client = self.connected_zmq_client().await?;
+        client
+            .rl_control_call(method, body, timeout)
             .await
-            .map_err(|e| CallFailure::Failed(format!("the engine is not connected: {e}")))?
-            .ok_or_else(|| {
-                CallFailure::Failed("the worker has no engine connection".to_string())
-            })?;
-        let BackendClient::Zmq(client) = client.as_ref() else {
-            return Err(CallFailure::Failed(
-                "the worker is not a direct-ZMQ worker".to_string(),
-            ));
-        };
-        match client.rl_control_call(method, body, timeout).await {
-            Ok(replies) => Ok(replies
-                .into_iter()
-                .map(|(success, message)| RankReply { success, message })
-                .collect()),
-            Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
-                Err(CallFailure::Timeout)
-            }
-            // Missing wire support maps to HTTP 422, distinct from a reachable engine's failure.
-            Err(status) if status.code() == tonic::Code::Unimplemented => {
-                Err(CallFailure::Unsupported(status.message().to_string()))
-            }
-            Err(status) => Err(CallFailure::Failed(status.message().to_string())),
-        }
+            .map(|replies| {
+                replies
+                    .into_iter()
+                    .map(|(success, message)| RankReply { success, message })
+                    .collect()
+            })
+            .map_err(map_control_status)
+    }
+
+    async fn call_ranked(
+        &self,
+        method: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+        on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+    ) -> Result<Vec<RankedOutcome>, CallFailure> {
+        let client = self.connected_zmq_client().await?;
+        let res = client
+            .rl_control_call_with_ranks_hook(method, body, timeout, |rank| {
+                on_rank_ok(rank.and_then(|r| usize::try_from(r).ok()));
+            })
+            .await
+            .map_err(map_control_status)?;
+        Ok(res
+            .into_iter()
+            .map(|(rank, out)| {
+                (
+                    rank.and_then(|r| usize::try_from(r).ok()),
+                    out.map(|(success, message)| RankReply { success, message })
+                        .map_err(map_control_status),
+                )
+            })
+            .collect())
     }
 }
 
@@ -228,12 +268,31 @@ impl RlWorkerView for RegistryRlView {
         let worker = self.registry.get(&WorkerId::from_string(id.to_string()))?;
         self.info(&worker)
     }
+
+    fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+        self.registry
+            .global_generation()
+            .routing()
+            .dp_rank_urls(base_url)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+        self.registry
+            .global_generation()
+            .routing()
+            .dp_rank_url(base_url, rank)
+            .map(str::to_owned)
+    }
 }
 
 /// The RL state over the workers of `registry`, or `None` when `config.rl.enabled` is false.
 pub fn build_rl_state(
     registry: &Arc<WorkerRegistry>,
     client_cache: &Arc<WorkerHttpClientCache>,
+    policy_registry: &Arc<PolicyRegistry>,
     config: &RouterConfig,
 ) -> Option<Arc<RlState>> {
     if !config.rl.enabled {
@@ -243,7 +302,42 @@ pub fn build_rl_state(
         Arc::clone(registry),
         Arc::clone(client_cache),
     ));
-    Some(Arc::new(RlState::new(view, config.rl.clone())))
+    let state = RlState::new(view, config.rl.clone())
+        .with_cache_clear(Arc::new(PolicyCacheClear(Arc::clone(policy_registry))));
+    Some(Arc::new(state))
+}
+
+struct PolicyCacheClear(Arc<PolicyRegistry>);
+
+async fn finish_cache_clear(
+    worker_count: usize,
+    handle: tokio::task::JoinHandle<()>,
+) -> Result<(), String> {
+    handle.await.map_err(|error| {
+        error!(%error, worker_count, "Failed to clear policy caches after RL cache flush");
+        error.to_string()
+    })
+}
+
+#[async_trait]
+impl RlCacheClear for PolicyCacheClear {
+    async fn clear_cache_for_workers(&self, urls: Vec<String>) -> Result<(), String> {
+        let policies = Arc::clone(&self.0);
+        finish_cache_clear(
+            urls.len(),
+            tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&urls)),
+        )
+        .await
+    }
+
+    fn needs_clear(&self) -> bool {
+        self.0.has_cache_aware_policy()
+    }
+
+    fn may_activate_clear(&self, worker: &RlWorkerInfo) -> bool {
+        self.0
+            .may_activate_cache_aware_for(worker.worker_type, &worker.model_id)
+    }
 }
 
 #[cfg(test)]

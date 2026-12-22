@@ -20,6 +20,9 @@ pub enum CallFailure {
     Unsupported(String),
 }
 
+/// One rank's DP index (when known) paired with its individual control-call outcome.
+pub type RankedOutcome = (Option<usize>, Result<RankReply, CallFailure>);
+
 /// A worker whose engine connection carries the RL routes as control calls.
 #[async_trait]
 pub trait RlControlCalls: Send + Sync + fmt::Debug {
@@ -32,6 +35,24 @@ pub trait RlControlCalls: Send + Sync + fmt::Debug {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure>;
+
+    /// [`Self::call`] preserving each reply's DP rank and individual outcome when available,
+    /// calling `on_rank_ok` with each rank's DP index as soon as that rank confirms `success: true`.
+    async fn call_ranked(
+        &self,
+        method: &str,
+        body: Option<Value>,
+        timeout: Duration,
+        on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+    ) -> Result<Vec<RankedOutcome>, CallFailure> {
+        let replies = self.call(method, body, timeout).await?;
+        for r in &replies {
+            if r.success {
+                on_rank_ok(None);
+            }
+        }
+        Ok(replies.into_iter().map(|r| (None, Ok(r))).collect())
+    }
 }
 
 /// 200 with `success: true` when every rank succeeded, else 400 (the route's status for `success:

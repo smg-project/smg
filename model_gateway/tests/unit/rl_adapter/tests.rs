@@ -1,6 +1,10 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
-use openai_protocol::worker::ConnectionMode;
+use futures::channel::oneshot;
+use openai_protocol::worker::{ConnectionMode, WorkerStatus, WorkerType};
 
 use super::*;
 use crate::{
@@ -942,4 +946,1573 @@ fn grpc_control_client_recovers_from_startup_error_after_tls_reload() {
             .is_ok(),
         "gRPC control client should recover after reload_tls"
     );
+}
+
+async fn spawn_rl_control_stub(
+    status: http::StatusCode,
+    body: serde_json::Value,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{routing::any, Json, Router};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/{*path}",
+        any(move || {
+            let body = body.clone();
+            async move { (status, Json(body)) }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn rl_cache_aware_policy_config() -> crate::config::PolicyConfig {
+    use crate::config::{CacheIndexKind, PolicyConfig};
+
+    PolicyConfig::CacheAware {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        eviction_interval_secs: 0,
+        max_tree_size: 10_000,
+        block_size: 16,
+        balance_token_usage_threshold: 1.0,
+        overload_token_usage_threshold: 1.0,
+        overlap_decay: 0.0,
+        selection_temperature: 0.0,
+        cache_index: CacheIndexKind::Tree,
+        cache_ttl_secs: 300,
+        cache_boundaries: Vec::new(),
+        selection_policy: None,
+        selection_accounting_ttl_ms: 0,
+        balance_prefix_margin_tokens: 0,
+        balance_uncached_credit: false,
+    }
+}
+
+fn rl_enabled_context(policy_registry: Arc<PolicyRegistry>) -> Arc<crate::app_context::AppContext> {
+    use std::sync::OnceLock;
+
+    use llm_tokenizer::registry::TokenizerRegistry;
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_rl::RlConfig;
+
+    let router_config = RouterConfig {
+        rl: RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        },
+        ..RouterConfig::default()
+    };
+    Arc::new(
+        crate::app_context::AppContext::builder()
+            .client(http_client())
+            .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
+            .worker_registry(Arc::new(WorkerRegistry::new()))
+            .policy_registry(policy_registry)
+            .router_config(router_config)
+            .response_storage(Arc::new(MemoryResponseStorage::new()))
+            .conversation_storage(Arc::new(MemoryConversationStorage::new()))
+            .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
+            .worker_monitor(None)
+            .worker_job_queue(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
+            .mcp_orchestrator(Arc::new(OnceLock::new()))
+            .build()
+            .expect("app context"),
+    )
+}
+
+fn rl_sglang_worker(url: &str, dp: Option<(usize, usize)>) -> Arc<dyn Worker> {
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerType},
+    };
+
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new("llama"))
+        .worker_type(WorkerType::Regular)
+        .runtime_type(RuntimeType::Sglang)
+        .connection_mode(ConnectionMode::Http)
+        .http_client(Arc::new(http_client()))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    if let Some((rank, size)) = dp {
+        builder = builder.dp_config(rank, size);
+    }
+    Arc::new(builder.build())
+}
+
+fn warm_worker_cache(
+    policy: &Arc<dyn crate::policies::LoadBalancingPolicy>,
+    worker: &Arc<dyn Worker>,
+    tokens: &[u32],
+    text: &str,
+) {
+    use crate::policies::SelectWorkerInfo;
+
+    let only = [Arc::clone(worker)];
+    policy.select_worker(
+        &only,
+        &SelectWorkerInfo {
+            tokens: Some(tokens),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &only,
+        &SelectWorkerInfo {
+            request_text: Some(text),
+            ..Default::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn rl_fanout_flush_cache_clears_succeeded_workers_and_keeps_failed_workers() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::{
+        config::CacheIndexKind,
+        policies::{
+            CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
+            SelectWorkerInfo,
+        },
+    };
+
+    let (ok_url, ok_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let (fail_url, fail_srv) =
+        spawn_rl_control_stub(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "boom"})).await;
+    let (soft_fail_url, soft_fail_srv) = spawn_rl_control_stub(
+        StatusCode::OK,
+        json!({"success": false, "message": "running requests"}),
+    )
+    .await;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let decode_hash_policy: Arc<dyn LoadBalancingPolicy> =
+        Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            cache_index: CacheIndexKind::Hash,
+            cache_boundaries: vec![16],
+            balance_abs_threshold: 32,
+            ..Default::default()
+        }));
+    policy_registry.set_decode_policy(Arc::clone(&decode_hash_policy));
+
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let ok_worker = rl_sglang_worker(&ok_url, None);
+    let fail_worker = rl_sglang_worker(&fail_url, None);
+    let soft_fail_worker = rl_sglang_worker(&soft_fail_url, None);
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    for w in [&ok_worker, &fail_worker, &soft_fail_worker] {
+        context.worker_registry.register(Arc::clone(w)).unwrap();
+    }
+
+    let tree_policy = policy_registry.get_default_policy();
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let tokens_fail: Vec<u32> = (1000..1032).collect();
+    let tokens_soft: Vec<u32> = (2000..2032).collect();
+    let text_ok = "alpha system prompt for flushed rl worker";
+    let text_fail = "omega system prompt for failed rl worker";
+    let text_soft = "sigma system prompt for soft-failed rl worker";
+
+    for policy in [&tree_policy, &decode_hash_policy] {
+        warm_worker_cache(policy, &ok_worker, &tokens_ok, text_ok);
+        warm_worker_cache(policy, &fail_worker, &tokens_fail, text_fail);
+        warm_worker_cache(policy, &soft_fail_worker, &tokens_soft, text_soft);
+    }
+    for w in [&ok_worker, &fail_worker, &soft_fail_worker] {
+        w.increment_load();
+        w.increment_load();
+    }
+
+    let ok_and_idle = [Arc::clone(&ok_worker), Arc::clone(&idle_peer)];
+    let fail_and_idle = [Arc::clone(&fail_worker), Arc::clone(&idle_peer)];
+    let soft_and_idle = [Arc::clone(&soft_fail_worker), Arc::clone(&idle_peer)];
+
+    assert_eq!(
+        tree_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "pre-flush tree affinity must pick loaded ok_worker"
+    );
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "pre-flush hash placement must pick loaded ok_worker"
+    );
+
+    let rl_state = Arc::clone(context.rl.as_ref().expect("rl state"));
+    let resp = router::<()>(rl_state)
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    ok_srv.abort();
+    fail_srv.abort();
+    soft_fail_srv.abort();
+    assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+
+    assert_eq!(
+        tree_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "flushed ok_worker must lose token tree affinity"
+    );
+    assert_eq!(
+        tree_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                request_text: Some(text_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "flushed ok_worker must lose text tree affinity"
+    );
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "flushed ok_worker must lose hash placement"
+    );
+
+    assert_eq!(
+        tree_policy.select_worker(
+            &fail_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "500 fail_worker must retain token tree affinity"
+    );
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &fail_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "500 fail_worker must retain hash placement"
+    );
+    assert_eq!(
+        tree_policy.select_worker(
+            &soft_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_soft),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "200 success:false worker must retain token tree affinity"
+    );
+}
+
+#[tokio::test]
+async fn rl_single_worker_flush_cache_clears_only_target_worker() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (w1_url, w1_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let (w2_url, w2_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let w1 = rl_sglang_worker(&w1_url, None);
+    let w2 = rl_sglang_worker(&w2_url, None);
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let w1_id = context
+        .worker_registry
+        .register(Arc::clone(&w1))
+        .unwrap()
+        .as_str()
+        .to_string();
+    let w2_id = context
+        .worker_registry
+        .register(Arc::clone(&w2))
+        .unwrap()
+        .as_str()
+        .to_string();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_1: Vec<u32> = (0..32).collect();
+    let tokens_2: Vec<u32> = (1000..1032).collect();
+    warm_worker_cache(&policy, &w1, &tokens_1, "prompt one");
+    warm_worker_cache(&policy, &w2, &tokens_2, "prompt two");
+    w1.increment_load();
+    w1.increment_load();
+    w2.increment_load();
+    w2.increment_load();
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/workers/{w1_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let w1_and_idle = [Arc::clone(&w1), Arc::clone(&idle_peer)];
+    let w2_and_idle = [Arc::clone(&w2), Arc::clone(&idle_peer)];
+    assert_eq!(
+        policy.select_worker(
+            &w1_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_1),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "single-worker POST flush_cache must clear w1"
+    );
+    assert_eq!(
+        policy.select_worker(
+            &w2_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_2),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "unrelated worker w2 must retain cache after w1 flush"
+    );
+
+    let resp = app
+        .oneshot(
+            Request::get(format!("/workers/{w2_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    w1_srv.abort();
+    w2_srv.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert_eq!(
+        policy.select_worker(
+            &w2_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_2),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "single-worker GET flush_cache must clear w2"
+    );
+}
+
+#[tokio::test]
+async fn rl_update_weights_clears_cache_only_when_flush_cache_is_enabled() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (url, srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let worker = rl_sglang_worker(&url, None);
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let id = context
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap()
+        .as_str()
+        .to_string();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens: Vec<u32> = (0..32).collect();
+    warm_worker_cache(&policy, &worker, &tokens, "refit prompt");
+    worker.increment_load();
+    worker.increment_load();
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let pair = [Arc::clone(&worker), Arc::clone(&idle_peer)];
+
+    for (uri, body, label) in [
+        (
+            "/engine/update_weights_from_disk?selector=engine%3Dsglang".to_string(),
+            r#"{"model_path":"/ckpt","flush_cache":false}"#,
+            "disk flush_cache=false",
+        ),
+        (
+            "/engine/update_weights_from_distributed?selector=engine%3Dsglang".to_string(),
+            r#"{"names":["w"],"flush_cache":false}"#,
+            "distributed flush_cache=false",
+        ),
+        (
+            "/engine/pause_generation?selector=engine%3Dsglang".to_string(),
+            r#"{"flush_cache":true}"#,
+            "unrelated route with flush_cache=true",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{label}");
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(&tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(0),
+            "{label} must not clear cache"
+        );
+    }
+
+    for (idx, (uri, body, label)) in [
+        (
+            "/engine/update_weights_from_disk?selector=engine%3Dsglang".to_string(),
+            r#"{"model_path":"/ckpt","flush_cache":true}"#,
+            "disk flush_cache=true",
+        ),
+        (
+            "/engine/update_weights_from_distributed?selector=engine%3Dsglang".to_string(),
+            r#"{"names":["w"],"flush_cache":true}"#,
+            "distributed flush_cache=true",
+        ),
+        (
+            format!("/workers/{id}/engine/update_weights_from_disk"),
+            r#"{"model_path":"/ckpt","weight_version":"42"}"#,
+            "disk default flush_cache omitted",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = 100 + (idx as u32) * 100;
+        let fresh_tokens: Vec<u32> = (start..start + 32).collect();
+        warm_worker_cache(&policy, &worker, &fresh_tokens, &format!("refit {idx}"));
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(&fresh_tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(0),
+            "{label} pre-flush must stick to loaded worker"
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{label}");
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(&fresh_tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(1),
+            "{label} must clear cache"
+        );
+    }
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rl_flush_cache_clears_all_dp_ranks_sharing_base_url() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (dp_url, dp_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let (other_url, other_srv) =
+        spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+    let rank0 = rl_sglang_worker(&dp_url, Some((0, 2)));
+    let rank1 = rl_sglang_worker(&dp_url, Some((1, 2)));
+    let other = rl_sglang_worker(&other_url, Some((0, 2)));
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let rank0_id = context
+        .worker_registry
+        .register(Arc::clone(&rank0))
+        .unwrap()
+        .as_str()
+        .to_string();
+    context
+        .worker_registry
+        .register(Arc::clone(&rank1))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&other))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_r0: Vec<u32> = (0..32).collect();
+    let tokens_r1: Vec<u32> = (1000..1032).collect();
+    let tokens_other: Vec<u32> = (2000..2032).collect();
+    warm_worker_cache(&policy, &rank0, &tokens_r0, "dp rank 0 prompt");
+    warm_worker_cache(&policy, &rank1, &tokens_r1, "dp rank 1 prompt");
+    warm_worker_cache(&policy, &other, &tokens_other, "other dp engine prompt");
+    for w in [&rank0, &rank1, &other] {
+        w.increment_load();
+        w.increment_load();
+    }
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let resp = app
+        .oneshot(
+            Request::post(format!("/workers/{rank0_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    dp_srv.abort();
+    other_srv.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (label, target, tokens) in [("rank0", &rank0, &tokens_r0), ("rank1", &rank1, &tokens_r1)] {
+        let pair = [Arc::clone(target), Arc::clone(&idle_peer)];
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(1),
+            "{label} must be cleared when its DP engine flushes"
+        );
+    }
+    let other_pair = [Arc::clone(&other), Arc::clone(&idle_peer)];
+    assert_eq!(
+        policy.select_worker(
+            &other_pair,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_other),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "other DP engine must retain cache"
+    );
+}
+
+#[tokio::test]
+async fn rl_flush_cache_clears_http_encode_dp_ranks_without_touching_non_dp_same_url() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerType},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (dp_url, dp_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+
+    let encode_dp = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(&dp_url)
+                .model(ModelCard::new("llama"))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .http_client(Arc::new(http_client()))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(rank, 2)
+                .build(),
+        )
+    };
+    let rank0 = encode_dp(0);
+    let rank1 = encode_dp(1);
+    let non_dp = rl_sglang_worker(&dp_url, None);
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let rank0_id = context
+        .worker_registry
+        .register(Arc::clone(&rank0))
+        .unwrap()
+        .as_str()
+        .to_string();
+    context
+        .worker_registry
+        .register(Arc::clone(&rank1))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&non_dp))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_r0: Vec<u32> = (0..32).collect();
+    let tokens_r1: Vec<u32> = (1000..1032).collect();
+    let tokens_plain: Vec<u32> = (2000..2032).collect();
+    warm_worker_cache(&policy, &rank0, &tokens_r0, "encode dp rank 0");
+    warm_worker_cache(&policy, &rank1, &tokens_r1, "encode dp rank 1");
+    warm_worker_cache(&policy, &non_dp, &tokens_plain, "non-dp same url");
+    for w in [&rank0, &rank1, &non_dp] {
+        w.increment_load();
+        w.increment_load();
+    }
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let resp = app
+        .oneshot(
+            Request::post(format!("/workers/{rank0_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    dp_srv.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (label, target, tokens) in [("rank0", &rank0, &tokens_r0), ("rank1", &rank1, &tokens_r1)] {
+        let pair = [Arc::clone(target), Arc::clone(&idle_peer)];
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(1),
+            "{label} must be cleared even when RoutingPool::of returns None"
+        );
+    }
+    let plain_pair = [Arc::clone(&non_dp), Arc::clone(&idle_peer)];
+    assert_eq!(
+        policy.select_worker(
+            &plain_pair,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_plain),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "non-DP worker sharing base_url must retain cache"
+    );
+}
+
+#[tokio::test]
+async fn policy_cache_clear_reports_spawn_blocking_panic_as_error() {
+    let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
+    let err = finish_cache_clear(1, panicked)
+        .await
+        .expect_err("panicking cleanup must return Err");
+    assert!(
+        err.contains("simulated cleanup panic"),
+        "expected panic detail in cleanup error, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn rl_flush_cache_clears_trailing_slash_http_dp_siblings() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use smg_rl::router;
+    use tower::ServiceExt;
+
+    use crate::policies::{PolicyRegistry, SelectWorkerInfo};
+
+    let (dp_url, dp_srv) = spawn_rl_control_stub(StatusCode::OK, json!({"success": true})).await;
+    let trailing_url = format!("{dp_url}/");
+    let policy_registry = Arc::new(PolicyRegistry::new(rl_cache_aware_policy_config()));
+    let context = rl_enabled_context(Arc::clone(&policy_registry));
+
+    let rank0 = rl_sglang_worker(&trailing_url, Some((0, 2)));
+    let rank1 = rl_sglang_worker(&trailing_url, Some((1, 2)));
+    let idle_peer = rl_sglang_worker("http://idle-peer.invalid:8000", None);
+    let rank0_id = context
+        .worker_registry
+        .register(Arc::clone(&rank0))
+        .unwrap()
+        .as_str()
+        .to_string();
+    context
+        .worker_registry
+        .register(Arc::clone(&rank1))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_r0: Vec<u32> = (0..32).collect();
+    let tokens_r1: Vec<u32> = (1000..1032).collect();
+    warm_worker_cache(&policy, &rank0, &tokens_r0, "trailing slash rank 0");
+    warm_worker_cache(&policy, &rank1, &tokens_r1, "trailing slash rank 1");
+    rank0.increment_load();
+    rank0.increment_load();
+    rank1.increment_load();
+    rank1.increment_load();
+
+    let app = router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+    let resp = app
+        .oneshot(
+            Request::post(format!("/workers/{rank0_id}/engine/flush_cache"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    dp_srv.abort();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (label, target, tokens) in [("rank0", &rank0, &tokens_r0), ("rank1", &rank1, &tokens_r1)] {
+        let pair = [Arc::clone(target), Arc::clone(&idle_peer)];
+        assert_eq!(
+            policy.select_worker(
+                &pair,
+                &SelectWorkerInfo {
+                    tokens: Some(tokens),
+                    ..Default::default()
+                },
+            ),
+            Some(1),
+            "{label} with trailing-slash URL must be cleared"
+        );
+    }
+}
+
+#[test]
+fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerType},
+    };
+    use smg_worker::test_support::counting_identity_reads;
+
+    let wrap = |inner: Arc<dyn Worker>| {
+        let u = Arc::new(AtomicUsize::new(0));
+        let m = Arc::new(AtomicUsize::new(0));
+        let w = counting_identity_reads(inner, Arc::clone(&u), Arc::clone(&m));
+        (w, u, m)
+    };
+    let encode_dp = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("http://dp-enc:30000/")
+                .model(ModelCard::new("llama"))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .http_client(Arc::new(http_client()))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(rank, 2)
+                .build(),
+        )
+    };
+    let (enc0, enc0_u, enc0_m) = wrap(encode_dp(0));
+    let (enc1, enc1_u, enc1_m) = wrap(encode_dp(1));
+    let (unrelated, unrel_u, unrel_m) =
+        wrap(rl_sglang_worker("http://other-dp:30000", Some((0, 2))));
+    let view = view_over(vec![
+        enc0,
+        enc1,
+        rl_sglang_worker("http://dp-enc:30000/", None),
+        unrelated,
+        grpc_worker("grpc://unrelated:50051"),
+    ]);
+    for c in [&enc0_u, &enc0_m, &enc1_u, &enc1_m, &unrel_u, &unrel_m] {
+        c.store(0, Ordering::SeqCst);
+    }
+
+    assert_eq!(
+        view.dp_rank_url("http://dp-enc:30000", 0),
+        Some("http://dp-enc:30000/@0".to_string())
+    );
+    let mut urls = view.dp_rank_urls("http://dp-enc:30000");
+    urls.sort();
+    assert_eq!(
+        urls,
+        vec![
+            "http://dp-enc:30000/@0".to_string(),
+            "http://dp-enc:30000/@1".to_string(),
+        ]
+    );
+    for (name, c) in [
+        ("enc0 url", &enc0_u),
+        ("enc0 metadata", &enc0_m),
+        ("enc1 url", &enc1_u),
+        ("enc1 metadata", &enc1_m),
+        ("unrelated url", &unrel_u),
+        ("unrelated metadata", &unrel_m),
+    ] {
+        assert_eq!(
+            c.load(Ordering::SeqCst),
+            0,
+            "cold dp_rank lookup must not read {name}"
+        );
+    }
+    assert!(
+        view.control_clients
+            .lock()
+            .expect("control_clients")
+            .is_empty(),
+        "dp_rank_urls must read RoutingSnapshot directly without building control clients"
+    );
+}
+
+#[test]
+fn policy_cache_clear_needs_clear_matches_live_cache_aware_policies() {
+    use openai_protocol::UNKNOWN_MODEL_ID;
+
+    use crate::{
+        config::{PolicyConfig, RoutingKeyOverrideConfig},
+        policies::Side,
+    };
+
+    let worker_of = |worker_type: WorkerType, model_id: &str| RlWorkerInfo {
+        id: "w0".to_string(),
+        url: "ipc:///tmp/smg-zmq/w@0".to_string(),
+        base_url: "ipc:///tmp/smg-zmq/w".to_string(),
+        api_key: None,
+        model_id: model_id.to_string(),
+        runtime: RuntimeType::TokenSpeed,
+        worker_type,
+        connection_mode: ConnectionMode::Zmq,
+        status: WorkerStatus::Ready,
+        is_dp_aware: true,
+        dp_size: Some(2),
+        labels: HashMap::new(),
+        control_url: None,
+        control_dial_url: None,
+        control_client: Ok(Arc::new(http_client())),
+        control_calls: None,
+    };
+    let regular_llama = worker_of(WorkerType::Regular, "llama");
+    let regular_other = worker_of(WorkerType::Regular, "other");
+    let regular_unknown = worker_of(WorkerType::Regular, UNKNOWN_MODEL_ID);
+    let prefill_llama = worker_of(WorkerType::Prefill, "llama");
+    let decode_llama = worker_of(WorkerType::Decode, "llama");
+    let encode_llama = worker_of(WorkerType::Encode, "llama");
+
+    let rr_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let rr = PolicyCacheClear(Arc::clone(&rr_registry));
+    assert!(!rr.needs_clear());
+    assert!(
+        rr.may_activate_clear(&regular_llama),
+        "pending worker-policy installation must keep ranked dispatch"
+    );
+    rr_registry.on_worker_added("llama", None);
+    assert!(!rr.needs_clear());
+    assert!(
+        !rr.may_activate_clear(&regular_llama),
+        "installed non-cache-aware model policy keeps fail-fast unranked dispatch"
+    );
+    assert!(rr.may_activate_clear(&regular_other));
+    assert!(rr.may_activate_clear(&regular_unknown));
+    assert!(rr.may_activate_clear(&prefill_llama));
+    assert!(rr.may_activate_clear(&decode_llama));
+    assert!(rr.may_activate_clear(&encode_llama));
+    rr_registry.set_side_policy(Side::Prefill, &PolicyConfig::RoundRobin);
+    rr_registry.set_side_policy(Side::Decode, &PolicyConfig::RoundRobin);
+    rr_registry.set_side_policy(Side::Encode, &PolicyConfig::RoundRobin);
+    assert!(!rr.may_activate_clear(&prefill_llama));
+    assert!(!rr.may_activate_clear(&decode_llama));
+    assert!(!rr.may_activate_clear(&encode_llama));
+
+    let ca = PolicyCacheClear(Arc::new(
+        PolicyRegistry::new(rl_cache_aware_policy_config()),
+    ));
+    assert!(ca.needs_clear());
+    assert!(ca.may_activate_clear(&regular_llama));
+
+    let gc_registry = Arc::new(PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    ));
+    let gc = PolicyCacheClear(Arc::clone(&gc_registry));
+    assert!(!gc.needs_clear());
+    assert!(gc.may_activate_clear(&regular_llama));
+    gc_registry.on_worker_added("llama", None);
+    assert!(gc.may_activate_clear(&regular_llama));
+}
+
+struct StaticDpView(Vec<RlWorkerInfo>);
+
+impl RlWorkerView for StaticDpView {
+    fn list(&self) -> Vec<RlWorkerInfo> {
+        self.0.clone()
+    }
+    fn get(&self, id: &str) -> Option<RlWorkerInfo> {
+        self.0.iter().find(|w| w.id == id).cloned()
+    }
+    fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|w| w.is_dp_aware && w.base_url == base_url)
+            .map(|w| w.url.clone())
+            .collect()
+    }
+    fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+        let expected = format!("{base_url}@{rank}");
+        self.0
+            .iter()
+            .find(|w| w.is_dp_aware && w.url == expected)
+            .map(|w| w.url.clone())
+    }
+}
+
+type GatedReleaseRx = oneshot::Receiver<Vec<RankedOutcome>>;
+
+struct GatedZmq {
+    started: Mutex<Option<oneshot::Sender<()>>>,
+    release: Mutex<Option<GatedReleaseRx>>,
+    unranked: AtomicUsize,
+    ranked: AtomicUsize,
+}
+
+impl GatedZmq {
+    fn new(started: oneshot::Sender<()>, release: GatedReleaseRx) -> Arc<Self> {
+        Arc::new(Self {
+            started: Mutex::new(Some(started)),
+            release: Mutex::new(Some(release)),
+            unranked: AtomicUsize::new(0),
+            ranked: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl fmt::Debug for GatedZmq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GatedZmq")
+    }
+}
+
+#[async_trait::async_trait]
+impl RlControlCalls for GatedZmq {
+    async fn call(
+        &self,
+        _method: &str,
+        _body: Option<serde_json::Value>,
+        _timeout: Duration,
+    ) -> Result<Vec<RankReply>, CallFailure> {
+        self.unranked.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let rx = self.release.lock().unwrap().take().expect("release");
+        rx.await
+            .expect("outcomes")
+            .into_iter()
+            .map(|(_, res)| res)
+            .collect()
+    }
+
+    async fn call_ranked(
+        &self,
+        _method: &str,
+        _body: Option<serde_json::Value>,
+        _timeout: Duration,
+        on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+    ) -> Result<Vec<RankedOutcome>, CallFailure> {
+        self.ranked.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let rx = self.release.lock().unwrap().take().expect("release");
+        let outcomes = rx.await.expect("outcomes");
+        for (rank, res) in &outcomes {
+            if matches!(res, Ok(reply) if reply.success) {
+                on_rank_ok(*rank);
+            }
+        }
+        Ok(outcomes)
+    }
+}
+
+fn gated_dp_worker(
+    id: &str,
+    base_url: &str,
+    rank: usize,
+    worker_type: WorkerType,
+    model_id: &str,
+    calls: Arc<dyn RlControlCalls>,
+) -> RlWorkerInfo {
+    RlWorkerInfo {
+        id: id.to_string(),
+        url: format!("{base_url}@{rank}"),
+        base_url: base_url.to_string(),
+        api_key: None,
+        model_id: model_id.to_string(),
+        runtime: RuntimeType::TokenSpeed,
+        worker_type,
+        connection_mode: ConnectionMode::Zmq,
+        status: WorkerStatus::Ready,
+        is_dp_aware: true,
+        dp_size: Some(2),
+        labels: HashMap::new(),
+        control_url: None,
+        control_dial_url: None,
+        control_client: Ok(Arc::new(http_client())),
+        control_calls: Some(calls),
+    }
+}
+
+#[tokio::test]
+async fn policy_cache_clear_clears_grand_central_prefixes_after_mid_flight_reload() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::InProcess,
+    };
+    use smg_rl::{router, RlConfig};
+    use tower::ServiceExt;
+
+    use crate::config::{PolicyConfig, RoutingKeyOverrideConfig};
+
+    let base_url = "ipc:///tmp/smg-zmq/gc-dp";
+    for (label, outcomes, expected_status, expected_remaining) in [
+        (
+            "full success",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (
+                    Some(1),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+            ],
+            StatusCode::OK,
+            vec!["ipc:///tmp/smg-zmq/other@0".to_string()],
+        ),
+        (
+            "partial ack",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (Some(1), Err(CallFailure::Timeout)),
+            ],
+            StatusCode::GATEWAY_TIMEOUT,
+            vec![
+                "ipc:///tmp/smg-zmq/gc-dp@1".to_string(),
+                "ipc:///tmp/smg-zmq/other@0".to_string(),
+            ],
+        ),
+    ] {
+        let policies = Arc::new(PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        ));
+        let mut rr_doc = PolicySpec::preset("round_robin").expect("round_robin preset");
+        rr_doc.generation = 1;
+        let rr_spec = AppliedSpec::validate(&rr_doc).expect("valid round_robin spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(rr_spec)));
+        policies.set_engine(engine);
+        assert!(!policies.has_cache_aware_policy());
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated = GatedZmq::new(started_tx, release_rx);
+        let calls: Arc<dyn RlControlCalls> = Arc::clone(&gated) as Arc<dyn RlControlCalls>;
+        let workers_view = Arc::new(StaticDpView(vec![
+            gated_dp_worker(
+                "dp0",
+                base_url,
+                0,
+                WorkerType::Regular,
+                "llama",
+                Arc::clone(&calls),
+            ),
+            gated_dp_worker("dp1", base_url, 1, WorkerType::Regular, "llama", calls),
+        ]));
+        let cfg = RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        };
+        let state = Arc::new(
+            RlState::new(workers_view, cfg)
+                .with_cache_clear(Arc::new(PolicyCacheClear(Arc::clone(&policies)))),
+        );
+        let app = router::<()>(state);
+        let workers = WorkerRegistry::new();
+
+        let (resp, trees) = tokio::join!(
+            app.oneshot(
+                Request::post("/workers/dp0/engine/update_weights_from_disk")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model_path":"/ckpt"}"#))
+                    .unwrap(),
+            ),
+            async {
+                started_rx.await.expect("zmq refit dispatched");
+                let mut ca_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+                ca_doc.generation = 2;
+                let ca_spec = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
+                policies
+                    .put_pushed(engine, &workers, ca_doc, ca_spec)
+                    .expect("reload to cache_aware");
+                assert!(policies.has_cache_aware_policy());
+                let trees = policies.lent_trees().expect("lent trees created on reload");
+                let tree = trees.token_tree("llama");
+                let tokens: Vec<u32> = (0..64).collect();
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/gc-dp@0");
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/gc-dp@1");
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/other@0");
+                release_tx.send(outcomes).unwrap();
+                trees
+            }
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), expected_status, "{label}");
+        let mut remaining: Vec<String> = trees
+            .token_tree("llama")
+            .get_tenant_token_counts()
+            .into_keys()
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining, expected_remaining,
+            "{label}: mid-flight Grand Central reload must clear acknowledged ranks"
+        );
+    }
+}
+
+#[tokio::test]
+async fn policy_cache_clear_clears_classic_cache_aware_after_mid_flight_worker_policy_install() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_rl::{router, RlConfig};
+    use tower::ServiceExt;
+
+    use crate::{config::PolicyConfig, policies::as_cache_aware};
+
+    let base_url = "ipc:///tmp/smg-zmq/classic-dp";
+    for (label, outcomes, expected_status, expected_remaining) in [
+        (
+            "full success",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (
+                    Some(1),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+            ],
+            StatusCode::OK,
+            vec!["ipc:///tmp/smg-zmq/other@0".to_string()],
+        ),
+        (
+            "partial ack",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (Some(1), Err(CallFailure::Timeout)),
+            ],
+            StatusCode::GATEWAY_TIMEOUT,
+            vec![
+                "ipc:///tmp/smg-zmq/classic-dp@1".to_string(),
+                "ipc:///tmp/smg-zmq/other@0".to_string(),
+            ],
+        ),
+    ] {
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        assert!(!policies.has_cache_aware_policy());
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated = GatedZmq::new(started_tx, release_rx);
+        let calls: Arc<dyn RlControlCalls> = Arc::clone(&gated) as Arc<dyn RlControlCalls>;
+        let workers_view = Arc::new(StaticDpView(vec![
+            gated_dp_worker(
+                "dp0",
+                base_url,
+                0,
+                WorkerType::Regular,
+                "llama",
+                Arc::clone(&calls),
+            ),
+            gated_dp_worker("dp1", base_url, 1, WorkerType::Regular, "llama", calls),
+        ]));
+        let cfg = RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        };
+        let state = Arc::new(
+            RlState::new(workers_view, cfg)
+                .with_cache_clear(Arc::new(PolicyCacheClear(Arc::clone(&policies)))),
+        );
+        let app = router::<()>(state);
+
+        let make_worker = |url: &str, dp: Option<(usize, usize)>| -> Arc<dyn Worker> {
+            let mut builder = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("llama"))
+                .connection_mode(ConnectionMode::Zmq)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                });
+            if let Some((rank, size)) = dp {
+                builder = builder.dp_config(rank, size);
+            }
+            Arc::new(builder.build())
+        };
+
+        let (resp, policy) = tokio::join!(
+            app.oneshot(
+                Request::post("/workers/dp0/engine/update_weights_from_disk")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model_path":"/ckpt"}"#))
+                    .unwrap(),
+            ),
+            async {
+                started_rx.await.expect("zmq refit dispatched");
+                let policy = policies.on_worker_added("llama", Some("cache_aware"));
+                assert!(policies.has_cache_aware_policy());
+                let workers = vec![
+                    make_worker(base_url, Some((0, 2))),
+                    make_worker(base_url, Some((1, 2))),
+                    make_worker("ipc:///tmp/smg-zmq/other", Some((0, 1))),
+                ];
+                as_cache_aware(policy.as_ref())
+                    .expect("cache_aware policy installed")
+                    .init_workers(&workers);
+                release_tx.send(outcomes).unwrap();
+                policy
+            }
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), expected_status, "{label}");
+        assert_eq!(gated.ranked.load(Ordering::SeqCst), 1);
+        assert_eq!(gated.unranked.load(Ordering::SeqCst), 0);
+        let remaining = as_cache_aware(policy.as_ref())
+            .expect("cache_aware")
+            .tree_tenants_for_test("llama");
+        assert_eq!(
+            remaining, expected_remaining,
+            "{label}: mid-flight classic cache_aware hint install must clear acknowledged ranks"
+        );
+    }
+
+    // Once the worker's non-cache-aware model policy is installed, flushing calls stay on the
+    // fail-fast unranked path.
+    let rr_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    rr_policies.on_worker_added("llama", None);
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let gated = GatedZmq::new(started_tx, release_rx);
+    let calls: Arc<dyn RlControlCalls> = Arc::clone(&gated) as Arc<dyn RlControlCalls>;
+    let workers_view = Arc::new(StaticDpView(vec![
+        gated_dp_worker(
+            "dp0",
+            base_url,
+            0,
+            WorkerType::Regular,
+            "llama",
+            Arc::clone(&calls),
+        ),
+        gated_dp_worker("dp1", base_url, 1, WorkerType::Regular, "llama", calls),
+    ]));
+    let app = router::<()>(Arc::new(
+        RlState::new(
+            workers_view,
+            RlConfig {
+                enabled: true,
+                control_timeout_secs: 5,
+                fanout_concurrency: 4,
+            },
+        )
+        .with_cache_clear(Arc::new(PolicyCacheClear(rr_policies))),
+    ));
+    let (resp, ()) = tokio::join!(
+        app.oneshot(
+            Request::post("/workers/dp0/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        ),
+        async {
+            started_rx.await.expect("unranked flush dispatched");
+            release_tx
+                .send(vec![(
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                )])
+                .unwrap();
+        }
+    );
+    assert_eq!(resp.unwrap().status(), StatusCode::OK);
+    assert_eq!(gated.unranked.load(Ordering::SeqCst), 1);
+    assert_eq!(gated.ranked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn policy_cache_clear_clears_grand_central_prefixes_in_put_pushed_pre_refresh_window() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::InProcess,
+    };
+    use smg_rl::{router, RlConfig};
+    use tower::ServiceExt;
+
+    use crate::{
+        config::{PolicyConfig, RoutingKeyOverrideConfig},
+        policies::LentTrees,
+    };
+
+    let base_url = "ipc:///tmp/smg-zmq/gc-window-dp";
+    for (label, outcomes, expected_status, expected_remaining) in [
+        (
+            "full success",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (
+                    Some(1),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+            ],
+            StatusCode::OK,
+            vec!["ipc:///tmp/smg-zmq/other@0".to_string()],
+        ),
+        (
+            "partial ack",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (Some(1), Err(CallFailure::Timeout)),
+            ],
+            StatusCode::GATEWAY_TIMEOUT,
+            vec![
+                "ipc:///tmp/smg-zmq/gc-window-dp@1".to_string(),
+                "ipc:///tmp/smg-zmq/other@0".to_string(),
+            ],
+        ),
+    ] {
+        let policies = Arc::new(PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        ));
+        let mut rr_doc = PolicySpec::preset("round_robin").expect("round_robin preset");
+        rr_doc.generation = 1;
+        let rr_spec = AppliedSpec::validate(&rr_doc).expect("valid round_robin spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(rr_spec)));
+        policies.set_engine(engine);
+        assert!(!policies.has_cache_aware_policy());
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated = GatedZmq::new(started_tx, release_rx);
+        let calls: Arc<dyn RlControlCalls> = Arc::clone(&gated) as Arc<dyn RlControlCalls>;
+        let workers_view = Arc::new(StaticDpView(vec![
+            gated_dp_worker(
+                "dp0",
+                base_url,
+                0,
+                WorkerType::Regular,
+                "llama",
+                Arc::clone(&calls),
+            ),
+            gated_dp_worker("dp1", base_url, 1, WorkerType::Regular, "llama", calls),
+        ]));
+        let cfg = RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        };
+        let state = Arc::new(
+            RlState::new(workers_view, cfg)
+                .with_cache_clear(Arc::new(PolicyCacheClear(Arc::clone(&policies)))),
+        );
+        let app = router::<()>(state);
+        let workers = WorkerRegistry::new();
+
+        let (resp, trees) = tokio::join!(
+            app.oneshot(
+                Request::post("/workers/dp0/engine/update_weights_from_disk")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model_path":"/ckpt"}"#))
+                    .unwrap(),
+            ),
+            async {
+                started_rx.await.expect("zmq refit dispatched");
+                let mut ca_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+                ca_doc.generation = 2;
+                let ca_spec = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
+                // The put_pushed window after trees_under + engine.apply, before read_spec_again.
+                let cell = policies.lent_cell();
+                let _ = LentTrees::under(&cell, ca_doc, true, ca_spec.block_size(), &workers);
+                engine.apply(ca_spec).expect("apply cache_aware spec");
+                let trees = policies.lent_trees().expect("lent trees installed");
+                let tree = trees.token_tree("llama");
+                let tokens: Vec<u32> = (0..64).collect();
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/gc-window-dp@0");
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/gc-window-dp@1");
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/other@0");
+                release_tx.send(outcomes).unwrap();
+                trees
+            }
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), expected_status, "{label}");
+        let mut remaining: Vec<String> = trees
+            .token_tree("llama")
+            .get_tenant_token_counts()
+            .into_keys()
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining, expected_remaining,
+            "{label}: final ack before read_spec_again must still clear Grand Central trees"
+        );
+    }
 }

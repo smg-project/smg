@@ -112,17 +112,18 @@ impl RlCallOutcome {
     }
 }
 
-/// One fan-out target that did not succeed: a transport failure (no
-/// outcome) or an engine error status (also present in `results`).
+/// One fan-out target that did not succeed: a transport failure (no outcome),
+/// an engine error status, or a gateway cache cleanup failure (engine answer
+/// kept in `results` when received).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RlFailedCall {
     pub worker_id: String,
     pub url: String,
-    /// `upstream_error`, `upstream_unreachable`, `upstream_timeout`, or
-    /// `no_control_endpoint`.
+    /// `upstream_error`, `upstream_unreachable`, `upstream_timeout`,
+    /// `no_control_endpoint`, or `cache_cleanup_failed`.
     pub error: String,
     pub message: String,
-    /// The engine's HTTP status, for `upstream_error`.
+    /// The engine's HTTP status, when the engine answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     /// The worker's connection mode, for `no_control_endpoint`.

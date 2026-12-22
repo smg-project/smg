@@ -62,6 +62,10 @@ pub trait RlWorkerView: Send + Sync {
     fn list(&self) -> Vec<RlWorkerInfo>;
     /// One worker by registry UUID; `None` when it is not registered or cannot be described.
     fn get(&self, id: &str) -> Option<RlWorkerInfo>;
+    /// Exact registered URLs of DP-aware workers sharing `base_url`, excluding non-DP entries.
+    fn dp_rank_urls(&self, base_url: &str) -> Vec<String>;
+    /// Exact registered URL of one DP rank sharing `base_url`.
+    fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String>;
 }
 
 #[cfg(test)]
