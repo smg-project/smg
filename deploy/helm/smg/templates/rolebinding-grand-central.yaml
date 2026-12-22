@@ -1,4 +1,4 @@
-{{- if and (.Values.grandCentral).enabled (include "smg.grandCentralElection" .) }}
+{{- if and (.Values.grandCentral).enabled (include "smg.grandCentralAccount" .) }}
 {{- /* Follows role-grand-central.yaml: the controller's account alone. */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
