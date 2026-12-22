@@ -2103,37 +2103,8 @@ impl Held {
             if cur & (NOT_READY | RETIRED) != 0 {
                 continue;
             }
-            let entries = &load_limits.hold.entries;
-            let levels = entries.levels();
-            let enforced = load_limits.enforced_queue_pools() & (1 << member.pool) != 0;
-            let locked_closed = if enforced {
-                let qcur = cur & load_limits.queue_rules;
-                (0..levels).all(|l| {
-                    !has_room(qcur, l)
-                        && load_limits
-                            .readings(load)
-                            .enumerate()
-                            .any(|(at, (rule, stated))| {
-                                if rule.pool != member.pool || !rule.reads_sends() {
-                                    return false;
-                                }
-                                if cur & uncounted_bit(at) != 0 {
-                                    return true;
-                                }
-                                if cur & over_bit(at, l) == 0 {
-                                    return false;
-                                }
-                                let (_, cap) = stated.read();
-                                let marks = rule.marks(entries, l, cap);
-                                !load_limits.is_back(marks, (stated.reported(), 0.0), 0.0, 0.0)
-                            })
-                })
-            } else {
-                (0..levels).all(|l| !has_room(cur, l))
-            };
-            if locked_closed {
-                continue;
-            }
+            // Uncount every expired rule without skipping closed members: a paused in-flight
+            // clear CAS can reopen the hysteresis band, and eviction lookahead credits victims.
             let (mut bits, mut missing) = (0_u64, 0_u64);
             for (at, (rule, _)) in load_limits.limits().enumerate() {
                 if rule.pool != member.pool
@@ -2445,12 +2416,38 @@ impl Retry {
     }
 
     fn sync_left(&mut self, key: Key, held: &Held, left: &[Member]) {
-        if !self.keys.contains(&key) {
+        if left.is_empty() || !self.keys.contains(&key) {
             return;
         }
+        if held.of.is_empty() {
+            for m in left {
+                self.drop_link(m.load_limits.number(), key);
+            }
+            return;
+        }
+        if left.len() == 1 {
+            let num = left[0].load_limits.number();
+            if !held.of.iter().any(|s| {
+                #[cfg(test)]
+                tests::join_scope::count_retry_cleanup_probe();
+                s.load_limits.number() == num
+            }) {
+                self.drop_link(num, key);
+            }
+            return;
+        }
+        let surviving: FxHashSet<u64> = held
+            .of
+            .iter()
+            .map(|s| {
+                #[cfg(test)]
+                tests::join_scope::count_retry_cleanup_probe();
+                s.load_limits.number()
+            })
+            .collect();
         for m in left {
             let num = m.load_limits.number();
-            if !held.of.iter().any(|s| s.load_limits.number() == num) {
+            if !surviving.contains(&num) {
                 self.drop_link(num, key);
             }
         }
@@ -2801,9 +2798,9 @@ fn reconcile_keys(
         } else if let Some(Some(w)) = stands {
             def.push(Arc::clone(&w));
             mark_dirty(&mut kept.dirty, k, h.ranks);
+            kept.retry.remove(k, Some(h));
             let ds = (&mut kept.expiries, &mut kept.live_deadlines);
             def.push(rebind_held(h, &w, k, wake, &mut kept.by_url, ds));
-            kept.retry.remove(k, Some(h));
             sync_unobservable(&mut kept.unobservable, k, h);
             rebound = true;
         }
@@ -2894,7 +2891,14 @@ fn prune_pool(
             if !stays {
                 leaving.push(k);
             }
-            if named || (!stays && entry.of.iter().all(same)) {
+            if named {
+                continue;
+            }
+            // Outgoing registration is no longer named by any live list: invalidate its retry
+            // before fallible rebind reads so an unwind cannot revive it on a later publication.
+            mark_dirty(&mut kept.dirty, k, entry.ranks);
+            kept.retry.remove(k, Some(entry));
+            if !stays && entry.of.iter().all(same) {
                 continue;
             }
             let w = match newest_live(es, Some(&dead_ids)) {
@@ -2948,6 +2952,79 @@ fn prune_pool(
             kept.retry.remove(k, Some(e));
             sync_unobservable(&mut kept.unobservable, k, e);
             restate.push(k);
+        }
+    }
+    rebound
+}
+
+fn prune_other_required_pools(
+    kept: &mut Kept,
+    (known_idx, pool): (usize, usize),
+    restate_keys: &mut Vec<Key>,
+    wake: Option<&InFlightWake>,
+    def: &mut Vec<Arc<dyn Worker>>,
+) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut worklist = Vec::new();
+    let push =
+        |ki: usize, known: &[Known], seen: &mut FxHashSet<usize>, worklist: &mut Vec<usize>| {
+            if known[ki].load_limits.enforced_queue_pools().count_ones() > 1 && seen.insert(ki) {
+                worklist.push(ki);
+            }
+        };
+    push(known_idx, &kept.known, &mut seen, &mut worklist);
+    for &k in &*restate_keys {
+        if let Some(h) = kept.workers.get(&k) {
+            for m in &h.of {
+                if let Some(&ki) = kept.known_by_number.get(&m.load_limits.number()) {
+                    push(ki, &kept.known, &mut seen, &mut worklist);
+                }
+            }
+        }
+    }
+    let mut rebound = false;
+    let mut extra = Vec::new();
+    while !worklist.is_empty() {
+        while let Some(ki) = worklist.pop() {
+            let required = kept.known[ki].load_limits.enforced_queue_pools();
+            for o in 0..POOLS {
+                if required & (1 << o) == 0 || (ki == known_idx && o == pool) {
+                    continue;
+                }
+                if !kept.known[ki].lists[o]
+                    .iter()
+                    .any(|(_, l, _)| l.strong_count() == 0)
+                {
+                    continue;
+                }
+                let lim = Arc::clone(&kept.known[ki].load_limits);
+                rebound |= prune_pool(kept, (ki, o, &lim, wake), def, &mut extra);
+                restaff(&kept.known[ki], o);
+                kept.pending_latches.insert(ki);
+            }
+        }
+        if extra.is_empty() {
+            break;
+        }
+        extra.sort_unstable();
+        extra.dedup();
+        rebound |= reconcile_keys(kept, &extra, wake, def);
+        restate_keys.append(&mut extra);
+        restate_keys.sort_unstable();
+        restate_keys.dedup();
+        let before = restate_keys.len();
+        pending_for_affected(kept, restate_keys);
+        if restate_keys.len() > before {
+            rebound |= reconcile_keys(kept, &restate_keys[before..], wake, def);
+        }
+        for &k in &*restate_keys {
+            if let Some(h) = kept.workers.get(&k) {
+                for m in &h.of {
+                    if let Some(&ki) = kept.known_by_number.get(&m.load_limits.number()) {
+                        push(ki, &kept.known, &mut seen, &mut worklist);
+                    }
+                }
+            }
         }
     }
     rebound
@@ -3654,6 +3731,8 @@ impl Admitted {
         restate_keys.dedup();
         pending_for_affected(kept, &mut restate_keys);
         rebound |= reconcile_keys(kept, &restate_keys, wake, def);
+        rebound |=
+            prune_other_required_pools(kept, (known_idx, pool), &mut restate_keys, wake, def);
         if !rebound && !joined_new {
             kept.last_cursor = prev_cursor;
         }
@@ -3969,6 +4048,7 @@ impl Admitted {
                     if let Some(stands) = newest_live(es, None) {
                         deferred.push(Arc::clone(&stands));
                         mark_dirty(dirty, *key, held.ranks);
+                        retry.remove(*key, Some(held));
                         deferred.push(rebind_held(
                             held,
                             &stands,
@@ -3977,7 +4057,6 @@ impl Admitted {
                             by_url,
                             (expiries, live_deadlines),
                         ));
-                        retry.remove(*key, Some(held));
                         sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();

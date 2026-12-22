@@ -403,8 +403,8 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             admitted.uses(|u| counted.push((u.used, u.workers)));
             assert_eq!(
                 counted,
-                [(10.0, 1)],
-                "bit={panic_bit} panicker={panicker}: other worker's expired report must uncount in restate_expired"
+                [(0.0, 0)],
+                "bit={panic_bit} panicker={panicker}: both expired reports must uncount in restate_expired"
             );
             assert_restating_even(&admitted, &load_limits, 0, &ids);
 
