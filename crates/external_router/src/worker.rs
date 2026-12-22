@@ -73,7 +73,46 @@ pub trait WorkerSource: Send + Sync + Debug {
     fn external_workers(&self) -> Vec<Arc<dyn ExternalWorker>>;
 }
 
+fn redact_parsed_url(url: &str) -> Option<Cow<'_, str>> {
+    if let Some(mut parsed) = url::Url::parse(url)
+        .ok()
+        .filter(|p| p.host_str().is_some_and(|h| !h.is_empty()))
+    {
+        let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+        if !has_userinfo && parsed.query().is_none() && parsed.fragment().is_none() {
+            return Some(Cow::Borrowed(url));
+        }
+        if has_userinfo
+            && (parsed.set_username("***").is_err() || parsed.set_password(None).is_err())
+        {
+            return Some(Cow::Owned("<redacted-url>".to_string()));
+        }
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let lone_slash = parsed.path() == "/";
+        let mut masked = String::from(parsed);
+        if lone_slash && masked.ends_with('/') {
+            masked.pop();
+        }
+        return Some(Cow::Owned(masked));
+    }
+    let has_scheme = url
+        .find("://")
+        .is_some_and(|at| scheme_start_before(url.as_bytes(), 0, at) == Some(0));
+    let before_query = url.split(['?', '#']).next().unwrap_or(url);
+    let ambiguous_at = before_query
+        .split_once(['/', '\\'])
+        .is_some_and(|(head, tail)| !head.contains('@') && tail.contains('@'));
+    (has_scheme || ambiguous_at).then(|| Cow::Owned("<redacted-url>".to_string()))
+}
+
 pub(crate) fn redacted_url(url: &str) -> Cow<'_, str> {
+    if !url.contains(['@', '?', '#']) {
+        return Cow::Borrowed(url);
+    }
+    if let Some(redacted) = redact_parsed_url(url) {
+        return redacted;
+    }
     let authority_start = url
         .find("://")
         .filter(|&at| {
@@ -123,19 +162,25 @@ fn scheme_start_before(bytes: &[u8], limit: usize, sep: usize) -> Option<usize> 
 
 fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
     let bytes = text.as_bytes();
-    let hard_end = text[after_sep..]
-        .find(|ch: char| {
-            ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '<' | '>' | '{' | '}' | '`')
-        })
-        .map_or(text.len(), |idx| after_sep + idx);
-
-    let slice = &text[after_sep..hard_end];
-    let before_query = slice.find(['?', '#']).unwrap_or(slice.len());
-    let mut end = slice[..before_query]
-        .find("://")
-        .and_then(|next| scheme_start_before(bytes, after_sep, after_sep + next))
-        .filter(|&next_scheme| next_scheme > after_sep)
-        .unwrap_or(hard_end);
+    let (mut end, mut in_query) = (text.len(), false);
+    for (offset, ch) in text[after_sep..].char_indices() {
+        let at = after_sep + offset;
+        in_query |= matches!(ch, '?' | '#');
+        let hard_end = ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '"' | '<' | '>' | '`')
+            || (!in_query && matches!(ch, '{' | '}'));
+        if hard_end {
+            end = at;
+            break;
+        }
+        if !in_query && bytes[at..].starts_with(b"://") {
+            if let Some(next) = scheme_start_before(bytes, after_sep, at) {
+                end = next;
+                break;
+            }
+        }
+    }
 
     while end > after_sep && matches!(bytes[end - 1], b',' | b'.' | b';' | b':') {
         end -= 1;
@@ -146,9 +191,14 @@ fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
             Some(b'(') => last == b')',
             Some(b'\'') => last == b'\'',
             Some(b'[') => last == b']',
+            Some(b'{') => last == b'}',
             _ => {
-                matches!(last, b')' | b']') && {
-                    let open = if last == b')' { b'(' } else { b'[' };
+                matches!(last, b')' | b']' | b'}') && {
+                    let open = match last {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    };
                     let span = &bytes[scheme_start..end];
                     span.iter().filter(|&&b| b == last).count()
                         > span.iter().filter(|&&b| b == open).count()

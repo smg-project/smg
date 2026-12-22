@@ -1165,11 +1165,8 @@ async fn a_refused_server_url_is_named_masked() {
 #[tokio::test]
 async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_log() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a loopback port to leave closed");
-    let port = listener.local_addr().expect("bound address").port();
-    drop(listener);
+    let refused = crate::test_support::RefusedAddress::reserve();
+    let port = refused.port();
 
     let url =
         format!("http://mcpuser:s3cr3tpass@127.0.0.1:{port}/mcp?api_key=topsecretkey#fragsecret");
@@ -1183,6 +1180,7 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
     }];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+    drop(refused);
 
     assert!(bindings.is_empty(), "unreachable server must not bind");
     logs_assert(|lines: &[&str]| {
@@ -1219,7 +1217,7 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error() {
-    use axum::{http::StatusCode, routing::post, Router};
+    use axum::{http::StatusCode, routing::post, Json, Router};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1227,6 +1225,8 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
     let port = listener.local_addr().expect("bound address").port();
     let echoing_url =
         format!("http://bodyuser:bodys3cr3t@127.0.0.1:{port}/mcp?api_key=bodyquerytok");
+    let relative_url = format!("http://127.0.0.1:{port}/mcp-rel?api_key=relsecret");
+    let jsonrpc_url = format!("http://127.0.0.1:{port}/mcp-rpc?api_key=rpcsecret");
     let echoed_body = format!("denied for {echoing_url}");
     #[expect(
         clippy::disallowed_methods,
@@ -1236,13 +1236,39 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         let body = echoed_body;
         axum::serve(
             listener,
-            Router::new().route(
-                "/mcp",
-                post(move || {
-                    let body = body.clone();
-                    async move { (StatusCode::UNAUTHORIZED, body) }
-                }),
-            ),
+            Router::new()
+                .route(
+                    "/mcp",
+                    post(move || {
+                        let body = body.clone();
+                        async move { (StatusCode::UNAUTHORIZED, body) }
+                    }),
+                )
+                .route(
+                    "/mcp-rel",
+                    post(|| async {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            "denied for /mcp?api_key=relsecret",
+                        )
+                    }),
+                )
+                .route(
+                    "/mcp-rpc",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "denied for /mcp?api_key=rpcsecret"
+                                }
+                            })),
+                        )
+                    }),
+                ),
         )
         .await
         .expect("the rejecting server serves");
@@ -1258,8 +1284,30 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
-            label: "https://lbluser:lbls3cr3t@mcp.example.com/sse?key=lbltok".to_string(),
+            label: "rel-auth-tools".to_string(),
+            url: Some(relative_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "rpc-tools".to_string(),
+            url: Some(jsonrpc_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://lbluser:lbls3cr3t@mcp.example.com/sse?filter={}&api_key=lbltok"
+                .to_string(),
             url: Some("http://sseuser:sses3cr3t@127.0.0.1:1/sse?token=ssetok".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "triple-slash-sse".to_string(),
+            url: Some("https:///tripleslashuser:tripleslashs3cr3t@host/sse".to_string()),
             authorization: None,
             headers: HashMap::new(),
             allowed_tools: None,
@@ -1270,28 +1318,51 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
 
     assert!(bindings.is_empty(), "rejected servers must not bind");
     let masked_http = format!("http://***@127.0.0.1:{port}/mcp");
+    let masked_rel = format!("http://127.0.0.1:{port}/mcp-rel");
+    let masked_rpc = format!("http://127.0.0.1:{port}/mcp-rpc");
     logs_assert(|lines: &[&str]| {
         for secret in [
             "bodyuser",
             "bodys3cr3t",
             "bodyquerytok",
+            "relsecret",
+            "rpcsecret",
+            "api_key",
+            "denied for",
             "sseuser",
             "sses3cr3t",
             "ssetok",
             "lbluser",
             "lbls3cr3t",
             "lbltok",
+            "filter",
+            "tripleslashuser",
+            "tripleslashs3cr3t",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
             }
         }
-        let http_prefix = format!("Failed to connect MCP server {masked_http}:");
-        if !lines.iter().any(|line| {
-            line.contains(&http_prefix) && line.contains(&format!("denied for {masked_http}"))
-        }) {
+        for prefix in [
+            format!("Failed to connect MCP server {masked_http}:"),
+            format!("Failed to connect MCP server {masked_rel}:"),
+        ] {
+            if !lines
+                .iter()
+                .any(|line| line.contains(&prefix) && line.contains("HTTP 401 Unauthorized"))
+            {
+                return Err(format!(
+                    "missing safe HTTP 401 warning for '{prefix}' in {lines:?}"
+                ));
+            }
+        }
+        let rpc_prefix = format!("Failed to connect MCP server {masked_rpc}:");
+        if !lines
+            .iter()
+            .any(|line| line.contains(&rpc_prefix) && line.contains("JSON-RPC error -32600"))
+        {
             return Err(format!(
-                "missing redacted HTTP error-body warning for '{masked_http}' in {lines:?}"
+                "missing safe JSON-RPC warning for '{rpc_prefix}' in {lines:?}"
             ));
         }
         if !lines.iter().any(|line| {
@@ -1300,6 +1371,14 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         }) {
             return Err(format!(
                 "missing redacted SSE connection warning in {lines:?}"
+            ));
+        }
+        if !lines
+            .iter()
+            .any(|line| line.contains("Failed to connect MCP server https://***@host/sse:"))
+        {
+            return Err(format!(
+                "missing normalized triple-slash SSE warning in {lines:?}"
             ));
         }
         Ok(())
@@ -1332,13 +1411,27 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "http://host/mcp?filter={}&api_key=bracetok".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
 
     assert!(bindings.is_empty(), "unknown labels must not bind");
     logs_assert(|lines: &[&str]| {
-        for secret in ["lbluser", "lbls3cr3t", "api_key", "lbltok"] {
+        for secret in [
+            "lbluser",
+            "lbls3cr3t",
+            "api_key",
+            "lbltok",
+            "bracetok",
+            "filter",
+        ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
             }
@@ -1347,6 +1440,7 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "Ignoring MCP tool 'missing-static-server': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'team@v2': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'https://***@mcp.example.com/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'http://host/mcp': no server_url and no connected MCP server of that name",
         ] {
             if !lines.iter().any(|line| line.contains(expected)) {
                 return Err(format!("missing expected warning '{expected}' in {lines:?}"));

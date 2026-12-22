@@ -3,10 +3,12 @@ use std::{
     sync::Arc,
 };
 
-use axum::response::Response;
+use axum::{http::StatusCode, response::Response};
 use openai_protocol::responses::{McpAllowedTools, ResponseTool, ResponsesRequest};
 use serde_json::{json, Value};
-use smg_mcp::{BuiltinToolType, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport};
+use smg_mcp::{
+    BuiltinToolType, McpError, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport,
+};
 use tracing::{debug, warn};
 
 use crate::{
@@ -124,7 +126,7 @@ pub async fn connect_mcp_servers(
                     warn!(
                         "Failed to connect MCP server {}: {}",
                         redacted_url(&server_key),
-                        redact_urls_in_text(&err.to_string())
+                        format_connect_error(&err)
                     );
                 }
             }
@@ -148,6 +150,53 @@ pub async fn connect_mcp_servers(
     }
 
     mcp_servers
+}
+
+fn format_connect_error(err: &McpError) -> String {
+    if let McpError::ConnectionFailed(detail) = err {
+        if let Some((prefix, rest)) = detail.split_once("unexpected server response: ") {
+            let status = rest.strip_prefix("HTTP ").and_then(|s| {
+                let d = s.get(..3)?;
+                let exact = d.bytes().all(|b| b.is_ascii_digit())
+                    && !s.as_bytes().get(3).is_some_and(u8::is_ascii_digit);
+                exact.then(|| d.parse().ok().and_then(|c| StatusCode::from_u16(c).ok()))?
+            });
+            let prefix = redact_urls_in_text(prefix);
+            return match status {
+                Some(s) => {
+                    format!("Connection failed: {prefix}unexpected server response: HTTP {s}")
+                }
+                None => format!("Connection failed: {prefix}unexpected server response"),
+            };
+        }
+        if let Some((prefix, rest)) = detail.split_once("JSON-RPC error: ") {
+            let prefix = redact_urls_in_text(prefix);
+            return match rest
+                .split_once(':')
+                .and_then(|(c, _)| c.trim().parse::<i64>().ok())
+            {
+                Some(code) => format!("Connection failed: {prefix}JSON-RPC error {code}"),
+                None => format!("Connection failed: {prefix}JSON-RPC error"),
+            };
+        }
+        for marker in [
+            "Unexpected content type",
+            "expect initialized response",
+            "expect initialized result",
+            "conflict initialized response id",
+            "uncorrelated error response",
+            "no compatible protocol version",
+            "Deserialize error",
+            "SSE error",
+            "Session re-initialization failed",
+        ] {
+            if let Some(at) = detail.find(marker) {
+                let kept = redact_urls_in_text(&detail[..at + marker.len()]);
+                return format!("Connection failed: {kept}");
+            }
+        }
+    }
+    redact_urls_in_text(&err.to_string()).into_owned()
 }
 
 /// A built-in tool's configured MCP target and output format.

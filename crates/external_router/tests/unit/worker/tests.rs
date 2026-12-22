@@ -7,6 +7,7 @@ fn a_plain_url_reads_byte_for_byte() {
         "http://127.0.0.1:8000/v1",
         "http://[::1]:8000/v1/messages",
         "http://Worker:3000/",
+        "https://example.com/users/@alice",
         "wss://host/v1/realtime",
         "127.0.0.1:8000",
         "search-server",
@@ -37,6 +38,16 @@ fn a_userinfo_is_masked_whole_and_a_query_is_cut() {
         ("http://host:8000/?x=1", "http://host:8000"),
         ("user:secret@host/sse", "***@host/sse"),
         ("host/x?next=http://user:secret@y", "host/x"),
+        ("https:///user:secret@host/sse", "https://***@host/sse"),
+        (
+            "https://///user:secret@host/sse?api_key=secret",
+            "https://***@host/sse",
+        ),
+        ("https://\\user:secret@host/sse", "https://***@host/sse"),
+        ("https:///user:secret@host:99999/sse", "<redacted-url>"),
+        ("custom:///user:secret@host/sse", "<redacted-url>"),
+        ("https:/user:secret@host/sse", "https://***@host/sse"),
+        ("https:/user:secret@host:99999/sse", "<redacted-url>"),
     ] {
         let shown = redacted_url(url);
         assert_eq!(shown, masked, "{url}");
@@ -79,12 +90,40 @@ fn embedded_urls_in_error_text_are_redacted_while_delimiters_stay() {
             "server 'https://***@mcp.example.com/sse': unsupported",
         ),
         (
+            "server 'https:///user:secret@host/sse': unsupported",
+            "server 'https://***@host/sse': unsupported",
+        ),
+        (
             "for url (http://user:secret@[::1]:8080/mcp?api_key=topsecret), next [http://user:secret@[::1]]",
             "for url (http://***@[::1]:8080/mcp), next [http://***@[::1]]",
         ),
         (
             "two: http://user:secret@h1/p,https://tok@h2/q?api_key=topsecret.",
             "two: http://***@h1/p,https://***@h2/q.",
+        ),
+        (
+            "http://h1/a/://b,http://user:pass@h2/c",
+            "http://h1/a/://b,http://***@h2/c",
+        ),
+        (
+            "http://h1/1://b,http://user:pass@h2/c",
+            "http://h1/1://b,http://***@h2/c",
+        ),
+        (
+            "http://http://user:pass@h2/c",
+            "http://http://***@h2/c",
+        ),
+        (
+            "http://host/mcp?filter={}&api_key=secret",
+            "http://host/mcp",
+        ),
+        (
+            "{http://host/mcp?filter={}&api_key=secret}",
+            "{http://host/mcp}",
+        ),
+        (
+            "http://host/mcp?filter={}",
+            "http://host/mcp",
         ),
         (
             "(see https://user:secret@host/mcp?next=https://u2:s2@other/x)",
@@ -101,8 +140,22 @@ fn embedded_urls_in_error_text_are_redacted_while_delimiters_stay() {
     ] {
         let shown = redact_urls_in_text(raw);
         assert_eq!(shown, expected, "{raw}");
-        for secret in ["secret", "topsecret", "api_key", "user", "a)b", "x)y", "s2"] {
+        for secret in ["secret", "topsecret", "api_key", "user", "pass", "a)b", "x)y", "s2"] {
             assert!(!shown.contains(secret), "{raw} -> {shown}");
         }
     }
+}
+
+#[test]
+fn whitespace_free_url_list_is_scanned_in_linear_time() {
+    let raw = "a://b,".repeat(50_000);
+    let started = std::time::Instant::now();
+    let shown = redact_urls_in_text(&raw);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "expected linear scan of 50_000 tokens, took {elapsed:?}"
+    );
+    assert!(matches!(shown, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(shown, raw);
 }
