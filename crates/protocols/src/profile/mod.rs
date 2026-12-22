@@ -34,24 +34,40 @@ use crate::{
     },
 };
 
+#[derive(Clone, Copy, Debug)]
+enum EffortAlias {
+    OpenAi(crate::responses::ReasoningEffort),
+    Ultra,
+}
+
+impl EffortAlias {
+    fn restore(self, effort: &mut String) {
+        let original = match self {
+            Self::OpenAi(tier) => tier.as_str(),
+            Self::Ultra => "ultra",
+        };
+        original.clone_into(effort);
+    }
+}
+
 /// Values a profile overwrote before a worker card could resolve the model. Only destructive
 /// rewrites need storage: GLM and K3 agree on the defaults for omitted sampling fields.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ChatProfileRewrites {
     flash_sampling: Option<(Option<f32>, Option<f32>, Option<i32>)>,
-    reasoning_effort: Option<String>,
-    thinking_effort: Option<String>,
+    reasoning_effort: Option<EffortAlias>,
+    thinking_effort: Option<EffortAlias>,
     adaptive: bool,
 }
 
 impl ChatProfileRewrites {
     fn restore_thinking(self, req: &mut ChatCompletionRequest) {
-        if let Some(effort) = self.reasoning_effort {
-            req.reasoning_effort = Some(effort);
+        if let (Some(alias), Some(effort)) = (self.reasoning_effort, &mut req.reasoning_effort) {
+            alias.restore(effort);
         }
         if let Some(thinking) = &mut req.thinking {
-            if let Some(effort) = self.thinking_effort {
-                thinking.effort = Some(effort);
+            if let (Some(alias), Some(effort)) = (self.thinking_effort, &mut thinking.effort) {
+                alias.restore(effort);
             }
             if self.adaptive {
                 thinking.r#type = Some(ThinkingType::Adaptive);
@@ -63,7 +79,15 @@ impl ChatProfileRewrites {
 fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&'static str>) {
     let rewrite = |effort: &mut String| {
         let mapped = level(effort)?;
-        (mapped != effort).then(|| std::mem::replace(effort, mapped.into()))
+        if mapped == effort {
+            return None;
+        }
+        let original = match effort.as_str() {
+            "ultra" => EffortAlias::Ultra,
+            name => EffortAlias::OpenAi(crate::responses::ReasoningEffort::parse(name)?),
+        };
+        mapped.clone_into(effort);
+        Some(original)
     };
     if let Some(original) = req.reasoning_effort.as_mut().and_then(rewrite) {
         req.profile_rewrites

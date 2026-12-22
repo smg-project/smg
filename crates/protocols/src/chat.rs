@@ -1457,7 +1457,7 @@ pub struct ChatCompletionRequest {
     /// Original values replaced by a provider at ingress. Never read from or written to JSON.
     #[serde(skip)]
     #[schemars(skip)]
-    pub profile_rewrites: Option<Box<crate::profile::ChatProfileRewrites>>,
+    pub profile_rewrites: Option<crate::profile::ChatProfileRewrites>,
 
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
