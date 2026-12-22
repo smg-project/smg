@@ -880,7 +880,8 @@ fn fits_rejects_dispatched_sends_drained_mid_restate_and_requests_rejudge() {
         id: room.ids[0],
         ..Target::default()
     };
-    let woke = room.admitted.restated_of_added(&target, &room.clock, sent);
+    let (woke, faults) = room.admitted.restated_of_added(&target, &room.clock, sent);
+    assert_eq!(faults, 0);
 
     let (mid_500, mid_over, mid_100, mid_rejudge) = seen.get().expect("look hook ran");
     assert!(
@@ -959,7 +960,10 @@ fn fits_preserves_limit_percent_and_reopen_hysteresis_across_restate() {
         id: room.ids[0],
         ..Target::default()
     };
-    assert!(room.admitted.restated_of_added(&target, &room.clock, sent));
+    assert_eq!(
+        room.admitted.restated_of_added(&target, &room.clock, sent),
+        (true, 0)
+    );
     assert_eq!(mid.get(), Some((false, false)));
     assert!(!room.load_limits.fits(
         Under {
@@ -993,7 +997,10 @@ fn fits_preserves_limit_percent_and_reopen_hysteresis_across_restate() {
     look::at_the_look(move || {
         captured.set(Some(limits.fits(of(1001), FIRST)));
     });
-    assert!(room.admitted.restated_of_added(&target, &room.clock, sent));
+    assert_eq!(
+        room.admitted.restated_of_added(&target, &room.clock, sent),
+        (true, 0)
+    );
     assert_eq!(over_mid.get(), Some(false));
     assert!(room.load_limits.fits(of(1001), FIRST));
 }
