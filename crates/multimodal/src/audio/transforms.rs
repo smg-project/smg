@@ -1287,6 +1287,17 @@ fn quantize_exact_strip_scalar<const PACK_LIMBS: bool>(src: &[f32], scale: f64, 
     }
 }
 
+#[inline(always)]
+fn debug_assert_max_abs_scaled(src: &[f32], scale: f64, max_abs_scaled: f64, dst_len: usize) {
+    debug_assert!(
+        !(0.0..=EXACT_QUANT_MAGIC_LIMIT).contains(&max_abs_scaled)
+            || src[..src.len().min(dst_len)]
+                .iter()
+                .all(|&s| (f64::from(s) * scale).abs() <= max_abs_scaled),
+        "max_abs_scaled ({max_abs_scaled}) does not bound scaled strip"
+    );
+}
+
 /// Scales `src` by `scale` with ties-to-even rounding; caller's `max_abs_scaled` must upper-bound
 /// `|f64::from(s) * scale|` across `src[..src.len().min(dst.len())]` (or be non-finite / outside
 /// `0.0..=EXACT_QUANT_MAGIC_LIMIT` whenever any scaled sample is non-finite).
@@ -1295,25 +1306,15 @@ fn quantize_exact_strip_scalar<const PACK_LIMBS: bool>(src: &[f32], scale: f64, 
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
 fn quantize_exact_strip_bounded(src: &[f32], scale: f64, max_abs_scaled: f64, dst: &mut [i64]) {
-    debug_assert!(
-        !(0.0..=EXACT_QUANT_MAGIC_LIMIT).contains(&max_abs_scaled)
-            || src[..src.len().min(dst.len())]
-                .iter()
-                .all(|&s| (f64::from(s) * scale).abs() <= max_abs_scaled),
-        "max_abs_scaled ({max_abs_scaled}) does not bound scaled strip"
-    );
+    debug_assert_max_abs_scaled(src, scale, max_abs_scaled, dst.len());
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     multiversion::target::match_target! {
         "x86_64+avx2" => quantize_exact_strip_avx2::<false>(src, scale, max_abs_scaled, dst),
-        _ => {
-            let _ = max_abs_scaled;
-            quantize_exact_strip_scalar::<false>(src, scale, dst);
-        }
+        _ => quantize_exact_strip_scalar::<false>(src, scale, dst),
     }
     #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
     {
         // Static +avx2 builds route to scalar; calling #[target_feature] here fails rustc E0133.
-        let _ = max_abs_scaled;
         quantize_exact_strip_scalar::<false>(src, scale, dst);
     }
 }
@@ -1338,25 +1339,15 @@ fn quantize_exact_strip_limbs_bounded(
     max_abs_scaled: f64,
     dst: &mut [i64],
 ) {
-    debug_assert!(
-        !(0.0..=EXACT_QUANT_MAGIC_LIMIT).contains(&max_abs_scaled)
-            || src[..src.len().min(dst.len())]
-                .iter()
-                .all(|&s| (f64::from(s) * scale).abs() <= max_abs_scaled),
-        "max_abs_scaled ({max_abs_scaled}) does not bound scaled strip"
-    );
+    debug_assert_max_abs_scaled(src, scale, max_abs_scaled, dst.len());
     #[cfg(not(target_feature = "avx2"))]
     multiversion::target::match_target! {
         "x86_64+avx2" => quantize_exact_strip_avx2::<true>(src, scale, max_abs_scaled, dst),
-        _ => {
-            let _ = max_abs_scaled;
-            quantize_exact_strip_scalar::<true>(src, scale, dst);
-        }
+        _ => quantize_exact_strip_scalar::<true>(src, scale, dst),
     }
     #[cfg(target_feature = "avx2")]
     {
         // Static +avx2 builds route to scalar; calling #[target_feature] here fails rustc E0133.
-        let _ = max_abs_scaled;
         quantize_exact_strip_scalar::<true>(src, scale, dst);
     }
 }
@@ -2896,8 +2887,8 @@ mod tests {
             );
         }
 
-        // Exact fallback boundary: 2^51 - 1 and nearby halfway tie (2^51 - 1.5) take magic;
-        // +1 ULP (2^51 - 0.75), +1 int (2^51), 2^51 + 1, 2^51 + 2, negative scales, NaN/Inf take fallback.
+        // Exact fallback boundary: ±(2^51 - 1) and the halfway tie 2^51 - 1.5 take magic;
+        // +1 ULP (2^51 - 0.75), 2^51, 2^51 + 1, ±(2^51 + 2), and NaN/Inf take fallback.
         let bound_at = ((1_u64 << 51) - 1) as f64;
         let tie_near_bound = bound_at - 0.5;
         let bound_ulp_above = f64::from_bits(bound_at.to_bits() + 1);
@@ -2925,13 +2916,13 @@ mod tests {
         );
         check_slice(
             "misround_above_magic_limit",
-            &[1.0, -1.0, 0.5, -0.5],
+            &[1.0, -1.0, 0.5, -0.5, 1.0],
             bound_misround,
             false,
         );
         check_slice(
             "above_magic_limit",
-            &[1.0, -1.0, 0.5, -0.5],
+            &[1.0, -1.0, 0.5, -0.5, 1.0, -1.0, 0.5],
             bound_above,
             false,
         );
@@ -2943,66 +2934,113 @@ mod tests {
         );
         check_slice(
             "neg_above_magic_limit",
-            &[1.0, -1.0, 0.5, -0.5],
+            &[1.0, -1.0, 0.5, -0.5, 1.0, -1.0],
             -bound_above,
             false,
         );
         check_slice(
             "nan_and_inf",
-            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
+            &[
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1.0,
+                f32::NAN,
+                f32::INFINITY,
+                -1.0,
+            ],
             1.0,
             false,
         );
+        for len in 1..=3 {
+            check_slice(
+                &format!("above_magic_tail_{len}"),
+                &[1.0, -1.0, 0.5][..len],
+                bound_above,
+                false,
+            );
+            check_slice(
+                &format!("nan_tail_{len}"),
+                &[f32::NAN, f32::INFINITY, -1.0][..len],
+                1.0,
+                false,
+            );
+        }
 
-        // Negative max_abs_scaled (including -inf) must be rejected onto the fallback road.
-        {
-            let neg_src = [1.0_f32, -1.0, 0.5, -0.5];
-            let mut neg_plain = [0_i64; 4];
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            let before = quant_road_counts();
-            super::quantize_exact_strip_bounded(
-                &neg_src,
+        // Negative bounds (-inf, -(2^51 - 1), -1.0) fall back; -0.0 equals 0.0 and takes magic.
+        for (tag, src, scale, bound, _expect_delta) in [
+            (
+                "neg_inf",
+                [1.0_f32, -1.0, 0.5, -0.5],
                 bound_above,
                 f64::NEG_INFINITY,
-                &mut neg_plain,
-            );
+                (0, 1),
+            ),
+            (
+                "neg_limit",
+                [1.0_f32, -1.0, 0.5, -0.5],
+                bound_above,
+                -bound_at,
+                (0, 1),
+            ),
+            (
+                "neg_one",
+                [1.0_f32, -1.0, 0.5, -0.5],
+                bound_above,
+                -1.0,
+                (0, 1),
+            ),
+            ("neg_zero", [0.0_f32, -0.0, 0.0, -0.0], 1.0, -0.0, (1, 0)),
+        ] {
+            let mut neg_plain = [0x5A5A_5A5A_5A5A_5A5A_i64; 8];
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            let before = quant_road_counts();
+            super::quantize_exact_strip_bounded(&src, scale, bound, &mut neg_plain[..4]);
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
             if quant_avx2_active() {
                 assert_eq!(
                     quant_road_delta(before),
-                    (0, 1),
-                    "neg_inf plain must take fallback"
+                    _expect_delta,
+                    "{tag} plain road mismatch"
                 );
             }
-            for (i, &s) in neg_src.iter().enumerate() {
+            for (i, &s) in src.iter().enumerate() {
                 assert_eq!(
                     neg_plain[i],
-                    (f64::from(s) * bound_above).round_ties_even() as i64
+                    (f64::from(s) * scale).round_ties_even() as i64,
+                    "{tag} plain[{i}]"
                 );
             }
+            assert!(
+                neg_plain[4..].iter().all(|&g| g == 0x5A5A_5A5A_5A5A_5A5A),
+                "{tag} plain wrote past dst"
+            );
             #[cfg(target_arch = "x86_64")]
             {
-                let mut neg_limbs = [0_i64; 4];
+                let mut neg_limbs = [0x5A5A_5A5A_5A5A_5A5A_i64; 8];
                 #[cfg(not(target_feature = "avx2"))]
                 let before_l = quant_road_counts();
-                super::quantize_exact_strip_limbs_bounded(
-                    &neg_src,
-                    bound_above,
-                    f64::NEG_INFINITY,
-                    &mut neg_limbs,
-                );
+                super::quantize_exact_strip_limbs_bounded(&src, scale, bound, &mut neg_limbs[..4]);
                 #[cfg(not(target_feature = "avx2"))]
                 if quant_avx2_active() {
                     assert_eq!(
                         quant_road_delta(before_l),
-                        (0, 1),
-                        "neg_inf limbs must take fallback"
+                        _expect_delta,
+                        "{tag} limbs road mismatch"
                     );
                 }
-                for (i, &s) in neg_src.iter().enumerate() {
-                    let q = (f64::from(s) * bound_above).round_ties_even() as i64;
-                    assert_eq!(neg_limbs[i], super::pack_sample_limbs(q));
+                for (i, &s) in src.iter().enumerate() {
+                    let q = (f64::from(s) * scale).round_ties_even() as i64;
+                    assert_eq!(
+                        neg_limbs[i],
+                        super::pack_sample_limbs(q),
+                        "{tag} limbs[{i}]"
+                    );
                 }
+                assert!(
+                    neg_limbs[4..].iter().all(|&g| g == 0x5A5A_5A5A_5A5A_5A5A),
+                    "{tag} limbs wrote past dst"
+                );
             }
         }
 
