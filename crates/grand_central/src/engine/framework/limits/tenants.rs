@@ -10,11 +10,13 @@ use super::{
     tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed, Size, TakingAlone,
     Told, Wait, EVERY, TENANTS,
 };
-// `Charged` and `Limit` are named only by doc links of this module.
+// `Charged` is named only by doc links of this module, and so is `Limit` without `controller`.
 #[cfg(doc)]
-use super::{Charged, Limit};
+use super::Charged;
+#[cfg(any(doc, feature = "controller"))]
+use super::Limit;
 #[cfg(feature = "controller")]
-use super::{Limit, DIRTY, TIME};
+use super::{DIRTY, TIME};
 
 pub(super) const SHARDS: usize = 16;
 
