@@ -2251,7 +2251,360 @@ fn prefix_filter_rejecting_under_lift_preserves_stalled_pair_on_ready_and_deferr
     all_over.facts = vec![pushing(2)];
     for eng in [&ready_engine, &deferred_engine] {
         let (decision, placed) = all_over.decide_with(eng);
-        assert!(decision.pick().is_none());
+        assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, ENCODERS));
+        assert!(placed.encoders().is_empty());
+    }
+}
+
+#[test]
+fn restricted_prefill_places_served_by_open_encoder_skip_widening() {
+    #[derive(Debug)]
+    struct CountsLiftedPrefix(Arc<AtomicU32>);
+
+    impl framework::Filter for CountsLiftedPrefix {
+        fn name(&self) -> &'static str {
+            "counts-lifted-prefix"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, cx: &Constraints<'_>) -> bool {
+            if cx.overload_lifted {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
+    }
+
+    let lifted_asks = Arc::new(AtomicU32::new(0));
+    let mut steering = engine();
+    let enc = encode_profile(&steering).expect("encode profile") as usize;
+    own(&mut steering.profiles[enc])
+        .filters
+        .insert(0, Box::new(CountsLiftedPrefix(Arc::clone(&lifted_asks))));
+    refold(&mut steering);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+        overloaded(row(2, Role::Encode, 0, 0)),
+        overloaded(row(3, Role::Encode, 0, 0)),
+        overloaded(row(4, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2), pushing(2), pushing(2), pushing(2)];
+    let mut stalled_prefill = row(1, Role::Prefill, 1, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), stalled_prefill];
+    bed.prefill_classes = vec![2, 1];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let only_stalled = Constraints {
+        places: Some(&[1]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&only_stalled, &open, &open],
+    );
+    let pick = decision.pick().expect("stalled prefill 1 still picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        0,
+        "restricted prefill places already served by an open encoder must skip widening and prefix rechecks"
+    );
+
+    let empty_places = Constraints {
+        places: Some(&[]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&empty_places, &open, &open],
+    );
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, NO_STAGE));
+    assert!(placed.encoders().is_empty());
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        0,
+        "empty caller prefill places must not trigger widening"
+    );
+
+    let both_places = Constraints {
+        places: Some(&[0, 1]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&both_places, &open, &open],
+    );
+    let pick = decision
+        .pick()
+        .expect("allowing class-2 prefill still widens to healthy pair");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(0));
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    assert!(matches!(placed.encoders()[0].position, 1..=4));
+    assert!(lifted_asks.load(Ordering::Relaxed) >= 4);
+}
+
+#[test]
+fn all_overloaded_has_capacity_steering_evaluates_lifted_prefix_once_per_encoder() {
+    #[derive(Debug)]
+    struct MaskedWhenLifted(Arc<AtomicU32>);
+
+    impl framework::Filter for MaskedWhenLifted {
+        fn name(&self) -> &'static str {
+            "masked-when-lifted"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, cx: &Constraints<'_>) -> bool {
+            if !cx.overload_lifted {
+                return true;
+            }
+            self.0.fetch_add(1, Ordering::Relaxed);
+            !cx.masks(row.position)
+        }
+    }
+
+    let make_engine = |sheds: bool, lifted_asks: &Arc<AtomicU32>| {
+        let mut spec = document();
+        spec.profiles.get_mut("encode").expect("encode").filter = vec!["has-capacity".into()];
+        let mut eng = spec.validate().expect("valid");
+        if sheds {
+            eng.shed_when_all_vetoed(0);
+        }
+        let enc = encode_profile(&eng).expect("encode profile") as usize;
+        own(&mut eng.profiles[enc])
+            .filters
+            .insert(0, Box::new(MaskedWhenLifted(Arc::clone(lifted_asks))));
+        refold(&mut eng);
+        eng
+    };
+
+    let lifted_asks = Arc::new(AtomicU32::new(0));
+    let steering = make_engine(false, &lifted_asks);
+    let shedding = make_engine(true, &lifted_asks);
+
+    let mut bed = Bed::new();
+    bed.encoders = (0u32..4)
+        .map(|at| {
+            let mut c = overloaded(row(at, Role::Encode, 0, 0));
+            c.has_capacity = true;
+            c
+        })
+        .collect();
+    bed.facts = vec![pushing(1); 4];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    bed.prefill_classes = vec![1];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let mask_first_three = Constraints {
+        stalled: &[0, 1, 2],
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&open, &open, &mask_first_three],
+    );
+    let pick = decision.pick().expect("last unmasked encoder opens");
+    assert_eq!(placed.encoders()[0].position, 3);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        5,
+        "steering must evaluate lifted prefix once per encoder in read_lifted (4) plus offered run_profile (1)"
+    );
+
+    lifted_asks.store(0, Ordering::Relaxed);
+    let mask_all = Constraints {
+        stalled: &[0, 1, 2, 3],
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&open, &open, &mask_all],
+    );
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, ENCODERS));
+    assert!(placed.encoders().is_empty());
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        4,
+        "steering when all masked must evaluate lifted prefix once per encoder (read_lifted only)"
+    );
+
+    lifted_asks.store(0, Ordering::Relaxed);
+    let (decision, placed) = decide_under(
+        &bed,
+        &shedding,
+        &facts,
+        bed.pools(),
+        [&open, &open, &mask_first_three],
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::Saturated, "not-overloaded"),
+        "shedding retains opens() probe when an encoder opens under lift"
+    );
+    assert!(placed.encoders().is_empty());
+    assert_eq!(lifted_asks.load(Ordering::Relaxed), 4);
+
+    lifted_asks.store(0, Ordering::Relaxed);
+    let (decision, placed) = decide_under(
+        &bed,
+        &shedding,
+        &facts,
+        bed.pools(),
+        [&open, &open, &mask_all],
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, ENCODERS),
+        "shedding retains opens() probe and reports NoEndpoints when no encoder opens under lift"
+    );
+    assert!(placed.encoders().is_empty());
+    assert_eq!(lifted_asks.load(Ordering::Relaxed), 4);
+
+    lifted_asks.store(0, Ordering::Relaxed);
+    for enc in &mut bed.encoders {
+        enc.has_capacity = false;
+    }
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&open, &open, &mask_first_three],
+    );
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, ENCODERS));
+    assert!(placed.encoders().is_empty());
+    assert_eq!(
+        lifted_asks.load(Ordering::Relaxed),
+        0,
+        "steering skips lifted prefix checks when no encoder has capacity"
+    );
+}
+
+#[test]
+fn unscoped_pair_profiles_skip_deferred_over_match_queueing() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let mut steering = engine();
+    let enc = encode_profile(&steering).expect("encode profile") as usize;
+    own(&mut steering.profiles[enc])
+        .filters
+        .insert(0, Box::new(CountsItsAsks(Arc::clone(&asked))));
+    refold(&mut steering);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        overloaded(row(0, Role::Encode, 0, 0)),
+        overloaded(row(1, Role::Encode, 0, 0)),
+        overloaded(row(2, Role::Encode, 0, 0)),
+        overloaded(row(3, Role::Encode, 0, 0)),
+        row(4, Role::Encode, 0, 0),
+    ];
+    bed.facts = vec![
+        pushing(2),
+        pushing(3),
+        pushing(4),
+        pushing(u32::MAX),
+        pushing(1),
+    ];
+    bed.prefills = (0u32..5).map(|at| row(at, Role::Prefill, 1, 0)).collect();
+    bed.prefill_classes = vec![2, 3, 4, u32::MAX, 1];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+    let mut scratch = Scratch::new();
+    let decision = bed.decide_in(&steering, &mut scratch);
+    let pick = decision.pick().expect("open prefill 4 succeeds");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(4));
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert!(
+        enc_classes.queued_over_matches().is_empty(),
+        "unscoped pair profiles must not queue deferred overload classes in far_over"
+    );
+    assert_eq!(
+        enc_classes.queued_over_capacity(),
+        0,
+        "unscoped pair profiles must not allocate far_over"
+    );
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    {
+        let plugin = FailsFromScope::new(1);
+        let registry = plugin.registry().following_first_decisions();
+        let mut spec = document();
+        let mut scoped_decode = spec.profiles["decode"].clone();
+        scoped_decode.filter.push("fails-closed".into());
+        spec.profiles
+            .insert("scoped-decode".to_owned(), scoped_decode);
+        spec.view.headers.insert(0, "x-canary".to_owned());
+        spec.bindings[0].canary = serde_json::from_str(
+            r#"{"profile":{"decode":"scoped-decode"},"header":{"name":"x-canary"}}"#,
+        )
+        .ok();
+        let mut canaried = spec.validate_in(&registry, &[]).expect("valid canaried");
+        let enc = encode_profile(&canaried).expect("encode profile") as usize;
+        own(&mut canaried.profiles[enc])
+            .filters
+            .insert(0, Box::new(CountsItsAsks(Arc::clone(&asked))));
+        refold(&mut canaried);
+
+        let mut live_scratch = Scratch::new();
+        let decision = bed.decide_in(&canaried, &mut live_scratch);
+        assert!(decision.pick().is_some());
+        let enc_classes = &live_scratch
+            .encode
+            .as_ref()
+            .expect("encode scratch")
+            .encoders;
+        assert!(
+            enc_classes.queued_over_matches().is_empty(),
+            "non-canary request with unscoped live pair profiles skips over-match queueing"
+        );
+        assert_eq!(enc_classes.queued_over_capacity(), 0);
+
+        let mut closed_bed = Bed::new();
+        closed_bed.encoders = bed.encoders.clone();
+        closed_bed.facts = bed.facts.clone();
+        closed_bed.prefills = (0u32..4).map(|at| row(at, Role::Prefill, 1, 0)).collect();
+        closed_bed.prefill_classes = vec![2, 3, 4, u32::MAX];
+        closed_bed.decodes = vec![row(0, Role::Decode, 1, 0)];
+
+        let (mut facts, pool) = closed_bed.asked();
+        let header = [crate::engine::view::Header {
+            name: 0,
+            value: "1",
+        }];
+        facts.headers = &header;
+        let mut canary_scratch = Scratch::new();
+        let (decision, placed) =
+            closed_bed.decide_asked_in(&canaried, &facts, &pool, &mut canary_scratch);
+        assert_eq!(
+            shed_of(&decision),
+            (ShedReason::NoEndpoints, "fails-closed"),
+            "canary selecting a scoped decode profile still tracks deferred overload matches"
+        );
         assert!(placed.encoders().is_empty());
     }
 }

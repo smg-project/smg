@@ -707,3 +707,13 @@ fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans(
     assert_eq!(classes.opened().len(), peers as usize);
     assert_eq!(classes.far_open, [u32::MAX]);
 }
+
+impl EncoderClasses {
+    pub(in crate::engine::framework) fn queued_over_matches(&self) -> &[u32] {
+        &self.far_over
+    }
+
+    pub(in crate::engine::framework) fn queued_over_capacity(&self) -> usize {
+        self.far_over.capacity()
+    }
+}

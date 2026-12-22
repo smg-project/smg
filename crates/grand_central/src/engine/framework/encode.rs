@@ -515,6 +515,7 @@ fn saturation(
     cx: &Constraints<'_>,
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
+    probe: bool,
 ) -> Option<&'static str> {
     let hard = || profile.hard_filters();
     let taken = || {
@@ -529,12 +530,17 @@ fn saturation(
     if reason_of(stage) == ShedReason::Saturated {
         return Some(stage);
     }
-    let lifted = Constraints {
-        overload_lifted: true,
-        ..*cx
+    if stage != HasCapacity.name() {
+        return None;
+    }
+    let opens = || {
+        let lifted = Constraints {
+            overload_lifted: true,
+            ..*cx
+        };
+        taken().any(|row| hard().all(|f| f.keep(facts, row, &lifted)))
     };
-    let opens = || taken().any(|row| hard().all(|f| f.keep(facts, row, &lifted)));
-    (stage == HasCapacity.name() && opens()).then(|| NotOverloaded.name())
+    (!probe || opens()).then(|| NotOverloaded.name())
 }
 
 const BOUND_FACTOR: (u64, u64) = (5, 4);
@@ -696,14 +702,15 @@ impl Engine {
                 Plan::Epd { encode } => {
                     let canary = entry.canary.as_ref();
                     let taken = canary.and_then(|canary| canary.encode_of(facts));
-                    Some((taken.unwrap_or(encode), entry.vetoed))
+                    Some((taken.unwrap_or(encode), entry))
                 }
                 Plan::Single | Plan::PdPair => None,
             });
-        let Some((index, vetoed)) = epd else {
+        let Some((index, entry)) = epd else {
             *room = turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
             return;
         };
+        let vetoed = entry.vetoed;
         let Some(profile) = self.planned(index) else {
             *room = turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
             return;
@@ -779,9 +786,17 @@ impl Engine {
         };
         let record_over = vetoed == AllVetoed::Steer && !encode_cx.overload_lifted;
         let built_in = self.row_tests[usize::from(index)].is_some();
+        // Hard filters ahead of this index keep, under the lift, every row they kept under the veto.
+        let proven = if !needs || built_in || !record_over {
+            u32::MAX
+        } else {
+            profile
+                .hard_filters()
+                .take_while(|f| lift_invariant(*f))
+                .count() as u32
+        };
         let classify = |row: &Candidate, can_record_over: bool| {
             let mut hard = profile.hard_filters();
-            let mut prefix_unproven = false;
             let mut at = 0u32;
             while let Some(f) = hard.next() {
                 if !f.keep(&encode_facts, row, encode_cx) {
@@ -793,7 +808,7 @@ impl Engine {
                         return EncoderOpen::Rejected;
                     }
                     let rem = hard.len();
-                    if rem == 0 && !prefix_unproven {
+                    if rem == 0 && at <= proven {
                         return EncoderOpen::OverloadedReady;
                     }
                     if built_in {
@@ -804,9 +819,6 @@ impl Engine {
                         };
                     }
                     return EncoderOpen::OverloadedDeferred(at);
-                }
-                if !built_in && !prefix_unproven {
-                    prefix_unproven = !lift_invariant(f);
                 }
                 at += 1;
             }
@@ -843,12 +855,13 @@ impl Engine {
                 key_cx = &unplaced;
             }
             if !side.encoders.any_open() && !held_off {
-                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted);
+                let probe = vetoed != AllVetoed::Steer;
+                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted, probe);
                 let Some(stage) = veto else {
                     *room = gap(encode_gap(&encode, &wanted, any_member));
                     return;
                 };
-                if vetoed != AllVetoed::Steer {
+                if probe {
                     scratch.shed_over = Some(ShedOver::Encoders);
                     *room = turned_away(ShedReason::Saturated, stage, bare);
                     return;
@@ -938,21 +951,35 @@ impl Engine {
             Some(narrowed)
         };
         let mut over_admits = false;
+        let mut any_closed = false;
         if !every_prefill {
             let whole = pools.prefills.len();
-            let track = lift && side.encoders.can_widen();
+            let track = lift
+                && side.encoders.can_widen()
+                && cfg!(any(feature = "wasm", feature = "controller"))
+                && {
+                    let canary = entry.canary.as_ref().filter(|c| c.takes(facts));
+                    let sides =
+                        canary.map_or_else(|| super::live_sides(&entry.binding), |c| c.sides());
+                    sides
+                        .into_iter()
+                        .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()))
+                };
             let deferred = track && side.encoders.has_deferred();
             side.prefill_places.clear();
             let visit = |at: u32| {
                 let c = class_of(at as usize);
                 if side.encoders.open().holds(c) {
                     side.prefill_places.push(at);
-                } else if side.prefill_places.is_empty()
-                    && track
-                    && (!over_admits || deferred)
-                    && side.encoders.note_over_match(c)
-                {
-                    over_admits = true;
+                } else {
+                    any_closed = true;
+                    if side.prefill_places.is_empty()
+                        && track
+                        && (!over_admits || deferred)
+                        && side.encoders.note_over_match(c)
+                    {
+                        over_admits = true;
+                    }
                 }
             };
             let rows = (0..whole).map_while(|at| u32::try_from(at).ok());
@@ -1013,7 +1040,7 @@ impl Engine {
         // Which sides this pass held to its places, for the side shadows an entry reads behind the
         // pass ([`Scratch::beside_encode_pair`]). The last pass to reach this line owns the scratch.
         side.pair_under = Some([prefill_narrowed, !every_decode]);
-        let may_widen = lift && !widened && side.encoders.can_widen();
+        let may_widen = lift && !widened && any_closed && side.encoders.can_widen();
         scratch.want_overload_pair = may_widen;
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
         scratch.want_overload_pair = false;
