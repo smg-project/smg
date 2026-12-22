@@ -5306,31 +5306,31 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
     );
 }
 
+struct ClosableLoads {
+    alive: AtomicBool,
+    closed_tx: watch::Sender<bool>,
+}
+
+impl LoadSource for ClosableLoads {
+    fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.alive
+            .load(Ordering::Acquire)
+            .then(|| common::EngineLoad {
+                running_requests: 4,
+                waiting_requests: 1,
+                token_usage: 0.5,
+                ..common::EngineLoad::default()
+            })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.closed_tx.subscribe())
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_heartbeats() {
     use tonic::Code;
-
-    struct ClosableLoads {
-        alive: AtomicBool,
-        closed_tx: watch::Sender<bool>,
-    }
-
-    impl LoadSource for ClosableLoads {
-        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-            self.alive
-                .load(Ordering::Acquire)
-                .then(|| common::EngineLoad {
-                    running_requests: 4,
-                    waiting_requests: 1,
-                    token_usage: 0.5,
-                    ..common::EngineLoad::default()
-                })
-        }
-
-        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
-            Some(self.closed_tx.subscribe())
-        }
-    }
 
     let (closed_tx, _) = watch::channel(false);
     let source = Arc::new(ClosableLoads {
@@ -5458,6 +5458,100 @@ async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_hear
     };
     assert_eq!(fresh.code(), Code::Unavailable);
     assert_eq!(fresh.message(), "engine is not alive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_load_source_disconnect_terminates_pending_snapshot_kv_event_stream() {
+    use tonic::Code;
+
+    let make_building_relay = || {
+        let relay = KvEventRelay::new(RelayConfig {
+            sources: vec![RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            topic: "kv".to_string(),
+            history_batches: 2,
+            history_bytes: 64 << 20,
+            replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
+            load_tick: Duration::from_millis(20),
+            heartbeat_interval: Duration::from_millis(80),
+            heartbeat_backoff: Duration::from_millis(200),
+        });
+        relay.preload(ranked_batches(1, 4, 1));
+        let hold = {
+            let mut shared = relay.shared.global();
+            let unknown_before = relay.shared.rank(0).unknown_before();
+            let (done, built) = watch::channel(None);
+            let build = Arc::new(SnapshotBuild {
+                cuts: BTreeMap::from([(
+                    Some(0),
+                    RankCut {
+                        through: 4,
+                        unknown_before,
+                    },
+                )]),
+                generation: shared.generation,
+                timestamp: 0.0,
+                built,
+            });
+            shared.snapshot_build = Arc::downgrade(&build);
+            (done, build)
+        };
+        (relay, hold)
+    };
+
+    for poll_after_install in [false, true] {
+        let (closed_tx, _) = watch::channel(false);
+        let source = Arc::new(ClosableLoads {
+            alive: AtomicBool::new(true),
+            closed_tx,
+        });
+        let (relay, _hold) = make_building_relay();
+        let mut stream = relay
+            .subscribe(common::SubscribeKvEventsRequest::default())
+            .expect("stream waiting on snapshot build before load source is installed");
+
+        {
+            let next = stream.next();
+            tokio::pin!(next);
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "stream must park in its snapshot wait before set_load_source"
+            );
+
+            relay.set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+            if poll_after_install {
+                assert!(
+                    futures::poll!(next.as_mut()).is_pending(),
+                    "alive late load source must keep stream parked on snapshot wait"
+                );
+            }
+
+            let dead_at = tokio::time::Instant::now();
+            source.alive.store(false, Ordering::Release);
+            source.closed_tx.send_replace(true);
+
+            let err = timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "snapshot stream hung after late load source disconnect \
+                         (poll_after_install={poll_after_install})"
+                    )
+                })
+                .expect("error item")
+                .expect_err("stream must end with Unavailable");
+            assert_eq!(err.code(), Code::Unavailable);
+            assert_eq!(err.message(), "engine is not alive");
+            assert_eq!(dead_at.elapsed(), Duration::ZERO);
+        }
+
+        assert!(stream.next().await.is_none(), "stream ends after error");
+    }
 }
 
 #[tokio::test(start_paused = true)]

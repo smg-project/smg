@@ -599,6 +599,8 @@ mod load_source {
             })
         }
 
+        /// Turns `true` once the engine is gone for good: `subscribe` then refuses and open streams
+        /// end with `UNAVAILABLE`. Each stream asks once, so a `None` leaves it no death signal.
         fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
             None
         }
@@ -2291,6 +2293,9 @@ impl Subscriber {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => {
                             return Some(self.fail_engine_dead());
+                        }
+                        Ok(()) = self.source_installed.changed(), if !self.engine_closed_checked => {
+                            continue;
                         }
                         waited = built.wait_for(Option::is_some) => match waited {
                             Ok(outcome) => outcome.clone(),
