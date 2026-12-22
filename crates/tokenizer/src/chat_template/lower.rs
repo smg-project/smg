@@ -20,7 +20,9 @@ use minijinja::{
 struct TemplateFacts<'a> {
     abort: bool,
     messages_rebound: bool,
-    slice_assigned_vars: HashSet<&'a str>,
+    slice_seen_vars: HashSet<&'a str>,
+    live_slice_vars: HashSet<&'a str>,
+    live_trail: Vec<(&'a str, bool)>,
     disqualified_slice_vars: HashSet<&'a str>,
     loop_indexed_vars: HashSet<&'a str>,
     slice_candidates: Vec<(&'a str, usize, usize)>,
@@ -65,24 +67,38 @@ impl<'a> TemplateFacts<'a> {
                 Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
                 Stmt::Set(n) => {
                     let Set { target, expr } = &**n;
+                    self.visit_expr(expr, in_loop, false);
                     if let Expr::Var(v) = target {
-                        let is_src = matches!(expr, Expr::Var(r) if r.id == "messages")
-                            || matches!(expr, Expr::Slice(s) if is_const_nonneg_messages_slice(s));
-                        let ok = top_level && is_src && !self.slice_assigned_vars.contains(v.id);
+                        let is_slice =
+                            matches!(expr, Expr::Slice(s) if is_const_nonneg_messages_slice(s));
+                        let is_src = is_slice || matches!(expr, Expr::Var(r) if r.id == "messages");
+                        let ok = top_level
+                            && is_src
+                            && !(is_slice && self.slice_seen_vars.contains(v.id));
                         self.record_binding(v.id, ok);
-                        if let (true, Expr::Slice(s)) = (ok, expr) {
-                            self.slice_assigned_vars.insert(v.id);
-                            let sp = s.span();
-                            self.slice_candidates.push((
-                                v.id,
-                                sp.start_offset as usize,
-                                sp.end_offset as usize,
-                            ));
+                        if ok {
+                            if let Expr::Slice(s) = expr {
+                                self.slice_seen_vars.insert(v.id);
+                                if self.live_slice_vars.insert(v.id) {
+                                    self.live_trail.push((v.id, true));
+                                    #[cfg(test)]
+                                    tests::count_branch_op(1);
+                                }
+                                let sp = s.span();
+                                self.slice_candidates.push((
+                                    v.id,
+                                    sp.start_offset as usize,
+                                    sp.end_offset as usize,
+                                ));
+                            } else if self.live_slice_vars.remove(v.id) {
+                                self.live_trail.push((v.id, false));
+                                #[cfg(test)]
+                                tests::count_branch_op(1);
+                            }
                         }
                     } else {
                         self.bind_target(target, in_loop);
                     }
-                    self.visit_expr(expr, in_loop, false);
                 }
                 Stmt::SetBlock(n) => {
                     let SetBlock {
@@ -124,13 +140,35 @@ impl<'a> TemplateFacts<'a> {
                         false_body,
                     } = &**n;
                     self.visit_expr(expr, in_loop, false);
-                    let saved = top_level.then(|| self.slice_assigned_vars.clone());
-                    self.visit_stmts(true_body, top_level, in_loop);
-                    let after_true =
-                        saved.map(|b| std::mem::replace(&mut self.slice_assigned_vars, b));
-                    self.visit_stmts(false_body, top_level, in_loop);
-                    if let Some(after_true) = after_true {
-                        self.slice_assigned_vars.extend(after_true);
+                    if top_level {
+                        let mark = self.live_trail.len();
+                        self.visit_stmts(true_body, true, in_loop);
+                        let true_live: Vec<_> = self.live_trail[mark..]
+                            .iter()
+                            .filter_map(|&(name, _)| {
+                                self.live_slice_vars.contains(name).then_some(name)
+                            })
+                            .collect();
+                        #[cfg(test)]
+                        tests::count_branch_op(self.live_trail.len() - mark);
+                        for (name, added) in self.live_trail.drain(mark..).rev() {
+                            if added {
+                                self.live_slice_vars.remove(name);
+                            } else {
+                                self.live_slice_vars.insert(name);
+                            }
+                        }
+                        self.visit_stmts(false_body, true, in_loop);
+                        for name in true_live {
+                            if self.live_slice_vars.insert(name) {
+                                self.live_trail.push((name, true));
+                                #[cfg(test)]
+                                tests::count_branch_op(1);
+                            }
+                        }
+                    } else {
+                        self.visit_stmts(true_body, false, in_loop);
+                        self.visit_stmts(false_body, false, in_loop);
                     }
                 }
                 Stmt::Macro(n) => {
@@ -198,7 +236,9 @@ impl<'a> TemplateFacts<'a> {
                 } = &**n;
                 if in_loop && !matches!(subscript_expr, Expr::Const(_)) {
                     if let Expr::Var(var) = expr {
-                        self.loop_indexed_vars.insert(var.id);
+                        if self.live_slice_vars.contains(var.id) {
+                            self.loop_indexed_vars.insert(var.id);
+                        }
                     }
                 }
                 self.visit_expr(expr, in_loop, true);
@@ -300,39 +340,6 @@ fn is_const_nonneg_messages_slice(slice: &Slice<'_>) -> bool {
         && slice.stop.as_ref().is_none_or(is_nonneg_int_const)
 }
 
-/// Fast byte prefilter: any eligible `messages[const:const]` slice contains
-/// `messages` followed by optional ASCII whitespace, `[`, and `:` before `]`.
-fn may_slice_messages(template: &str) -> bool {
-    let bytes = template.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = memchr::memmem::find(&bytes[offset..], b"messages") {
-        let after = offset + rel + 8;
-        let ws = bytes[after..]
-            .iter()
-            .take_while(|b| b.is_ascii_whitespace())
-            .count();
-        #[cfg(test)]
-        tests::count_scan(ws + 1);
-        if bytes.get(after + ws) == Some(&b'[') {
-            let inside = &bytes[after + ws + 1..];
-            let found = memchr::memchr2(b':', b']', inside);
-            #[cfg(test)]
-            tests::count_scan(found.map_or(inside.len(), |at| at + 1));
-            let Some(at) = found else {
-                return false;
-            };
-            if inside[at] == b':' {
-                return true;
-            }
-            // Every `messages` before this `]` stops at it too: resume there.
-            offset = after + ws + 1 + at;
-            continue;
-        }
-        offset = after;
-    }
-    false
-}
-
 fn apply_splices(template: &str, mut splices: Vec<(usize, usize, String)>) -> Option<String> {
     if splices.is_empty() {
         return None;
@@ -365,7 +372,7 @@ pub(super) fn materialize_indexed_slices_from_ast(
     if tests::is_disabled() {
         return None;
     }
-    if !may_slice_messages(template) {
+    if !(template.contains("messages") && template.contains('[') && template.contains(':')) {
         return None;
     }
     let Stmt::Template(root) = ast else {
@@ -391,7 +398,7 @@ pub(super) fn materialize_indexed_slices_from_ast(
 /// Parses `template` (when it may slice `messages`) and materializes verified
 /// loop-indexed constant slices of `messages`, returning `None` if untouched.
 pub(super) fn materialize_indexed_slices(template: &str) -> Option<String> {
-    if !may_slice_messages(template) {
+    if !(template.contains("messages") && template.contains('[') && template.contains(':')) {
         return None;
     }
     let ast = parse(template, "chat", SyntaxConfig, WhitespaceConfig::default()).ok()?;
@@ -409,7 +416,7 @@ mod tests {
 
     std::thread_local! {
         static DISABLE_FOR_TEST: Cell<bool> = const { Cell::new(false) };
-        pub(super) static PREFILTER_SCANNED: Cell<usize> = const { Cell::new(0) };
+        pub(super) static BRANCH_OPS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn is_disabled() -> bool {
@@ -427,8 +434,8 @@ mod tests {
         f()
     }
 
-    pub(super) fn count_scan(n: usize) {
-        PREFILTER_SCANNED.with(|c| c.set(c.get() + n));
+    pub(super) fn count_branch_op(n: usize) {
+        BRANCH_OPS.with(|c| c.set(c.get() + n));
     }
 
     #[test]
@@ -490,134 +497,25 @@ mod tests {
         assert!(materialize_indexed_slices_from_ast(&full[..cut], &ast).is_none());
     }
 
-    fn may_slice_messages_ref(template: &str) -> bool {
-        let bytes = template.as_bytes();
-        let needle = b"messages";
-        let mut offset = 0;
-        while let Some(rel) = memchr::memmem::find(&bytes[offset..], needle) {
-            let after = offset + rel + needle.len();
-            let rest = &bytes[after..];
-            let trimmed = rest
-                .iter()
-                .position(|byte| !byte.is_ascii_whitespace())
-                .map_or(&[][..], |index| &rest[index..]);
-            if let Some(inside) = trimmed.strip_prefix(b"[") {
-                for &byte in inside {
-                    if byte == b':' {
-                        return true;
-                    }
-                    if byte == b']' {
-                        break;
-                    }
-                }
-            }
-            offset = after;
-        }
-        false
-    }
-
     #[test]
-    fn may_slice_messages_linear_matches_reference_on_200k_and_fixtures() {
-        for case in [
-            "",
-            "messages[:]",
-            "messages[messages[]:]",
-            "messages[a]messages[:]",
-            "messages[a]:messages[:]",
-            "messages[messages[a]:]",
-            "messages[a]messages[b]:",
-            "messages  \n\t [1:]",
-            "messages  \n\t [1]",
-            "messages[messages[messages[]:]:]",
-        ] {
-            assert_eq!(
-                may_slice_messages(case),
-                may_slice_messages_ref(case),
-                "named case: {case:?}"
-            );
+    fn branch_liveness_work_is_linear_on_1000_sets_and_1000_ifs() {
+        let mut tmpl = String::with_capacity(64_000);
+        for i in 0..1_000 {
+            tmpl.push_str(&format!("{{%- set v{i} = messages[1:] -%}}"));
         }
-
-        let alphabet = ["messages", "[", "]", ":", " ", "\n", "a"];
-        let mut buf = String::with_capacity(256);
-        for seed in 0..200_000u64 {
-            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA24B_AED4_963E_E407;
-            let mut next = || {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                s as usize
-            };
-            let target_len = next() % 201;
-            buf.clear();
-            while buf.len() < target_len {
-                let tok = alphabet[next() % alphabet.len()];
-                if buf.len() + tok.len() <= 200 {
-                    buf.push_str(tok);
-                } else {
-                    buf.push('a');
-                }
-            }
-            assert_eq!(
-                may_slice_messages(&buf),
-                may_slice_messages_ref(&buf),
-                "seed={seed}: {buf:?}"
-            );
+        for _ in 0..1_000 {
+            tmpl.push_str("{%- if true -%}x{%- else -%}y{%- endif -%}");
         }
+        tmpl.push_str("{%- for i in range(v0 | length) -%}{{ v0[i] }}{%- endfor -%}");
 
-        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let mut fixture_count = 0usize;
-        if let Ok(entries) = std::fs::read_dir(&fixtures_dir) {
-            for entry in entries.flatten() {
-                let jinja = entry.path().join("chat_template.jinja");
-                if let Ok(src) = std::fs::read_to_string(&jinja) {
-                    assert_eq!(
-                        may_slice_messages(&src),
-                        may_slice_messages_ref(&src),
-                        "fixture {}",
-                        jinja.display()
-                    );
-                    fixture_count += 1;
-                }
-            }
-        }
-        assert!(fixture_count > 0, "expected checked-in fixture templates");
-    }
-
-    #[test]
-    fn may_slice_messages_work_is_linear_on_hostile_and_real_shapes() {
-        let rep_open = "messages[".repeat(8_192);
-        let rep_comment = format!("{{# {rep_open} #}}");
-        let rep_then_slice = format!("{rep_open}]messages[:]");
-        let mut rep_far_close = rep_open.clone();
-        rep_far_close.push(']');
-        let rep_spaces = "messages   [".repeat(1_000);
-        let mut rep_spaces_close = rep_spaces.clone();
-        rep_spaces_close.push(']');
-        let minimax = include_str!("../../tests/fixtures/minimax_m2/chat_template.jinja");
-
-        for (label, tmpl, expect) in [
-            ("repeated_open_8192", rep_open.as_str(), false),
-            ("repeated_comment_8192", rep_comment.as_str(), false),
-            ("repeated_then_slice_8192", rep_then_slice.as_str(), true),
-            ("repeated_far_close_8192", rep_far_close.as_str(), false),
-            ("repeated_spaces", rep_spaces.as_str(), false),
-            (
-                "repeated_spaces_far_close",
-                rep_spaces_close.as_str(),
-                false,
-            ),
-            ("minimax_m2_fixture", minimax, true),
-        ] {
-            PREFILTER_SCANNED.with(|n| n.set(0));
-            let got = may_slice_messages(tmpl);
-            let scanned = PREFILTER_SCANNED.with(Cell::get);
-            assert_eq!(got, expect, "{label}: boolean mismatch");
-            assert!(
-                scanned <= 2 * tmpl.len(),
-                "{label}: scanned {scanned} bytes for {} byte input (quadratic)",
-                tmpl.len()
-            );
-        }
+        BRANCH_OPS.with(|c| c.set(0));
+        let lowered = materialize_indexed_slices(&tmpl);
+        let ops = BRANCH_OPS.with(Cell::get);
+        assert!(lowered.is_some(), "v0 slice must still materialize");
+        assert!(
+            ops <= 2_000,
+            "expected linear branch liveness ops for 1000 sets + 1000 ifs, got {ops}"
+        );
     }
 
     #[test]
