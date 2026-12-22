@@ -676,12 +676,11 @@ fn kept_f32_strip_stride(strip: &[u8], cols: usize) -> Option<usize> {
 fn kept_f32_patch_planes<'a>(
     runs: &mut std::slice::ChunksExactMut<'a, u8>,
 ) -> Option<[&'a mut [[u8; KEPT_F32_ROW_BYTES]; PATCH_SIZE]; 3]> {
-    let run = runs.next()?;
-    let [p_r, p_g, p_b] = run.get_mut(..3 * KEPT_F32_PLANE_BYTES).and_then(|r| {
-        r.as_chunks_mut::<KEPT_F32_PLANE_BYTES>()
-            .0
-            .first_chunk_mut::<3>()
-    })?;
+    let run: &'a mut [u8; 3 * KEPT_F32_PLANE_BYTES] = runs.next()?.try_into().ok()?;
+    let [p_r, p_g, p_b] = run
+        .as_chunks_mut::<KEPT_F32_PLANE_BYTES>()
+        .0
+        .first_chunk_mut::<3>()?;
     let r = p_r
         .as_chunks_mut::<KEPT_F32_ROW_BYTES>()
         .0
