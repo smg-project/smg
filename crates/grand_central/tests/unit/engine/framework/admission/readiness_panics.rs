@@ -2,20 +2,25 @@
 //! leaking a zero deadline onto unrelated models sharing `Admitted::valid_through`.
 
 use std::{
+    future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
+    pin::pin,
     sync::{
         atomic::{
             AtomicBool,
             Ordering::{Relaxed, SeqCst},
         },
-        Arc,
+        mpsc, Arc,
     },
+    task::{Context, Poll, Wake, Waker},
+    thread,
     time::{Duration, Instant},
 };
 
 use axum::{routing::get, Json, Router};
+use serde_json::json;
 use smg_worker::{
-    identity::basic::{ConnectionMode, Worker},
+    identity::basic::{ConnectionMode, Worker, WorkerLoadGuard},
     load::{
         monitor::poll_group_once_for_test,
         state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
@@ -29,14 +34,28 @@ use smg_worker::{
 use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
-    expiring_queued_rule, load_limit, on_join_runtime_state, on_takes_step, queued_and_sent,
-    worker_id, Admitted, BandEntries, CostTerm, DecisionClock, DispatchCredit, Hold,
-    IncrementalSink, LoadLimitRule, LoadLimits, Part, QueuedSample, Role, SentSettings, WorkerId,
-    WorkerVerdict, COUNT_ONLY, FIRST, MAX_AGE, MODEL, QUEUED,
+    clear_set_step, expiring_queued_rule, load_limit, on_forget_step, on_join_runtime_state,
+    on_set_step, on_takes_step, queued_and_sent, worker_id, Admitted, BandEntries, CostTerm,
+    DecisionClock, DispatchCredit, Hold, IncrementalSink, LoadLimitRule, LoadLimits, Part,
+    QueuedSample, Role, SentSettings, WorkerId, WorkerVerdict, COUNT_ONLY, FIRST, MAX_AGE, MODEL,
+    QUEUED,
 };
 use crate::{
-    document::spec::QueueOrder,
-    engine::framework::admission::{booked::Under, BandTerms},
+    document::spec::{Admission, AppliedSpec, PolicySpec, QueueOrder},
+    engine::{
+        decision::Target,
+        framework::admission::{
+            booked::{Key as BookedKey, Under},
+            BandTerms,
+        },
+        in_process::{lists::PublishedList, InProcess, WorkerLists},
+        DecisionEngine, PlaceRequest, Ticket, Turn, Unplaced,
+    },
+    stages::registry::StageRegistry,
+    tracking::{
+        lease::{Lease, Side},
+        Placed, Placement,
+    },
 };
 
 /// A queue depth without `held`, so this worker sets no deadline in `Admitted::valid_through`.
@@ -1230,6 +1249,786 @@ async fn mid_read_withdrawal_does_not_let_sized_ticket_book_when_no_worker_fits(
                 "{queue_order:?}: a 1-token ticket must still fit on worker B"
             );
             lim.unbook(FIRST);
+        }
+    }
+}
+
+fn pair_band_entries() -> BandEntries {
+    BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            limit_percent: 100,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        },
+    ])
+}
+
+#[tokio::test]
+async fn restate_closing_decode_pool_latches_upper_band_before_later_readiness_panic() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill_a = ready_worker("http://open-band-prefill-a:8000", MODEL);
+    let prefill_b = ready_worker("http://open-band-prefill-b:8000", MODEL);
+    let decode_c = ready_worker("http://open-band-decode-c:8000", MODEL);
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_d = panicking_readiness(
+        ready_worker("http://open-band-panic-d:8000", "model-d"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    for w in [&prefill_a, &prefill_b, &decode_c, &worker_d] {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let t_poll = Instant::now();
+    for (w, q) in [
+        (&prefill_a, 5),
+        (&prefill_b, 5),
+        (&decode_c, 5),
+        (&worker_d, 0),
+    ] {
+        monitor.apply_pushed_load(w, 0, &PlainQueuedSample(q), t_poll);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let t_step = t_poll + Duration::from_secs(1);
+    monitor.apply_pushed_load(&decode_c, 0, &PlainQueuedSample(10), t_step);
+    monitor.flush_pushed_for_test();
+    monitor.apply_pushed_load(&worker_d, 0, &PlainQueuedSample(1), t_step);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let changed: Vec<&str> = s1
+        .changed_since(s0.cursor())
+        .expect("two updates stay in incremental replay window")
+        .collect();
+    assert_eq!(changed, vec![decode_c.url(), worker_d.url()]);
+
+    monitor.apply_pushed_load(
+        &decode_c,
+        0,
+        &PlainQueuedSample(5),
+        t_step + Duration::from_secs(1),
+    );
+    monitor.flush_pushed_for_test();
+    let s2 = monitor.load_snapshot();
+
+    let id_a = worker_id(&*prefill_a);
+    let id_b = worker_id(&*prefill_b);
+    let id_c = worker_id(&*decode_c);
+    let id_d = worker_id(&*worker_d);
+    let prefills: Arc<[Arc<dyn Worker>]> =
+        Arc::from([Arc::clone(&prefill_a), Arc::clone(&prefill_b)]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode_c)]);
+    let list_d: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_d)]);
+
+    for panic_flag in [&panic_rs, &panic_st] {
+        let mut admitted = Admitted::new(2);
+        let prefill_rule = LoadLimitRule {
+            role: "prefill",
+            index: 0,
+            pool: 0,
+            ..queued_and_sent(10.0)
+        };
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            index: 1,
+            pool: 1,
+            ..queued_and_sent(10.0)
+        };
+        admitted.admit(
+            "pair-bands",
+            (-100, -1),
+            vec![prefill_rule, decode_rule],
+            Hold {
+                enforce: true,
+                entries: pair_band_entries(),
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        admitted.admit(
+            "other",
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [1],
+        );
+        let lim = admitted.load_limits(0, MODEL).expect("pair-bands");
+        let lim_d = admitted.load_limits(1, "model-d").expect("other");
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
+        let t3 = t2 + Duration::from_secs(1);
+
+        admitted.staffed(
+            &lim,
+            0,
+            (&prefills, &[id_a, id_b], None),
+            Some(&s0),
+            &clock,
+            t0,
+        );
+        admitted.staffed(&lim, 1, (&decodes, &[id_c], None), Some(&s0), &clock, t0);
+        admitted.staffed(&lim_d, 0, (&list_d, &[id_d], None), Some(&s0), &clock, t0);
+        admitted.reported(&s0, &clock, t0);
+        assert!(lim.open_at(0), "100% band starts open");
+        assert!(!lim.open_at(1), "50% band starts closed");
+
+        panic_flag.store(true, SeqCst);
+        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
+        assert!(res.is_err(), "worker_d readiness panic must unwind");
+
+        assert_eq!(lim.pools[1].free[0].load(SeqCst), 0);
+        assert!(
+            !lim.open_at(0),
+            "restating decode C to 10 must close the 100% band before a later readiness panic"
+        );
+        assert!(!lim.open_at(1));
+        assert!(!lim.open());
+
+        panic_flag.store(false, SeqCst);
+        admitted.reported(&s1, &clock, t2);
+        assert!(!lim.open_at(0));
+
+        admitted.reported(&s2, &clock, t3);
+        assert!(lim.open_at(0), "100% band reopens once decode C recovers");
+        assert!(!lim.open_at(1));
+    }
+}
+
+#[tokio::test]
+async fn withdrawn_prefill_closes_upper_band_when_peer_decode_pool_filled_earlier_before_readiness_panic(
+) {
+    let (url_b, serve_empty_b, mut server) = start_loads_server(5).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill_a = ready_worker("http://peer-band-prefill-a:8000", MODEL);
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let prefill_b = panicking_readiness(
+        ready_worker(&url_b, "poll-peer-b"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let decode_c = ready_worker("http://peer-band-decode-c:8000", MODEL);
+    for w in [&prefill_a, &prefill_b, &decode_c] {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group_b = WorkerGroupKey {
+        model_id: "poll-peer-b".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+
+    monitor.apply_pushed_load(&prefill_a, 0, &PlainQueuedSample(5), poll_at);
+    monitor.apply_pushed_load(&decode_c, 0, &PlainQueuedSample(5), poll_at);
+    monitor.flush_pushed_for_test();
+    poll_group_once_for_test(&monitor, &group_b, interval, poll_at).await;
+    let s0 = monitor.load_snapshot();
+    assert!(s0
+        .report_for(&prefill_b)
+        .is_some_and(|(r, _)| r.total_waiting_reqs() == 5));
+
+    let t_step = poll_at + interval;
+    monitor.apply_pushed_load(&decode_c, 0, &PlainQueuedSample(10), t_step);
+    monitor.flush_pushed_for_test();
+    serve_empty_b.store(true, SeqCst);
+    poll_group_once_for_test(&monitor, &group_b, interval, t_step).await;
+    let s1 = monitor.load_snapshot();
+    assert!(matches!(
+        s1.update_for(&prefill_b),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+    let changed: Vec<&str> = s1
+        .changed_since(s0.cursor())
+        .expect("two updates stay in incremental replay window")
+        .collect();
+    assert_eq!(changed, vec![decode_c.url(), prefill_b.url()]);
+
+    monitor.apply_pushed_load(
+        &decode_c,
+        0,
+        &PlainQueuedSample(5),
+        t_step + Duration::from_secs(1),
+    );
+    monitor.flush_pushed_for_test();
+    let s2 = monitor.load_snapshot();
+    server.abort_all();
+
+    let id_a = worker_id(&*prefill_a);
+    let id_b = worker_id(&*prefill_b);
+    let id_c = worker_id(&*decode_c);
+    let prefills: Arc<[Arc<dyn Worker>]> =
+        Arc::from([Arc::clone(&prefill_a), Arc::clone(&prefill_b)]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode_c)]);
+
+    for panic_flag in [&panic_rs, &panic_st] {
+        let mut admitted = Admitted::new(1);
+        let prefill_rule = LoadLimitRule {
+            role: "prefill",
+            index: 0,
+            pool: 0,
+            ..queued_and_sent(10.0)
+        };
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            index: 1,
+            pool: 1,
+            ..queued_and_sent(10.0)
+        };
+        admitted.admit(
+            "pair-bands",
+            (-100, -1),
+            vec![prefill_rule, decode_rule],
+            Hold {
+                enforce: true,
+                entries: pair_band_entries(),
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        let lim = admitted.load_limits(0, MODEL).expect("pair-bands");
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
+        let t3 = t2 + Duration::from_secs(1);
+
+        admitted.staffed(
+            &lim,
+            0,
+            (&prefills, &[id_a, id_b], None),
+            Some(&s0),
+            &clock,
+            t0,
+        );
+        admitted.staffed(&lim, 1, (&decodes, &[id_c], None), Some(&s0), &clock, t0);
+        admitted.reported(&s0, &clock, t0);
+        assert_eq!(lim.pools[0].free[0].load(SeqCst), 2);
+        assert_eq!(lim.pools[1].free[0].load(SeqCst), 1);
+        assert!(lim.open_at(0), "100% band starts open");
+        assert!(!lim.open_at(1), "50% band starts closed");
+
+        panic_flag.store(true, SeqCst);
+        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
+        assert!(res.is_err(), "prefill_b readiness panic must unwind");
+
+        assert_eq!(lim.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(lim.pools[1].free[0].load(SeqCst), 0);
+        assert!(
+            !lim.open_at(0),
+            "upper band must close when peer decode pool filled before withdrawal readiness panic"
+        );
+        assert!(!lim.open_at(1));
+        assert!(!lim.open());
+
+        panic_flag.store(false, SeqCst);
+        admitted.reported(&s1, &clock, t2);
+        assert!(!lim.open_at(0));
+
+        admitted.reported(&s2, &clock, t3);
+        assert!(lim.open_at(0), "100% band reopens once decode C recovers");
+        assert!(!lim.open_at(1));
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_does_not_recount_completed_sends_on_independent_send_limit() {
+    let (url_a, serve_empty_a, mut server) = start_loads_server(0).await;
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker(&url_a, "poll-send-a"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group_a = WorkerGroupKey {
+        model_id: "poll-send-a".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at).await;
+    let s0 = monitor.load_snapshot();
+    assert!(s0
+        .report_for(&worker_a)
+        .is_some_and(|(r, _)| r.total_waiting_reqs() == 0));
+
+    serve_empty_a.store(true, SeqCst);
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at + interval).await;
+    let s1 = monitor.load_snapshot();
+    assert!(matches!(
+        s1.update_for(&worker_a),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+    server.abort_all();
+
+    let id_a = worker_id(&*worker_a);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+
+    for panic_flag in [None, Some(&panic_rs), Some(&panic_st)] {
+        let mut admitted = Admitted::new(1);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let report_rule = load_limit(&[(QUEUED, 1.0)], 10.0, None);
+        let send_rule = LoadLimitRule {
+            index: 1,
+            reopen: 50,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally))
+        };
+        admitted.admit(
+            "split-rules",
+            (i32::MIN, -1),
+            vec![report_rule, send_rule],
+            Hold {
+                enforce: true,
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        let admitted = Arc::new(admitted);
+        let lim = admitted.load_limits(0, MODEL).expect("split-rules");
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+
+        admitted.staffed(&lim, 0, (&list_a, &[id_a], None), Some(&s0), &clock, t0);
+        admitted.reported(&s0, &clock, t0);
+        assert_eq!(lim.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(overloaded(&admitted, &lim, id_a), Some(false));
+
+        let target = Target {
+            id: id_a,
+            ..Target::default()
+        };
+        let lease4 = Lease {
+            issued_micros: clock.micros(t0),
+            tokens: 4,
+            ..Lease::default()
+        };
+        tally.dispatched(&lease4, &target, Side::Single, 0, || true);
+        admitted.sent(
+            id_a,
+            0,
+            Part {
+                tokens: 4,
+                uncached: 0,
+            },
+        );
+        tally.send_ended(0, (id_a, 0), &lease4, Side::Single, 0);
+        admitted.ended_on((id_a, 0));
+
+        if let Some(flag) = panic_flag {
+            flag.store(true, SeqCst);
+        }
+        let injected = Arc::new(AtomicBool::new(false));
+        let injected_hook = Arc::clone(&injected);
+        let admitted_hook = Arc::clone(&admitted);
+        let lim_hook = Arc::clone(&lim);
+        let _hook = on_forget_step(move |who| {
+            if who == id_a && !injected_hook.swap(true, SeqCst) {
+                assert!(admitted_hook.record(
+                    BookedKey::Seed(1),
+                    &lim_hook,
+                    Part {
+                        tokens: 6,
+                        uncached: 0,
+                    },
+                    FIRST,
+                    &target,
+                ));
+            }
+        });
+
+        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
+        drop(_hook);
+        if let Some(flag) = panic_flag {
+            flag.store(false, SeqCst);
+            assert!(res.is_err(), "armed readiness panic must unwind");
+        } else {
+            assert!(res.is_ok(), "unarmed withdrawal must succeed");
+        }
+
+        assert!(injected.load(SeqCst), "withdrawal hook must run");
+        assert_eq!(
+            overloaded(&admitted, &lim, id_a),
+            Some(false),
+            "6 live tokens during withdrawal must not recount completed 4-token send against 10/5 limit"
+        );
+        assert_eq!(
+            lim.pools[0].free[0].load(SeqCst),
+            1,
+            "independent sent.tokens limit must stay open at 6/10"
+        );
+        assert!(lim.open());
+    }
+}
+
+struct RecordingWake(AtomicBool);
+
+impl Wake for RecordingWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+fn recording_waker() -> (Arc<RecordingWake>, Waker) {
+    let wake = Arc::new(RecordingWake(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&wake));
+    (wake, waker)
+}
+
+struct ClearSetStepGuard;
+
+impl Drop for ClearSetStepGuard {
+    fn drop(&mut self) {
+        clear_set_step();
+    }
+}
+
+fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
+    let worker = Arc::clone(&placement.worker);
+    let side = Box::new(placement.kept().sides().0);
+    Placed::by_engine(worker, Some(side), None).guard(None)
+}
+
+fn counting_hosted(spec: &PolicySpec) -> &'static InProcess {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(spec, &catalog, &[]).expect("spec validates");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+fn single_in_flight_and_queued_spec() -> PolicySpec {
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "random" }
+        },
+        "bindings": [{ "match": { "model": MODEL }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("policy spec");
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [
+                { "limit": 5, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }
+            ]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+        }
+    }))
+    .expect("admission");
+    spec.admissions.insert("batch".to_owned(), admission);
+    spec
+}
+
+#[tokio::test]
+async fn guard_release_during_withdrawal_wakes_waiter_after_readiness_panic() {
+    let (url_a, serve_empty_a, mut server) = start_loads_server(0).await;
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker(&url_a, "poll-wake-a"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group_a = WorkerGroupKey {
+        model_id: "poll-wake-a".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at).await;
+    let s0 = monitor.load_snapshot();
+
+    serve_empty_a.store(true, SeqCst);
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at + interval).await;
+    let s1 = monitor.load_snapshot();
+    assert!(matches!(
+        s1.update_for(&worker_a),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+    server.abort_all();
+
+    let id_a = worker_id(&*worker_a);
+    let spec = single_in_flight_and_queued_spec();
+
+    for panic_flag in [&panic_rs, &panic_st] {
+        let engine = counting_hosted(&spec);
+        let list = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let place = |ticket: Option<Ticket>| {
+            engine.place(&PlaceRequest {
+                priority: -100,
+                ticket,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+            })
+        };
+
+        let guard = placed_guard(place(None).expect("first request acquires sole in-flight slot"));
+        assert_eq!(worker_a.load(), 1);
+        let t0 = Instant::now();
+        engine.reported(&s0, t0);
+        assert_eq!(engine.upkeep_faults(), 0);
+
+        let Err(Unplaced::Held(ticket)) = place(None) else {
+            panic!("second request must wait while sent.in_flight is at limit 1");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!woke.0.load(SeqCst));
+
+        let (go_drop_tx, go_drop_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let rt = tokio::runtime::Handle::current();
+        let releaser = thread::spawn(move || {
+            let _entered = rt.enter();
+            go_drop_rx.recv().expect("wait for withdrawal hook");
+            drop(guard);
+            let _ = dropped_tx.send(());
+        });
+
+        let lim = engine.with_spec(|spec| {
+            spec.engine()
+                .admitted()
+                .expect("admitted")
+                .load_limits(0, MODEL)
+                .expect("batch")
+        });
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        let lim_hook = Arc::clone(&lim);
+        let _hook = on_forget_step(move |who| {
+            if who == id_a && !fired_hook.swap(true, SeqCst) {
+                go_drop_tx.send(()).expect("trigger guard drop");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if dropped_rx.try_recv().is_ok() || lim_hook.pools[0].free[0].load(SeqCst) > 0 {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            }
+        });
+
+        panic_flag.store(true, SeqCst);
+        engine.reported(&s1, t0 + Duration::from_secs(1));
+        drop(_hook);
+        panic_flag.store(false, SeqCst);
+        releaser.join().expect("releaser thread completes");
+
+        assert!(fired.load(SeqCst), "withdrawal hook must run");
+        assert_eq!(worker_a.load(), 0);
+        assert_eq!(engine.upkeep_faults(), 1);
+        assert!(
+            woke.0.load(SeqCst),
+            "guard release during withdrawal must wake waiter despite readiness panic"
+        );
+        tokio::select! {
+            biased;
+            res = turn => assert_eq!(res, Turn::Now),
+            () = tokio::task::yield_now() => panic!("waiting ticket missed wake after withdrawal readiness panic"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_guard_release_during_restate_wakes_waiter_after_later_readiness_panic() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker_a = ready_worker("http://defer-wake-a:8000", MODEL);
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_b = panicking_readiness(
+        ready_worker("http://defer-wake-b:8000", "model-b"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    assert!(registry.register(Arc::clone(&worker_b)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let t_poll = Instant::now();
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(0), t_poll);
+    monitor.apply_pushed_load(&worker_b, 0, &PlainQueuedSample(0), t_poll);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let t_step = t_poll + Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker_a, 0, &PlainQueuedSample(1), t_step);
+    monitor.flush_pushed_for_test();
+    monitor.apply_pushed_load(&worker_b, 0, &PlainQueuedSample(1), t_step);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let changed: Vec<&str> = s1
+        .changed_since(s0.cursor())
+        .expect("two updates stay in incremental replay window")
+        .collect();
+    assert_eq!(changed, vec![worker_a.url(), worker_b.url()]);
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "random" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "batch_b" }
+        ]
+    }))
+    .expect("two-model policy spec");
+    let adm_a: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [
+                { "limit": 5, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }
+            ]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+        }
+    }))
+    .expect("admission a");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 5, "metrics": [{ "name": "load.queued" }] }]
+        }
+    }))
+    .expect("admission b");
+    spec.admissions.insert("batch_a".to_owned(), adm_a);
+    spec.admissions.insert("batch_b".to_owned(), adm_b);
+
+    for panic_flag in [&panic_rs, &panic_st] {
+        let engine = counting_hosted(&spec);
+        let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+        drop(
+            engine
+                .place(&PlaceRequest {
+                    priority: -100,
+                    ..PlaceRequest::of("model-b", WorkerLists::Single(list_b.lent()))
+                })
+                .expect("seed model-b worker in Admitted"),
+        );
+
+        let place_a = |ticket: Option<Ticket>| {
+            engine.place(&PlaceRequest {
+                priority: -100,
+                ticket,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+            })
+        };
+        let guard =
+            placed_guard(place_a(None).expect("first request acquires sole in-flight slot"));
+        assert_eq!(worker_a.load(), 1);
+        let t0 = Instant::now();
+        engine.reported(&s0, t0);
+        assert_eq!(engine.upkeep_faults(), 0);
+
+        let Err(Unplaced::Held(ticket)) = place_a(None) else {
+            panic!("second request must wait while sent.in_flight is at limit 1");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!woke.0.load(SeqCst));
+
+        let (go_drop_tx, go_drop_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let rt = tokio::runtime::Handle::current();
+        let releaser = thread::spawn(move || {
+            let _entered = rt.enter();
+            go_drop_rx.recv().expect("wait for restate turn hook");
+            drop(guard);
+            dropped_tx.send(()).expect("signal guard dropped");
+        });
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        let _clear = ClearSetStepGuard;
+        on_set_step(move || {
+            if !fired_hook.swap(true, SeqCst) {
+                go_drop_tx.send(()).expect("trigger deferred guard drop");
+                dropped_rx.recv().expect("wait for deferred guard drop");
+            }
+        });
+
+        panic_flag.store(true, SeqCst);
+        engine.reported(&s1, t0 + Duration::from_secs(1));
+        drop(_clear);
+        panic_flag.store(false, SeqCst);
+        releaser.join().expect("releaser thread completes");
+
+        assert!(fired.load(SeqCst), "restate turn hook must run");
+        assert_eq!(worker_a.load(), 0);
+        assert_eq!(engine.upkeep_faults(), 1);
+        assert!(
+            woke.0.load(SeqCst),
+            "deferred guard release drained before later readiness panic must wake waiter"
+        );
+        tokio::select! {
+            biased;
+            res = turn => assert_eq!(res, Turn::Now),
+            () = tokio::task::yield_now() => panic!("waiting ticket missed owed wake after failed publication"),
         }
     }
 }

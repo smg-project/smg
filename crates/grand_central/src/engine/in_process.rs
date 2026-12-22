@@ -959,11 +959,12 @@ impl InProcess {
                     ..Target::default()
                 };
                 let now = Instant::now();
-                door.word_caught(|| {
-                    if admitted.restated_of_added(&target, &door.clock, now) {
-                        door.tickets.reported(&*document, now);
-                    }
-                });
+                if door
+                    .word_caught(|| admitted.restated_of_added(&target, &door.clock, now))
+                    .unwrap_or_else(|| admitted.takes_owed())
+                {
+                    door.word_caught(|| door.tickets.reported(&*document, now));
+                }
             }
         }
         let lease = lease?;
@@ -2710,8 +2711,16 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
-        let _deferred = self.admitted_swept(now);
-        self.tickets.sweep(&*self.in_force(), now);
+        let _deferred = self.held(|| self.admitted_swept(now));
+        let document = self.in_force();
+        if _deferred.is_none() {
+            let _ = document
+                .spec
+                .engine()
+                .admitted()
+                .is_some_and(|admitted| admitted.takes_owed());
+        }
+        self.tickets.sweep(&*document, now);
         self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);

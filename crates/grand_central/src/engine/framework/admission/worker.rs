@@ -303,7 +303,9 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
+    /// Returns whether any enforced queue level lost room.
+    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+        let mut took = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
@@ -311,10 +313,12 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    took |= had && !has;
                 }
             }
         }
         self.moved_counted(pool, was, is);
+        took
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -643,7 +647,7 @@ impl Since {
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                let _ = load_limits.moved(self.pool, was, was | marks);
                 true
             }
         };
@@ -832,7 +836,9 @@ impl Since {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
+                        if self.load_limits.moved(self.pool, was, next) {
+                            self.load_limits.close_only();
+                        }
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
@@ -856,7 +862,9 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        if self.load_limits.moved(self.pool, was, was | UNCOUNTED) {
+            self.load_limits.close_only();
+        }
     }
 
     /// Mark report-reading rules unreported and uncounted before readiness is read,
@@ -875,25 +883,19 @@ impl Since {
         if marks == 0 {
             return;
         }
-        let turn = Turn::begin(&self.load.restating);
         let was = self.load.over.fetch_or(marks, SeqCst);
         let is = was | marks;
-        if is != was {
-            load_limits.moved(self.pool, was, is);
-            if (was ^ is) & load_limits.queue_rules != 0 {
-                load_limits.close_only(self.pool);
-            }
+        if is != was && load_limits.moved(self.pool, was, is) {
+            load_limits.close_only();
         }
+        self.load.caps.fetch_add(1, SeqCst);
+        #[cfg(test)]
+        super::tests::run_the_forget_step(self.worker.0);
         for ((rule, stated), part) in load_limits.readings(&self.load).zip(parts) {
             if rule.pool == self.pool && rule.reads_report() {
                 stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                 *part = None;
             }
-        }
-        drop(turn);
-        if self.load.rejudge.swap(false, SeqCst) {
-            let _ = self.rejudged();
-            let _ = load_limits.resized(self.pool);
         }
     }
 }

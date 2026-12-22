@@ -157,7 +157,7 @@ impl InProcess {
     }
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
-        let _restated = self.held(|| self.admitted_loads(loads, now));
+        self.admitted_loads(loads, now);
     }
 
     async fn run_with(&self, upkeep: impl Fn(Instant)) {

@@ -912,14 +912,11 @@ impl LoadLimits {
         }
     }
 
-    /// Adds currently closed levels of `pool` without opening levels closed elsewhere.
-    fn close_only(&self, pool: usize) {
-        if self.enforced_queue_pools() & (1 << pool) == 0 {
-            return;
-        }
+    /// Adds currently closed levels across enforced queue pools without opening levels closed elsewhere.
+    fn close_only(&self) {
         let mut before = self.latch.load(SeqCst);
         loop {
-            let closed = self.closed_by(&self.pools[pool]);
+            let closed = self.closed();
             if closed == 0 {
                 return;
             }
@@ -1048,6 +1045,8 @@ struct WorkerLoad {
     near: Tally,
     /// Odd while a restate holds sends in neither [`Self::on`] nor what it states.
     restating: AtomicU32,
+    /// Bumped when a withdrawal widens caps outside a restate turn so cap reads recheck room.
+    caps: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
@@ -1842,6 +1841,7 @@ impl Held {
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
+                load_limits.owe();
                 reopened_for_waiters = true;
             }
             if to_warn != 0 {
@@ -1899,6 +1899,7 @@ impl Held {
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
+                caps: AtomicU32::new(0),
                 live_worker: (pool == 0 && load_limits.reads_in_flight())
                     .then(|| Arc::downgrade(&self.worker)),
                 unsent_in_flight: AtomicI64::new(0),

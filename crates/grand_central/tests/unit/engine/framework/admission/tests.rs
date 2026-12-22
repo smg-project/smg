@@ -1161,6 +1161,7 @@ type TakesStep = Box<dyn FnMut(WorkerId)>;
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_TAKES: RefCell<Option<TakesStep>> = const { RefCell::new(None) };
+    static AT_THE_FORGET: RefCell<Option<TakesStep>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_the_rejudge_step() {
@@ -1176,6 +1177,13 @@ pub(super) fn run_the_takes_step(worker: WorkerId) {
     }
 }
 
+pub(super) fn run_the_forget_step(worker: WorkerId) {
+    if let Some(mut step) = AT_THE_FORGET.with(RefCell::take) {
+        step(worker);
+        AT_THE_FORGET.with(|at| *at.borrow_mut() = Some(step));
+    }
+}
+
 struct TakesHookGuard;
 
 impl Drop for TakesHookGuard {
@@ -1187,6 +1195,19 @@ impl Drop for TakesHookGuard {
 fn on_takes_step(step: impl FnMut(WorkerId) + 'static) -> TakesHookGuard {
     AT_THE_TAKES.with(|at| *at.borrow_mut() = Some(Box::new(step)));
     TakesHookGuard
+}
+
+struct ForgetHookGuard;
+
+impl Drop for ForgetHookGuard {
+    fn drop(&mut self) {
+        AT_THE_FORGET.with(|at| *at.borrow_mut() = None);
+    }
+}
+
+fn on_forget_step(step: impl FnMut(WorkerId) + 'static) -> ForgetHookGuard {
+    AT_THE_FORGET.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    ForgetHookGuard
 }
 
 pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
