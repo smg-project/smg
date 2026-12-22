@@ -163,8 +163,11 @@ fn a_decode_call_that_states_the_wildcard_is_decided_over_every_decode() {
 
 #[test]
 fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
+    use crate::worker_host::reach::ListReach;
+
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
+    let _ = ListReach::take_wire_index_builds();
     let http_a = ready(&store, &objects, "a0", MODEL, Role::Single, WireModes::HTTP);
     let grpc_a = ready(&store, &objects, "a1", MODEL, Role::Single, WireModes::GRPC);
     let grpc_b = ready(
@@ -174,6 +177,10 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
         SECOND,
         Role::Single,
         WireModes::GRPC,
+    );
+    assert!(
+        ListReach::take_wire_index_builds() >= 1,
+        "publication builds model and fleet wire indexes off the request path"
     );
     store
         .apply(preset("random", 1))
@@ -196,8 +203,10 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
             .is_some(),
         "per-model generation must pre-build gRPC slice at publication"
     );
-    assert_eq!(model_reach.wire_builds(), 1);
+    assert_eq!(ListReach::take_wire_index_builds(), 0);
 
+    let fleet = objects.registry().global_generation();
+    assert!(!fleet.is_cut(), "ordinary writes leave fleet by_role lazy");
     let now = Instant::now();
     let answer = served(
         &store,
@@ -211,21 +220,26 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
         matches!(answer, Decision::Pick(_)),
         "unfiltered wildcard must pick from the fleet: {answer:?}"
     );
-    let fleet = objects.registry().global_generation();
     let fleet_reach = objects.reach(&fleet, Role::Single);
-    assert_eq!(
-        fleet_reach.published_wire_slice(None, WireModes::HTTP),
-        None,
-        "first unfiltered wildcard decision must build zero HTTP wire slices"
+    assert!(
+        fleet_reach
+            .published_wire_slice(None, WireModes::HTTP)
+            .is_some(),
+        "fleet HTTP wire slice must be staged at publication"
+    );
+    assert!(
+        fleet_reach
+            .published_wire_slice(None, WireModes::GRPC)
+            .is_some(),
+        "fleet gRPC wire slice must be staged at publication"
     );
     assert_eq!(
-        fleet_reach.published_wire_slice(None, WireModes::GRPC),
-        None,
-        "first unfiltered wildcard decision must build zero gRPC wire slices"
-    );
-    assert_eq!(
-        (fleet_reach.wire_builds(), fleet_reach.takes_calls()),
-        (0, 0)
+        (
+            ListReach::take_wire_index_builds(),
+            fleet_reach.takes_calls()
+        ),
+        (0, 0),
+        "first unfiltered wildcard decision must build zero wire indexes"
     );
 
     let with_wires = |n: u8, wires: WireModes| {
@@ -245,7 +259,64 @@ fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
         BTreeSet::from([grpc_a, grpc_b])
     );
     assert_eq!(
-        (fleet_reach.wire_builds(), fleet_reach.takes_calls()),
-        (1, 0)
+        (
+            ListReach::take_wire_index_builds(),
+            fleet_reach.takes_calls()
+        ),
+        (0, 0),
+        "wire-filtered wildcard requests must add zero wire-index builds"
+    );
+
+    // Wire-filtered wildcard arriving FIRST on a fresh host-local mixed fleet under a non-ring
+    // policy also builds zero wire indexes on the decision thread.
+    let local_worker = |name: &str, model: &str, wires: WireModes| {
+        let key = format!("http://{name}:8000");
+        written_ready(
+            &store,
+            &objects,
+            WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: wires,
+                models: vec![model.to_owned()],
+                dp_size: 1,
+                max_running: Some(4),
+                reachable_from: Reachability::Gateway(GATEWAY),
+                ..WorkerFacts::default()
+            },
+        )
+    };
+    let local_http = local_worker("local-http", MODEL, WireModes::HTTP);
+    let local_grpc = local_worker("local-grpc", SECOND, WireModes::GRPC);
+    let local_fleet = objects.registry().global_generation();
+    assert!(
+        !local_fleet.is_cut(),
+        "local writes leave fleet by_role lazy"
+    );
+    let _ = ListReach::take_wire_index_builds();
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::HTTP)),
+        BTreeSet::from([http_a, local_http])
+    );
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::GRPC)),
+        BTreeSet::from([grpc_a, grpc_b, local_grpc])
+    );
+    let local_reach = objects.reach(&local_fleet, Role::Single);
+    assert!(local_reach
+        .published_wire_slice(Some(GATEWAY), WireModes::HTTP)
+        .is_some());
+    assert!(local_reach
+        .published_wire_slice(Some(GATEWAY), WireModes::GRPC)
+        .is_some());
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            local_reach.takes_calls()
+        ),
+        (0, 0),
+        "first wire-filtered wildcard on mixed host-local fleet must add zero wire-index builds"
     );
 }

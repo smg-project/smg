@@ -2,9 +2,11 @@
 //! the registry publishes a generation and the reach is made again.
 
 #[cfg(all(test, feature = "controller"))]
+use std::cell::Cell;
+#[cfg(all(test, feature = "controller"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "controller")]
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::remainder::RowRemainder;
 #[cfg(feature = "controller")]
@@ -67,6 +69,15 @@ impl Reach {
 pub(crate) const WIRE_SETS: u8 = WireModes::from_bits(u8::MAX).bits() + 1;
 const _: () = assert!(WIRE_SETS <= 8, "one bit of a byte for each set of wires");
 
+fn wire_miss(wires: WireModes) -> u8 {
+    (0..WIRE_SETS).fold(0, |h, m| h | (u8::from(wires.bits() & m == 0) << m))
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static WIRE_INDEX_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Each eviction steps a golden-ratio stride through the keys, so the key that came last is not
 /// the next to go and no round of asks keeps step with it.
 #[cfg(feature = "controller")]
@@ -92,7 +103,7 @@ mod cache {
     type LocalKey = (GatewayId, u8);
     type WireSlots = [Box<[u32]>; WIRE_SETS as usize];
 
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     pub(super) struct WireIndex {
         pub(super) or: WireModes,
         pub(super) slots: Option<Box<WireSlots>>,
@@ -100,10 +111,12 @@ mod cache {
 
     impl WireIndex {
         pub(super) fn build(
+            or: WireModes,
             miss: u8,
-            places: impl Clone + Iterator<Item = (u32, WireModes)>,
+            places: impl Iterator<Item = (u32, WireModes)>,
         ) -> Self {
-            let or = places.clone().fold(WireModes::NONE, |a, (_, w)| a.union(w));
+            #[cfg(test)]
+            WIRE_INDEX_BUILDS.with(|n| n.set(n.get() + 1));
             let split = (1..WIRE_SETS).fold(0_u8, |h, m| {
                 h | (u8::from(m & !or.bits() == 0 && miss & (1 << m) != 0) << m)
             });
@@ -144,30 +157,32 @@ mod cache {
         pub(super) all: Vec<u32>,
         /// Bit `m` is set when at least one worker in `all` misses mask `m`.
         miss: u8,
-        pub(super) index: OnceLock<WireIndex>,
+        or: WireModes,
+        pub(super) index: WireIndex,
     }
 
     impl WireSet {
         fn push(&mut self, place: u32, wires: WireModes) {
             self.all.push(place);
-            self.miss |= (0..WIRE_SETS).fold(0, |h, m| h | (u8::from(wires.bits() & m == 0) << m));
+            self.or = self.or.union(wires);
+            self.miss |= wire_miss(wires);
         }
 
-        fn index(&self, workers: &[Reach]) -> &WireIndex {
-            self.index.get_or_init(|| {
+        fn finish(&mut self, workers: &[Reach]) {
+            if !self.all.is_empty() {
                 let places = self.all.iter().map(|&p| (p, workers[p as usize].wires));
-                WireIndex::build(self.miss, places)
-            })
+                self.index = WireIndex::build(self.or, self.miss, places);
+            }
         }
 
-        fn places(&self, wires: Option<WireModes>, workers: &[Reach]) -> (&[u32], u64, u8) {
+        fn places(&self, wires: Option<WireModes>) -> (&[u32], u64, u8) {
             if self.all.is_empty() {
                 return (&[], 0, 0);
             }
             let Some(w) = wires.filter(|w| self.miss & (1 << w.bits()) != 0) else {
                 return (&self.all, 0, WIRE_SETS);
             };
-            let (slice, eff) = self.index(workers).get(w);
+            let (slice, eff) = self.index.get(w);
             (slice, (self.all.len() - slice.len()) as u64, eff)
         }
     }
@@ -240,6 +255,9 @@ mod cache {
                     Reachability::Gateway(gw) => owners.entry(gw).or_default().push(place, w.wires),
                 }
             }
+            for set in std::iter::once(&mut any).chain(owners.values_mut()) {
+                set.finish(workers);
+            }
             Self {
                 any,
                 merged: RwLock::new(LocalTable {
@@ -251,14 +269,6 @@ mod cache {
             }
         }
 
-        pub(super) fn warm(&self, workers: &[Reach]) {
-            for set in std::iter::once(&self.any).chain(self.owners.values()) {
-                if !set.all.is_empty() {
-                    let _ = set.index(workers);
-                }
-            }
-        }
-
         pub(super) fn project<'a>(
             &'a self,
             reach: &ListReach,
@@ -266,7 +276,7 @@ mod cache {
             wires: Option<WireModes>,
             hold: &'a mut Option<Arc<[u32]>>,
         ) -> Projected<'a> {
-            let (any, any_u, any_s) = self.any.places(wires, &reach.workers);
+            let (any, any_u, any_s) = self.any.places(wires);
             let Some(owner) = self.owners.get(&gateway) else {
                 return if self.any.all.is_empty() {
                     Projected::Unreached
@@ -276,7 +286,7 @@ mod cache {
                     Projected::Narrowed(any, any_u)
                 };
             };
-            let (own, own_u, own_s) = owner.places(wires, &reach.workers);
+            let (own, own_u, own_s) = owner.places(wires);
             if any.len() + own.len() == reach.workers.len() {
                 return Projected::Whole;
             }
@@ -308,7 +318,7 @@ pub(crate) struct ListReach {
     locals: bool,
     dialed_whole: u8,
     #[cfg(feature = "controller")]
-    by_wire: OnceLock<cache::WireIndex>,
+    by_wire: cache::WireIndex,
     #[cfg(feature = "controller")]
     local: Option<Box<cache::LocalReach>>,
     #[cfg(all(test, feature = "controller"))]
@@ -333,42 +343,40 @@ impl Eq for ListReach {}
 
 impl ListReach {
     pub(crate) fn new(workers: impl IntoIterator<Item = Reach>) -> Self {
-        Self::with_wire_index(workers, true)
-    }
-
-    /// `eager` lays the wire slices now, for a cut made off the request path (writer or warm
-    /// thread); a decider's lazy cut passes `false` and leaves them to the first stated mask.
-    pub(crate) fn with_wire_index(workers: impl IntoIterator<Item = Reach>, eager: bool) -> Self {
-        #[cfg(not(feature = "controller"))]
-        let _ = eager;
         let workers: Box<[Reach]> = workers.into_iter().collect();
-        let locals = workers
-            .iter()
-            .any(|worker| worker.from != Reachability::Any);
-        let dialed_whole = (0..WIRE_SETS)
-            .filter(|&stated| {
-                let wires = WireModes::from_bits(stated);
-                workers.iter().all(|worker| worker.wires.intersects(wires))
-            })
-            .fold(0, |whole, stated| whole | (1 << stated));
+        let (mut locals, mut or, mut miss) = (false, WireModes::NONE, 0_u8);
+        for worker in &workers {
+            locals |= worker.from != Reachability::Any;
+            or = or.union(worker.wires);
+            miss |= wire_miss(worker.wires);
+        }
+        let all_bits = u8::try_from((1_u16 << WIRE_SETS) - 1).unwrap_or(u8::MAX);
+        let dialed_whole = !miss & all_bits;
         #[cfg(feature = "controller")]
-        let local = locals.then(|| Box::new(cache::LocalReach::of(&workers)));
-        let this = Self {
+        let (local, by_wire) = if locals {
+            (
+                Some(Box::new(cache::LocalReach::of(&workers))),
+                cache::WireIndex::default(),
+            )
+        } else if !workers.is_empty() {
+            let places = (0_u32..).zip(workers.iter().map(|w| w.wires));
+            (None, cache::WireIndex::build(or, miss, places))
+        } else {
+            (None, cache::WireIndex::default())
+        };
+        #[cfg(not(feature = "controller"))]
+        let _ = or;
+        Self {
             workers,
             locals,
             dialed_whole,
             #[cfg(feature = "controller")]
-            by_wire: OnceLock::new(),
+            by_wire,
             #[cfg(feature = "controller")]
             local,
             #[cfg(all(test, feature = "controller"))]
             stats: Default::default(),
-        };
-        #[cfg(feature = "controller")]
-        if eager {
-            this.warm_wire_index();
         }
-        this
     }
 
     #[cfg_attr(
@@ -390,19 +398,8 @@ impl ListReach {
 
 #[cfg(feature = "controller")]
 impl ListReach {
-    pub(crate) fn warm_wire_index(&self) {
-        if let Some(local) = &self.local {
-            local.warm(&self.workers);
-        } else if !self.workers.is_empty() {
-            let _ = self.wire_index();
-        }
-    }
-
-    fn wire_index(&self) -> &cache::WireIndex {
-        self.by_wire.get_or_init(|| {
-            let places = (0_u32..).zip(self.workers.iter().map(|w| w.wires));
-            cache::WireIndex::build(!self.dialed_whole, places)
-        })
+    pub(crate) fn same_workers(&self, workers: &[Reach]) -> bool {
+        self.workers.as_ref() == workers
     }
 
     #[inline]
@@ -437,7 +434,7 @@ impl ListReach {
         let Some(wires) = wires.filter(|&w| !self.whole(Some(w))) else {
             return Projected::Whole;
         };
-        let (places, _) = self.wire_index().get(wires);
+        let (places, _) = self.by_wire.get(wires);
         let undialed = (self.workers.len() - places.len()) as u64;
         if places.is_empty() {
             Projected::Emptied(WIRES, undialed)

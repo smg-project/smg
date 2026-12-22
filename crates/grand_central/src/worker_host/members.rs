@@ -27,13 +27,15 @@ use crate::engine::{FixedFacts, LentList, ListCell, Role};
 /// the worker crate builds role summaries without blocking, and [`Members::of`] cuts lists, facts
 /// and reach before publication from row data staged on the writer thread (lazy fallback for stray
 /// writes and uncarried [`Members::of_fleet`]; under `controller`, [`Generation::of_model`] and
-/// carried [`Members::of_fleet`] cut and seed rings). [`Members::again`] shares summaries and cut.
+/// carried fleets cut and seed rings, while uncarried fleets stage reach).
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
     /// One a role, over every member of the role.
     #[cfg(feature = "in-process")]
     summaries: [Option<Arc<PoolRoutingSummary>>; 4],
+    #[cfg(feature = "controller")]
+    staged_reach: Option<Arc<[ListReach; 4]>>,
     #[cfg(feature = "in-process")]
     by_role: OnceLock<ByRole>,
 }
@@ -56,6 +58,8 @@ impl Members {
             members,
             #[cfg(feature = "in-process")]
             summaries,
+            #[cfg(feature = "controller")]
+            staged_reach: None,
             #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
         }
@@ -81,10 +85,15 @@ impl Generation for Members {
         members: &Arc<[Arc<dyn Worker>]>,
         _: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
+        #[cfg(feature = "controller")]
+        let mut this = Self::uninitialized(Arc::clone(members));
+        #[cfg(not(feature = "controller"))]
         let this = Self::uninitialized(Arc::clone(members));
         #[cfg(feature = "controller")]
         if CARRY_RINGS.with(|c| !c.borrow().strong.is_empty()) {
             this.init_staged(None);
+        } else {
+            this.staged_reach = staged_reach(&this.members);
         }
         Some(this)
     }
@@ -94,6 +103,13 @@ impl Generation for Members {
             members: Arc::clone(&self.members),
             #[cfg(feature = "in-process")]
             summaries: self.summaries.clone(),
+            #[cfg(feature = "controller")]
+            staged_reach: self
+                .by_role
+                .get()
+                .is_none()
+                .then(|| self.staged_reach.clone())
+                .flatten(),
             #[cfg(feature = "in-process")]
             by_role: self
                 .by_role
@@ -258,21 +274,45 @@ impl Drop for StagedGuard<'_> {
 }
 
 #[cfg(feature = "in-process")]
+impl Staged {
+    fn lookup(&self, member: &Arc<dyn Worker>) -> Option<Stated> {
+        let ptr = Arc::as_ptr(member).cast::<()>();
+        self.by_object
+            .get(&ptr.addr())
+            .filter(|(w, _)| w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast(), ptr))
+            .map(|(_, s)| *s)
+    }
+}
+
+#[cfg(feature = "in-process")]
 fn staged_for(members: &[Arc<dyn Worker>]) -> Option<Box<[Option<Stated>]>> {
     STAGED.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let staged = borrow.as_mut()?;
         let lookup = |member: &Arc<dyn Worker>| {
-            let ptr = Arc::as_ptr(member).cast::<()>();
-            let found = staged
-                .by_object
-                .get(&ptr.addr())
-                .filter(|(w, _)| w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast(), ptr))
-                .map(|(_, s)| *s);
+            let found = staged.lookup(member);
             staged.unstated += u64::from(found.is_none());
             found
         };
         Some(members.iter().map(lookup).collect())
+    })
+}
+
+#[cfg(feature = "controller")]
+fn staged_reach(members: &[Arc<dyn Worker>]) -> Option<Arc<[ListReach; 4]>> {
+    if members.is_empty() {
+        return None;
+    }
+    STAGED.with(|slot| {
+        let borrow = slot.borrow();
+        let staged = borrow.as_ref()?;
+        let mut reach: [Vec<Reach>; 4] = Default::default();
+        for member in members {
+            if let Some(stated) = staged.lookup(member) {
+                reach[place(Role::from(*member.worker_type()))].push(stated.reach);
+            }
+        }
+        Some(Arc::new(reach.map(ListReach::new)))
     })
 }
 
@@ -289,7 +329,7 @@ pub(super) struct Stated {
 pub(super) struct Cut {
     workers: [Arc<[Arc<dyn Worker>]>; 4],
     facts: [Box<[FixedFacts]>; 4],
-    reach: [ListReach; 4],
+    reach: Arc<[ListReach; 4]>,
     /// Indirection keeps the cell at two words while weak references retain the allocation.
     ring: OnceLock<Arc<MembersRing>>,
     pairs: pairs::PairSets,
@@ -336,7 +376,7 @@ impl Members {
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &ByRole {
         self.by_role
-            .get_or_init(|| self.with_cells(self.cut(&state(&self.members), false)))
+            .get_or_init(|| self.with_cells(self.cut(&state(&self.members))))
     }
 
     #[inline]
@@ -368,7 +408,7 @@ impl Members {
 
     fn init_staged(&self, model: Option<&str>) {
         if let Some(stated) = staged_for(&self.members) {
-            let by_role = self.with_cells(self.cut(&stated, true));
+            let by_role = self.with_cells(self.cut(&stated));
             #[cfg(not(feature = "controller"))]
             let _ = model;
             #[cfg(feature = "controller")]
@@ -400,18 +440,13 @@ impl Members {
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
         build: impl FnOnce([LentList<'_>; 4]) -> Arc<MembersRing>,
     ) -> &Arc<MembersRing> {
-        let r = self
-            .by_role
-            .get_or_init(|| self.with_cells(self.cut(&state(&self.members), true)));
-        for reach in &r.cut.reach {
-            reach.warm_wire_index();
-        }
+        let r = self.by_role_or_init(state);
         let f = || build(std::array::from_fn(|i| r.lent(i)));
         r.cut.ring.get_or_init(f)
     }
 
     #[cfg(test)]
-    pub(super) fn is_cut(&self) -> bool {
+    pub(crate) fn is_cut(&self) -> bool {
         self.by_role.get().is_some()
     }
 
@@ -426,8 +461,7 @@ impl Members {
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
-    /// Pass `eager_wires = true` only off the request path; a decider's lazy cut passes `false`.
-    fn cut(&self, stated: &[Option<Stated>], eager_wires: bool) -> Arc<Cut> {
+    fn cut(&self, stated: &[Option<Stated>]) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
@@ -441,10 +475,18 @@ impl Members {
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
+        #[cfg(feature = "controller")]
+        let reach = self
+            .staged_reach
+            .as_ref()
+            .filter(|pre| (0..4).all(|at| pre[at].same_workers(&reach[at])))
+            .map_or_else(|| Arc::new(reach.map(ListReach::new)), Arc::clone);
+        #[cfg(not(feature = "controller"))]
+        let reach = Arc::new(reach.map(ListReach::new));
         Arc::new(Cut {
             workers: workers.map(Into::into),
             facts: facts.map(Into::into),
-            reach: reach.map(|r| ListReach::with_wire_index(r, eager_wires)),
+            reach,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
             encode: OnceLock::new(),

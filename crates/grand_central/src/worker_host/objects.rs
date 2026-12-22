@@ -817,7 +817,7 @@ impl<G: Generation> Objects<G> {
             rows.iter().map(|row| row.facts.key.as_str()).collect()
         };
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
-        self.registry.batch_membership(rows.len() + gone.len(), || {
+        let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
             let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
 
             for id in gone {
@@ -834,6 +834,15 @@ impl<G: Generation> Objects<G> {
             }
             for id in replaced {
                 self.end(id);
+            }
+            // Keep staged row data live through `MembershipBatch::drop`'s fleet publication.
+            #[cfg(feature = "controller")]
+            {
+                self.enter_staged(None, None)
+            }
+            #[cfg(not(feature = "controller"))]
+            {
+                None::<()>
             }
         });
     }

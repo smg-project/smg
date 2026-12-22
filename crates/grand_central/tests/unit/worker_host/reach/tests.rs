@@ -340,9 +340,9 @@ impl ListReach {
         wires: WireModes,
     ) -> Option<&[u32]> {
         let index = match (&self.local, gateway) {
-            (None, None) => self.by_wire.get()?,
-            (Some(local), None) => local.any.index.get()?,
-            (Some(local), Some(gw)) => local.owners.get(&gw)?.index.get()?,
+            (None, None) => &self.by_wire,
+            (Some(local), None) => &local.any.index,
+            (Some(local), Some(gw)) => &local.owners.get(&gw)?.index,
             (None, Some(_)) => return None,
         };
         let slots = index.slots.as_deref()?;
@@ -350,18 +350,8 @@ impl ListReach {
         (!slice.is_empty()).then_some(slice)
     }
 
-    pub(crate) fn wire_builds(&self) -> usize {
-        match &self.local {
-            None => usize::from(self.by_wire.get().is_some()),
-            Some(local) => {
-                usize::from(local.any.index.get().is_some())
-                    + local
-                        .owners
-                        .values()
-                        .filter(|s| s.index.get().is_some())
-                        .count()
-            }
-        }
+    pub(crate) fn take_wire_index_builds() -> usize {
+        super::WIRE_INDEX_BUILDS.with(|n| n.replace(0))
     }
 
     pub(crate) fn merges(&self) -> u64 {
