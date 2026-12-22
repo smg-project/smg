@@ -75,7 +75,7 @@ bindings:
 
 A scheduler must state `retry_after_s` and `queues`, and each queue its `size` and `timeout_ms`.
 One queue may omit `priority` to take every priority above the other queues.
-A queue whose `order` is not `fifo` must state `starvation_threshold_ms` too.
+Every queue `order` is optional, and none requires `starvation_threshold_ms`.
 
 The binding switches the admission on by naming it.
 An admission that no binding names is off: it checks and counts nothing.
@@ -269,7 +269,7 @@ A queue can also state `starvation_threshold_ms`: the age at which its first wai
 Where a worker has capacity again, a starved request goes ahead of every higher band, and ahead of a request that arrives.
 A queue that states no threshold does not age.
 
-A queue's `order` says which of its waiting requests goes next: `fifo`, the default, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`, each of which needs the queue's `starvation_threshold_ms`.
+A queue's `order` says which of its waiting requests goes next: `fifo`, the default, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`.
 A held request keeps its size.
 Until it starves, `first-fit` and `best-fit` require one worker in each role to have room for it under all that role's limits.
 The queue checks the workers' current loads at each turn.
@@ -284,7 +284,8 @@ Where none of those 32 fits, the queue's earliest request goes if it fits, as un
 Under `tenant-fair` the queue's tenants take turns.
 The next tenant whose earliest request fits goes, and requests of no tenant take turns as one.
 
-Under every order, no request passes one that has waited the queue's threshold, and no request of a lower queue passes this way.
+Under every order, no request passes one that has waited half of the queue's `timeout_ms`, rounded up to a whole millisecond.
+No request of a lower queue passes this way, and `starvation_threshold_ms` keeps its own job of promoting ahead of higher bands.
 A request that arrives takes its place behind the waiting requests in its queue, and the order may then choose it.
 [Admissions](policy-spec.md#admissions) has a queue's fields and rules.
 
@@ -467,7 +468,7 @@ The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single` or `prefill`), or `signal.<name>`. No `request.` or other `candidate.` name, and no name twice. | Required |
+| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. A number above zero, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -484,10 +485,10 @@ Under `limit: load.max_running`, a worker that states no running window always h
 The profile can steer requests in any band away from overloaded workers.
 Requests that arrive together are each checked before any of them is placed, so a burst can pass whole and land on one worker.
 
-An arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
+Without a `request.` metric, an arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
 Only `order: first-fit` and `order: best-fit` set a held request's size against a worker: [Which requests it holds](#which-requests-it-holds) explains them.
 
-A metric's `name` is one of three kinds listed in [Route by load](route-by-load.md#where-the-numbers-come-from):
+A metric's `name` is one of four kinds: the three worker kinds in [Route by load](route-by-load.md#where-the-numbers-come-from), or a `request.` name:
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
   It stands until the worker's next report, so it still counts work that ended since.
@@ -495,6 +496,9 @@ A metric's `name` is one of three kinds listed in [Route by load](route-by-load.
   A load limit leaves out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
   A controller counts the sends that it decided, for all its gateways.
 - A `signal.<name>` is a value that the spec declares under `signals`.
+- `request.prompt_tokens` and `request.max_output_tokens` size the request beside a worker metric or signal limit.
+  A worker short of room is overloaded for that request alone; the worker's mark stays unchanged.
+  They count no send, treat absent `max_tokens` as 0, and follow [The values and the pool](admission.md#the-values-and-the-pool).
 
 One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-requests-size) counts the sent tokens less what the worker holds of them.
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
@@ -767,7 +771,7 @@ It writes one warning for each worker that states no running window under `limit
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |
 | One request is larger than a worker's whole ceiling. | It can pass on arrival. Under `first-fit` and `best-fit` its ticket needs a worker at or below the reopen mark until it starves. |
-| A large held request stands first in its queue, with smaller ones behind it. | Under `fifo` it goes first. Until it reaches the queue's threshold, `order: first-fit` tries the queue's first 32 against one worker's remaining capacity, and `order: smallest-first` its 32 smallest. |
+| A large held request stands first in its queue, with smaller ones behind it. | Under `fifo` it goes first. Until half of `timeout_ms`, `order: first-fit` tries the first 32 against one worker's capacity, and `order: smallest-first` its 32 smallest. |
 | Work that nobody marked floods the workers. | Unmarked work takes its tenant's `priority`, else the table's `default`. Raise the highest queue priority to that band, or mark the batch work `bulk` with it at -100 or above. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. It files old tickets by queue priority, then by number, ahead of new tickets in the same queue. |

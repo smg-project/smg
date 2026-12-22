@@ -51,7 +51,7 @@ fn single(key: Key, now: Instant) -> Sides {
 
 fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     let key = key(1, id);
-    table.keep(key, single(key, ended), false, (false, 0, 0), ended)
+    table.keep(key, single(key, ended), false, (false, 0, 0, false), ended)
 }
 
 fn remembers(table: &mut Remembered, id: u64, now: Instant) -> bool {
@@ -128,12 +128,17 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         keep(&mut table, id, t0);
     }
     let other = key(2, 9);
-    table.keep(other, single(other, t0), true, (true, 7, 16), t0);
+    table.keep(other, single(other, t0), true, (true, 7, 16, true), t0);
     let taken = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
     assert_eq!(
-        (taken.canary, taken.prefill_row, taken.held_tokens),
-        (false, 0, 0)
+        (
+            taken.canary,
+            taken.prefill_row,
+            taken.held_tokens,
+            taken.named
+        ),
+        (false, 0, 0, false)
     );
     assert!(!remembers(&mut table, 1, t0), "taken once");
     table.forget(&key(1, 2));
@@ -142,8 +147,14 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     assert!(!remembers(&mut table, 3, t0) && !remembers(&mut table, 4, t0));
     let kept = table.take(&other).expect("another gateway's stands");
     assert_eq!(
-        (kept.keyed, kept.canary, kept.prefill_row, kept.held_tokens),
-        (true, true, 7, 16)
+        (
+            kept.keyed,
+            kept.canary,
+            kept.prefill_row,
+            kept.held_tokens,
+            kept.named
+        ),
+        (true, true, 7, 16, true)
     );
     assert_eq!(table.held(), (0, 5));
     keep(&mut table, 5, t0);
@@ -172,7 +183,7 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     let later = t0 + Duration::from_secs(1);
     keep(&mut table, 1, t0);
     let held = key(1, 1);
-    table.hold(held, single(held, later), true, (true, 7, 32), later);
+    table.hold(held, single(held, later), true, (true, 7, 32, true), later);
     for id in 2..=1 + u64::try_from(REMEMBERED).expect("a count") {
         keep(&mut table, id, later);
     }
@@ -180,13 +191,19 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     assert!(remembers(&mut table, 1, later) && remembers(&mut table, 2, later));
     let kept = table.take(&held).expect("the held lease");
     assert_eq!(
-        (kept.keyed, kept.canary, kept.prefill_row, kept.held_tokens),
-        (true, true, 7, 32)
+        (
+            kept.keyed,
+            kept.canary,
+            kept.prefill_row,
+            kept.held_tokens,
+            kept.named
+        ),
+        (true, true, 7, 32, true)
     );
     assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
 
     let mut alone = Remembered::default();
-    alone.hold(held, single(held, t0), false, (false, 0, 0), t0);
+    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
     assert_eq!(alone.held(), (1, 0));
     // A held lease can expire on lookup even though the sweep skips it.
     alone.forget_aged(t0 + REMEMBERED_FOR);

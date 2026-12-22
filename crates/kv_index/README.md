@@ -268,9 +268,10 @@ driver thread). Each `apply_stored` or `apply_removed` call counts as one batch.
 
 Per-block footprint varies ~5× by workload shape across three components:
 
-1. **`WordArena` (`8 MiB` chunks):** two `AtomicU64` arrays per run (`content` + `engine` hashes),
-   minimum class 8 words + 2 header words = `80 B/array` (`160 B/run` floor even on 4-block runs),
-   plus open-addressing child tables (`>= 48 B`) on branching runs.
+1. **`WordArena` (`8 MiB` chunks):** two `AtomicU64` arrays per run (`content` + `engine` hashes)
+   behind 1 shared header word (2 single-header arrays if a pair outgrows a chunk), minimum class
+   8 words each (`1 + 2 × 8 = 17` words = `136 B/run` floor even on 4-block runs), plus
+   open-addressing child tables (`>= 48 B`) on branching runs.
 2. **`RunSlab` (`1,024`-run chunks):** `32 B Run + 16 B RunWriter = 48 B/run` plus coverage
    words—`1` word (`56 B/run` total) while `<= 64` workers are interned, expanding new chunks (and
    lazily extending touched existing chunks) to `16` words (`176 B/run` total at
