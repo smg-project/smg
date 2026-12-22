@@ -123,6 +123,15 @@ pub struct ReservationRun<'a> {
 }
 
 impl ReservationRun<'_> {
+    pub fn claim_token(&self) -> ClaimToken {
+        self.claim_token
+    }
+
+    pub fn record_published_workers(&self, ids: impl IntoIterator<Item = WorkerId>) {
+        self.attempts
+            .record_published_workers(self.claim_token, ids);
+    }
+
     pub fn take_cancel_mark(&self) -> bool {
         let claim_marked = AttemptState::retire_mark(
             &self.attempts.claim_cancel_marks,
@@ -147,9 +156,17 @@ pub struct JobRun<'a> {
     pub ended_by_delete: &'a AtomicBool,
 }
 
+#[derive(Default)]
+struct ClaimRecord {
+    reservation: Option<Reservation>,
+    published_workers: Vec<WorkerId>,
+    completed_at: Option<u64>,
+}
+
 struct AttemptState {
     claim_tokens: DashMap<String, u64>,
     next_claim_token: AtomicU64,
+    claim_records: DashMap<ClaimToken, ClaimRecord>,
     failure_generations: DashMap<String, u64>,
     active_reservations: DashMap<String, Vec<u64>>,
     claim_cancel_marks: DashSet<ClaimToken>,
@@ -163,6 +180,7 @@ impl Default for AttemptState {
         Self {
             claim_tokens: DashMap::new(),
             next_claim_token: AtomicU64::new(1),
+            claim_records: DashMap::new(),
             failure_generations: DashMap::new(),
             active_reservations: DashMap::new(),
             claim_cancel_marks: DashSet::new(),
@@ -174,6 +192,13 @@ impl Default for AttemptState {
 }
 
 impl AttemptState {
+    fn now_unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
     fn next_token(&self) -> ClaimToken {
         ClaimToken(self.next_claim_token.fetch_add(1, Ordering::Relaxed))
     }
@@ -182,6 +207,33 @@ impl AttemptState {
         let token = self.next_token();
         self.claim_tokens.insert(url.to_string(), token.0);
         token
+    }
+
+    fn bind_reservation(&self, token: ClaimToken, reservation: &Reservation) {
+        self.claim_records.entry(token).or_default().reservation = Some(reservation.clone());
+    }
+
+    fn record_published_workers(&self, token: ClaimToken, ids: impl IntoIterator<Item = WorkerId>) {
+        let mut record = self.claim_records.entry(token).or_default();
+        for id in ids {
+            if !record.published_workers.contains(&id) {
+                record.published_workers.push(id);
+            }
+        }
+    }
+
+    fn finish_claim(&self, token: ClaimToken) {
+        if let Some(mut record) = self.claim_records.get_mut(&token) {
+            record.completed_at = Some(Self::now_unix_secs());
+        }
+    }
+
+    fn prune_expired_claims(&self, now: u64, ttl: u64) {
+        self.claim_records.retain(|_, record| {
+            record
+                .completed_at
+                .is_none_or(|ended| now.saturating_sub(ended) < ttl)
+        });
     }
 
     fn retire_mark<K: Eq + Hash + Clone>(
@@ -517,6 +569,7 @@ impl<H: JobHost> Drop for Claim<'_, H> {
                 }
             }
         }
+        self.queue.attempts.finish_claim(self.token);
         if !self.refused {
             self.queue.start_kept_turn(self.job_type, self.url);
         }
@@ -680,6 +733,7 @@ impl<H: JobHost> JobQueue<H> {
         token: ClaimToken,
         reservation: Reservation,
     ) -> Result<(), String> {
+        self.attempts.bind_reservation(token, &reservation);
         self.submit_inner(
             job,
             Some(ClaimedSubmission {
@@ -1086,6 +1140,9 @@ impl<H: JobHost> JobQueue<H> {
                 .or_else(|| host.mark_reservation(&job));
             if let Some(claim) = claim.as_mut() {
                 claim.reservation.clone_from(&reservation);
+                if let Some(res) = reservation.as_ref() {
+                    self.attempts.bind_reservation(claim.token, res);
+                }
             }
 
             // Nothing is recorded before a slot is held: the wait for one can be cancelled with the
@@ -1123,6 +1180,7 @@ impl<H: JobHost> JobQueue<H> {
                         Self::keep(&self.kept, &worker_url, job);
                         self.start_kept_turn(job_type, &worker_url);
                     }
+                    self.attempts.finish_claim(c.token);
                     return Ok(false);
                 };
                 token
@@ -1134,6 +1192,9 @@ impl<H: JobHost> JobQueue<H> {
                 job_type,
             ),
         };
+        if let Some(res) = reservation.as_ref() {
+            self.attempts.bind_reservation(claim_token, res);
+        }
         let active_reservation = reservation.as_ref().map(|res| {
             ActiveReservation::acquire(
                 res,
@@ -1230,6 +1291,32 @@ impl<H: JobHost> JobQueue<H> {
             return None;
         }
         self.attempts.claim_tokens.get(url).map(|t| ClaimToken(*t))
+    }
+
+    /// Returns the reservation bound to `token`, retained past completion until status TTL expiry.
+    pub fn reservation_for_claim(&self, token: ClaimToken) -> Option<Reservation> {
+        self.attempts
+            .claim_records
+            .get(&token)
+            .and_then(|record| record.reservation.clone())
+    }
+
+    /// Records worker IDs published into the registry by the registration attempt owning `token`.
+    pub fn record_published_workers(
+        &self,
+        token: ClaimToken,
+        ids: impl IntoIterator<Item = WorkerId>,
+    ) {
+        self.attempts.record_published_workers(token, ids);
+    }
+
+    /// Returns worker IDs published by the registration attempt owning `token` (empty if none).
+    pub fn published_workers_for_claim(&self, token: ClaimToken) -> Vec<WorkerId> {
+        self.attempts
+            .claim_records
+            .get(&token)
+            .map(|record| record.published_workers.clone())
+            .unwrap_or_default()
     }
 
     /// Sets the cancel mark a job of this id reads when it starts.
@@ -1385,6 +1472,7 @@ impl<H: JobHost> JobQueue<H> {
                     Some(JobStatus::failed(job_type, &worker_url, error_msg.clone())),
                     true,
                 );
+                attempts.finish_claim(claim_token);
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(
                     "{} dropped, cannot process job: type={}, worker={}",
@@ -1413,6 +1501,9 @@ impl<H: JobHost> JobQueue<H> {
         let start = std::time::Instant::now();
         // Read the id first. The host can release it when the job fails.
         let (own_reservation, own_id) = Self::own_mark(host, job, queued_reservation);
+        if let Some(res) = own_reservation.as_ref() {
+            attempts.bind_reservation(claim_token, res);
+        }
         let _active_reservation = queued_active_reservation.or_else(|| {
             own_reservation.as_ref().map(|res| {
                 ActiveReservation::acquire(res, Arc::clone(status_map), Arc::clone(attempts))
@@ -1465,6 +1556,7 @@ impl<H: JobHost> JobQueue<H> {
             status_map,
             Some((&attempts.claim_tokens, claim_token)),
         );
+        attempts.finish_claim(claim_token);
         let claim_mark_removed = AttemptState::retire_mark(
             &attempts.claim_cancel_marks,
             &attempts.claim_mark_holders,
@@ -1801,10 +1893,7 @@ impl<H: JobHost> JobQueue<H> {
                 return;
             };
 
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let now = AttemptState::now_unix_secs();
 
             status_map.retain(|key, value| {
                 let keep = !Self::status_expired(value, now, STATUS_TTL);
@@ -1813,6 +1902,7 @@ impl<H: JobHost> JobQueue<H> {
                 }
                 keep
             });
+            attempts.prune_expired_claims(now, STATUS_TTL);
 
             debug!(
                 "Cleaned up old job statuses, remaining: {}",

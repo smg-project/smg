@@ -36,7 +36,10 @@ use crate::{
         provider_support,
     },
     workflow::{
-        job_queue::{add_worker_in_flight, cancel_registration, CancelRegistrationOutcome},
+        job_queue::{
+            add_worker_in_flight, cancel_registration, reservation_belongs_to_attempt,
+            CancelRegistrationOutcome,
+        },
         Job, JobQueue, WorkerRegistrationMode,
     },
 };
@@ -947,11 +950,15 @@ impl WorkerService {
             .worker_registry
             .get_reservation_by_url(&url)
             .filter(|res| res.id() == &worker_id);
+        #[cfg(test)]
+        tests::honour_delete_worker_hold(&url, tests::DeleteWorkerHoldPoint::AfterInitialCapture)
+            .await;
 
         // An id with no worker is a POST's registration still in flight; removing it cancels that
         // job, which releases the id and the URL when it ends.
-        let mut cancelled_in_flight = false;
-        if self.worker_registry.get(&worker_id).is_none() {
+        let initial_own_worker = self.worker_registry.get(&worker_id).is_some();
+        let mut cancelled_published_ids = None;
+        if !initial_own_worker {
             match cancel_registration(
                 job_queue,
                 &url,
@@ -962,8 +969,8 @@ impl WorkerService {
             .await
             .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?
             {
-                CancelRegistrationOutcome::Cancelled => {
-                    cancelled_in_flight = true;
+                CancelRegistrationOutcome::Cancelled { published_ids } => {
+                    cancelled_published_ids = Some(published_ids);
                 }
                 CancelRegistrationOutcome::Superseded => {
                     return Ok(DeleteWorkerResult { worker_id, url });
@@ -974,32 +981,56 @@ impl WorkerService {
 
         // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
         // goes, one registered under a fresh id stays.
-        let mut entries = find_workers_by_url(&self.worker_registry, &url)
-            .into_iter()
-            .filter_map(|worker| {
-                let id = self.worker_registry.get_id_by_url(worker.url())?;
-                Some((id.as_str().to_string(), None))
-            })
-            .collect::<HashMap<String, Option<u64>>>();
-        let has_own_worker = self.worker_registry.get(&worker_id).is_some();
-        if cancelled_in_flight && !has_own_worker && entries.is_empty() {
+        let (mut entries, saw_own_worker) = if let Some(published_ids) =
+            cancelled_published_ids.as_ref()
+        {
+            let entries = published_ids
+                .iter()
+                .map(|id| (id.as_str().to_string(), None))
+                .collect::<HashMap<String, Option<u64>>>();
+            (entries, false)
+        } else {
+            let found_workers = find_workers_by_url(&self.worker_registry, &url);
+            let saw_own = found_workers.iter().any(|worker| worker.url() == url)
+                && self
+                    .worker_registry
+                    .get_id_by_url_or_reservation(&url)
+                    .as_ref()
+                    == Some(&worker_id);
+            #[cfg(test)]
+            tests::honour_delete_worker_hold(&url, tests::DeleteWorkerHoldPoint::AfterFindWorkers)
+                .await;
+            let entries = found_workers
+                .into_iter()
+                .filter_map(|worker| {
+                    let id = self.worker_registry.get_id_by_url(worker.url())?;
+                    Some((id.as_str().to_string(), None))
+                })
+                .collect::<HashMap<String, Option<u64>>>();
+            (entries, saw_own)
+        };
+        let has_own_worker =
+            initial_own_worker || saw_own_worker || self.worker_registry.get(&worker_id).is_some();
+        if cancelled_published_ids.is_some() && !has_own_worker && entries.is_empty() {
             return Ok(DeleteWorkerResult { worker_id, url });
         }
-        if let Some(initial) = initial_reservation.as_ref() {
-            let same_claim = initial_claim.is_some()
-                && job_queue.active_registration_claim(&url) == initial_claim;
+        if initial_reservation.is_some() {
+            let current_claim = job_queue.active_registration_claim(&url);
             let current = self.worker_registry.get_reservation_by_url(&url);
-            let superseded = if same_claim {
-                current.as_ref().is_none_or(|res| res.id() != &worker_id)
-            } else {
-                current.as_ref() != Some(initial)
-            };
-            if superseded {
+            if !reservation_belongs_to_attempt(
+                job_queue,
+                &worker_id,
+                initial_claim,
+                initial_reservation.as_ref(),
+                current_claim,
+                current.as_ref(),
+            ) {
                 return Ok(DeleteWorkerResult { worker_id, url });
             }
         }
         // The named worker's own id, not one read back through the URL: a registration landing at
-        // the URL between the two reads is not this request's to remove.
+        // the URL between the two reads is not this request's to remove. A group's base id names no
+        // worker, only a reservation a same-ID retry can adopt, so ranks found are pinned alone.
         if entries.is_empty() || has_own_worker {
             entries.insert(worker_id.as_str().to_string(), None);
         }
@@ -1093,4 +1124,4 @@ impl WorkerService {
 
 #[cfg(test)]
 #[path = "../../tests/unit/admin/worker_service/tests.rs"]
-mod tests;
+pub(crate) mod tests;

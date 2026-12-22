@@ -1594,3 +1594,86 @@ async fn cancelled_retry_generation_tombstone_blocks_older_rebound_failure_and_p
         "tombstone in failure_generations must prune once no older attempt remains active"
     );
 }
+
+#[tokio::test]
+async fn claim_records_retain_reservation_and_published_workers_past_completion_until_ttl() {
+    let registry = Arc::new(crate::test_support::WorkerRegistry::new());
+    let url = "one-key";
+    let rank0 = WorkerId::new();
+    let rank1 = WorkerId::new();
+
+    struct OkHost {
+        rank_ids: Vec<WorkerId>,
+    }
+
+    #[async_trait]
+    impl JobHost for OkHost {
+        type Job = Work;
+        const NAME: &'static str = "OkHost";
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+
+        async fn execute_with_reservation(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+            reservation_run: &ReservationRun<'_>,
+        ) -> Result<String, String> {
+            reservation_run.record_published_workers(self.rank_ids.clone());
+            Ok("ok".to_string())
+        }
+    }
+
+    let host = Arc::new(OkHost {
+        rank_ids: vec![rank0.clone(), rank1.clone()],
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    // An unstarted claim owns zero published workers and has no bound reservation yet.
+    let unstarted = queue
+        .claim_token_if_idle(&Work::Other("unstarted"))
+        .expect("claim idle key");
+    assert!(queue.published_workers_for_claim(unstarted).is_empty());
+    assert_eq!(queue.reservation_for_claim(unstarted), None);
+
+    let res = registry.reserve_for_url(url);
+    queue
+        .submit_claimed_with_reservation(Work::Other("started"), unstarted, res.clone())
+        .await
+        .unwrap();
+
+    for _ in 0..200 {
+        if queue.get_status(url).is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        queue.active_registration_claim(url).is_none(),
+        "completed claim retires active token"
+    );
+    assert_eq!(
+        queue.reservation_for_claim(unstarted),
+        Some(res),
+        "reservation stays correlated with the claim token past completion"
+    );
+    assert_eq!(
+        queue.published_workers_for_claim(unstarted),
+        vec![rank0, rank1],
+        "published rank IDs stay keyed to the claim that registered them"
+    );
+
+    // Pruning before TTL keeps the record; pruning past TTL removes it cleanly.
+    let now = AttemptState::now_unix_secs();
+    queue.attempts.prune_expired_claims(now + 100, 300);
+    assert!(queue.reservation_for_claim(unstarted).is_some());
+    queue.attempts.prune_expired_claims(now + 400, 300);
+    assert_eq!(queue.reservation_for_claim(unstarted), None);
+    assert!(queue.published_workers_for_claim(unstarted).is_empty());
+}

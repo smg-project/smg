@@ -5,7 +5,10 @@ pub use openai_protocol::worker::{WorkerSpec, WorkerUpdateRequest as ProtocolUpd
 use serde::{Deserialize, Serialize};
 pub use smg_worker::jobs::WorkerRegistrationMode;
 use smg_worker::{
-    identity::basic::Worker, jobs::WorkerJobAsker, registry::WorkerId, workflow as worker_workflow,
+    identity::basic::Worker,
+    jobs::{queue::ClaimToken, WorkerJobAsker},
+    registry::WorkerId,
+    workflow as worker_workflow,
 };
 use wfaas::{WorkflowData, WorkflowError, WorkflowResult};
 
@@ -49,12 +52,18 @@ pub trait WorkerRegistrationData: WorkflowData {
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
         None
     }
+
+    /// Queue claim token owning a `CreateOnly` registration attempt, if any.
+    fn claim_token(&self) -> Option<ClaimToken> {
+        None
+    }
 }
 
 /// What the gateway's own steps keep on a registration between them.
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
+    pub claim_token: Option<ClaimToken>,
 }
 
 /// `ClassifyWorkerTypeStep` runs first and sets `worker_kind`; branch-specific steps return
@@ -84,6 +93,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
         self.expected_pool_tls_digest
+    }
+
+    fn claim_token(&self) -> Option<ClaimToken> {
+        self.host_notes.claim_token
     }
 }
 

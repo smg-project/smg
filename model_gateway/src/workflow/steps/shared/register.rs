@@ -8,6 +8,7 @@ use smg_worker::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     health::bootstrap_probe,
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
+    jobs::queue::ClaimToken,
     registry::WorkerId,
 };
 use tracing::debug;
@@ -167,12 +168,31 @@ fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSe
         .collect()
 }
 
+#[cfg(test)]
 fn write_batch(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
+) -> WorkflowResult<()> {
+    write_batch_for_claim(
+        app_context,
+        workers,
+        registration_mode,
+        expected_pool_tls_digest,
+        symphony_table,
+        None,
+    )
+}
+
+fn write_batch_for_claim(
+    app_context: &AppContext,
+    workers: &[Arc<dyn Worker>],
+    registration_mode: &WorkerRegistrationMode,
+    expected_pool_tls_digest: Option<[u8; 32]>,
+    symphony_table: Option<&'static str>,
+    claim_token: Option<ClaimToken>,
 ) -> WorkflowResult<()> {
     let registry = &app_context.worker_registry;
     check_batch(
@@ -183,9 +203,15 @@ fn write_batch(
     )?;
 
     let mut worker_ids = Vec::with_capacity(workers.len());
+    let record_claim = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
+        .then_some(claim_token)
+        .flatten();
     registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
+            if let (Some(token), Some(queue)) = (record_claim, app_context.worker_job_queue.get()) {
+                queue.record_published_workers(token, [worker_id.clone()]);
+            }
             debug!(
                 "Registered worker {} (model: {}) with ID {:?}",
                 worker.redacted_url(),
@@ -246,12 +272,13 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Read before the write: only the registry as it is now knows the replaced workers.
         let left_models = models_left(&app_context.worker_registry, workers);
 
-        write_batch(
+        write_batch_for_claim(
             &app_context,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
+            context.data.claim_token(),
         )?;
 
         for model_id in &left_models {
