@@ -386,7 +386,11 @@ impl WorkerGroups {
         let inner = &mut *self.inner.write();
         for (hash, named) in inner.by_engine.drain().chain(inner.lingering.drain()) {
             if named.mask != 0 {
-                *inner.pending.entry(hash).or_insert(0) |= named.mask;
+                if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
+                    *inner.pending.entry(hash).or_insert(0) |= named.mask;
+                } else {
+                    inner.dropped += 1;
+                }
             }
         }
         inner.retained.clear();

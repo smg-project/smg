@@ -431,6 +431,33 @@ fn the_restarts_wait_is_bounded() {
         "a waiting block is re-marked, not refused"
     );
     assert_eq!(view.dropped_blocks(), 2);
+    drop(view);
+
+    let cap = state_groups(&[1, 2, 3]);
+    let c = ContentHash(101);
+    let root = request_prefix_hashes(&[c]);
+    let a = SequenceHash(PENDING_CAP as u64 + 10);
+    let b = SequenceHash(PENDING_CAP as u64 + 11);
+    cap.main_stored(None, &[(a, c)]);
+    cap.main_stored(None, &[(b, c)]);
+    cap.stored(0b1110, &[a, b]);
+    cap.main_removed(&[b]);
+    assert_eq!(
+        cap.waiting(0b10, &signal[..PENDING_CAP - 1]),
+        PENDING_CAP - 1
+    );
+    cap.restarted();
+    assert_eq!(cap.pending_blocks(), PENDING_CAP);
+    assert_eq!(cap.dropped_blocks(), 1);
+
+    assert_eq!(cap.main_stored(None, &[(signal[0], c)]), 1);
+    cap.group_stored(2, &[signal[0]]);
+    assert_eq!(cap.waiting(0b1010, &[signal[0]]), 1);
+    cap.restarted();
+    assert_eq!(cap.pending_blocks(), PENDING_CAP);
+    assert_eq!(cap.dropped_blocks(), 1);
+    assert_eq!(cap.main_stored(None, &[(signal[0], c)]), 1);
+    assert_eq!(cap.cap(&root, 1, 16).depth, 1);
 }
 
 #[test]
@@ -615,7 +642,7 @@ fn moving_a_retained_block_leaves_no_stale_extra_copies_at_the_old_prefix() {
 }
 
 #[test]
-fn moving_a_retained_block_onto_an_occupied_prefix_merges_and_caps_copies() {
+fn moving_a_retained_block_onto_an_occupied_prefix_keeps_each_hash_copies() {
     let c = ContentHash(101);
     let (chain, root) = (prefixes(2), request_prefix_hashes(&[c]));
     let view = state_groups(&[1, 2, 3]);
@@ -632,13 +659,15 @@ fn moving_a_retained_block_onto_an_occupied_prefix_merges_and_caps_copies() {
     view.group_removed(1, &[engine(1), engine(1), engine(1)]);
     assert_eq!(view.cap(&root, 1, 16).depth, 1);
     view.group_removed(1, &[engine(3), engine(2)]);
+    view.group_removed(2, &[engine(1)]);
+    view.group_removed(3, &[engine(2)]);
     assert_eq!(view.cap(&root, 1, 16).depth, 1);
     view.group_removed(1, &[engine(2)]);
     assert_eq!(view.cap(&root, 1, 16).by, Some(1));
     assert_eq!(view.cap(&root, 1, 16).depth, 0);
-    view.group_removed(2, &[engine(1), engine(1)]);
+    view.group_removed(2, &[engine(1)]);
     assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(3, &[engine(2), engine(2)]);
+    view.group_removed(3, &[engine(2)]);
     assert_eq!(view.retained_blocks(), 0);
 
     let capped = self::view(1, GroupKind::State, 2, &[]);
@@ -651,7 +680,11 @@ fn moving_a_retained_block_onto_an_occupied_prefix_merges_and_caps_copies() {
     assert_eq!(capped.cap(&root, 1, 16).depth, 1);
     capped.group_removed(1, &[engine(1)]);
     assert_eq!(capped.retained_blocks(), 0);
+}
 
+#[test]
+fn clearing_or_restarting_forgets_shared_holders() {
+    let c = ContentHash(101);
     for restart in [false, true] {
         let shared = state_groups(&[1]);
         shared.main_stored(None, &[(engine(1), c)]);
