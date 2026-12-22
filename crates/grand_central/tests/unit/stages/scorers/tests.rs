@@ -654,6 +654,18 @@ fn resident_work_prices_the_requests_in_transit_at_the_workers_mean_context() {
 }
 
 #[test]
+fn resident_work_scores_unaccounted_work_at_its_configured_mean_prefill() {
+    let rw = ResidentWork {
+        mean_prefill_tokens: 256,
+        ..ResidentWork::new(0)
+    };
+    let mut pool = [candidate(0, 1), candidate(1, 1)];
+    pool[0].load = Some(resident(0, 0));
+    pool[1].load = Some(resident(1, 512));
+    assert_eq!(resident_scores(&rw, &pool), [1.0, 0.0]);
+}
+
+#[test]
 fn a_worker_without_resident_tokens_scores_from_the_best_reporting_peer() {
     let rw = ResidentWork::new(1_000);
     let mut pool = [candidate(0, 1), candidate(1, 2), candidate(2, 0)];
