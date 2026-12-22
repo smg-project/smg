@@ -2005,6 +2005,38 @@ type Listed = (u64, Weak<[Arc<dyn Worker>]>, Box<[Key]>);
 /// `(known_idx, pool, list_id, list, worker)` provenance kept in lockstep with `Known::lists`.
 type KeyRef = (usize, usize, u64, Weak<[Arc<dyn Worker>]>, Weak<dyn Worker>);
 
+mod provenance {
+    use super::KeyRef;
+
+    #[derive(Debug, Default)]
+    pub(super) struct KeyRefs(Vec<KeyRef>);
+
+    pub(super) static EMPTY: KeyRefs = KeyRefs(Vec::new());
+
+    impl KeyRefs {
+        pub(super) fn record(&mut self, r: KeyRef) {
+            if let Some(last) = self.0.last_mut().filter(|e| e.2 == r.2) {
+                last.4 = r.4;
+            } else {
+                self.0.push(r);
+            }
+        }
+        pub(super) fn retain(&mut self, f: impl FnMut(&KeyRef) -> bool) {
+            self.0.retain(f);
+        }
+        pub(super) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &KeyRef> {
+            self.0.iter().inspect(|_| {
+                #[cfg(test)]
+                super::tests::join_scope::count_provenance_probe();
+            })
+        }
+    }
+}
+use provenance::KeyRefs;
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
@@ -2023,7 +2055,7 @@ struct Kept {
     known_by_model: Vec<FxHashMap<Box<str>, usize>>,
     workers: FxHashMap<Key, Held>,
     /// Live-list provenance per key; kept in lockstep with `Known::lists`.
-    key_lists: FxHashMap<Key, Vec<KeyRef>>,
+    key_lists: FxHashMap<Key, KeyRefs>,
     next_list_id: u64,
     /// Keys whose senders entries the next pass republishes, with the widest rank span each
     /// stood for; kept across an unwind so that pass catches up.
@@ -2052,12 +2084,12 @@ fn mark_due(new: bool, h: &mut Held, k: Key, old: u64, (ex, ld): Deadlines<'_>) 
     old
 }
 
-fn is_named(es: &[KeyRef], obj: *const ()) -> bool {
+fn is_named(es: &KeyRefs, obj: *const ()) -> bool {
     es.iter()
         .any(|e| e.3.strong_count() != 0 && e.4.as_ptr().cast::<()>() == obj)
 }
 
-fn newest_live(es: &[KeyRef], skip: Option<&FxHashSet<u64>>) -> Option<Arc<dyn Worker>> {
+fn newest_live(es: &KeyRefs, skip: Option<&FxHashSet<u64>>) -> Option<Arc<dyn Worker>> {
     es.iter().rev().find_map(|e| {
         let ok = skip.is_none_or(|ids| !ids.contains(&e.2)) && e.3.strong_count() != 0;
         ok.then(|| e.4.upgrade()).flatten()
@@ -2081,7 +2113,7 @@ fn track_deadline(live: &mut BTreeMap<u64, u32>, old: u64, new: u64) {
     }
 }
 
-fn drop_key_refs(kl: &mut FxHashMap<Key, Vec<KeyRef>>, ks: &FxHashSet<Key>, ids: &FxHashSet<u64>) {
+fn drop_key_refs(kl: &mut FxHashMap<Key, KeyRefs>, ks: &FxHashSet<Key>, ids: &FxHashSet<u64>) {
     for k in ks {
         if kl.get_mut(k).is_some_and(|es| {
             es.retain(|e| !ids.contains(&e.2));
@@ -2267,7 +2299,7 @@ fn reconcile_keys(
         let Some(h) = kept.workers.get_mut(&k) else {
             continue;
         };
-        let es = kept.key_lists.get(&k).map_or(&[][..], Vec::as_slice);
+        let es = kept.key_lists.get(&k).unwrap_or(&provenance::EMPTY);
         let (obj, by, use_set) = (h.object(), &kept.known_by_number, h.of.len() > 1);
         let single = (!use_set)
             .then(|| {
@@ -2277,9 +2309,7 @@ fn reconcile_keys(
             .flatten();
         live_pairs.clear();
         let (mut named, mut any_live, mut single_live) = (false, false, false);
-        for e in es {
-            #[cfg(test)]
-            tests::join_scope::count_provenance_probe();
+        for e in es.iter() {
             if e.3.strong_count() != 0 {
                 any_live = true;
                 named |= e.4.as_ptr().cast::<()>() == obj;
@@ -2353,7 +2383,7 @@ fn prune_pool(
             let Some(entry) = kept.workers.get(&k) else {
                 continue;
             };
-            let es = kept.key_lists.get(&k).map_or(&[][..], Vec::as_slice);
+            let es = kept.key_lists.get(&k).unwrap_or(&provenance::EMPTY);
             let (mut stays, mut named) = (false, false);
             for &(eki, ep, lid, ref l, ref w) in es.iter().filter(|e| !dead_ids.contains(&e.2)) {
                 let here = eki == ki && ep == pool;
@@ -3098,11 +3128,7 @@ impl Admitted {
             *next_list_id += 1;
             for &(key, worker) in &members {
                 let (es, w) = (key_lists.entry(key).or_default(), Arc::downgrade(worker));
-                if let Some(last) = es.last_mut().filter(|e| e.2 == lid) {
-                    last.4 = w;
-                } else {
-                    es.push((known_idx, pool, lid, Weak::clone(&listed), w));
-                }
+                es.record((known_idx, pool, lid, Weak::clone(&listed), w));
             }
             standing.push((lid, listed, ukeys));
         }
@@ -3394,6 +3420,7 @@ impl Admitted {
                         unindex_unobservable(unobservable, member.load_limits.number(), *key);
                     }
                     member.since.gone();
+                    member.load_limits.close(member.pool);
                 }
                 let es = held.in_a_pool().then(|| key_lists.get(key)).flatten();
                 if let Some(es) = es.filter(|es| !is_named(es, held.object())) {

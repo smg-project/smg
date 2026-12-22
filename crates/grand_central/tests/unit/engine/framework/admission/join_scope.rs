@@ -118,7 +118,7 @@ fn assert_kept_invariants(admitted: &Admitted) {
     let mut ref_pairs = Vec::new();
     for (&k, es) in &kept.key_lists {
         assert!(!es.is_empty(), "key_lists must not retain empty vecs");
-        for &(ki, pool, lid, ..) in es {
+        for &(ki, pool, lid, ..) in es.iter() {
             ref_pairs.push((ki, pool, lid, k));
         }
     }
@@ -1686,7 +1686,7 @@ async fn provenance_and_live_deadlines_match_state_across_joins_prunes_refreshes
     );
     assert!(admitted.kept.lock().workers[&(id1, 0)].holds(&w1));
     assert_eq!(admitted.kept.lock().known[0].lists[0].len(), 1);
-    assert_eq!(admitted.kept.lock().key_lists[&(id1, 0)].len(), 1);
+    assert_eq!(admitted.kept.lock().key_lists[&(id1, 0)].iter().count(), 1);
     assert_kept_invariants(&admitted);
 
     let l_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
@@ -2578,7 +2578,7 @@ fn joining_shared_worker_across_many_models_reconciles_in_linear_probes() {
     });
     lists.push(Some(l_last));
     assert!(
-        probes <= 2 * MODELS,
+        (MODELS..=2 * MODELS).contains(&probes),
         "reconciling {MODELS} live shared memberships must be linear, got {probes} probes"
     );
 
@@ -2599,7 +2599,7 @@ fn joining_shared_worker_across_many_models_reconciles_in_linear_probes() {
         );
     });
     assert!(
-        probes_retire <= 2 * (MODELS + 1),
+        (MODELS + 1..=2 * (MODELS + 1)).contains(&probes_retire),
         "reconciling with retired shared memberships must stay linear, got {probes_retire} probes"
     );
     for (idx, lim) in lims.iter().take(MODELS).enumerate() {
@@ -2610,8 +2610,30 @@ fn joining_shared_worker_across_many_models_reconciles_in_linear_probes() {
         );
     }
     assert!(admitted.member_of(&lims[MODELS], 0, (id_k, 0)).is_some());
+
+    // Sweep rebind exercises `is_named` and `newest_live` through the same counting iterator.
+    let k2 = ready_worker("http://shared-linear:8000", "model-0");
+    let l_rebind: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&k2)]);
+    admitted.staffed(
+        &lims[MODELS],
+        0,
+        (&l_rebind, &[id_k], None),
+        None,
+        &clock,
+        now,
+    );
+    drop((l_rebind, l_extra));
+    let live_remaining = MODELS / 2;
+    let probes_sweep = provenance_probes(|| {
+        admitted.swept(&clock, now + Duration::from_secs(1));
+    });
+    assert!(
+        (live_remaining + 1..=2 * live_remaining).contains(&probes_sweep),
+        "sweep is_named + newest_live must count visits and stay linear, got {probes_sweep} probes"
+    );
+    assert!(admitted.kept.lock().workers[&(id_k, 0)].holds(&k));
     assert_kept_invariants(&admitted);
-    drop((lists, l_extra));
+    drop(lists);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2721,4 +2743,107 @@ async fn unwind_inside_reconcile_keys_resets_cursor_for_restored_survivor() {
     );
     assert_kept_invariants(&admitted);
     drop((l_a1, l_s1, l_other, l_other2));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn sweep_retirement_closes_admission_latch_before_rebind_or_restate_panic() {
+    for panic_in_rebind in [true, false] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let k_old = ready_worker("http://sweep-latch-k-old:8000", MODEL);
+        let k_new = ready_worker("http://sweep-latch-k-new:8000", MODEL);
+        let m = ready_worker("http://sweep-latch-m:8000", MODEL);
+        for w in [&k_old, &k_new, &m] {
+            assert!(registry.register(Arc::clone(w)).is_some());
+        }
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&k_old, 0, &QueuedSample(1), t0);
+        monitor.apply_pushed_load(&k_new, 0, &QueuedSample(1), t0);
+        monitor.apply_pushed_load(&m, 0, &QueuedSample(6), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
+        let mut admitted = Admitted::new(2);
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        for (idx, name) in [(0, "adm-a"), (1, "adm-b")] {
+            admitted.admit(
+                name,
+                (i32::MIN, -1),
+                vec![load_limit(&terms, 5.0, Some(&tally))],
+                enforce,
+                [idx],
+            );
+        }
+        let lim_a = admitted.load_limits(0, MODEL).expect("adm-a");
+        let lim_b = admitted.load_limits(1, "model-b").expect("adm-b");
+        let (id_k, id_m) = (worker_id(&*k_old), worker_id(&*m));
+
+        let b_worker = if panic_in_rebind {
+            Arc::clone(&k_new)
+        } else {
+            Arc::clone(&k_old)
+        };
+        let l_b: Arc<[Arc<dyn Worker>]> = Arc::from([b_worker]);
+        admitted.staffed(&lim_b, 0, (&l_b, &[id_k], None), Some(&s0), &clock, t0);
+        let l_a1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&k_old), Arc::clone(&m)]);
+        let l_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&m)]);
+        admitted.staffed(
+            &lim_a,
+            0,
+            (&l_a1, &[id_k, id_m], None),
+            Some(&s0),
+            &clock,
+            t0,
+        );
+        admitted.staffed(&lim_a, 0, (&l_a2, &[id_m], None), Some(&s0), &clock, t0);
+        drop(l_a1);
+        assert!(lim_a.open());
+        assert!(lim_b.open());
+        assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            if panic_in_rebind {
+                let _hook = on_held_of(|w| {
+                    if w.url() == "http://sweep-latch-k-new:8000" {
+                        panic_any("simulated sweep rebind panic");
+                    }
+                });
+                admitted.swept(&clock, t0 + Duration::from_secs(1));
+            } else {
+                look::at_the_look(|| panic_any("simulated sweep restate panic"));
+                admitted.swept(&clock, t0 + Duration::from_secs(1));
+            }
+        }));
+        look::at_the_look(|| {});
+        assert!(failed.is_err());
+        assert!(
+            !lim_a.open(),
+            "sweep retirement must close A's latch immediately even when {} panics",
+            if panic_in_rebind {
+                "rebind_held"
+            } else {
+                "routing_state"
+            }
+        );
+
+        admitted.swept(&clock, t0 + Duration::from_secs(2));
+        admitted.reported(&s0, &clock, t0 + Duration::from_secs(2));
+        assert!(!lim_a.open());
+        assert!(lim_b.open());
+        assert_kept_invariants(&admitted);
+        drop((l_a2, l_b));
+    }
 }
