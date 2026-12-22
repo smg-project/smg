@@ -92,6 +92,93 @@ fn a_hold_counts_the_requests_routing_key() {
     assert_eq!((worker.load(), worker.routing_key_load()), (0, 0));
 }
 
+#[test]
+fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
+    use openai_protocol::{model_card::ModelCard, worker::WorkerSpec};
+
+    let spec: WorkerSpec = serde_json::from_value(json!({
+        "url": "https://proxy.example.com",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "spec-model"}],
+    }))
+    .expect("worker spec");
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
+    let gateway_worker = GatewayWorker::handle(Arc::clone(&worker));
+    let placed = Placed::from(Arc::clone(&worker));
+    let placed_worker = GatewayWorker::placed(&placed, None);
+
+    worker.set_models(vec![
+        ModelCard::new("spec-model")
+            .with_alias("spec-alias")
+            .with_provider(ProviderType::XAI),
+        ModelCard::new("discovered").with_provider(ProviderType::Gemini),
+    ]);
+
+    for adapter in [&gateway_worker, &placed_worker] {
+        assert_eq!(
+            adapter.effective_provider_for_model("spec-model"),
+            Some(ProviderType::XAI)
+        );
+        assert_eq!(
+            adapter.effective_provider_for_model("spec-alias"),
+            Some(ProviderType::XAI)
+        );
+        assert_eq!(
+            adapter.effective_provider_for_model("discovered"),
+            Some(ProviderType::Gemini)
+        );
+        assert_eq!(
+            adapter.effective_provider_for_model("unlisted"),
+            Some(ProviderType::OpenAI)
+        );
+        assert_eq!(
+            adapter.provider_for_model("spec-model"),
+            Some(&ProviderType::OpenAI)
+        );
+    }
+
+    worker.set_models(vec![]);
+    for adapter in [&gateway_worker, &placed_worker] {
+        assert_eq!(
+            adapter.effective_provider_for_model("spec-model"),
+            Some(ProviderType::OpenAI)
+        );
+        assert_eq!(
+            adapter.effective_provider_for_model("discovered"),
+            Some(ProviderType::OpenAI)
+        );
+    }
+
+    let wildcard_spec: WorkerSpec = serde_json::from_value(json!({
+        "url": "https://wildcard.example.com",
+        "runtime_type": "external",
+    }))
+    .expect("wildcard worker spec");
+    let wildcard: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(wildcard_spec).build());
+    let wildcard_gw = GatewayWorker::handle(Arc::clone(&wildcard));
+    let wildcard_placed = Placed::from(Arc::clone(&wildcard));
+    let wildcard_pw = GatewayWorker::placed(&wildcard_placed, None);
+    wildcard.set_models(vec![ModelCard::new("discovered")
+        .with_alias("discovered-alias")
+        .with_provider(ProviderType::XAI)]);
+    for adapter in [&wildcard_gw, &wildcard_pw] {
+        assert_eq!(
+            adapter.effective_provider_for_model("discovered"),
+            Some(ProviderType::XAI)
+        );
+        assert_eq!(
+            adapter.effective_provider_for_model("discovered-alias"),
+            Some(ProviderType::XAI)
+        );
+        assert_eq!(adapter.provider_for_model("discovered"), None);
+    }
+    wildcard.set_models(vec![]);
+    for adapter in [&wildcard_gw, &wildcard_pw] {
+        assert_eq!(adapter.effective_provider_for_model("discovered"), None);
+    }
+}
+
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn external_router_fails_closed_when_inference_pool_scope_is_present() {

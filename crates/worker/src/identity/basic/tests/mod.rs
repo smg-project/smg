@@ -2748,3 +2748,320 @@ fn test_basic_worker_single_card_fast_path_with_and_without_aliases() {
     assert!(!single_in_multi.supports_model("other"));
     assert_eq!(single_in_multi.context_length("solo"), Some(2048));
 }
+
+#[test]
+fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to_spec() {
+    use crate::worker::ProviderType;
+
+    let mut spec = WorkerSpec::new("http://proxy:8011");
+    spec.provider = Some(ProviderType::Gemini);
+    spec.models = WorkerModels::from(vec![
+        ModelCard::new("spec-none"),
+        ModelCard::new("spec-oai")
+            .with_alias("spec-oai-alias")
+            .with_provider(ProviderType::OpenAI),
+    ]);
+    let worker = BasicWorkerBuilder::from_spec(spec).build();
+    let cloned = worker.clone();
+
+    assert_eq!(
+        worker.effective_provider_for_model("spec-oai"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("spec-oai-alias"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("spec-none"),
+        Some(ProviderType::Gemini)
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("unseen"),
+        Some(ProviderType::Gemini)
+    );
+
+    worker.set_models(vec![
+        ModelCard::new("spec-none")
+            .with_alias("spec-none-alias")
+            .with_provider(ProviderType::Anthropic),
+        ModelCard::new("spec-oai").with_provider(ProviderType::XAI),
+        ModelCard::new("added")
+            .with_alias("added-alias")
+            .with_provider(ProviderType::OpenAI),
+    ]);
+
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-none"),
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-none-alias"),
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-oai"),
+        Some(ProviderType::XAI)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-oai-alias"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("added"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("added-alias"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("unseen"),
+        Some(ProviderType::Gemini)
+    );
+    assert_eq!(
+        cloned.provider_for_model("spec-none"),
+        Some(&ProviderType::Gemini)
+    );
+
+    worker.set_models(vec![ModelCard::new("spec-oai")]);
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-oai"),
+        Some(ProviderType::OpenAI)
+    );
+
+    worker.set_models(vec![
+        ModelCard::new("solo").with_provider(ProviderType::Anthropic)
+    ]);
+    assert_eq!(
+        cloned.effective_provider_for_model("solo"),
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("unseen"),
+        Some(ProviderType::Gemini)
+    );
+
+    worker.set_models(vec![]);
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-none"),
+        Some(ProviderType::Gemini)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-none-alias"),
+        Some(ProviderType::Gemini)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("spec-oai"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        cloned.effective_provider_for_model("added"),
+        Some(ProviderType::Gemini)
+    );
+
+    let wildcard = BasicWorkerBuilder::new("http://proxy:8012").build();
+    assert_eq!(wildcard.effective_provider_for_model("discovered"), None);
+
+    wildcard.set_models(vec![
+        ModelCard::new("discovered").with_provider(ProviderType::Anthropic)
+    ]);
+    assert_eq!(
+        wildcard.effective_provider_for_model("discovered"),
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(wildcard.effective_provider_for_model("other"), None);
+
+    wildcard.set_models(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_alias("shared")
+            .with_provider(ProviderType::OpenAI),
+        ModelCard::new("b").with_provider(ProviderType::Anthropic),
+    ]);
+    assert_eq!(
+        wildcard.effective_provider_for_model("b"),
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(
+        wildcard.effective_provider_for_model("shared"),
+        Some(ProviderType::OpenAI)
+    );
+
+    wildcard.set_models(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_provider(ProviderType::OpenAI),
+        ModelCard::new("b"),
+    ]);
+    assert_eq!(wildcard.effective_provider_for_model("b"), None);
+
+    wildcard.set_models(vec![]);
+    assert_eq!(wildcard.effective_provider_for_model("discovered"), None);
+    assert_eq!(wildcard.effective_provider_for_model("a"), None);
+}
+
+#[test]
+fn worker_trait_default_effective_provider_reads_known_card_then_default_in_one_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{test_support::without_runtime_state, worker::ProviderType};
+
+    #[derive(Debug)]
+    struct KnownCardWrapper {
+        inner: BasicWorker,
+        fallback_provider: Option<ProviderType>,
+        known_card_calls: AtomicUsize,
+        provider_for_model_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Worker for KnownCardWrapper {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        fn default_provider(&self) -> Option<&ProviderType> {
+            self.inner
+                .default_provider()
+                .or(self.fallback_provider.as_ref())
+        }
+        fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+            self.known_card_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.known_card_provider(model_id)
+        }
+        fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+            self.provider_for_model_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.provider_for_model(model_id)
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let inner = BasicWorkerBuilder::new("http://proxy:8013")
+        .models(WorkerModels::from(vec![
+            ModelCard::new("spec-only"),
+            ModelCard::new("providerless"),
+        ]))
+        .build();
+    inner.set_models(vec![
+        ModelCard::new("spec-only").with_provider(ProviderType::Anthropic),
+        ModelCard::new("providerless"),
+    ]);
+    let wrapper = KnownCardWrapper {
+        inner,
+        fallback_provider: Some(ProviderType::XAI),
+        known_card_calls: AtomicUsize::new(0),
+        provider_for_model_calls: AtomicUsize::new(0),
+    };
+
+    assert_eq!(
+        wrapper.effective_provider_for_model("spec-only"),
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(
+        wrapper.effective_provider_for_model("providerless"),
+        Some(ProviderType::XAI)
+    );
+    assert_eq!(
+        wrapper.effective_provider_for_model("unlisted"),
+        Some(ProviderType::XAI)
+    );
+    assert_eq!(wrapper.known_card_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        wrapper.provider_for_model_calls.load(Ordering::Relaxed),
+        0,
+        "default effective_provider_for_model must not re-scan via provider_for_model"
+    );
+
+    let mut plain_spec = WorkerSpec::new("http://proxy:8014");
+    plain_spec.provider = Some(ProviderType::Gemini);
+    plain_spec.models = WorkerModels::from(vec![
+        ModelCard::new("tagged").with_provider(ProviderType::OpenAI),
+        ModelCard::new("untagged"),
+    ]);
+    let plain_wrapper =
+        without_runtime_state(Arc::new(BasicWorkerBuilder::from_spec(plain_spec).build()));
+    assert_eq!(
+        plain_wrapper.effective_provider_for_model("tagged"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        plain_wrapper.effective_provider_for_model("untagged"),
+        Some(ProviderType::Gemini)
+    );
+    assert_eq!(
+        plain_wrapper.effective_provider_for_model("unknown"),
+        Some(ProviderType::Gemini)
+    );
+}
