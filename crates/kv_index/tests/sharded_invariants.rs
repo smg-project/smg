@@ -435,39 +435,28 @@ fn populate_shard_with_all_live_counters(
         index.apply_removed(workers[0], &[hole_blocks[2].seq_hash], &mut maps[0]);
     }
 
-    // 4. Mid-run store splits: store twin seq_hashes, drop original tail, then store under a twin.
+    // 4. Mid-run store splits: drop tail, inject stale tail ref, then store past held prefix.
     for _ in 0..workload.mid_run_splits {
         let s = alloc_stream();
         let mid_blocks = blocks_of(&chain(s, 8));
         index
             .apply_stored(workers[0], &mid_blocks, None, &mut maps[0])
             .expect("store mid-run base");
-        let twins: Vec<StoredBlock> = mid_blocks[4..8]
-            .iter()
-            .enumerate()
-            .map(|(i, b)| StoredBlock {
-                seq_hash: SequenceHash((s << 32) | 0x1000 | i as u64),
-                content_hash: b.content_hash,
-            })
-            .collect();
-        index
-            .apply_stored(
-                workers[0],
-                &twins,
-                Some(mid_blocks[3].seq_hash),
-                &mut maps[0],
-            )
-            .expect("store twin tail");
+        let stale_ref = maps[0]
+            .get(mid_blocks[5].seq_hash)
+            .expect("mid-run tail mapped");
         let drop_tail: Vec<SequenceHash> = mid_blocks[4..8].iter().map(|b| b.seq_hash).collect();
         index.apply_removed(workers[0], &drop_tail, &mut maps[0]);
+        let stale_parent = SequenceHash((s << 32) | 0x1001);
+        maps[0].insert(stale_parent, stale_ref);
         index
             .apply_stored(
                 workers[0],
                 &mid_blocks[6..8],
-                Some(twins[1].seq_hash),
+                Some(stale_parent),
                 &mut maps[0],
             )
-            .expect("store under twin parent");
+            .expect("store under stale parent");
     }
 
     // 5. Engine conflicts: same content under different seq_hashes across two workers.

@@ -922,3 +922,100 @@ fn a_twin_removed_after_its_block_was_stored_again_keeps_the_block() {
     assert_eq!(produced.get(&a), Some(&1));
     assert_eq!(produced, reference.find_matches(&query));
 }
+
+/// Removing a twin leaves the block under its first name; a later store under that name must
+/// not land in another chain that reused the freed run slot.
+#[test]
+fn a_store_after_a_block_whose_twin_was_removed_matches_the_reference() {
+    let production = ChainIndex::new();
+    let mut reference = ReferenceIndexer::new();
+    let w = production.intern_worker("http://w:8000").unwrap();
+    let mut map = ChainBlockMap::default();
+    let chain = blocks_of(&[content(1, 0), content(1, 1)]);
+    let twin = [StoredBlock {
+        seq_hash: SequenceHash(chain[1].seq_hash.0 ^ 0x7777_0000_0000_0001),
+        content_hash: chain[1].content_hash,
+    }];
+    let other: Vec<ContentHash> = (0..2).map(|p| content(2, p)).collect();
+    let other_blocks = blocks_of(&other);
+    let tail = [StoredBlock {
+        seq_hash: SequenceHash(0xabcd),
+        content_hash: content(3, 0),
+    }];
+    production.apply_stored(w, &chain, None, &mut map).unwrap();
+    reference.apply_stored(w, &chain, None).unwrap();
+    let parent = Some(chain[0].seq_hash);
+    production.apply_stored(w, &twin, parent, &mut map).unwrap();
+    reference.apply_stored(w, &twin, parent).unwrap();
+    production.apply_removed(w, &[twin[0].seq_hash], &mut map);
+    reference.apply_removed(w, &[twin[0].seq_hash]);
+    production.apply_removed(w, &[chain[0].seq_hash], &mut map);
+    reference.apply_removed(w, &[chain[0].seq_hash]);
+    production
+        .apply_stored(w, &other_blocks, None, &mut map)
+        .unwrap();
+    reference.apply_stored(w, &other_blocks, None).unwrap();
+    let parent = Some(chain[1].seq_hash);
+    let produced = production.apply_stored(w, &tail, parent, &mut map);
+    let referenced = reference.apply_stored(w, &tail, parent);
+    assert_eq!(produced.is_ok(), referenced.is_ok(), "{produced:?}");
+
+    let query = vec![other[0], other[1], tail[0].content_hash];
+    let scores: BTreeMap<u32, u32> = production
+        .find_matches(&query, false)
+        .scores
+        .into_iter()
+        .collect();
+    assert_eq!(reference.find_matches(&query).get(&w), Some(&2));
+    let phantom: Vec<_> = production
+        .debug_blocks()
+        .difference(&reference.blocks())
+        .map(|held| (held.0, held.1))
+        .collect();
+    assert_eq!((scores.get(&w).copied(), phantom), (Some(2), Vec::new()));
+}
+
+/// Twins corpus held to exact equality with the reference for both held blocks and scores.
+#[test]
+fn twins_match_the_reference_exactly() {
+    let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
+    let seeds = env_or("KV_INDEX_WILD_SEEDS", 6);
+    let base = env_or("KV_INDEX_EXACTNESS_SEED", 20261006);
+    for seed in 0..seeds {
+        let mut harness = Harness::new(base.wrapping_add(seed.wrapping_mul(0x51f1)), 6);
+        let mut twin_names = Vec::new();
+        let label = format!("exact twins seed {seed}");
+        while harness.events < events {
+            let before = harness.events;
+            harness.step_wild(true, &mut twin_names);
+            if harness.events == before {
+                continue;
+            }
+            if harness.events.is_multiple_of(16) {
+                let produced = harness.production.debug_blocks();
+                let expected = harness.reference.blocks();
+                assert!(
+                    produced == expected,
+                    "{label}: state differs after {} events: missing e.g. {:?}; phantom e.g. {:?}",
+                    harness.events,
+                    expected.difference(&produced).take(4).collect::<Vec<_>>(),
+                    produced.difference(&expected).take(4).collect::<Vec<_>>()
+                );
+            }
+            if harness.events.is_multiple_of(64) {
+                for _ in 0..4 {
+                    let Some(index) = harness.pick_held() else {
+                        break;
+                    };
+                    let query = harness.held[index].contents.clone();
+                    assert_eq!(
+                        harness.production_scores(&query),
+                        harness.reference.find_matches(&query),
+                        "{label}: scores after {} events",
+                        harness.events
+                    );
+                }
+            }
+        }
+    }
+}

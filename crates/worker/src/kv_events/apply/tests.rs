@@ -1550,3 +1550,88 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         );
     });
 }
+
+/// Multimodal placeholder block under `parent`, with `identifier` folded into the engine hash.
+fn image_block(hash: i64, parent: i64, identifier: &str) -> KvCacheEvent {
+    use crate::common_proto::{kv_block_extra_key, KvBlockExtraKey, KvMultimodalKey};
+    let mut placeholders = block(hash, &[7, 7, 7, 7]);
+    placeholders.extra_keys = vec![KvBlockExtraKey {
+        key: Some(kv_block_extra_key::Key::Multimodal(KvMultimodalKey {
+            identifier: identifier.to_string(),
+            offset: 0,
+        })),
+    }];
+    store_event(KvBlocksStored {
+        blocks: vec![placeholders],
+        parent_block_hash: Some(parent),
+        ..Default::default()
+    })
+}
+
+/// Same placeholder tokens after the same parent under two engine hashes arrive as a twin.
+#[test]
+fn two_images_behind_the_same_tokens_reach_the_index_as_a_twin() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let events = [
+        store_event(stored_event(1, &[10, 20, 30, 40])),
+        image_block(2, 1, "image-a"),
+        image_block(3, 1, "image-b"),
+    ];
+    apply_events(&events, w1, &indexer, &mut wb);
+    assert_eq!(indexer.chain.stats().engine_conflicts, 1, "one twin");
+    assert_eq!(indexer.current_size(), 2, "two places");
+    assert_eq!(wb.blocks.len(), 3, "three engine hashes");
+}
+
+/// Evicting one image's twin keeps the block for the remaining hash so a follow-up turn lands
+/// on its own chain rather than another conversation that reused the run slot.
+#[test]
+fn the_turn_after_an_image_block_lands_in_its_own_chain() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let (mut wb1, mut wb2) = (WorkerIndexState::default(), WorkerIndexState::default());
+    let text = [10, 20, 30, 40];
+    let other = [[50, 51, 52, 53], [60, 61, 62, 63]];
+    let turn = [90, 91, 92, 93];
+    apply_events(
+        &[store_event(stored_event(1, &text))],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    let events = [
+        store_event(stored_event(1, &text)),
+        image_block(2, 1, "image-a"),
+        image_block(3, 1, "image-b"),
+        remove_event(removed_event(3)),
+        store_event(KvBlocksStored {
+            blocks: vec![block(10, &other[0]), block(11, &other[1])],
+            ..Default::default()
+        }),
+        store_event(KvBlocksStored {
+            blocks: vec![block(4, &turn)],
+            parent_block_hash: Some(2),
+            ..Default::default()
+        }),
+    ];
+    apply_events(&events, w1, &indexer, &mut wb1);
+    let score = |tokens: &[u32]| {
+        indexer
+            .find_matches(&compute_request_content_hashes(tokens, 4), false)
+            .scores
+            .get(&w1)
+            .copied()
+    };
+    let mut never_stored = other[0].to_vec();
+    never_stored.extend(turn);
+    let mut stored_chain = text.to_vec();
+    stored_chain.extend([7, 7, 7, 7]);
+    stored_chain.extend(turn);
+    assert_eq!(
+        (score(&never_stored), score(&stored_chain)),
+        (Some(1), Some(3))
+    );
+}

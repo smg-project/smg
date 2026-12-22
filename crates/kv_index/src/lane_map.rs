@@ -5,6 +5,10 @@
 //! `(run, offset)` into `u32` (widening to `BlockRef` past compact bounds), linear probing,
 //! doubling at 3/4 load, backward-shift deletion, and prefetching in batches.
 
+use std::collections::hash_map::Entry as HashMapEntry;
+
+use rustc_hash::FxHashMap;
+
 use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
 /// Where one of a worker's blocks lives: the run and the offset of the block within it.
@@ -12,6 +16,50 @@ use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 pub struct BlockRef {
     pub run: u32,
     pub offset: u32,
+}
+
+/// Extra engine-hash counts per held canonical [`BlockRef`], lazily re-keyed on split advances.
+struct TwinTable {
+    counts: FxHashMap<BlockRef, u32>,
+    synced_splits: u64,
+}
+
+impl TwinTable {
+    fn resync(
+        &mut self,
+        splits: &impl Fn() -> u64,
+        resolve: &impl Fn(BlockRef) -> Option<BlockRef>,
+    ) {
+        let sync_start = splits();
+        let mut changed: Vec<(BlockRef, Option<BlockRef>, u32)> = Vec::new();
+        for (&place, &more) in &self.counts {
+            match resolve(place) {
+                Some(canonical) if canonical == place => {}
+                resolved => changed.push((place, resolved, more)),
+            }
+        }
+        for (old, _, _) in &changed {
+            self.counts.remove(old);
+        }
+        for (_, canonical, more) in changed {
+            if let Some(canonical) = canonical {
+                *self.counts.entry(canonical).or_insert(0) += more;
+            }
+        }
+        self.synced_splits = sync_start;
+    }
+
+    fn take(&mut self, canonical: BlockRef) -> bool {
+        let HashMapEntry::Occupied(mut entry) = self.counts.entry(canonical) else {
+            return false;
+        };
+        if *entry.get() > 1 {
+            *entry.get_mut() -= 1;
+        } else {
+            entry.remove();
+        }
+        true
+    }
 }
 
 const MIN_SLOTS: usize = 16;
@@ -78,6 +126,8 @@ pub struct ChainBlockMap {
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
+    /// `None` while every held place has one engine hash (no heap allocation on the common path).
+    twins: Option<Box<TwinTable>>,
 }
 
 impl Default for ChainBlockMap {
@@ -89,6 +139,7 @@ impl Default for ChainBlockMap {
             len: 0,
             shift: 64,
             key_xor: keyed::drawn_word(),
+            twins: None,
         }
     }
 }
@@ -121,6 +172,93 @@ impl ChainBlockMap {
     /// Slots allocated (12 bytes compact, 16 bytes wide).
     pub fn capacity(&self) -> usize {
         self.keys.len()
+    }
+
+    #[inline]
+    pub(crate) fn has_twins(&self) -> bool {
+        self.twins.is_some()
+    }
+
+    /// Count an extra engine hash for `at`, lazily re-keying when `splits` advances.
+    pub(crate) fn add_twin(
+        &mut self,
+        at: BlockRef,
+        splits: impl Fn() -> u64,
+        resolve: impl Fn(BlockRef) -> Option<BlockRef>,
+    ) {
+        let Some(twins) = self.twins.as_mut() else {
+            let epoch = splits();
+            let Some(canonical) = resolve(at) else {
+                return;
+            };
+            let mut counts = FxHashMap::default();
+            counts.insert(canonical, 1);
+            self.twins = Some(Box::new(TwinTable {
+                counts,
+                synced_splits: epoch,
+            }));
+            return;
+        };
+        let Some(mut canonical) = resolve(at) else {
+            return;
+        };
+        loop {
+            if let Some(more) = twins.counts.get_mut(&canonical) {
+                *more += 1;
+                return;
+            }
+            if splits() == twins.synced_splits {
+                twins.counts.insert(canonical, 1);
+                return;
+            }
+            twins.resync(&splits, &resolve);
+            let Some(after) = resolve(canonical) else {
+                if twins.counts.is_empty() {
+                    self.twins = None;
+                }
+                return;
+            };
+            if after == canonical {
+                *twins.counts.entry(canonical).or_insert(0) += 1;
+                return;
+            }
+            canonical = after;
+        }
+    }
+
+    /// Drop one engine hash for `at`; returns `true` when that hash was its last name.
+    pub(crate) fn release_name(
+        &mut self,
+        at: BlockRef,
+        splits: impl Fn() -> u64,
+        resolve: impl Fn(BlockRef) -> Option<BlockRef>,
+    ) -> bool {
+        let Some(twins) = self.twins.as_mut() else {
+            return true;
+        };
+        let Some(mut canonical) = resolve(at) else {
+            return true;
+        };
+        let released_twin = loop {
+            if twins.take(canonical) {
+                break true;
+            }
+            if splits() == twins.synced_splits {
+                break false;
+            }
+            twins.resync(&splits, &resolve);
+            let Some(after) = resolve(canonical) else {
+                break false;
+            };
+            if after == canonical {
+                break twins.take(canonical);
+            }
+            canonical = after;
+        };
+        if twins.counts.is_empty() {
+            self.twins = None;
+        }
+        !released_twin
     }
 
     #[inline]
@@ -386,12 +524,12 @@ impl ChainBlockMap {
     }
 
     /// A changed `BlockRef` need not be a move (a split forwards places), so the caller filters
-    /// with `forwards_to`.
+    /// with `forwards_to`; `on_placed` sees `(index, old, new)` for absent and moved keys.
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash>,
         first: BlockRef,
-        on_moved: impl FnMut(BlockRef, BlockRef),
+        on_placed: impl FnMut(usize, Option<BlockRef>, BlockRef),
     ) {
         let count = keys.len();
         if count == 0 {
@@ -404,8 +542,8 @@ impl ChainBlockMap {
         let k = &mut self.keys;
         let st = (&mut self.zero, &mut self.len, self.shift, self.key_xor);
         match &mut self.vals {
-            Vals::Compact(v) => Self::insert_run_in((k, v), st, keys, pack_ref(first), on_moved),
-            Vals::Wide(v) => cold(|| Self::insert_run_in((k, v), st, keys, first, on_moved)),
+            Vals::Compact(v) => Self::insert_run_in((k, v), st, keys, pack_ref(first), on_placed),
+            Vals::Wide(v) => cold(|| Self::insert_run_in((k, v), st, keys, first, on_placed)),
         }
     }
 
@@ -415,7 +553,7 @@ impl ChainBlockMap {
         (zero, len, s, xor): State<'_>,
         mut ahead: impl ExactSizeIterator<Item = SequenceHash>,
         base: V,
-        mut on_moved: impl FnMut(BlockRef, BlockRef),
+        mut on_placed: impl FnMut(usize, Option<BlockRef>, BlockRef),
     ) {
         let count = ahead.len();
         let v = &mut vals[..k.len()];
@@ -436,14 +574,20 @@ impl ChainBlockMap {
             let val = base.step(index as u32);
             if mixed == 0 {
                 let at = val.unpack();
-                guard.len += usize::from(zero.is_none());
-                if let Some(old) = zero.replace(at).filter(|&o| o != at) {
-                    on_moved(old, at);
+                match zero.replace(at) {
+                    None => {
+                        guard.len += 1;
+                        on_placed(index, None, at);
+                    }
+                    Some(old) if old != at => on_placed(index, Some(old), at),
+                    Some(_) => {}
                 }
-            } else if let Some(old) =
-                Self::put(k, v, s, mixed, val, &mut guard.len).filter(|&o| o != val)
-            {
-                on_moved(old.unpack(), val.unpack());
+            } else {
+                match Self::put(k, v, s, mixed, val, &mut guard.len) {
+                    None => on_placed(index, None, val.unpack()),
+                    Some(old) if old != val => on_placed(index, Some(old.unpack()), val.unpack()),
+                    Some(_) => {}
+                }
             }
         }
     }

@@ -62,7 +62,7 @@ fn matches_a_hash_map_under_random_operations() {
                 let keys: Vec<SequenceHash> =
                     (0..(rng.next() % 60)).map(|_| key(&mut rng)).collect();
                 let first = at(rng.next());
-                table.insert_run(keys.iter().copied(), first, |_, _| {});
+                table.insert_run(keys.iter().copied(), first, |_, _, _| {});
                 for (index, k) in keys.iter().enumerate() {
                     model.insert(
                         *k,
@@ -146,7 +146,7 @@ fn empty_map_answers_without_slots() {
     table.remove_all(&[SequenceHash(1), SequenceHash(2)], |_| {
         panic!("nothing to remove")
     });
-    table.insert_run(std::iter::empty(), at(0), |_, _| {});
+    table.insert_run(std::iter::empty(), at(0), |_, _, _| {});
     assert!(table.is_empty());
     assert!(table.insert(SequenceHash(1), at(1)).is_none());
     assert_eq!(table.capacity(), MIN_SLOTS);
@@ -331,8 +331,10 @@ fn remove_and_remove_all_keep_len_exact_across_absent_present_and_drain() {
     map.insert_run(
         keys.iter().copied(),
         BlockRef { run: 7, offset: 0 },
-        |o, n| {
-            moved.push((o, n));
+        |_, o, n| {
+            if let Some(o) = o {
+                moved.push((o, n));
+            }
         },
     );
     assert!(moved.is_empty());
@@ -342,8 +344,10 @@ fn remove_and_remove_all_keep_len_exact_across_absent_present_and_drain() {
     map.insert_run(
         keys.iter().copied(),
         BlockRef { run: 7, offset: 0 },
-        |o, n| {
-            moved.push((o, n));
+        |_, o, n| {
+            if let Some(o) = o {
+                moved.push((o, n));
+            }
         },
     );
     assert!(moved.is_empty());
@@ -352,7 +356,11 @@ fn remove_and_remove_all_keep_len_exact_across_absent_present_and_drain() {
     map.insert_run(
         keys[..12].iter().copied(),
         BlockRef { run: 9, offset: 10 },
-        |o, n| moved.push((o, n)),
+        |_, o, n| {
+            if let Some(o) = o {
+                moved.push((o, n));
+            }
+        },
     );
     assert_eq!(moved.len(), 12);
     assert_eq!(map.len(), 96);
@@ -440,7 +448,7 @@ fn remove_all_and_insert_run_keep_len_exact_on_callback_unwind() {
                     run: base_run + 1,
                     offset: 0,
                 },
-                |_, _| panic!("stop insert_run"),
+                |_, old, _| assert!(old.is_none(), "stop insert_run"),
             );
         }));
         assert!(result.is_err());
@@ -510,23 +518,32 @@ fn mixed_zero_key_all_operations_grow_and_clear() {
     assert_eq!(map.remove(k0), None);
 
     let k1 = SequenceHash(map.key(101));
-    let mut moved = Vec::new();
+    let mut placed = Vec::new();
     let run_first = BlockRef { run: 42, offset: 5 };
-    map.insert_run([k0, k1, k0].into_iter(), run_first, |old, new| {
-        moved.push((old, new));
+    map.insert_run([k0, k1, k0].into_iter(), run_first, |idx, old, new| {
+        placed.push((idx, old, new));
     });
     assert_eq!(
-        moved,
-        vec![(
-            BlockRef { run: 42, offset: 5 },
-            BlockRef { run: 42, offset: 7 }
-        )]
+        placed,
+        vec![
+            (0, None, BlockRef { run: 42, offset: 5 }),
+            (1, None, BlockRef { run: 42, offset: 6 }),
+            (
+                2,
+                Some(BlockRef { run: 42, offset: 5 }),
+                BlockRef { run: 42, offset: 7 }
+            ),
+        ]
     );
-    moved.clear();
+    let mut moved = Vec::new();
     map.insert_run(
         [k0, k1].into_iter(),
         BlockRef { run: 42, offset: 7 },
-        |old, new| moved.push((old, new)),
+        |_, old, new| {
+            if let Some(old) = old {
+                moved.push((old, new));
+            }
+        },
     );
     assert_eq!(
         moved,
@@ -539,7 +556,11 @@ fn mixed_zero_key_all_operations_grow_and_clear() {
     map.insert_run(
         [k1].into_iter(),
         BlockRef { run: 42, offset: 8 },
-        |old, new| moved.push((old, new)),
+        |_, old, new| {
+            if let Some(old) = old {
+                moved.push((old, new));
+            }
+        },
     );
     assert!(moved.is_empty());
     assert_eq!(map.get(k0), Some(BlockRef { run: 42, offset: 7 }));
@@ -757,7 +778,7 @@ fn compact_to_wide_exact_boundaries_with_zero_and_wraparound() {
             run: MAX_COMPACT_RUN,
             offset: 4_092,
         },
-        |_, _| panic!("fresh compact run must not report moves"),
+        |_, old, _| assert!(old.is_none(), "fresh compact run must not report moves"),
     );
     assert!(matches!(fit_run_map.vals, Vals::Compact(_)));
     assert_eq!(
@@ -791,7 +812,11 @@ fn compact_to_wide_exact_boundaries_with_zero_and_wraparound() {
             run: 8,
             offset: 4_094,
         },
-        |old, new| moved.push((old, new)),
+        |_, old, new| {
+            if let Some(old) = old {
+                moved.push((old, new));
+            }
+        },
     );
     assert!(matches!(run_map.vals, Vals::Wide(_)));
     assert_eq!(
@@ -836,21 +861,31 @@ fn wide_mode_batches_cover_prefetch_zero_moves_and_drain() {
         offset: 4_090,
     };
     let mut moved = Vec::new();
-    map.insert_run(keys.iter().copied(), first, |o, n| moved.push((o, n)));
+    map.insert_run(keys.iter().copied(), first, |_, o, n| {
+        if let Some(o) = o {
+            moved.push((o, n));
+        }
+    });
     assert!(matches!(map.vals, Vals::Wide(_)));
     assert!(moved.is_empty());
     assert_eq!(map.len(), 32);
     assert_table_invariants(&map);
 
-    map.insert_run(keys.iter().copied(), first, |o, n| moved.push((o, n)));
+    map.insert_run(keys.iter().copied(), first, |_, o, n| {
+        if let Some(o) = o {
+            moved.push((o, n));
+        }
+    });
     assert!(moved.is_empty());
 
     let next_first = BlockRef {
         run: MAX_COMPACT_RUN + 6,
         offset: 5_000,
     };
-    map.insert_run(keys[..16].iter().copied(), next_first, |o, n| {
-        moved.push((o, n));
+    map.insert_run(keys[..16].iter().copied(), next_first, |_, o, n| {
+        if let Some(o) = o {
+            moved.push((o, n));
+        }
     });
     assert_eq!(moved.len(), 16);
     assert_eq!(
@@ -995,23 +1030,23 @@ fn randomized_compact_wide_and_zero_matches_fxhashmap() {
                     } else {
                         at(rng.next())
                     };
-                    let mut got_moved = Vec::new();
-                    table.insert_run(keys.iter().copied(), first, |old, new| {
-                        got_moved.push((old, new));
+                    let mut got_placed = Vec::new();
+                    table.insert_run(keys.iter().copied(), first, |idx, old, new| {
+                        got_placed.push((idx, old, new));
                     });
-                    let mut exp_moved = Vec::new();
+                    let mut exp_placed = Vec::new();
                     for (idx, &k) in keys.iter().enumerate() {
                         let v = BlockRef {
                             run: first.run,
                             offset: first.offset + idx as u32,
                         };
-                        if let Some(old) = model.insert(k, v) {
-                            if old != v {
-                                exp_moved.push((old, v));
-                            }
+                        match model.insert(k, v) {
+                            None => exp_placed.push((idx, None, v)),
+                            Some(old) if old != v => exp_placed.push((idx, Some(old), v)),
+                            Some(_) => {}
                         }
                     }
-                    assert_eq!(got_moved, exp_moved, "step {step}");
+                    assert_eq!(got_placed, exp_placed, "step {step}");
                 }
                 _ => {
                     let k = draw_key(&mut rng);

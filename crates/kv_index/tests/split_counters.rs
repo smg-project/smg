@@ -98,24 +98,23 @@ fn leave_prefix_holder_with_twin_tail(
     cutoff: usize,
     twin_stream: u64,
 ) -> Vec<StoredBlock> {
-    // Re-storing the same content hashes with distinct engine sequence hashes keeps a map entry
-    // past `cutoff` after the worker drops `cutoff..` and becomes a prefix holder at `cutoff`.
-    let mut twin_contents = Vec::with_capacity(base_blocks.len() - cutoff + 1);
-    twin_contents.push(content(twin_stream, 0));
-    twin_contents.extend(base_blocks[cutoff..].iter().map(|block| block.content_hash));
-    let twin_blocks = blocks_of(&twin_contents)[1..].to_vec();
-    let stored = index.apply_stored(
-        worker,
-        &twin_blocks,
-        Some(base_blocks[cutoff - 1].seq_hash),
-        map,
-    );
-    assert!(stored.is_ok(), "worker twin tail store failed: {stored:?}");
+    let tail_refs: Vec<_> = base_blocks[cutoff..]
+        .iter()
+        .filter_map(|block| map.get(block.seq_hash))
+        .collect();
+    assert_eq!(tail_refs.len(), base_blocks.len() - cutoff);
     let original_tail: Vec<_> = base_blocks[cutoff..]
         .iter()
         .map(|block| block.seq_hash)
         .collect();
     index.apply_removed(worker, &original_tail, map);
+    let mut twin_contents = Vec::with_capacity(base_blocks.len() - cutoff + 1);
+    twin_contents.push(content(twin_stream, 0));
+    twin_contents.extend(base_blocks[cutoff..].iter().map(|block| block.content_hash));
+    let twin_blocks = blocks_of(&twin_contents)[1..].to_vec();
+    for (block, at) in twin_blocks.iter().zip(tail_refs) {
+        map.insert(block.seq_hash, at);
+    }
     twin_blocks
 }
 
