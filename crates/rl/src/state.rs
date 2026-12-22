@@ -11,6 +11,11 @@ pub trait RlCacheClear: Send + Sync {
     fn needs_clear(&self) -> bool {
         true
     }
+
+    /// Whether `needs_clear` can flip from false to true while a control call is in flight.
+    fn may_activate_clear(&self) -> bool {
+        false
+    }
 }
 
 pub struct RlState {

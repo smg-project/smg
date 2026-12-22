@@ -1806,3 +1806,315 @@ async fn disconnect_while_peer_rank_pending_still_clears_acknowledged_dp_rank() 
         );
     }
 }
+
+#[tokio::test]
+async fn mid_call_cache_clear_activation_clears_acknowledged_zmq_ranks() {
+    use std::sync::atomic::AtomicBool;
+
+    use futures::channel::oneshot;
+
+    struct ReloadableCacheClear {
+        active: AtomicBool,
+        cleared: Mutex<Vec<String>>,
+        done: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl ReloadableCacheClear {
+        fn new(done: Option<oneshot::Sender<()>>) -> Arc<Self> {
+            Arc::new(Self {
+                active: AtomicBool::new(false),
+                cleared: Mutex::new(Vec::new()),
+                done: Mutex::new(done),
+            })
+        }
+
+        fn cleared_sorted(&self) -> Vec<String> {
+            let mut urls = self.cleared.lock().unwrap().clone();
+            urls.sort();
+            urls
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RlCacheClear for ReloadableCacheClear {
+        async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) -> Result<(), String> {
+            self.cleared.lock().unwrap().extend(worker_urls);
+            if let Some(tx) = self.done.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+
+        fn needs_clear(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
+
+        fn may_activate_clear(&self) -> bool {
+            true
+        }
+    }
+
+    type ReleaseRx = oneshot::Receiver<Result<Vec<RankedOutcome>, CallFailure>>;
+
+    struct GatedCalls {
+        early_ok_ranks: Vec<Option<usize>>,
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<ReleaseRx>>,
+    }
+
+    impl std::fmt::Debug for GatedCalls {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GatedCalls")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RlControlCalls for GatedCalls {
+        async fn call(
+            &self,
+            _method: &str,
+            _body: Option<Value>,
+            _timeout: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let Some(rx) = self.release.lock().unwrap().take() else {
+                return std::future::pending().await;
+            };
+            rx.await
+                .expect("release")?
+                .into_iter()
+                .map(|(_, res)| res)
+                .collect()
+        }
+
+        async fn call_ranked(
+            &self,
+            _method: &str,
+            _body: Option<Value>,
+            _timeout: Duration,
+            on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+        ) -> Result<Vec<RankedOutcome>, CallFailure> {
+            for &rank in &self.early_ok_ranks {
+                on_rank_ok(rank);
+            }
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let Some(rx) = self.release.lock().unwrap().take() else {
+                return std::future::pending().await;
+            };
+            let outcomes = rx.await.expect("release")?;
+            for (rank, res) in &outcomes {
+                if matches!(res, Ok(reply) if reply.success) && !self.early_ok_ranks.contains(rank)
+                {
+                    on_rank_ok(*rank);
+                }
+            }
+            Ok(outcomes)
+        }
+    }
+
+    let app_for = |calls: Arc<dyn RlControlCalls>, hook: Arc<ReloadableCacheClear>| {
+        let mut r0 = worker("dp0", "ipc:///tmp/smg-zmq/dp@0", RuntimeType::TokenSpeed);
+        r0.connection_mode = ConnectionMode::Zmq;
+        r0.control_url = None;
+        r0.control_dial_url = None;
+        r0.control_calls = Some(Arc::clone(&calls));
+        r0.dp_size = Some(2);
+        let mut r1 = worker("dp1", "ipc:///tmp/smg-zmq/dp@1", RuntimeType::TokenSpeed);
+        r1.connection_mode = ConnectionMode::Zmq;
+        r1.control_url = None;
+        r1.control_dial_url = None;
+        r1.control_calls = Some(calls);
+        r1.dp_size = Some(2);
+        let cfg = RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        };
+        router::<()>(Arc::new(
+            RlState::new(Arc::new(FakeView(vec![r0, r1])), cfg)
+                .with_cache_clear(hook as Arc<dyn RlCacheClear>),
+        ))
+    };
+
+    // Full success after mid-call activation clears both DP ranks.
+    {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let calls = Arc::new(GatedCalls {
+            early_ok_ranks: Vec::new(),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let hook = ReloadableCacheClear::new(None);
+        let app = app_for(calls, Arc::clone(&hook));
+        let (resp, ()) = tokio::join!(
+            app.oneshot(
+                Request::post("/workers/dp0/engine/update_weights_from_disk")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model_path":"/ckpt"}"#))
+                    .unwrap(),
+            ),
+            async {
+                started_rx.await.expect("call started");
+                hook.active.store(true, Ordering::SeqCst);
+                release_tx
+                    .send(Ok(vec![
+                        (
+                            Some(0),
+                            Ok(RankReply {
+                                success: true,
+                                message: String::new(),
+                            }),
+                        ),
+                        (
+                            Some(1),
+                            Ok(RankReply {
+                                success: true,
+                                message: String::new(),
+                            }),
+                        ),
+                    ]))
+                    .unwrap();
+            }
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            hook.cleared_sorted(),
+            vec![
+                "ipc:///tmp/smg-zmq/dp@0".to_string(),
+                "ipc:///tmp/smg-zmq/dp@1".to_string(),
+            ],
+            "full-success refit must clear both DP ranks when needs_clear activates mid-call"
+        );
+    }
+
+    // Partial ack (both when activation precedes rank 0 ack and when rank 0 acks before activation)
+    // clears only rank 0 when rank 1 times out.
+    for early_ok_ranks in [vec![], vec![Some(0)]] {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let calls = Arc::new(GatedCalls {
+            early_ok_ranks: early_ok_ranks.clone(),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let hook = ReloadableCacheClear::new(None);
+        let app = app_for(calls, Arc::clone(&hook));
+        let (resp, ()) = tokio::join!(
+            app.oneshot(
+                Request::post("/workers/dp0/engine/flush_cache")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            ),
+            async {
+                started_rx.await.expect("call started");
+                hook.active.store(true, Ordering::SeqCst);
+                release_tx
+                    .send(Ok(vec![
+                        (
+                            Some(0),
+                            Ok(RankReply {
+                                success: true,
+                                message: String::new(),
+                            }),
+                        ),
+                        (Some(1), Err(CallFailure::Timeout)),
+                    ]))
+                    .unwrap();
+            }
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            hook.cleared_sorted(),
+            vec!["ipc:///tmp/smg-zmq/dp@0".to_string()],
+            "partial refit (early={early_ok_ranks:?}) must clear only acknowledged rank 0"
+        );
+    }
+
+    // Disconnect after rank 0 acked before activation still clears rank 0 once activated.
+    {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let calls = Arc::new(GatedCalls {
+            early_ok_ranks: vec![Some(0)],
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(None),
+        });
+        let hook = ReloadableCacheClear::new(Some(done_tx));
+        let app = app_for(calls, Arc::clone(&hook));
+        {
+            let fut = app.oneshot(
+                Request::post("/workers/dp0/engine/flush_cache")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("call must remain blocked on rank 1"),
+                res = started_rx => res.expect("rank 0 ack delivered"),
+            }
+            hook.active.store(true, Ordering::SeqCst);
+        }
+        tokio::time::timeout(Duration::from_millis(500), done_rx)
+            .await
+            .expect("deferred rank 0 cleanup must run on disconnect after mid-call activation")
+            .expect("notified");
+        assert_eq!(
+            hook.cleared_sorted(),
+            vec!["ipc:///tmp/smg-zmq/dp@0".to_string()]
+        );
+    }
+
+    // Staying inactive throughout a reloadable call performs zero clears and ignores unmapped ranks.
+    {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let calls = Arc::new(GatedCalls {
+            early_ok_ranks: Vec::new(),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let hook = ReloadableCacheClear::new(None);
+        let app = app_for(calls, Arc::clone(&hook));
+        let (resp, ()) = tokio::join!(
+            app.oneshot(
+                Request::post("/workers/dp0/engine/flush_cache")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            ),
+            async {
+                started_rx.await.expect("call started");
+                release_tx
+                    .send(Ok(vec![
+                        (
+                            None,
+                            Ok(RankReply {
+                                success: true,
+                                message: String::new(),
+                            }),
+                        ),
+                        (
+                            None,
+                            Ok(RankReply {
+                                success: false,
+                                message: "busy".to_string(),
+                            }),
+                        ),
+                    ]))
+                    .unwrap();
+            }
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(hook.cleared_sorted().is_empty());
+    }
+}

@@ -1855,13 +1855,251 @@ fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes
 
 #[test]
 fn policy_cache_clear_needs_clear_matches_live_cache_aware_policies() {
-    use crate::config::PolicyConfig;
+    use crate::config::{PolicyConfig, RoutingKeyOverrideConfig};
 
     let rr = PolicyCacheClear(Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)));
     assert!(!rr.needs_clear());
+    assert!(!rr.may_activate_clear());
 
     let ca = PolicyCacheClear(Arc::new(
         PolicyRegistry::new(rl_cache_aware_policy_config()),
     ));
     assert!(ca.needs_clear());
+    assert!(!ca.may_activate_clear());
+
+    let gc = PolicyCacheClear(Arc::new(PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    )));
+    assert!(!gc.needs_clear());
+    assert!(gc.may_activate_clear());
+}
+
+#[tokio::test]
+async fn policy_cache_clear_clears_grand_central_prefixes_after_mid_flight_reload() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use futures::channel::oneshot;
+    use openai_protocol::worker::{WorkerStatus, WorkerType};
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::InProcess,
+    };
+    use smg_rl::{router, RlConfig};
+    use tower::ServiceExt;
+
+    use crate::config::{PolicyConfig, RoutingKeyOverrideConfig};
+
+    struct StaticDpView(Vec<RlWorkerInfo>);
+
+    impl RlWorkerView for StaticDpView {
+        fn list(&self) -> Vec<RlWorkerInfo> {
+            self.0.clone()
+        }
+        fn get(&self, id: &str) -> Option<RlWorkerInfo> {
+            self.0.iter().find(|w| w.id == id).cloned()
+        }
+        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+            self.0
+                .iter()
+                .filter(|w| w.is_dp_aware && w.base_url == base_url)
+                .map(|w| w.url.clone())
+                .collect()
+        }
+        fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+            let expected = format!("{base_url}@{rank}");
+            self.0
+                .iter()
+                .find(|w| w.is_dp_aware && w.url == expected)
+                .map(|w| w.url.clone())
+        }
+    }
+
+    type ReleaseRx = oneshot::Receiver<Vec<RankedOutcome>>;
+
+    struct GatedZmq {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<ReleaseRx>>,
+    }
+
+    impl fmt::Debug for GatedZmq {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("GatedZmq")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RlControlCalls for GatedZmq {
+        async fn call(
+            &self,
+            _method: &str,
+            _body: Option<serde_json::Value>,
+            _timeout: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().unwrap().take().expect("release");
+            rx.await
+                .expect("outcomes")
+                .into_iter()
+                .map(|(_, res)| res)
+                .collect()
+        }
+
+        async fn call_ranked(
+            &self,
+            _method: &str,
+            _body: Option<serde_json::Value>,
+            _timeout: Duration,
+            on_rank_ok: &(dyn Fn(Option<usize>) + Send + Sync),
+        ) -> Result<Vec<RankedOutcome>, CallFailure> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().unwrap().take().expect("release");
+            let outcomes = rx.await.expect("outcomes");
+            for (rank, res) in &outcomes {
+                if matches!(res, Ok(reply) if reply.success) {
+                    on_rank_ok(*rank);
+                }
+            }
+            Ok(outcomes)
+        }
+    }
+
+    let dp_worker = |id: &str, rank: usize, calls: Arc<dyn RlControlCalls>| RlWorkerInfo {
+        id: id.to_string(),
+        url: format!("ipc:///tmp/smg-zmq/gc-dp@{rank}"),
+        base_url: "ipc:///tmp/smg-zmq/gc-dp".to_string(),
+        api_key: None,
+        model_id: "llama".to_string(),
+        runtime: RuntimeType::TokenSpeed,
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Zmq,
+        status: WorkerStatus::Ready,
+        is_dp_aware: true,
+        dp_size: Some(2),
+        labels: HashMap::new(),
+        control_url: None,
+        control_dial_url: None,
+        control_client: Ok(Arc::new(http_client())),
+        control_calls: Some(calls),
+    };
+
+    for (label, outcomes, expected_status, expected_remaining) in [
+        (
+            "full success",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (
+                    Some(1),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+            ],
+            StatusCode::OK,
+            vec!["ipc:///tmp/smg-zmq/other@0".to_string()],
+        ),
+        (
+            "partial ack",
+            vec![
+                (
+                    Some(0),
+                    Ok(RankReply {
+                        success: true,
+                        message: String::new(),
+                    }),
+                ),
+                (Some(1), Err(CallFailure::Timeout)),
+            ],
+            StatusCode::GATEWAY_TIMEOUT,
+            vec![
+                "ipc:///tmp/smg-zmq/gc-dp@1".to_string(),
+                "ipc:///tmp/smg-zmq/other@0".to_string(),
+            ],
+        ),
+    ] {
+        let policies = Arc::new(PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        ));
+        let mut rr_doc = PolicySpec::preset("round_robin").expect("round_robin preset");
+        rr_doc.generation = 1;
+        let rr_spec = AppliedSpec::validate(&rr_doc).expect("valid round_robin spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(rr_spec)));
+        policies.set_engine(engine);
+        assert!(!policies.has_cache_aware_policy());
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let calls: Arc<dyn RlControlCalls> = Arc::new(GatedZmq {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let workers_view = Arc::new(StaticDpView(vec![
+            dp_worker("dp0", 0, Arc::clone(&calls)),
+            dp_worker("dp1", 1, Arc::clone(&calls)),
+        ]));
+        let cfg = RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        };
+        let state = Arc::new(
+            RlState::new(workers_view, cfg)
+                .with_cache_clear(Arc::new(PolicyCacheClear(Arc::clone(&policies)))),
+        );
+        let app = router::<()>(state);
+        let workers = WorkerRegistry::new();
+
+        let (resp, trees) = tokio::join!(
+            app.oneshot(
+                Request::post("/workers/dp0/engine/update_weights_from_disk")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model_path":"/ckpt"}"#))
+                    .unwrap(),
+            ),
+            async {
+                started_rx.await.expect("zmq refit dispatched");
+                let mut ca_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+                ca_doc.generation = 2;
+                let ca_spec = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
+                policies
+                    .put_pushed(engine, &workers, ca_doc, ca_spec)
+                    .expect("reload to cache_aware");
+                assert!(policies.has_cache_aware_policy());
+                let trees = policies.lent_trees().expect("lent trees created on reload");
+                let tree = trees.token_tree("llama");
+                let tokens: Vec<u32> = (0..64).collect();
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/gc-dp@0");
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/gc-dp@1");
+                tree.insert_tokens(&tokens, "ipc:///tmp/smg-zmq/other@0");
+                release_tx.send(outcomes).unwrap();
+                trees
+            }
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), expected_status, "{label}");
+        let mut remaining: Vec<String> = trees
+            .token_tree("llama")
+            .get_tenant_token_counts()
+            .into_keys()
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining, expected_remaining,
+            "{label}: mid-flight Grand Central reload must clear acknowledged ranks"
+        );
+    }
 }

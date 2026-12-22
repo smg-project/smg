@@ -333,6 +333,10 @@ impl RlCacheClear for PolicyCacheClear {
     fn needs_clear(&self) -> bool {
         self.0.has_cache_aware_policy()
     }
+
+    fn may_activate_clear(&self) -> bool {
+        !self.0.keeps_classic_policies()
+    }
 }
 
 #[cfg(test)]

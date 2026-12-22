@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     collections::HashSet,
+    mem,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -21,6 +22,7 @@ use serde::{
     Deserialize,
 };
 use serde_json::Value;
+use tokio::runtime::Handle;
 use tracing::info;
 
 use crate::{
@@ -225,21 +227,35 @@ async fn clear_cache(
 
 struct IncrementalCacheClear {
     hook: Arc<dyn RlCacheClear>,
+    active: bool,
     seen_ranks: HashSet<usize>,
     seen_urls: HashSet<String>,
+    deferred_urls: Vec<String>,
     tx: Option<mpsc::UnboundedSender<String>>,
     task: Option<tokio::task::JoinHandle<Vec<String>>>,
 }
 
 impl IncrementalCacheClear {
-    fn new(hook: Arc<dyn RlCacheClear>) -> Self {
+    fn new(hook: Arc<dyn RlCacheClear>, active: bool) -> Self {
         Self {
             hook,
+            active,
             seen_ranks: HashSet::new(),
             seen_urls: HashSet::new(),
+            deferred_urls: Vec::new(),
             tx: None,
             task: None,
         }
+    }
+
+    fn is_active(&mut self) -> bool {
+        if !self.active && self.hook.needs_clear() {
+            self.active = true;
+            for url in mem::take(&mut self.deferred_urls) {
+                self.enqueue(url);
+            }
+        }
+        self.active
     }
 
     fn enqueue(&mut self, url: String) {
@@ -280,6 +296,14 @@ impl IncrementalCacheClear {
         let _ = tx.unbounded_send(url);
     }
 
+    fn record_url(&mut self, url: String) {
+        if self.is_active() {
+            self.enqueue(url);
+        } else if !self.deferred_urls.contains(&url) {
+            self.deferred_urls.push(url);
+        }
+    }
+
     fn enqueue_rank(
         &mut self,
         view: &dyn RlWorkerView,
@@ -288,18 +312,20 @@ impl IncrementalCacheClear {
         rank: Option<usize>,
     ) {
         if !worker.is_dp_aware {
-            self.enqueue(worker.url.clone());
-        } else if let Some(r) = rank.filter(|r| self.seen_ranks.insert(*r)) {
+            self.record_url(worker.url.clone());
+        } else if let Some(r) = rank.filter(|r| !self.seen_ranks.contains(r)) {
             if let Some(url) = view
                 .dp_rank_url(&worker.base_url, r)
                 .or_else(|| (target_rank == Some(r)).then(|| worker.url.clone()))
             {
-                self.enqueue(url);
+                self.seen_ranks.insert(r);
+                self.record_url(url);
             }
         }
     }
 
     async fn finish(mut self, extra_urls: Vec<String>, unmapped: bool) -> Option<String> {
+        self.deferred_urls.clear();
         for url in extra_urls {
             self.enqueue(url);
         }
@@ -315,6 +341,15 @@ impl IncrementalCacheClear {
             }
         }
         (!errors.is_empty()).then(|| errors.join("; "))
+    }
+}
+
+impl Drop for IncrementalCacheClear {
+    fn drop(&mut self) {
+        if !self.deferred_urls.is_empty() && Handle::try_current().is_ok() {
+            let _ = self.is_active();
+        }
+        self.deferred_urls.clear();
     }
 }
 
@@ -547,7 +582,7 @@ async fn call_ranked_with_cleanup(
     state: &RlState,
     worker: &RlWorkerInfo,
     calls: &dyn RlControlCalls,
-    hook: Arc<dyn RlCacheClear>,
+    pending: IncrementalCacheClear,
     path: &str,
     body: Option<Value>,
 ) -> Result<(Vec<RankReply>, Option<String>, Duration), ProxyCallError> {
@@ -557,7 +592,7 @@ async fn call_ranked_with_cleanup(
         .url
         .rsplit_once('@')
         .and_then(|(_, r)| r.parse().ok());
-    let pending = Mutex::new(IncrementalCacheClear::new(hook));
+    let pending = Mutex::new(pending);
     let started = Instant::now();
     let replies = {
         let on_rank_ok = |rank: Option<usize>| {
@@ -571,6 +606,9 @@ async fn call_ranked_with_cleanup(
     let replies = match replies {
         Ok(r) => r,
         Err(f) => {
+            if !pending.deferred_urls.is_empty() {
+                let _ = pending.is_active();
+            }
             let cleanup_error = pending.finish(Vec::new(), false).await;
             return Err(ProxyCallError(
                 map_control_failure(state, worker, op, f, elapsed),
@@ -581,7 +619,7 @@ async fn call_ranked_with_cleanup(
     let any_ok = replies
         .iter()
         .any(|(_, res)| matches!(res, Ok(r) if r.success));
-    let cleanup_error = if any_ok {
+    let cleanup_error = if any_ok && pending.is_active() {
         let all_ok = !replies.is_empty()
             && replies
                 .iter()
@@ -657,14 +695,22 @@ async fn call_over_engine_connection(
     let op = op_label(&req.path);
     let timeout = Duration::from_secs(state.config.control_timeout_secs);
     let flushes = request_flushes_cache(req, Some(body.as_ref()));
-    let hook = state
+    let pending = state
         .cache_clear
         .as_ref()
-        .filter(|h| flushes && h.needs_clear());
-    let (plain, cleanup_error, elapsed) = match hook {
-        Some(hook) => {
-            call_ranked_with_cleanup(state, worker, calls, Arc::clone(hook), &req.path, body)
-                .await?
+        .filter(|_| flushes)
+        .and_then(|h| {
+            if h.needs_clear() {
+                Some(IncrementalCacheClear::new(Arc::clone(h), true))
+            } else if h.may_activate_clear() {
+                Some(IncrementalCacheClear::new(Arc::clone(h), false))
+            } else {
+                None
+            }
+        });
+    let (plain, cleanup_error, elapsed) = match pending {
+        Some(pending) => {
+            call_ranked_with_cleanup(state, worker, calls, pending, &req.path, body).await?
         }
         None => {
             let started = Instant::now();
