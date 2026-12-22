@@ -374,15 +374,9 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// Hold no registry guard while calling `hand`, which reads each worker of a list it fills, and
     /// do not wait here: waiting blocks event handling and load snapshot updates. A filled cell
     /// keeps its facts, so pass no list whose facts wait on a membership change not yet recorded.
-    fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
-        for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
-            self.role_lists_of(model, role, &mut |list| {
-                if !list.workers.is_empty() {
-                    hand(list);
-                }
-            });
-        }
-    }
+    /// Defaults to handing nothing so a host can opt into [`Self::role_lists_of`] restaffing
+    /// without turning on off-request-path fill-ahead.
+    fn lists_of(&self, _model: &str, _hand: &mut dyn FnMut(LentList<'_>)) {}
 
     /// Hands each current list of `model` for `role`, or an empty list when that role has no
     /// worker. Hold no registry guard while calling `hand`; the engine calls this off the request

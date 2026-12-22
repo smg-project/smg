@@ -2712,7 +2712,6 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
-        self.restaff_unlisted(now);
         let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
         self.listings.swept();

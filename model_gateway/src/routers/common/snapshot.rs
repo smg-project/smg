@@ -6,8 +6,8 @@ use std::{
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
 use smg_grand_central::{
     engine::{
-        EncodeClasses, EncodeMember, EncoderFacts, LentList, ModelLists, PublishedList, Role,
-        RuleCell,
+        EncodeClasses, EncodeMember, EncoderFacts, LentList, ListCell, ModelLists, PublishedList,
+        Role, RuleCell,
     },
     store::{EncodeHandoff, EncodeOffer},
 };
@@ -395,7 +395,8 @@ impl ModelLists for RegistryLists {
             handed = true;
         }
         if !handed {
-            hand(snap.lent(pools[0]));
+            let own = ListCell::default();
+            hand(LentList::of(snap.pool(pools[0]), &own));
         }
     }
 }

@@ -1288,3 +1288,55 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .summary()
         .is_none());
 }
+
+#[test]
+fn registry_lists_absent_model_does_not_fill_shared_empty_generation_cell() {
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, ModelLists, Role},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let lists = RegistryLists(Arc::clone(&registry));
+    let mut doc = PolicySpec::preset("round_robin").expect("preset");
+    doc.generation = 1;
+    let spec1 = AppliedSpec::validate(&doc).expect("spec1");
+    let engine = InProcess::new(spec1);
+
+    let snap = registry.get_routing_snapshot("absent-model");
+    let shared_cell = snap.lent(RoutingPool::HttpRegular).cell;
+    let mut handed = 0usize;
+    lists.role_lists_of("absent-model", Role::Single, &mut |lent| {
+        handed += 1;
+        assert!(lent.workers.is_empty());
+        assert!(
+            !std::ptr::eq(lent.cell, shared_cell),
+            "absent model must lend a call-owned ListCell, not empty_generation's shared cell"
+        );
+        let _ = engine.conversions(lent);
+    });
+    assert_eq!(handed, 1);
+
+    doc.generation = 2;
+    let spec2 = AppliedSpec::validate(&doc).expect("spec2");
+    engine.apply(spec2).expect("apply spec2");
+    lists.role_lists_of("absent-model", Role::Single, &mut |lent| {
+        let _ = engine.conversions(lent);
+    });
+
+    let cell_dbg = format!("{shared_cell:?}");
+    assert!(
+        cell_dbg.contains("values: 0"),
+        "shared empty_generation cell must retain no PoolMembers across documents: {cell_dbg}"
+    );
+
+    // RegistryLists only opts into per-role restaffing, not off-request-path fill-ahead.
+    let w = ready_grpc_worker("grpc://fill-check:8000", "llama-3", WorkerType::Regular);
+    registry.register(w).expect("register worker");
+    let mut filled = 0usize;
+    lists.lists_of("llama-3", &mut |_| filled += 1);
+    assert_eq!(
+        filled, 0,
+        "RegistryLists::lists_of must not turn on fill-ahead in the gateway"
+    );
+}

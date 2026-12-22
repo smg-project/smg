@@ -147,7 +147,24 @@ impl crate::engine::ModelLists for ControllerLists {
         role: crate::engine::Role,
         hand: &mut dyn FnMut(crate::engine::LentList<'_>),
     ) {
-        hand(self.0.lent(&self.0.registry().generation(model), role));
+        use smg_worker::{identity::basic::Worker, registry::Generation as _, UNKNOWN_MODEL_ID};
+
+        use crate::engine::{LentList, ListCell};
+        static EMPTY: OnceLock<Arc<[Arc<dyn Worker>]>> = OnceLock::new();
+        let reg = self.0.registry();
+        let gen = if model == UNKNOWN_MODEL_ID {
+            Some(reg.global_generation())
+        } else {
+            reg.model_generation(model)
+        };
+        if let Some(g) = gen.filter(|g| !g.members().is_empty()) {
+            let lent = self.0.lent(&g, role);
+            if !lent.workers.is_empty() {
+                return hand(lent);
+            }
+        }
+        let own = ListCell::default();
+        hand(LentList::of(EMPTY.get_or_init(|| Arc::from([])), &own));
     }
 }
 

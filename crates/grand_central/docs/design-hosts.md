@@ -8,9 +8,8 @@ This is the contract between the engine and the program that embeds it.
 The gateway and a controller keep it differently on main.
 
 - **At start.**
-  The gateway takes steps 1 to 3 of section 8.1's start.
-  It hands no lists yet (step 4).
-  A controller takes step 3 alone: its holder lends each role's list with its cell (section 4.1).
+  The gateway takes steps 1 to 4 of section 8.1's start, handing per-role lists for admission restaffing (`ModelLists::role_lists_of`) without fill-ahead (`lists_of`) yet.
+  A controller takes steps 3 and 4: its holder lends each role's list with its cell (section 4.1) and hands its per-role lists via `InProcess::set_lists`.
   Its store builds one engine object at its start, with no hand-over but the index of cache events the controller lends it (section 4.6), and puts each document it applies in force on it (section 10.2).
 
 - **For each request.**
@@ -346,7 +345,7 @@ The engine fills the cell at the list's first ask: the task's where the host han
 The cell is built.
 A request's `WorkerLists` name each list as a `LentList`, and the decision that needs a list asks its cell.
 The start does not take the lists' trait yet.
-A host hands its lists by `InProcess::set_lists`, and the field of the start's data comes with the change in which the gateway hands its own lists.
+Both the gateway and controller hand their lists via `InProcess::set_lists` after start.
 
 **2. For each request, one call.**
 

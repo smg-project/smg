@@ -952,7 +952,11 @@ impl InProcess {
         }
     }
 
-    pub(super) fn restaff_unlisted(&self, now: Instant) {
+    pub(super) fn restaff_unlisted(
+        &self,
+        now: Instant,
+        mut uncovered: Option<&mut Vec<(u64, usize, u8)>>,
+    ) {
         use crate::engine::view::Role;
         let doc = self.in_force();
         let engine = doc.spec.engine();
@@ -966,52 +970,87 @@ impl InProcess {
         let newest = self.loads.newest_if(doc.reads_loads);
         let loads = newest.as_ref().and_then(|g| g.as_ref()).map(|l| &**l);
         let loaded = self.under(&doc);
-        let all = [
-            (Role::Single, Phase::Single, 0),
-            (Role::Prefill, Phase::Prefill, 0),
-            (Role::Decode, Phase::Prefill, 1),
-            (Role::Encode, Phase::Prefill, LoadLimits::ENCODERS),
-        ];
-        for (admission, model, load_limits, pool, roles) in unlisted {
-            let mut owned = Vec::new();
-            for (role, phase, _) in all
-                .into_iter()
-                .filter(|&(r, _, p)| p == pool && roles & admission::role_bit(r) != 0)
-            {
-                let Some((_, _, _, labels)) = engine
-                    .admission_for(&model, phase)
-                    .filter(|a| a.0 == admission)
+        let mut batches = Vec::with_capacity(unlisted.len());
+        for (adm, model, lim, pool, ask, seq) in unlisted {
+            let (mut owned, mut cov) = (Vec::new(), 0u8);
+            for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+                let bit = admission::phase_bit(phase);
+                if ask & bit == 0 {
+                    continue;
+                }
+                let Some((_, _, _, labels)) =
+                    engine.admission_for(&model, phase).filter(|a| a.0 == adm)
                 else {
                     continue;
                 };
-                let mut take = |lent: super::lists::LentList<'_>| {
-                    let _ = self.held(|| {
-                        let m = loaded.members_of(lent);
-                        let r = m.records(&doc.spec, &self.clock);
-                        let cut = (labels != 0).then(|| r.carrying(labels).into());
-                        owned.push((Arc::clone(m.workers()), r.ids().into(), cut));
-                    });
+                let role = match pool {
+                    1 => Role::Decode,
+                    LoadLimits::ENCODERS => Role::Encode,
+                    _ => phase.role(),
                 };
-                let _ = self.held(|| lists.role_lists_of(&model, role, &mut take));
+                let (before, mut ok) = (owned.len(), true);
+                let mut take = |lent: super::lists::LentList<'_>| {
+                    if lent.workers.is_empty() {
+                        return owned.push(((Arc::clone(lent.workers), Box::default(), None), bit));
+                    }
+                    ok &= self
+                        .held(|| {
+                            let m = loaded.members_of(lent);
+                            let r = m.records(&doc.spec, &self.clock);
+                            let cut = (labels != 0).then(|| r.carrying(labels).into());
+                            owned.push(((Arc::clone(m.workers()), r.ids().into(), cut), bit));
+                        })
+                        .is_some();
+                };
+                if self
+                    .held(|| lists.role_lists_of(&model, role, &mut take))
+                    .is_some()
+                    && ok
+                    && owned.len() > before
+                {
+                    cov |= bit;
+                } else {
+                    owned.truncate(before);
+                }
             }
-            let mut drops = admission::DeferredDrops::default();
-            let clock = (&self.clock, now);
-            if !owned.is_empty()
-                && admitted.restaff_pool(&load_limits, pool, &owned, loads, clock, &mut drops)
-            {
-                self.tickets.reported(&*doc, now);
+            if let (Some(u), missed) = (uncovered.as_deref_mut(), ask & !cov) {
+                if missed != 0 {
+                    u.push((lim.number(), pool, missed));
+                }
             }
-            drop(drops);
+            if cov != 0 {
+                batches.push((lim, pool, cov, seq, owned));
+            }
         }
+        let mut drops = admission::DeferredDrops::default();
+        if !batches.is_empty()
+            && admitted.restaff_pools(&batches, loads, (&self.clock, now), &mut drops)
+        {
+            self.tickets.reported(&*doc, now);
+        }
+        drop(drops);
     }
 
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
+        let mut uncov = Vec::new();
+        let retry = self
+            .held(|| self.restaff_unlisted(now, Some(&mut uncov)))
+            .is_some();
         let document = self.in_force();
         self.follow_hosts(&document, now);
-        if let Some(admitted) = document.spec.engine().admitted() {
+        let Some(admitted) = document.spec.engine().admitted() else {
+            return admission::DeferredDrops::default();
+        };
+        if self.lists.get().is_none() {
             return admitted.swept(&self.clock, now);
         }
-        admission::DeferredDrops::default()
+        if let Ok(drops) = admitted.swept_for_lists(&self.clock, now, &uncov, retry) {
+            return drops;
+        }
+        let _ = self.held(|| self.restaff_unlisted(now, Some(&mut uncov)));
+        admitted
+            .swept_for_lists(&self.clock, now, &uncov, false)
+            .unwrap_or_default()
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the

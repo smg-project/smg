@@ -2777,6 +2777,71 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unrelated_join_keeps_dropped_pool_workers_and_deadlines_until_sweep() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let workers: Vec<Arc<dyn Worker>> = (0..4)
+        .map(|i| ready_worker(&format!("http://unrelated-keep-{i}:8000"), MODEL))
+        .collect();
+    for worker in &workers {
+        assert!(registry.register(Arc::clone(worker)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let mut admitted = Admitted::new(2);
+    let rule_a = expiring_queued_rule(&mut admitted, 5.0);
+    let rule_b = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("batch-a", (i32::MIN, -1), vec![rule_a], COUNT_ONLY, [0]);
+    admitted.admit("batch-b", (i32::MIN, -1), vec![rule_b], COUNT_ONLY, [1]);
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    drop(list_a);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    assert_eq!(
+        admitted.kept.lock().workers.len(),
+        workers.len(),
+        "unrelated join must keep dropped pool's workers held until restaff or sweep"
+    );
+    assert!(
+        admitted.valid_through.load(Relaxed) <= clock.micros(t0 + MAX_AGE),
+        "unrelated join must leave held workers' deadlines armed until restaff or sweep"
+    );
+
+    let t_expired = t0 + MAX_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t_expired);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true),
+        "request-path refresh still expires reports on workers kept across an unrelated join"
+    );
+
+    admitted.swept(&clock, t_expired);
+    assert_eq!(admitted.kept.lock().workers.len(), 0);
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() {
     const RETIRED: usize = 16;
     let registry = Arc::new(WorkerRegistry::new());
