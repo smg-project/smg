@@ -989,6 +989,8 @@ impl Engine {
                 let names_a_row = stated.first().is_some_and(|&at| (at as usize) < whole);
                 let encoders = &side.encoders;
                 let open = encoders.open();
+                // Only a verified class is known to open: a deferred one needs its filter tail,
+                // which a refusal does not ask, so the empty pass's `none` shed stands there.
                 let verified_over = !any_over && widens && !encoders.has_deferred();
                 side.prefill_places.is_empty()
                     && names_a_row
