@@ -168,6 +168,84 @@ fn the_controllers_address_reaches_the_router_configuration() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_controllers_address_refuses_zmq_flags_and_urls() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    for (flags, expected) in [
+        (
+            &["--worker-urls", "ipc:///tmp/smg-zmq/engine.ipc"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &["--worker-urls", "tcp://127.0.0.1:5555"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &[
+                "--worker-urls",
+                "grpc://worker:50051",
+                "ipc:///tmp/smg-zmq/engine.ipc",
+            ][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &[
+                "--pd-disaggregation",
+                "--prefill",
+                "ipc:///tmp/smg-zmq/prefill.ipc",
+                "--decode",
+                "http://decode:8000",
+            ][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (&["--zmq-engine-count", "2"][..], "--zmq-engine-count"),
+        (
+            &["--decode-zmq-engine-count", "2"][..],
+            "--decode-zmq-engine-count",
+        ),
+        (
+            &["--zmq-startup-timeout-secs", "600"][..],
+            "--zmq-startup-timeout-secs",
+        ),
+    ] {
+        let argv = line(&[&under[..], flags].concat());
+        let refused = router_config(&argv).expect_err("ZMQ settings beside controller address");
+        assert!(
+            refused.contains("grand_central_address")
+                && refused.contains("ZMQ")
+                && refused.contains(expected),
+            "{flags:?}: {refused}"
+        );
+    }
+
+    let in_process = router_config(&line(&[
+        "--grand-central",
+        "on",
+        "--worker-urls",
+        "ipc:///tmp/smg-zmq/engine.ipc",
+        "--zmq-engine-count",
+        "2",
+        "--zmq-startup-timeout-secs",
+        "600",
+    ]))
+    .expect("in-process Grand Central accepts ZMQ flags");
+    assert_eq!(in_process.grand_central_address, None);
+    assert_eq!(in_process.zmq_engine_count, Some(2));
+    assert_eq!(in_process.zmq_startup_timeout_secs, 600);
+}
+
 #[test]
 fn the_controller_answer_wait_reaches_both_configurations() {
     let flag = "--grand-central-answer-wait-ms";

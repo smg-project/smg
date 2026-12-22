@@ -1135,7 +1135,8 @@ class RouterArgs:
                 " an admission of the policy spec holds waits on a ticket where no answer"
                 " comes, and the gateway asks again."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
-                " refused beside worker URLs, a discovery provider or a mesh."
+                " refused beside worker URLs, ZMQ settings, a discovery provider"
+                " or a mesh."
             ),
         )
         routing_group.add_argument(
@@ -3112,7 +3113,8 @@ class RouterArgs:
                 "engine and sees nothing from it beside the wire, so this alone must "
                 "cover the engine's whole init between its HELLO and its READY; an "
                 "engine says HELLO once and READY once, so a bound shorter than its "
-                "init strands it (default: 3600)"
+                "init strands it (default: 3600). "
+                f"Refused beside --{prefix}grand-central-address."
             ),
         )
         backend_group.add_argument(

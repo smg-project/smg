@@ -11,6 +11,7 @@ use smg_worker::identity::url_door::listed_worker_url_refusal;
 use smg_worker::{
     identity::{basic::ConnectionMode, endpoint::Endpoint, url_door::worker_url_refusal},
     load::monitor::LEAST_POLL_INTERVAL,
+    settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
 };
 use tokio::sync::Semaphore;
 
@@ -352,6 +353,52 @@ pub fn dp_minimum_tokens_scheduler_scope_warning(
 /// The CPUs this process may use, counting CPU affinity and cgroup quotas; 1 when unknown.
 pub fn available_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+fn has_zmq_worker_url(mode: &RoutingMode) -> bool {
+    let is_zmq = |url: &str| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq);
+    match mode {
+        RoutingMode::Regular { worker_urls }
+        | RoutingMode::OpenAI { worker_urls }
+        | RoutingMode::Anthropic { worker_urls }
+        | RoutingMode::Gemini { worker_urls } => worker_urls.iter().any(|url| is_zmq(url)),
+        RoutingMode::PrefillDecode {
+            prefill_urls,
+            decode_urls,
+            ..
+        } => {
+            prefill_urls.iter().any(|(url, _)| is_zmq(url))
+                || decode_urls.iter().any(|url| is_zmq(url))
+        }
+        RoutingMode::EncodePrefillDecode {
+            encode_urls,
+            prefill_urls,
+            decode_urls,
+            ..
+        } => {
+            encode_urls
+                .iter()
+                .chain(prefill_urls)
+                .any(|(url, _)| is_zmq(url))
+                || decode_urls.iter().any(|url| is_zmq(url))
+        }
+    }
+}
+
+fn zmq_config_setting(config: &RouterConfig) -> Option<&'static str> {
+    if has_zmq_worker_url(&config.mode) {
+        Some("ipc:// or tcp:// worker URL")
+    } else if config.connection_mode == ConnectionMode::Zmq {
+        Some("connection_mode = zmq")
+    } else if config.zmq_engine_count.is_some() {
+        Some("--zmq-engine-count")
+    } else if config.decode_zmq_engine_count.is_some() {
+        Some("--decode-zmq-engine-count")
+    } else if config.zmq_startup_timeout_secs != DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS {
+        Some("--zmq-startup-timeout-secs")
+    } else {
+        None
+    }
 }
 
 pub(crate) struct ConfigValidator;
@@ -1945,6 +1992,14 @@ impl ConfigValidator {
                 }
                 return refuse(&format!("the address is {shape}"));
             }
+        }
+        if let Some(setting) = zmq_config_setting(config) {
+            return refuse(&format!(
+                "a controller does not serve host-local ZMQ workers ({setting}): \
+                 remove --grand-central-address to run ZMQ workers on a standalone gateway \
+                 with --grand-central on, or remove ZMQ settings and register HTTP or gRPC \
+                 workers at the controller"
+            ));
         }
         if config.mode.worker_count() != 0 {
             return refuse(

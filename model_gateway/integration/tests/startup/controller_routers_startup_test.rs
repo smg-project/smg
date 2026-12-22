@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, process::Command};
+use std::{
+    net::{SocketAddr, TcpListener},
+    process::Command,
+};
 
 use anyhow::{anyhow, Result};
 use smg_grand_central::document::PolicySpec;
@@ -74,5 +77,88 @@ fn launch_mounts_every_router_family_before_the_controllers_first_worker_list() 
             "missing {family} router at startup\n{log}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn launch_refuses_grand_central_address_beside_zmq_settings() -> Result<()> {
+    let under = [
+        "launch",
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "ctl:30100",
+    ];
+    for (flags, expected) in [
+        (
+            &["--worker-urls", "ipc:///tmp/smg-zmq/engine.ipc"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &["--worker-urls", "tcp://127.0.0.1:5555"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &[
+                "--pd-disaggregation",
+                "--prefill",
+                "ipc:///tmp/smg-zmq/prefill.ipc",
+                "--decode",
+                "http://decode:8000",
+            ][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (&["--zmq-engine-count", "2"][..], "--zmq-engine-count"),
+        (
+            &["--decode-zmq-engine-count", "2"][..],
+            "--decode-zmq-engine-count",
+        ),
+        (
+            &["--zmq-startup-timeout-secs", "600"][..],
+            "--zmq-startup-timeout-secs",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
+            .args(under)
+            .args(flags)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("grand_central_address")
+                && stderr.contains("ZMQ")
+                && stderr.contains(expected),
+            "{flags:?}: {stderr}"
+        );
+    }
+
+    let held_port = TcpListener::bind("127.0.0.1:0")?;
+    let held_metrics = TcpListener::bind("127.0.0.1:0")?;
+    let port = held_port.local_addr()?.port().to_string();
+    let metrics = held_metrics.local_addr()?.port().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
+        .args([
+            "launch",
+            "--grand-central",
+            "on",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+            "--zmq-startup-timeout-secs",
+            "600",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--prometheus-host",
+            "127.0.0.1",
+            "--prometheus-port",
+            &metrics,
+        ])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("grand_central_address"), "{stderr}");
+    assert!(!stderr.contains("ZMQ"), "{stderr}");
+    assert!(stderr.contains(&format!("127.0.0.1:{metrics}")), "{stderr}");
     Ok(())
 }
