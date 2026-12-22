@@ -34,6 +34,7 @@ pub(crate) fn zero_width_probe_stats() -> (u64, u64) {
 
 /// A piece of decoded text with one `(start_tok, end_tok)` half-open input-token range per byte
 /// and its original source range `source` (retained even when `text` is empty).
+#[derive(Clone)]
 pub(crate) struct TrackedPiece {
     pub(crate) text: String,
     pub(crate) owners: Vec<(u32, u32)>,
@@ -137,6 +138,101 @@ pub(crate) fn decode_lossy_utf8_tracked(
     (text, owners)
 }
 
+fn flatten_stages<'a>(decoder: &'a DecoderWrapper, out: &mut Vec<&'a DecoderWrapper>) {
+    match decoder {
+        DecoderWrapper::Sequence(seq) => {
+            for sub in seq.get_decoders() {
+                flatten_stages(sub, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn stage_always_rewrites_prefix(stage: &DecoderWrapper) -> bool {
+    match stage {
+        DecoderWrapper::Replace(_)
+        | DecoderWrapper::Strip(_)
+        | DecoderWrapper::BPE(_)
+        | DecoderWrapper::CTC(_) => true,
+        DecoderWrapper::WordPiece(wp) => wp.cleanup,
+        DecoderWrapper::Sequence(_)
+        | DecoderWrapper::Fuse(_)
+        | DecoderWrapper::ByteFallback(_)
+        | DecoderWrapper::ByteLevel(_)
+        | DecoderWrapper::Metaspace(_) => false,
+    }
+}
+
+struct PrefixReplay<'a> {
+    preceding: &'a [&'a DecoderWrapper],
+    initial: &'a [TrackedPiece],
+    always_replay: bool,
+    has_byte_fallback: bool,
+}
+
+impl<'a> PrefixReplay<'a> {
+    fn replay_for(&self, left_end: usize) -> Option<String> {
+        let needs_replay = self.always_replay
+            || (self.has_byte_fallback
+                && left_end > 0
+                && left_end < self.initial.len()
+                && byte_token(&self.initial[left_end - 1].text).is_some()
+                && byte_token(&self.initial[left_end].text).is_some());
+        if !needs_replay {
+            return None;
+        }
+        let end = left_end.min(self.initial.len());
+        let pieces = run_stages(self.preceding, self.initial[..end].to_vec(), false, None)?;
+        Some(pieces.into_iter().last().map_or_default(|p| p.text))
+    }
+}
+
+fn run_stages(
+    stages: &[&DecoderWrapper],
+    pieces: Vec<TrackedPiece>,
+    finish: bool,
+    cuts: Option<&[u32]>,
+) -> Option<Vec<TrackedPiece>> {
+    let has_adjacent_byte_tokens = pieces
+        .windows(2)
+        .any(|w| byte_token(&w[0].text).is_some() && byte_token(&w[1].text).is_some());
+    let mut seen_rewrite = false;
+    let mut seen_byte_fallback = false;
+    let mut needs_snapshot = false;
+    for &stage in stages {
+        if matches!(stage, DecoderWrapper::Replace(_))
+            && (seen_rewrite || (seen_byte_fallback && has_adjacent_byte_tokens))
+        {
+            needs_snapshot = true;
+            break;
+        }
+        seen_rewrite |= stage_always_rewrites_prefix(stage);
+        seen_byte_fallback |= matches!(stage, DecoderWrapper::ByteFallback(_));
+    }
+    let initial = needs_snapshot.then(|| pieces.clone());
+
+    let mut cur = pieces;
+    let mut always_replay = false;
+    let mut has_byte_fallback = false;
+    for (idx, &stage) in stages.iter().enumerate() {
+        let replay = initial.as_deref().and_then(|init| {
+            (always_replay || (has_byte_fallback && has_adjacent_byte_tokens)).then_some(
+                PrefixReplay {
+                    preceding: &stages[..idx],
+                    initial: init,
+                    always_replay,
+                    has_byte_fallback,
+                },
+            )
+        });
+        cur = apply_single_stage(stage, cur, finish, cuts, replay.as_ref())?;
+        always_replay |= stage_always_rewrites_prefix(stage);
+        has_byte_fallback |= matches!(stage, DecoderWrapper::ByteFallback(_));
+    }
+    Some(cur)
+}
+
 /// Runs `pieces` through `decoder` (or space-joins them when `None`), returning the final text
 /// and per-byte `(start_tok, end_tok)` ownership ranges.
 pub(crate) fn decode_chain_tracked(
@@ -159,7 +255,9 @@ pub(crate) fn decode_chain_tracked(
         }
         return Some((text, owners));
     };
-    let final_pieces = apply_stage(decoder, pieces, finish, cuts)?;
+    let mut stages = Vec::new();
+    flatten_stages(decoder, &mut stages);
+    let final_pieces = run_stages(&stages, pieces, finish, cuts)?;
     let total: usize = final_pieces.iter().map(|p| p.text.len()).sum();
     let mut text = String::with_capacity(total);
     let mut owners = Vec::with_capacity(total);
@@ -170,19 +268,20 @@ pub(crate) fn decode_chain_tracked(
     Some((text, owners))
 }
 
-fn apply_stage(
+fn apply_single_stage(
     decoder: &DecoderWrapper,
     pieces: Vec<TrackedPiece>,
     finish: bool,
     cuts: Option<&[u32]>,
+    replay: Option<&PrefixReplay<'_>>,
 ) -> Option<Vec<TrackedPiece>> {
     match decoder {
         DecoderWrapper::Sequence(seq) => {
-            let mut cur = pieces;
+            let mut sub_stages = Vec::new();
             for sub in seq.get_decoders() {
-                cur = apply_stage(sub, cur, finish, cuts)?;
+                flatten_stages(sub, &mut sub_stages);
             }
-            Some(cur)
+            run_stages(&sub_stages, pieces, finish, cuts)
         }
         DecoderWrapper::Fuse(_) => {
             let source = union_sources(&pieces);
@@ -207,7 +306,7 @@ fn apply_stage(
         ),
         DecoderWrapper::ByteFallback(_) => Some(apply_byte_fallback(pieces)),
         DecoderWrapper::ByteLevel(_) => Some(vec![apply_byte_level(pieces, finish)]),
-        DecoderWrapper::Replace(rule) => apply_replace(pieces, rule, cuts),
+        DecoderWrapper::Replace(rule) => apply_replace(pieces, rule, cuts, replay),
         DecoderWrapper::Metaspace(ms) => {
             let marker = ms.get_replacement();
             let drop_first = ms.get_prepend_scheme() != PrependScheme::Never;
@@ -395,6 +494,62 @@ fn has_unescaped_char(expr: &str, target: u8) -> bool {
     false
 }
 
+fn is_pure_zero_width(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'^' | b'$' | b'|' => i += 1,
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
+                if !matches!(bytes[i + 1], b'b' | b'B' | b'A' | b'z' | b'Z') {
+                    return false;
+                }
+                i += 2;
+            }
+            b'(' => {
+                let start = if bytes[i..].starts_with(b"(?=") || bytes[i..].starts_with(b"(?!") {
+                    i + 3
+                } else if bytes[i..].starts_with(b"(?<=") || bytes[i..].starts_with(b"(?<!") {
+                    i + 4
+                } else {
+                    return false;
+                };
+                let mut depth = 1usize;
+                let mut j = start;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'\\' => {
+                            j += 2;
+                            continue;
+                        }
+                        b'[' | b'#' => return false,
+                        b'(' => {
+                            if bytes[j..].starts_with(b"(?#") {
+                                return false;
+                            }
+                            depth += 1;
+                        }
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth != 0 {
+                    return false;
+                }
+                i = j;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+// Owners on the same side of every cut, by `c <= start` and by `c < end`, answer each
+// `partition_point` in `sequence::resolve_window_marks` alike, so either may own an insertion.
 fn owners_separated_by_cuts(left: (u32, u32), right: (u32, u32), cuts: &[u32]) -> bool {
     let start_bucket = |s: u32| cuts.partition_point(|&c| c <= s);
     let end_bucket = |e: u32| cuts.partition_point(|&c| c < e);
@@ -409,14 +564,16 @@ impl<'a> RegexProbes<'a> {
             || expr.contains("\\g'0'")
             || expr.contains("(?R)")
             || expr.contains("(?0)");
-        let needs_verify_on_hit = has_unescaped_char(expr, b'$')
-            || has_unescaped_esc(expr, b'z')
-            || has_unescaped_esc(expr, b'Z')
-            || has_unescaped_esc(expr, b'b')
-            || has_unescaped_esc(expr, b'B')
-            || expr.contains("(?=")
-            || expr.contains("(?!")
-            || expr.contains("(?~");
+        let pure_zero_width = !needs_full_prefix && is_pure_zero_width(expr);
+        let needs_verify_on_hit = !pure_zero_width
+            && (has_unescaped_char(expr, b'$')
+                || has_unescaped_esc(expr, b'z')
+                || has_unescaped_esc(expr, b'Z')
+                || has_unescaped_esc(expr, b'b')
+                || has_unescaped_esc(expr, b'B')
+                || expr.contains("(?=")
+                || expr.contains("(?!")
+                || expr.contains("(?~"));
         // `\z(?=(?:expr)\z)\z` has fixed match length 0 with a trailing `\z`, so Oniguruma
         // jumps directly to `end` in O(1) while preserving the full prefix for lookbehinds/anchors.
         let zero_width_at_end = if needs_full_prefix {
@@ -431,23 +588,23 @@ impl<'a> RegexProbes<'a> {
         }
     }
 
-    fn left_matches_at(&self, text: &str, start: usize) -> bool {
-        let prefix = &text[..start];
+    fn left_matches_at(&self, prefix: &str, force_verify_on_hit: bool) -> bool {
+        let end = prefix.len();
         #[cfg(test)]
         count_zero_width_probe();
         if let Some(re) = &self.zero_width_at_end {
-            if re.find_iter(prefix).next() != Some((start, start)) {
+            if re.find_iter(prefix).next() != Some((end, end)) {
                 return false;
             }
-            if !self.needs_verify_on_hit {
+            if !self.needs_verify_on_hit && !force_verify_on_hit {
                 return true;
             }
         }
         #[cfg(test)]
-        count_zero_width_full_scan(start);
+        count_zero_width_full_scan(end);
         self.regex
             .find_iter(prefix)
-            .any(|(s, e)| s == start && e == start)
+            .any(|(s, e)| s == end && e == end)
     }
 }
 
@@ -455,6 +612,7 @@ fn apply_replace(
     mut pieces: Vec<TrackedPiece>,
     rule: &tokenizers::normalizers::Replace,
     cuts: Option<&[u32]>,
+    replay: Option<&PrefixReplay<'_>>,
 ) -> Option<Vec<TrackedPiece>> {
     let serialized = serde_json::to_value(rule).ok()?;
     let pattern = &serialized["pattern"];
@@ -468,7 +626,7 @@ fn apply_replace(
         let regex = SysRegex::new("").ok()?;
         let probes = RegexProbes::new(&regex, "");
         for piece in &mut pieces {
-            replace_regex(piece, &probes, &rule.content, cuts)?;
+            replace_regex(piece, &probes, &rule.content, cuts, replay)?;
         }
         return Some(pieces);
     }
@@ -476,7 +634,7 @@ fn apply_replace(
     let regex = SysRegex::new(expr).ok()?;
     let probes = RegexProbes::new(&regex, expr);
     for piece in &mut pieces {
-        replace_regex(piece, &probes, &rule.content, cuts)?;
+        replace_regex(piece, &probes, &rule.content, cuts, replay)?;
     }
     Some(pieces)
 }
@@ -577,6 +735,7 @@ fn replace_regex(
     probes: &RegexProbes<'_>,
     content: &str,
     cuts: Option<&[u32]>,
+    replay: Option<&PrefixReplay<'_>>,
 ) -> Option<()> {
     let matches = probes.regex.find_matches(&piece.text).ok()?;
     let mut new_text = String::with_capacity(piece.text.len());
@@ -604,10 +763,19 @@ fn replace_regex(
                 })
             {
                 piece.owners[start]
-            } else if probes.left_matches_at(&piece.text, start) {
-                piece.owners[start - 1]
             } else {
-                piece.owners[start]
+                let left_owner = piece.owners[start - 1];
+                let raw_prefix = &piece.text[..start];
+                let replayed = replay.and_then(|r| r.replay_for(left_owner.1 as usize));
+                let (prefix, force_verify) = match replayed.as_deref() {
+                    Some(text) => (text, text != raw_prefix),
+                    None => (raw_prefix, false),
+                };
+                if probes.left_matches_at(prefix, force_verify) {
+                    left_owner
+                } else {
+                    piece.owners[start]
+                }
             };
             new_text.push_str(content);
             new_owners.extend(std::iter::repeat_n(own, content.len()));

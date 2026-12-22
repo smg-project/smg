@@ -271,9 +271,9 @@ pub struct WindowOwnersQuery<'a> {
     pub emitted: &'a str,
     pub skip_special_tokens: bool,
     pub finish: Option<bool>,
-    /// Pending token boundaries the caller will query; when `Some`, zero-width regex probes are
-    /// skipped at token boundaries that cannot affect any listed cut.
-    pub query_boundaries: Option<&'a [usize]>,
+    /// Crate-private pending boundaries queried by `sequence::resolve_window_marks`; outside
+    /// callers always receive exact per-byte ownership.
+    pub(crate) query_boundaries: Option<&'a [usize]>,
 }
 
 pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {

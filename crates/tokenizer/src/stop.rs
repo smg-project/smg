@@ -2863,6 +2863,82 @@ mod tests {
             "query_boundaries must skip keep-out probes on non-query split boundaries"
         );
         assert_eq!(scans_after - scans_before, 0);
+        let keep_out_full_owners = keep_out_split_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &split_ids,
+                prefix_index: 0,
+                prefix: "",
+                emitted: &split_expected,
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
+            .expect("keep_out full owners");
+        for cut in [0usize, 1usize] {
+            let start_filtered = keep_out_split_owners
+                .byte_owners
+                .partition_point(|&(_, end)| (end as usize) <= cut);
+            let start_full = keep_out_full_owners
+                .byte_owners
+                .partition_point(|&(_, end)| (end as usize) <= cut);
+            let end_filtered = keep_out_split_owners
+                .byte_owners
+                .partition_point(|&(start, _)| (start as usize) < cut);
+            let end_full = keep_out_full_owners
+                .byte_owners
+                .partition_point(|&(start, _)| (start as usize) < cut);
+            assert_eq!(start_filtered, start_full);
+            assert_eq!(end_filtered, end_full);
+        }
+
+        // Standalone word boundary `\b` stays on the O(1) end-anchored path even when every cut is queried.
+        let wb_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "-a": 1, "-": 2}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "\\b"}, "content": "\u{FFFD}"}
+                ]
+            }
+        });
+        let wb_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(wb_file.path(), serde_json::to_vec(&wb_def).unwrap()).unwrap();
+        let wb_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(wb_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut wb_ids = vec![1u32; 500];
+        wb_ids.push(2);
+        let wb_cuts: Vec<usize> = (0..=wb_ids.len()).collect();
+        let wb_expected = format!("{}-", "-\u{FFFD}a\u{FFFD}".repeat(500));
+        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let wb_owners = wb_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &wb_ids,
+                prefix_index: 0,
+                prefix: "",
+                emitted: &wb_expected,
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: Some(&wb_cuts),
+            })
+            .expect("word boundary owners");
+        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        assert_eq!(wb_owners.byte_owners.len(), wb_expected.len());
+        assert_eq!(probes_after - probes_before, 500);
+        assert_eq!(
+            scans_after - scans_before,
+            0,
+            "standalone word-boundary probe must not fall back to full-prefix scan"
+        );
+        assert_eq!(wb_owners.byte_owners[0..8], [(0, 1); 8]);
+        assert_eq!(wb_owners.byte_owners[8..16], [(1, 2); 8]);
 
         // 20. Extended-mode regex comment `(?x)z # comment` keeps provenance tracking active.
         let comment_re_def = serde_json::json!({
@@ -3293,5 +3369,50 @@ mod tests {
             .expect("la_uncover owners");
         assert_eq!(la_uncover_owners.byte_owners[0..2], [(0, 1); 2]);
         assert_eq!(la_uncover_owners.byte_owners[2..4], [(1, 2); 2]);
+
+        // 29. Chained regex replacements replay preceding stages on the token prefix so
+        // `Replace(/m(?=id$)/, "\u{FFFD}") -> Replace(/mi(?=d$)|m|id\K/, "\u{FFFD}")` keeps
+        // the trailing `\u{FFFD}` with EOS (`0..8`) instead of leaking it into continuation.
+        let chained_re_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "m(?=id$)"}, "content": "\u{FFFD}"},
+                    {"type": "Replace", "pattern": {"Regex": "mi(?=d$)|m|id\\K"}, "content": "\u{FFFD}"}
+                ]
+            }
+        });
+        let chained_re_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            chained_re_file.path(),
+            serde_json::to_vec(&chained_re_def).unwrap(),
+        )
+        .unwrap();
+        let chained_re_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(chained_re_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(chained_re_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "\u{FFFD}id\u{FFFD}tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..8]
+        );
     }
 }
