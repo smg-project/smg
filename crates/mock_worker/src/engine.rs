@@ -561,6 +561,7 @@ struct EngineShared {
     deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
     kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     kv_incarnation: AtomicU64,
+    dp_rank: i32,
     prefix_cache: bool,
     block_size: u32,
     kv_cache_groups: Vec<KvCacheGroup>,
@@ -965,6 +966,7 @@ impl Engine {
             deliver_tx,
             kv_replay: Mutex::new(VecDeque::new()),
             kv_incarnation: AtomicU64::new(next_incarnation(0)),
+            dp_rank: params.dp_rank,
             prefix_cache: params.prefix_cache,
             block_size: params.block_size,
             kv_cache_groups: params.kv_cache_groups.clone(),
@@ -1451,7 +1453,17 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let first = buf.partition_point(|b| b.sequence_number <= start_seq);
-            buf.range(first..).cloned().collect()
+            let mut items: Vec<_> = buf.range(first..).cloned().collect();
+            if buf.is_empty() && self.shared.faults.restarts.load(Ordering::Acquire) > 0 {
+                items.push(Arc::new(common::KvEventBatch {
+                    sequence_number: 0,
+                    timestamp: unix_seconds(),
+                    dp_rank: Some(self.shared.dp_rank),
+                    publisher_incarnation: self.kv_incarnation(),
+                    ..Default::default()
+                }));
+            }
+            items
         };
         let replay_stream = stream::iter(
             replay
@@ -1787,13 +1799,14 @@ fn handle_msg(
         EngineMsg::RestartPublisher(ack) => {
             state.restart_publisher();
             shared
+                .kv_incarnation
+                .update(Ordering::AcqRel, Ordering::Acquire, next_incarnation);
+            shared.faults.restarts.fetch_add(1, Ordering::Release);
+            shared
                 .kv_replay
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear();
-            shared
-                .kv_incarnation
-                .update(Ordering::AcqRel, Ordering::Acquire, next_incarnation);
             // A batch that waits for its pair belongs to the old sequence.
             *shared
                 .faults
@@ -1801,7 +1814,6 @@ fn handle_msg(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
             shared.faults.generation.fetch_add(1, Ordering::Relaxed);
-            shared.faults.restarts.fetch_add(1, Ordering::Relaxed);
             let _ = ack.send(());
         }
     }
