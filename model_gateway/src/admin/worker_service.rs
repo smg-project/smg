@@ -922,7 +922,7 @@ impl WorkerService {
             let worker_url = worker.url().to_string();
             let mut worker_info = worker_to_info(&worker);
             worker_info.id = worker_id.as_str().to_string();
-            if let Some(status) = job_queue.get_status(&worker_url) {
+            if let Some(status) = job_queue.get_worker_status(&worker_url, worker_id.as_str()) {
                 worker_info.job_status = Some(status);
             }
             return Ok(GetWorkerResponse(worker_info));

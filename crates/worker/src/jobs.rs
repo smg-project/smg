@@ -199,6 +199,16 @@ impl QueueJob for WorkerJob {
             | Self::Remove { asker, .. } => Some(asker),
         }
     }
+
+    fn target_worker_id(&self) -> Option<&str> {
+        match self {
+            Self::Add {
+                mode: WorkerRegistrationMode::ReplaceById { worker_id, .. },
+                ..
+            } => Some(worker_id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// For a worker both pin, a pin that accepts any revision wins, then the later revision: a revision

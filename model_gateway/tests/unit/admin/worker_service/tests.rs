@@ -2131,3 +2131,151 @@ async fn overlapping_failed_put_remains_visible_in_get_worker_after_first_put_cl
     assert_eq!(job_status.job_type, "AddWorker");
     assert_eq!(job_status.status, "failed");
 }
+
+#[tokio::test]
+async fn stale_put_failure_does_not_leak_onto_successor_worker_at_same_url() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    use smg_worker::jobs::WorkerJobs;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&context),
+    );
+    let held_queue = Arc::new(std::sync::OnceLock::new());
+    held_queue.set(Arc::clone(&queue)).ok();
+    let service = WorkerService::new(Arc::clone(&registry), held_queue, RouterConfig::default());
+
+    let url = "grpc://10.0.0.60:8000";
+    register_worker(&registry, url, Some("m"));
+    let worker_a_id = registry.get_id_by_url(url).expect("worker A id");
+
+    let held_slot = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("queue slot reserved");
+    let hold_permit = Arc::clone(QueueTest::state(&queue).concurrency_limit)
+        .acquire_owned()
+        .await
+        .expect("dispatcher permit held");
+
+    let mut stale_put = Box::pin(service.replace_worker(worker_a_id.as_str(), worker_spec(url)));
+    let polled = poll_fn(|cx| Poll::Ready(stale_put.as_mut().poll(cx))).await;
+    assert!(
+        polled.is_pending(),
+        "stale PUT must park while queue is full"
+    );
+
+    assert!(
+        registry.remove(&worker_a_id).is_some(),
+        "worker A removed while stale PUT awaits capacity"
+    );
+    QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
+
+    drop(held_slot);
+    stale_put
+        .await
+        .expect("stale PUT admitted behind worker B's POST claim");
+
+    register_worker(&registry, url, Some("m"));
+    let worker_b_id = registry.get_id_by_url(url).expect("worker B id");
+    assert_ne!(worker_b_id, worker_a_id);
+
+    QueueTest::<crate::app_context::AppContext>::record_job_completion(
+        "AddWorker",
+        url,
+        std::time::Duration::ZERO,
+        &Ok("worker B registered".to_string()),
+        QueueTest::state(&queue).status_map,
+    );
+
+    drop(hold_permit);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while queue.job_in_flight(url) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!queue.job_in_flight(url), "stale PUT must finish");
+
+    let worker_b = service
+        .get_worker(worker_b_id.as_str())
+        .expect("GET /workers/{id_b} succeeds for live successor worker B");
+    assert!(
+        worker_b.0.job_status.is_none(),
+        "stale PUT failure for worker A must not appear on successor worker B, got {:?}",
+        worker_b.0.job_status
+    );
+    assert!(
+        matches!(
+            service.get_worker(worker_a_id.as_str()),
+            Err(WorkerServiceError::NotFound { .. })
+        ),
+        "deleted worker A must remain NotFound after stale PUT failure"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_put_failing_before_first_put_clears_status_remains_visible_in_get_worker() {
+    use smg_worker::jobs::queue::JobOutcomeError;
+
+    use crate::workflow::Job;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&context),
+    );
+    let held_queue = Arc::new(std::sync::OnceLock::new());
+    held_queue.set(Arc::clone(&queue)).ok();
+    let service = WorkerService::new(Arc::clone(&registry), held_queue, RouterConfig::default());
+
+    let url = "grpc://10.0.0.61:8000";
+    register_worker(&registry, url, Some("m"));
+    let worker_id = registry.get_id_by_url(url).expect("live worker id");
+    let revision = registry.get(&worker_id).expect("live worker").revision();
+
+    QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
+    let put2 = Job::AddWorker {
+        config: Box::new(worker_spec(url)),
+        registration_mode: WorkerRegistrationMode::ReplaceById {
+            worker_id: worker_id.as_str().to_string(),
+            expected_revision: revision,
+        },
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    let outcome = queue
+        .submit_and_wait(put2, std::time::Duration::from_secs(5))
+        .await;
+    assert!(
+        matches!(outcome, Err(JobOutcomeError::Failed(_))),
+        "second PUT must fail before first PUT clears status, got {outcome:?}"
+    );
+
+    QueueTest::<crate::app_context::AppContext>::record_job_completion(
+        "AddWorker",
+        url,
+        std::time::Duration::ZERO,
+        &Ok("first PUT succeeded".to_string()),
+        QueueTest::state(&queue).status_map,
+    );
+
+    let response = service
+        .get_worker(worker_id.as_str())
+        .expect("GET /workers/{id} succeeds for live worker");
+    let job_status = response.0.job_status.expect(
+        "second PUT failing before first PUT clears status must remain visible on GET /workers/{id}",
+    );
+    assert_eq!(job_status.job_type, "AddWorker");
+    assert_eq!(job_status.status, "failed");
+}

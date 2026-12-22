@@ -219,6 +219,16 @@ impl QueueJob for Job {
             | Job::RemoveTokenizer { .. } => None,
         }
     }
+
+    fn target_worker_id(&self) -> Option<&str> {
+        match self {
+            Self::AddWorker {
+                registration_mode: WorkerRegistrationMode::ReplaceById { worker_id, .. },
+                ..
+            } => Some(worker_id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 impl From<WorkerJob> for Job {

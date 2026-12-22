@@ -4,7 +4,7 @@ use dashmap::{DashMap, DashSet};
 use tokio::sync::{mpsc, Semaphore};
 
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
-use super::{JobHost, JobQueue, Queued};
+use super::{slots::StatusTrack, JobHost, JobQueue, QueueJob, Queued};
 use crate::{registry::WorkerId, worker::JobStatus};
 
 pub struct QueueTest<'a, H: JobHost> {
@@ -29,11 +29,12 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
     pub fn recording(host: &Arc<H>) -> (Arc<JobQueue<H>>, impl FnMut() -> Option<H::Job>) {
         let config = super::JobQueueConfig::default();
         let (tx, mut rx) = mpsc::channel::<Queued<H::Job>>(config.queue_capacity);
+        let status_map = Arc::default();
         let queue = Arc::new(JobQueue {
             tx,
             host: Arc::downgrade(host),
-            status_map: Arc::default(),
-            unowned_in_flight: Arc::default(),
+            status_map: Arc::clone(&status_map),
+            track: Arc::new(StatusTrack::new(status_map)),
             concurrency_limit: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
             outcomes: Arc::default(),
             next_waiter_id: 1.into(),
@@ -71,7 +72,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim(status_map, url, job_type)
+        StatusTrack::claim_in(status_map, &DashMap::new(), url, job_type, job_type, 1)
     }
 
     pub fn claim_unless_in_flight(
@@ -79,7 +80,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_unless_in_flight(status_map, &DashMap::new(), url, job_type)
+        StatusTrack::claim_unless_in_flight_in(status_map, &DashMap::new(), url, job_type, 1)
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -105,7 +106,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        JobQueue::<H>::run_kept(url, host, status_map, &DashMap::new(), kept, marks).await;
+        let track = Arc::new(StatusTrack::new(Arc::clone(status_map)));
+        JobQueue::<H>::run_kept(url, host, &track, kept, marks).await;
     }
 
     pub fn deliver_outcome(
@@ -133,7 +135,17 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         job_type: &'static str,
         own_only: bool,
     ) {
-        JobQueue::<H>::write_pending(status_map, &Arc::default(), url, job_type, own_only);
+        StatusTrack::admit_key(
+            status_map,
+            &DashMap::new(),
+            url,
+            url,
+            job_type,
+            H::Job::REGISTRATION_TYPE,
+            own_only.then_some(0),
+            1,
+            false,
+        );
     }
 
     pub fn record_own_status(
