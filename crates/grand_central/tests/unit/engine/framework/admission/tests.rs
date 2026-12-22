@@ -103,6 +103,11 @@ impl Admitted {
         let mut counts = self.untold.iter();
         counts.any(|(_, count)| count.pass(&facts).holds_any())
     }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn kept_locked(&self) -> bool {
+        self.kept.is_locked()
+    }
 }
 
 fn load_limit(

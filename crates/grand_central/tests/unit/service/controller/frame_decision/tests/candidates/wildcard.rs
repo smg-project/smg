@@ -160,3 +160,288 @@ fn a_decode_call_that_states_the_wildcard_is_decided_over_every_decode() {
     assert_eq!(named(UNKNOWN_MODEL_ID), every);
     assert_eq!(named(PAIRED), BTreeSet::from([(held, decodes[0])]));
 }
+
+#[test]
+fn first_unfiltered_wildcard_decision_builds_zero_wire_slices() {
+    use crate::worker_host::{reach::ListReach, Members};
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    let http_a = ready(&store, &objects, "a0", MODEL, Role::Single, WireModes::HTTP);
+    let grpc_a = ready(&store, &objects, "a1", MODEL, Role::Single, WireModes::GRPC);
+    let grpc_b = ready(
+        &store,
+        &objects,
+        "b0",
+        SECOND,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    assert!(
+        ListReach::take_wire_index_builds() >= 1,
+        "publication builds model and fleet wire indexes off the request path"
+    );
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+
+    let model_gen = objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("model generation");
+    let model_reach = objects.reach(&model_gen, Role::Single);
+    assert!(
+        model_reach
+            .published_wire_slice(None, WireModes::HTTP)
+            .is_some(),
+        "per-model generation must pre-build HTTP slice at publication"
+    );
+    assert!(
+        model_reach
+            .published_wire_slice(None, WireModes::GRPC)
+            .is_some(),
+        "per-model generation must pre-build gRPC slice at publication"
+    );
+    assert_eq!(ListReach::take_wire_index_builds(), 0);
+
+    let fleet = objects.registry().global_generation();
+    assert!(!fleet.is_cut(), "ordinary writes leave fleet by_role lazy");
+    let now = Instant::now();
+    let answer = served(
+        &store,
+        &objects,
+        frame_for(UNKNOWN_MODEL_ID, 1, 1),
+        GATEWAY,
+        (now, now),
+        None,
+    );
+    assert!(
+        matches!(answer, Decision::Pick(_)),
+        "unfiltered wildcard must pick from the fleet: {answer:?}"
+    );
+    let fleet_reach = objects.reach(&fleet, Role::Single);
+    assert!(
+        fleet_reach
+            .published_wire_slice(None, WireModes::HTTP)
+            .is_some(),
+        "fleet HTTP wire slice must be staged at publication"
+    );
+    assert!(
+        fleet_reach
+            .published_wire_slice(None, WireModes::GRPC)
+            .is_some(),
+        "fleet gRPC wire slice must be staged at publication"
+    );
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            fleet_reach.takes_calls()
+        ),
+        (0, 0, 0),
+        "first unfiltered wildcard decision must build zero wire indexes"
+    );
+
+    let with_wires = |n: u8, wires: WireModes| {
+        let mut frame = frame_for(UNKNOWN_MODEL_ID, n, u64::from(n));
+        frame.constraints = Some(proto::Constraints {
+            wire_modes: u32::from(wires.bits()),
+            ..proto::Constraints::default()
+        });
+        frame
+    };
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::HTTP)),
+        BTreeSet::from([http_a])
+    );
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::GRPC)),
+        BTreeSet::from([grpc_a, grpc_b])
+    );
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            fleet_reach.takes_calls()
+        ),
+        (0, 0, 0),
+        "wire-filtered wildcard requests must add zero wire-index builds"
+    );
+
+    // Wire-filtered wildcard arriving FIRST on a fresh host-local mixed fleet under a non-ring
+    // policy also builds zero wire indexes on the decision thread.
+    let local_worker = |name: &str, model: &str, wires: WireModes| {
+        let key = format!("http://{name}:8000");
+        written_ready(
+            &store,
+            &objects,
+            WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: wires,
+                models: vec![model.to_owned()],
+                dp_size: 1,
+                max_running: Some(4),
+                reachable_from: Reachability::Gateway(GATEWAY),
+                ..WorkerFacts::default()
+            },
+        )
+    };
+    let local_http = local_worker("local-http", MODEL, WireModes::HTTP);
+    let local_grpc = local_worker("local-grpc", SECOND, WireModes::GRPC);
+    let local_fleet = objects.registry().global_generation();
+    assert!(
+        !local_fleet.is_cut(),
+        "local writes leave fleet by_role lazy"
+    );
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::HTTP)),
+        BTreeSet::from([http_a, local_http])
+    );
+    assert_eq!(
+        singles_named(&store, &objects, |n| with_wires(n, WireModes::GRPC)),
+        BTreeSet::from([grpc_a, grpc_b, local_grpc])
+    );
+    let local_reach = objects.reach(&local_fleet, Role::Single);
+    assert!(local_reach
+        .published_wire_slice(Some(GATEWAY), WireModes::HTTP)
+        .is_some());
+    assert!(local_reach
+        .published_wire_slice(Some(GATEWAY), WireModes::GRPC)
+        .is_some());
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            local_reach.takes_calls()
+        ),
+        (0, 0, 0),
+        "first wire-filtered wildcard on mixed host-local fleet must add zero wire-index builds"
+    );
+}
+
+#[test]
+fn concurrent_removal_after_wildcard_generation_acquisition_builds_zero_wire_slices() {
+    use crate::{
+        service::controller::gateway_places::{Asking, GatewayPlaces, Taken},
+        worker_host::{reach::ListReach, Members},
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let _ = ready(
+        &store,
+        &objects,
+        "a-http",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let _ = ready(
+        &store,
+        &objects,
+        "a-grpc",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let _ = ready(
+        &store,
+        &objects,
+        "b-grpc",
+        SECOND,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let local_worker = |name: &str, model: &str, wires: WireModes| {
+        let key = format!("http://{name}:8000");
+        written_ready(
+            &store,
+            &objects,
+            WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: wires,
+                models: vec![model.to_owned()],
+                dp_size: 1,
+                max_running: Some(4),
+                reachable_from: Reachability::Gateway(GATEWAY),
+                ..WorkerFacts::default()
+            },
+        )
+    };
+    let _ = local_worker("local-http", MODEL, WireModes::HTTP);
+    let _ = local_worker("local-grpc", SECOND, WireModes::GRPC);
+    let stale_id = ready(
+        &store,
+        &objects,
+        "stale-http",
+        "model-c",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let world = store.snapshot();
+
+    // Two wildcard requests acquire the generation before a concurrent removal.
+    let (_, first_gen) =
+        super::super::leaving_then_generation((&store, &world), &objects, UNKNOWN_MODEL_ID);
+    let (_, second_gen) =
+        super::super::leaving_then_generation((&store, &world), &objects, UNKNOWN_MODEL_ID);
+    let first_gen = first_gen.expect("fleet generation");
+    let second_gen = second_gen.expect("fleet generation");
+
+    let row = objects.read_row(stale_id).expect("stale worker row");
+    assert!(objects.remove(&store, row.id, row.revision).is_some());
+
+    let _ = ListReach::take_wire_index_builds();
+    let _ = Members::take_staged_reach_misses();
+    let mut buffers = GatewayPlaces::default();
+    let _ = objects.lent(&first_gen, Role::Single);
+    let first_reach = objects.reach(&first_gen, Role::Single);
+    let unfiltered = Asking {
+        gateway: GATEWAY,
+        wires: None,
+        subset: None,
+    };
+    assert!(matches!(
+        buffers.taken(first_reach, unfiltered, std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert_eq!(
+        ListReach::take_wire_index_builds(),
+        0,
+        "unfiltered request after concurrent removal must build zero wire indexes"
+    );
+
+    let _ = objects.lent(&second_gen, Role::Single);
+    let second_reach = objects.reach(&second_gen, Role::Single);
+    let http = Asking {
+        gateway: GATEWAY,
+        wires: Some(WireModes::HTTP),
+        subset: None,
+    };
+    assert!(matches!(
+        buffers.taken(second_reach, http, std::iter::empty()),
+        Taken::Held(_)
+    ));
+    assert_eq!(
+        ListReach::take_wire_index_builds(),
+        0,
+        "wire-filtered request after concurrent removal must build zero wire indexes"
+    );
+    assert_eq!(
+        (
+            Members::take_staged_reach_misses(),
+            second_reach.takes_calls()
+        ),
+        (0, 0)
+    );
+}

@@ -278,6 +278,7 @@ fn a_forced_calls_tag_is_marked_only_where_it_opens_with_free_text() {
                         &tools,
                         one_call,
                         reasoning_open,
+                        false,
                         thought_closed,
                         start,
                         TagVocabulary::Current,
@@ -947,6 +948,7 @@ fn found_where_the_thought_is_the_models(
             asks,
             &tools,
             open,
+            false,
             closed,
             start,
             TagVocabulary::Current,
@@ -1106,6 +1108,7 @@ fn a_table_that_bounds_the_answers_whitespace_hands_the_tag_for_the_schema_alone
                     &schema,
                     reasoning_open,
                     false,
+                    false,
                     start,
                     TagVocabulary::Current,
                     false,
@@ -1249,6 +1252,7 @@ fn a_closed_prompt_turns_the_json_answer_of_the_table_that_leaves_the_thought_to
                         Asks::Chat(&asked),
                         &[],
                         None,
+                        false,
                         false,
                         thought_closed,
                         false,
@@ -1452,6 +1456,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &tools(),
         false,
         false,
+        false,
         symphony::GrammarStart::Unknown,
         TagVocabulary::Current,
         &templates(),
@@ -1478,6 +1483,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &[],
         false,
         false,
+        false,
         symphony::GrammarStart::Unknown,
         TagVocabulary::Current,
         &templates()
@@ -1488,6 +1494,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::Chat(&request(json!({"tool_choice": "none"}))),
         &tools(),
+        false,
         false,
         false,
         symphony::GrammarStart::Unknown,
@@ -1515,6 +1522,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
                 &tools(),
                 false,
                 false,
+                false,
                 symphony::GrammarStart::Unknown,
                 TagVocabulary::Current,
                 &templates()
@@ -1539,6 +1547,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
             &tools,
             false,
             false,
+            false,
             symphony::GrammarStart::Unknown,
             TagVocabulary::Current,
             &templates()
@@ -1550,6 +1559,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::for_messages(&messages_auto, true),
         &tools,
+        false,
         false,
         false,
         symphony::GrammarStart::Unknown,
@@ -1566,6 +1576,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::for_messages(&messages_any, false),
         &tools,
+        false,
         false,
         false,
         symphony::GrammarStart::Unknown,
@@ -1813,6 +1824,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
         by_alias: None,
         request: auto_chat(request(json!({"tools": tools()}))),
         reasoning_open: true,
+        model_opens_thought: false,
         thought_closed: false,
         templates: Arc::clone(&templates),
     };
@@ -1889,6 +1901,7 @@ fn the_selected_workers_policy_decides_once() {
         by_alias: None,
         request: auto_chat(request(json!({"tools": tools()}))),
         reasoning_open: true,
+        model_opens_thought: false,
         thought_closed: false,
         templates: Arc::clone(&templates),
     };
@@ -2047,6 +2060,7 @@ fn the_selected_workers_policy_decides_once() {
             by_alias: None,
             request: auto_chat(request(json!({}))),
             reasoning_open: true,
+            model_opens_thought: false,
             thought_closed: false,
             templates: Arc::clone(&templates),
         },
@@ -2199,6 +2213,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             by_alias: None,
             request: auto_chat(chat.clone()),
             reasoning_open: true,
+            model_opens_thought: false,
             thought_closed: false,
             templates: Arc::clone(&templates),
         },
@@ -2213,6 +2228,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                 has_tools: messages.tools.is_some(),
             },
             reasoning_open: true,
+            model_opens_thought: false,
             thought_closed: false,
             templates: Arc::clone(&templates),
         },
@@ -2226,6 +2242,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     &chat.callable_tools(),
                     true,
                     false,
+                    false,
                     start,
                     TagVocabulary::Current,
                     &templates,
@@ -2235,6 +2252,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     Asks::for_messages(&messages, false),
                     &tools(),
                     true,
+                    false,
                     false,
                     start,
                     TagVocabulary::Current,
@@ -2270,6 +2288,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
         by_alias: None,
         request: auto_chat(request(json!({}))),
         reasoning_open: true,
+        model_opens_thought: false,
         thought_closed: false,
         templates,
     };
@@ -2589,6 +2608,7 @@ fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
                 &tools(),
                 false,
                 false,
+                false,
                 symphony::GrammarStart::Unknown,
                 vocabulary,
                 &templates(),
@@ -2771,6 +2791,7 @@ fn forced_anew(
         one_call,
         false,
         false,
+        false,
         symphony::GrammarStart::Unknown,
         TagVocabulary::Current,
         false,
@@ -2780,10 +2801,10 @@ fn forced_anew(
 /// The constraint of a forced call kept with its tools' prepared set
 /// (`utils::prepared_tools`) is, byte for byte, the one built anew, and a request that differs
 /// in one part of the key reads its own, never an earlier request's: one call or several, the
-/// open thought, the closed thought, where the model's workers start the grammar and the
-/// vocabulary they take (both move when the model's worker set moves between two requests of
-/// one tool set), and the table that reads the response (two models that declare the same
-/// tools and read by two tables). A tool list no template prepared keeps nothing.
+/// open thought, the thought the model opens, the closed thought, the workers' grammar start and
+/// vocabulary (both move when the model's worker set moves between two requests of one tool
+/// set), and the table that reads the response (two models that declare the same tools and read
+/// by two tables). A tool list no template prepared keeps nothing.
 #[test]
 fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_key() {
     use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
@@ -2794,6 +2815,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
         table: Option<&'static str>,
         one_call: bool,
         reasoning_open: bool,
+        model_opens_thought: bool,
         thought_closed: bool,
         start: symphony::GrammarStart,
         vocabulary: TagVocabulary,
@@ -2804,16 +2826,20 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             "tool_choice": "required",
             "parallel_tool_calls": !parts.one_call,
         }));
+        let read = reading(&names(parts.table, parts.table), parts.model, &templates())
+            .unwrap_or_else(|_| panic!("a table reads {}", parts.model));
         told(
-            &super::constraint(
-                &names(parts.table, parts.table),
+            &constraint_for(
+                &read,
                 Asks::Chat(&request),
                 tools,
+                forced_calls(tools).as_deref(),
                 parts.reasoning_open,
+                parts.model_opens_thought,
                 parts.thought_closed,
+                false,
                 parts.start,
                 parts.vocabulary,
-                &templates(),
             )
             .expect("a tag"),
         )
@@ -2831,6 +2857,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             tools,
             parts.one_call,
             parts.reasoning_open,
+            parts.model_opens_thought,
             parts.thought_closed,
             parts.start,
             parts.vocabulary,
@@ -2842,6 +2869,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             compiled,
             one_call: parts.one_call,
             reasoning_open: parts.reasoning_open,
+            model_opens_thought: parts.model_opens_thought,
             thought_closed: parts.thought_closed,
             start: parts.start,
             vocabulary: parts.vocabulary,
@@ -2871,6 +2899,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
         table: None,
         one_call: false,
         reasoning_open: false,
+        model_opens_thought: false,
         thought_closed: false,
         start: symphony::GrammarStart::Unknown,
         vocabulary: TagVocabulary::Current,
@@ -2911,6 +2940,23 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
         (
             "the start",
             Parts {
+                start: symphony::GrammarStart::FirstToken,
+                ..base
+            },
+        ),
+        (
+            "the open thought from the first token",
+            Parts {
+                reasoning_open: true,
+                start: symphony::GrammarStart::FirstToken,
+                ..base
+            },
+        ),
+        (
+            "the thought the model opens",
+            Parts {
+                reasoning_open: true,
+                model_opens_thought: true,
                 start: symphony::GrammarStart::FirstToken,
                 ..base
             },
@@ -3009,6 +3055,7 @@ fn a_kept_forced_call_from_inside_the_answer_is_kept_apart_from_the_turns() {
                 Asks::Chat(&chat),
                 &tools,
                 through_the_set.then_some(&*calls),
+                false,
                 false,
                 false,
                 answer_opened,
@@ -3131,6 +3178,7 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
                 asks,
                 callable,
                 None,
+                false,
                 false,
                 false,
                 false,
