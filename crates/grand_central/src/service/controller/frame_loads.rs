@@ -311,6 +311,7 @@ impl ToldLoads {
                 #[cfg(test)]
                 tests::before_drain_events(store);
                 full_scan |= self.drain_events(objects, &mut pending);
+                let mut needs_retry = false;
                 if let Some(changed) = (!full_scan)
                     .then(|| newest.changed_since(self.cursor))
                     .flatten()
@@ -320,7 +321,7 @@ impl ToldLoads {
                         match self.deliver_worker(ctx, &worker, newest, None) {
                             Deliver::Ok => {}
                             Deliver::StaleGen => return true,
-                            Deliver::Retry => return false,
+                            Deliver::Retry => needs_retry = true,
                         }
                     }
                 } else {
@@ -330,11 +331,14 @@ impl ToldLoads {
                         match self.deliver_worker(ctx, &worker, newest, Some(stamp)) {
                             Deliver::Ok => {}
                             Deliver::StaleGen => return true,
-                            Deliver::Retry => return false,
+                            Deliver::Retry => needs_retry = true,
                         }
                     }
                     self.delivered.retain(|_, d| d.seen == stamp);
                     pending.clear();
+                }
+                if needs_retry {
+                    return false;
                 }
                 fence(Ordering::SeqCst);
                 if objects.list_revision() == rev_before {

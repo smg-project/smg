@@ -984,6 +984,8 @@ impl<G: Generation> Objects<G> {
             // Keep staged row data live through `MembershipBatch::drop`'s fleet publication.
             #[cfg(feature = "controller")]
             {
+                #[cfg(test)]
+                notify_before_reconcile_staged();
                 self.enter_staged(None, None)
             }
             #[cfg(not(feature = "controller"))]
@@ -1304,6 +1306,8 @@ impl<G: Generation> Objects<G> {
     }
 }
 
+/// Every caller holds `Objects::turn`, so an odd revision is this thread's own enclosing write
+/// (`reconcile` or `put_beside`), which closes it.
 #[cfg(feature = "controller")]
 struct ListBump<'a>(Option<&'a AtomicU64>);
 
@@ -1351,6 +1355,8 @@ fn leave_whole(
     let steps = || {
         let taken = told();
         if taken {
+            #[cfg(all(test, feature = "controller"))]
+            notify_after_store_leave(id);
             behind();
         }
         taken
@@ -1804,22 +1810,55 @@ impl Objects<Members> {
 type AfterEndHook = Box<dyn FnMut(WorkerId)>;
 
 #[cfg(all(test, feature = "controller"))]
+type BeforeReconcileStagedHook = Box<dyn FnMut()>;
+
+#[cfg(all(test, feature = "controller"))]
 thread_local! {
     static ROW_LENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMAINDERS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AFTER_END: std::cell::RefCell<Option<AfterEndHook>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_STORE_LEAVE: std::cell::RefCell<Option<AfterEndHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_RECONCILE_STAGED: std::cell::RefCell<Option<BeforeReconcileStagedHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_worker_hook(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<AfterEndHook>>>,
+    id: WorkerId,
+) {
+    let mut hook = slot.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook.as_mut() {
+        hook(id);
+    }
+    slot.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = hook;
+        }
+    });
 }
 
 #[cfg(all(test, feature = "controller"))]
 fn notify_after_end(id: WorkerId) {
-    let mut hook = AFTER_END.with(|slot| slot.borrow_mut().take());
+    notify_worker_hook(&AFTER_END, id);
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_after_store_leave(id: WorkerId) {
+    notify_worker_hook(&AFTER_STORE_LEAVE, id);
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_before_reconcile_staged() {
+    let mut hook = BEFORE_RECONCILE_STAGED.with(|cell| cell.borrow_mut().take());
     if let Some(hook) = hook.as_mut() {
-        hook(id);
+        hook();
     }
-    AFTER_END.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = hook;
+    BEFORE_RECONCILE_STAGED.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = hook;
         }
     });
 }
@@ -1861,6 +1900,30 @@ impl<G> Objects<G> {
             }
         }
         AFTER_END.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_after_store_leave_for_test(hook: impl FnMut(WorkerId) + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_STORE_LEAVE.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        AFTER_STORE_LEAVE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_before_reconcile_staged_for_test(hook: impl FnMut() + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BEFORE_RECONCILE_STAGED.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        BEFORE_RECONCILE_STAGED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
         Reset
     }
 

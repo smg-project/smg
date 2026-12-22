@@ -5,7 +5,10 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use smg_worker::worker::WorkerLoadResponse;
+use smg_worker::{
+    load::port::{LoadSink, PollMode, PolledMember, PolledRanks},
+    worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse},
+};
 use tokio::{sync::Notify, task::JoinSet, time::Instant as TokioInstant};
 
 use super::*;
@@ -995,72 +998,58 @@ async fn keeps_loads_stage_panic_is_isolated_and_counted_as_upkeep_fault() {
         .expect("tell_engine survived panics");
 }
 
+struct SilentSink;
+impl LoadSink for SilentSink {
+    fn record(&self, _: &Arc<dyn Worker>, _: i32, _: &WorkerLoadResponse, _: Instant, _: Instant) {}
+    fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+        PollMode::Suppressed
+    }
+    fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+        PolledRanks::default()
+    }
+    fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+        Vec::new()
+    }
+    fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+    fn forget(&self, _: &Arc<dyn Worker>) {}
+    fn reset(&self) {}
+}
+
+struct WaitingSample(i32);
+impl LoadRecord for WaitingSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_uncached_tokens: self.0,
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        0
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
 #[tokio::test]
 async fn keeps_loads_applies_incremental_deltas_bounds_churn_and_skips_stock_specs() {
-    use smg_worker::{
-        load::{
-            monitor::WorkerMonitor,
-            port::{LoadSink, PollMode, PolledMember, PolledRanks},
-        },
-        worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot},
-    };
+    use smg_worker::load::monitor::WorkerMonitor;
 
     use crate::{document::spec::PolicySpec, service::controller::decision_slots::tests::holder};
-
-    struct SilentSink;
-    impl LoadSink for SilentSink {
-        fn record(
-            &self,
-            _: &Arc<dyn Worker>,
-            _: i32,
-            _: &WorkerLoadResponse,
-            _: Instant,
-            _: Instant,
-        ) {
-        }
-        fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
-            PollMode::Suppressed
-        }
-        fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
-            PolledRanks::default()
-        }
-        fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
-            Vec::new()
-        }
-        fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
-        fn forget(&self, _: &Arc<dyn Worker>) {}
-        fn reset(&self) {}
-    }
-
-    struct WaitingSample(i32);
-    impl LoadRecord for WaitingSample {
-        fn age(&self) -> Duration {
-            Duration::ZERO
-        }
-        fn telemetry(&self) -> LoadTelemetry {
-            LoadTelemetry::all()
-        }
-        fn fields(&self) -> SchedulerLoadSnapshot {
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 1,
-                num_waiting_uncached_tokens: self.0,
-                ..Default::default()
-            }
-        }
-        fn values_sent(&self) -> usize {
-            0
-        }
-        fn engine_silence(&self) -> Option<Duration> {
-            None
-        }
-        fn reports_every_step(&self) -> bool {
-            false
-        }
-        fn prefill_pending(&self) -> Option<u64> {
-            None
-        }
-    }
 
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -2861,8 +2850,8 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
         .expect("tell_engine stopped");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keeps_loads_wildcard_decision_with_outgoing_worker_cannot_score_undelivered_snapshot() {
+#[test]
+fn keeps_loads_wildcard_decision_with_outgoing_worker_cannot_score_undelivered_snapshot() {
     use smg_worker::UNKNOWN_MODEL_ID;
 
     use crate::{
@@ -2931,16 +2920,7 @@ async fn keeps_loads_wildcard_decision_with_outgoing_worker_cannot_score_undeliv
     let rev_before = objects.list_revision();
     assert_eq!(rev_before & 1, 0, "quiescent list_revision must be even");
 
-    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let mut task = JoinSet::new();
-    task.spawn(tell_engine(
-        Arc::clone(&store),
-        Arc::clone(&objects),
-        rx,
-        stop_rx,
-    ));
-    tokio::task::yield_now().await;
+    let (mut told, gens) = (ToldLoads::default(), store.generations());
 
     let decide_wildcard = |world: &StoreSnapshot, req_id: u8| {
         let req = Checked::new(frame_for(UNKNOWN_MODEL_ID, req_id, u64::from(req_id)))
@@ -3015,9 +2995,11 @@ async fn keeps_loads_wildcard_decision_with_outgoing_worker_cannot_score_undeliv
             _ => None,
         },
     );
-    tx.send_replace(s1);
-    let _ = tokio::time::timeout(Duration::from_millis(80), inbox.wait_for_len(1)).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let kept = told.tell_keepers((&store, &objects, &gens), &s1, Vec::new(), false);
+    assert!(
+        !kept,
+        "tell_keepers must request a retry while replacement holds list_revision odd"
+    );
 
     let picked = decide_wildcard(&old_world, 1);
     assert_eq!(
@@ -3071,29 +3053,28 @@ async fn keeps_loads_wildcard_decision_with_outgoing_worker_cannot_score_undeliv
             _ => None,
         },
     );
-    tx.send_replace(s2);
-    let deadline = TokioInstant::now() + Duration::from_secs(2);
-    loop {
-        let evs = tokio::time::timeout_at(deadline, inbox.wait_for_len(1))
-            .await
-            .expect("replacement B report delivered");
-        if evs.iter().any(|ev| ev.worker == w_new) {
-            break;
-        }
+    let kept_after = told.tell_keepers((&store, &objects, &gens), &s2, Vec::new(), true);
+    assert!(
+        kept_after,
+        "tell_keepers must keep snapshot after replacement finishes"
+    );
+    {
+        let events = inbox.events.lock();
+        assert!(
+            events.iter().any(|ev| ev.worker == w_new),
+            "replacement B report must reach keeper"
+        );
+        assert!(
+            !events.iter().any(|ev| ev.worker == w0),
+            "outgoing w0 must never reach keeper"
+        );
     }
-    tokio::time::sleep(Duration::from_millis(20)).await;
     let current_world = store.snapshot();
     assert_eq!(
         decide_wildcard(&current_world, 2),
         w_new,
         "wildcard decision after replacement reads B's delivered load report"
     );
-
-    stop_tx.send_replace(true);
-    task.join_next()
-        .await
-        .expect("one task")
-        .expect("tell_engine stopped");
 }
 
 #[test]
@@ -3138,10 +3119,11 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
 
     let (ended_tx, ended_rx) = mpsc::channel::<()>();
     let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let (after_end_tx, after_end_rx) = mpsc::channel::<()>();
     let s_store = Arc::clone(&standby_store);
     let s_objects = Arc::clone(&standby);
     let restore = std::thread::spawn(move || {
-        let _hook = Objects::<Members>::on_after_end_for_test(move |id| {
+        let _end_hook = Objects::<Members>::on_after_end_for_test(move |id| {
             if id == w0 {
                 let _ = ended_tx.send(());
                 resume_rx
@@ -3149,17 +3131,26 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
                     .expect("resume after staged lock");
             }
         });
+        let _staged_hook = Objects::<Members>::on_before_reconcile_staged_for_test(move || {
+            let _ = after_end_tx.send(());
+        });
         s_objects.restore_from(&s_store, cut)
     });
 
     ended_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("reconcile ended w0");
+    assert_ne!(
+        standby.list_revision() & 1,
+        0,
+        "list_revision must stay odd while nested end(w0) guard is live"
+    );
     let staged_guard = standby.lock_staged_for_test();
     resume_tx.send(()).expect("resume reconcile past end(w0)");
 
-    // Give `end(w0)` time to return and block at `reconcile`'s trailing `enter_staged`.
-    std::thread::sleep(Duration::from_millis(30));
+    after_end_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reconcile returned from end(w0)");
     assert!(standby.standing(&w0_obj_id).is_none());
     assert!(
         Arc::ptr_eq(&standby.registry().global_generation(), &before),
@@ -3176,4 +3167,290 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
     let rev_after = standby.list_revision();
     assert_eq!(rev_after & 1, 0);
     assert!(rev_after > rev_before);
+}
+
+#[test]
+fn keeps_loads_deliver_retry_between_store_write_and_list_bump_keeps_no_snapshot() {
+    use std::sync::mpsc;
+
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            wire::Checked,
+        },
+        stages::StageRegistry,
+        store::MembershipChange,
+    };
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let mut catalog = StageRegistry::builtin();
+    let i_ref = Arc::clone(&inbox);
+    catalog
+        .scorer("keeper", move || {
+            Box::new(TestKeeper {
+                name: "keeper",
+                inbox: Arc::clone(&i_ref),
+                column: None,
+                panics: false,
+            })
+        })
+        .expect("free scorer name");
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "score": [{ "least-load": { "weight": 8 } }, "keeper"],
+                "pick": "best"
+            } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid policy json");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec"))
+        .expect("apply gen 1");
+
+    let w0 = register_worker(&store, &objects, "http://win0:8000", Role::Single, 0, 1, 1);
+    let w1 = register_worker(&store, &objects, "http://win1:8000", Role::Single, 0, 1, 1);
+    let w0_obj = objects.object_of(w0).expect("w0 handle");
+    let w1_obj = objects.object_of(w1).expect("w1 handle");
+    let w0_rev = objects.read_row(w0).expect("w0 row").revision;
+    for _ in 0..10 {
+        w0_obj.increment_load();
+    }
+
+    let old_world = store.snapshot();
+    let rev_before = objects.list_revision();
+    assert_eq!(rev_before & 1, 0);
+
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let r_store = Arc::clone(&store);
+    let r_objects = Arc::clone(&objects);
+    let remove = std::thread::spawn(move || {
+        let _hook = Objects::<Members>::on_after_store_leave_for_test(move |id| {
+            if id == w0 {
+                let _ = paused_tx.send(());
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume remove before end");
+            }
+        });
+        r_objects.remove(&r_store, w0, w0_rev)
+    });
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remove paused between store write and ListBump");
+    assert_eq!(
+        objects.list_revision(),
+        rev_before,
+        "ListBump must not have opened before end(w0)"
+    );
+    assert!(objects.row_standing_revision(&w0_obj).is_some());
+
+    let t0 = Instant::now();
+    let s1 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                "http://win0:8000".to_owned(),
+                load_report(t0, 0, 10.0, 0, None),
+            ),
+            (
+                "http://win1:8000".to_owned(),
+                load_report(t0, 900_000, 10.0, 0, None),
+            ),
+        ],
+        |url| match url {
+            "http://win0:8000" => Some(Arc::clone(&w0_obj)),
+            "http://win1:8000" => Some(Arc::clone(&w1_obj)),
+            _ => None,
+        },
+    );
+    let (mut told, gens) = (ToldLoads::default(), store.generations());
+    let kept = told.tell_keepers((&store, &objects, &gens), &s1, Vec::new(), false);
+    assert!(
+        !kept,
+        "Deliver::Retry must prevent keeping snapshot between store write and ListBump"
+    );
+    assert!(
+        !inbox.events.lock().iter().any(|ev| ev.worker == w0),
+        "removed worker w0 must not be delivered after store write"
+    );
+
+    let req = Checked::new(frame_for("m", 1, 1)).expect("checked frame");
+    let now = Instant::now();
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let empty = Arc::new(LoadSnapshot::default());
+    let (decision, _) = frame_decision::decide(
+        &store,
+        &old_world,
+        &objects,
+        &taken,
+        &mut frames,
+        &empty,
+        &own,
+    )
+    .expect("decision succeeds");
+    let picked = decision
+        .pick()
+        .expect("pick")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_ne!(
+        picked, w0,
+        "decision pinned before store write must read no kept snapshot"
+    );
+
+    resume_tx.send(()).expect("resume remove");
+    assert_eq!(
+        remove.join().expect("remove thread"),
+        Some(MembershipChange::Removed { id: w0 })
+    );
+    let rev_after = objects.list_revision();
+    assert_eq!(rev_after & 1, 0);
+    assert!(rev_after > rev_before);
+    assert!(told.tell_keepers((&store, &objects, &gens), &s1, Vec::new(), true));
+}
+
+#[tokio::test]
+async fn keeps_loads_retry_finishes_delivering_unaffected_workers_before_yielding() {
+    use std::sync::mpsc;
+
+    use smg_worker::load::monitor::WorkerMonitor;
+
+    use crate::{service::controller::decision_slots::tests::holder, store::MembershipChange};
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox), false, false))
+        .expect("apply gen 1");
+
+    let _w0 = register_worker(&store, &objects, "http://ret0:8000", Role::Single, 0, 1, 1);
+    let _w1 = register_worker(&store, &objects, "http://ret1:8000", Role::Single, 0, 1, 1);
+    let all = objects.registry().get_all();
+    assert_eq!(all.len(), 2);
+    let (failing_obj, unaffected_obj) = (Arc::clone(&all[0]), Arc::clone(&all[1]));
+    let failing = objects
+        .row_standing_revision(&failing_obj)
+        .expect("failing standing")
+        .row;
+    let unaffected = objects
+        .row_standing_revision(&unaffected_obj)
+        .expect("unaffected standing")
+        .row;
+    let failing_rev = objects.read_row(failing).expect("failing row").revision;
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let gens = store.generations();
+    let mut told_inc = ToldLoads::default();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&failing_obj, 0, &WaitingSample(10), t0);
+    monitor.apply_pushed_load(&unaffected_obj, 0, &WaitingSample(10), t0);
+    monitor.flush_pushed_for_test();
+    assert!(told_inc.tell_keepers(
+        (&store, &objects, &gens),
+        &monitor.load_snapshot(),
+        Vec::new(),
+        false,
+    ));
+    let _ = inbox.take();
+
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let r_store = Arc::clone(&store);
+    let r_objects = Arc::clone(&objects);
+    let remove = std::thread::spawn(move || {
+        let _hook = Objects::<Members>::on_after_store_leave_for_test(move |id| {
+            if id == failing {
+                let _ = paused_tx.send(());
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume remove before end");
+            }
+        });
+        r_objects.remove(&r_store, failing, failing_rev)
+    });
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remove paused between store write and ListBump");
+
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&failing_obj, 0, &WaitingSample(111), t1);
+    monitor.apply_pushed_load(&unaffected_obj, 0, &WaitingSample(222), t1);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    assert!(snap.changed_since(told_inc.cursor).is_some());
+
+    let cursor_before = told_inc.cursor;
+    let kept_inc = told_inc.tell_keepers(
+        (&store, &objects, &gens),
+        &snap,
+        vec![Arc::clone(&failing_obj), Arc::clone(&unaffected_obj)],
+        false,
+    );
+    assert!(
+        !kept_inc,
+        "incremental pass must still request retry when failing worker rejects revalidation"
+    );
+    assert_eq!(
+        told_inc.cursor, cursor_before,
+        "cursor must not advance when retry is needed"
+    );
+    let inc_events = inbox.take();
+    assert!(
+        !inc_events.iter().any(|ev| ev.worker == failing),
+        "failing worker must not be delivered"
+    );
+    assert!(
+        inc_events
+            .iter()
+            .any(|ev| ev.worker == unaffected && ev.row.waiting_uncached_tokens == 222),
+        "incremental pass must finish delivering unaffected worker before returning false"
+    );
+
+    let mut told_full = ToldLoads::default();
+    let kept_full = told_full.tell_keepers((&store, &objects, &gens), &snap, Vec::new(), true);
+    assert!(
+        !kept_full,
+        "full-scan pass must still request retry when failing worker rejects revalidation"
+    );
+    let full_events = inbox.take();
+    assert!(
+        !full_events.iter().any(|ev| ev.worker == failing),
+        "failing worker must not be delivered in full scan"
+    );
+    assert!(
+        full_events
+            .iter()
+            .any(|ev| ev.worker == unaffected && ev.row.waiting_uncached_tokens == 222),
+        "full-scan pass must finish delivering unaffected worker before returning false"
+    );
+
+    resume_tx.send(()).expect("resume remove");
+    assert_eq!(
+        remove.join().expect("remove thread"),
+        Some(MembershipChange::Removed { id: failing })
+    );
 }
