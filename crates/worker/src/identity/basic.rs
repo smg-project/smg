@@ -11,6 +11,8 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
+#[cfg(feature = "workflow")]
+use bitflags::bitflags;
 use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
@@ -956,6 +958,44 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+#[cfg(feature = "workflow")]
+bitflags! {
+    /// Card fields supplied by the operator at registration; label updates keep them pinned.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct ExplicitCardFields: u16 {
+        const MODEL_TYPE = 1 << 0;
+        const MODEL_VISION = 1 << 1;
+        const HF_MODEL_TYPE = 1 << 2;
+        const ARCHITECTURES = 1 << 3;
+        const ID2LABEL = 1 << 4;
+        const NUM_LABELS = 1 << 5;
+        const CONTEXT_LENGTH = 1 << 6;
+        const TOKENIZER_PATH = 1 << 7;
+        const TOOL_PARSER = 1 << 8;
+        const REASONING_PARSER = 1 << 9;
+    }
+}
+
+#[cfg(feature = "workflow")]
+impl ExplicitCardFields {
+    pub(crate) fn from_operator_card(card: &ModelCard) -> Self {
+        let mut fields = Self::MODEL_TYPE;
+        fields.set(Self::MODEL_VISION, card.model_type.supports_vision());
+        fields.set(Self::HF_MODEL_TYPE, card.hf_model_type.is_some());
+        fields.set(Self::ARCHITECTURES, !card.architectures.is_empty());
+        fields.set(Self::ID2LABEL, !card.id2label.is_empty());
+        fields.set(
+            Self::NUM_LABELS,
+            !card.id2label.is_empty() || card.num_labels > 0,
+        );
+        fields.set(Self::CONTEXT_LENGTH, card.context_length.is_some());
+        fields.set(Self::TOKENIZER_PATH, card.tokenizer_path.is_some());
+        fields.set(Self::TOOL_PARSER, card.tool_parser.is_some());
+        fields.set(Self::REASONING_PARSER, card.reasoning_parser.is_some());
+        fields
+    }
+}
+
 struct ActiveCards {
     models: Arc<WorkerModels>,
     index: FxHashMap<String, usize>,
@@ -1057,10 +1097,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
-    /// Operator's raw card from registration (before labels completed it);
-    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
-    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
-    pub(crate) operator_card: Option<Arc<ModelCard>>,
+    /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
+    /// and replaced on registration.
+    #[cfg(feature = "workflow")]
+    pub(crate) explicit_card_fields: ExplicitCardFields,
 }
 
 impl Clone for BasicWorker {
@@ -1092,7 +1132,8 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
-            operator_card: self.operator_card.clone(),
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: self.explicit_card_fields,
         }
     }
 }

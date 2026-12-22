@@ -503,13 +503,15 @@ pub fn credit_limits(spec: &Value) -> Vec<CreditLimit> {
                 let Some(metrics) = rule["metrics"].as_array().filter(|m| !m.is_empty()) else {
                     continue;
                 };
-                let all_sent = metrics
-                    .iter()
-                    .all(|m| m["name"].as_str().is_some_and(|n| n.starts_with("sent.")));
+                let all_local = metrics.iter().all(|m| {
+                    m["name"]
+                        .as_str()
+                        .is_some_and(|n| n.starts_with("sent.") || n == "candidate.in_flight")
+                });
                 let only_in_flight = metrics
                     .iter()
-                    .all(|m| m["name"].as_str() == Some("sent.in_flight"));
-                if all_sent && (only_in_flight || !retained) {
+                    .all(|m| m["name"].as_str() == Some("candidate.in_flight"));
+                if all_local && (only_in_flight || !retained) {
                     out.push(CreditLimit {
                         admission: name.to_string(),
                         role: role.clone(),
