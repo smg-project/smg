@@ -223,8 +223,8 @@ pub(super) fn pair_holds<G: Generation>(
         list,
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
-    // Prefer an alternate with free local decode room; otherwise keep the first usable target so
-    // the caller waits in local decode admission instead of discarding the controller decision.
+    // Prefer an alternate with free local decode room; otherwise keep the first usable target when
+    // local admission will wait, so backpressure does not discard the controller decision.
     let mut full = None;
     for (index, target) in pick.targets.iter().enumerate() {
         let Some((prefill, at)) = object_in(objects, lists.prefill, target.id) else {
@@ -240,7 +240,7 @@ pub(super) fn pair_holds<G: Generation>(
             continue;
         }
         let has_room = lists.admission.has_room(decode_at);
-        if !has_room && full.is_some() {
+        if !has_room && (full.is_some() || !lists.admission.waits_for_room()) {
             continue;
         }
         let usable = sends(prefills, request, target.id, prefill.as_ref())

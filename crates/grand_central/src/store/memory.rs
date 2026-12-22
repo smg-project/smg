@@ -2251,15 +2251,21 @@ impl Leases {
             self.remembered.forget(key);
             return None;
         }
-        let side = match found.decode {
-            Some(_) if found.record.state.is_issued() => Side::Prefill,
-            Some(_) => Side::Decode,
-            None => dispatch.side,
+        let matches = match found.decode {
+            Some(decode) => match dispatch.side {
+                Side::Prefill => found.record.state.is_issued(),
+                Side::Decode => {
+                    decode.state.is_issued()
+                        || (!found.record.state.is_issued() && decode.state.is_chosen())
+                }
+                Side::Single | Side::Encode => false,
+            },
+            None => true,
         };
-        if dispatch.side != side {
+        if !matches {
             return None;
         }
-        found.target_of(side, dispatch.target_index)?;
+        found.target_of(dispatch.side, dispatch.target_index)?;
         let kept = self.remembered.take(key)?;
         let mut record = found.record;
         record.dispatch_deadline = at + DISPATCH_TTL;

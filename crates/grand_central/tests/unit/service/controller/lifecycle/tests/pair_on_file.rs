@@ -844,6 +844,40 @@ fn a_pair_filed_again_is_told_each_sides_issue_again_ahead_of_its_prefills_dispa
 }
 
 #[test]
+fn a_pair_filed_again_by_decode_tells_issues_and_balances_books() {
+    let bed = Bed::new();
+    bed.file_pair(1, LeaseState::ISSUED);
+    let decided = Decision::Pick(picked());
+    bed.issue_told(&prefill(1), &decided);
+    bed.issue_told(&decode(1), &decided);
+    let late = bed.deadline_passes() + Duration::from_secs(30);
+    for side in [Side::Decode, Side::Prefill] {
+        bed.frame(1, Said::Dispatched(dispatch(side, 0), late));
+    }
+    bed.frame(1, Said::Completed(ended(1, Side::Prefill, P)));
+    bed.frame(1, Said::Completed(ended(1, Side::Decode, D0)));
+    let told = bed.told();
+    let at = bed.store.micros(late);
+    assert_ne!(at, ISSUED_MICROS);
+    assert_eq!(
+        told,
+        [
+            Event::Issued(prefill(1), Box::new(decided)),
+            Event::Issued(decode(1), Box::new(decided)),
+            Event::Released(prefill(1), ABANDONED),
+            Event::Released(decode(1), ABANDONED),
+            again(prefill(1), at, picked_on_file()),
+            again(decode(1), at, picked_on_file()),
+            Event::Dispatched(decode(1), target(D0, 0), Side::Decode, SINCE),
+            Event::Dispatched(prefill(1), target(P, 1), Side::Prefill, SINCE),
+            Event::Completed(prefill(1), ended(1, Side::Prefill, P)),
+            Event::Completed(decode(1), ended(1, Side::Decode, D0)),
+        ]
+    );
+    assert!(Books::left_by(&told).is_empty(), "the books balance");
+}
+
+#[test]
 fn a_pair_filed_again_keeps_its_decode_chosen_and_that_sides_dispatch_is_its_issue() {
     let bed = Bed::new();
     bed.file_pair(1, LeaseState::Chosen);

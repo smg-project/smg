@@ -119,7 +119,7 @@ pub fn set_pd_admission_wait_secs(secs: u64) {
     PD_ADMISSION_WAIT_SECS.store(secs, Ordering::Relaxed);
 }
 
-fn admission_wait() -> Duration {
+pub(crate) fn admission_wait() -> Duration {
     #[cfg(test)]
     if let Some(wait) = WAIT_FOR_TEST.with(std::cell::Cell::get) {
         return wait;

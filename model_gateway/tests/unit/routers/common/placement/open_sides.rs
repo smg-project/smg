@@ -68,6 +68,10 @@ impl<A: PairAdmission> PairAdmission for CountingAdmission<'_, A> {
     fn open_sides(&self) -> (bool, bool) {
         self.inner.open_sides()
     }
+
+    fn waits_for_room(&self) -> bool {
+        self.inner.waits_for_room()
+    }
 }
 
 fn pair_engine(decode_pick: DecodePick) -> PolicyRegistry {

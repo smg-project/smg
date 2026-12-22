@@ -69,6 +69,11 @@ pub trait PairAdmission: fmt::Debug {
     /// or the request already holds room there.
     fn has_room(&self, decode: usize) -> bool;
 
+    /// Whether the caller waits in local decode admission when `has_room` is false.
+    fn waits_for_room(&self) -> bool {
+        true
+    }
+
     /// A true answer must agree with every per-place answer on that side; report true for an
     /// ungated side.
     fn open_sides(&self) -> (bool, bool) {

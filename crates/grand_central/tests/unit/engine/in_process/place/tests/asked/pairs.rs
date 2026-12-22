@@ -234,9 +234,26 @@ impl PairAdmission for AllDecodesFull {
     }
 }
 
+#[derive(Debug)]
+struct ZeroWaitDecodesFull;
+
+impl PairAdmission for ZeroWaitDecodesFull {
+    fn has_capacity(&self, _: usize) -> bool {
+        true
+    }
+
+    fn has_room(&self, _: usize) -> bool {
+        false
+    }
+
+    fn waits_for_room(&self) -> bool {
+        false
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pair_keeps_its_controller_pick_when_decode_has_no_room_and_prefers_an_open_alternate() {
-    let mut peer = Peer::new(6);
+    let mut peer = Peer::new(7);
     peer.read_hello().await;
     let pair = PairHost::of(paired(), 2, 0, &peer).paired_with_all();
     let no_room_one = Gate {
@@ -381,6 +398,20 @@ async fn a_pair_keeps_its_controller_pick_when_decode_has_no_room_and_prefers_an
     let (_, asked) = pair
         .host
         .asked(&mut peer, &stated, pairs_of(&[pair.rows(1)]))
+        .await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    assert_ne!(placed.expect("local fallback").profile, "controller");
+    assert_eq!(
+        report(&mut peer).await,
+        released_whole(Reason::CommitFailed)
+    );
+
+    // Full decode under zero-wait admission is given up instead of retained.
+    let stated = PairHost::request("\u{7}", pair.lists(&ZeroWaitDecodesFull));
+    let (_, asked) = pair
+        .host
+        .asked(&mut peer, &stated, pairs_of(&[pair.rows(0)]))
         .await;
     let (placed, gave_up) = asked.place_saying(&stated);
     assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));

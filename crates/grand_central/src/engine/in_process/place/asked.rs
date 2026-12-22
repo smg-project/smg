@@ -993,6 +993,7 @@ fn decode_holds<G: Generation>(
         None => sendable(request, decode.as_ref()),
     };
     let held = || on_held_runtime(request, Role::Decode, at);
+    // No admission wait follows a decode call, so unlike a first pair its decode needs room now.
     (opens(lists, prefill, at, true) && lists.admission.has_room(at) && sent() && held())
         .then_some(decode)
 }

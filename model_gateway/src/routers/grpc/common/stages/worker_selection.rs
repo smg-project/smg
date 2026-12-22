@@ -7454,6 +7454,25 @@ mod tests {
             outcome.map(|()| selections_counted(&recorder))
         }
 
+        const DISPATCH_TTL: Duration = Duration::from_secs(5);
+
+        async fn released_before_ttl(
+            what: &str,
+            store: &MemoryStore,
+            gw: GatewayId,
+            issued_at: Instant,
+        ) {
+            const BEFORE_TTL: Duration = Duration::from_secs(2);
+            tokio::time::timeout(BEFORE_TTL, until(what, || store.live(gw) == 0))
+                .await
+                .unwrap_or_else(|_| panic!("{what}: did not release within {BEFORE_TTL:?}"));
+            assert!(
+                issued_at.elapsed() < DISPATCH_TTL,
+                "{what}: elapsed {:?} reached DISPATCH_TTL",
+                issued_at.elapsed()
+            );
+        }
+
         #[test]
         fn a_grpc_pair_keeps_its_controller_decision_when_local_decode_window_is_full() {
             use crate::routers::common::pd_admission::{self, Tried};
@@ -7461,6 +7480,7 @@ mod tests {
             counted_alone(|counted| async move {
                 const PAIR: [&str; 2] = ["grpc://127.0.0.1:8441", "grpc://127.0.0.1:8442"];
                 let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
                 let (controller, _spec) = controller_with_a_pair_spec().await;
                 let address = controller
                     .addresses()
@@ -7582,6 +7602,7 @@ mod tests {
             counted_alone(|counted| async move {
                 const PAIR: [&str; 2] = ["grpc://127.0.0.1:8443", "grpc://127.0.0.1:8444"];
                 let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
                 let (controller, _spec) = controller_with_a_pair_spec().await;
                 let address = controller
                     .addresses()
@@ -7619,6 +7640,7 @@ mod tests {
                     };
 
                     // 1. Client disconnect / cancellation while queued in pd_admission.
+                    let cancel_issued = Instant::now();
                     {
                         let mut ctx = generate_ctx(&app);
                         let (asked, own) =
@@ -7641,9 +7663,11 @@ mod tests {
                         assert_eq!(decode.pd_waiting_rooms(), 1);
                     }
                     assert_eq!(decode_worker.pd_waiting_rooms(), 0);
-                    until("cancelled wait releases lease", || store.live(gw) == 0).await;
+                    released_before_ttl("cancelled wait releases lease", &store, gw, cancel_issued)
+                        .await;
 
                     // 2. Timeout inside pd_admission::admit_decode sheds and releases the lease.
+                    let timeout_issued = Instant::now();
                     {
                         let _short_wait = pd_admission::wait_for_thread(Duration::from_millis(25));
                         let mut ctx = generate_ctx(&app);
@@ -7665,7 +7689,13 @@ mod tests {
                         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
                         assert_eq!(decode.pd_waiting_rooms(), 0);
                     }
-                    until("timed-out wait releases lease", || store.live(gw) == 0).await;
+                    released_before_ttl(
+                        "timed-out wait releases lease",
+                        &store,
+                        gw,
+                        timeout_issued,
+                    )
+                    .await;
                     assert_eq!(
                         placed_without_controller(&app, &["reason=\"no-target-held\""]),
                         0
@@ -7687,6 +7717,7 @@ mod tests {
                 const NARROW: &str = "grpc://127.0.0.1:8446";
                 const WIDE: &str = "grpc://127.0.0.1:8447";
                 let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
                 let (controller, _spec) = controller_with_a_pair_spec().await;
                 let address = controller
                     .addresses()
@@ -7793,6 +7824,262 @@ mod tests {
                     );
                     drop(ctx);
                     until("missing-worker lease released", || store.live(gw) == 0).await;
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_grpc_pair_waiting_past_dispatch_ttl_recovers_in_parallel_decode_first_order() {
+            use smg_grand_central::store::LeaseState;
+
+            use crate::routers::common::pd_admission::{self, Tried};
+
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8449"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(async {
+                    let _ = stopped.await;
+                });
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
+                    tell_decode_labels(&holder, &store, PAIR[1], &[("max_running_requests", "1")]);
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+
+                    let mut ctx = generate_ctx(&app);
+                    let (asked, own) = execute_recorded(&stage, &mut ctx)
+                        .await
+                        .expect("pair kept while decode window full");
+                    assert!(asked > 0 && own == 0);
+                    assert_eq!(store.live(gw), 1);
+
+                    let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                    let (_, decode) = selected_pair(ctx.state.workers.take());
+
+                    let (claim, lease_id) = {
+                        let mut wait = std::pin::pin!(pd_admission::admit_decode(
+                            decode.worker(),
+                            || None,
+                            MODEL,
+                            1
+                        ));
+                        assert!(
+                            tokio::time::timeout(Duration::from_millis(20), &mut wait)
+                                .await
+                                .is_err(),
+                            "waits while decode window is full"
+                        );
+                        assert_eq!(decode.worker().pd_waiting_rooms(), 1);
+
+                        // Expire the unsent pair past DISPATCH_TTL while queued in pd_admission.
+                        let t_expire = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+                        let expired = store.expire(t_expire);
+                        assert_eq!(expired.len(), 1, "unsent pair expires at DISPATCH_TTL");
+                        let lease_id = expired[0].record.lease.id;
+                        assert_eq!(store.live(gw), 0);
+
+                        drop(occupying);
+                        let claim = tokio::time::timeout(Duration::from_secs(5), wait)
+                            .await
+                            .expect("wakes when decode slot frees")
+                            .expect("admitted")
+                            .expect("claim");
+                        (claim, lease_id)
+                    };
+
+                    // Dispatch in production parallel PD order: decode before prefill.
+                    let decode_guard = decode.guard(None);
+                    let (prefill_guard, count) = ahead.sent();
+                    count.count();
+
+                    until("prefill dispatch reached controller", || {
+                        store.sides(gw, lease_id).is_some_and(|s| {
+                            matches!(s.record.state, LeaseState::Dispatched { .. })
+                        })
+                    })
+                    .await;
+                    let sides = store
+                        .sides(gw, lease_id)
+                        .expect("pair re-filed on controller");
+                    assert!(
+                        matches!(
+                            sides.decode.map(|d| d.state),
+                            Some(LeaseState::Dispatched { .. })
+                        ),
+                        "decode-first parallel dispatch must recover decode as Dispatched, got {:?}",
+                        sides.decode.map(|d| d.state)
+                    );
+
+                    // Prefill ends while decode continues streaming past subsequent sweeps.
+                    drop(prefill_guard);
+                    until("prefill completion reached controller", || {
+                        store
+                            .sides(gw, lease_id)
+                            .is_some_and(|s| s.record.state == LeaseState::Completed)
+                    })
+                    .await;
+                    let sweep1 = Instant::now() + DISPATCH_TTL + Duration::from_secs(2);
+                    let sweep2 = sweep1 + DISPATCH_TTL + Duration::from_secs(2);
+                    assert!(store.expire(sweep1).is_empty(), "decode survives sweep 1");
+                    assert!(store.expire(sweep2).is_empty(), "decode survives sweep 2");
+                    assert_eq!(store.live(gw), 1, "streaming decode stays accounted for");
+
+                    drop((decode_guard, claim, decode));
+                    until("controller lease released after decode completes", || {
+                        store.live(gw) == 0
+                    })
+                    .await;
+                    assert_eq!(decode_worker.pd_admitted(), 0);
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_zero_wait_grpc_pair_gives_up_full_controller_targets_and_spills_to_open_decode() {
+            use crate::routers::common::pd_admission::{self, Tried};
+
+            counted_alone(|counted| async move {
+                const PREFILL: &str = "grpc://127.0.0.1:8480";
+                const DECODES: [&str; 5] = [
+                    "grpc://127.0.0.1:8481",
+                    "grpc://127.0.0.1:8482",
+                    "grpc://127.0.0.1:8483",
+                    "grpc://127.0.0.1:8484",
+                    "grpc://127.0.0.1:8485",
+                ];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::ZERO);
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(async {
+                    let _ = stopped.await;
+                });
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PREFILL, Role::Prefill, "sglang");
+                    tell_decode_labels(
+                        &holder,
+                        &store,
+                        DECODES[0],
+                        &[("max_running_requests", "1")],
+                    );
+                    let app = gateway_following_a_pair(address, [PREFILL, DECODES[0]]).await;
+                    for url in &DECODES[1..] {
+                        tell_decode_labels(&holder, &store, url, &[("max_running_requests", "1")]);
+                    }
+                    until("all six workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 6 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let _occupied: Vec<_> = DECODES[..4]
+                        .iter()
+                        .map(|url| {
+                            let worker = app.worker_registry.get_by_url(url).expect("decode");
+                            let Tried::Claimed(claim) = pd_admission::try_admit_decode(&worker, 1)
+                            else {
+                                panic!("occupying {url}");
+                            };
+                            claim
+                        })
+                        .collect();
+
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                    let mut local_fallbacks = 0usize;
+                    let started = Instant::now();
+                    for turn in 0..DECODES.len() {
+                        let mut ctx = generate_ctx(&app);
+                        let (_, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("placed on open decode");
+                        if own > 0 {
+                            local_fallbacks += 1;
+                        }
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!(prefill, PREFILL);
+                        assert_eq!(
+                            decode.url(),
+                            DECODES[4],
+                            "turn {turn}: zero-wait must land on the open decode"
+                        );
+                        let claim = pd_admission::admit_decode(decode.worker(), || None, MODEL, 1)
+                            .await
+                            .expect("immediate claim succeeds on open decode")
+                            .expect("claim");
+                        let decode_guard = decode.guard(None);
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop((prefill_guard, decode_guard, ctx, decode, claim));
+                    }
+                    assert_eq!(
+                        local_fallbacks, 1,
+                        "4-target cap turn with all full targets falls back locally"
+                    );
+                    let after_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                    assert_eq!(
+                        after_no_target - before_no_target,
+                        1,
+                        "4-target cap turn with all full targets gives up controller pick"
+                    );
+                    released_before_ttl("zero-wait leases released", &store, gw, started).await;
 
                     stop.send(()).expect("the controller still serves");
                 };
