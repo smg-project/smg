@@ -1,0 +1,35 @@
+# Two workers share an enforced limit of one running or sent request each.
+# Requests carrying `x-pin: b` bypass the admission so a timed-out request
+# trips b's circuit breaker while a stays saturated at its limit.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  pin:
+    filter: [healthy]
+    pick: round-robin
+  default:
+    filter: [healthy, has-capacity]
+    score: [least-load]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+          reopen_at_percent: 100
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=65536]
+    profile: pin
+  - match: { model: "*" }
+    profile: default
+    admission: gate

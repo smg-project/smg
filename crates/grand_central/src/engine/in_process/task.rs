@@ -160,6 +160,10 @@ impl InProcess {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
+    pub(crate) fn status_changed(&self, url: Option<&str>, now: Instant) {
+        let _restated = self.held(|| self.admitted_status_changed(url, now));
+    }
+
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.

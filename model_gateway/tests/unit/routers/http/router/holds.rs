@@ -2077,8 +2077,8 @@ async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
         .expect("low request must enter gRPC stub router");
     assert_eq!(
         engine_lines(engine),
-        [(0.0, 1.0)],
-        "HTTP booking must be released once wait.commit() succeeds before gRPC runs"
+        [(0.0, 0.0)],
+        "HTTP booking must be released and removed NotReady worker excluded once wait.commit() succeeds before gRPC runs"
     );
     release_grpc.notify_one();
 

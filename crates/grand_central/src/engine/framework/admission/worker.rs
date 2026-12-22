@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
@@ -681,10 +682,66 @@ impl Since {
         if cleared {
             return true;
         }
-        if after < prev {
+        if after < prev && self.load.over.load(Relaxed) & (NOT_READY | RETIRED) == 0 {
             return self.load_limits.resized(self.pool);
         }
         false
+    }
+
+    /// Reconciles `NOT_READY` from live worker readiness outside `Admitted::kept`, returning
+    /// whether clearing `NOT_READY` opened room while tickets are waiting.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_readiness(&self, worker: &dyn Worker) -> bool {
+        let ready_lock = self.readiness_lock.lock();
+        self.readiness_gen.fetch_add(1, SeqCst);
+        if self.load.over.load(Relaxed) & RETIRED != 0 {
+            return false;
+        }
+        let ready = read_worker_routable_contained(worker);
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            if was & RETIRED != 0 {
+                return false;
+            }
+            let next = if ready {
+                was & !NOT_READY
+            } else {
+                was | NOT_READY
+            };
+            if next == was {
+                return false;
+            }
+            match self
+                .load
+                .over
+                .compare_exchange_weak(was, next, SeqCst, SeqCst)
+            {
+                Ok(_) => {
+                    self.load_limits.moved(self.pool, was, next);
+                    if !ready {
+                        self.load_limits.close(self.pool);
+                        return false;
+                    }
+                    drop(ready_lock);
+                    let queue = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
+                    let opened = queue
+                        && (0..self.load_limits.hold.entries.levels())
+                            .any(|level| has_room(next & self.load_limits.queue_rules, level));
+                    if !opened {
+                        return false;
+                    }
+                    let _ = self.judged();
+                    self.load_limits.latched();
+                    let wakes = self.load_limits.has_waiters();
+                    if wakes {
+                        self.load_limits.owe();
+                    }
+                    return wakes;
+                }
+                Err(now) => was = now,
+            }
+        }
     }
 
     /// Reconciles overload marks on this member until both clearing CAS
@@ -780,7 +837,7 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
-                if notify_resized {
+                if notify_resized && was & (NOT_READY | RETIRED) == 0 {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {
@@ -808,7 +865,11 @@ impl Since {
                     // ordered against racing `SeqCst` increments and decrements.
                     fence(SeqCst);
                     return RecheckStep {
-                        cleared,
+                        cleared: if next & (NOT_READY | RETIRED) != 0 {
+                            0
+                        } else {
+                            cleared
+                        },
                         added,
                         deferred: false,
                     };
@@ -819,23 +880,37 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
-        let mut was = read;
+    /// we cleared. Answers whether this restate opened room or cleared an
+    /// overload mark on a ready worker.
+    pub(super) fn restated(&self, read: u64, is: u64, ready_gen: u64) -> bool {
+        let ready_lock = self.readiness_lock.lock();
+        let stale_ready = self.readiness_gen.load(SeqCst) != ready_gen;
+        let mut was = self.load.over.load(SeqCst);
         loop {
             let moved = was ^ read;
-            let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
+            let mut next = ((is & !moved) | (was & moved)) | (was & RETIRED);
+            if stale_ready {
+                next = (next & !NOT_READY) | (was & NOT_READY);
+            }
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let queue = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
+                    let opened = queue
+                        && (0..self.load_limits.hold.entries.levels()).any(|level| {
+                            !has_room(was & self.load_limits.queue_rules, level)
+                                && has_room(next & self.load_limits.queue_rules, level)
+                        });
+                    let cleared_over = next & (NOT_READY | RETIRED) == 0
+                        && was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut cleared = cleared_over || opened;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
-                        if cleared {
-                            // A send may have seen a mark that the restate just cleared.
-                            self.judged();
-                        }
+                    }
+                    drop(ready_lock);
+                    if was != next && cleared {
+                        // A send may have seen a mark that the restate just cleared.
+                        self.judged();
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
@@ -857,6 +932,24 @@ impl Since {
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn read_worker_routable_contained(worker: &dyn Worker) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        worker.routing_state().eligible_ignoring_overload()
+    }))
+    .unwrap_or_else(|panic| {
+        release(panic);
+        contained(|| {
+            warn!(
+                worker = %worker.redacted_url(),
+                "a worker's readiness read panicked: treating as not ready"
+            );
+        });
+        false
+    })
 }
 
 impl LoadLimitRule {

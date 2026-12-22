@@ -683,7 +683,7 @@ One spec would then act differently by host.
 
 **Who computes it, and when.**
 The engine keeps one word for each worker and two counts for each pool, for an admission and a model.
-It restates a worker at four events: a load report lands, a send is counted, a worker joins or leaves, and a signal's value ages out.
+It restates a worker at five events: a load report lands, a send is counted, a worker joins or leaves, a worker's readiness changes, and a signal's value ages out.
 A report restates its own worker alone.
 The engine writes a worker's word in one step, then updates its pool's counts.
 

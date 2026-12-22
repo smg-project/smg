@@ -107,3 +107,243 @@ async fn a_stream_that_ends_gives_up_the_tickets_of_the_answers_in_its_queue() {
     assert_eq!(asked_with(&bed, 1, third - 2).await, third + 1);
     assert_eq!(asked_with(&bed, 2, third - 1).await, third + 2);
 }
+
+async fn enforced_single_bed(limit: u64) -> Bed {
+    let bed = bed_with((1, 8), None, []).await;
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let lines = serde_json::json!({
+        "single": [{
+            "limit": limit,
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 100
+        }]
+    });
+    let spec = holding_with(document, lines, StageRegistry::builtin());
+    bed.store.apply(spec).expect("above the bed's generation");
+    let seat = bed.welcomed(NAME, 1);
+    seat.said(TAKES_TICKETS, "");
+    bed
+}
+
+async fn decide_once(bed: &Bed, id: u8) -> Decided {
+    let (sender, mut answers) = mpsc::channel(1);
+    let job = Job {
+        request: Checked::new(held_frame(id, None)).expect("a frame the record holds"),
+        gateway: told(NAME).gateway(),
+        received: bed.now(),
+        answers: sender,
+    };
+    assert!(bed.shared.deciders.submit(job).is_none());
+    timeout(PATIENCE, answers.recv())
+        .await
+        .expect("decider answered within patience")
+        .expect("answer channel stayed open")
+}
+
+#[tokio::test]
+async fn deregister_drain_on_idle_worker_immediately_closes_enforced_load_limit() {
+    let bed = enforced_single_bed(1).await;
+    let mut busy = BTreeSet::new();
+    for id in [1, 2] {
+        let Decided::Decision {
+            lease: Some(leased),
+            ..
+        } = decide_once(&bed, id).await
+        else {
+            panic!("request {id} must pick a ready worker");
+        };
+        assert!(busy.insert(leased.lease.booked));
+    }
+    let idle = *bed
+        .workers
+        .iter()
+        .find(|w| !busy.contains(w))
+        .expect("one worker stays idle");
+    let row = bed
+        .shared
+        .objects
+        .read_row(idle)
+        .expect("idle worker row stands");
+    let req = proto::DeregisterWorkerRequest {
+        worker_id: idle.0,
+        revision: row.revision,
+        drain: true,
+    };
+    bed.shared
+        .door
+        .deregister(&told(NAME), || Ok(1), &req)
+        .expect("drain succeeds");
+
+    let next = decide_once(&bed, 3).await;
+    let answer = next.frame();
+    assert!(
+        matches!(outcome(&answer), Outcome::Queue(_)),
+        "draining the sole idle worker must hold excess requests instead of over-admitting: {answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn deregister_drain_on_busy_worker_does_not_open_room_when_inflight_completes() {
+    use crate::{
+        service::controller::lifecycle::ticket_given_up,
+        store::Hand,
+        tracking::lease::{Dispatch, Outcome as LeaseOutcome, Said, Side, TransportClass},
+    };
+
+    let bed = enforced_single_bed(1).await;
+    let gateway = told(NAME).gateway();
+    let mut leases = Vec::new();
+    for id in [1, 2, 3] {
+        let Decided::Decision {
+            lease: Some(leased),
+            ..
+        } = decide_once(&bed, id).await
+        else {
+            panic!("request {id} must saturate one worker");
+        };
+        leases.push((leased.lease.booked, leased.lease.id));
+    }
+    let hand = Hand::new(gateway);
+    for &(_, lease_id) in &leases {
+        bed.store.hand(
+            &hand,
+            lease_id,
+            Said::Dispatched(Dispatch::default(), bed.now()),
+        );
+    }
+    bed.store.hand_back(hand);
+
+    let (draining_worker, draining_lease) = leases[0];
+    let row = bed
+        .shared
+        .objects
+        .read_row(draining_worker)
+        .expect("draining worker row stands");
+    let req = proto::DeregisterWorkerRequest {
+        worker_id: draining_worker.0,
+        revision: row.revision,
+        drain: true,
+    };
+    bed.shared
+        .door
+        .deregister(&told(NAME), || Ok(1), &req)
+        .expect("drain succeeds");
+
+    let hand = Hand::new(gateway);
+    bed.store.hand(
+        &hand,
+        draining_lease,
+        Said::Completed(
+            LeaseOutcome::reported(200, TransportClass::Ok)
+                .with_served(Side::Single, draining_worker),
+        ),
+    );
+    bed.store.hand_back(hand);
+
+    let after_drain_end = decide_once(&bed, 4).await;
+    let answer = after_drain_end.frame();
+    let Outcome::Queue(queue) = outcome(&answer) else {
+        panic!("completing work on a draining worker must not open PoolRoom::free: {answer:?}");
+    };
+    ticket_given_up(&bed.store, gateway, queue.ticket, ReleaseReason::ClientGone);
+
+    let (survivor_worker, survivor_lease) = leases[1];
+    let hand = Hand::new(gateway);
+    bed.store.hand(
+        &hand,
+        survivor_lease,
+        Said::Completed(
+            LeaseOutcome::reported(200, TransportClass::Ok)
+                .with_served(Side::Single, survivor_worker),
+        ),
+    );
+    bed.store.hand_back(hand);
+
+    let Decided::Decision {
+        lease: Some(leased),
+        ..
+    } = decide_once(&bed, 5).await
+    else {
+        panic!("completing work on a surviving ready worker must reopen PoolRoom::free");
+    };
+    assert_eq!(leased.lease.booked, survivor_worker);
+}
+
+#[tokio::test]
+async fn health_probe_not_ready_immediately_closes_enforced_load_limit_and_ready_reopens() {
+    use smg_worker::worker::WorkerStatus as ObjectStatus;
+
+    use crate::service::controller::lifecycle::ticket_given_up;
+
+    let bed = enforced_single_bed(1).await;
+    let mut busy = BTreeSet::new();
+    for id in [1, 2] {
+        let Decided::Decision {
+            lease: Some(leased),
+            ..
+        } = decide_once(&bed, id).await
+        else {
+            panic!("request {id} must pick a ready worker");
+        };
+        assert!(busy.insert(leased.lease.booked));
+    }
+    let idle = *bed
+        .workers
+        .iter()
+        .find(|w| !busy.contains(w))
+        .expect("one worker stays idle");
+    let obj_id = bed.shared.objects.object(idle).expect("idle object id");
+    let rev = bed
+        .shared
+        .objects
+        .registry()
+        .get(&obj_id)
+        .expect("idle worker stands")
+        .revision();
+    let moved = bed
+        .shared
+        .objects
+        .registry()
+        .apply_if_revision(&obj_id, rev, |_| ((), Some(ObjectStatus::NotReady)))
+        .and_then(|((), moved)| moved)
+        .expect("moved to NotReady");
+    let told_down = bed
+        .shared
+        .objects
+        .tell_status(&bed.store, &obj_id, rev, moved, &|| true);
+    assert!(told_down.moved().is_some(), "store took NotReady");
+
+    let held = decide_once(&bed, 3).await;
+    let answer = held.frame();
+    let Outcome::Queue(queue) = outcome(&answer) else {
+        panic!("NotReady transition must close enforced load limit immediately: {answer:?}");
+    };
+    let gateway = told(NAME).gateway();
+    ticket_given_up(&bed.store, gateway, queue.ticket, ReleaseReason::ClientGone);
+
+    let moved = bed
+        .shared
+        .objects
+        .registry()
+        .apply_if_revision(&obj_id, rev, |_| ((), Some(ObjectStatus::Ready)))
+        .and_then(|((), moved)| moved)
+        .expect("moved back to Ready");
+    let told_up = bed
+        .shared
+        .objects
+        .tell_status(&bed.store, &obj_id, rev, moved, &|| true);
+    assert!(told_up.moved().is_some(), "store took Ready");
+
+    let picked_after = decide_once(&bed, 4).await;
+    let Decided::Decision {
+        lease: Some(leased),
+        ..
+    } = picked_after
+    else {
+        panic!(
+            "returning worker to Ready must reopen enforced load limit immediately: {picked_after:?}"
+        );
+    };
+    assert_eq!(leased.lease.booked, idle);
+}

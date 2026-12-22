@@ -1,0 +1,457 @@
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use smg_worker::{
+    health::circuit_breaker::CircuitBreakerConfig,
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    model_card::ModelCard,
+    runtime::StallReason,
+    test_support::{no_health_check, ready_worker},
+    worker::WorkerStatus,
+};
+
+use super::{
+    load_limit, room_holding, Admitted, BandEntries, CostTerm, DispatchCredit, Hold, LoadLimitRule,
+    Part, Room, SentSettings, WorkerId, COUNT_ONLY, MODEL, QUEUED,
+};
+use crate::{
+    document::spec::QueueOrder,
+    engine::{
+        decision::Target,
+        framework::admission::{BandTerms, FIRST},
+        records::{worker_id, DecisionClock, WorkerVerdict},
+        view::Role,
+    },
+    tracking::lease::{Lease, Side},
+};
+
+fn enforced_hold() -> Hold {
+    Hold {
+        enforce: true,
+        queue_size: 8,
+        queue_timeout_ms: 60_000,
+        ..COUNT_ONLY
+    }
+}
+
+fn enforced_room(limit: f64, workers: usize) -> (Room, Arc<DispatchCredit>, Instant) {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            limit,
+            Some(&tally),
+        )
+    };
+    let room = room_holding(enforced_hold(), |_| vec![rule], workers);
+    let start = Instant::now();
+    let reports: Vec<_> = (0..workers).map(|at| (at, 0)).collect();
+    room.staffed(&room.loads(&reports, start), start);
+    (room, tally, start)
+}
+
+fn breaker_worker(url: &str) -> Arc<dyn Worker> {
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_secs(60),
+        window_duration: Duration::from_secs(60),
+    };
+    let worker = <BasicWorkerBuilder>::new(url)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .circuit_breaker_config(cb)
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+#[test]
+fn draining_idle_worker_immediately_closes_room_and_ready_reopens() {
+    let (room, tally, start) = enforced_room(1.0, 2);
+    room.send(&tally, 0, 1, start);
+    assert!(room.load_limits.open(), "idle worker 1 still holds room");
+
+    room.workers[1].set_status(WorkerStatus::Draining);
+    assert!(
+        !room.load_limits.open(),
+        "draining sole idle worker must close LoadLimits immediately without a sweep"
+    );
+
+    room.workers[1].set_status(WorkerStatus::Ready);
+    assert!(
+        room.load_limits.open(),
+        "returning worker to Ready must reopen LoadLimits immediately without a sweep"
+    );
+}
+
+#[test]
+fn not_ready_and_failed_transitions_immediately_close_and_ready_reopens() {
+    let (room, tally, start) = enforced_room(1.0, 2);
+    room.send(&tally, 0, 1, start);
+    assert!(room.load_limits.open());
+
+    room.workers[1].set_status(WorkerStatus::NotReady);
+    assert!(!room.load_limits.open(), "NotReady closes immediately");
+
+    room.workers[1].set_status(WorkerStatus::Failed);
+    assert!(!room.load_limits.open(), "Failed stays closed");
+
+    room.workers[1].set_status(WorkerStatus::Ready);
+    assert!(room.load_limits.open(), "Ready reopens immediately");
+}
+
+#[test]
+fn draining_busy_worker_does_not_open_room_when_inflight_completes() {
+    let mut admitted = Admitted::new(1);
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([
+        ready_worker("http://busy-0:8000", MODEL),
+        ready_worker("http://busy-1:8000", MODEL),
+    ]);
+    let ids: Vec<WorkerId> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&load_limits, 0, (&workers, &ids, None), None, &clock, start);
+
+    workers[0].increment_load();
+    workers[1].increment_load();
+    assert!(!load_limits.open(), "both workers saturated");
+
+    workers[1].set_status(WorkerStatus::Draining);
+    workers[1].decrement_load();
+    assert!(
+        !load_limits.open(),
+        "completing in-flight work on a draining worker must not reopen PoolRoom::free"
+    );
+
+    workers[1].set_status(WorkerStatus::Ready);
+    assert!(
+        load_limits.open(),
+        "returning drained idle worker to Ready reopens room immediately"
+    );
+
+    workers[0].decrement_load();
+}
+
+#[test]
+fn circuit_breaker_open_and_reset_immediately_toggle_room() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([
+        breaker_worker("http://cb-0:8000"),
+        breaker_worker("http://cb-1:8000"),
+    ]);
+    let ids: Vec<WorkerId> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&load_limits, 0, (&workers, &ids, None), None, &clock, start);
+
+    admitted.sent(ids[0], 0, Part::default());
+    assert!(load_limits.open());
+
+    workers[1].record_circuit_breaker_outcome(false);
+    assert!(
+        !load_limits.open(),
+        "opening breaker on sole idle worker closes LoadLimits immediately"
+    );
+
+    workers[1].reset_circuit_breaker();
+    assert!(
+        load_limits.open(),
+        "resetting breaker reopens LoadLimits immediately"
+    );
+}
+
+#[test]
+fn stall_set_and_clear_immediately_toggle_room() {
+    let (room, tally, start) = enforced_room(1.0, 2);
+    room.send(&tally, 0, 1, start);
+    assert!(room.load_limits.open());
+
+    assert!(room.workers[1].set_stall(Some(StallReason::Unreachable)));
+    assert!(
+        !room.load_limits.open(),
+        "stalling sole idle worker closes LoadLimits immediately"
+    );
+
+    assert!(room.workers[1].set_stall(None));
+    assert!(
+        room.load_limits.open(),
+        "clearing stall reopens LoadLimits immediately"
+    );
+}
+
+#[test]
+fn readiness_transitions_update_usage_and_worker_count_without_sweep() {
+    let (room, _, _) = enforced_room(2.0, 2);
+    assert_eq!(room.first(), (0.0, 4.0, 2));
+
+    room.workers[1].set_status(WorkerStatus::Draining);
+    assert_eq!(
+        room.first(),
+        (0.0, 2.0, 1),
+        "draining worker must drop from both ceiling and worker count immediately"
+    );
+
+    room.workers[1].set_status(WorkerStatus::Ready);
+    assert_eq!(
+        room.first(),
+        (0.0, 4.0, 2),
+        "recovered worker must restore ceiling and worker count immediately"
+    );
+}
+
+#[test]
+fn worker_replacement_and_departure_drop_old_readiness_observers() {
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+
+    let w0 = ready_worker("http://rep-0:8000", MODEL);
+    let w1_old = ready_worker("http://rep-1:8000", MODEL);
+    let ids = [worker_id(&*w0), worker_id(&*w1_old)];
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1_old)]);
+    admitted.staffed(&load_limits, 0, (&list1, &ids, None), None, &clock, start);
+    let lease = Lease {
+        issued_micros: clock.micros(start),
+        ..Default::default()
+    };
+    let target = Target {
+        id: ids[0],
+        ..Default::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    admitted.sent(ids[0], 0, Part::default());
+    assert!(load_limits.open());
+
+    let w1_new = ready_worker("http://rep-1:8000", MODEL);
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1_new)]);
+    drop(list1);
+    admitted.staffed(&load_limits, 0, (&list2, &ids, None), None, &clock, start);
+
+    w1_old.set_status(WorkerStatus::Draining);
+    assert!(
+        load_limits.open(),
+        "draining replaced worker handle must not close replacement's room"
+    );
+
+    w1_new.set_status(WorkerStatus::Draining);
+    assert!(
+        !load_limits.open(),
+        "draining active replacement closes room immediately"
+    );
+
+    drop(list2);
+    admitted.swept(&clock, start + Duration::from_secs(1));
+    w1_new.set_status(WorkerStatus::Ready);
+    assert!(
+        !load_limits.open(),
+        "departed worker returning to Ready must not reopen retired room"
+    );
+}
+
+#[test]
+fn sized_pool_drain_closes_and_ready_reopens_and_wakes_waiters() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally))
+    };
+    let entries = BandEntries::of([BandTerms {
+        bands: (i32::MIN, -1),
+        queue_timeout_ms: 60_000,
+        queue_size: 8,
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::NOTHING
+    }]);
+    let hold = Hold {
+        enforce: true,
+        queue_size: 8,
+        queue_timeout_ms: 60_000,
+        entries,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(hold, |_| vec![rule], 2);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    room.admitted.share_in_flight_wake(
+        7,
+        Arc::new(move || {
+            wakes_cb.fetch_add(1, SeqCst);
+        }),
+    );
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    room.send(&tally, 0, 8, start);
+    let large = Part {
+        tokens: 8,
+        uncached: 0,
+    };
+    assert!(room.load_limits.fits(large, FIRST));
+
+    room.workers[1].set_status(WorkerStatus::Draining);
+    assert!(
+        !room.load_limits.fits(large, FIRST),
+        "draining worker 1 removes the sole 8-token fit immediately"
+    );
+    room.load_limits.waits(true);
+    assert_eq!(wakes.load(SeqCst), 0);
+
+    room.workers[1].set_status(WorkerStatus::Ready);
+    assert!(room.load_limits.fits(large, FIRST));
+    assert!(
+        wakes.load(SeqCst) >= 1,
+        "returning worker 1 to Ready must wake waiting sized-pool tickets"
+    );
+}
+
+#[test]
+fn breaker_timeout_republish_during_restate_defers_wake_until_kept_unlocks() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let admitted = Arc::new(admitted);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let admitted_cb = Arc::clone(&admitted);
+    admitted.share_in_flight_wake(
+        9,
+        Arc::new(move || {
+            admitted_cb.uses(|_| {});
+            wakes_cb.fetch_add(1, SeqCst);
+        }),
+    );
+
+    let short_cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_millis(15),
+        window_duration: Duration::from_secs(60),
+    };
+    let w1 = <BasicWorkerBuilder>::new("http://stale-1:8000")
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .circuit_breaker_config(short_cb)
+        .build();
+    w1.set_status(WorkerStatus::Ready);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([
+        ready_worker("http://stale-0:8000", MODEL),
+        Arc::new(w1) as Arc<dyn Worker>,
+    ]);
+    let ids: Vec<WorkerId> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&load_limits, 0, (&workers, &ids, None), None, &clock, start);
+    let lease = Lease {
+        issued_micros: clock.micros(start),
+        ..Default::default()
+    };
+    let target = Target {
+        id: ids[0],
+        ..Default::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    admitted.sent(ids[0], 0, Part::default());
+
+    workers[1].record_circuit_breaker_outcome(false);
+    assert!(!load_limits.open());
+    load_limits.waits(true);
+
+    std::thread::sleep(Duration::from_millis(30));
+    let before = wakes.load(SeqCst);
+    admitted.swept(&clock, start + Duration::from_secs(1));
+    assert!(
+        wakes.load(SeqCst) > before,
+        "breaker timeout republish inside restate must not deadlock and must deliver deferred wake after kept unlocks"
+    );
+    load_limits.waits(false);
+    assert!(load_limits.open());
+}
+
+#[test]
+fn mid_restate_drain_and_aba_recovery_preserve_live_readiness() {
+    let (room, tally, start) = enforced_room(2.0, 2);
+    room.send(&tally, 0, 1, start);
+    room.send(&tally, 0, 1, start);
+    assert!(room.load_limits.open());
+
+    let w1 = Arc::clone(&room.workers[1]);
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_cb = Arc::clone(&ran);
+    super::look::at_the_look(move || {
+        w1.set_status(WorkerStatus::Draining);
+        ran_cb.store(true, SeqCst);
+    });
+    let t1 = start + Duration::from_millis(10);
+    room.admitted
+        .reported(&room.loads(&[(1, 1)], t1), &room.clock, t1);
+    assert!(ran.swap(false, SeqCst), "first look hook must run");
+    assert!(
+        !room.load_limits.open(),
+        "drain racing mid-restate must not be overwritten by restate's earlier Ready read"
+    );
+
+    let w1 = Arc::clone(&room.workers[1]);
+    let ran_cb = Arc::clone(&ran);
+    super::look::at_the_look(move || {
+        w1.set_status(WorkerStatus::Ready);
+        w1.set_status(WorkerStatus::Draining);
+        w1.set_status(WorkerStatus::Ready);
+        ran_cb.store(true, SeqCst);
+    });
+    let t2 = start + Duration::from_millis(20);
+    room.admitted
+        .reported(&room.loads(&[(1, 0)], t2), &room.clock, t2);
+    assert!(ran.load(SeqCst), "second look hook must run");
+    assert!(
+        room.load_limits.open(),
+        "ABA recovery racing mid-restate must not be overwritten by restate's earlier Draining read"
+    );
+}
+
+#[test]
+fn verdict_excludes_not_ready_without_marking_worker_overloaded() {
+    let (room, _, _) = enforced_room(2.0, 2);
+    room.workers[1].set_status(WorkerStatus::Draining);
+    assert!(
+        !room.overloaded(1),
+        "draining worker is excluded by healthy filter, not overload verdict"
+    );
+    assert_eq!(room.first(), (0.0, 2.0, 1));
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, Some(-100))
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+}

@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
+    ops::{Deref, DerefMut},
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
@@ -17,12 +18,14 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{
+        LoadObserverGuard, ReadinessObserverGuard, WorkerLoadObserver, WorkerReadinessObserver,
+    },
 };
 
 use super::{
@@ -34,8 +37,7 @@ use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
-            DecisionClock,
+            stated_rank, stated_ranks, stated_report, stated_role, stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
@@ -1004,6 +1006,8 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    readiness_lock: Mutex<()>,
+    readiness_gen: AtomicU64,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1515,6 +1519,120 @@ impl WorkerLoadObserver for InFlightMemberObserver {
 }
 
 #[derive(Debug)]
+struct ReadinessMemberObserver {
+    since: Weak<Since>,
+    worker: Weak<dyn Worker>,
+    wake: Option<InFlightWake>,
+}
+
+impl WorkerReadinessObserver for ReadinessMemberObserver {
+    fn on_readiness_changed(&self) {
+        let (Some(since), Some(worker)) = (self.since.upgrade(), self.worker.upgrade()) else {
+            return;
+        };
+        if since.sync_readiness(&*worker) {
+            if let Some(wake) = &self.wake {
+                wake_for_readiness(wake);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static KEPT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static HAS_DEFERRED_READINESS_WAKES: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_READINESS_WAKES: RefCell<Vec<InFlightWake>> = const { RefCell::new(Vec::new()) };
+}
+
+fn wake_for_readiness(wake: &InFlightWake) {
+    if KEPT_DEPTH.with(Cell::get) != 0 {
+        HAS_DEFERRED_READINESS_WAKES.with(|has| has.set(true));
+        DEFERRED_READINESS_WAKES.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            if !queue.iter().any(|existing| existing.id == wake.id) {
+                queue.push(wake.clone());
+            }
+        });
+        return;
+    }
+    (wake.wake)();
+}
+
+#[cold]
+#[inline(never)]
+fn drain_deferred_readiness_wakes() {
+    let panicking = thread::panicking();
+    loop {
+        HAS_DEFERRED_READINESS_WAKES.with(|has| has.set(false));
+        let pending = DEFERRED_READINESS_WAKES.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            if queue.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *queue)
+            }
+        });
+        if pending.is_empty() || panicking {
+            return;
+        }
+        for wake in pending {
+            (wake.wake)();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct KeptExitGuard;
+
+impl Drop for KeptExitGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let should_drain = KEPT_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next == 0 && HAS_DEFERRED_READINESS_WAKES.with(|has| has.replace(false))
+        });
+        if should_drain {
+            drain_deferred_readiness_wakes();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct KeptMutex(Mutex<Kept>);
+
+/// Field order unlocks `Kept` before `KeptExitGuard` drains deferred readiness wakes.
+struct KeptGuard<'a>(MutexGuard<'a, Kept>, KeptExitGuard);
+
+impl KeptMutex {
+    fn lock(&self) -> KeptGuard<'_> {
+        let guard = self.0.lock();
+        KEPT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        KeptGuard(guard, KeptExitGuard)
+    }
+
+    #[cfg(test)]
+    fn is_locked(&self) -> bool {
+        self.0.is_locked()
+    }
+}
+
+impl Deref for KeptGuard<'_> {
+    type Target = Kept;
+    #[inline(always)]
+    fn deref(&self) -> &Kept {
+        &self.0
+    }
+}
+
+impl DerefMut for KeptGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Kept {
+        &mut self.0
+    }
+}
+
+#[derive(Debug)]
 struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
@@ -1524,6 +1642,7 @@ struct Member {
     warned: u8,
     unobservable: bool,
     _observer: Option<LoadObserverGuard>,
+    _readiness_observer: Option<ReadinessObserverGuard>,
 }
 
 impl Drop for Member {
@@ -1633,7 +1752,6 @@ impl Held {
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
     fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
         let worker = &self.worker;
-        let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
@@ -1642,6 +1760,8 @@ impl Held {
             let load_limits = &*member.load_limits;
             let entries = &load_limits.hold.entries;
             let load = &since.load;
+            let ready_gen = since.readiness_gen.load(SeqCst);
+            let ready = worker.routing_state().eligible_ignoring_overload();
             let sized_pool = load_limits.sized_pool(pool);
             let needs_window = load_limits.limits().any(|(rule, _)| {
                 rule.pool == pool
@@ -1794,10 +1914,7 @@ impl Held {
                     }
                 }
             }
-            if !ready {
-                member.parts.fill(None);
-            }
-            let mut cleared = since.restated(was, is);
+            let mut cleared = since.restated(was, is, ready_gen);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
@@ -1824,7 +1941,7 @@ impl Held {
     }
 
     fn readiness_changed(&self) -> bool {
-        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
+        let ready = self.worker.routing_state().eligible_ignoring_overload();
         self.of
             .iter()
             .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
@@ -1880,7 +1997,7 @@ impl Held {
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             #[cfg(test)]
             tests::run_the_join_step(reads_if, &*self.worker);
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+            let runtime = self.worker.runtime_state();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
@@ -1890,13 +2007,26 @@ impl Held {
                 load,
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
+                readiness_lock: Mutex::new(()),
+                readiness_gen: AtomicU64::new(0),
             });
-            let observer = runtime.map(|runtime| {
-                let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
+            let observer = reads_if
+                .then_some(runtime.as_ref())
+                .flatten()
+                .map(|runtime| {
+                    let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
+                        since: Arc::downgrade(&since),
+                        wake: wake.cloned(),
+                    });
+                    runtime.register_load_observer(obs)
+                });
+            let readiness_observer = runtime.map(|runtime| {
+                let obs: Arc<dyn WorkerReadinessObserver> = Arc::new(ReadinessMemberObserver {
                     since: Arc::downgrade(&since),
+                    worker: Arc::downgrade(&self.worker),
                     wake: wake.cloned(),
                 });
-                runtime.register_load_observer(obs)
+                runtime.register_readiness_observer(obs)
             });
             if unobservable {
                 load_limits.unobservable_joined();
@@ -1910,6 +2040,7 @@ impl Held {
                 warned: 0,
                 unobservable,
                 _observer: observer,
+                _readiness_observer: readiness_observer,
             });
             return true;
         }
@@ -1942,6 +2073,9 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
+            if member.since.load.over.load(SeqCst) & NOT_READY != 0 {
+                continue;
+            }
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -2259,7 +2393,7 @@ pub(crate) struct Admitted {
     trues: bool,
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
-    kept: Mutex<Kept>,
+    kept: KeptMutex,
     generation: u64,
     active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
@@ -2307,7 +2441,7 @@ impl Admitted {
             trues: false,
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
-            kept: Mutex::default(),
+            kept: KeptMutex::default(),
             generation: 0,
             active: OnceLock::new(),
             bookings: booked::LazyBookings::default(),
@@ -3212,6 +3346,39 @@ impl Admitted {
         self.latched(known);
         drop(kept);
         reopened_for_waiters | self.takes_owed()
+    }
+
+    /// Reconciles readiness for workers lacking a `WorkerRuntime` observer (`StatusChanged` or lag).
+    #[cold]
+    #[must_use]
+    pub(crate) fn restated_status(&self, url: Option<&str>, now_micros: u64) -> bool {
+        if !self.has_load_limits() {
+            return false;
+        }
+        let mut guard = self.kept.lock();
+        let kept = &mut *guard;
+        let mut reopened = false;
+        if let Some(url) = url {
+            let Some(keys) = kept.by_url.get(url) else {
+                return false;
+            };
+            for &key in keys {
+                if let Some(held) = kept.workers.get_mut(&key) {
+                    if held.readiness_changed() {
+                        reopened |= held.restate(key, now_micros, false);
+                    }
+                }
+            }
+        } else {
+            for (&key, held) in &mut kept.workers {
+                if held.readiness_changed() {
+                    reopened |= held.restate(key, now_micros, false);
+                }
+            }
+        }
+        self.latched(&mut kept.known);
+        drop(guard);
+        reopened | self.takes_owed()
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

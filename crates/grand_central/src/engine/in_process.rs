@@ -660,7 +660,7 @@ impl InProcess {
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
             admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
-            if admitted.reads_in_flight() {
+            if admitted.has_load_limits() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
         }
