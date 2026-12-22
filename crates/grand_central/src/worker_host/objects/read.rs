@@ -148,6 +148,16 @@ impl<G: Generation> Objects<G> {
         after(acc);
     }
 
+    #[cfg(feature = "discovery")]
+    pub(crate) fn discovery_records_at(&self, endpoint: &EndpointKey) -> Vec<WorkerRow> {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        let rows = held.by_endpoint.get(endpoint).into_iter().flatten();
+        rows.filter_map(|row| held.objects.get(row))
+            .map(|(_, laid)| laid.remainder.row(laid.object.as_ref()))
+            .collect()
+    }
+
     /// `read` runs under the entries' lock and in no turn: it must not ask the holder. It is handed
     /// the instant only where the object stands in the status last dated ([`Self::date_status`]);
     /// the object can move behind this read, so `read` tells the instant only beside what that

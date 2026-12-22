@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Instant};
 
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
@@ -197,6 +199,11 @@ impl Turn for HolderDoor {
 
     fn rows_of(&self, engine: &str) -> Vec<WorkerRow> {
         self.objects.records_of(engine)
+    }
+
+    #[cfg(feature = "discovery")]
+    fn discovery_rows_at(&self, endpoint: &EndpointKey) -> Vec<WorkerRow> {
+        self.objects.discovery_records_at(endpoint)
     }
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
@@ -956,4 +963,98 @@ mod decided {
         let target = plain.decision.pick().expect("the request needs no vision");
         assert_eq!(target.targets.first().map(|target| target.id), Some(old.id));
     }
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn discovery_transport_cutover_retires_previous_transport_ranks_for_same_id_only() {
+    use smg_service_discovery::DISCOVERY_ID_LABEL;
+    use smg_worker::{
+        identity::basic::ConnectionMode, labels::DISCOVERY_PROVIDER_LABEL, registry::WorkerRegistry,
+    };
+
+    use crate::worker_host::DISCOVERY;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let door = HolderDoor::new(Arc::clone(&store), Arc::clone(&objects));
+    let maker = Registrant::provider(DISCOVERY, "worker:8000").expect("discovery maker");
+
+    let built_rank = |base: &str, rank: usize, id: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(base)
+                .dp_config(rank, 2)
+                .label(DISCOVERY_PROVIDER_LABEL, "file")
+                .label(DISCOVERY_ID_LABEL, id)
+                .build(),
+        )
+    };
+    let built_single = |url: &str, mode: ConnectionMode, id: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .connection_mode(mode)
+                .label(DISCOVERY_PROVIDER_LABEL, "file")
+                .label(DISCOVERY_ID_LABEL, id)
+                .build(),
+        )
+    };
+
+    let http_ranks = vec![
+        built_rank("http://worker:8000", 0, "pod-1"),
+        built_rank("http://worker:8000", 1, "pod-1"),
+    ];
+    door.found_rows(&maker, Precondition::Any, &http_ranks, None)
+        .expect("initial HTTP DP ranks");
+    assert_eq!(objects.all_rows(&store).1.len(), 2);
+
+    let grpc_single = vec![built_single(
+        "grpc://worker:8000",
+        ConnectionMode::Grpc,
+        "pod-1",
+    )];
+    door.found_rows(&maker, Precondition::Any, &grpc_single, None)
+        .expect("gRPC replacement retires HTTP DP ranks");
+    let urls: Vec<String> = objects
+        .all_rows(&store)
+        .1
+        .into_iter()
+        .map(|row| row.facts.key)
+        .collect();
+    assert_eq!(urls, ["grpc://worker:8000"]);
+
+    let other_id_http = vec![built_single(
+        "http://other:8000",
+        ConnectionMode::Http,
+        "pod-old",
+    )];
+    let other_maker = Registrant::provider(DISCOVERY, "other:8000").expect("other maker");
+    door.found_rows(&other_maker, Precondition::Any, &other_id_http, None)
+        .expect("other HTTP row");
+    let other_id_grpc = vec![built_single(
+        "grpc://other:8000",
+        ConnectionMode::Grpc,
+        "pod-new",
+    )];
+    door.found_rows(&other_maker, Precondition::Any, &other_id_grpc, None)
+        .expect("different discovery ID does not retire previous transport");
+    assert!(objects.read_row_under("http://other:8000").is_some());
+    assert!(objects.read_row_under("grpc://other:8000").is_some());
+
+    let control_http = vec![built_single(
+        "http://ctrl:8000",
+        ConnectionMode::Http,
+        "pod-ctrl",
+    )];
+    door.found_rows(&Registrant::Control, Precondition::Any, &control_http, None)
+        .expect("control HTTP row");
+    let ctrl_maker = Registrant::provider(DISCOVERY, "ctrl:8000").expect("ctrl maker");
+    let disc_grpc = vec![built_single(
+        "grpc://ctrl:8000",
+        ConnectionMode::Grpc,
+        "pod-ctrl",
+    )];
+    door.found_rows(&ctrl_maker, Precondition::Any, &disc_grpc, None)
+        .expect("discovery replacement does not retire control row");
+    assert!(objects.read_row_under("http://ctrl:8000").is_some());
+    assert!(objects.read_row_under("grpc://ctrl:8000").is_some());
 }

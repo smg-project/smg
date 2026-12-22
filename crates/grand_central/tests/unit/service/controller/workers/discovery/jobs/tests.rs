@@ -3395,3 +3395,173 @@ async fn an_owed_reregistration_downgrades_to_http11_while_the_caches_pooled_htt
 
     tasks.abort_all();
 }
+
+#[tokio::test]
+async fn bare_endpoint_ready_state_http_to_grpc_cutover_retires_old_http_row() {
+    use std::sync::atomic::{
+        AtomicBool,
+        Ordering::{Acquire, Release},
+    };
+
+    use smg_service_discovery::{DiscoveryHost, DISCOVERY_ID_LABEL, DISCOVERY_PROVIDER_LABEL};
+    use smg_worker::{identity::endpoint::Endpoint, jobs::WorkerJobs, worker::HttpPoolConfig};
+    use tokio::{io::copy_bidirectional, net::TcpStream};
+
+    use super::super::host::Host;
+    use crate::engine::view::WireModes;
+
+    let (http_backend, mut http_task) = http_engine("served").await;
+    let http_addr = http_backend.trim_start_matches("http://").to_owned();
+    let (grpc_backend, _grpc_stop, mut grpc_task) = grpc_engine("served").await;
+    let grpc_addr = grpc_backend.trim_start_matches("grpc://").to_owned();
+
+    let front = TcpListener::bind("127.0.0.1:0").await.expect("front bind");
+    let front_addr = front.local_addr().expect("front addr");
+    let bare = front_addr.to_string();
+    let http_url = format!("http://{front_addr}");
+    let grpc_url = format!("grpc://{front_addr}");
+
+    let serve_grpc = Arc::new(AtomicBool::new(false));
+    let mut proxy = JoinSet::new();
+    proxy.spawn({
+        let serve_grpc = Arc::clone(&serve_grpc);
+        async move {
+            let mut conns = JoinSet::new();
+            while let Ok((mut client, _)) = front.accept().await {
+                let target = if serve_grpc.load(Acquire) {
+                    grpc_addr.clone()
+                } else {
+                    http_addr.clone()
+                };
+                conns.spawn(async move {
+                    if let Ok(mut upstream) = TcpStream::connect(target).await {
+                        let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let (store, objects, writer) = door(true);
+    let host = Host::new(Arc::clone(&objects), None);
+    let jobs = Jobs::swept(
+        &objects,
+        writer,
+        Config::DEFAULT_WORKER_OVERLOAD,
+        StartTiming::default(),
+        &ClientTls::default(),
+        host.owed(),
+        ENDED_RUN_KEPT,
+    )
+    .expect("the two definitions");
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    assert!(host.set_jobs(Arc::clone(&queue) as Arc<dyn WorkerJobs>));
+
+    let bare_job = || {
+        let mut spec = WorkerSpec::new(&bare);
+        spec.labels
+            .insert(DISCOVERY_PROVIDER_LABEL.to_owned(), "file".to_owned());
+        spec.labels
+            .insert(DISCOVERY_ID_LABEL.to_owned(), "pod-1".to_owned());
+        WorkerJob::Add {
+            spec: Box::new(spec),
+            mode: WorkerRegistrationMode::Upsert,
+            asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
+        }
+    };
+
+    queue
+        .submit_and_wait(bare_job(), WAIT)
+        .await
+        .expect("initial bare HTTP registration");
+    let initial = objects
+        .told_row_under(&store, &http_url)
+        .expect("initial HTTP row");
+    assert_eq!(initial.status, WorkerStatus::Ready);
+    assert_eq!(initial.facts.http_version, HttpVersion::Http2);
+    assert_eq!(objects.all_rows(&store).1.len(), 1);
+
+    let pooled_http1 = jobs
+        .clients
+        .get(&HttpPoolConfig::default(), false)
+        .expect("shared pooled http1 client");
+    let health_url = format!("{http_url}/health");
+    assert_eq!(
+        pooled_http1
+            .get(&health_url)
+            .send()
+            .await
+            .expect("initial pooled HTTP/1.1 health")
+            .status()
+            .as_u16(),
+        200
+    );
+
+    serve_grpc.store(true, Release);
+    assert_eq!(
+        pooled_http1
+            .get(&health_url)
+            .send()
+            .await
+            .expect("existing HTTP/1.1 connection stays healthy")
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        objects
+            .told_row_under(&store, &http_url)
+            .map(|row| row.status),
+        Some(WorkerStatus::Ready),
+        "HTTP row remains Ready before refresh"
+    );
+
+    queue
+        .submit_and_wait(
+            WorkerJob::RefreshLabels {
+                url: http_url.clone(),
+                asker: WorkerJobAsker::Health,
+            },
+            WAIT,
+        )
+        .await
+        .expect("Ready-state refresh marks endpoint owed");
+    let key = Endpoint::parse_with_rank(&bare).expect("bare key").0.key();
+    assert!(
+        host.take_refresh(&key, "pod-1"),
+        "reconciler takes refresh mark for standing discovery id"
+    );
+
+    queue
+        .submit_and_wait(bare_job(), WAIT)
+        .await
+        .expect("Ready-state HTTP -> gRPC cutover registration");
+
+    let (_, rows) = objects.all_rows(&store);
+    let urls: Vec<&str> = rows.iter().map(|row| row.facts.key.as_str()).collect();
+    assert_eq!(
+        urls,
+        [grpc_url.as_str()],
+        "HTTP -> gRPC cutover must retire the old HTTP row and leave only the gRPC row"
+    );
+    assert_eq!(rows[0].facts.wire_modes, WireModes::GRPC);
+    assert_eq!(rows[0].status, WorkerStatus::Ready);
+    assert!(
+        objects.read_row_under(&http_url).is_none(),
+        "old HTTP row must be removed from Objects"
+    );
+    assert!(
+        jobs.registry.get_by_url(&http_url).is_none(),
+        "old HTTP worker must be removed from registry"
+    );
+    assert!(
+        jobs.registry.get_by_url(&grpc_url).is_some(),
+        "new gRPC worker must stand in registry"
+    );
+    assert_eq!(jobs.registry.get_all().len(), 1);
+
+    proxy.abort_all();
+    http_task.abort_all();
+    grpc_task.abort_all();
+}

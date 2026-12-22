@@ -89,13 +89,17 @@ impl Owed {
 
     fn retain_in_scope(&self, objects: &Objects<Members>, only: Option<&str>) {
         let wanted: HashSet<EndpointKey> = match only {
-            None => self.0.lock().owed.keys().cloned().collect(),
+            None => {
+                let m = self.0.lock();
+                m.owed.keys().chain(&m.asked).cloned().collect()
+            }
             Some(url) => {
                 let Ok((ep, _)) = Endpoint::parse_with_rank(url) else {
                     return;
                 };
                 let key = ep.key();
-                if !self.0.lock().owed.contains_key(&key) {
+                let m = self.0.lock();
+                if !(m.owed.contains_key(&key) || m.asked.contains(&key)) {
                     return;
                 }
                 HashSet::from([key])
@@ -113,9 +117,14 @@ impl Owed {
         objects.with_discovery_workers(&wanted, HashMap::new(), visit, |live| {
             let mut marks = self.0.lock();
             for key in &wanted {
-                let stale = marks.owed.get(key).is_some_and(|(_, o)| {
-                    !live.get(key).is_some_and(|i| o.is_none() || i.contains(o))
-                });
+                let live_ids = live.get(key);
+                if live_ids.is_none() {
+                    marks.asked.remove(key);
+                }
+                let stale = marks
+                    .owed
+                    .get(key)
+                    .is_some_and(|(_, o)| !live_ids.is_some_and(|i| o.is_none() || i.contains(o)));
                 if stale {
                     marks.owed.remove(key);
                 }

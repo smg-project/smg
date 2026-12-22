@@ -298,3 +298,117 @@ fn retain_standing_waits_for_in_flight_replacement_before_pruning_mark() {
         "retain_standing must wait for the holder's mutation lock during replacement"
     );
 }
+
+#[test]
+fn an_asked_mark_is_pruned_once_its_last_discovery_row_disappears() {
+    const OTHER_URL: &str = "http://worker-other:8000";
+
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    let objects = workers.holder();
+    let maker = Registrant::provider(DISCOVERY, URL).expect("discovery registrant");
+    let other_maker = Registrant::provider(DISCOVERY, OTHER_URL).expect("other registrant");
+    let rank = |rank: u16, id: &str| WorkerFacts {
+        key: format!("{URL}@{rank}"),
+        engine: URL.to_owned(),
+        models: vec!["m".to_owned()],
+        dp_size: 2,
+        dp_rank: rank,
+        labels: BTreeMap::from([(DISCOVERY_ID_LABEL.to_owned(), id.to_owned())]),
+        ..WorkerFacts::default()
+    };
+    let other_facts = WorkerFacts {
+        key: OTHER_URL.to_owned(),
+        engine: OTHER_URL.to_owned(),
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        labels: BTreeMap::from([(DISCOVERY_ID_LABEL.to_owned(), "pod-other".to_owned())]),
+        ..WorkerFacts::default()
+    };
+    let row0 = objects
+        .upsert(&store, rank(0, "pod-a"), maker.clone())
+        .expect("rank 0");
+    let row1 = objects
+        .upsert(&store, rank(1, "pod-a"), maker.clone())
+        .expect("rank 1");
+    let _other = objects
+        .upsert(&store, other_facts, other_maker)
+        .expect("other row");
+
+    let host = Host::new(Arc::clone(&objects), None);
+    let jobs = Arc::new(RecordedJobs::default());
+    assert!(host.set_jobs(jobs));
+    let key = Endpoint::parse_with_rank(URL).expect("valid url").0.key();
+    let other_key = Endpoint::parse_with_rank(OTHER_URL)
+        .expect("valid other url")
+        .0
+        .key();
+
+    assert!(host.owed().owe(URL, Some("pod-a")));
+    assert!(host.take_refresh(&key, "pod-a"));
+    assert!(host.owed().owe(OTHER_URL, Some("pod-other")));
+    assert!(host.take_refresh(&other_key, "pod-other"));
+    assert!(
+        host.owed().0.lock().owed.is_empty(),
+        "both refresh marks moved from owed to asked"
+    );
+    assert!(host.owed().0.lock().asked.contains(&key));
+    assert!(host.owed().0.lock().asked.contains(&other_key));
+
+    let rev_of = |id| {
+        objects
+            .standing(&objects.object(id).expect("object"))
+            .expect("standing")
+            .revision
+    };
+
+    let rev0 = rev_of(row0.id());
+    assert!(objects.remove(&store, row0.id(), rev0).is_some());
+    host.owed().retain_standing_for(&objects, URL);
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().asked.contains(&key),
+        "asked mark must stay while another rank still stands"
+    );
+
+    let rev1 = rev_of(row1.id());
+    assert!(objects.drain_row(&store, row1.id(), rev1));
+    host.owed().retain_standing_for(&objects, URL);
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().asked.contains(&key),
+        "asked mark must stay while sole remaining rank is draining"
+    );
+
+    let rev1 = rev_of(row1.id());
+    assert!(objects.remove(&store, row1.id(), rev1).is_some());
+    host.owed().retain_standing_for(&objects, URL);
+    assert!(
+        !host.owed().0.lock().asked.contains(&key),
+        "retain_standing_for must prune asked mark once the last discovery row disappears"
+    );
+    assert!(
+        !host.owed().answer(URL),
+        "pruned asked mark must not set behind_a_return for a later Add"
+    );
+    assert!(
+        host.owed().0.lock().asked.contains(&other_key),
+        "unrelated standing endpoint's asked mark must stay"
+    );
+
+    let row_again = objects
+        .upsert(&store, rank(0, "pod-a"), maker)
+        .expect("re-inserted row");
+    assert!(host.owed().owe(URL, Some("pod-a")));
+    assert!(host.take_refresh(&key, "pod-a"));
+    assert!(host.owed().0.lock().asked.contains(&key));
+    let rev_again = rev_of(row_again.id());
+    assert!(objects.remove(&store, row_again.id(), rev_again).is_some());
+    let _ = host.workers();
+    assert!(
+        !host.owed().0.lock().asked.contains(&key),
+        "retain_standing (host.workers) must prune asked mark once the last discovery row disappears"
+    );
+    assert!(!host.owed().answer(URL));
+    assert!(host.owed().0.lock().asked.contains(&other_key));
+}
