@@ -88,7 +88,16 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("38_valid_spaced_slice", "{%- set v = messages [ 1 : ] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
         ("39_valid_conditional_alias", "{%- set v = messages -%}{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v[-1]['content'] }}|{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
         ("40_unindexed_slice_overwritten_before_loop", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("41_valid_sibling_arms_both_slices", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages[0:2] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
+        ("41_same_name_sibling_arms_both_slices_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages[0:2] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("42_indexed_slice_then_reassigned_to_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages -%}|{{ v | length }}", true),
+        ("43_read_in_true_arm_reassign_in_false_arm", "{%- set v = messages[1:] -%}{%- if true -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- else -%}{%- set v = messages -%}{%- endif -%}", true),
+        ("44_reassign_in_true_arm_read_in_false_arm", "{%- set v = messages[1:] -%}{%- if false -%}{%- set v = messages -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", true),
+        ("45_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if false -%}{%- set v = messages[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", false),
+        ("46_slice_created_and_killed_in_true_arm_before_loop", "{%- set v = messages -%}{%- if true -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("47_slice_created_and_killed_in_false_arm_before_loop", "{%- set v = messages -%}{%- if false -%}{%- else -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("48_reassign_in_both_arms_before_loop", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("49_for_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- for _ in [0] -%}{%- set v = messages -%}{%- endfor -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("50_macro_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
     ];
 
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
@@ -108,7 +117,18 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
             untouched_ok += 1;
         }
     }
-    assert_eq!((rewritten_ok, untouched_ok), (5, 36));
+    assert_eq!((rewritten_ok, untouched_ok), (7, 43));
+
+    // Confirm engine scoping on cases 49 & 50: inner `set` inside `for`/`macro` does not rebind
+    // outer `v`, so rendered output keeps only `messages[1:]` (omitting `system`).
+    assert_eq!(
+        render_with(cases[48].1, &msgs, true).unwrap(),
+        "usertoolassistantuser"
+    );
+    assert_eq!(
+        render_with(cases[49].1, &msgs, true).unwrap(),
+        "usertoolassistantuser"
+    );
 }
 
 #[test]
