@@ -87,12 +87,13 @@ async fn stream_events_by(
 ) -> (Result<(), utils::StreamFailure>, Vec<Value>) {
     let (stream, server) = scripted_stream(responses, "0").await;
     let (tx, rx) = sse_channel();
+    let ignore_eos = spec.ignore_eos;
     let result = processor
         .process_streaming_chunks(
             stream,
             dispatch(),
             tokenizer,
-            (None, None, false, false, false),
+            (None, None, false, false, ignore_eos),
             spec,
             &tx,
             None,
@@ -3275,6 +3276,8 @@ async fn symphony_streams_post_eot_text_under_ignore_eos_on_framing_tables() {
     spec.ignore_eos = true;
     spec.symphony.past_the_end = true;
 
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(CharacterTokenizer::with_eos(vec![u32::from('|')]));
     let responses = vec![
         chunk(0, " to=self<|message|>Plan.<|eom|>"),
         chunk(0, "<|start|>assistant to=user<|message|>Sunny.<|eot|>"),
@@ -3282,26 +3285,19 @@ async fn symphony_streams_post_eot_text_under_ignore_eos_on_framing_tables() {
         chunk(0, " tokens after eot"),
         complete(0, "length"),
     ];
-    let (result, events) = stream_events(responses, spec).await;
+    let (result, events) = stream_events_through(tokenizer, responses, spec).await;
     assert!(result.is_ok(), "{result:?}");
 
     assert_eq!(chat_text(&events, 0, "reasoning_content"), "Plan.");
-    let content = chat_text(&events, 0, "content");
-    assert!(content.contains("Sunny."), "{content:?}");
-    assert!(
-        content.contains("<|start|>user<|message|>More tokens after eot"),
-        "{content:?}"
+    assert_eq!(
+        chat_text(&events, 0, "content"),
+        "Sunny.<|start|>user<|message|>More tokens after eot"
     );
     let content_chunks: Vec<&str> = events
         .iter()
         .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
         .collect();
-    assert!(
-        content_chunks
-            .iter()
-            .any(|piece| piece.contains("tokens after eot")),
-        "{content_chunks:?}"
-    );
+    assert!(content_chunks.len() >= 3, "{content_chunks:?}");
     let finish = events
         .iter()
         .find_map(|event| event["choices"][0]["finish_reason"].as_str())

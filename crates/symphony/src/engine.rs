@@ -64,6 +64,7 @@ pub struct Engine {
     scratch: Events<'static>,
     json_answer: bool,
     past_the_end: bool,
+    passed_the_stop: bool,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
     /// ([`Format::handed_calls`]), made at its first text under `json_answer` alone.
@@ -401,6 +402,7 @@ impl Engine {
             scratch: Events::new(),
             json_answer: false,
             past_the_end: false,
+            passed_the_stop: false,
             quoted: Quoted::default(),
             handed: None,
         };
@@ -763,7 +765,7 @@ impl Engine {
         }
         if self.format.is_framing(self.state) {
             self.end_stay(out);
-            if self.past_the_end {
+            if self.passed_the_stop {
                 out.push_content(self.tokens.text(text));
             } else {
                 out.push(Event::Dropped {
@@ -1183,6 +1185,9 @@ impl Engine {
                 why: DropReason::Wrapper,
             });
             return;
+        }
+        if self.past_the_end && self.format.is_stop_token(self.format.terminal_text(index)) {
+            self.passed_the_stop = true;
         }
         let Some(next) = self
             .format

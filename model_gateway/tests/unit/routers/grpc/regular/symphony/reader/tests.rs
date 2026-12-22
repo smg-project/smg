@@ -1015,21 +1015,15 @@ fn a_request_that_ignores_the_end_assigns_a_reader_that_knows_it() {
 fn a_framing_table_streams_post_eot_text_when_past_the_end() {
     let prompt = "<|start|>assistant";
     let pieces = [
-        " to=user<|message|>Sunny.<|eot|>",
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Sunny.<|eot|>",
         "<|start|>user<|message|>Continued under ignore_eos",
     ];
     let run = |past_the_end: bool| -> String {
         let assignment = Assignment {
             format: Table::MuseSpark.shared(),
             prompt: prompt.to_string(),
-            forbids_calls: Forbids::Nothing,
             past_the_end,
-            forcing: None,
-            opener: None,
-            forced_ids: None,
-            json_answer: false,
-            span: Span::none(),
-            marked: None,
+            ..Assignment::plain()
         };
         let mut all: Vec<Event<'static>> = Vec::new();
         let mut events = Events::new();
@@ -1057,11 +1051,9 @@ fn a_framing_table_streams_post_eot_text_when_past_the_end() {
     };
 
     assert_eq!(run(false), "Sunny.");
-    let kept = run(true);
-    assert!(kept.contains("Sunny."), "{kept:?}");
-    assert!(
-        kept.contains("<|start|>user<|message|>Continued under ignore_eos"),
-        "{kept:?}"
+    assert_eq!(
+        run(true),
+        "Sunny.<|start|>user<|message|>Continued under ignore_eos"
     );
 }
 

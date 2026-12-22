@@ -789,10 +789,23 @@ mod tests {
     }
 
     #[test]
-    fn past_the_end_emits_framing_text_after_eom_and_eot() {
-        let pieces = [
+    fn past_the_end_emits_framing_text_only_after_eot() {
+        let turn = [
             " to=self<|message|>Plan.<|eom|>",
             "<|start|>assistant to=user<|message|>Sunny.<|eot|>",
+        ];
+        let clean = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &turn,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&clean), "Plan.");
+        assert_eq!(content(&clean), "Sunny.");
+
+        let pieces = [
+            turn[0],
+            turn[1],
             "<|start|>user<|message|>Follow-up",
             "<|eot|> trailing",
         ];
@@ -812,15 +825,9 @@ mod tests {
             EngineFinish::Length,
         );
         assert_eq!(reasoning(&kept), "Plan.");
-        let kept_content = content(&kept);
-        assert!(kept_content.contains("Sunny."), "{kept_content:?}");
-        assert!(
-            kept_content.contains("<|start|>user<|message|>Follow-up"),
-            "{kept_content:?}"
-        );
-        assert!(
-            kept_content.contains("<|eot|> trailing"),
-            "{kept_content:?}"
+        assert_eq!(
+            content(&kept),
+            "Sunny.<|start|>user<|message|>Follow-up<|eot|> trailing"
         );
     }
 }
