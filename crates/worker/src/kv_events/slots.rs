@@ -2,16 +2,26 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
 };
 
+use arc_swap::ArcSwap;
 use tokio::sync::watch;
 
-use super::subscription::SubscriptionKind;
+use super::{roster::EngineRoster, subscription::SubscriptionKind};
 use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
 
 pub(super) type DeliveryGate = Arc<parking_lot::RwLock<bool>>;
+
+pub(super) struct DrainedActive {
+    pub abort: tokio::task::AbortHandle,
+    pub kind: SubscriptionKind,
+    pub roster: Weak<ArcSwap<EngineRoster>>,
+    pub connected: Arc<AtomicBool>,
+    pub drained_members: Arc<OnceLock<Vec<Arc<dyn Worker>>>>,
+    pub done: watch::Receiver<()>,
+}
 
 pub(super) struct Member {
     pub worker: Weak<dyn Worker>,
@@ -103,11 +113,13 @@ pub(super) struct Slots<T> {
     keys: HashMap<String, String>,
     pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
     pub(super) retire_cancels: HashMap<String, (Arc<AtomicBool>, Option<String>)>,
-    /// Mutated only by `Slots::join`, `Slots::leave`, and `Slots::drain` under the collector's
-    /// slot lock and compared by `retire_if_unjoined` under that lock; the inner mutex lets
+    /// Mutated only by `Slots::join`, `Slots::leave`, `Slots::drain`, and `Slots::finish_draining`
+    /// under the collector's slot lock, and compared under that lock; the inner mutex lets
     /// `arm_retire` snapshot a handle's generation before awaiting the slot lock.
     pub(super) join_gens: Arc<parking_lot::Mutex<JoinGens>>,
-    draining_by_task: HashMap<u64, Vec<DrainingMember>>,
+    draining_by_task: HashMap<u64, (Vec<DrainingMember>, DrainedActive)>,
+    /// Active drained-task count by worker handle address; `Weak` entries in `draining_by_task` pin
+    /// each address.
     draining_workers: HashMap<usize, usize>,
     waiting_count: usize,
 }
@@ -180,27 +192,35 @@ impl<T> Slots<T> {
         out
     }
 
-    pub(super) fn mark_draining(&mut self, id: u64, members: &[Arc<dyn Worker>]) {
-        if members.is_empty() {
-            return;
-        }
+    pub(super) fn mark_draining(
+        &mut self,
+        id: u64,
+        members: &[Arc<dyn Worker>],
+        active: DrainedActive,
+    ) {
         let mut tracked = Vec::with_capacity(members.len());
         for worker in members {
             let addr = Arc::as_ptr(worker).addr();
             *self.draining_workers.entry(addr).or_insert(0) += 1;
             tracked.push((addr, Arc::downgrade(worker)));
         }
-        if let Some(prev) = self.draining_by_task.insert(id, tracked) {
+        if let Some((prev, _)) = self.draining_by_task.insert(id, (tracked, active)) {
             for (addr, _) in prev {
                 self.decrement_draining(addr);
             }
         }
     }
 
-    pub(super) fn finish_draining(&mut self, id: u64, bump_gens: bool) {
-        let Some(tracked) = self.draining_by_task.remove(&id) else {
-            return;
-        };
+    pub(super) fn draining_ids(&self) -> Vec<u64> {
+        self.draining_by_task.keys().copied().collect()
+    }
+
+    pub(super) fn draining_active(&self, id: u64) -> Option<&DrainedActive> {
+        self.draining_by_task.get(&id).map(|(_, active)| active)
+    }
+
+    pub(super) fn finish_draining(&mut self, id: u64, bump_gens: bool) -> Option<DrainedActive> {
+        let (tracked, active) = self.draining_by_task.remove(&id)?;
         for &(addr, _) in &tracked {
             self.decrement_draining(addr);
         }
@@ -212,6 +232,7 @@ impl<T> Slots<T> {
                 }
             }
         }
+        Some(active)
     }
 
     fn decrement_draining(&mut self, addr: usize) {

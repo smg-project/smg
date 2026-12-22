@@ -23,7 +23,7 @@ use tracing::{debug, error, info};
 use super::{
     port::KvEventSink,
     roster::EngineRoster,
-    slots::{JoinGens, Member, Slots},
+    slots::{DrainedActive, JoinGens, Member, Slots},
     subscription::{Backoff, KvEventFeed, PushedLoadSink, Rounds, SubscriptionKind},
 };
 use crate::{
@@ -342,7 +342,9 @@ enum Settled {
     Leaving(watch::Receiver<()>),
 }
 
-fn retire_push_state(load_sink: &OnceLock<Weak<dyn PushedLoadSink>>, worker: &Arc<dyn Worker>) {
+type LoadSinkSlot = OnceLock<Weak<dyn PushedLoadSink>>;
+
+fn retire_push_state(load_sink: &LoadSinkSlot, worker: &Arc<dyn Worker>) {
     if let Some(state) = worker.runtime_state() {
         state.retire_load_records();
     }
@@ -366,7 +368,7 @@ fn retire_if_unjoined(
     workers: &[Arc<dyn Worker>],
     expected_gen: Option<u64>,
     expected_load_seq: Option<u64>,
-    detached_sink: Option<&OnceLock<Weak<dyn PushedLoadSink>>>,
+    detached: Option<(&LoadSinkSlot, u64, u64)>,
 ) {
     for worker in workers {
         let held = registry.get().is_none_or(|reg| {
@@ -377,17 +379,20 @@ fn retire_if_unjoined(
         let joined = handles
             .key_of(worker.url())
             .is_some_and(|key| handles.holds(key, worker));
-        let delivery_ok = expected_load_seq
-            .is_none_or(|seq| worker.runtime_state().map_or(0, |s| s.load_record_seq()) == seq);
+        let cur_gen = handles.join_gen(worker);
+        let cur_seq = worker.runtime_state().map_or(0, |s| s.load_record_seq());
+        let delivery_ok = expected_load_seq.is_none_or(|seq| cur_seq == seq);
         if held
             && !joined
             && !handles.is_draining(worker)
-            && expected_gen.is_none_or(|g| handles.join_gen(worker) == g)
+            && expected_gen.is_none_or(|g| cur_gen == g)
             && delivery_ok
         {
             liveness::retire_engine_stall(worker, "load stream not started");
-            if let Some(load_sink) = detached_sink {
-                retire_push_state(load_sink, worker);
+            if let Some((load_sink, det_gen, det_seq)) = detached {
+                if cur_gen == det_gen && cur_seq == det_seq {
+                    retire_push_state(load_sink, worker);
+                }
             }
         }
     }
@@ -399,7 +404,7 @@ struct RetireOnDrop<'a, H: KvEventHost> {
     worker: Option<&'a Arc<dyn Worker>>,
     join_gen: Option<u64>,
     load_seq: Option<u64>,
-    detached: bool,
+    detached: Option<(u64, u64)>,
 }
 
 impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
@@ -458,7 +463,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             worker,
             join_gen: worker.map(|w| self.join_gens.lock().get(w)),
             load_seq: None,
-            detached: false,
+            detached: None,
         }
     }
 
@@ -468,7 +473,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         workers: &[Arc<dyn Worker>],
         join_gen: Option<u64>,
         load_seq: Option<u64>,
-        detached: bool,
+        detached: Option<(u64, u64)>,
     ) {
         if workers.is_empty() {
             return;
@@ -480,7 +485,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 workers,
                 join_gen,
                 load_seq,
-                detached.then_some(&self.load_sink),
+                detached.map(|(g, s)| (self.load_sink.as_ref(), g, s)),
             );
         } else if let Some(handle) = Handle::try_current()
             .ok()
@@ -491,7 +496,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Arc::clone(&self.worker_registry),
                 workers.to_vec(),
             );
-            let load_sink = detached.then(|| Arc::clone(&self.load_sink));
+            let detached = detached.map(|(g, s)| (Arc::clone(&self.load_sink), g, s));
             #[cfg(test)]
             let done = Arc::clone(&self.deferred_retires);
             handle.spawn(async move {
@@ -502,7 +507,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     &workers,
                     join_gen,
                     load_seq,
-                    load_sink.as_deref(),
+                    detached
+                        .as_ref()
+                        .map(|(sink, g, s)| (sink.as_ref(), *g, *s)),
                 );
                 drop(handles);
                 #[cfg(test)]
@@ -670,7 +677,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     std::slice::from_ref(worker),
                     retire_on_drop.join_gen,
                     retire_on_drop.load_seq,
-                    retire_on_drop.detached.then_some(&self.load_sink),
+                    retire_on_drop
+                        .detached
+                        .map(|(g, s)| (self.load_sink.as_ref(), g, s)),
                 );
                 return;
             }
@@ -716,17 +725,18 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if let Some(old) = filed.as_ref().filter(|_| !again && !swap) {
                 retired = None;
                 let left = handles.leave(old, &url).map(|m| (url.as_str(), m));
-                retire_on_drop.join_gen = Some(handles.join_gen(worker));
+                let left_gen = handles.join_gen(worker);
+                retire_on_drop.join_gen = Some(left_gen);
                 let left = Self::settle(&mut handles, &self.start(), old, left);
+                let left_seq = worker.runtime_state().map_or(0, |s| s.load_record_seq());
                 if desired_kind.is_none() {
-                    retire_on_drop.detached = false;
-                    retire_on_drop.load_seq =
-                        Some(worker.runtime_state().map_or(0, |s| s.load_record_seq()));
+                    retire_on_drop.detached = None;
+                    retire_on_drop.load_seq = Some(left_seq);
                     let s = self.start();
                     Self::retire_or_defer(&mut handles, &s, worker, Some(old), &mut retired);
                 } else {
-                    retire_on_drop.detached = true;
-                    retire_on_drop.load_seq = None;
+                    retire_on_drop.detached = Some((left_gen, left_seq));
+                    retire_on_drop.load_seq = Some(left_seq);
                 }
                 drop(handles);
                 if desired_kind.is_some() || matches!(left, Settled::Stop(_)) {
@@ -749,7 +759,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if let Some(mut done) =
                     Self::retire_or_defer(&mut handles, &self.start(), worker, None, &mut retired)
                 {
-                    retire_on_drop.detached = false;
+                    retire_on_drop.detached = None;
                     retire_on_drop.load_seq =
                         Some(worker.runtime_state().map_or(0, |s| s.load_record_seq()));
                     drop(handles);
@@ -762,6 +772,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let key = filed.unwrap_or_else(|| slot_key.to_string());
             if again {
                 retire_on_drop.join_gen = Some(handles.join_gen(worker));
+                retire_on_drop.load_seq = None;
+                retire_on_drop.detached = None;
             }
             let (roster, join_result) = match handles.get_mut(&key) {
                 Some(Slot::Active(_)) if again => {
@@ -1943,7 +1955,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// Retire inherited engine-reported stalls for registered workers that have not joined a
     /// stream slot, deferring under the slot lock if it is contended.
     pub fn retire_unstarted_stalls(&self, workers: &[Arc<dyn Worker>]) {
-        self.retire_if_unjoined_or_defer(self.runtime.get(), workers, None, None, false);
+        self.retire_if_unjoined_or_defer(self.runtime.get(), workers, None, None, None);
     }
 
     /// Retire inherited engine-reported stalls for registered unjoined workers under the slot lock.
@@ -2077,8 +2089,20 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let mut drained = Vec::new();
         for (key, mut slot, members, was_live) in handles.drain(Slot::is_live_active) {
             if let Slot::Active(sub) = &slot {
-                if track_draining && was_live {
-                    handles.mark_draining(sub.id, &members);
+                if track_draining && !sub.ended {
+                    let tracked = if was_live { members.as_slice() } else { &[] };
+                    handles.mark_draining(
+                        sub.id,
+                        tracked,
+                        DrainedActive {
+                            abort: sub.handle.abort_handle(),
+                            kind: sub.kind,
+                            roster: sub.roster.clone(),
+                            connected: Arc::clone(&sub.connected),
+                            drained_members: Arc::clone(&sub.drained_members),
+                            done: sub.done.clone(),
+                        },
+                    );
                 }
                 let _ = sub.drained_members.set(members);
             } else if let Slot::Removing(res) = &mut slot {
@@ -2093,25 +2117,73 @@ impl<H: KvEventHost> KvEventCollector<H> {
         drained
     }
 
+    fn abort_and_clear_roster(
+        abort: &tokio::task::AbortHandle,
+        kind: SubscriptionKind,
+        roster: &Weak<ArcSwap<EngineRoster>>,
+    ) {
+        abort.abort(); // Can't await in Drop, abort as fallback
+        if let Some(roster) = roster.upgrade() {
+            let next = if kind == SubscriptionKind::Events {
+                roster.load().purge_retained(None)
+            } else {
+                EngineRoster::default()
+            };
+            roster.store(Arc::new(next));
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    fn finish_dead_draining(
+        handles: &mut Slots<Slot>,
+        registry: &OnceLock<Weak<dyn WorkerLookup>>,
+        id: u64,
+    ) {
+        let Some(connected) = handles
+            .draining_active(id)
+            .map(|active| active.connected.load(Ordering::SeqCst))
+        else {
+            return;
+        };
+        if let Some(active) = handles.finish_draining(id, connected) {
+            if !connected {
+                if let Some(members) = active.drained_members.get() {
+                    retire_if_unjoined(handles, registry, members, None, None, None);
+                }
+            }
+        }
+    }
+
     fn drop_slots(
         handles: &mut Slots<Slot>,
         registry: &OnceLock<Weak<dyn WorkerLookup>>,
         load_sink: &OnceLock<Weak<dyn PushedLoadSink>>,
     ) {
+        let mut unconnected_drained = Vec::new();
+        for id in handles.draining_ids() {
+            let connected = {
+                let Some(active) = handles.draining_active(id) else {
+                    continue;
+                };
+                Self::abort_and_clear_roster(&active.abort, active.kind, &active.roster);
+                active.connected.load(Ordering::SeqCst)
+            };
+            if let Some(active) = handles.finish_draining(id, connected) {
+                if !connected {
+                    unconnected_drained.push(active.drained_members);
+                }
+            }
+        }
+        for drained in unconnected_drained {
+            if let Some(members) = drained.get() {
+                retire_if_unjoined(handles, registry, members, None, None, None);
+            }
+        }
         for (_, slot, _) in Self::drain_slots_with(handles, false) {
             match slot {
                 Slot::Active(sub) => {
                     let _ = sub.shutdown_tx.send(());
-                    sub.handle.abort(); // Can't await in Drop, abort as fallback
-                    if let Some(roster) = sub.roster.upgrade() {
-                        let next = if sub.kind == SubscriptionKind::Events {
-                            roster.load().purge_retained(None)
-                        } else {
-                            EngineRoster::default()
-                        };
-                        roster.store(Arc::new(next));
-                    }
-                    fence(Ordering::SeqCst);
+                    Self::abort_and_clear_roster(&sub.handle.abort_handle(), sub.kind, &sub.roster);
                     if !sub.connected.load(Ordering::SeqCst) {
                         if let Some(members) = sub.drained_members.get() {
                             retire_if_unjoined(handles, registry, members, None, None, None);
@@ -2147,6 +2219,19 @@ impl<H: KvEventHost> KvEventCollector<H> {
             self.stopped.store(true, Ordering::SeqCst);
             let mut active = Vec::new();
             let mut leaving: Vec<_> = handles.leaving.drain().map(|(_, (_, done))| done).collect();
+            let mut dead_draining = Vec::new();
+            for id in handles.draining_ids() {
+                if let Some(draining) = handles.draining_active(id) {
+                    if draining.done.has_changed().is_ok() {
+                        leaving.push(draining.done.clone());
+                    } else {
+                        dead_draining.push(id);
+                    }
+                }
+            }
+            for id in dead_draining {
+                Self::finish_dead_draining(&mut handles, &self.worker_registry, id);
+            }
             let mut dead_removing = Vec::new();
             for (key, slot, was_live) in Self::drain_slots_with(&mut handles, true) {
                 match slot {
@@ -2215,8 +2300,24 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
             }
         }
+        let waited_leaving = !leaving.is_empty();
         for mut done in leaving {
             let _ = done.changed().await;
+        }
+        if waited_leaving {
+            let mut handles = self.worker_handles.lock().await;
+            let dead: Vec<u64> = handles
+                .draining_ids()
+                .into_iter()
+                .filter(|&id| {
+                    handles
+                        .draining_active(id)
+                        .is_some_and(|a| a.done.has_changed().is_err())
+                })
+                .collect();
+            for id in dead {
+                Self::finish_dead_draining(&mut handles, &self.worker_registry, id);
+            }
         }
     }
 
@@ -8834,9 +8935,30 @@ mod tests {
         }
         let held_slots = Arc::clone(&collector2.worker_handles);
         let guard = held_slots.lock().await;
+        let mut aborted_done = match guard.get(contended.url()) {
+            Some(Slot::Active(sub)) => {
+                sub.handle.abort();
+                sub.done.clone()
+            }
+            _ => panic!("expected active slot for contended drop test"),
+        };
+        // Wait for the aborted task to exit under the held lock so `lift_turn` cannot run
+        // and only deferred `drop_slots` cleanup can retire the stall.
+        let _ = tokio::time::timeout(Duration::from_secs(5), aborted_done.changed())
+            .await
+            .expect("aborted task finished");
+        assert!(
+            contended_rt.engine_stalled(),
+            "aborted task must not retire stall before deferred drop cleanup runs"
+        );
         drop(collector2);
+        assert!(
+            contended_rt.engine_stalled(),
+            "deferred drop cleanup must wait for the held slot lock"
+        );
         drop(guard);
-        for _ in 0..10 {
+        drop(held_slots);
+        for _ in 0..64 {
             if !contended_rt.engine_stalled() {
                 break;
             }
@@ -8918,6 +9040,596 @@ mod tests {
         assert!(
             succ_rt.engine_stalled() && successor.stall_reason() == Some(StallReason::Wedged),
             "dropping collector must not retire stall of a superseded worker's successor"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_kind_switch_after_retry_join_preserves_newer_pushed_report() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, load::monitor::WorkerMonitor, test_support::LoadReaders,
+            worker::WorkerStatus,
+        };
+
+        let healthy_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            ..Default::default()
+        };
+        let retry_load = EngineLoad {
+            running_requests: 7,
+            load_only: true,
+            ..Default::default()
+        };
+
+        // 1. Stale Events -> Loads switch resumes after a retry joined Loads and pushed, sees
+        //    `again` while rank 0's upgrade holds `Removing`, then cancels after `stop()`.
+        let (sink, host) = NotifyHost::pair();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let base_url = "grpc://127.0.0.1:94";
+        let make_rank = |rank: usize| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(base_url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .dp_config(rank, 2)
+                    .build(),
+            )
+        };
+        let (rank0, rank1) = (make_rank(0), make_rank(1));
+        for worker in [&rank0, &rank1] {
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(worker)).expect("register");
+        }
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let opened = host.opened.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Events))
+            .await;
+        opened.await;
+
+        monitor.apply_pushed_load(&rank1, 1, &healthy_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt1 = rank1.runtime_state().expect("rank 1 runtime");
+        assert!(rt1.pushes_load_records());
+
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *sink.release.lock() = Some(release_rx);
+        let mut stale_switch =
+            Box::pin(collector.reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads)));
+        tokio::select! {
+            biased;
+            () = sink.entered.notified() => {}
+            () = &mut stale_switch => {
+                panic!("rank 1 Events -> Loads must block on Events shutdown");
+            }
+        }
+        let shared = KvEventCollector::<NotifyHost>::slot_key(&rank0).to_string();
+        let mut old_done = match collector.worker_handles.lock().await.get(&shared) {
+            Some(Slot::Removing(res)) => res.done.clone(),
+            _ => panic!("expected Removing reservation for shared Events shutdown"),
+        };
+        let _ = release_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), old_done.changed())
+            .await
+            .expect("Events shutdown completed");
+
+        // Retry joins Loads while the original switch remains parked.
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads))
+            .await;
+
+        let old_sub = match collector.worker_handles.lock().await.remove(&shared) {
+            Some(Slot::Active(sub)) => sub,
+            _ => panic!("expected active shared Loads slot"),
+        };
+        let _ = old_sub.shutdown_tx.send(());
+        let _ = old_sub.handle.await;
+
+        let (loads_shutdown_tx, loads_shutdown_rx) = oneshot::channel();
+        let (loads_done_tx, loads_done_rx) = watch::channel(());
+        let (loads_entered_tx, loads_entered_rx) = oneshot::channel();
+        let (loads_release_tx, loads_release_rx) = oneshot::channel::<()>();
+        let loads_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let loads_roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers([
+            &rank0, &rank1,
+        ])));
+        let loads_roster_weak = Arc::downgrade(&loads_roster);
+        let loads_key_task = shared.clone();
+        let collector_task = Arc::clone(&collector);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test subscription task awaited before test exit"
+        )]
+        let loads_handle = tokio::spawn(async move {
+            let _roster = loads_roster;
+            let _ = loads_shutdown_rx.await;
+            let _ = loads_entered_tx.send(());
+            let _ = loads_release_rx.await;
+            drop(_roster);
+            let start = collector_task.start();
+            KvEventCollector::<NotifyHost>::lift_turn(
+                &start,
+                &loads_key_task,
+                loads_id,
+                false,
+                None,
+                None,
+            )
+            .await;
+            drop(loads_done_tx);
+        });
+        collector.worker_handles.lock().await.insert(
+            shared.clone(),
+            Slot::Active(WorkerSubscription {
+                id: loads_id,
+                handle: loads_handle,
+                model_id: "m".to_string(),
+                kind: SubscriptionKind::Loads,
+                worker_url: rank0.url().to_string(),
+                roster: loads_roster_weak,
+                runtime: rank0.runtime_state().as_ref().map(Arc::downgrade),
+                shutdown_tx: loads_shutdown_tx,
+                done: loads_done_rx,
+                join_error: metrics::Counter::noop(),
+                unavailable: metrics::Gauge::noop(),
+                started: Arc::new(AtomicBool::new(true)),
+                connected: Arc::new(AtomicBool::new(true)),
+                drained_members: Arc::default(),
+                ended: false,
+                streamless: false,
+            }),
+        );
+
+        monitor.apply_pushed_load(&rank1, 1, &retry_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        assert!(rt1.pushes_load_records());
+        assert!(monitor.load_snapshot().get(rank1.url()).is_some());
+        assert!(monitor.has_receipt(rank1.url(), 1));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut rank0_upgrade =
+            Box::pin(collector.reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events)));
+        assert!(
+            rank0_upgrade.as_mut().poll(&mut cx).is_pending(),
+            "rank 0 upgrade must put shared Loads into Removing"
+        );
+        tokio::time::timeout(Duration::from_secs(5), loads_entered_rx)
+            .await
+            .expect("stand-in Loads task received shutdown")
+            .expect("entered channel open");
+
+        assert!(
+            stale_switch.as_mut().poll(&mut cx).is_pending(),
+            "resumed stale switch must see `again` and park on Removing"
+        );
+        let mut stop = Box::pin(collector.stop());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop() must drain keys and wait on Removing"
+        );
+
+        drop(stale_switch);
+        assert!(
+            rt1.pushes_load_records(),
+            "stale cancelled kind switch must not clear newer subscription's pushed_loads"
+        );
+        assert!(
+            monitor.load_snapshot().get(rank1.url()).is_some(),
+            "stale cancelled kind switch must not withdraw newer subscription's pushed report"
+        );
+        assert!(
+            monitor.has_receipt(rank1.url(), 1),
+            "stale cancelled kind switch must not clear newer subscription's push receipts"
+        );
+
+        let _ = loads_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("stop completed");
+        tokio::time::timeout(Duration::from_secs(5), rank0_upgrade)
+            .await
+            .expect("rank 0 upgrade completed");
+
+        // 2. Newer delivery at the same generation also blocks detached push withdrawal.
+        let (sink2, host2) = NotifyHost::pair();
+        let registry2 = Arc::new(WorkerRegistry::new());
+        let monitor2 = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry2),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector2 = KvEventCollector::new(Arc::clone(&host2));
+        collector2.set_worker_registry(&registry2);
+        collector2.set_load_sink(&monitor2);
+
+        let w2 = unconnected_grpc_worker_at("grpc://127.0.0.1:95");
+        w2.set_status(WorkerStatus::Ready);
+        registry2.register(Arc::clone(&w2)).expect("register");
+        let opened = host2.opened.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        collector2
+            .reconcile_worker(&w2, |_| Some(SubscriptionKind::Events))
+            .await;
+        opened.await;
+        monitor2.apply_pushed_load(&w2, 0, &healthy_load, Instant::now());
+        monitor2.flush_pushed_for_test();
+        let rt2 = w2.runtime_state().expect("worker 2 runtime");
+
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *sink2.release.lock() = Some(release_rx);
+        let mut switch2 =
+            Box::pin(collector2.reconcile_worker(&w2, |_| Some(SubscriptionKind::Loads)));
+        tokio::select! {
+            biased;
+            () = sink2.entered.notified() => {}
+            () = &mut switch2 => {
+                panic!("Events -> Loads must block on Events shutdown");
+            }
+        }
+        let mut done2 = match collector2.worker_handles.lock().await.get(w2.url()) {
+            Some(Slot::Removing(res)) => res.done.clone(),
+            _ => panic!("expected Removing reservation"),
+        };
+        // A newer load delivery advances load_record_seq while join_gen stays unchanged.
+        monitor2.apply_pushed_load(&w2, 0, &retry_load, Instant::now());
+        monitor2.flush_pushed_for_test();
+        drop(switch2);
+        let _ = release_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), done2.changed())
+            .await
+            .expect("Events shutdown completed");
+        assert!(
+            rt2.pushes_load_records(),
+            "cancelled kind switch must not clear pushed_loads after a newer delivery"
+        );
+        assert!(
+            monitor2.load_snapshot().get(w2.url()).is_some(),
+            "cancelled kind switch must not withdraw report after a newer delivery"
+        );
+        assert!(
+            monitor2.has_receipt(w2.url(), 0),
+            "cancelled kind switch must not clear receipts after a newer delivery"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_stop_then_dropping_collector_retires_unconnected_and_preserves_connected_stalls(
+    ) {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use async_trait::async_trait;
+
+        use crate::{
+            common_proto::EngineLoad,
+            connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+            health::liveness,
+            load::monitor::WorkerMonitor,
+            runtime::StallReason,
+            test_support::LoadReaders,
+            worker::WorkerStatus,
+        };
+
+        #[derive(Debug, Default)]
+        struct BlockingConnectEngine {
+            entered: tokio::sync::Notify,
+        }
+
+        #[async_trait]
+        impl EngineConnector for BlockingConnectEngine {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                self.entered.notify_waiters();
+                std::future::pending().await
+            }
+
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                self.entered.notify_waiters();
+                std::future::pending().await
+            }
+
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+
+        let make_blocking_worker =
+            |url: &str, engine: Arc<BlockingConnectEngine>| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::TokenSpeed)
+                        .engine_connector(engine)
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        })
+                        .build(),
+                )
+            };
+
+        // 1. Loads blocked in engine_connection(): cancel stop() after drain, call
+        //    retire_unstarted_stalls, then drop collector before task resumes.
+        let (_, host) = NotifyHost::pair();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let blocking = Arc::new(BlockingConnectEngine::default());
+        let worker = make_blocking_worker("grpc://127.0.0.1:96", Arc::clone(&blocking));
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("register");
+        monitor.apply_pushed_load(&worker, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt = worker.runtime_state().expect("runtime");
+        assert!(rt.engine_stalled());
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+
+        let entered = blocking.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("Loads task entered engine_connection");
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut stop = Box::pin(collector.stop());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop() must drain slot and wait on blocked Loads task"
+        );
+        drop(stop);
+
+        collector.retire_unstarted_stalls(&[Arc::clone(&worker)]);
+        assert!(
+            rt.engine_stalled(),
+            "draining check suppresses retirement while drained task has not exited"
+        );
+        drop(collector);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !rt.engine_stalled(),
+            "dropping collector after cancelled stop() must retire never-connected worker's stall"
+        );
+        liveness::on_load_poll(&worker, Some(&rt), 0);
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "fallback polls must not preserve Wedged after cancelled stop() + collector drop"
+        );
+
+        // 2. Connected active subscription preserves real Wedged veto across cancelled stop() + Drop.
+        let (sink2, host2) = NotifyHost::pair();
+        let registry2 = Arc::new(WorkerRegistry::new());
+        let monitor2 = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry2),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector2 = KvEventCollector::new(Arc::clone(&host2));
+        collector2.set_worker_registry(&registry2);
+        collector2.set_load_sink(&monitor2);
+
+        let w2 = unconnected_grpc_worker_at("grpc://127.0.0.1:97");
+        w2.set_status(WorkerStatus::Ready);
+        registry2.register(Arc::clone(&w2)).expect("register");
+        let opened = host2.opened.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        collector2
+            .reconcile_worker(&w2, |_| Some(SubscriptionKind::Events))
+            .await;
+        opened.await;
+        if let Some(Slot::Active(sub)) = collector2.worker_handles.lock().await.get(w2.url()) {
+            sub.connected.store(true, Ordering::SeqCst);
+        }
+        monitor2.apply_pushed_load(&w2, 0, &stalled_load, Instant::now());
+        monitor2.flush_pushed_for_test();
+        let rt2 = w2.runtime_state().expect("runtime 2");
+
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *sink2.release.lock() = Some(release_rx);
+        let entered2 = sink2.entered.notified();
+        tokio::pin!(entered2);
+        entered2.as_mut().enable();
+        let mut stop2 = Box::pin(collector2.stop());
+        tokio::select! {
+            biased;
+            () = &mut entered2 => {}
+            () = &mut stop2 => panic!("stop() must block in sink teardown"),
+        }
+        drop(stop2);
+        drop(collector2);
+        let _ = release_tx.send(());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rt2.engine_stalled() && w2.stall_reason() == Some(StallReason::Wedged),
+            "dropping collector after cancelled stop() must preserve connected stream's Wedged veto"
+        );
+
+        // 3. Contended Drop after cancelled stop() also retires never-connected worker's stall.
+        let (_, host3) = NotifyHost::pair();
+        let registry3 = Arc::new(WorkerRegistry::new());
+        let monitor3 = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry3),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector3 = KvEventCollector::new(Arc::clone(&host3));
+        collector3.set_worker_registry(&registry3);
+        collector3.set_load_sink(&monitor3);
+
+        let blocking3 = Arc::new(BlockingConnectEngine::default());
+        let w3 = make_blocking_worker("grpc://127.0.0.1:98", Arc::clone(&blocking3));
+        w3.set_status(WorkerStatus::Ready);
+        registry3.register(Arc::clone(&w3)).expect("register");
+        monitor3.apply_pushed_load(&w3, 0, &stalled_load, Instant::now());
+        monitor3.flush_pushed_for_test();
+        let rt3 = w3.runtime_state().expect("runtime 3");
+
+        let entered3 = blocking3.entered.notified();
+        tokio::pin!(entered3);
+        entered3.as_mut().enable();
+        collector3
+            .reconcile_worker(&w3, |_| Some(SubscriptionKind::Loads))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), entered3)
+            .await
+            .expect("Loads task 3 entered engine_connection");
+
+        let (lift3_entered_tx, lift3_entered_rx) = oneshot::channel();
+        let (lift3_release_tx, lift3_release_rx) = oneshot::channel();
+        *collector3.before_lift_turn.lock() = Some((lift3_entered_tx, lift3_release_rx));
+
+        let mut stop3 = Box::pin(collector3.stop());
+        assert!(stop3.as_mut().poll(&mut cx).is_pending());
+        drop(stop3);
+        tokio::time::timeout(Duration::from_secs(5), lift3_entered_rx)
+            .await
+            .expect("drained task 3 reached before_lift_turn")
+            .expect("gate 3 open");
+
+        let held_slots3 = Arc::clone(&collector3.worker_handles);
+        let guard3 = held_slots3.lock().await;
+        drop(collector3);
+        drop(guard3);
+        drop(held_slots3);
+        for _ in 0..64 {
+            if !rt3.engine_stalled() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !rt3.engine_stalled(),
+            "contended collector drop after cancelled stop() must retire unconnected stall"
+        );
+        let _ = lift3_release_tx.send(());
+
+        // 4. A second stop() after a cancelled stop() waits for the drained task to finish.
+        let (_, host4) = NotifyHost::pair();
+        let registry4 = Arc::new(WorkerRegistry::new());
+        let monitor4 = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry4),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector4 = KvEventCollector::new(Arc::clone(&host4));
+        collector4.set_worker_registry(&registry4);
+        collector4.set_load_sink(&monitor4);
+
+        let blocking4 = Arc::new(BlockingConnectEngine::default());
+        let w4 = make_blocking_worker("grpc://127.0.0.1:99", Arc::clone(&blocking4));
+        w4.set_status(WorkerStatus::Ready);
+        registry4.register(Arc::clone(&w4)).expect("register");
+        monitor4.apply_pushed_load(&w4, 0, &stalled_load, Instant::now());
+        monitor4.flush_pushed_for_test();
+        let rt4 = w4.runtime_state().expect("runtime 4");
+
+        let entered4 = blocking4.entered.notified();
+        tokio::pin!(entered4);
+        entered4.as_mut().enable();
+        collector4
+            .reconcile_worker(&w4, |_| Some(SubscriptionKind::Loads))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), entered4)
+            .await
+            .expect("Loads task 4 entered engine_connection");
+
+        let (lift_entered_tx, lift_entered_rx) = oneshot::channel();
+        let (lift_release_tx, lift_release_rx) = oneshot::channel();
+        *collector4.before_lift_turn.lock() = Some((lift_entered_tx, lift_release_rx));
+
+        let mut stop4a = Box::pin(collector4.stop());
+        assert!(stop4a.as_mut().poll(&mut cx).is_pending());
+        drop(stop4a);
+
+        tokio::time::timeout(Duration::from_secs(5), lift_entered_rx)
+            .await
+            .expect("drained task reached before_lift_turn")
+            .expect("gate open");
+
+        let mut stop4b = Box::pin(collector4.stop());
+        assert!(
+            stop4b.as_mut().poll(&mut cx).is_pending(),
+            "second stop() must wait for active task drained by cancelled first stop()"
+        );
+        let _ = lift_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop4b)
+            .await
+            .expect("second stop() finished once drained task exited");
+        assert!(
+            !rt4.engine_stalled(),
+            "second stop() must finish with never-connected worker's stall retired"
         );
     }
 }

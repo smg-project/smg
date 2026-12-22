@@ -13276,6 +13276,8 @@ mod native_loads_tests {
             )
             .await;
         };
+        let peer_pub_before = Arc::new(Mutex::new(None::<u64>));
+        let peer_pub_before_drive = Arc::clone(&peer_pub_before);
         let drive_late = async {
             let _ = tokio::join!(started_a.notified(), started_b.notified());
             tokio::time::advance(Duration::from_millis(30)).await;
@@ -13287,6 +13289,20 @@ mod native_loads_tests {
             release_a.notify_one();
             release_b.notify_one();
             let _ = tokio::join!(started_a.notified(), started_b.notified());
+            let late_disabled_url = consumer
+                .disabled_url()
+                .expect("late re-ask listed() must disable and retire first worker");
+            let late_peer = if late_disabled_url == worker_a.url() {
+                &worker_b
+            } else {
+                &worker_a
+            };
+            let before = monitor
+                .load_snapshot()
+                .sample_for(late_peer)
+                .expect("peer's late answer must be published before re-ask completes")
+                .publication;
+            *peer_pub_before_drive.lock() = Some(before);
             release_a.notify_one();
             release_b.notify_one();
         };
@@ -13295,18 +13311,26 @@ mod native_loads_tests {
         let late_disabled_url = consumer
             .disabled_url()
             .expect("late re-ask listed() must disable and retire first worker");
-        let late_peer_url = if late_disabled_url == worker_a.url() {
-            worker_b.url().to_string()
+        let late_peer = if late_disabled_url == worker_a.url() {
+            &worker_b
         } else {
-            worker_a.url().to_string()
+            &worker_a
         };
         assert!(
             monitor.load_snapshot().get(&late_disabled_url).is_none(),
             "disabled worker retired mid-listed during late re-ask must not republish its load"
         );
+        let pub_before = peer_pub_before
+            .lock()
+            .expect("captured peer publication before releasing re-asks");
+        let pub_after = monitor
+            .load_snapshot()
+            .sample_for(late_peer)
+            .expect("enabled peer must still publish during late re-ask")
+            .publication;
         assert!(
-            monitor.load_snapshot().get(&late_peer_url).is_some(),
-            "enabled peer must still publish during late re-ask"
+            pub_after > pub_before,
+            "enabled peer's late re-ask answer must advance publication ({pub_before} -> {pub_after})"
         );
     }
 }
