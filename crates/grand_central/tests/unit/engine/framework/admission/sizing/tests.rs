@@ -151,6 +151,15 @@ pub(crate) fn free_len(limits: &LoadLimits, pool: usize) -> usize {
         .len()
 }
 
+pub(crate) fn while_members_locked<T>(
+    limits: &LoadLimits,
+    pool: usize,
+    f: impl FnOnce() -> T,
+) -> T {
+    let _g = limits.sizing(pool).expect("sized pool").inner.lock();
+    f()
+}
+
 pub(crate) fn refresh_slot(limits: &LoadLimits, pool: usize, slot: u32) {
     let sizing = limits.sizing(pool).expect("sized pool");
     let load = sizing

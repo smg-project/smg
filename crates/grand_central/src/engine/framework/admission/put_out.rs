@@ -18,7 +18,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard};
 
 use super::{
-    booked::{Booked, Left, DECODES, FIRST},
+    booked::{Booked, Left, Under, DECODES, FIRST},
     fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
     WAITS,
 };
@@ -762,9 +762,9 @@ impl LoadLimits {
         level: usize,
         listed: &Listed,
         off: (i64, i64, i64),
-        (pool, asked, lacks): (usize, Option<Part>, bool),
+        (pool, asked, lacks): (usize, Option<(Part, bool)>, bool),
     ) -> bool {
-        let word = load.over.load(SeqCst) & self.queue_rules;
+        let word = self.usable_word(load.over.load(SeqCst));
         let turn = load.restating.load(SeqCst);
         if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
@@ -806,7 +806,11 @@ impl LoadLimits {
             let over = word & over_bit(at, level) != 0;
             let sized = asked.filter(|_| rule.pool == pool);
             if !rule.reads_sends() {
-                return sized.is_none_or(|p| rule.room_for(level, stated, (p.tokens, p.output)));
+                let off = self.counts_nothing(rule);
+                return !over
+                    && sized.is_none_or(|(p, _)| {
+                        off || rule.room_for(level, stated, (p.tokens, p.output))
+                    });
             }
             if !over && sized.is_none() {
                 return true;
@@ -868,14 +872,18 @@ impl LoadLimits {
             }
             let back_credit = credit * self.report_weight(held, added);
             let back = self.is_back(marks, held, added, back_credit);
-            let takes = sized.is_none_or(|part| {
-                let req = rule.request_terms.load_of(part.tokens, part.output);
+            let takes = sized.is_none_or(|(part, send_fit)| {
+                let req = f64::from(!self.counts_nothing(rule))
+                    * rule.request_terms.load_of(part.tokens, part.output);
                 if req > 0.0 {
                     let (load, bound, _) = self.own_sides(marks.0, held, added);
                     let scaled = load + req * self.report_weight(held, added);
                     if super::reaches(scaled, bound, back_credit) {
                         return false;
                     }
+                }
+                if !send_fit {
+                    return true;
                 }
                 let part = rule.added(self.counted(pool, part));
                 if fits(part, cap, 0.0) {
@@ -964,7 +972,7 @@ impl LoadLimits {
         listed: &Listed,
         (lacking, untaken): (u8, u8),
         level: usize,
-        arrival: Option<(Part, u8)>,
+        arrival: Option<(Part, u8, bool)>,
     ) -> bool {
         (0..2).all(|pool| {
             let lacks = lacking & (1 << pool) != 0;
@@ -972,8 +980,8 @@ impl LoadLimits {
                 return true;
             }
             let ([requests, tokens, left], on) = self.frees_on(listed, pool);
-            let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
-            let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
+            let books = |&(_, pools, _): &(Part, u8, bool)| pools & (1 << pool) != 0;
+            let asked = (pool, arrival.filter(books).map(|(p, _, s)| (p, s)), lacks);
             let off = (requests, tokens, left);
             requests != 0 && on.is_some_and(|on| self.reopens(&on, level, listed, off, asked))
         })
@@ -1005,20 +1013,31 @@ impl LoadLimits {
         if saw_unbooking {
             return PutOut::Deferred;
         }
-        if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
+        if lacking & !(FIRST | DECODES) != 0 || (lacking == 0 && !self.reads_queue_request()) {
             return PutOut::None;
         }
+        let send_fit = self.hold.entries.sizes(band);
         // Read anew at each look: a dispatch between the two can take the room it saw.
-        let untaken = || {
+        let untaken = |lacking: u8| {
             arrival.map_or(0, |(part, pools)| {
                 let open = pools & self.enforced_queue_pools() & !lacking;
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
-                let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), false));
+                let untaken = pools.filter(|&pool| {
+                    !(if send_fit {
+                        self.taken_on(pool, (level, part), false)
+                    } else {
+                        self.fits_request(Under { part, level }, 1 << pool)
+                    })
+                });
                 untaken.fold(0, |untaken, pool| untaken | 1 << pool)
             })
         };
-        let first = untaken();
-        let serves = |listed: &Listed| self.gives(listed, (lacking, first), level, arrival);
+        let first = untaken(lacking);
+        if (lacking | first) == 0 || first & !(FIRST | DECODES) != 0 {
+            return PutOut::None;
+        }
+        let sized = arrival.map(|(part, pools)| (part, pools, send_fit));
+        let serves = |listed: &Listed| self.gives(listed, (lacking, first), level, sized);
         let deferred = Cell::new(false);
         let holds = |listed: &Listed| {
             #[cfg(test)]
@@ -1031,7 +1050,11 @@ impl LoadLimits {
                 deferred.set(true);
                 return false;
             }
-            now_lacking == lacking && self.gives(listed, (lacking, untaken()), level, arrival)
+            let now_untaken = untaken(now_lacking);
+            now_lacking == lacking
+                && (now_lacking | now_untaken) != 0
+                && now_untaken & !(FIRST | DECODES) == 0
+                && self.gives(listed, (lacking, now_untaken), level, sized)
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
             return if deferred.get() {

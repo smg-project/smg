@@ -30,9 +30,8 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::{Key, Under},
-                put_out::Carried,
-                Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
+                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
+                ENCODERS, FIRST,
             },
             limits::Charged,
         },
@@ -643,16 +642,11 @@ fn by_band(
 }
 
 #[inline(always)]
-fn by_level(
-    load_limits: &LoadLimits,
-    (part, pools): (Part, u8),
-    keeps: bool,
-    level: usize,
-) -> (bool, bool) {
-    let passes = if load_limits.reads_queue_request() {
-        load_limits.open_for_request(Under { part, level }, pools)
+fn by_level(l: &LoadLimits, p: (Part, u8), keeps: bool, level: usize) -> (bool, bool) {
+    let passes = if l.reads_queue_request() {
+        l.open_for_request(p.0, p.1, level)
     } else {
-        load_limits.open_at(level)
+        l.open_at(level)
     };
     (passes && keeps, passes)
 }

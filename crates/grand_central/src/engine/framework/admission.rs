@@ -206,12 +206,6 @@ pub(crate) struct RequestTerms {
 }
 
 impl RequestTerms {
-    pub(crate) const NONE: Self = Self {
-        prompt: 0.0,
-        output: 0.0,
-    };
-
-    #[inline(always)]
     pub(crate) fn any(self) -> bool {
         self.prompt != 0.0 || self.output != 0.0
     }
@@ -226,16 +220,21 @@ impl RequestTerms {
 pub(crate) struct RequestScales([RequestTerms; put_out::RULES], u8);
 
 impl RequestScales {
-    pub(crate) const NONE: Self = Self([RequestTerms::NONE; put_out::RULES], 0);
+    pub(crate) const NONE: Self = Self(
+        [RequestTerms {
+            prompt: 0.0,
+            output: 0.0,
+        }; put_out::RULES],
+        0,
+    );
 
-    pub(crate) fn push(&mut self, terms: RequestTerms) {
+    pub(crate) fn push(&mut self, t: RequestTerms) {
         let n = usize::from(self.1);
-        if terms.any() && n < self.0.len() && !self.0[..n].contains(&terms) {
-            (self.0[n], self.1) = (terms, self.1 + 1);
+        if t.any() && n < self.0.len() && !self.0[..n].contains(&t) {
+            (self.0[n], self.1) = (t, self.1 + 1);
         }
     }
 
-    #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[RequestTerms] {
         &self.0[..usize::from(self.1)]
     }
@@ -544,6 +543,7 @@ struct PoolRoom {
     turns_out: AtomicU32,
     /// Only sized ticket orders consult the members; `Since::gone` or `Member::drop` unregisters.
     sizing: Option<Box<Sizing>>,
+    request: Option<Box<booked::RequestPool>>,
 }
 
 #[derive(Debug)]
@@ -664,6 +664,7 @@ pub(crate) struct LoadLimits {
     queue_pools: u8,
     request_pools: u8,
     queue_rules: u64,
+    request_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
@@ -705,12 +706,15 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let (mut request_pools, mut report_rules) = (0, 0);
+        let (mut request_pools, mut request_rules, mut report_rules) = (0, 0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
             if rule.reads_request() {
                 request_pools |= pool;
+                if !rule.reads_sends() {
+                    request_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
+                }
             }
             if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
@@ -729,10 +733,18 @@ impl LoadLimits {
             }
         }
         let req_queued = u8::from(bands.0 <= bands.1) * (request_pools & queue_pools);
-        for (pool, room) in pools.iter_mut().enumerate() {
-            if req_queued & (1 << pool) != 0 {
-                room.sizing.get_or_insert_with(Sizing::new);
-            }
+        for (pool, room) in pools
+            .iter_mut()
+            .enumerate()
+            .filter(|(p, _)| req_queued & (1 << p) != 0)
+        {
+            room.sizing.get_or_insert_with(Sizing::new);
+            let idx = rules
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (r.pool == pool && r.reads_request()).then_some(i))
+                .collect();
+            room.request = Some(booked::RequestPool::new(hold.entries.levels(), idx));
         }
         let sized_req = u64::from(req_queued != 0) * REQUEST_SIZED;
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -755,6 +767,7 @@ impl LoadLimits {
             queue_pools,
             request_pools,
             queue_rules,
+            request_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
@@ -870,23 +883,23 @@ impl LoadLimits {
         self.request_pools != 0
     }
 
-    #[inline(always)]
     pub(crate) fn reads_queue_request(&self) -> bool {
         self.request_pools & self.enforced_queue_pools() != 0
     }
 
     pub(crate) fn request_scales(&self) -> RequestScales {
-        let (mut scales, on) = (
+        let (mut out, on) = (
             RequestScales::NONE,
             self.request_pools & self.enforced_queue_pools(),
         );
-        if on != 0 {
-            self.rules
-                .iter()
-                .filter(|r| on & (1 << r.pool) != 0 && !self.counts_nothing(r))
-                .for_each(|r| scales.push(r.request_terms));
+        for r in self
+            .rules
+            .iter()
+            .filter(|r| on & (1 << r.pool) != 0 && !self.counts_nothing(r))
+        {
+            out.push(r.request_terms);
         }
-        scales
+        out
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -1053,6 +1066,19 @@ impl LoadLimits {
         self.pools.get(pool).and_then(|room| room.sizing.as_deref())
     }
 
+    fn request_pool(&self, pool: usize) -> Option<&booked::RequestPool> {
+        self.pools.get(pool)?.request.as_deref()
+    }
+
+    pub(super) fn usable_word(&self, over: u64) -> u64 {
+        let keep = if over & UNREPORTED != 0 || self.hears_no_report() {
+            !self.report_rules
+        } else {
+            !0
+        };
+        over & (self.queue_rules | (self.request_rules & keep))
+    }
+
     fn sized_pool(&self, pool: usize) -> bool {
         self.pools
             .get(pool)
@@ -1121,6 +1147,7 @@ impl Drop for LoadLimits {
 /// Departure waits for none of them.
 #[derive(Debug)]
 pub(super) struct Since {
+    id: u64,
     load_limits: Arc<LoadLimits>,
     pool: usize,
     worker: (WorkerId, u16, u16),
@@ -1671,6 +1698,7 @@ struct Member {
 
 impl Drop for Member {
     fn drop(&mut self) {
+        self.since.sync_request_as(false);
         if let Some(sizing) = self.load_limits.sizing(self.pool) {
             sizing.unregister(self.since.sizing_slot, &self.since.load);
         }
@@ -2131,21 +2159,20 @@ impl Held {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let held = (used, sends);
+                    let track = rule.reads_request() && !load_limits.counts_nothing(rule);
+                    if track && at < rooms.len() {
+                        rooms[at][level] = load_limits.room_of(over, held, added);
+                    }
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
                         load_limits.reaches(over, held, added)
                     };
-                    if rule.reads_request() && !load_limits.counts_nothing(rule) && at < rooms.len()
-                    {
-                        rooms[at][level] = if overloaded {
-                            0.0
-                        } else {
-                            load_limits.room_of(over, held, added)
-                        };
-                    }
                     if overloaded {
                         is |= bit;
+                        if track && at < rooms.len() {
+                            rooms[at][level] = 0.0;
+                        }
                     }
                 }
             }
@@ -2174,6 +2201,7 @@ impl Held {
                     cleared |= since.rejudged();
                 }
             }
+            since.sync_request_as(true);
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
             }
@@ -2204,6 +2232,7 @@ impl Held {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
+                m.since.sync_request_as(true);
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
         }
@@ -2273,6 +2302,7 @@ impl Held {
             let sizing = load_limits.sizing(pool);
             let sizing_slot = sizing.map_or(sizing::NO_SLOT, |s| s.register(&load, unobservable));
             let since = Arc::new(Since {
+                id: MADE.fetch_add(1, Relaxed) + 1,
                 load_limits: Arc::clone(load_limits),
                 pool,
                 worker: (id, first, self.ranks),
@@ -3034,6 +3064,7 @@ impl Admitted {
             held.forget_report();
             held.valid_through = 0;
             expiries.insert((0, key));
+            held.of.iter().for_each(|m| m.since.sync_request_as(true));
         }
         *last_cursor = LoadCursor::default();
         self.valid_through.store(0, Release);

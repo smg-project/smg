@@ -1101,8 +1101,8 @@ impl SpareHeld {
                 self.rings = Some(rings);
             }
         }
-        if let Some(mut by_size) = by_size {
-            if self.by_size.is_none() && by_size.prepare_reuse() {
+        if let Some(by_size) = by_size {
+            if self.by_size.is_none() && by_size.is_empty() {
                 self.by_size = Some(by_size);
             }
         }
@@ -1739,7 +1739,7 @@ impl File {
                 );
             }
         } else if by == QueueOrder::SmallestFirst {
-            self.files_by_size((id, band), asked, room.request_scales(), now);
+            self.files_by_size((id, band), (asked, room.request_scales()), now);
         }
         self.fits_behind(asked, band, room, lent, now);
     }
@@ -1778,8 +1778,7 @@ impl File {
     fn files_by_size(
         &mut self,
         (id, band): (u64, i32),
-        asked: &Asked<'_>,
-        scales: RequestScales,
+        (asked, scales): (&Asked<'_>, RequestScales),
         now: Instant,
     ) {
         let held = self.held.get_mut(asked.admission);

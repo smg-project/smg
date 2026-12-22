@@ -2,7 +2,10 @@
 //! part on the picked workers before any turn is given back.
 
 use std::{
-    collections::hash_map::{Entry, OccupiedEntry},
+    collections::{
+        hash_map::{Entry, OccupiedEntry},
+        BTreeSet,
+    },
     sync::{
         atomic::{
             AtomicU64,
@@ -12,7 +15,7 @@ use std::{
     },
 };
 
-use arc_swap::{ArcSwapOption, Guard};
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -22,10 +25,12 @@ use super::put_out::OfLease;
 use super::{
     crossed_for, fits, has_room,
     limits::{self, Charged},
-    member_among, reaches,
+    member_among,
+    put_out::RULES,
+    reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, BandEntries, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since,
+    WorkerLoad, BEFORE_COUNT, RETIRED, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -73,10 +78,10 @@ impl LoadLimits {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn open_for_request(&self, part: Under<Part>, pools: u8) -> bool {
-        self.latch.load(Relaxed) & (WAITS | crossed_for(part.level)) == 0
-            && self.fits_request(part, pools)
-            && self.open_at(part.level)
+    pub(crate) fn open_for_request(&self, part: Part, pools: u8, level: usize) -> bool {
+        self.latch.load(Relaxed) & (WAITS | crossed_for(level)) == 0
+            && self.fits_request(Under { part, level }, pools)
+            && self.open_at(level)
     }
 
     #[inline(always)]
@@ -342,6 +347,148 @@ pub(crate) trait Booked: Copy {
     }
 }
 
+type Row = [f64; RULES];
+type Best = (f64, usize, f64, f64);
+type Snap = (bool, Row, Option<Best>, Vec<Row>, bool);
+type State = (Vec<Option<(u64, Row, Row)>>, [BTreeSet<(u64, u32)>; RULES]);
+
+/// Lock-free per-pool request-room snapshot updated only on worker capacity changes.
+#[derive(Debug)]
+pub(super) struct RequestPool(Box<[usize]>, ArcSwap<Box<[Snap]>>, Mutex<Box<[State]>>);
+
+impl RequestPool {
+    pub(super) fn new(levels: usize, rule_at: Box<[usize]>) -> Box<Self> {
+        let s = (0..levels)
+            .map(|_| (false, [0.0; RULES], None, Vec::new(), true))
+            .collect();
+        let st = (0..levels).map(|_| Default::default()).collect();
+        Box::new(Self(rule_at, ArcSwap::from_pointee(s), Mutex::new(st)))
+    }
+
+    pub(super) fn sync(&self, slot: u32, id: u64, lim: &LoadLimits, load: Option<&WorkerLoad>) {
+        let (rc, mut states) = (self.0.len(), self.2.lock());
+        let rows = load.map_or([None; BandEntries::LEVELS], |l| loop {
+            let (turn, over) = (l.restating.load(SeqCst), l.over.load(SeqCst));
+            if over & RETIRED != 0 || turn & 1 != 0 {
+                break [None; BandEntries::LEVELS];
+            }
+            let (uw, mut rows) = (lim.usable_word(over), [None; BandEntries::LEVELS]);
+            for (lvl, dst) in rows
+                .iter_mut()
+                .enumerate()
+                .take(states.len())
+                .filter(|(lvl, _)| has_room(uw, *lvl))
+            {
+                let [mut rq, mut cp] = [[f64::INFINITY; RULES]; 2];
+                let ok = self.0.iter().enumerate().all(|(r, &at)| {
+                    let (rule, st) = (&lim.rules[at], &l.stated[at]);
+                    if lim.counts_nothing(rule) {
+                        return true;
+                    }
+                    let (c, rm) = (f64::from_bits(st.cap.load(SeqCst)), st.room(lvl));
+                    if rm != f64::NEG_INFINITY
+                        && !c.is_infinite()
+                        && (rule.reads_sends() || !rm.is_infinite())
+                    {
+                        (rq[r], cp[r]) = (rm.max(0.0), c);
+                    }
+                    rm != f64::NEG_INFINITY
+                });
+                *dst = ok.then_some((id, rq, cp));
+            }
+            if l.restating.load(SeqCst) == turn {
+                break rows;
+            }
+        });
+        let mut next: Option<Box<[Snap]>> = None;
+        for (lvl, (st, row)) in states.iter_mut().zip(rows).enumerate() {
+            let idx = slot as usize;
+            let old = st.0.get(idx).copied().flatten();
+            if row.is_none() && old.is_none_or(|o| o.0 != id) || old == row {
+                continue;
+            }
+            if idx >= st.0.len() {
+                st.0.resize(idx + 1, None);
+            }
+            for r in 0..rc {
+                if let Some(o) = old {
+                    st.1[r].remove(&(o.1[r].to_bits(), slot));
+                }
+                if let Some(n) = row {
+                    st.1[r].insert((n.1[r].to_bits(), slot));
+                }
+            }
+            st.0[idx] = row;
+            let (usable, mut max_rq, mut best): (bool, Row, Option<Best>) =
+                (!st.1[0].is_empty(), [0.0; RULES], None);
+            for (r, &at) in self.0.iter().enumerate() {
+                if let Some((_, rq, cp)) = st.1[r].last().and_then(|&(_, s)| st.0[s as usize]) {
+                    max_rq[r] = rq[r];
+                    if !rq[r].is_infinite() && !cp[r].is_infinite() {
+                        let ratio = rq[r] / lim.hold.entries.ceiling_of(lvl, cp[r]);
+                        if best.is_none_or(|b| ratio < b.0) {
+                            best = Some((ratio, at, rq[r], cp[r]));
+                        }
+                    }
+                }
+            }
+            let (mut pts, mut exact): (Vec<Row>, bool) = (Vec::new(), true);
+            if rc >= 2 && usable {
+                let dom = |a: &Row, b: &Row| (0..rc).all(|r| a[r] >= b[r]);
+                for (seen, &(_, s)) in st.1[0].iter().rev().enumerate() {
+                    if seen >= 64 && rc > 2 {
+                        exact = false;
+                        break;
+                    }
+                    let Some((_, rq, _)) = st.0[s as usize] else {
+                        continue;
+                    };
+                    if !pts.iter().any(|p| dom(p, &rq)) {
+                        pts.retain(|p| !dom(&rq, p));
+                        if pts.len() < 8 {
+                            pts.push(rq);
+                        } else {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    if rc == 2 && rq[1] >= max_rq[1] {
+                        break;
+                    }
+                }
+            }
+            next.get_or_insert_with(|| (**self.1.load()).clone())[lvl] =
+                (usable, max_rq, best, pts, exact);
+        }
+        if let Some(snaps) = next {
+            self.1.store(Arc::new(snaps));
+        }
+    }
+
+    fn fits(&self, level: usize, part: Part, lim: &LoadLimits) -> bool {
+        let snap = self.1.load();
+        let Some((usable, max_rq, _, pts, exact)) = snap.get(level) else {
+            return false;
+        };
+        let (mut asked, mut on, rc) = ([0.0; RULES], 0_u8, self.0.len());
+        for (r, &at) in self.0.iter().enumerate() {
+            if !lim.counts_nothing(&lim.rules[at]) {
+                asked[r] = lim.rules[at]
+                    .request_terms
+                    .load_of(part.tokens, part.output);
+                on |= 1 << r;
+            }
+        }
+        let hit = |p: &Row| (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < p[r]);
+        on == 0
+            || (*usable && hit(max_rq) && (on.count_ones() < 2 || !*exact || pts.iter().any(hit)))
+    }
+
+    fn measure(&self, level: usize) -> Option<(bool, Option<Best>)> {
+        self.1.load().get(level).map(|s| (s.0, s.2))
+    }
+}
+
 impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
@@ -351,21 +498,20 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         rejudge: bool,
-        send_fit: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        if !has_room(self.usable_word(load.over.load(SeqCst)), level) {
             return false;
         }
         if turn & 1 != 0 {
-            return rejudge && self.takes_after_restate(load, pool, (level, part), turn, send_fit);
+            return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
         }
-        let takes = self.takes_rules(load, pool, (level, part), turn, send_fit);
+        let takes = self.takes_rules(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
         if next == turn {
             return takes;
         }
-        rejudge && self.takes_after_restate(load, pool, (level, part), next, send_fit)
+        rejudge && self.takes_after_restate(load, pool, (level, part), next)
     }
 
     #[inline(always)]
@@ -375,13 +521,8 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         turn: u32,
-        send_fit: bool,
     ) -> bool {
-        let counted = if send_fit {
-            self.counted(pool, part)
-        } else {
-            (0, 0, 0)
-        };
+        let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
         rules.all(|(rule, stated)| {
             if rule.pool != pool {
@@ -391,7 +532,7 @@ impl LoadLimits {
             if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
                 return false;
             }
-            if !rule.reads_sends() || (!send_fit && !counts_request) {
+            if !rule.reads_sends() {
                 return true;
             }
             let (held, cap) = stated.read();
@@ -402,9 +543,6 @@ impl LoadLimits {
                     >= self.room_of(marks.0, held, added)
             {
                 return false;
-            }
-            if !send_fit {
-                return true;
             }
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
@@ -423,10 +561,9 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         mut turn: u32,
-        send_fit: bool,
     ) -> bool {
         loop {
-            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+            if !has_room(self.usable_word(load.over.load(SeqCst)), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -436,7 +573,7 @@ impl LoadLimits {
                 turn = load.restating.load(SeqCst);
                 continue;
             }
-            let takes = self.takes_rules(load, pool, (level, part), turn, send_fit);
+            let takes = self.takes_rules(load, pool, (level, part), turn);
             let next = load.restating.load(SeqCst);
             if next == turn {
                 return takes;
@@ -466,7 +603,7 @@ impl LoadLimits {
             }));
         };
         for member in members.iter() {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
+            if !has_room(self.usable_word(member.over.load(SeqCst)), level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);
@@ -519,19 +656,62 @@ impl LoadLimits {
             return Measure::FULL;
         }
         let enforced = self.enforced_queue_pools();
-        let active = |r: &LoadLimitRule| enforced & (1 << r.pool) != 0 && !self.counts_nothing(r);
-        let req_only = self.rules.iter().any(|r| active(r) && r.reads_request());
-        let rules = self.rules.iter().enumerate().filter(|(_, r)| {
-            active(r)
-                && if req_only {
-                    r.reads_request()
-                } else {
-                    r.reads_sends()
-                }
+        if let Some(m) = self.measure_request(level, enforced) {
+            return m;
+        }
+        let rules = self.rules.iter().enumerate().filter(|(_, rule)| {
+            enforced & (1 << rule.pool) != 0
+                && !self.counts_nothing(rule)
+                && (rule.reads_sends() || rule.reads_request())
         });
         let measures = rules.filter_map(|(at, rule)| self.room_on(level, at, rule));
         let tightest = measures.min_by(|a, b| a.0.total_cmp(&b.0));
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
+    }
+
+    fn measure_request(&self, level: usize, enforced: u8) -> Option<Measure> {
+        let on = self.request_pools & enforced;
+        let (mut any, mut bad, mut best): (bool, bool, Option<Best>) = (false, false, None);
+        for (p, pr) in self.pools.iter().enumerate() {
+            let active = on & (1 << p) != 0
+                && self
+                    .rules
+                    .iter()
+                    .any(|r| r.pool == p && r.reads_request() && !self.counts_nothing(r));
+            if !active {
+                continue;
+            }
+            any = true;
+            if let Some((ok, m)) = pr.request.as_deref().and_then(|rp| rp.measure(level)) {
+                bad |= !ok;
+                if let Some(m) = m.filter(|m| ok && best.is_none_or(|b| m.0 < b.0)) {
+                    best = Some(m);
+                }
+            }
+        }
+        any.then(|| {
+            if bad {
+                return Measure::FULL;
+            }
+            best.map_or(Measure::NONE, |(_, at, req, whole)| {
+                let r = &self.rules[at];
+                let room = if !r.reads_sends() || self.hold.share < 1.0 {
+                    f64::INFINITY
+                } else {
+                    req
+                };
+                Measure {
+                    room,
+                    request_room: req,
+                    whole,
+                    request: r.terms.sent_requests + r.terms.in_flight,
+                    token: r.terms.sent_tokens,
+                    uncached: r.uncached,
+                    request_terms: r.request_terms,
+                    pool: 1 << r.pool,
+                }
+            })
+        })
     }
 
     #[inline(never)]
@@ -546,23 +726,23 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits_request(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.request_pools & self.enforced_queue_pools();
-        (0..self.pools.len())
-            .filter(|pool| on & (1 << pool) != 0)
-            .all(|pool| self.taken_on_as(pool, (part.level(), part.whole()), true, false))
+        on == 0
+            || (0..self.pools.len())
+                .filter(|pool| on & (1 << pool) != 0)
+                .all(|pool| {
+                    self.request_pool(pool)
+                        .is_none_or(|rp| rp.fits(part.level(), part.whole(), self))
+                })
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
-        self.taken_on_as(pool, asked, rejudge, true)
-    }
-
-    fn taken_on_as(&self, pool: usize, asked: (usize, Part), rejudge: bool, send: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
         sizing
             .members()
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge, send))
+            .any(|member| self.takes(member, pool, asked, rejudge))
     }
 }
 

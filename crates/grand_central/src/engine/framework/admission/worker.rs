@@ -685,6 +685,7 @@ impl Since {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
                 sizing.mark_dirty(self.sizing_slot);
             }
+            self.sync_request_as(true);
         }
     }
 
@@ -719,6 +720,21 @@ impl Since {
         false
     }
 
+    pub(super) fn sync_request_as(&self, active: bool) {
+        if let Some(p) = self
+            .load_limits
+            .request_pool(self.pool)
+            .filter(|_| self.sizing_slot != super::sizing::NO_SLOT)
+        {
+            p.sync(
+                self.sizing_slot,
+                self.id,
+                &self.load_limits,
+                active.then_some(&*self.load),
+            );
+        }
+    }
+
     pub(super) fn store_rooms(&self, rooms: &Rooms) -> bool {
         let mut up = false;
         for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
@@ -750,6 +766,7 @@ impl Since {
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
                     self.invalidate_rooms();
+                    drop(_guard);
                     self.mark_sizing_dirty();
                     return false;
                 }
@@ -783,6 +800,7 @@ impl Since {
             }
             if self.load.restating.load(SeqCst) == turn {
                 let raised = self.store_rooms(&rooms);
+                drop(_guard);
                 self.mark_sizing_dirty();
                 return raised && over & (NOT_READY | RETIRED) == 0 && limits.resized(self.pool);
             }
@@ -938,6 +956,7 @@ impl Since {
                     if room_guard.is_some() {
                         self.invalidate_rooms();
                     }
+                    drop(room_guard);
                     self.mark_sizing_dirty();
                     return RecheckStep {
                         cleared: 0,
@@ -972,16 +991,8 @@ impl Since {
                 };
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
-                    let bit = over_bit(at, level);
-                    let overloaded = if !rule.reads_sends() {
-                        was & bit != 0
-                    } else if was & bit != 0 {
-                        !load_limits.is_back((over, back), held, added, 0.0)
-                    } else {
-                        load_limits.reaches(over, held, added)
-                    };
                     if track && !cap.is_infinite() {
-                        *slot = if overloaded {
+                        *slot = if !rule.reads_sends() && was & over_bit(at, level) != 0 {
                             0.0
                         } else {
                             load_limits.room_of(over, held, added)
@@ -990,7 +1001,16 @@ impl Since {
                     if !rule.reads_sends() {
                         continue;
                     }
+                    let bit = over_bit(at, level);
+                    let overloaded = if was & bit != 0 {
+                        !load_limits.is_back((over, back), held, added, 0.0)
+                    } else {
+                        load_limits.reaches(over, held, added)
+                    };
                     if overloaded {
+                        if track && !cap.is_infinite() {
+                            *slot = 0.0;
+                        }
                         next |= bit;
                     } else {
                         next &= !bit;
@@ -1003,7 +1023,9 @@ impl Since {
                 continue;
             }
             if let Some(_guard) = room_guard {
-                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
+                let raised = self.store_rooms(&rooms);
+                drop(_guard);
+                if raised && was & (NOT_READY | RETIRED) == 0 {
                     self.mark_sizing_dirty();
                     let _ = load_limits.resized(self.pool);
                 }
@@ -1089,10 +1111,11 @@ impl Since {
     /// A booking can outlive the worker. A retired member never counts again.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
+        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
+        self.sync_request_as(false);
         if let Some(sizing) = self.load_limits.sizing(self.pool) {
             sizing.unregister(self.sizing_slot, &self.load);
         }
-        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }

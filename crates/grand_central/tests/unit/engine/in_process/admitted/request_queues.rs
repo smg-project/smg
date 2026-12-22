@@ -8,18 +8,22 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use smg_worker::{
+    load::state::one_rank_load_reqs_only,
+    worker::{NamedValue, WorkerLoadResponse, WorkerType},
+};
 
-use super::pool;
+use super::{paired, pool, side};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
+        framework::admission::at_the_put_out_look,
         in_process::{
             lists::PublishedList,
             task::tests::{publish_reports, MODEL},
             InProcess, WorkerLists,
         },
-        PlaceRequest, Prompt, Ticket, Turn, Unplaced,
+        PartnerClasses, PlaceRequest, Preemptible, Prompt, Ticket, Turn, Unplaced,
     },
     stages::registry::StageRegistry,
     tracking::{
@@ -601,4 +605,323 @@ async fn fifo_fallback_when_no_request_metric_or_token_metric_is_written() {
             "{order}: expected fallback ticket index {expect_idx}"
         );
     }
+}
+
+fn preempted_now(wait: &Preemptible) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(wait.preempted());
+    matches!(fut.as_mut().poll(&mut cx), Poll::Ready(_))
+}
+
+fn preempt_spec(load_limits: Value, order: &str, sent_ttl_ms: Option<u32>) -> PolicySpec {
+    let mut high = json!({
+        "priority": -1,
+        "size": 16,
+        "timeout_ms": 5000,
+        "can_preempt": true,
+        "order": order,
+    });
+    if order != "fifo" {
+        high["starvation_threshold_ms"] = json!(4000);
+    }
+    let low = json!({
+        "priority": -11,
+        "size": 16,
+        "timeout_ms": 5000,
+        "preemptible": "before_first_byte",
+    });
+    let mut profile = json!({
+        "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+        "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+        "pick": "best"
+    });
+    if let Some(ttl) = sent_ttl_ms {
+        profile["sent_ttl_ms"] = json!(ttl);
+    }
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "default": profile },
+        "admissions": {
+            "batch": {
+                "load_limits": { "single": load_limits },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [high, low]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid preempt spec")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unusable_signal_capacity_excludes_worker_from_request_fit_and_measure_while_preserving_no_report_bypass(
+) {
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let t10 = vec![1_u32; 10];
+    let t50 = vec![1_u32; 50];
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "signals": { "cap": { "unit": "tokens", "max_age_ms": 60_000 } },
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": "signal.cap", "metrics": [{ "name": "request.prompt_tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 16, "timeout_ms": 5000, "order": "fifo" }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid signal spec");
+
+    let engine = hosted_enforcing(&doc);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let url = list[0].url().to_owned();
+
+    // No-report bypass: before any report arrives, a 50-token request places cleanly.
+    let mut blocker =
+        place_req(engine, &members, &t50, 0, None).expect("unreported worker passes bypass");
+    blocker.sent(Side::Single);
+
+    let q = held_ticket(place_req(engine, &members, &t10, 0, None), "queued at 1/1");
+    let mut w = pin!(engine.turn(q));
+    assert!(w.as_mut().poll(&mut cx).is_pending());
+
+    let report_cap = |cap: f64| {
+        let mut r = report_with(0, 0);
+        r.loads[0].values.push(NamedValue {
+            name: "cap".into(),
+            unit: "tokens".into(),
+            value: cap,
+            age_ms: None,
+        });
+        r
+    };
+    publish_reports(engine, &HashMap::from([(url.clone(), report_cap(0.0))]));
+    blocker.ended(Side::Single, ok);
+
+    assert!(
+        w.as_mut().poll(&mut cx).is_pending(),
+        "FIFO ticket must not wake when signal.cap == 0 excludes the only worker"
+    );
+
+    publish_reports(engine, &HashMap::from([(url, report_cap(100.0))]));
+    assert_eq!(
+        w.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "FIFO ticket wakes once signal.cap rises to 100"
+    );
+    let p = place_req(engine, &members, &t10, 0, Some(q)).expect("places after signal.cap > 0");
+    drop(p);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_only_held_arrival_can_preempt_and_revalidates_before_evicting() {
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let t60 = vec![1_u32; 60];
+    let t50 = vec![1_u32; 50];
+    let limits = json!([{
+        "limit": 100,
+        "metrics": [{ "name": "sent.tokens" }, { "name": "request.prompt_tokens" }]
+    }]);
+
+    let place_band =
+        |engine: &'static InProcess, members: &PublishedList, priority: i32, tokens: &[u32]| {
+            engine.preemptible(|| {
+                engine
+                    .place(&PlaceRequest {
+                        priority,
+                        prompt: Prompt {
+                            tokens: Some(tokens),
+                            ..Prompt::NONE
+                        },
+                        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+                    })
+                    .map(Placement::kept)
+            })
+        };
+
+    // Case A: arrival held solely by request.prompt_tokens (lacking == 0) evicts preemptible 60-token booking.
+    let engine = hosted_enforcing(&preempt_spec(limits.clone(), "fifo", None));
+    let members = PublishedList::new(pool(1));
+    let (low, wait) = place_band(engine, &members, -100, &t60);
+    let (low, wait) = (low.expect("low 60 places"), wait.expect("listed"));
+    let (high, _) = place_band(engine, &members, -5, &t50);
+    assert!(matches!(high, Err(Unplaced::Held(_))), "50 held by room 40");
+    assert!(
+        preempted_now(&wait),
+        "request-only deficit with lacking == 0 must preempt releasable 60-token booking"
+    );
+    drop((low, wait));
+
+    // Case B: concurrent room release between serves and holds cancels eviction on revalidation.
+    let engine = hosted_enforcing(&preempt_spec(limits.clone(), "fifo", None));
+    let members = PublishedList::new(pool(2));
+    let (low0, wait0) = place_band(engine, &members, -100, &t60);
+    let (low0, wait0) = (low0.expect("w0 60 places"), wait0.expect("listed"));
+    let (other, _) = place_band(engine, &members, -5, &t60);
+    let mut other = other.expect("w1 60 places");
+    other.sent(Side::Single);
+    at_the_put_out_look(move || {
+        other.ended(Side::Single, ok);
+    });
+    let (high, _) = place_band(engine, &members, -5, &t50);
+    assert!(matches!(high, Err(Unplaced::Held(_))), "initially held");
+    assert!(
+        !preempted_now(&wait0),
+        "revalidation must not evict once another worker freed room for the request charge"
+    );
+    drop((low0, wait0));
+
+    // Case C: finite sent_ttl_ms after dispatch is non-releasable, so eviction must not fire.
+    let engine = hosted_enforcing(&preempt_spec(limits, "fifo", Some(60_000)));
+    let members = PublishedList::new(pool(1));
+    let (low, wait) = place_band(engine, &members, -100, &t60);
+    let (mut low, wait) = (low.expect("low 60 places"), wait.expect("listed"));
+    low.sent(Side::Single);
+    let (high, _) = place_band(engine, &members, -5, &t50);
+    assert!(matches!(high, Err(Unplaced::Held(_))), "50 held by room 40");
+    assert!(
+        !preempted_now(&wait),
+        "non-releasable dispatched TTL booking must not be evicted for a request-only deficit"
+    );
+    drop((low, wait));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_sized_request_orders_preempt_by_request_charge_without_send_fit() {
+    let t40 = vec![1_u32; 40];
+    let t50 = vec![1_u32; 50];
+    let t60 = vec![1_u32; 60];
+    let limits = json!([{
+        "limit": 100,
+        "reopen_at_percent": 100,
+        "metrics": [{ "name": "sent.tokens" }, { "name": "request.max_output_tokens" }]
+    }]);
+
+    // Part A: reopens path — eviction leaves 60 tokens; (prompt=50, output=5) fits request charge
+    // (60 + 5 < 100) even though 60 + 50 > 100 fails prospective send-size.
+    for (order, expect_evict) in [
+        ("fifo", true),
+        ("smallest-first", true),
+        ("tenant-fair", true),
+        ("first-fit", false),
+    ] {
+        let doc = preempt_spec(limits.clone(), order, None);
+        let catalog = StageRegistry::builtin()
+            .holding_requests()
+            .stating_tenants();
+        let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let members = PublishedList::new(pool(1));
+        let ask = |priority: i32, tokens: &[u32], output: u32, tenant: Option<&str>| {
+            engine.preemptible(|| {
+                engine
+                    .place(&PlaceRequest {
+                        priority,
+                        tenant,
+                        prompt: Prompt {
+                            tokens: Some(tokens),
+                            ..Prompt::NONE
+                        },
+                        max_output_tokens: output,
+                        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+                    })
+                    .map(Placement::kept)
+            })
+        };
+        let stays = ask(-5, &t60, 0, Some("a")).0.expect("60 stays");
+        let (victim, wait) = ask(-100, &t40, 0, Some("b"));
+        let (victim, wait) = (victim.expect("40 fills 100/100"), wait.expect("listed"));
+        let (arrival, _) = ask(-5, &t50, 5, Some("c"));
+        assert!(matches!(arrival, Err(Unplaced::Held(_))), "{order}: held");
+        assert_eq!(
+            preempted_now(&wait),
+            expect_evict,
+            "{order}: expected eviction={expect_evict} for prompt=50, output=5 with 60 remaining"
+        );
+        drop((stays, victim, wait));
+    }
+
+    // Part B: untaken() path on a pair with FIFO — prefill is full (lacking), decode is open at
+    // 60/100 on sent.tokens + request.max_output_tokens. Decode already fits output=5 (< 40),
+    // so untaken() must not reject 60 + 50 > 100 and preemption of the prefill victim must succeed.
+    let mut pair_doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
+    let mut v = serde_json::to_value(&pair_doc).expect("value");
+    v["admissions"] = json!({
+        "batch": {
+            "load_limits": {
+                "prefill": [{ "limit": 1, "reopen_at_percent": 100, "metrics": [{ "name": "sent.requests" }] }],
+                "decode": [{ "limit": 100, "reopen_at_percent": 100, "metrics": [{ "name": "sent.tokens" }, { "name": "request.max_output_tokens" }] }]
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [
+                    { "priority": -1, "size": 16, "timeout_ms": 5000, "can_preempt": true, "order": "fifo" },
+                    { "priority": -11, "size": 16, "timeout_ms": 5000, "preemptible": "before_first_byte" }
+                ]
+            }
+        }
+    });
+    v["bindings"][0]["admission"] = json!("batch");
+    pair_doc = serde_json::from_value(v).expect("pair spec");
+    let engine = hosted_enforcing(&pair_doc);
+    let published = [
+        PublishedList::new(side("prefill", WorkerType::Prefill, 2)),
+        PublishedList::new(side("decode", WorkerType::Decode, 1)),
+    ];
+    let classes = PartnerClasses::number(1, [[0_u32].as_slice(); 2]);
+    let ask_pair = |priority: i32, tokens: &[u32], output: u32| {
+        engine.preemptible(|| {
+            engine
+                .place(&PlaceRequest {
+                    priority,
+                    prompt: Prompt {
+                        tokens: Some(tokens),
+                        ..Prompt::NONE
+                    },
+                    max_output_tokens: output,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(paired(&published, &classes)))
+                })
+                .map(Placement::kept)
+        })
+    };
+    let stays = ask_pair(-5, &t50, 0)
+        .0
+        .expect("fills prefill 0 + 50 decode");
+    let (victim, wait) = ask_pair(-100, &[1_u32; 10], 0);
+    let (victim, wait) = (
+        victim.expect("fills prefill 1 + 10 decode (60/100)"),
+        wait.expect("listed"),
+    );
+    let (arrival, _) = ask_pair(-5, &t50, 5);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))), "prefills full");
+    assert!(
+        preempted_now(&wait),
+        "FIFO pair preemption must check only output=5 < 40 on open decode, not 60 + 50 > 100"
+    );
+    drop((stays, victim, wait));
 }

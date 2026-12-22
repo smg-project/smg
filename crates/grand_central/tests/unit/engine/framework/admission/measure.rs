@@ -1165,3 +1165,95 @@ fn measure_prefers_request_rules_and_left_by_ranks_by_request_room() {
     );
     assert!((m.request_room - 55.0).abs() < 1e-6);
 }
+
+#[test]
+fn request_arrival_and_measure_read_published_room_without_locking_sizing_members() {
+    use std::sync::mpsc;
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut prompt_rule = load_limit(&[(QUEUED, 10.0)], 100.0, None);
+            prompt_rule.index = 1;
+            prompt_rule.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut out_rule =
+                load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 100.0, None);
+            out_rule.index = 2;
+            out_rule.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            vec![sends, prompt_rule, out_rule]
+        },
+        2,
+    );
+    let now = Instant::now();
+    let mut r0 = one_rank_load_reqs_only(2, 0.0, 0.0);
+    r0.loads[0].num_running_reqs = 9;
+    r0.sampled_at = Some(now);
+    let mut r1 = one_rank_load_reqs_only(9, 0.0, 0.0);
+    r1.loads[0].num_running_reqs = 2;
+    r1.sampled_at = Some(now);
+    let snap = LoadSnapshot::from_loads_for_test(vec![
+        (room.workers[0].url().to_owned(), r0),
+        (room.workers[1].url().to_owned(), r1),
+    ]);
+    room.staffed(&snap, now);
+
+    let limits = Arc::clone(&room.load_limits);
+    let p_fits_w0 = Part {
+        tokens: 70,
+        uncached: 0,
+        output: 5,
+    };
+    let p_split = Part {
+        tokens: 50,
+        uncached: 0,
+        output: 50,
+    };
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _ = tx.send(());
+        let open_w0 = limits.open_for_request(p_fits_w0, FIRST, 0);
+        let open_split = limits.open_for_request(p_split, FIRST, 0);
+        let cand_w0 = limits.candidate(p_fits_w0) && limits.fits_request(p_fits_w0, FIRST);
+        let cand_split = limits.candidate(p_split) && limits.fits_request(p_split, FIRST);
+        let m = limits.measure(0);
+        (open_w0, open_split, cand_w0, cand_split, m)
+    });
+    let res = sizing_tests::while_members_locked(&room.load_limits, 0, || {
+        rx.recv().expect("worker started");
+        let (done_tx, done_rx) = mpsc::channel();
+        let watcher = thread::spawn(move || {
+            let _ = done_tx.send(handle.join());
+        });
+        let got = done_rx.recv_timeout(Duration::from_millis(200));
+        (got, watcher)
+    });
+    let (got, watcher) = res;
+    let out = match got {
+        Ok(Ok(v)) => {
+            let _ = watcher.join();
+            v
+        }
+        Err(_) => {
+            let _ = watcher.join();
+            panic!("open_for_request / fits_request / measure blocked on Sizing::members() lock");
+        }
+        Ok(Err(e)) => std::panic::resume_unwind(e),
+    };
+    assert!(out.0 && out.2, "(70, 5) fits worker 0");
+    assert!(
+        !out.1 && !out.3,
+        "(50, 50) must not fit when worker 0 is (80, 10) and worker 1 is (10, 80)"
+    );
+    assert!((out.4.request_room - 80.0).abs() < 1e-6);
+}

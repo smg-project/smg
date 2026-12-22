@@ -25,7 +25,7 @@ impl Room for LoadLimits {
         let ok = if entries.sizes(band) {
             self.fits(part, pools)
         } else {
-            !self.reads_queue_request() || self.fits_request(part, pools)
+            self.fits_request(part, pools)
         };
         ok && Self::book(self, part, pools)
     }
@@ -39,17 +39,16 @@ impl Room for LoadLimits {
         if entries.sizes(band) {
             self.fits(part, pools)
         } else {
-            Self::candidate(self, part)
-                && (!self.reads_queue_request() || self.fits_request(part, pools))
+            Self::candidate(self, part) && self.fits_request(part, pools)
         }
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
-        let level = self.entries().level_of(band);
-        let under = Under { part, level };
-        Self::candidate(self, under)
-            && (!self.reads_queue_request() || self.fits_request(under, pools))
-            && self.pass_first()
+        let under = Under {
+            part,
+            level: self.entries().level_of(band),
+        };
+        Self::candidate(self, under) && self.fits_request(under, pools) && self.pass_first()
     }
 
     fn measure(&self, band: i32) -> Measure {

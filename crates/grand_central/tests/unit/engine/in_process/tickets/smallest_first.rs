@@ -894,3 +894,167 @@ fn request_scales_order_and_switch_dynamically_and_update_across_spec_push() {
     );
     assert_eq!(stands(&tickets, t_small_prompt), None);
 }
+
+#[test]
+fn smallest_first_clears_too_large_on_scale_switch_and_re_measure() {
+    use crate::engine::framework::admission::{RequestScales, RequestTerms};
+
+    struct SwitchingRoom {
+        inner: Pool,
+        scales: RequestScales,
+        prompt_room: Cell<f64>,
+        output_room: Cell<f64>,
+        bumped: Cell<bool>,
+    }
+
+    impl SwitchingRoom {
+        const PROMPT: RequestTerms = RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        };
+        const OUTPUT: RequestTerms = RequestTerms {
+            prompt: 0.0,
+            output: 1.0,
+        };
+
+        fn fits_both(&self, part: Part) -> bool {
+            f64::from(part.tokens) < self.prompt_room.get()
+                && f64::from(part.output) < self.output_room.get()
+        }
+    }
+
+    impl Room for SwitchingRoom {
+        fn holds(&self, band: i32) -> bool {
+            self.inner.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            if band.is_some() && !self.fits_both(part) {
+                return false;
+            }
+            let ok = self.inner.book(part, pools, band);
+            if ok && !self.bumped.replace(true) {
+                self.prompt_room.set(80.0);
+                self.output_room.set(60.0);
+            }
+            ok
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.fits_both(part) && self.inner.candidate(part, pools, band)
+        }
+        fn measure(&self, _: i32) -> Measure {
+            let (p, o) = (self.prompt_room.get(), self.output_room.get());
+            let (request_room, request_terms) = if p <= o {
+                (p, Self::PROMPT)
+            } else {
+                (o, Self::OUTPUT)
+            };
+            Measure {
+                room: f64::INFINITY,
+                request_room,
+                request_terms,
+                pool: 1,
+                ..Measure::NONE
+            }
+        }
+        fn request_scales(&self) -> RequestScales {
+            self.scales
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.book(part, pools, Some(band))
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.inner.unbook(part, pools);
+        }
+        fn unstaffed(&self) -> bool {
+            self.inner.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.inner.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.inner.number()
+        }
+        fn waits(&self, any: bool) {
+            self.inner.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.inner.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.inner.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.inner.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.inner.put_out(part, pools, band)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.inner.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.inner.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            None
+        }
+    }
+
+    struct SwitchingRooms(SwitchingRoom);
+
+    impl Rooms for SwitchingRooms {
+        type Room<'a> = &'a SwitchingRoom;
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == ADMISSION && model == MODEL).then_some(&self.0)
+        }
+        fn number(&self) -> u64 {
+            0
+        }
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let mut scales = RequestScales::NONE;
+    scales.push(SwitchingRoom::PROMPT);
+    scales.push(SwitchingRoom::OUTPUT);
+    let spec = SwitchingRooms(SwitchingRoom {
+        inner: Pool {
+            entries: BandEntries::of([entry((-100, -100), QueueOrder::SmallestFirst)]),
+            largest: Cell::new(u32::MAX),
+            terms: Terms {
+                queue_size: 64,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        },
+        scales,
+        prompt_room: Cell::new(20.0),
+        output_room: Cell::new(40.0),
+        bumped: Cell::new(false),
+    });
+    let (tickets, now) = (Tickets::under(&spec), Instant::now());
+    let ask = |seed, tokens, output| Asked {
+        part: Part {
+            tokens,
+            uncached: 0,
+            output,
+        },
+        ..asked(-100, seed)
+    };
+    let t1 = held(tickets.admit(&ask(1, 1, 45), &spec.0, &spec, now));
+    let t2 = held(tickets.admit(&ask(2, 2, 1), &spec.0, &spec, now));
+    let t3 = held(tickets.admit(&ask(3, 3, 55), &spec.0, &spec, now));
+
+    spec.0.inner.free.set(2);
+    wake(&tickets, ADMISSION, MODEL, &spec.0, now);
+    assert_eq!(stands(&tickets, t2), Some(Wait::Now), "(2, 1) takes turn 1");
+    assert_eq!(
+        stands(&tickets, t1),
+        Some(Wait::Now),
+        "(1, 45) must take turn 2 after scale switch raises output room to 60"
+    );
+    assert_eq!(
+        stands(&tickets, t3),
+        None,
+        "(3, 55) must wait behind now-fitting (1, 45)"
+    );
+}

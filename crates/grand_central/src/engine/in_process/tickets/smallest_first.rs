@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     order::{Asks, Chooses, Key, Look, Order, REACH},
-    Measure, Room, Ticket,
+    Room, Ticket,
 };
 use crate::engine::framework::admission::{Part, RequestScales, RequestTerms};
 
@@ -21,15 +21,11 @@ pub(super) const fn size(part: Part) -> u32 {
     }
 }
 
-#[inline(always)]
-fn size_key(terms: Option<RequestTerms>, part: Part) -> u64 {
-    match terms {
-        None => u64::from(size(part)),
-        Some(t) => match t.load_of(part.tokens, part.output) {
-            v if v > 0.0 => v.to_bits(),
-            _ => 0,
-        },
-    }
+fn size_key(t: Option<RequestTerms>, p: Part) -> u64 {
+    t.map_or_else(
+        || u64::from(size(p)),
+        |t| t.load_of(p.tokens, p.output).max(0.0).to_bits(),
+    )
 }
 
 type SizeSet = BTreeSet<(Reverse<i32>, u64, u64)>;
@@ -38,13 +34,10 @@ type SizeSet = BTreeSet<(Reverse<i32>, u64, u64)>;
 pub(super) struct BySize(SizeSet, Option<RequestTerms>, Vec<(RequestTerms, SizeSet)>);
 
 impl BySize {
-    fn sync_scales(&mut self, scales: RequestScales) {
-        let slice = scales.as_slice();
-        self.1 = slice.first().copied();
-        self.2.clear();
-        for &t in slice.iter().skip(1) {
-            self.2.push((t, BTreeSet::new()));
-        }
+    fn reset(&mut self, scales: RequestScales) {
+        let s = scales.as_slice();
+        self.1 = s.first().copied();
+        self.2 = s.iter().skip(1).map(|&t| (t, BTreeSet::new())).collect();
     }
 
     fn insert(&mut self, band: i32, part: Part, id: u64) {
@@ -56,7 +49,7 @@ impl BySize {
 
     pub(super) fn joins(&mut self, band: i32, part: Part, id: u64, scales: RequestScales) {
         if self.0.is_empty() {
-            self.sync_scales(scales);
+            self.reset(scales);
         }
         self.insert(band, part, id);
     }
@@ -64,22 +57,19 @@ impl BySize {
     #[cold]
     #[inline(never)]
     pub(super) fn taken_out(&mut self, band: Reverse<i32>, id: u64, ticket: Option<&Ticket>) {
-        let drop_from = |set: &mut SizeSet, terms: Option<RequestTerms>| {
+        let extra = self.2.iter_mut().map(|(t, s)| (Some(*t), s));
+        for (terms, set) in std::iter::once((self.1, &mut self.0)).chain(extra) {
             let key = match ticket {
-                Some(t) => Some((band, size_key(terms, t.part), id)),
-                None => set
-                    .range((band, 0, 0)..)
-                    .take_while(|k| k.0 == band)
-                    .copied()
-                    .find(|k| k.2 == id),
+                Some(ticket) => Some((band, size_key(terms, ticket.part), id)),
+                None => {
+                    let smallest = (band, u64::MIN, u64::MIN);
+                    let of_band = set.range(smallest..).take_while(|key| key.0 == band);
+                    of_band.copied().find(|key| key.2 == id)
+                }
             };
             if let Some(key) = key {
                 set.remove(&key);
             }
-        };
-        drop_from(&mut self.0, self.1);
-        for (t, set) in &mut self.2 {
-            drop_from(set, Some(*t));
         }
     }
 
@@ -91,14 +81,6 @@ impl BySize {
     #[inline(always)]
     pub(super) fn len(&self) -> usize {
         self.0.len()
-    }
-
-    pub(super) fn prepare_reuse(&mut self) -> bool {
-        let empty = self.0.is_empty();
-        if empty {
-            (self.1, self.2) = (None, Vec::new());
-        }
-        empty
     }
 
     pub(super) fn holds(&self, band: Reverse<i32>, part: Part, id: u64) -> bool {
@@ -115,7 +97,7 @@ impl BySize {
         scales: RequestScales,
     ) {
         self.0.clear();
-        self.sync_scales(scales);
+        self.reset(scales);
         let mut behind: Option<(i32, Instant)> = None;
         for (band, id) in waiting {
             let Some((part, issued)) = record(id) else {
@@ -155,7 +137,7 @@ pub(super) struct SmallestFirst {
     gave: usize,
     lost: usize,
     too_large: Option<(Part, u8)>,
-    measure: Option<Measure>,
+    measured: bool,
     terms: Option<RequestTerms>,
 }
 
@@ -175,7 +157,7 @@ impl Chooses for SmallestFirst {
             gave: 0,
             lost: 0,
             too_large: None,
-            measure: None,
+            measured: false,
             terms,
         }
     }
@@ -193,7 +175,7 @@ impl Chooses for SmallestFirst {
         if self.lost >= REACH {
             return Look::End;
         }
-        if self.terms.is_some() && self.measure.is_none() {
+        if self.terms.is_some() && !self.measured {
             let m = room.measure(band);
             if m.full() {
                 return Look::End;
@@ -203,9 +185,9 @@ impl Chooses for SmallestFirst {
                 self.held = order
                     .by_size()
                     .map_or(0, |b| b.read(band, want, &mut self.reach));
-                (self.at, self.gave, self.terms) = (0, 0, want);
+                (self.at, self.gave, self.terms, self.too_large) = (0, 0, want, None);
             }
-            self.measure = Some(m);
+            self.measured = true;
         }
         let id = loop {
             let read = self.reach.get(self.at).filter(|_| self.at < self.held);
@@ -218,7 +200,7 @@ impl Chooses for SmallestFirst {
             let reach = &mut self.reach;
             self.held = order
                 .by_size()
-                .map_or(0, |by_size| by_size.read(band, self.terms, reach));
+                .map_or(0, |b| b.read(band, self.terms, reach));
             self.at = self.at.saturating_sub(self.gave);
             self.gave = 0;
         };
@@ -226,17 +208,6 @@ impl Chooses for SmallestFirst {
         let Some(ticket) = tickets.get_mut(&id) else {
             return Look::Past;
         };
-        if let Some(m) = self
-            .measure
-            .filter(|m| m.request_terms.any() && ticket.pools & m.pool != 0)
-        {
-            if m.request_terms
-                .load_of(ticket.part.tokens, ticket.part.output)
-                >= m.request_room
-            {
-                return Look::Past;
-            }
-        }
         let stated = Some((ticket.part, ticket.pools));
         if stated == self.too_large {
             return Look::Past;
@@ -253,6 +224,6 @@ impl Chooses for SmallestFirst {
     fn went(&mut self, _: &mut Order, _: Key, booked: bool) {
         self.gave += usize::from(booked);
         self.lost += usize::from(!booked);
-        self.measure = None;
+        (self.measured, self.too_large) = (false, None);
     }
 }
