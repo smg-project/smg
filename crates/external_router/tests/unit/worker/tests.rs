@@ -159,6 +159,12 @@ fn embedded_urls_in_error_text_are_redacted_while_delimiters_stay() {
             "1.https://user:secret@host/mcp?api_key=topsecret -https://tok@h2/x?k=secret",
             "1.https://***@host/mcp -https://***@h2/x",
         ),
+        (
+            "error sending request for url (http://127.0.0.1:1/mcp?x=`&api_key=secret), when send initialize request",
+            "error sending request for url (http://127.0.0.1:1/mcp), when send initialize request",
+        ),
+        ("`http://host/a?b=1`", "`http://host/a`"),
+        ("`http://user:secret@host/a`", "`http://***@host/a`"),
     ] {
         let shown = redact_urls_in_text(raw);
         assert_eq!(shown, expected, "{raw}");

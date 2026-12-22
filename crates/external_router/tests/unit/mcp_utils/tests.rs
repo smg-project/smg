@@ -1415,6 +1415,20 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
+            label: "https:/sselabeluser:sselabels3cr3t@host/sse".to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://braceuser:br{ace}s3cr3t@host/brace-sse".to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
             label: "triple-slash-sse".to_string(),
             url: Some("https:///tripleslashuser:tripleslashs3cr3t@host/sse".to_string()),
             authorization: None,
@@ -1492,6 +1506,10 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "lbluser",
             "lbls3cr3t",
             "lbltok",
+            "sselabeluser",
+            "sselabels3cr3t",
+            "braceuser",
+            "br{ace}s3cr3t",
             "filter",
             "tripleslashuser",
             "tripleslashs3cr3t",
@@ -1563,6 +1581,19 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             return Err(format!(
                 "missing redacted SSE connection warning in {lines:?}"
             ));
+        }
+        for expected_server in [
+            "server 'https://***@host/sse':",
+            "server 'https://***@host/brace-sse':",
+        ] {
+            if !lines.iter().any(|line| {
+                line.contains("Failed to connect MCP server http://127.0.0.1:1/sse:")
+                    && line.contains(expected_server)
+            }) {
+                return Err(format!(
+                    "missing redacted SSE label warning '{expected_server}' in {lines:?}"
+                ));
+            }
         }
         if !lines
             .iter()
@@ -1708,6 +1739,13 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "https://token@tools.example:8443 (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
@@ -1732,6 +1770,7 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "ACME",
             "alice",
             "domsecret",
+            "token",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1748,6 +1787,7 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "Ignoring MCP tool 'https://***@host/bs-sse': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'https://***@host/upper': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool '<redacted-url>': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@tools.example:8443 (prod)': no server_url and no connected MCP server of that name",
         ] {
             if !lines.iter().any(|line| line.contains(expected)) {
                 return Err(format!("missing expected warning '{expected}' in {lines:?}"));

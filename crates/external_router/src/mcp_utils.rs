@@ -131,10 +131,15 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
+                    let mut detail = format_connect_error(&err);
+                    // `sse_unsupported` names the server by its raw label.
+                    if let Cow::Owned(label) = redact_label(&input.label) {
+                        detail = detail.replace(input.label.as_str(), &label);
+                    }
                     warn!(
                         "Failed to connect MCP server {}: {}",
                         redacted_url(&server_key),
-                        format_connect_error(&err)
+                        detail
                     );
                 }
             }
@@ -164,13 +169,14 @@ fn redact_label(label: &str) -> Cow<'_, str> {
     let redacted = redact_urls_in_text(label);
     let trimmed = redacted.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control());
     let bytes = trimmed.as_bytes();
-    let is_http_scheme = bytes
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"http:"))
-        || bytes
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"https:"));
-    if is_http_scheme {
+    let is_standalone_http = !trimmed.chars().any(char::is_whitespace)
+        && (bytes
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http:"))
+            || bytes
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https:")));
+    if is_standalone_http {
         if let Cow::Owned(masked) = redacted_url(trimmed) {
             return Cow::Owned(masked);
         }

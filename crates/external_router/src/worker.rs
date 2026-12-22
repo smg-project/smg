@@ -187,8 +187,8 @@ fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
         in_query |= matches!(ch, '?' | '#');
         let hard_end = ch.is_whitespace()
             || ch.is_control()
-            || matches!(ch, '"' | '<' | '>' | '`')
-            || (!in_query && matches!(ch, '{' | '}'));
+            || matches!(ch, '"' | '<' | '>')
+            || (!in_query && matches!(ch, '{' | '}' | '`'));
         if hard_end {
             end = at;
             break;
@@ -211,6 +211,7 @@ fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
             Some(b'\'') => last == b'\'',
             Some(b'[') => last == b']',
             Some(b'{') => last == b'}',
+            Some(b'`') => last == b'`',
             _ => {
                 matches!(last, b')' | b']' | b'}') && {
                     let open = match last {
