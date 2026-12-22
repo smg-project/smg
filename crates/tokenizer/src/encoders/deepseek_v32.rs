@@ -1399,6 +1399,14 @@ pub(crate) mod tests {
                 Some(vec![tool.clone()]),
             ),
             (
+                "colliding_marked_role_developer_overridden_by_non_function_tool",
+                vec![
+                    json!({"role": "system", "ro\u{FDD0}le": "developer", "content": "dev", "tools": [other_tool.clone()]}),
+                    user("u"),
+                ],
+                Some(vec![no_fn_tool.clone()]),
+            ),
+            (
                 "trailing_assistant_plain",
                 vec![
                     json!({"role": "system", "content": "Sys."}),
