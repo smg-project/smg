@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn may_slice_messages_work_is_linear_on_hostile_and_real_shapes() {
-        let rep_open = "messages[".repeat(1_000);
+        let rep_open = "messages[".repeat(8_192);
         let rep_comment = format!("{{# {rep_open} #}}");
         let rep_then_slice = format!("{rep_open}]messages[:]");
         let mut rep_far_close = rep_open.clone();
