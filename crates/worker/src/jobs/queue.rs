@@ -16,7 +16,7 @@ use tokio::{
 };
 use tracing::{debug, error, field, warn};
 
-use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
+use self::slots::{Kept, Outcomes, UnownedSlot, Waiter, WaiterSlot};
 use super::WorkerJobAsker;
 use crate::{registry::WorkerId, worker::JobStatus};
 
@@ -98,6 +98,7 @@ pub struct JobQueue<H: JobHost> {
     tx: mpsc::Sender<Queued<H::Job>>,
     host: Weak<H>,
     status_map: Arc<DashMap<String, JobStatus>>,
+    unowned_in_flight: Arc<DashMap<String, usize>>,
     concurrency_limit: Arc<Semaphore>,
     outcomes: Outcomes,
     next_waiter_id: AtomicU64,
@@ -109,7 +110,7 @@ pub struct JobQueue<H: JobHost> {
 struct Queued<J> {
     job: J,
     waiter: Option<u64>,
-    owns_status: bool,
+    unowned: Option<UnownedSlot>,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -168,6 +169,22 @@ mod slots {
         fn drop(&mut self) {
             self.outcomes
                 .remove_if(&self.key, |_, waiter| waiter.id == self.id);
+        }
+    }
+
+    pub struct UnownedSlot {
+        pub in_flight: Arc<DashMap<String, usize>>,
+        pub key: String,
+    }
+
+    impl Drop for UnownedSlot {
+        fn drop(&mut self) {
+            if let Entry::Occupied(mut count) = self.in_flight.entry(self.key.clone()) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
         }
     }
 
@@ -275,6 +292,7 @@ impl<H: JobHost> JobQueue<H> {
         );
 
         let status_map = Arc::new(DashMap::new());
+        let unowned_in_flight = Arc::new(DashMap::new());
         let concurrency_limit = Arc::new(Semaphore::new(config.max_concurrent_jobs));
         let outcomes: Outcomes = Arc::new(DashMap::new());
         let kept: Arc<DashMap<String, Kept<H::Job>>> = Arc::new(DashMap::new());
@@ -284,6 +302,7 @@ impl<H: JobHost> JobQueue<H> {
             tx,
             host: host.clone(),
             status_map: status_map.clone(),
+            unowned_in_flight: unowned_in_flight.clone(),
             concurrency_limit: concurrency_limit.clone(),
             outcomes: outcomes.clone(),
             next_waiter_id: AtomicU64::new(1),
@@ -294,6 +313,7 @@ impl<H: JobHost> JobQueue<H> {
 
         let host = host.clone();
         let status = status_map.clone();
+        let unowned = unowned_in_flight.clone();
         let sem = concurrency_limit.clone();
         let waiters = outcomes.clone();
         let marks = cancelled_before_start.clone();
@@ -311,6 +331,7 @@ impl<H: JobHost> JobQueue<H> {
 
                 let host_clone = host.clone();
                 let status_clone = status.clone();
+                let unowned_clone = unowned.clone();
                 let waiters_clone = waiters.clone();
                 let kept_clone = kept.clone();
                 let marks_clone = marks.clone();
@@ -324,6 +345,7 @@ impl<H: JobHost> JobQueue<H> {
                         queued,
                         host_clone,
                         status_clone,
+                        unowned_clone,
                         waiters_clone,
                         kept_clone,
                         marks_clone,
@@ -387,7 +409,12 @@ impl<H: JobHost> JobQueue<H> {
     pub async fn submit_unless_in_flight(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         let job_type = job.job_type();
-        if !Self::claim_unless_in_flight(&self.status_map, &worker_url, job_type) {
+        if !Self::claim_unless_in_flight(
+            &self.status_map,
+            &self.unowned_in_flight,
+            &worker_url,
+            job_type,
+        ) {
             return Ok(false);
         }
         self.submit_inner(job, true, None).await.map(|()| true)
@@ -416,13 +443,23 @@ impl<H: JobHost> JobQueue<H> {
     /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
-        if Self::claim_unless_in_flight(&self.status_map, &worker_url, job.job_type()) {
+        if Self::claim_unless_in_flight(
+            &self.status_map,
+            &self.unowned_in_flight,
+            &worker_url,
+            job.job_type(),
+        ) {
             return self.submit_inner(job, true, None).await.map(|()| true);
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
         Self::keep(&self.kept, &worker_url, job);
         let Some(next) = Self::take_next(&self.kept, &worker_url, |next| {
-            Self::claim_unless_in_flight(&self.status_map, &worker_url, next.job_type())
+            Self::claim_unless_in_flight(
+                &self.status_map,
+                &self.unowned_in_flight,
+                &worker_url,
+                next.job_type(),
+            )
         }) else {
             return Ok(false);
         };
@@ -461,12 +498,13 @@ impl<H: JobHost> JobQueue<H> {
         let url = url.to_string();
         let host = self.host.clone();
         let status_map = self.status_map.clone();
+        let unowned_in_flight = self.unowned_in_flight.clone();
         let kept = self.kept.clone();
         let marks = self.cancelled_before_start.clone();
         // Like a job's task, this one is not waited for at shutdown.
         runtime.spawn(async move {
             if let Some(host) = host.upgrade() {
-                Self::run_kept(&url, &host, &status_map, &kept, &marks).await;
+                Self::run_kept(&url, &host, &status_map, &unowned_in_flight, &kept, &marks).await;
             }
         });
     }
@@ -500,11 +538,12 @@ impl<H: JobHost> JobQueue<H> {
         worker_url: &str,
         host: &Arc<H>,
         status_map: &Arc<DashMap<String, JobStatus>>,
+        unowned_in_flight: &DashMap<String, usize>,
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
     ) {
         while let Some(job) = Self::take_next(kept, worker_url, |next| {
-            Self::claim_unless_in_flight(status_map, worker_url, next.job_type())
+            Self::claim_unless_in_flight(status_map, unowned_in_flight, worker_url, next.job_type())
         }) {
             let job_type = job.job_type();
             debug!(
@@ -551,6 +590,7 @@ impl<H: JobHost> JobQueue<H> {
 
     fn claim_unless_in_flight(
         status_map: &DashMap<String, JobStatus>,
+        unowned_in_flight: &DashMap<String, usize>,
         url: &str,
         job_type: &'static str,
     ) -> bool {
@@ -559,6 +599,9 @@ impl<H: JobHost> JobQueue<H> {
                 false
             }
             entry => {
+                if unowned_in_flight.get(url).is_some_and(|count| *count > 0) {
+                    return false;
+                }
                 entry.insert(JobStatus::pending(job_type, url));
                 true
             }
@@ -607,12 +650,18 @@ impl<H: JobHost> JobQueue<H> {
         if let Some(claim) = claim.as_mut() {
             claim.held = true;
         }
-        let owns_status = Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
+        let unowned = Self::write_pending(
+            &self.status_map,
+            &self.unowned_in_flight,
+            &worker_url,
+            job_type,
+            claimed,
+        );
         host.accepted(&job);
         permit.send(Queued {
             job,
             waiter,
-            owns_status,
+            unowned,
         });
 
         let (queue_depth, available_permits) = self.get_load_info();
@@ -681,6 +730,16 @@ impl<H: JobHost> JobQueue<H> {
         self.status_map.get(worker_url).map(|entry| entry.clone())
     }
 
+    pub(super) fn has_in_flight(&self, worker_url: &str) -> bool {
+        self.status_map
+            .get(worker_url)
+            .is_some_and(|status| matches!(status.status.as_str(), "pending" | "processing"))
+            || self
+                .unowned_in_flight
+                .get(worker_url)
+                .is_some_and(|count| *count > 0)
+    }
+
     /// Gets the host if it is still alive.
     pub fn host(&self) -> Option<Arc<H>> {
         self.host.upgrade()
@@ -724,10 +783,15 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what the dispatcher task hands to each job"
+    )]
     async fn process_job(
         queued: Queued<H::Job>,
         host: Weak<H>,
         status_map: Arc<DashMap<String, JobStatus>>,
+        unowned_in_flight: Arc<DashMap<String, usize>>,
         outcomes: Outcomes,
         kept: Arc<DashMap<String, Kept<H::Job>>>,
         cancelled_before_start: Arc<DashSet<WorkerId>>,
@@ -736,20 +800,27 @@ impl<H: JobHost> JobQueue<H> {
         let Queued {
             job,
             waiter,
-            owns_status,
+            unowned,
         } = queued;
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
         let start = std::time::Instant::now();
 
-        if owns_status {
+        let owns_status = if unowned.is_none() {
             Self::record_own_status(
                 &status_map,
                 &worker_url,
                 job_type,
                 Some(JobStatus::processing(job_type, &worker_url)),
             );
-        }
+            true
+        } else {
+            Self::write_if_idle(
+                &status_map,
+                &worker_url,
+                JobStatus::processing(job_type, &worker_url),
+            )
+        };
 
         debug!(
             asker = job.asker().map(field::debug),
@@ -797,6 +868,11 @@ impl<H: JobHost> JobQueue<H> {
                         &status_map,
                     );
                 } else if let Err(error) = &result {
+                    Self::write_if_idle(
+                        &status_map,
+                        &worker_url,
+                        JobStatus::failed(job_type, &worker_url, error.clone()),
+                    );
                     warn!(
                         "Failed job: type={}, worker={}, error={}",
                         job_type,
@@ -804,6 +880,7 @@ impl<H: JobHost> JobQueue<H> {
                         error
                     );
                 }
+                drop(unowned);
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
@@ -812,6 +889,7 @@ impl<H: JobHost> JobQueue<H> {
                     &worker_url,
                     &host,
                     &status_map,
+                    &unowned_in_flight,
                     &kept,
                     &cancelled_before_start,
                 )
@@ -819,12 +897,13 @@ impl<H: JobHost> JobQueue<H> {
             }
             None => {
                 let error_msg = format!("{} dropped", H::NAME);
+                let failed = JobStatus::failed(job_type, &worker_url, error_msg.clone());
                 if owns_status {
-                    status_map.insert(
-                        worker_url.clone(),
-                        JobStatus::failed(job_type, &worker_url, error_msg.clone()),
-                    );
+                    Self::record_own_status(&status_map, &worker_url, job_type, Some(failed));
+                } else {
+                    Self::write_if_idle(&status_map, &worker_url, failed);
                 }
+                drop(unowned);
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(
                     "{} dropped, cannot process job: type={}, worker={}",
@@ -900,10 +979,11 @@ impl<H: JobHost> JobQueue<H> {
 
     fn write_pending(
         status_map: &DashMap<String, JobStatus>,
+        unowned_in_flight: &Arc<DashMap<String, usize>>,
         url: &str,
         job_type: &'static str,
         own_only: bool,
-    ) -> bool {
+    ) -> Option<UnownedSlot> {
         if own_only {
             Self::record_own_status(
                 status_map,
@@ -911,19 +991,41 @@ impl<H: JobHost> JobQueue<H> {
                 job_type,
                 Some(JobStatus::pending(job_type, url)),
             );
-            true
+            None
         } else {
             match status_map.entry(url.to_string()) {
                 Entry::Occupied(entry)
                     if entry.get().job_type == H::Job::REGISTRATION_TYPE
                         && matches!(entry.get().status.as_str(), "pending" | "processing") =>
                 {
-                    false
+                    *unowned_in_flight.entry(url.to_string()).or_insert(0) += 1;
+                    Some(UnownedSlot {
+                        in_flight: Arc::clone(unowned_in_flight),
+                        key: url.to_string(),
+                    })
                 }
                 entry => {
                     entry.insert(JobStatus::pending(job_type, url));
-                    true
+                    None
                 }
+            }
+        }
+    }
+
+    fn write_if_idle(
+        status_map: &DashMap<String, JobStatus>,
+        url: &str,
+        status: JobStatus,
+    ) -> bool {
+        match status_map.entry(url.to_string()) {
+            Entry::Occupied(entry)
+                if matches!(entry.get().status.as_str(), "pending" | "processing") =>
+            {
+                false
+            }
+            entry => {
+                entry.insert(status);
+                true
             }
         }
     }

@@ -33,6 +33,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             tx,
             host: Arc::downgrade(host),
             status_map: Arc::default(),
+            unowned_in_flight: Arc::default(),
             concurrency_limit: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
             outcomes: Arc::default(),
             next_waiter_id: 1.into(),
@@ -78,7 +79,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_unless_in_flight(status_map, url, job_type)
+        JobQueue::<H>::claim_unless_in_flight(status_map, &DashMap::new(), url, job_type)
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -104,7 +105,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        JobQueue::<H>::run_kept(url, host, status_map, kept, marks).await;
+        JobQueue::<H>::run_kept(url, host, status_map, &DashMap::new(), kept, marks).await;
     }
 
     pub fn deliver_outcome(
@@ -132,7 +133,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         job_type: &'static str,
         own_only: bool,
     ) {
-        JobQueue::<H>::write_pending(status_map, url, job_type, own_only);
+        JobQueue::<H>::write_pending(status_map, &Arc::default(), url, job_type, own_only);
     }
 
     pub fn record_own_status(

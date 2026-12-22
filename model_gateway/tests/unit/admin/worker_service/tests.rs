@@ -2066,3 +2066,68 @@ async fn cancelling_create_worker_after_delete_retires_abandoned_cancel_mark() {
         .expect("retry after cancelled POST succeeds");
     assert_ne!(retry.worker_id, cancelled_id, "retry mints a fresh id");
 }
+
+#[tokio::test]
+async fn overlapping_failed_put_remains_visible_in_get_worker_after_first_put_clears_status() {
+    use smg_worker::jobs::WorkerJobs;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&context),
+    );
+    let held_queue = Arc::new(std::sync::OnceLock::new());
+    held_queue.set(Arc::clone(&queue)).ok();
+    let service = WorkerService::new(Arc::clone(&registry), held_queue, RouterConfig::default());
+
+    let url = "grpc://10.0.0.59:8000";
+    register_worker(&registry, url, Some("m"));
+    let worker_id = registry.get_id_by_url(url).expect("live worker id");
+
+    QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
+    let hold_permit = Arc::clone(QueueTest::state(&queue).concurrency_limit)
+        .acquire_owned()
+        .await
+        .expect("dispatcher permit held");
+
+    service
+        .replace_worker(worker_id.as_str(), worker_spec(url))
+        .await
+        .expect("second PUT accepted with 202");
+
+    QueueTest::<crate::app_context::AppContext>::record_job_completion(
+        "AddWorker",
+        url,
+        std::time::Duration::ZERO,
+        &Ok("first PUT succeeded".to_string()),
+        QueueTest::state(&queue).status_map,
+    );
+    assert!(
+        queue.job_in_flight(url),
+        "queued second PUT must stay visible to job_in_flight after first PUT clears status"
+    );
+
+    drop(hold_permit);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while queue.job_in_flight(url) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !queue.job_in_flight(url),
+        "second PUT must finish after permit drops"
+    );
+
+    let response = service
+        .get_worker(worker_id.as_str())
+        .expect("GET /workers/{id} succeeds for live worker");
+    let job_status = response
+        .0
+        .job_status
+        .expect("failed overlapping PUT must remain visible on GET /workers/{id}");
+    assert_eq!(job_status.job_type, "AddWorker");
+    assert_eq!(job_status.status, "failed");
+}

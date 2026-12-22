@@ -304,7 +304,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     held.send(Queued {
         job: Work::Other("last"),
         waiter: None,
-        owns_status: true,
+        unowned: None,
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -860,6 +860,7 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
         url,
         &host,
         &queue.status_map,
+        &queue.unowned_in_flight,
         &kept,
         &queue.cancelled_before_start,
     )
@@ -943,5 +944,298 @@ async fn plain_submit_leaves_in_flight_registration_claim_intact_through_complet
             (Work::REGISTRATION_TYPE, "pending"),
             "plain submit (fail={fail}) must not overwrite or clear an active registration claim"
         );
+        assert!(queue.unowned_in_flight.is_empty());
     }
+}
+
+type RunningJob<J> = (J, oneshot::Sender<Result<String, String>>);
+
+struct GatedHost<J: QueueJob> {
+    running: mpsc::UnboundedSender<RunningJob<J>>,
+}
+
+#[async_trait]
+impl<J: QueueJob> JobHost for GatedHost<J> {
+    type Job = J;
+    const NAME: &'static str = "Gated";
+
+    async fn execute(self: &Arc<Self>, job: &J, _run: &JobRun<'_>) -> Result<String, String> {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.running.send((job.clone(), done_tx)).unwrap();
+        done_rx.await.unwrap()
+    }
+}
+
+struct GatedQueue<J: QueueJob> {
+    _host: Arc<GatedHost<J>>,
+    queue: Arc<JobQueue<GatedHost<J>>>,
+    running: mpsc::UnboundedReceiver<RunningJob<J>>,
+}
+
+fn gated_queue<J: QueueJob>(config: JobQueueConfig) -> GatedQueue<J> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let host = Arc::new(GatedHost { running: tx });
+    let queue = JobQueue::new(config, Arc::downgrade(&host));
+    GatedQueue {
+        _host: host,
+        queue,
+        running: rx,
+    }
+}
+
+async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
+    for _ in 0..200 {
+        if check() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn plain_removal_behind_registration_keeps_later_submit_or_defer_deferred_until_done() {
+    let GatedQueue {
+        _host,
+        queue,
+        mut running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig {
+        queue_capacity: 4,
+        max_concurrent_jobs: 4,
+    });
+    let jobs: &dyn WorkerJobs = &*queue;
+    let url = "http://drain-race:8000";
+    let id = WorkerId::from_string("w-drain".to_string());
+
+    queue
+        .submit(WorkerJob::Add {
+            spec: Box::new(WorkerSpec::new(url)),
+            mode: WorkerRegistrationMode::ReplaceById {
+                worker_id: id.as_str().to_string(),
+                expected_revision: 1,
+            },
+            asker: WorkerJobAsker::Api,
+            expected_pool_tls_digest: None,
+        })
+        .await
+        .unwrap();
+    let (first_job, put_done) = next(&mut running).await;
+    assert_eq!(first_job.job_type(), WorkerJob::REGISTRATION_TYPE);
+
+    jobs.remove_workers_at(
+        url.to_string(),
+        vec![(id.clone(), 1)],
+        WorkerJobAsker::Health,
+    )
+    .await
+    .unwrap();
+    let (second_job, health_done) = next(&mut running).await;
+    assert_eq!(second_job.job_type(), WorkerJob::REMOVAL_TYPE);
+
+    put_done.send(Ok("replaced".to_string())).unwrap();
+    wait_until(|| queue.get_status(url).is_none(), "PUT status cleared").await;
+
+    assert!(
+        jobs.job_in_flight(url),
+        "health removal must stay visible to job_in_flight after overlapping PUT ends"
+    );
+    let api_delete = WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: Some(HashMap::from([(id.as_str().to_string(), None)])),
+        asker: WorkerJobAsker::Api,
+    };
+    assert_eq!(
+        queue.submit_or_defer(api_delete).await,
+        Ok(false),
+        "DELETE submitted after PUT ended must be deferred while health removal is still draining"
+    );
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        running.try_recv().is_err(),
+        "deferred DELETE must not start before health removal finishes"
+    );
+
+    health_done.send(Ok("drained".to_string())).unwrap();
+    let (kept_job, api_done) = next(&mut running).await;
+    assert!(
+        matches!(
+            kept_job,
+            WorkerJob::Remove {
+                asker: WorkerJobAsker::Api,
+                ..
+            }
+        ),
+        "deferred DELETE must run once health removal finishes"
+    );
+    api_done.send(Ok("removed".to_string())).unwrap();
+    wait_until(|| !jobs.job_in_flight(url), "kept DELETE finished").await;
+    assert!(queue.get_status(url).is_none());
+    assert!(queue.unowned_in_flight.is_empty());
+}
+
+#[tokio::test]
+async fn failed_discovery_upsert_keeps_queued_health_removal_in_flight_and_adopts_status() {
+    let GatedQueue {
+        _host,
+        queue,
+        mut running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig {
+        queue_capacity: 4,
+        max_concurrent_jobs: 1,
+    });
+    let jobs: &dyn WorkerJobs = &*queue;
+    let url = "http://discovery-race:8000";
+    let id = WorkerId::from_string("w-disc".to_string());
+
+    assert_eq!(
+        jobs.add_worker(
+            WorkerSpec::new(url),
+            WorkerRegistrationMode::Upsert,
+            WorkerJobAsker::Discovery,
+        )
+        .await,
+        Ok(true)
+    );
+    let (upsert_job, upsert_done) = next(&mut running).await;
+    assert_eq!(upsert_job.job_type(), WorkerJob::REGISTRATION_TYPE);
+
+    let hold_permit = queue
+        .concurrency_limit
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    jobs.remove_workers_at(url.to_string(), vec![(id, 2)], WorkerJobAsker::Health)
+        .await
+        .unwrap();
+
+    upsert_done.send(Err("probe failed".to_string())).unwrap();
+    wait_until(
+        || {
+            queue
+                .get_status(url)
+                .is_some_and(|status| status.status == "failed")
+        },
+        "upsert failed status",
+    )
+    .await;
+
+    assert!(
+        jobs.job_in_flight(url),
+        "queued health removal must keep job_in_flight true after discovery upsert fails"
+    );
+
+    drop(hold_permit);
+    let (removal_job, health_done) = next(&mut running).await;
+    assert_eq!(removal_job.job_type(), WorkerJob::REMOVAL_TYPE);
+    let status = queue
+        .get_status(url)
+        .expect("health removal adopts status once failed upsert ended");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        (WorkerJob::REMOVAL_TYPE, "processing")
+    );
+
+    health_done.send(Ok("removed".to_string())).unwrap();
+    wait_until(|| !jobs.job_in_flight(url), "health removal finished").await;
+    assert!(queue.get_status(url).is_none());
+    assert!(queue.unowned_in_flight.is_empty());
+}
+
+#[tokio::test]
+async fn failed_overlapping_put_records_terminal_status_after_first_put_clears_entry() {
+    let GatedQueue {
+        _host,
+        queue,
+        mut running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig {
+        queue_capacity: 4,
+        max_concurrent_jobs: 2,
+    });
+    let jobs: &dyn WorkerJobs = &*queue;
+    let put = |url: &str| WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
+        mode: WorkerRegistrationMode::ReplaceById {
+            worker_id: "w-put".to_string(),
+            expected_revision: 1,
+        },
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+
+    let concurrent_url = "http://put-concurrent:8000";
+    queue.submit(put(concurrent_url)).await.unwrap();
+    let (_first, put1_done) = next(&mut running).await;
+    queue.submit(put(concurrent_url)).await.unwrap();
+    let (_second, put2_done) = next(&mut running).await;
+
+    put1_done.send(Ok("replaced".to_string())).unwrap();
+    wait_until(
+        || queue.get_status(concurrent_url).is_none(),
+        "first PUT status cleared",
+    )
+    .await;
+    assert!(
+        jobs.job_in_flight(concurrent_url),
+        "second running PUT must remain in flight after first PUT clears status"
+    );
+
+    put2_done
+        .send(Err("revision mismatch".to_string()))
+        .unwrap();
+    wait_until(
+        || !jobs.job_in_flight(concurrent_url),
+        "second PUT completed",
+    )
+    .await;
+    let status = queue
+        .get_status(concurrent_url)
+        .expect("failed overlapping PUT must record terminal status once first PUT cleared entry");
+    assert_eq!(status.job_type, WorkerJob::REGISTRATION_TYPE);
+    assert_eq!(status.status, "failed");
+    assert_eq!(status.message.as_deref(), Some("revision mismatch"));
+
+    let queued_url = "http://put-queued:8000";
+    queue.submit(put(queued_url)).await.unwrap();
+    let (_first, put1_done) = next(&mut running).await;
+    let hold_permits = queue
+        .concurrency_limit
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .unwrap();
+    queue.submit(put(queued_url)).await.unwrap();
+
+    put1_done.send(Ok("replaced".to_string())).unwrap();
+    wait_until(
+        || queue.get_status(queued_url).is_none(),
+        "first PUT status cleared before second starts",
+    )
+    .await;
+    assert!(
+        jobs.job_in_flight(queued_url),
+        "queued second PUT must remain in flight after first PUT clears status"
+    );
+
+    drop(hold_permits);
+    let (_second, put2_done) = next(&mut running).await;
+    let processing = queue
+        .get_status(queued_url)
+        .expect("queued second PUT adopts processing status once first PUT ended");
+    assert_eq!(processing.job_type, WorkerJob::REGISTRATION_TYPE);
+    assert_eq!(processing.status, "processing");
+
+    put2_done
+        .send(Err("revision mismatch".to_string()))
+        .unwrap();
+    wait_until(|| !jobs.job_in_flight(queued_url), "queued PUT finished").await;
+    let failed = queue
+        .get_status(queued_url)
+        .expect("queued second PUT records failed terminal status");
+    assert_eq!(failed.job_type, WorkerJob::REGISTRATION_TYPE);
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.message.as_deref(), Some("revision mismatch"));
+    assert!(queue.unowned_in_flight.is_empty());
 }
