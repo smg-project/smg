@@ -598,14 +598,24 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
+        let booked_decode = decided.is_some_and(|d| {
+            d.lease.generation == spec.generation()
+                && lease_events::booked_decode_in_flight(d.decision)
+        });
+        let counted_decode = held
+            .filter(|_| request.constraints.counted_on_decode || booked_decode)
+            .and_then(|h| h.pair)
+            .map(|p| (p.decode_id, p.decode_dp_rank));
         let read = || {
-            engine.worker_verdicts(
-                &request.facts,
-                &[prefill, decode],
-                loads,
-                now,
-                held.is_none(),
-            )
+            engine
+                .worker_verdicts(
+                    &request.facts,
+                    &[prefill, decode],
+                    loads,
+                    now,
+                    held.is_none(),
+                )
+                .map(|v| v.discount_decode(counted_decode))
         };
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
@@ -749,7 +759,7 @@ impl<'a> PairLists<'a> {
                 }
             }
             let counted = held.filter(|_| cx.counted_on_decode).and_then(|h| h.pair);
-            let keep = counted.is_none();
+            let keep = counted_decode.is_none();
             let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
             let decode_prep =
                 decode_records.prepare_kept((decode_workers, &live), (decodes, dk, keep));

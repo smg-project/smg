@@ -4,7 +4,7 @@ use std::{
     future::Future,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -1118,4 +1118,219 @@ async fn unobservable_decode_worker_does_not_scan_on_placement_and_wakes_on_swee
     );
     assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
     drop(place_pair(engine, &sides, false, Some(t2)).expect("t2 places after sweep"));
+}
+
+#[tokio::test]
+async fn after_prefill_decode_again_discounts_own_guard_for_request_verdicts() {
+    let mut spec = pair_spec(json!({
+        "decode": [{
+            "limit": 1000,
+            "metrics": [
+                { "name": "candidate.in_flight", "multiplier": 100.0 },
+                { "name": "request.max_output_tokens", "multiplier": 1.0 },
+            ],
+        }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, false);
+    let decode = Arc::clone(&sides.published[1].workers()[0]);
+    let req = |counted: bool| PlaceRequest {
+        max_output_tokens: 950,
+        counted_on_decode: counted,
+        ..sides.request(true)
+    };
+
+    let first = engine.place(&req(false)).expect("first pair places");
+    let pair = PlacedPair::by_engine(first, Stated::nothing()).expect("placed pair");
+    let d_ahead = pair.decode.ahead(None);
+    let p_guard = pair.prefill.guard(None);
+    assert_eq!((decode.load(), stood(engine).0), (1, vec![vec![100.0]]));
+
+    let mut again_result = None;
+    let (moved, d_ahead) = pair.decode.decode_again(d_ahead, |side, _, _| {
+        let res = side.decode_again(&req(true));
+        let worker = res.as_ref().ok().cloned();
+        again_result = Some(res);
+        worker
+    });
+    assert!(moved.is_none(), "idle original decoder stays selected");
+    let chosen = again_result
+        .expect("decode_again ran")
+        .expect("AfterPrefill must discount caller's own ahead guard for RequestVerdicts");
+    assert_eq!(worker_id(chosen.as_ref()), worker_id(decode.as_ref()));
+    assert_eq!(
+        (decode.load(), stood(engine).0),
+        (1, vec![vec![100.0]]),
+        "discounting caller's own guard must not mutate shared load"
+    );
+    drop((p_guard, d_ahead, pair));
+
+    let second = engine.place(&req(false)).expect("second pair places");
+    let pair2 = PlacedPair::by_engine(second, Stated::nothing()).expect("second placed pair");
+    let d2_ahead = pair2.decode.ahead(None);
+    let p2_guard = pair2.prefill.guard(None);
+    let other = WorkerLoadGuard::with_key(Arc::clone(&decode), None);
+    let mut busy_result = None;
+    let (_, d2_ahead) = pair2.decode.decode_again(d2_ahead, |side, _, _| {
+        let res = side.decode_again(&req(true));
+        let worker = res.as_ref().ok().cloned();
+        busy_result = Some(res);
+        worker
+    });
+    assert!(
+        matches!(busy_result, Some(Err(Unplaced::Shed { .. }))),
+        "an additional in-flight request must still fail the 1000-token capacity verdict"
+    );
+    drop((other, p2_guard, d2_ahead, pair2));
+
+    let mut direct = engine.place(&req(false)).expect("direct pair places");
+    direct.sent(Side::Prefill);
+    direct
+        .decode_again(&req(false))
+        .expect("direct Placement::decode_again must discount its own unsent decode booking");
+    drop(direct);
+
+    let mut plain_spec = pair_spec(json!({
+        "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    plain_spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    plain_spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    let plain_engine = counting_hosted(&plain_spec);
+    let p_plain = plain_engine
+        .place(&sides.request(true))
+        .expect("plain pair places");
+    let plain_pair = PlacedPair::by_engine(p_plain, Stated::nothing()).expect("plain placed pair");
+    let dp_ahead = plain_pair.decode.ahead(None);
+    let pp_guard = plain_pair.prefill.guard(None);
+    let mut plain_result = None;
+    let (_, dp_ahead) = plain_pair.decode.decode_again(dp_ahead, |side, _, _| {
+        let mut r = sides.request(true);
+        r.counted_on_decode = true;
+        let res = side.decode_again(&r);
+        let worker = res.as_ref().ok().cloned();
+        plain_result = Some(res);
+        worker
+    });
+    assert!(
+        plain_result.expect("plain decode_again ran").is_ok(),
+        "plain candidate.in_flight limit=1 must also discount caller's own ahead guard"
+    );
+    drop((pp_guard, dp_ahead, plain_pair));
+}
+
+#[tokio::test]
+async fn unobservable_decode_publish_request_room_panic_closes_enforced_queue() {
+    let mut spec = pair_spec(json!({
+        "decode": [{
+            "limit": 1000,
+            "metrics": [
+                { "name": "candidate.in_flight", "multiplier": 100.0 },
+                { "name": "request.max_output_tokens", "multiplier": 1.0 },
+            ],
+        }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = counting_hosted(&spec);
+    let sides = one_each_sides(None, true);
+    let decode = Arc::clone(&sides.published[1].workers()[0]);
+    let decode_url = decode.url().to_owned();
+    let req = |ticket: Option<Ticket>| PlaceRequest {
+        max_output_tokens: 100,
+        ticket,
+        ..sides.request(true)
+    };
+
+    drop(engine.place(&req(None)).expect("warm membership"));
+
+    let fail = Arc::new(AtomicBool::new(true));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fail_hook = Arc::clone(&fail);
+    let reads_hook = Arc::clone(&reads);
+    let url_hook = decode_url.clone();
+    let _hook = on_worker_load(move |w| {
+        if w.url() == url_hook && fail_hook.load(Ordering::SeqCst) {
+            let n = reads_hook.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                n == 0,
+                "simulated panic on publish_request_room load() read"
+            );
+        }
+    });
+
+    let p1 = engine.place(&req(None)).expect("first arrival places");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "threshold read must succeed and publish_request_room read must panic"
+    );
+    let Err(Unplaced::Held(ticket)) = engine.place(&req(None)) else {
+        panic!("panic latched in publish_request_room must close unobservable decode queue");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    fail.store(false, Ordering::SeqCst);
+    engine.sweep(Instant::now());
+    assert!(
+        woke.0.load(Ordering::SeqCst),
+        "restate after clearing panic must reopen decode queue and wake waiter"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let p2 = engine
+        .place(&req(Some(ticket)))
+        .expect("recovered pair places");
+    drop((p1, p2));
+
+    struct Reenter(&'static InProcess, Arc<AtomicBool>);
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            self.0.sweep(Instant::now());
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let engine2 = counting_hosted(&spec);
+    let sides2 = one_each_sides(None, true);
+    let url2 = sides2.published[1].workers()[0].url().to_owned();
+    let req2 = || PlaceRequest {
+        max_output_tokens: 100,
+        ..sides2.request(true)
+    };
+    drop(engine2.place(&req2()).expect("warm membership 2"));
+
+    let reads2 = Arc::new(AtomicUsize::new(0));
+    let reentered = Arc::new(AtomicBool::new(false));
+    let reads2_hook = Arc::clone(&reads2);
+    let reentered_hook = Arc::clone(&reentered);
+    let _hook2 = on_worker_load(move |w| {
+        if w.url() == url2 {
+            let n = reads2_hook.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                std::panic::panic_any(Reenter(engine2, Arc::clone(&reentered_hook)));
+            }
+            assert!(n == 0, "keep decode panicked during reentrant sweep");
+        }
+    });
+
+    let p3 = engine2.place(&req2()).expect("reentrant panic case places");
+    assert!(
+        reentered.load(Ordering::SeqCst),
+        "panic payload must drop after room_lock is released without deadlock"
+    );
+    assert!(
+        matches!(engine2.place(&req2()), Err(Unplaced::Held(_))),
+        "reentrant panic payload must still leave unobservable decode queue closed"
+    );
+    drop(p3);
 }
