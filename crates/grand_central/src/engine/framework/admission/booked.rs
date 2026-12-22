@@ -613,7 +613,7 @@ impl Booking {
         let Some(member) = member_among(senders, load_limits, pool, named) else {
             return;
         };
-        if member.is_retired() {
+        if member.is_suspended() {
             return;
         }
         member.picked(self.part, self.left_in(pool));
@@ -1047,6 +1047,8 @@ impl Admitted {
             in_flight: None,
         };
         let senders = self.senders.load();
+        #[cfg(test)]
+        tests::run_the_put_step();
         if pools & FIRST_POOL != 0 {
             booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
@@ -1066,7 +1068,7 @@ impl Admitted {
         let senders = self.senders.load();
         let member = |pool, named| {
             member_among(&senders, load_limits, pool, named)
-                .filter(|member| !member.is_retired())
+                .filter(|member| !member.is_suspended())
                 .map(|member| Arc::downgrade(&member.load))
         };
         let first = if pools & FIRST_POOL == 0 {

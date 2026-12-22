@@ -1155,6 +1155,10 @@ impl Since {
         self.load.over.load(SeqCst) & RETIRED != 0
     }
 
+    pub(super) fn is_suspended(&self) -> bool {
+        self.load.over.load(SeqCst) & SUSPENDED != 0
+    }
+
     /// Clears `RETIRED` while preserving overload marks for the first restate under
     /// `Admitted::kept`, balancing retired-member accounting.
     pub(super) fn revive(&self) {

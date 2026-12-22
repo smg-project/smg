@@ -4180,6 +4180,10 @@ fn revived_member_keeps_request_room_invalid_until_restated_including_across_con
         !rule.room_for(0, stated_a, (1100, 0)),
         "initial 1000-token room must reject 1100-token prompt"
     );
+    assert!(
+        rule.room_for(0, stated_a, (500, 0)),
+        "initial 1000-token room must accept 500-token prompt"
+    );
 
     // Rebind A -> B so A's `Since` is retired and parked.
     let worker_b = ready_worker(url, MODEL);
@@ -4216,6 +4220,10 @@ fn revived_member_keeps_request_room_invalid_until_restated_including_across_con
         "B -> A rebind must revive A's parked Arc<Since>"
     );
     assert!(
+        !rule.room_for(0, stated_a, (500, 0)),
+        "revive must invalidate stale 1000-token room before restatement completes"
+    );
+    assert!(
         !rule.room_for(0, stated_a, (1100, 0)),
         "revive must keep request room invalid before restatement completes"
     );
@@ -4223,10 +4231,18 @@ fn revived_member_keeps_request_room_invalid_until_restated_including_across_con
     // Concurrent rejudge and room publication while uncounted bits are set must keep room invalid.
     let _ = since_a.rejudged();
     assert!(
+        !rule.room_for(0, stated_a, (500, 0)),
+        "concurrent rejudge before restatement must keep request room invalid"
+    );
+    assert!(
         !rule.room_for(0, stated_a, (1100, 0)),
         "concurrent rejudge before restatement must not publish infinity room"
     );
     let _ = since_a.publish_request_room();
+    assert!(
+        !rule.room_for(0, stated_a, (500, 0)),
+        "concurrent publish_request_room before restatement must keep request room invalid"
+    );
     assert!(
         !rule.room_for(0, stated_a, (1100, 0)),
         "concurrent publish_request_room before restatement must not publish infinity room"
@@ -4235,6 +4251,10 @@ fn revived_member_keeps_request_room_invalid_until_restated_including_across_con
     // Once restatement succeeds, valid 1000-token room rejects 1100 and accepts 500.
     mask_a.store(0, SeqCst);
     assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(1)).1, 0);
+    assert!(
+        rule.room_for(0, stated_a, (500, 0)),
+        "restated 1000-token room must accept 500-token prompt directly"
+    );
     assert_eq!(
         admitted
             .verdicts(&lim, None)
@@ -4264,12 +4284,326 @@ fn revived_member_keeps_request_room_invalid_until_restated_including_across_con
     );
     assert!(since_a.is_retired());
     let _ = since_a.rejudged();
+    assert!(
+        !rule.room_for(0, stated_a, (500, 0)),
+        "rejudge on retired parked Since must invalidate request room"
+    );
     let _ = since_a.publish_request_room();
+    assert!(
+        !rule.room_for(0, stated_a, (500, 0)),
+        "publish_request_room on retired parked Since must keep request room invalid"
+    );
     assert!(
         !rule.room_for(0, stated_a, (1100, 0)),
         "rejudge/publish on retired parked Since must not publish infinity room"
     );
     drop((deferred, list_b, list_b2, token_a2, slice_a));
+}
+
+#[test]
+fn ordinary_rebind_during_put_preserves_booking_across_revival_while_skipping_suspended() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
+        Weak,
+    };
+
+    use smg_worker::test_support::{panicking_reads, PANIC_METADATA};
+
+    let t0 = Instant::now();
+    let clock = Arc::new(DecisionClock::new());
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&sent));
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+
+    let url = "http://put-rebind-a:8000";
+    let mask_a = Arc::new(AtomicU8::new(0));
+    let worker_a = panicking_reads(ready_worker(url, MODEL), Arc::clone(&mask_a));
+    let id = worker_id(&*worker_a);
+    let target = Target {
+        id,
+        ..Target::default()
+    };
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+    let token_a = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a)), &[id], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+
+    let weak_a = Arc::downgrade(&admitted.member_of(&lim, 0, (id, 0)).expect("member A"));
+    let slice_b: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let token_b = Arc::new(());
+    let rebound = Arc::new(AtomicBool::new(false));
+    let admitted_cb = Arc::clone(&admitted);
+    let lim_cb = Arc::clone(&lim);
+    let slice_b_cb = Arc::clone(&slice_b);
+    let token_b_weak = Arc::downgrade(&token_b);
+    let weak_a_cb = Weak::clone(&weak_a);
+    let rebound_cb = Arc::clone(&rebound);
+    let clock_cb = Arc::clone(&clock);
+    let _hook = super::booked::tests::at_the_put(move || {
+        let mut cb_deferred = super::DeferredDrops::default();
+        admitted_cb.staffed_into(
+            &lim_cb,
+            0,
+            (&slice_b_cb, Some(token_b_weak), &[id], None),
+            None,
+            (&clock_cb, t0 + Duration::from_millis(1)),
+            &mut cb_deferred,
+        );
+        let retired_a = weak_a_cb.upgrade().expect("senders snapshot keeps A alive");
+        assert!(retired_a.is_retired(), "stand_as must retire A");
+        assert!(
+            !retired_a.is_suspended(),
+            "ordinary rebind must not mark A suspended"
+        );
+        drop(retired_a);
+        rebound_cb.store(true, SeqCst);
+    });
+    assert!(admitted.record(Key::Seed(1), &lim, Part::default(), FIRST, &target));
+    assert!(
+        rebound.load(SeqCst),
+        "rebind hook must run between senders snapshot and Booking::put"
+    );
+
+    drop((token_b, slice_b));
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(1)).1, 0);
+    let revived = admitted.member_of(&lim, 0, (id, 0)).expect("revived A");
+    let parked_a = weak_a
+        .upgrade()
+        .expect("booking must retain retired A until revival");
+    assert!(
+        Arc::ptr_eq(&parked_a, &revived),
+        "sweep must revive A's parked Since carrying the unsent pick"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "revived A must still count the unsent pick booked across the ordinary rebind"
+    );
+    admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "unbooking must release the pick on revived A"
+    );
+
+    let slice_b2: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let token_b2 = Arc::new(());
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_b2, Some(Arc::downgrade(&token_b2)), &[id], None),
+        None,
+        (&clock, t0 + Duration::from_secs(2)),
+        &mut deferred,
+    );
+    drop((token_b2, slice_b2));
+    mask_a.store(PANIC_METADATA, SeqCst);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(3)).1, 1);
+    mask_a.store(0, SeqCst);
+    let suspended_b2 = admitted
+        .member_of(&lim, 0, (id, 0))
+        .expect("suspended veto entry stays in senders");
+    assert!(
+        suspended_b2.is_suspended(),
+        "failed automatic rebind must mark member suspended"
+    );
+    assert!(admitted.record(Key::Seed(2), &lim, Part::default(), FIRST, &target));
+    assert_eq!(
+        suspended_b2.load.on.read().0,
+        0,
+        "Booking::put must still skip suspended veto entries"
+    );
+    admitted.unbook(Key::Seed(2), FIRST);
+    drop((deferred, token_a, slice_a));
+}
+
+#[test]
+fn ordinary_rebind_between_booking_and_list_placed_preserves_preemption_after_revival() {
+    use std::sync::{
+        atomic::{AtomicU8, Ordering::SeqCst},
+        Weak,
+    };
+
+    use smg_worker::test_support::{panicking_reads, PANIC_METADATA};
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&sent));
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], look::putting_out(), [0]);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+
+    let url_a = "http://list-rebind-a:8000";
+    let url_c = "http://list-rebind-c:8000";
+    let mask_a = Arc::new(AtomicU8::new(0));
+    let worker_a = panicking_reads(ready_worker(url_a, MODEL), Arc::clone(&mask_a));
+    let worker_c = ready_worker(url_c, MODEL);
+    let id_a = worker_id(&*worker_a);
+    let id_c = worker_id(&*worker_c);
+    let target_a = Target {
+        id: id_a,
+        ..Target::default()
+    };
+    let target_c = Target {
+        id: id_c,
+        ..Target::default()
+    };
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+    let slice_c: Arc<[Arc<dyn Worker>]> = Arc::from([worker_c]);
+    let token_a = Arc::new(());
+    let token_c = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a)), &[id_a], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_c, Some(Arc::downgrade(&token_c)), &[id_c], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+
+    let part = Part {
+        tokens: 10,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(admitted.record(Key::Seed(1), &lim, part, FIRST, &target_a));
+    let weak_a = Arc::downgrade(&admitted.member_of(&lim, 0, (id_a, 0)).expect("member A"));
+
+    let slice_bc: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker(url_a, MODEL), ready_worker(url_c, MODEL)]);
+    let token_b = Arc::new(());
+    let listed_slot = Arc::new(parking_lot::Mutex::new(None));
+    let inner_guard = Arc::new(parking_lot::Mutex::new(None));
+    let listed_cb = Arc::clone(&listed_slot);
+    let inner_guard_cb = Arc::clone(&inner_guard);
+    let admitted_cb = Arc::clone(&admitted);
+    let lim_cb = Arc::clone(&lim);
+    let weak_a_cb = Weak::clone(&weak_a);
+    let _hook = at_the_rebind(move |_| {
+        let guard = at_the_rebind(move |_| {
+            let member_a = admitted_cb
+                .member_of(&lim_cb, 0, (id_a, 0))
+                .expect("senders still names A before sync_senders");
+            let parked_a = weak_a_cb.upgrade().expect("booking keeps A alive");
+            assert!(Arc::ptr_eq(&member_a, &parked_a));
+            assert!(member_a.is_retired(), "stand_as must have retired A");
+            assert!(
+                !member_a.is_suspended(),
+                "ordinary rebind must not set SUSPENDED"
+            );
+            let listed = admitted_cb
+                .list_placed(
+                    &lim_cb,
+                    (part, FIRST, -50),
+                    &target_a,
+                    super::put_out::Carried::default(),
+                )
+                .expect("low-priority band must list");
+            *listed_cb.lock() = Some(listed);
+        });
+        *inner_guard_cb.lock() = Some(guard);
+    });
+    admitted.staffed_into(
+        &lim,
+        0,
+        (
+            &slice_bc,
+            Some(Arc::downgrade(&token_b)),
+            &[id_a, id_c],
+            None,
+        ),
+        None,
+        (&clock, t0 + Duration::from_millis(1)),
+        &mut deferred,
+    );
+    drop(inner_guard.lock().take());
+    let listed = listed_slot
+        .lock()
+        .take()
+        .expect("list_placed must run while A is retired in senders");
+
+    assert!(admitted.record(Key::Seed(2), &lim, part, FIRST, &target_a));
+    assert!(admitted.record(Key::Seed(3), &lim, part, FIRST, &target_c));
+    assert_eq!(
+        lim.put_out(0, None),
+        None,
+        "retired parked victim must not be preempted while uncounted"
+    );
+    admitted.unbook(Key::Seed(2), FIRST);
+    admitted.unbook(Key::Seed(3), FIRST);
+
+    drop((token_b, slice_bc, token_c, slice_c));
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(1)).1, 0);
+    let revived = admitted.member_of(&lim, 0, (id_a, 0)).expect("revived A");
+    let parked_a = weak_a.upgrade().expect("booking keeps A alive");
+    assert!(Arc::ptr_eq(&parked_a, &revived));
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(0))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(true),
+        "revived sole worker A must be overloaded by the low-priority booking"
+    );
+    assert_eq!(
+        lim.put_out(0, None),
+        Some(-50),
+        "preemption must succeed after ordinarily retired A revives with its booking"
+    );
+    assert!(listed.was_put_out());
+
+    let list = lim.put_out_list().expect("put-out list");
+    assert!(list.let_go(&listed));
+    assert!(list.ended(&listed));
+    admitted.unbook(Key::Seed(1), FIRST);
+
+    let slice_b2: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url_a, MODEL)]);
+    let token_b2 = Arc::new(());
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_b2, Some(Arc::downgrade(&token_b2)), &[id_a], None),
+        None,
+        (&clock, t0 + Duration::from_secs(2)),
+        &mut deferred,
+    );
+    drop((token_b2, slice_b2));
+    mask_a.store(PANIC_METADATA, SeqCst);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(3)).1, 1);
+    mask_a.store(0, SeqCst);
+    let suspended_b2 = admitted
+        .member_of(&lim, 0, (id_a, 0))
+        .expect("suspended veto stays in senders");
+    assert!(suspended_b2.is_suspended());
+    assert!(
+        admitted.members_of(&lim, FIRST, &target_a)[0].is_none(),
+        "suspended veto entry must still be filtered out of Listed.on"
+    );
+    drop((deferred, token_a, slice_a));
 }
 
 #[test]
