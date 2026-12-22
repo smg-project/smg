@@ -1,4 +1,6 @@
-use super::{backslash_hides_userinfo, redact_urls_in_text, redacted_url};
+use super::{
+    backslash_hides_userinfo, redact_http_urls_in_text, redact_urls_in_text, redacted_url,
+};
 
 #[test]
 fn a_plain_url_reads_byte_for_byte() {
@@ -215,6 +217,64 @@ fn whitespace_free_url_list_is_scanned_in_linear_time() {
     );
     assert!(matches!(shown, std::borrow::Cow::Borrowed(_)));
     assert_eq!(shown, raw);
+
+    let repeated_braces = format!("{{https://a{}x", "}".repeat(50_000));
+    let started = std::time::Instant::now();
+    let shown = redact_http_urls_in_text(&repeated_braces);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "expected linear scan of repeated braces, took {elapsed:?}"
+    );
+    assert!(matches!(shown, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(shown, repeated_braces);
+}
+
+#[test]
+fn http_url_scan_redacts_quoted_and_wrapped_pairs() {
+    for (raw, expected) in [
+        ("https://pwuser:p<w>s3cr3t@host/pw", "https://***@host/pw"),
+        (
+            "https://qtuser:q\"s3cr3t@host/qt (prod)",
+            "https://***@host/qt (prod)",
+        ),
+        ("https://host/q?x=\"y\"&api_key=qtok", "https://host/q"),
+        (
+            "`https://one/mcp?k=1`,`https:/two/mcp?k=2`",
+            "`https://one/mcp`,`https://two/mcp`",
+        ),
+        (
+            "{https://user@one:8443},{https://user@two:8443}",
+            "{https://***@one:8443},{https://***@two:8443}",
+        ),
+        (
+            "{https://user:p{brace}w@one:8443},{https:/user@two:8443}",
+            "{https://***@one:8443},{https://***@two:8443}",
+        ),
+        ("{https://user:p}s3cr3t@one:8443}", "{https://***@one:8443}"),
+        (
+            "{https://host/mcp?filter={}},{https://two/mcp?k=2}",
+            "{https://host/mcp},{https://two/mcp}",
+        ),
+        (
+            "\"https://qtuser:q\"s3cr3t@one:8443\",\"https:/user@two:8443\"",
+            "\"https://***@one:8443\",\"https://***@two:8443\"",
+        ),
+        (
+            "<https://pwuser:p<w>s3cr3t@one/pw>,<https:/user@two/pw>",
+            "<https://***@one/pw>,<https://***@two/pw>",
+        ),
+        (
+            "`https://pwuser:p`<w>s3cr3t@host/pw`",
+            "`https://***@host/pw`",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["pwuser", "qtuser", "s3cr3t", "qtok", "api_key", "user"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
 }
 
 #[test]

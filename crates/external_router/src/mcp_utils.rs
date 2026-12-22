@@ -163,12 +163,12 @@ pub async fn connect_mcp_servers(
 }
 
 fn redact_label(label: &str) -> Cow<'_, str> {
-    let redacted = redact_urls_in_text(label);
-    let trimmed = redacted.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control());
-    if let Cow::Owned(masked) = redact_http_urls_in_text(trimmed) {
-        return Cow::Owned(masked);
+    let trimmed = label.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control());
+    // HTTP(S) first: the `://` pass ends a URL at a `"` in its query and leaves the rest.
+    match redact_http_urls_in_text(trimmed) {
+        Cow::Owned(masked) => Cow::Owned(redact_urls_in_text(&masked).into_owned()),
+        Cow::Borrowed(_) => redact_urls_in_text(label),
     }
-    redacted
 }
 
 fn format_connect_error(err: &McpError, label: &str) -> String {

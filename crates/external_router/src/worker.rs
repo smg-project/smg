@@ -198,25 +198,40 @@ fn http_scheme_len(bytes: &[u8]) -> Option<usize> {
     })
 }
 
-fn is_closing_backtick(text: &str, at: usize, allow_bare_http: bool) -> bool {
+fn is_closing_delim(text: &str, at: usize, allow_bare_http: bool, skip_before: &mut usize) -> bool {
+    if at < *skip_before {
+        return false;
+    }
     let rest = &text[at + 1..];
-    let after_punct = rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\'']);
+    let after_punct = if allow_bare_http {
+        rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\'', '"', '>'])
+    } else {
+        rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\''])
+    };
     let had_punct = after_punct.len() != rest.len();
     let Some(next) = after_punct.chars().next() else {
         return true;
     };
-    if next.is_whitespace() || next.is_control() || matches!(next, '"' | '<' | '>') {
+    if next.is_whitespace()
+        || next.is_control()
+        || (!allow_bare_http && matches!(next, '"' | '<' | '>'))
+    {
         return true;
     }
     let after_open = after_punct
-        .strip_prefix(['(', '[', '{'])
+        .strip_prefix(['(', '[', '{', '<'])
         .unwrap_or(after_punct);
-    let after_open = after_open.strip_prefix(['`', '\'']).unwrap_or(after_open);
-    if !(had_punct || after_open.len() != after_punct.len()) {
-        return false;
+    let after_open = after_open
+        .strip_prefix(['`', '\'', '"'])
+        .unwrap_or(after_open);
+    let is_scheme = (had_punct || after_open.len() != after_punct.len()) && {
+        let next_bytes = after_open.as_bytes();
+        starts_with_scheme(next_bytes) || (allow_bare_http && http_scheme_len(next_bytes).is_some())
+    };
+    if !is_scheme {
+        *skip_before = text.len() - after_punct.len();
     }
-    let next_bytes = after_open.as_bytes();
-    starts_with_scheme(next_bytes) || (allow_bare_http && http_scheme_len(next_bytes).is_some())
+    is_scheme
 }
 
 fn url_span_end(
@@ -227,19 +242,40 @@ fn url_span_end(
 ) -> usize {
     let bytes = text.as_bytes();
     let prev = scheme_start.checked_sub(1).map(|i| bytes[i]);
-    let (mut end, mut in_query) = (text.len(), false);
+    let closing = match prev {
+        Some(b'`') => Some((None, b'`')),
+        Some(b'{') if allow_bare_http => Some((Some(b'{'), b'}')),
+        Some(b'<') if allow_bare_http => Some((Some(b'<'), b'>')),
+        Some(b'(') if allow_bare_http => Some((Some(b'('), b')')),
+        Some(b'[') if allow_bare_http => Some((Some(b'['), b']')),
+        Some(b'"') if allow_bare_http => Some((None, b'"')),
+        Some(b'\'') if allow_bare_http => Some((None, b'\'')),
+        _ => None,
+    };
+    let (mut end, mut in_query, mut depth, mut skip_before) = (text.len(), false, 0usize, 0usize);
     for (offset, ch) in text[after_prefix..].char_indices() {
         let at = after_prefix + offset;
         in_query |= matches!(ch, '?' | '#');
+        let closing_wrapper = match closing {
+            Some((Some(open), _)) if ch == char::from(open) => {
+                depth += 1;
+                false
+            }
+            Some((_, close)) if ch == char::from(close) => {
+                if depth > 0 {
+                    depth -= 1;
+                    false
+                } else {
+                    is_closing_delim(text, at, allow_bare_http, &mut skip_before)
+                }
+            }
+            _ => false,
+        };
         let hard_end = ch.is_whitespace()
             || ch.is_control()
-            || matches!(ch, '"' | '<' | '>')
-            || (ch == '`'
-                && if prev == Some(b'`') {
-                    is_closing_backtick(text, at, allow_bare_http)
-                } else {
-                    !allow_bare_http && !in_query
-                })
+            || (!allow_bare_http && matches!(ch, '"' | '<' | '>'))
+            || closing_wrapper
+            || (ch == '`' && prev != Some(b'`') && !allow_bare_http && !in_query)
             || (!allow_bare_http && !in_query && matches!(ch, '{' | '}'));
         if hard_end {
             end = at;
@@ -256,7 +292,7 @@ fn url_span_end(
                 && at > after_prefix
                 && matches!(
                     bytes[at - 1],
-                    b',' | b';' | b'`' | b'(' | b'[' | b'{' | b'\''
+                    b',' | b';' | b'`' | b'(' | b'[' | b'{' | b'\'' | b'"' | b'<' | b'>'
                 )
                 && http_scheme_len(&bytes[at..]).is_some()
             {
@@ -266,7 +302,7 @@ fn url_span_end(
         }
     }
 
-    if prev == Some(b'`') && bytes.get(end) == Some(&b'`') {
+    if closing.is_some_and(|(_, close)| bytes.get(end) == Some(&close)) {
         return end;
     }
 
@@ -280,6 +316,8 @@ fn url_span_end(
             Some(b'\'') => last == b'\'',
             Some(b'[') => last == b']',
             Some(b'{') => last == b'}',
+            Some(b'"') if allow_bare_http => last == b'"',
+            Some(b'<') if allow_bare_http => last == b'>',
             _ => {
                 matches!(last, b')' | b']' | b'}') && {
                     let open = match last {

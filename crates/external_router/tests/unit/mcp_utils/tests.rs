@@ -1845,6 +1845,41 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "https://pwuser:p<w>s3cr3t@host/pw".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://qtuser:q\"s3cr3t@host/qt (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://host/q?x=\"y\"&api_key=qtok".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "`https://one/mcp?k=1`,`https:/two/mcp?k=2`".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "{https://buser@one:8443},{https://buser@two:8443}".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
@@ -1885,6 +1920,12 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "p1s3cr3t",
             "pair2",
             "p2s3cr3t",
+            "pwuser",
+            "p<w>s3cr3t",
+            "qtuser",
+            "q\"s3cr3t",
+            "qtok",
+            "buser",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1911,6 +1952,11 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "Ignoring MCP tool '[prod] https://***@host/wrap': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool '(https://***@host:8443)': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool 'https://***@h1/a,https://***@h2/b': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/pw': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/qt (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://host/q': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '`https://one/mcp`,`https://two/mcp`': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '{https://***@one:8443},{https://***@two:8443}': no server_url and no connected MCP server of that name",
         ] {
             if !lines.iter().any(|line| line.contains(expected)) {
                 return Err(format!("missing expected warning '{expected}' in {lines:?}"));
@@ -1970,6 +2016,33 @@ fn prefixed_and_wrapped_url_labels_are_redacted() {
         (
             "`https:/btuser:bts3cr3t@host/mcp?x=`&api_key=btsecret`",
             "`https://***@host/mcp`",
+        ),
+        ("https://pwuser:p<w>s3cr3t@host/pw", "https://***@host/pw"),
+        (
+            "https://qtuser:q\"s3cr3t@host/qt (prod)",
+            "https://***@host/qt (prod)",
+        ),
+        ("https://host/q?x=\"y\"&api_key=qtok", "https://host/q"),
+        ("http:/gtuser:p>s3cr3t@host/gt", "http://***@host/gt"),
+        (
+            "`https://one/mcp?k=1`,`https:/two/mcp?k=2`",
+            "`https://one/mcp`,`https://two/mcp`",
+        ),
+        (
+            "{https://user@one:8443},{https://user@two:8443}",
+            "{https://***@one:8443},{https://***@two:8443}",
+        ),
+        (
+            "{https://user:p{brace}w@one:8443},{https:/user@two:8443}",
+            "{https://***@one:8443},{https://***@two:8443}",
+        ),
+        (
+            "\"https://user@one:8443\",\"https://user@two:8443\"",
+            "\"https://***@one:8443\",\"https://***@two:8443\"",
+        ),
+        (
+            "<https://pwuser:p<w>s3cr3t@one/pw>,<https:/pwuser2@two/pw>",
+            "<https://***@one/pw>,<https://***@two/pw>",
         ),
         ("  team  ", "  team  "),
         ("team:prod@v2", "team:prod@v2"),
