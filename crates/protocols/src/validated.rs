@@ -2220,36 +2220,80 @@ fn empty_value_body_poll_fn<T: 'static>() -> Option<EmptyBodyPollFn<T>> {
 }
 
 #[cfg(feature = "axum")]
+type EmptyBodyFn<T> = fn(bool) -> ValidatedJson<T>;
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body(empty_array: bool) -> ValidatedJson<ValueBody> {
+    ValidatedJson(ValueBody(if empty_array {
+        Value::Array(Vec::new())
+    } else {
+        Value::Object(Map::new())
+    }))
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn empty_value_body_fn<T: 'static>() -> Option<EmptyBodyFn<T>> {
+    let mut out: Option<EmptyBodyFn<T>> = None;
+    if let Some(slot) =
+        (&mut out as &mut dyn std::any::Any).downcast_mut::<Option<EmptyBodyFn<ValueBody>>>()
+    {
+        *slot = Some(empty_value_body);
+    }
+    out
+}
+
+#[cfg(feature = "axum")]
+macro_rules! parse_value_body {
+    (@empty $empty_ready:expr, $arr:expr) => {
+        Ok($empty_ready($arr))
+    };
+    (@empty $empty_ready:expr, $arr:expr, $wrap:path) => {
+        $empty_ready($arr)
+    };
+    (@wrap $val:expr) => {
+        $val
+    };
+    (@wrap $val:expr, $wrap:path) => {
+        $wrap($val)
+    };
+    ($T:ty, $bytes:expr, $empty_ready:expr $(, $wrap:path)?) => {{
+        if $bytes.len() == 2 {
+            if $bytes.as_ref() == b"{}" {
+                drop($bytes);
+                return parse_value_body!(@empty $empty_ready, false $(, $wrap)?);
+            }
+            if $bytes.as_ref() == b"[]" {
+                drop($bytes);
+                return parse_value_body!(@empty $empty_ready, true $(, $wrap)?);
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(&$bytes) {
+            let mut de = serde_json::Deserializer::from_str(text);
+            let parsed = <$T>::deserialize(&mut de);
+            if parsed.is_ok() && de.end().is_ok() {
+                drop(de);
+                drop($bytes);
+                return match parsed {
+                    Ok(data) => parse_value_body!(@wrap Ok(ValidatedJson(data)) $(, $wrap)?),
+                    Err(err) => parse_value_body!(@wrap Err(json_parse_rejection(&err)) $(, $wrap)?),
+                };
+            }
+        }
+        #[cfg(test)]
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(calls.get() + 1));
+        parse_value_body!(@wrap stock($bytes) $(, $wrap)?)
+    }};
+}
+
+#[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_value_body<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
     empty_ready: EmptyBodyPollFn<T>,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
-    if bytes.len() == 2 {
-        if bytes.as_ref() == b"{}" {
-            drop(bytes);
-            return empty_ready(false);
-        }
-        if bytes.as_ref() == b"[]" {
-            drop(bytes);
-            return empty_ready(true);
-        }
-    }
-    if let Ok(text) = std::str::from_utf8(&bytes) {
-        let mut de = serde_json::Deserializer::from_str(text);
-        let parsed = T::deserialize(&mut de);
-        if parsed.is_ok() && de.end().is_ok() {
-            drop(de);
-            drop(bytes);
-            return match parsed {
-                Ok(data) => std::task::Poll::Ready(Ok(ValidatedJson(data))),
-                Err(err) => std::task::Poll::Ready(Err(json_parse_rejection(&err))),
-            };
-        }
-    }
-    #[cfg(test)]
-    STOCK_FALLBACK_CALLS.with(|calls| calls.set(calls.get() + 1));
-    std::task::Poll::Ready(stock(bytes))
+    parse_value_body!(T, bytes, empty_ready, std::task::Poll::Ready)
 }
 
 /// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
@@ -2306,12 +2350,8 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
         }
         return stock(Bytes::new());
     }
-    if let Some(empty_ready) = empty_value_body_poll_fn::<T>() {
-        let fallback = bytes.clone();
-        return match typed_poll_value_body(bytes, empty_ready) {
-            std::task::Poll::Ready(res) => res,
-            std::task::Poll::Pending => stock(fallback),
-        };
+    if let Some(empty_ready) = empty_value_body_fn::<T>() {
+        return parse_value_body!(T, bytes, empty_ready);
     }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
@@ -2337,8 +2377,8 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
 }
 
 /// Serves only the unreachable `Err` arm after `if let Ok(data) = &mut parsed` in
-/// `typed`/`typed_poll` (`check` only borrows the payload) and after `if parsed.is_ok() &&
-/// de.end().is_ok()` in `typed_poll_value_body`.
+/// `typed`/`typed_poll`/`typed_poll_messages` (`check` only borrows the payload) and after
+/// `if parsed.is_ok() && de.end().is_ok()` in `typed`/`typed_poll_value_body`.
 #[cfg(feature = "axum")]
 #[cold]
 fn json_parse_rejection(err: &serde_json::Error) -> Response {
@@ -8401,7 +8441,55 @@ mod pool_tests {
 
     #[tokio::test]
     async fn value_body_empty_fast_path_and_presized_map_match_stock_parity() {
-        async fn check_vb(raw: &[u8], expect_fb: usize) {
+        async fn assert_parity(
+            raw: &[u8],
+            label: &str,
+            actual: Result<ValidatedJson<ValueBody>, Response>,
+            expected: Result<ValidatedJson<ValueBody>, Response>,
+            exact_wire: Option<&str>,
+        ) {
+            match (actual, expected) {
+                (Ok(ValidatedJson(ValueBody(a))), Ok(ValidatedJson(ValueBody(b)))) => {
+                    let actual_str = a.to_string();
+                    assert_eq!(
+                        actual_str,
+                        b.to_string(),
+                        "{label} wire mismatch raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    if let Some(expected_wire) = exact_wire {
+                        assert_eq!(actual_str, expected_wire, "{label} explicit wire mismatch");
+                    }
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.status(), b.status());
+                    assert_eq!(
+                        a.extensions().get::<RejectionCode>(),
+                        b.extensions().get::<RejectionCode>()
+                    );
+                    let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(
+                        ab,
+                        bb,
+                        "{label} err body raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (d, e) => panic!(
+                    "{label} ok/err mismatch ({},{}) raw={:?}",
+                    d.is_ok(),
+                    e.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+        }
+
+        async fn check_vb(raw: &[u8], expect_fb: usize, exact_wire: Option<&str>) {
             let bytes = Bytes::copy_from_slice(raw);
             let req = Request::builder()
                 .method("POST")
@@ -8416,37 +8504,14 @@ mod pool_tests {
                 "single-frame fallback mismatch raw={:?}",
                 String::from_utf8_lossy(raw)
             );
-            let expected = stock::<ValueBody>(bytes.clone());
-            match (direct, expected) {
-                (Ok(ValidatedJson(ValueBody(a))), Ok(ValidatedJson(ValueBody(b)))) => {
-                    assert_eq!(
-                        a.to_string(),
-                        b.to_string(),
-                        "wire mismatch raw={:?}",
-                        String::from_utf8_lossy(raw)
-                    );
-                }
-                (Err(a), Err(b)) => {
-                    assert_eq!(a.status(), b.status());
-                    assert_eq!(
-                        a.extensions().get::<RejectionCode>(),
-                        b.extensions().get::<RejectionCode>()
-                    );
-                    let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
-                        .await
-                        .unwrap_or_default();
-                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
-                        .await
-                        .unwrap_or_default();
-                    assert_eq!(ab, bb, "err body raw={:?}", String::from_utf8_lossy(raw));
-                }
-                (d, e) => panic!(
-                    "ok/err mismatch ({},{}) raw={:?}",
-                    d.is_ok(),
-                    e.is_ok(),
-                    String::from_utf8_lossy(raw)
-                ),
-            }
+            assert_parity(
+                raw,
+                "single",
+                direct,
+                stock::<ValueBody>(bytes.clone()),
+                exact_wire,
+            )
+            .await;
             if raw.len() >= 2 {
                 struct PendingPair(std::collections::VecDeque<Option<Bytes>>);
                 impl http_body::Body for PendingPair {
@@ -8489,82 +8554,115 @@ mod pool_tests {
                     "pending-frame fallback mismatch raw={:?}",
                     String::from_utf8_lossy(raw)
                 );
-                let expected = stock::<ValueBody>(bytes);
-                assert_eq!(
-                    pending.is_ok(),
-                    expected.is_ok(),
-                    "pending ok/err mismatch raw={:?}",
-                    String::from_utf8_lossy(raw)
-                );
+                assert_parity(
+                    raw,
+                    "pending",
+                    pending,
+                    stock::<ValueBody>(bytes),
+                    exact_wire,
+                )
+                .await;
             }
         }
 
-        let cases: &[(&[u8], usize)] = &[
-            (b"{}", 0),
-            (b"[]", 0),
-            (b"  { \t\r\n } \n ", 0),
-            (b"{  }", 0),
-            (br#"{"a":1}"#, 0),
-            (br#"{"a":1,"b":"two"}"#, 0),
-            (br#"{"a":1,"b":2,"c":3}"#, 0),
-            (br#"{"a":1,"b":2,"c":3,"d":4}"#, 0),
-            (br#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#, 0),
+        let cases: &[(&[u8], usize, Option<&str>)] = &[
+            (b"{}", 0, Some("{}")),
+            (b"[]", 0, Some("[]")),
+            (b"  { \t\r\n } \n ", 0, Some("{}")),
+            (b"{  }", 0, Some("{}")),
+            (br#"{"a":1}"#, 0, Some(r#"{"a":1}"#)),
+            (br#"{"a":1,"b":"two"}"#, 0, Some(r#"{"a":1,"b":"two"}"#)),
+            (br#"{"a":1,"b":2,"c":3}"#, 0, Some(r#"{"a":1,"b":2,"c":3}"#)),
+            (
+                br#"{"a":1,"b":2,"c":3,"d":4}"#,
+                0,
+                Some(r#"{"a":1,"b":2,"c":3,"d":4}"#),
+            ),
+            (
+                br#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#,
+                0,
+                Some(r#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#),
+            ),
             (
                 br#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8}"#,
                 0,
+                Some(r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8}"#),
             ),
-            (br#"{"metadata":{"a":1,"a":2},"other":{"x":1}}"#, 0),
+            (br#"{"metadata":{"a":1,"a":2},"other":{"x":1}}"#, 0, None),
             (
                 br#"{"metadata":{"$serde_json::private::RawValue":"[]"}}"#,
                 0,
+                None,
             ),
-            (br#"{"metadata":{"$serde_json::private::Number":"123"}}"#, 0),
-            (br#"{"$serde_json::private::RawValue":"[]"}"#, 0),
-            (br#"{"other":{"$serde_json::private::RawValue":"[]"}}"#, 0),
-            (br#"[1,"two",true,false,null,{"a":1}]"#, 0),
-            (b"  [\n  1,\n  2,\n  3\n]", 0),
-            (br#""hello\n\"world\"\tcaf\u00e9""#, 0),
-            (b"123456789", 0),
-            (b"null", 0),
-            (b"", 1),
-            (b"   \t\n ", 1),
-            (b"{", 1),
-            (b"}", 1),
-            (b"{}{}", 1),
-            (b"{} trailing", 1),
-            (b"{\x0b}", 1),
-            (b"{\x0c}", 1),
-            ("\u{FEFF}{}".as_bytes(), 1),
-            (b"{\xff}", 1),
-            (b"{\"a\":\"bad\xff\"}", 1),
-            (br#"{"a":1,"a":2}"#, 1),
-            (br#"{"a":1,"a":bad}"#, 1),
-            (br#"{"a":1,"b":2,"a":3}"#, 1),
-            (br#"{"a":1,"b":2,"b":3}"#, 1),
-            (br#"{"a":1,"b":2,"c":3,"a":4}"#, 1),
-            (br#"{"a":1,"b":2,"c":3,"c":4}"#, 1),
-            (br#"{"a":1,"b":2,"c":3,"d":4,"b":5}"#, 1),
-            (br#"{"metadata":{},"metadata":{}}"#, 1),
-            (br#"{"other":{"x":1,"x":2}}"#, 1),
+            (
+                br#"{"metadata":{"$serde_json::private::Number":"123"}}"#,
+                0,
+                None,
+            ),
+            (br#"{"$serde_json::private::RawValue":"[]"}"#, 0, None),
+            (
+                br#"{"other":{"$serde_json::private::RawValue":"[]"}}"#,
+                0,
+                None,
+            ),
+            (br#"[1,"two",true,false,null,{"a":1}]"#, 0, None),
+            (b"  [\n  1,\n  2,\n  3\n]", 0, Some("[1,2,3]")),
+            (br#""hello\n\"world\"\tcaf\u00e9""#, 0, None),
+            (b"123456789", 0, Some("123456789")),
+            (b"null", 0, Some("null")),
+            (b"", 1, None),
+            (b"   \t\n ", 1, None),
+            (b"{", 1, None),
+            (b"}", 1, None),
+            (b"{}{}", 1, None),
+            (b"{} trailing", 1, None),
+            (b"{\x0b}", 1, None),
+            (b"{\x0c}", 1, None),
+            ("\u{FEFF}{}".as_bytes(), 1, None),
+            (b"{\xff}", 1, None),
+            (b"{\"a\":\"bad\xff\"}", 1, None),
+            (br#"{"a":1,"a":2}"#, 1, None),
+            (br#"{"a":1,"a":bad}"#, 1, None),
+            (br#"{"a":1,"b":2,"a":3}"#, 1, None),
+            (br#"{"a":1,"b":2,"b":3}"#, 1, None),
+            (br#"{"a":1,"b":2,"c":3,"a":4}"#, 1, None),
+            (br#"{"a":1,"b":2,"c":3,"c":4}"#, 1, None),
+            (br#"{"a":1,"b":2,"c":3,"d":4,"b":5}"#, 1, None),
+            (br#"{"metadata":{},"metadata":{}}"#, 1, None),
+            (br#"{"other":{"x":1,"x":2}}"#, 1, None),
             (
                 br#"{"metadata":{"$serde_json::private::RawValue":"not_json"}}"#,
                 1,
+                None,
             ),
-            (br#"{"metadata":{"$serde_json::private::RawValue":123}}"#, 1),
+            (
+                br#"{"metadata":{"$serde_json::private::RawValue":123}}"#,
+                1,
+                None,
+            ),
             (
                 br#"{"metadata":{"$serde_json::private::RawValue":"[]","x":1}}"#,
                 1,
+                None,
             ),
         ];
-        for &(raw, fb) in cases {
-            check_vb(raw, fb).await;
+        for &(raw, fb, exact_wire) in cases {
+            check_vb(raw, fb, exact_wire).await;
         }
         for depth in 126..=129 {
             let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
             let raw = format!(r#"{{"a":{nested}}}"#);
             let expect_fb = usize::from(stock::<ValueBody>(Bytes::from(raw.clone())).is_err());
-            check_vb(raw.as_bytes(), expect_fb).await;
+            check_vb(raw.as_bytes(), expect_fb, None).await;
         }
+        let nine_keys = json!({
+            "z": 0, "a": 1, "m": 2, "b": 3, "k": 4, "c": 5, "d": 6, "e": 7, "f": 8
+        });
+        let expected_nine = nine_keys.to_string();
+        let ValueBody(from_val) =
+            serde_json::from_value(nine_keys.clone()).expect("9-key from_value succeeds");
+        assert_eq!(from_val, nine_keys);
+        assert_eq!(from_val.to_string(), expected_nine);
         assert!(matches!(
             typed::<ValueBody>(Bytes::from_static(b"{}")),
             Ok(ValidatedJson(ValueBody(Value::Object(m)))) if m.is_empty()
