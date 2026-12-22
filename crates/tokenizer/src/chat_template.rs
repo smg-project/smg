@@ -1090,6 +1090,10 @@ pub struct ChatTemplateParams<'a> {
     pub prepared_tools: Option<&'a PreparedTools>,
 }
 
+/// Maximum byte length retained in one native tool-schema slot on [`PreparedTools`].
+/// Checked before charging [`TojsonBudget`] so oversized single schemas stay uncached.
+pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
+
 /// Output format of a native tool-schema text slot on [`PreparedTools`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeToolsFormat {
@@ -1121,7 +1125,8 @@ pub struct PreparedTools {
     /// as these were, for a checkpoint whose own tokenizer class reads them
     /// so ([`Self::key_sorted`]); made on the first such render.
     key_sorted: OnceLock<Box<PreparedTools>>,
-    /// Lazily cached DeepSeek tool-schema text charged to [`TojsonBudget`].
+    /// Lazily cached DeepSeek tool-schema text, capped at
+    /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
     deepseek_schemas: OnceLock<Option<String>>,
 }
 
@@ -1205,9 +1210,9 @@ impl PreparedTools {
 
     /// Renders and lazily caches `format`'s native tool-schema text when `tools`
     /// is the non-empty slice owned immutably by `TojsonBudget` for `&self`'s
-    /// lifetime. Kept bytes are charged to `TojsonBudget` (already counted in
-    /// the gateway's set weight); misses and over-budget renders return
-    /// `Cow::Owned` and builder errors leave the slot unset.
+    /// lifetime. Outputs past [`MAX_NATIVE_TOOLS_TEXT_BYTES`] stay uncached;
+    /// smaller outputs charge `TojsonBudget` before retaining. Misses and
+    /// uncached renders return `Cow::Owned`; errors leave the slot unset.
     pub(crate) fn native_tools_text(
         &self,
         tools: &[JsonValue],
@@ -1245,9 +1250,14 @@ impl PreparedTools {
                         .or_insert(0) += 1;
                 }
                 let text = format.build(self.tools())?;
-                if self
-                    .budget
-                    .try_charge_with(CacheKind::Native, text.len(), 0, None, Some(&guard))
+                if text.len() <= MAX_NATIVE_TOOLS_TEXT_BYTES
+                    && self.budget.try_charge_with(
+                        CacheKind::Native,
+                        text.len(),
+                        0,
+                        None,
+                        Some(&guard),
+                    )
                 {
                     let stored = slot.get_or_init(|| Some(text));
                     stored.as_deref().map(Cow::Borrowed)
