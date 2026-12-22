@@ -5,7 +5,7 @@ use std::{
 
 use axum::{http::HeaderValue, response::Response};
 use futures_util::future::join_all;
-use openai_protocol::{model_card::ModelCard, models::ListModelsResponse, worker::ProviderType};
+use openai_protocol::{model_card::ModelCard, models::ListModelsResponse};
 use parking_lot::Mutex;
 use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
@@ -14,7 +14,9 @@ use smg_worker::{
         basic::{try_http_client, RuntimeType, Worker},
         endpoint::Endpoint,
     },
-    registry::{ExternalReadinessScope, Generation, RoutingPool},
+    registry::{
+        ExternalReadinessScope, Generation, ModelProviderGroup, RoutingPool, RoutingSnapshot,
+    },
 };
 use tokio::sync::OnceCell;
 
@@ -84,12 +86,28 @@ fn router_takes(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -
     router.is_none_or(|router| router.takes(worker.default_provider()))
 }
 
-fn router_takes_model(
-    router: Option<&ExternalRouterSpec>,
-    worker: &Arc<dyn Worker>,
+fn external_scope_workers<'a>(
+    routing: &'a RoutingSnapshot,
+    router: Option<ExternalRouterSpec>,
     model_id: &str,
-) -> bool {
-    router.is_none_or(|router| router.takes(worker.effective_provider_for_model(model_id).as_ref()))
+) -> (impl Iterator<Item = &'a Arc<dyn Worker>> + 'a, bool) {
+    let overrides = routing
+        .model_provider_group(model_id)
+        .map_or(&[][..], ModelProviderGroup::overrides);
+    let takes_override = move |w: &Arc<dyn Worker>, prov: &_| {
+        w.metadata().spec.runtime_type == RuntimeType::External
+            && router.is_some_and(|r| !r.takes(w.default_provider()) && r.takes(Some(prov)))
+    };
+    let has_override = overrides.iter().any(|(w, p)| takes_override(w, p));
+    let by_default = routing
+        .external_provider_groups()
+        .iter()
+        .filter(move |(prov, _)| router.is_none_or(|r| r.takes(prov.as_ref())))
+        .flat_map(|(_, workers)| workers.iter());
+    let by_override = overrides
+        .iter()
+        .filter_map(move |(w, p)| takes_override(w, p).then_some(w));
+    (by_default.chain(by_override), has_override)
 }
 
 impl<'a> WorkerSelector<'a> {
@@ -208,24 +226,19 @@ impl<'a> WorkerSelector<'a> {
         );
         let readiness_before = self.registry.external_readiness_generation(scope);
         let fleet = self.registry.global_generation();
-        let in_scope = |w: &Arc<dyn Worker>| router_takes_model(router, w, req.model_id);
         let eligible = |w: &Arc<dyn Worker>| {
             Self::matches_worker_filters(w, req)
                 && (!req.require_realtime_capable || w.is_realtime_capable())
         };
         let (mut could_serve, mut others) = (Vec::new(), Vec::new());
-        let mut has_override_outside_default = false;
-        for w in fleet.pool(RoutingPool::External).iter() {
-            if in_scope(w) {
-                if router.is_some_and(|r| !r.takes(w.default_provider())) {
-                    has_override_outside_default = true;
-                }
-                if w.is_healthy() {
-                    if eligible(w) {
-                        could_serve.push(Arc::clone(w));
-                    } else {
-                        others.push(Arc::clone(w));
-                    }
+        let (scope_before, has_override_before) =
+            external_scope_workers(fleet.routing(), req.router, req.model_id);
+        for w in scope_before {
+            if w.is_healthy() {
+                if eligible(w) {
+                    could_serve.push(Arc::clone(w));
+                } else {
+                    others.push(Arc::clone(w));
                 }
             }
         }
@@ -245,15 +258,16 @@ impl<'a> WorkerSelector<'a> {
                 )
             } else if complete && {
                 let after = self.registry.global_generation();
+                let (scope_after, has_override_after) =
+                    external_scope_workers(after.routing(), req.router, req.model_id);
                 let same_readiness = req.runtime_type.is_some_and(|r| r != RuntimeType::External)
-                    || (!has_override_outside_default
+                    || (!has_override_before
+                        && !has_override_after
                         && readiness_before.is_some()
                         && readiness_before == self.registry.external_readiness_generation(scope));
                 (same_readiness && Arc::ptr_eq(fleet.members(), after.members())) || {
-                    let mut now: Vec<_> = after
-                        .pool(RoutingPool::External)
-                        .iter()
-                        .filter(|w| in_scope(w) && eligible(w) && w.is_healthy())
+                    let mut now: Vec<_> = scope_after
+                        .filter(|w| eligible(w) && w.is_healthy())
                         .cloned()
                         .collect();
                     could_serve.sort_unstable_by_key(|w| Arc::as_ptr(w).cast::<()>());
@@ -268,6 +282,45 @@ impl<'a> WorkerSelector<'a> {
         })
     }
 
+    fn candidates<'b>(
+        routing: &'b RoutingSnapshot,
+        req: &'b SelectWorkerRequest<'_>,
+        keep: impl Fn(&Arc<dyn Worker>) -> bool + 'b,
+    ) -> impl Iterator<Item = &'b Arc<dyn Worker>> + 'b {
+        let group = routing.model_provider_group(req.model_id);
+        let filter_router = req.router.filter(|router| {
+            routing.has_multiple_default_providers(
+                req.worker_type,
+                req.connection_mode,
+                req.runtime_type,
+            ) || group.is_some_and(|g| {
+                g.overrides().iter().any(|(w, prov)| {
+                    Self::matches_worker_filters(w, req)
+                        && !router.takes(w.default_provider())
+                        && router.takes(Some(prov))
+                })
+            })
+        });
+        let supporters = group
+            .map_or(&[][..], ModelProviderGroup::supporters)
+            .iter()
+            .map(|(w, prov)| (w, prov.as_ref()));
+        let wildcards = routing
+            .wildcard_workers()
+            .iter()
+            .map(|w| (w, w.default_provider()));
+        supporters
+            .chain(wildcards)
+            .filter_map(move |(w, effective)| {
+                (Self::matches_worker_filters(w, req)
+                    && keep(w)
+                    && (!req.require_realtime_capable || w.is_realtime_capable())
+                    && filter_router
+                        .is_none_or(|r| r.takes(w.default_provider()) || r.takes(effective)))
+                .then_some(w)
+            })
+    }
+
     /// The shed path takes the same pool without the `is_available()` veto, so the shed verdict
     /// describes exactly what selection saw.
     fn candidate_pool(
@@ -275,29 +328,19 @@ impl<'a> WorkerSelector<'a> {
         req: &SelectWorkerRequest<'_>,
         require_available: bool,
     ) -> Vec<Arc<dyn Worker>> {
-        let workers: Vec<_> = self
-            .registry
-            .get_routing_workers()
-            .iter()
-            .filter(|worker| Self::matches_worker_filters(worker, req))
-            .filter(|worker| !require_available || worker.is_available())
-            .cloned()
-            .collect();
-        let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router, req.model_id),
-            None => workers,
-        };
-        candidates
-            .into_iter()
-            .filter(|w| w.supports_model(req.model_id))
-            .filter(|w| !req.require_realtime_capable || w.is_realtime_capable())
-            .collect()
+        let fleet = self.registry.global_generation();
+        Self::candidates(fleet.routing(), req, move |w| {
+            !require_available || w.is_available()
+        })
+        .cloned()
+        .collect()
     }
 
     fn find_best_worker(&self, req: &SelectWorkerRequest<'_>) -> Option<Arc<dyn Worker>> {
-        self.candidate_pool(req, true)
-            .into_iter()
+        let fleet = self.registry.global_generation();
+        Self::candidates(fleet.routing(), req, |w| w.is_available())
             .min_by_key(|w| w.load())
+            .cloned()
     }
 
     /// `None` when the pool is not all-vetoed or nothing in it is routable, so the usual miss
@@ -334,22 +377,11 @@ impl<'a> WorkerSelector<'a> {
 
     /// Ignores the circuit breaker, to tell "model not found" from "all workers circuit-broken".
     fn any_worker_supports_model(&self, req: &SelectWorkerRequest<'_>) -> bool {
-        let workers: Vec<_> = self
-            .registry
-            .get_routing_workers()
-            .iter()
-            .filter(|worker| Self::matches_worker_filters(worker, req))
-            .filter(|worker| worker.is_healthy())
-            .cloned()
-            .collect();
-        let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router, req.model_id),
-            None => workers,
-        };
-        candidates.iter().any(|w| {
-            w.supports_model(req.model_id)
-                && (!req.require_realtime_capable || w.is_realtime_capable())
+        Self::candidates(self.registry.global_generation().routing(), req, |w| {
+            w.is_healthy()
         })
+        .next()
+        .is_some()
     }
 
     fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
@@ -391,32 +423,6 @@ impl<'a> WorkerSelector<'a> {
             .await
             .is_ok_and(|results| results.iter().all(Result::is_ok))
     }
-}
-
-/// In multi-provider setups, keep only the workers `router` takes for `model_id`. In
-/// single-provider (or no-provider) setups, return all workers unchanged.
-fn filter_by_router(
-    mut workers: Vec<Arc<dyn Worker>>,
-    router: &ExternalRouterSpec,
-    model_id: &str,
-) -> Vec<Arc<dyn Worker>> {
-    let Some((first, rest)) = workers.split_first() else {
-        return workers;
-    };
-    if rest.is_empty() {
-        return workers;
-    }
-    let first_default = first.default_provider();
-    let first_effective = first.effective_provider_for_model(model_id);
-    let has_multiple_providers = rest.iter().any(|w| {
-        w.default_provider() != first_default
-            || w.effective_provider_for_model(model_id) != first_effective
-    });
-
-    if has_multiple_providers {
-        workers.retain(|w| router.takes(w.effective_provider_for_model(model_id).as_ref()));
-    }
-    workers
 }
 
 async fn refresh_worker_models(
@@ -522,7 +528,7 @@ fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use openai_protocol::worker::WorkerSpec;
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
     use smg_external_router::known;
     use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
 
@@ -2086,7 +2092,7 @@ mod tests {
             registry.external_readiness_generation(scope)
         );
         assert_eq!(checks.load(Ordering::Relaxed), 1);
-        assert_eq!(health_checks.load(Ordering::Relaxed), 2);
+        assert_eq!(health_checks.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -2158,7 +2164,7 @@ mod tests {
         assert!(Arc::ptr_eq(before.members(), after.members()));
         assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
         assert_eq!(checks.load(Ordering::Relaxed), 1);
-        assert_eq!(health_checks.load(Ordering::Relaxed), 2);
+        assert_eq!(health_checks.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -2923,5 +2929,595 @@ mod tests {
             .expect_err("demoted override worker must not confirm 404");
         server.abort();
         assert_eq!(status_and_code(&demote_refusal), INVENTORY_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn single_router_mode_keeps_providerless_workers_with_non_matching_card_providers() {
+        use axum::{routing::get, Json, Router};
+
+        use crate::workflow::steps::external::{group_models_into_cards, ModelInfo};
+
+        let info = |id: &str| ModelInfo {
+            id: id.to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        };
+        let registry = WorkerRegistry::new();
+        let gw_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:18140")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(group_models_into_cards(vec![
+                    info("gemini-2.5-pro"),
+                    info("claude-3-5-sonnet"),
+                ]))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let gw_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:18141")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(group_models_into_cards(vec![info("llama-3")]))
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register(Arc::clone(&gw_a)).expect("register gw_a");
+        registry.register(Arc::clone(&gw_b)).expect("register gw_b");
+
+        let selector = WorkerSelector::new(&registry);
+        for model in ["gemini-2.5-pro", "claude-3-5-sonnet"] {
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: model,
+                    router: Some(known::OPENAI),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|resp| {
+                    panic!(
+                        "single-router OpenAI mode must select providerless worker for {model}: {:?}",
+                        status_and_code(&resp)
+                    )
+                });
+            assert_eq!(picked.url(), "http://127.0.0.1:18140");
+        }
+
+        let ant_registry = WorkerRegistry::new();
+        let gw_oai: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:18142")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(group_models_into_cards(vec![info("gpt-4o")]))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let gw_ant: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:18143")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(group_models_into_cards(vec![info("claude-3-5-sonnet")]))
+                .health_config(no_health_check())
+                .build(),
+        );
+        ant_registry.register(gw_oai).expect("register gw_oai");
+        ant_registry.register(gw_ant).expect("register gw_ant");
+        let picked_ant = WorkerSelector::new(&ant_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gpt-4o",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|resp| {
+                panic!(
+                    "single-router Anthropic mode must select providerless worker for gpt-4o: {:?}",
+                    status_and_code(&resp)
+                )
+            });
+        assert_eq!(picked_ant.url(), "http://127.0.0.1:18142");
+
+        let app = Router::new().route(
+            "/gw-a/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "gemini-2.5-pro"}]})) }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let refresh_registry = WorkerRegistry::new();
+        let gw_a_url = format!("http://{addr}/gw-a");
+        let gw_a_refresh: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&gw_a_url)
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(group_models_into_cards(vec![info("gemini-2.5-pro")]))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let gw_b_refresh: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:18144")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(group_models_into_cards(vec![info("llama-3")]))
+                .health_config(no_health_check())
+                .build(),
+        );
+        refresh_registry
+            .register(Arc::clone(&gw_a_refresh))
+            .expect("register gw_a_refresh");
+        refresh_registry
+            .register(gw_b_refresh)
+            .expect("register gw_b_refresh");
+        assert!(refresh_registry.refresh_models(&gw_a_refresh, vec![ModelCard::new("other")]));
+
+        let refreshed = WorkerSelector::new(&refresh_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gemini-2.5-pro",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await;
+        server.abort();
+        let refreshed = refreshed.unwrap_or_else(|resp| {
+            panic!(
+                "single-router OpenAI refresh must include providerless worker: {:?}",
+                status_and_code(&resp)
+            )
+        });
+        assert_eq!(refreshed.url(), gw_a_url);
+    }
+
+    #[tokio::test]
+    async fn selection_support_checks_and_refresh_avoid_per_worker_model_lookups() {
+        use std::{
+            any::Any,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use async_trait::async_trait;
+        use axum::{routing::get, Json, Router};
+        use smg_worker::{
+            connection::engine::EngineConnection,
+            health::{
+                circuit_breaker::{CircuitBreakerConfig, CircuitState},
+                resilience::ResolvedResilience,
+            },
+            identity::{
+                basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+                error::WorkerResult,
+            },
+            worker::WorkerStatus,
+        };
+
+        #[derive(Debug)]
+        struct CountingLookupWorker(BasicWorker, Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Worker for CountingLookupWorker {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.0.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.0.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.0.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.0.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.0.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.0.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.0.load()
+            }
+            fn increment_load(&self) {
+                self.0.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.0.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.0.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.0.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.0.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.0.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.0.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.0.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.0.metadata()
+            }
+            fn is_available(&self) -> bool {
+                self.0.is_available()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.0.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.0.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.0.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.0.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.0.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.0.http_client_handle_if_initialized()
+            }
+            fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.effective_provider_for_model(model_id)
+            }
+            fn supports_model(&self, model_id: &str) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.supports_model(model_id)
+            }
+            fn models(&self) -> Vec<ModelCard> {
+                self.0.models()
+            }
+            fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+                self.0.any_model(pred)
+            }
+            fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+                self.0.known_card_provider(model_id)
+            }
+            fn single_spec_provider(&self) -> Option<&ProviderType> {
+                self.0.single_spec_provider()
+            }
+            fn set_models(&self, models: Vec<ModelCard>) {
+                self.0.set_models(models);
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.0.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.0.engine_connection().await
+            }
+        }
+
+        let app = Router::new().route(
+            "/proxy/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "proxy-claude"}]})) }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let proxy_url = format!("http://{addr}/proxy");
+        let proxy_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": proxy_url,
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "proxy-claude", "provider": "anthropic"}],
+        }))
+        .expect("proxy spec");
+        let proxy: Arc<dyn Worker> = Arc::new(CountingLookupWorker(
+            BasicWorkerBuilder::from_spec(proxy_spec)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .build(),
+            Arc::clone(&lookups),
+        ));
+        let gemini_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:18145",
+            "runtime_type": "external",
+            "provider": "gemini",
+            "models": [{"id": "gemini-2.5"}],
+        }))
+        .expect("gemini spec");
+        let gemini: Arc<dyn Worker> = Arc::new(CountingLookupWorker(
+            BasicWorkerBuilder::from_spec(gemini_spec)
+                .health_config(no_health_check())
+                .build(),
+            Arc::clone(&lookups),
+        ));
+
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register proxy");
+        registry
+            .register(Arc::clone(&gemini))
+            .expect("register gemini");
+        let selector = WorkerSelector::new(&registry);
+
+        lookups.store(0, Ordering::Relaxed);
+        let picked = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxy-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("selection hit");
+        assert_eq!(picked.url(), proxy_url);
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            0,
+            "selection hit must read published groups without per-worker model lookups"
+        );
+
+        proxy.record_circuit_breaker_outcome(false);
+        lookups.store(0, Ordering::Relaxed);
+        let broken = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxy-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("circuit-broken proxy returns 503");
+        assert_eq!(status_and_code(&broken), (503, "service_unavailable"));
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            0,
+            "support check must read published groups without per-worker model lookups"
+        );
+
+        let refresh_registry = WorkerRegistry::new();
+        let refresh_proxy: Arc<dyn Worker> = Arc::new(CountingLookupWorker(
+            BasicWorkerBuilder::from_spec(
+                serde_json::from_value(serde_json::json!({
+                    "url": proxy_url,
+                    "runtime_type": "external",
+                    "provider": "openai",
+                    "models": [{"id": "proxy-claude", "provider": "anthropic"}],
+                }))
+                .expect("refresh proxy spec"),
+            )
+            .health_config(no_health_check())
+            .build(),
+            Arc::clone(&lookups),
+        ));
+        refresh_registry
+            .register(Arc::clone(&refresh_proxy))
+            .expect("register refresh proxy");
+        refresh_registry.register(gemini).expect("register gemini");
+        assert!(refresh_registry.refresh_models(&refresh_proxy, vec![ModelCard::new("other")]));
+
+        lookups.store(0, Ordering::Relaxed);
+        let refreshed = WorkerSelector::new(&refresh_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxy-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("refresh discovers model on overridden proxy");
+        server.abort();
+        assert_eq!(refreshed.url(), proxy_url);
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            0,
+            "refresh scope must read published groups without per-worker model lookups"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_entering_effective_provider_scope_during_refresh_answers_inventory_unavailable()
+    {
+        use std::sync::OnceLock;
+
+        use axum::{routing::get, Json, Router};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let proxy_slot: Arc<OnceLock<Arc<dyn Worker>>> = Arc::new(OnceLock::new());
+        let app = Router::new().route(
+            "/peer/v1/models",
+            get({
+                let registry = Arc::clone(&registry);
+                let proxy_slot = Arc::clone(&proxy_slot);
+                move || {
+                    let proxy = proxy_slot.get().expect("proxy registered before refresh");
+                    assert!(registry.refresh_models(proxy, vec![ModelCard::new("unrelated")]));
+                    std::future::ready(Json(serde_json::json!({"data": [{"id": "other-claude"}]})))
+                }
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let proxy_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:18146",
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "race-claude", "provider": "anthropic"}],
+        }))
+        .expect("proxy spec");
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(proxy_spec)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register proxy");
+        registry
+            .register(provider_worker(
+                &format!("http://{addr}/peer"),
+                "anthropic",
+                "other-claude",
+            ))
+            .expect("register anthropic peer");
+        assert!(registry.refresh_models(
+            &proxy,
+            vec![ModelCard::new("race-claude").with_provider(ProviderType::OpenAI)],
+        ));
+        proxy_slot.set(Arc::clone(&proxy)).expect("set proxy slot");
+
+        let before = registry.global_generation();
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "race-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("proxy entered Anthropic scope mid-refresh without being queried");
+        let after = registry.global_generation();
+        server.abort();
+
+        assert!(Arc::ptr_eq(before.members(), after.members()));
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+
+        let oai_app = Router::new().route(
+            "/oai-proxy/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "race-oai"}]})) }),
+        );
+        let (oai_addr, oai_server) = spawn_stub_server(oai_app).await;
+        let oai_registry = WorkerRegistry::new();
+        let oai_proxy_url = format!("http://{oai_addr}/oai-proxy");
+        let oai_proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(
+                serde_json::from_value(serde_json::json!({
+                    "url": oai_proxy_url,
+                    "runtime_type": "external",
+                    "provider": "openai",
+                    "models": [{"id": "race-oai", "provider": "anthropic"}],
+                }))
+                .expect("oai proxy spec"),
+            )
+            .health_config(no_health_check())
+            .build(),
+        );
+        oai_registry
+            .register(Arc::clone(&oai_proxy))
+            .expect("register oai proxy");
+        assert!(oai_registry.refresh_models(&oai_proxy, vec![ModelCard::new("other")]));
+
+        let oai_picked = WorkerSelector::new(&oai_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "race-oai",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await;
+        oai_server.abort();
+        let oai_picked = oai_picked.expect(
+            "OpenAI refresh must still query OpenAI-default proxy with Anthropic spec card",
+        );
+        assert_eq!(oai_picked.url(), oai_proxy_url);
+    }
+
+    #[tokio::test]
+    async fn circuit_broken_proxy_with_wildcard_peer_returns_503_instead_of_cross_provider_selection(
+    ) {
+        use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+        let override_registry = WorkerRegistry::new();
+        let broken_override_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:18147",
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "breaker-wildcard-claude"}],
+        }))
+        .expect("broken override spec");
+        let broken_override: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(broken_override_spec)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        let wildcard_openai: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(
+                serde_json::from_value(serde_json::json!({
+                    "url": "http://127.0.0.1:18148",
+                    "runtime_type": "external",
+                    "provider": "openai",
+                }))
+                .expect("wildcard openai spec"),
+            )
+            .health_config(no_health_check())
+            .build(),
+        );
+        override_registry
+            .register(Arc::clone(&broken_override))
+            .expect("register broken override");
+        override_registry
+            .register(Arc::clone(&wildcard_openai))
+            .expect("register wildcard openai");
+        assert!(override_registry.refresh_models(
+            &broken_override,
+            vec![ModelCard::new("breaker-wildcard-claude").with_provider(ProviderType::Anthropic)],
+        ));
+        broken_override.record_circuit_breaker_outcome(false);
+        assert!(!broken_override.is_available());
+
+        let override_refusal = WorkerSelector::new(&override_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "breaker-wildcard-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("Anthropic router must return 503 rather than select OpenAI wildcard");
+        assert_eq!(
+            status_and_code(&override_refusal),
+            (503, "service_unavailable")
+        );
+
+        let native_registry = WorkerRegistry::new();
+        let broken_native: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(
+                serde_json::from_value(serde_json::json!({
+                    "url": "http://127.0.0.1:18149",
+                    "runtime_type": "external",
+                    "provider": "anthropic",
+                    "models": [{"id": "native-breaker-claude"}],
+                }))
+                .expect("broken native spec"),
+            )
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+        );
+        native_registry
+            .register(Arc::clone(&broken_native))
+            .expect("register broken native");
+        native_registry
+            .register(wildcard_openai)
+            .expect("register wildcard openai");
+        broken_native.record_circuit_breaker_outcome(false);
+        assert!(!broken_native.is_available());
+
+        let native_refusal = WorkerSelector::new(&native_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "native-breaker-claude",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("Anthropic router must return 503 rather than select OpenAI wildcard");
+        assert_eq!(
+            status_and_code(&native_refusal),
+            (503, "service_unavailable")
+        );
     }
 }

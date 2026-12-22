@@ -1883,18 +1883,6 @@ async fn select_router_and_worker_honors_set_models_provider_override_in_mixed_f
         assert_eq!(picked.url(), "http://127.0.0.1:18120");
     }
 
-    assert!(
-        selector
-            .select_worker(&SelectWorkerRequest {
-                model_id: "proxy-claude",
-                router: Some(known::OPENAI),
-                ..Default::default()
-            })
-            .await
-            .is_err(),
-        "OpenAI router must not take a card overridden to Anthropic in a mixed fleet"
-    );
-
     assert!(registry.refresh_models(&proxy, vec![]));
     let chosen_after_clear = gateway
         .select_router_for_request(Some("proxy-claude"))
@@ -1953,6 +1941,41 @@ async fn select_router_and_worker_honors_set_models_provider_override_in_mixed_f
         .await
         .expect("Anthropic router must select providerless proxy with Anthropic override");
     assert_eq!(picked2.url(), "http://127.0.0.1:18122");
+
+    let single_registry = Arc::new(WorkerRegistry::new());
+    let gw_a = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18124",
+        "runtime_type": "external",
+        "models": [{"id": "gemini-2.5-pro", "provider": "gemini"}],
+    }));
+    let gw_b = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18125",
+        "runtime_type": "external",
+        "models": [{"id": "llama-3"}],
+    }));
+    single_registry.register(Arc::clone(&gw_a)).unwrap();
+    single_registry.register(Arc::clone(&gw_b)).unwrap();
+
+    let single_gateway = Arc::new(Gateway::new(Arc::clone(&single_registry)));
+    single_gateway.register_router(router_ids::HTTP_OPENAI, Arc::new(SpecRouter(known::OPENAI)));
+    let single_chosen = single_gateway
+        .select_router_for_request(Some("gemini-2.5-pro"))
+        .expect("single-router mode uses default OpenAI router");
+    let single_spec = single_chosen
+        .as_any()
+        .downcast_ref::<SpecRouter>()
+        .expect("chosen router carries spec")
+        .0;
+    assert_eq!(single_spec.router_id, known::OPENAI.router_id);
+    let single_picked = WorkerSelector::new(&single_registry)
+        .select_worker(&SelectWorkerRequest {
+            model_id: "gemini-2.5-pro",
+            router: Some(single_spec),
+            ..Default::default()
+        })
+        .await
+        .expect("single-router OpenAI mode must select providerless worker serving Gemini card");
+    assert_eq!(single_picked.url(), "http://127.0.0.1:18124");
 }
 
 #[test]

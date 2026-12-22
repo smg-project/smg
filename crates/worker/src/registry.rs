@@ -22,7 +22,10 @@ use uuid::Uuid;
 
 pub use self::{
     alias_claims::PublishedModelAlias,
-    snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot},
+    snapshot::{
+        ExternalProviderGroup, InferencePoolCounts, ModelProviderGroup, RoutingPool,
+        RoutingSnapshot,
+    },
 };
 use self::{
     alias_claims::{is_self_hosted, registration_models, AliasClaims, ResolvedAlias},
