@@ -5046,3 +5046,193 @@ fn put_out_live_and_owed_entries_prevent_retirement_until_swept() {
         "sweep forgiving dead owed entry with no waiters must retire room"
     );
 }
+
+#[test]
+fn retiring_a_stale_room_writes_a_closing_info_line_and_a_healthy_room_stays_quiet() {
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let url = "http://edge-retire-w0:8000";
+    let worker = ready_worker(url, MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let lim = admitted.load_limits(0, MODEL).expect("room created");
+
+    let warn_text = super::edges::tests::logged(|| {
+        admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+    });
+    assert_eq!(warn_text.lines().count(), 1, "{warn_text}");
+    for word in [
+        "WARN",
+        "counts no worker",
+        "admission=batch",
+        "model=model-a",
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(warn_text.contains(word), "{word}: {warn_text}");
+    }
+
+    drop((list, lim));
+    let retire_text = super::edges::tests::logged(|| {
+        admitted.swept(&clock, now + Duration::from_secs(1));
+    });
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert_eq!(retire_text.lines().count(), 1, "{retire_text}");
+    for word in [
+        "INFO",
+        "an admission's load limit is retired: no list names the model",
+        "admission=batch",
+        "model=model-a",
+        "role=single",
+        "load_limit=0",
+    ] {
+        assert!(retire_text.contains(word), "{word}: {retire_text}");
+    }
+
+    // Returning with a counted worker and retiring later emits neither warning nor closing line.
+    let worker2 = ready_worker(url, MODEL);
+    let id2 = worker_id(&*worker2);
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([worker2]);
+    let lim2 = admitted.load_limits(0, MODEL).expect("fresh room created");
+    let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
+    let at = now + Duration::from_secs(2);
+    report.sampled_at = Some(at);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), report)]);
+    let healthy_text = super::edges::tests::logged(|| {
+        admitted.staffed(&lim2, 0, (&list2, &[id2], None), Some(&loads), &clock, at);
+    });
+    assert!(healthy_text.is_empty(), "{healthy_text}");
+
+    drop((list2, lim2));
+    let quiet_retire = super::edges::tests::logged(|| {
+        admitted.swept(&clock, now + Duration::from_secs(3));
+    });
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(quiet_retire.is_empty(), "{quiet_retire}");
+}
+
+#[test]
+fn retiring_rooms_across_multiple_admissions_preserves_each_admissions_published_set() {
+    let mut admitted = Admitted::new(2);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    for (idx, name) in [(0, "adm-drain"), (1, "adm-stay")] {
+        let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [idx]);
+    }
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let mut active_a = Vec::new();
+    let mut active_b = Vec::new();
+    for i in 0..10_usize {
+        let model = format!("shared-model-{i}");
+        for (adm, prefix, active) in [(0, "multi-a", &mut active_a), (1, "multi-b", &mut active_b)]
+        {
+            let worker = ready_worker(&format!("http://{prefix}-{i}:8000"), &model);
+            let id = worker_id(&*worker);
+            let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+            let lim = admitted.load_limits(adm, &model).expect("room created");
+            let number = lim.number();
+            admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+            active.push((model.clone(), list, number));
+        }
+    }
+    assert_eq!(admitted.retained_rooms(), (20, 20, 20));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+
+    let verify_published = |adm: usize, active: &[(String, super::Workers, u64)]| {
+        let kept = admitted.kept.lock();
+        for (model, _, number) in active {
+            let published = admitted
+                .published_room(adm, model)
+                .expect("surviving room must stay published");
+            assert_eq!(published.number(), *number);
+            let idx = kept.known_by_number[number];
+            assert_eq!(kept.known[idx].admission, adm);
+            assert_eq!(&*kept.known[idx].model, model.as_str());
+            assert!(Arc::ptr_eq(&kept.known[idx].load_limits, &published));
+        }
+    };
+
+    // Drain adm 0 past DEMOTE_ROOMS (Map -> Small) alongside one retirement on adm 1 (stays Map).
+    let retired_a: Vec<_> = active_a.drain(..6).map(|(m, _, _)| m).collect();
+    let retired_b: Vec<_> = active_b.drain(..1).map(|(m, _, _)| m).collect();
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(admitted.retained_rooms(), (13, 13, 13));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Small(_)
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    assert_eq!(admitted.admissions[0].rooms.load().len(), 4);
+    assert_eq!(admitted.admissions[1].rooms.load().len(), 9);
+    for model in &retired_a {
+        assert!(admitted.published_room(0, model).is_none());
+    }
+    for model in &retired_b {
+        assert!(admitted.published_room(1, model).is_none());
+    }
+    verify_published(0, &active_a);
+    verify_published(1, &active_b);
+
+    let retired_a2: Vec<_> = active_a.drain(..3).map(|(m, _, _)| m).collect();
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(admitted.retained_rooms(), (10, 10, 10));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Single(..)
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    for model in &retired_a2 {
+        assert!(admitted.published_room(0, model).is_none());
+    }
+    verify_published(0, &active_a);
+    verify_published(1, &active_b);
+
+    let last_a = active_a.pop().expect("one survivor on adm 0").0;
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(admitted.retained_rooms(), (9, 9, 9));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Empty
+    ));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+    assert!(admitted.published_room(0, &last_a).is_none());
+    verify_published(1, &active_b);
+
+    let (sample_model, _, sample_number) = &active_b[0];
+    let hit = admitted
+        .load_limits(1, sample_model)
+        .expect("existing adm 1 room");
+    assert_eq!(hit.number(), *sample_number);
+    drop(hit);
+    assert_eq!(admitted.retained_rooms(), (9, 9, 9));
+
+    active_b.clear();
+    admitted.swept(&clock, now + Duration::from_secs(4));
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(matches!(
+        &**admitted.admissions[1].rooms.load(),
+        super::KnownRooms::Empty
+    ));
+}

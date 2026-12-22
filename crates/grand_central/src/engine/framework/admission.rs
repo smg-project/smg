@@ -3747,7 +3747,10 @@ impl Admitted {
             let mut failed = Vec::new();
             for &idx in batch {
                 let limits = &known[idx].load_limits;
-                if Arc::strong_count(limits) == 1 && limits.is_quiescent() {
+                let unique = Arc::strong_count(limits) == 1;
+                // Pairs with the `Release` decrement in `Arc::drop`, as `Arc::is_unique` does.
+                fence(Acquire);
+                if unique && limits.is_quiescent() {
                     retired.push(idx);
                 } else {
                     failed.push(idx);
@@ -3771,7 +3774,12 @@ impl Admitted {
         }
         retired.sort_unstable();
         for idx in retired.into_iter().rev() {
-            let removed = known.swap_remove(idx);
+            let mut removed = known.swap_remove(idx);
+            if let Some(admission) = self.admissions.get(removed.admission) {
+                removed
+                    .load_limits
+                    .say_retired(&mut removed.said, &admission.name, &removed.model);
+            }
             known_by_number.remove(&removed.load_limits.number());
             if let Some(moved) = known.get(idx) {
                 known_by_number.insert(moved.load_limits.number(), idx);

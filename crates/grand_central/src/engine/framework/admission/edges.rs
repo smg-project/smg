@@ -70,6 +70,23 @@ impl LoadLimits {
             }
         });
     }
+
+    pub(super) fn say_retired(&self, said: &mut [Said], admission: &str, model: &str) {
+        for ((rule, _), said) in self.limits().zip(said) {
+            if said.stale {
+                said.stale = false;
+                said.idle = false;
+                let (role, load_limit) = (rule.role, rule.index);
+                info!(
+                    %admission,
+                    %model,
+                    %role,
+                    load_limit,
+                    "an admission's load limit is retired: no list names the model"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
