@@ -48,7 +48,8 @@ use crate::{
         proto::{self, busy::Reason},
     },
     store::{
-        AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome, MemoryStore, StoreSnapshot,
+        memory::Ask, AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome, MemoryStore,
+        StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, ReleaseReason, DISPATCH_TTL},
     worker_host::{Members, Objects},
@@ -562,6 +563,10 @@ impl DecisionSlots {
                 watched(index, &told, move || decider.run(&jobs)).map(|_running| queue)
             })
             .collect::<io::Result<_>>()?;
+        let counts = Arc::clone(&reads.counts);
+        reads.store.count_asked_again(move |ended| {
+            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        });
         Ok(Self {
             queues,
             told,
@@ -902,7 +907,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => self.asked_again(request, gateway),
+                    None => self.asked_again(request, gateway, now)?,
                 }
             }
         }
@@ -914,10 +919,24 @@ impl Deciding {
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId) {
+    fn asked_again(
+        &self,
+        request: &Checked,
+        gateway: GatewayId,
+        now: Instant,
+    ) -> Result<(), Reason> {
         let Reads { store, counts, .. } = &self.reads;
-        let ended = store.asked_again(gateway, fingerprint(request.id()));
-        counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        let ask = Ask {
+            gateway,
+            request: fingerprint(request.id()),
+            max_gen: u64::MAX,
+            now,
+        };
+        let outcome = store.asked_again(ask).map_err(|()| Reason::Unspecified)?;
+        if let Some(ended) = outcome {
+            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     #[cold]
@@ -971,6 +990,11 @@ impl Deciding {
         let caught = &mut self.caught;
         let loads = self.loads.newest();
         let mut order = |world: &StoreSnapshot| {
+            if request.decode_of().is_none()
+                && store.abandon_pending(gateway, fingerprint(request.id()))
+            {
+                return Err(Reason::Unspecified);
+            }
             // The lease is filed and the stages notified before the read that lets the answer
             // leave, so that read judges both.
             let engine = match entry {

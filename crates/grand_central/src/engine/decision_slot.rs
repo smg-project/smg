@@ -2,7 +2,7 @@
 //! [`DecisionSlot::enter`], its state (such as a WebAssembly instance) follows the turn
 //! across threads. Stages and plugins can read [`DecisionSlot::acting`] but must not enter.
 //!
-//! The controller sends a model's requests to the same decider. Its thread enters for each.
+//! The controller runs each decision on a decider thread, which enters its slot for the call.
 //! A lease event runs as the decider that owns the lease file, under that file's turn.
 //! Another thread may take that turn while the decider waits for a request. Calls under
 //! one name must never overlap.

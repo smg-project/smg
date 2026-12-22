@@ -54,6 +54,8 @@ use blocks::{Blocks, Minted};
 #[cfg(feature = "controller")]
 pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
+#[cfg(feature = "controller")]
+pub(crate) use turn::Ask;
 pub use turn::{AtWork, Hand, LookOutcome};
 
 /// The store's counts one scrape reports.
@@ -76,6 +78,8 @@ pub struct MemoryStore {
     world: ArcSwap<StoreSnapshot>,
     counted: OnceLock<CountOf>,
     origin: Instant,
+    #[cfg(all(test, feature = "controller"))]
+    created_at: Instant,
     journal: Option<Arc<dyn Journal>>,
     #[cfg(feature = "controller")]
     list_word: AtomicU64,
@@ -144,6 +148,8 @@ impl MemoryStore {
             world,
             counted: OnceLock::new(),
             origin,
+            #[cfg(all(test, feature = "controller"))]
+            created_at: now,
             journal: None,
             #[cfg(feature = "controller")]
             list_word: AtomicU64::new(0),
@@ -661,7 +667,8 @@ impl MemoryStore {
                 return Ok(false);
             }
             // Under the workers lock no other apply moves the current generation.
-            let standing = self.world.load().spec().generation();
+            let standing_world = self.world.load();
+            let standing = standing_world.spec().generation();
             if generation <= standing {
                 return Err(StaleGeneration {
                     standing,
@@ -672,7 +679,19 @@ impl MemoryStore {
             let (world, before) = writer.apply(spec)?;
             #[cfg(test)]
             seam::turned();
+            #[cfg(feature = "controller")]
+            let cross_moved = standing > 0
+                && turn::pinning_changed(standing_world.spec().engine(), world.spec().engine());
+            drop(standing_world);
+            #[cfg(feature = "controller")]
+            if cross_moved {
+                self.activate_cross(Instant::now() + DISPATCH_TTL);
+            }
             writer.replaced(self.world.swap(world));
+            #[cfg(feature = "controller")]
+            if cross_moved {
+                self.activate_cross(Instant::now() + DISPATCH_TTL);
+            }
             drop(loads);
             let shown = self.world.load();
             Self::tell_members(&workers, |list| shown.applied().tell_built_new(list));
@@ -2611,16 +2630,22 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    fn end_asked_again(&mut self, gateway: GatewayId, request: u64) -> Option<Sides> {
+    pub(super) fn end_asked_again(&mut self, ask: Ask) -> Result<Option<Sides>, ()> {
         let waits = |key: &Key| {
-            key.0 == gateway
+            key.0 == ask.gateway
                 && self
                     .records
                     .get(key)
-                    .is_some_and(|held| held.record.request == request && self.waits(key, held))
+                    .is_some_and(|held| held.record.request == ask.request && self.waits(key, held))
         };
-        let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
-        self.abandon(&key)
+        let has_newer = self.due.iter().any(|&(_, key)| {
+            waits(&key) && self.records[&key].record.lease.generation > ask.max_gen
+        });
+        if has_newer {
+            return Err(());
+        }
+        let key = self.due.iter().map(|&(_, key)| key).find(waits);
+        Ok(key.and_then(|key| self.abandon(&key)))
     }
 }
 
@@ -2857,23 +2882,7 @@ impl MemoryStore {
         Ok(record.lease)
     }
 
-    #[cfg(feature = "controller")]
-    #[cold]
-    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> bool {
-        let at = self.acting();
-        let mut leases = self.files[at].take();
-        if !self.applied(at, &mut leases) {
-            return false;
-        }
-        let Some(found) = leases.end_asked_again(gateway, request) else {
-            return false;
-        };
-        let mut one = turn::OneLoad::default();
-        self.tell_abandoned(at, one.world(self), &found);
-        true
-    }
-
-    fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
+    pub(super) fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
         let abandoned = |side| Said::Released(side, ReleaseReason::Abandoned);
         if found.decode.is_none() {
             let (record, decode) = (left(found.record), None);
@@ -3200,6 +3209,10 @@ impl MemoryStore {
                 }
                 let booked = counts.of(record.target);
                 leases.file((gateway, record.lease.id), *record, booked, None);
+                #[cfg(feature = "controller")]
+                if record.state.is_issued() {
+                    self.activate_cross(record.dispatch_deadline);
+                }
             }
             held += leases.of(gateway).len();
         }
@@ -3244,6 +3257,7 @@ impl MemoryStore {
                 let deadline = now + DISPATCH_TTL;
                 held.record.dispatch_deadline = deadline;
                 leases.queue(deadline, key);
+                self.activate_cross(deadline);
             }
             if due.is_some() {
                 if let Some(kept) = leases.remembered.get(&key, now) {
@@ -3270,7 +3284,12 @@ impl MemoryStore {
                 .settle(&key, Side::Prefill, page.record.state);
         }
         if sent_own || sent_decode {
+            let waiting_decode =
+                sent_own && !sent_decode && found.decode.is_some_and(|side| side.state.is_issued());
             leases.remembered.hold(key, found, keyed, said, now);
+            if waiting_decode {
+                self.activate_cross(now + DISPATCH_TTL);
+            }
             let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
             return Listed::Sent(owed);
         }
