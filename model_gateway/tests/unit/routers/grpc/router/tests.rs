@@ -620,6 +620,13 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
     // The worker registers again, this time with a tokenizer to load.
     let tokenizer_dir = hello_tokenizer_dir();
     let path = tokenizer_dir.path().to_str().expect("utf-8 path");
+    let worker = Arc::new(
+        BasicWorkerBuilder::from_spec((*worker.metadata.spec).clone())
+            .health_config(worker.metadata.health_config.clone())
+            .label("tokenizer_path", path)
+            .build(),
+    );
+    ctx.worker_registry.register_or_replace(worker.clone());
     let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", path)]);
     SubmitTokenizerJobStep
         .execute(&mut step)

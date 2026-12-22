@@ -11,7 +11,8 @@ use smg_worker::{
 use tokio::sync::broadcast::error::RecvError;
 
 use super::steps::local::{
-    submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+    submit_tokenizer_job::{submit_tokenizer_job, worker_chat_template},
+    ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
 };
 use crate::app_context::AppContext;
 
@@ -85,7 +86,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
 /// Whether no workflow here registered the worker: a mesh peer's import, and
 /// every worker of a gateway under a controller, whose list alone writes the
 /// registry.
-fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
+pub(crate) fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
     context.follows_controller()
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }
@@ -102,6 +103,10 @@ async fn load_tokenizer_of_import(
     if !worker.connection_mode().uses_grpc_pipeline()
         || !registered_by_no_workflow(context, worker_id)
         || context.tokenizer_registry.contains(model_id)
+        || !context
+            .worker_registry
+            .get(worker_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, worker))
     {
         return;
     }
@@ -109,15 +114,10 @@ async fn load_tokenizer_of_import(
         return;
     };
     let spec = &worker.metadata().spec;
-    // The card's template is a path on the owner's node: it is the model's own
-    // where the file stands here too; where not, this node's template is first.
-    let card = spec
-        .models
-        .primary()
-        .and_then(|card| card.chat_template.clone());
-    let chat_template = match card {
-        Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
-        card => context.router_config.chat_template.clone().or(card),
-    };
+    let chat_template = worker_chat_template(context, model_id, worker.as_ref(), true).await;
     submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/workflow/worker_events/tests.rs"]
+mod tests;

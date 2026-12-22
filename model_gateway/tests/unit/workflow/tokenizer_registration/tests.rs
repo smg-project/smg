@@ -12,7 +12,7 @@ use smg_grpc_client::{
     },
 };
 use smg_worker::test_support::no_health_check;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tonic::{Request, Response, Status};
 use wfaas::WorkflowInstanceId;
 
@@ -438,7 +438,11 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
 async fn the_record_follows_a_workers_fresh_load_alone() {
     let dir = test_support::tokenizer_dir();
     let source = dir.path().to_str().unwrap();
-    let app_context = app_context(serving("m"));
+    let workers = WorkerRegistry::new();
+    workers
+        .register(worker_with_source("grpc://worker:30000", "m", source, None))
+        .expect("register worker");
+    let app_context = app_context(workers);
     load(&app_context, "t1", "m", source, true).await;
     assert!(app_context.worker_loaded_tokenizers.contains("t1"));
 
@@ -1032,6 +1036,7 @@ fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remo
 }
 
 type TokenizerStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
+type PauseGate = Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
 
 struct CountingTokenizerEngine {
     calls: Arc<AtomicUsize>,
@@ -1039,6 +1044,8 @@ struct CountingTokenizerEngine {
     expected_api_key: Option<String>,
     /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
     never_answers: Option<mpsc::UnboundedSender<()>>,
+    /// Set to pause one `GetTokenizer` call until the test releases it.
+    pause: Option<PauseGate>,
 }
 
 #[tonic::async_trait]
@@ -1129,6 +1136,13 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
             let _ = asked.send(());
             return std::future::pending().await;
         }
+        if let Some(pause) = &self.pause {
+            let taken = pause.lock().await.take();
+            if let Some((reached, resume)) = taken {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
         if let Some(expected) = &self.expected_api_key {
             let expected_header = format!("Bearer {expected}");
             let authorized = request
@@ -1165,6 +1179,7 @@ async fn spawn_tokenizer_engine(
         bundle,
         expected_api_key,
         never_answers: None,
+        pause: None,
     })
     .await
 }
@@ -1204,6 +1219,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
             bundle: Some(Arc::clone(&bundle)),
             expected_api_key: None,
             never_answers: (status == Ready).then(|| asked.clone()),
+            pause: None,
         })
         .await;
         servers.push(server);
@@ -1234,7 +1250,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
         tokio::time::advance(bound).await;
         tokio::time::resume();
     }
-    let tokenizer = fetch.await.expect("the fourth worker serves its tokenizer");
+    let (tokenizer, _) = fetch.await.expect("the fourth worker serves its tokenizer");
     for server in servers {
         server.abort();
     }
@@ -1326,7 +1342,7 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
         .build();
     workers.register(Arc::new(serving_worker)).unwrap();
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let (tokenizer, _) = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
         .await
         .expect("failover to second engine should succeed");
 
@@ -1411,7 +1427,7 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let (tokenizer, _) = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
         .await
         .expect("failover to rank with valid key should succeed");
 
@@ -1419,4 +1435,824 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
 
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+fn tokenizer_dir_with_token(token: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": { token: 0, "<unk>": 1 },
+            "unk_token": "<unk>"
+        }
+    });
+    std::fs::write(dir.path().join("tokenizer.json"), json.to_string()).unwrap();
+    dir
+}
+
+fn worker_with_source(
+    url: &str,
+    model: &str,
+    source: &str,
+    chat_template: Option<&str>,
+) -> Arc<dyn Worker> {
+    let mut card = ModelCard::new(model);
+    if let Some(tpl) = chat_template {
+        card = card.with_chat_template(tpl);
+    }
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(card)
+            .label("tokenizer_path", source)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    )
+}
+
+type PhaseHook = Arc<
+    dyn Fn(&str, Option<&str>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Default, Clone)]
+struct TestStepHooks {
+    before_lock: Option<PhaseHook>,
+    after_load: Option<PhaseHook>,
+}
+
+fn pause_once_hook() -> (
+    PhaseHook,
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+    Arc<AtomicUsize>,
+) {
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let gate = Arc::new(Mutex::new(Some((reached_tx, resume_rx))));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let hook: PhaseHook = Arc::new(move |_source, _tpl| {
+        let gate = Arc::clone(&gate);
+        let calls = Arc::clone(&calls_ref);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let pair = gate.lock().await.take();
+            if let Some((reached, resume)) = pair {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        })
+    });
+    (hook, reached_rx, resume_tx, calls)
+}
+
+async fn execute_load_step(
+    context: &mut WorkflowContext<TokenizerWorkflowData>,
+    hooks: TestStepHooks,
+) -> WorkflowResult<StepResult> {
+    let combined: StepHook = Arc::new(move |before_lock, source| {
+        let selected = if before_lock {
+            hooks.before_lock.clone()
+        } else {
+            hooks.after_load.clone()
+        };
+        match selected {
+            Some(hook) => hook(source, None),
+            None => Box::pin(async {}),
+        }
+    });
+    STEP_HOOK
+        .scope(combined, LoadTokenizerStep.execute(context))
+        .await
+}
+
+fn worker_request(
+    id: &str,
+    name: &str,
+    source: &str,
+    chat_template_path: Option<String>,
+    for_worker: bool,
+) -> TokenizerConfigRequest {
+    TokenizerConfigRequest {
+        id: id.to_string(),
+        name: name.to_string(),
+        source: source.to_string(),
+        chat_template_path,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker,
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_worker_in_place_mid_load_publishes_the_replacement_source() {
+    let old_dir = tokenizer_dir_with_token("old_tok");
+    let new_dir = tokenizer_dir_with_token("new_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (after_load, paused, resume, _calls) = pause_once_hook();
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move {
+        let res = execute_load_step(&mut ctx, hooks).await;
+        (res, ctx)
+    });
+
+    paused.await.expect("first load paused mid-flight");
+    assert!(
+        app_context.worker_registry.replace(
+            &worker_id,
+            worker_with_source("grpc://w1:30000", "m", &new_source, None),
+        ),
+        "in-place worker replacement must succeed"
+    );
+    resume.send(()).expect("release mid-load pause");
+
+    let (res, _ctx) = step.await.unwrap();
+    assert_eq!(res.expect("step succeeds"), StepResult::Success);
+
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement tokenizer published");
+    assert_eq!(
+        entry.source, new_source,
+        "replacement source must be published instead of the superseded source"
+    );
+    assert_eq!(entry.tokenizer.token_to_id("new_tok"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_tok"), None);
+    assert!(app_context.worker_loaded_tokenizers.contains(&entry.id));
+}
+
+#[tokio::test]
+async fn removing_the_sole_worker_mid_load_skips_publication() {
+    let dir = tokenizer_dir_with_token("only_tok");
+    let source = dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source("grpc://w1:30000", "m", &source, None))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (after_load, paused, resume, _calls) = pause_once_hook();
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move {
+        let res = execute_load_step(&mut ctx, hooks).await;
+        (res, ctx)
+    });
+
+    paused.await.expect("load paused mid-flight");
+    assert!(app_context.worker_registry.remove(&worker_id).is_some());
+    resume.send(()).expect("release mid-load pause");
+
+    let (res, ctx) = step.await.unwrap();
+    assert_eq!(res.expect("step skips cleanly"), StepResult::Success);
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+    assert_eq!(app_context.tokenizer_registry.len(), 0);
+    assert!(!app_context.worker_loaded_tokenizers.contains("t1"));
+    assert_eq!(
+        ctx.data.vocab_size, None,
+        "a removed sole worker's load must skip publication rather than publish and release"
+    );
+}
+
+#[tokio::test]
+async fn removing_a_worker_mid_load_while_a_new_worker_names_another_source_publishes_the_new_source(
+) {
+    let old_dir = tokenizer_dir_with_token("old_tok");
+    let new_dir = tokenizer_dir_with_token("new_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (after_load, paused, resume, _calls) = pause_once_hook();
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move { execute_load_step(&mut ctx, hooks).await });
+
+    paused.await.expect("load paused mid-flight");
+    assert!(app_context.worker_registry.remove(&worker_id).is_some());
+    app_context
+        .worker_registry
+        .register(worker_with_source(
+            "grpc://w2:30000",
+            "m",
+            &new_source,
+            None,
+        ))
+        .expect("register replacement worker");
+    resume.send(()).expect("release mid-load pause");
+
+    assert_eq!(
+        step.await.unwrap().expect("step succeeds"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("new worker's tokenizer published");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("new_tok"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_tok"), None);
+}
+
+#[tokio::test]
+async fn a_second_worker_with_the_same_source_allows_an_inflight_load_to_publish_when_the_first_leaves(
+) {
+    let dir = tokenizer_dir_with_token("shared_tok");
+    let source = dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let w1 = workers
+        .register(worker_with_source("grpc://w1:30000", "m", &source, None))
+        .expect("register first worker");
+    workers
+        .register(worker_with_source("grpc://w2:30000", "m", &source, None))
+        .expect("register second worker");
+    let app_context = app_context(workers);
+
+    let (after_load, paused, resume, calls) = pause_once_hook();
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move { execute_load_step(&mut ctx, hooks).await });
+
+    paused.await.expect("load paused mid-flight");
+    assert!(app_context.worker_registry.remove(&w1).is_some());
+    resume.send(()).expect("release mid-load pause");
+
+    assert_eq!(
+        step.await.unwrap().expect("step succeeds"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("shared tokenizer published");
+    assert_eq!(entry.id, "t1");
+    assert_eq!(entry.source, source);
+    assert_eq!(entry.tokenizer.token_to_id("shared_tok"), Some(0));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "load must publish directly without reloading when another live worker names the same source"
+    );
+    assert!(app_context.worker_loaded_tokenizers.contains("t1"));
+}
+
+#[tokio::test]
+async fn replacing_a_workers_chat_template_mid_load_publishes_the_new_template() {
+    let dir = tokenizer_dir_with_token("hello");
+    let source = dir.path().to_str().unwrap().to_string();
+    let tpl_dir = tempfile::tempdir().unwrap();
+    let old_tpl_path = tpl_dir.path().join("old.jinja");
+    let new_tpl_path = tpl_dir.path().join("new.jinja");
+    std::fs::write(&old_tpl_path, "old: {{ messages[0]['content'] }}").unwrap();
+    std::fs::write(&new_tpl_path, "new: {{ messages[0]['content'] }}").unwrap();
+    let old_tpl = old_tpl_path.to_str().unwrap().to_string();
+    let new_tpl = new_tpl_path.to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &source,
+            Some(&old_tpl),
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (after_load, paused, resume, _calls) = pause_once_hook();
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &source, Some(old_tpl), true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move { execute_load_step(&mut ctx, hooks).await });
+
+    paused.await.expect("load paused mid-flight");
+    assert!(app_context.worker_registry.replace(
+        &worker_id,
+        worker_with_source("grpc://w1:30000", "m", &source, Some(&new_tpl)),
+    ));
+    resume.send(()).expect("release mid-load pause");
+
+    assert_eq!(
+        step.await.unwrap().expect("step succeeds"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement template published");
+    assert_eq!(rendered(&entry), "new: hi");
+}
+
+#[tokio::test]
+async fn replacing_a_bundle_supplier_mid_fetch_publishes_the_replacement_and_drops_stale_multimodal_config(
+) {
+    let old_dir = tokenizer_dir_with_token("old_bundle_tok");
+    let new_dir = tokenizer_dir_with_token("new_local_tok");
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let old_bundle = Arc::new(bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(old_dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        ("config.json", r#"{"model_type": "test_mm"}"#.to_string()),
+    ]));
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = serve(CountingTokenizerEngine {
+        calls: Arc::clone(&calls),
+        bundle: Some(old_bundle),
+        expected_api_key: None,
+        never_answers: None,
+        pause: Some(Arc::new(Mutex::new(Some((reached_tx, resume_rx))))),
+    })
+    .await;
+
+    let url = format!("grpc://{addr}");
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(&url, "m", "/no/such/old/source", None))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", "/no/such/old/source", None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move { LoadTokenizerStep.execute(&mut ctx).await });
+
+    reached_rx
+        .await
+        .expect("GetTokenizer RPC reached test server");
+    assert!(app_context
+        .worker_registry
+        .replace(&worker_id, worker_with_source(&url, "m", &new_source, None),));
+    resume_tx.send(()).expect("release GetTokenizer RPC");
+
+    assert_eq!(
+        step.await.unwrap().expect("step succeeds"),
+        StepResult::Success
+    );
+    server.abort();
+
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement tokenizer published");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("new_local_tok"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_bundle_tok"), None);
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "multimodal config from a discarded worker bundle must not be retained"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_obsolete_worker_job_does_not_publish_ahead_of_its_replacement() {
+    let old_dir = tokenizer_dir_with_token("old_queued_tok");
+    let new_dir = tokenizer_dir_with_token("new_queued_tok");
+    let old_source = old_dir.path().to_str().unwrap().to_string();
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &old_source,
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (hold_started_tx, hold_started_rx) = oneshot::channel();
+    let (hold_fail_tx, hold_fail_rx) = oneshot::channel();
+    let holder_ctx = Arc::clone(&app_context);
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let holder = tokio::spawn(async move {
+        holder_ctx
+            .tokenizer_registry
+            .load("hold", "m", "hold-src", || async move {
+                let _ = hold_started_tx.send(());
+                let _ = hold_fail_rx.await;
+                Err::<Arc<dyn Tokenizer>, String>("earlier load failed".to_string())
+            })
+            .await
+    });
+    hold_started_rx.await.expect("holder took per-name lock");
+
+    let (queued_tx, queued_rx) = oneshot::channel();
+    let queued_slot = Arc::new(Mutex::new(Some(queued_tx)));
+    let before_lock: PhaseHook = Arc::new(move |_source, _tpl| {
+        let slot = Arc::clone(&queued_slot);
+        Box::pin(async move {
+            if let Some(tx) = slot.lock().await.take() {
+                let _ = tx.send(());
+            }
+        })
+    });
+    let old_loaded = Arc::new(AtomicUsize::new(0));
+    let old_loaded_ref = Arc::clone(&old_loaded);
+    let old_source_check = old_source.clone();
+    let after_load: PhaseHook = Arc::new(move |src, _tpl| {
+        let count = Arc::clone(&old_loaded_ref);
+        let is_old = src == old_source_check;
+        Box::pin(async move {
+            if is_old {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
+    let hooks1 = TestStepHooks {
+        before_lock: Some(before_lock),
+        after_load: Some(after_load),
+    };
+    let mut ctx1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("old-id", "m", &old_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let job1 = tokio::spawn(async move { execute_load_step(&mut ctx1, hooks1).await });
+
+    queued_rx.await.expect("obsolete job reached loading lock");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(app_context.worker_registry.replace(
+        &worker_id,
+        worker_with_source("grpc://w1:30000", "m", &new_source, None),
+    ));
+
+    let mut ctx2 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("new-id", "m", &new_source, None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let job2 = tokio::spawn(async move { LoadTokenizerStep.execute(&mut ctx2).await });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    hold_fail_tx.send(()).expect("fail earlier lock holder");
+    assert!(holder.await.unwrap().is_err());
+    assert_eq!(
+        job1.await.unwrap().expect("job1 succeeds"),
+        StepResult::Success
+    );
+    assert_eq!(
+        job2.await.unwrap().expect("job2 succeeds"),
+        StepResult::Success
+    );
+
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement tokenizer published");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("new_queued_tok"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_queued_tok"), None);
+    assert_eq!(
+        old_loaded.load(Ordering::SeqCst),
+        0,
+        "obsolete queued job must skip loading its superseded source"
+    );
+}
+
+#[tokio::test]
+async fn an_operator_load_publishes_even_when_workers_are_absent_or_name_another_source() {
+    let op_dir = tokenizer_dir_with_token("op_tok");
+    let worker_dir = tokenizer_dir_with_token("worker_tok");
+    let op_source = op_dir.path().to_str().unwrap().to_string();
+    let worker_source = worker_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &worker_source,
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (after_load, paused, resume, _calls) = pause_once_hook();
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("op-id", "m", &op_source, None, false),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move { execute_load_step(&mut ctx, hooks).await });
+
+    paused.await.expect("operator load paused mid-flight");
+    assert!(app_context.worker_registry.remove(&worker_id).is_some());
+    resume.send(()).expect("release mid-load pause");
+
+    assert_eq!(
+        step.await.unwrap().expect("operator step succeeds"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("operator tokenizer published");
+    assert_eq!(entry.id, "op-id");
+    assert_eq!(entry.source, op_source);
+    assert_eq!(entry.tokenizer.token_to_id("op_tok"), Some(0));
+    assert!(!app_context.worker_loaded_tokenizers.contains("op-id"));
+}
+
+#[tokio::test]
+async fn replacing_a_failing_worker_source_mid_load_recovers_with_the_replacement() {
+    let new_dir = tokenizer_dir_with_token("recovered_tok");
+    let new_source = new_dir.path().to_str().unwrap().to_string();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            "/no/such/failing/source",
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let (after_load, paused, resume, _calls) = pause_once_hook();
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", "/no/such/failing/source", None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move { execute_load_step(&mut ctx, hooks).await });
+
+    paused.await.expect("failing load reached mid-load pause");
+    assert!(app_context.worker_registry.replace(
+        &worker_id,
+        worker_with_source("grpc://w1:30000", "m", &new_source, None),
+    ));
+    resume.send(()).expect("release mid-load pause");
+
+    assert_eq!(
+        step.await.unwrap().expect("step recovers"),
+        StepResult::Success
+    );
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("replacement tokenizer published");
+    assert_eq!(entry.source, new_source);
+    assert_eq!(entry.tokenizer.token_to_id("recovered_tok"), Some(0));
+}
+
+#[tokio::test]
+async fn replacing_a_bundle_supplier_in_place_with_the_same_source_fetches_the_new_bundle() {
+    let old_dir = tokenizer_dir_with_token("old_incarnation");
+    let new_dir = tokenizer_dir_with_token("new_incarnation");
+    let old_bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(old_dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+    let new_bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(new_dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let (old_addr, old_server) = serve(CountingTokenizerEngine {
+        calls: Arc::clone(&old_calls),
+        bundle: Some(old_bundle),
+        expected_api_key: None,
+        never_answers: None,
+        pause: Some(Arc::new(Mutex::new(Some((reached_tx, resume_rx))))),
+    })
+    .await;
+    let new_calls = Arc::new(AtomicUsize::new(0));
+    let (new_addr, new_server) =
+        spawn_tokenizer_engine(Arc::clone(&new_calls), Some(new_bundle), None).await;
+
+    let workers = WorkerRegistry::new();
+    let old_url = format!("grpc://{old_addr}");
+    let new_url = format!("grpc://{new_addr}");
+    let w1 = workers
+        .register(worker_with_source(&old_url, "m", "/no/such/remote", None))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", "/no/such/remote", None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test awaits the spawned task")]
+    let step = tokio::spawn(async move { LoadTokenizerStep.execute(&mut ctx).await });
+
+    reached_rx
+        .await
+        .expect("GetTokenizer RPC reached old engine");
+    assert!(app_context.worker_registry.remove(&w1).is_some());
+    app_context
+        .worker_registry
+        .register(worker_with_source(&new_url, "m", "/no/such/remote", None))
+        .expect("register replacement engine with same source");
+    resume_tx.send(()).expect("release old GetTokenizer RPC");
+
+    assert_eq!(
+        step.await.unwrap().expect("step succeeds"),
+        StepResult::Success
+    );
+    old_server.abort();
+    new_server.abort();
+
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("new engine bundle published");
+    assert_eq!(entry.tokenizer.token_to_id("new_incarnation"), Some(0));
+    assert_eq!(entry.tokenizer.token_to_id("old_incarnation"), None);
+    assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(new_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn continuous_worker_source_churn_ends_at_the_revalidation_bound() {
+    let dirs: Vec<tempfile::TempDir> = (0..=MAX_WORKER_REVALIDATION_ROUNDS)
+        .map(|i| tokenizer_dir_with_token(&format!("tok_{i}")))
+        .collect();
+    let sources: Vec<String> = dirs
+        .iter()
+        .map(|d| d.path().to_str().unwrap().to_string())
+        .collect();
+
+    let workers = WorkerRegistry::new();
+    let worker_id = workers
+        .register(worker_with_source(
+            "grpc://w1:30000",
+            "m",
+            &sources[0],
+            None,
+        ))
+        .expect("register worker");
+    let app_context = app_context(workers);
+
+    let round = Arc::new(AtomicUsize::new(0));
+    let round_ref = Arc::clone(&round);
+    let registry_ref = Arc::clone(&app_context.worker_registry);
+    let sources_ref = Arc::new(sources.clone());
+    let after_load: PhaseHook = Arc::new(move |_src, _tpl| {
+        let next_idx = round_ref.fetch_add(1, Ordering::SeqCst) + 1;
+        let registry = Arc::clone(&registry_ref);
+        let worker_id = worker_id.clone();
+        let next_source = sources_ref[next_idx].clone();
+        Box::pin(async move {
+            assert!(registry.replace(
+                &worker_id,
+                worker_with_source("grpc://w1:30000", "m", &next_source, None),
+            ));
+        })
+    });
+    let hooks = TestStepHooks {
+        after_load: Some(after_load),
+        ..Default::default()
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("t1", "m", &sources[0], None, true),
+            Arc::clone(&app_context),
+        ),
+    );
+
+    let err = execute_load_step(&mut ctx, hooks)
+        .await
+        .expect_err("unbounded churn must hit the revalidation cap");
+    assert!(
+        err.to_string().contains("revalidation rounds"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(round.load(Ordering::SeqCst), MAX_WORKER_REVALIDATION_ROUNDS);
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
 }

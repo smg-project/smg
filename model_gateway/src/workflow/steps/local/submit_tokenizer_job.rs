@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use smg_worker::{
+    identity::basic::{ConnectionMode, Worker},
+    workflow::WorkerKind,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -149,7 +152,7 @@ pub(crate) async fn submit_tokenizer_job(
 /// `--tokenizer-path` and `--model-path`, ignoring empty values. If loading that ID fails,
 /// the gateway may fetch a gRPC worker's bundle. For ZMQ, the gateway must be able to load
 /// the fallback ID itself as a path or Hub ID.
-fn tokenizer_source<'a>(
+pub(crate) fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
@@ -161,6 +164,27 @@ fn tokenizer_source<'a>(
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
         .or_else(|| label("model_id"))
+}
+
+pub(crate) async fn worker_chat_template(
+    app_context: &AppContext,
+    model_id: &str,
+    worker: &dyn Worker,
+    imported: bool,
+) -> Option<String> {
+    let models = &worker.metadata().spec.models;
+    let card = models
+        .find(model_id)
+        .or_else(|| models.primary())
+        .and_then(|card| card.chat_template.clone());
+    if imported {
+        match card {
+            Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
+            card => app_context.router_config.chat_template.clone().or(card),
+        }
+    } else {
+        card.or_else(|| app_context.router_config.chat_template.clone())
+    }
 }
 
 #[cfg(test)]
