@@ -3351,7 +3351,7 @@ async fn group_monitor_loop<G: Generation>(
             &monitor,
             &group_key,
             interval,
-            Instant::now(),
+            now.into_std(),
             &mut open,
             Some(next),
             (!on_beat).then_some(joined.as_slice()),
@@ -3708,7 +3708,13 @@ async fn poll_group<G: Generation>(
             asks = !workers.is_empty() && monitor.loads_wanted(&workers);
             if asks {
                 let again = of_engines(&workers, &late, true);
-                open.ask(monitor, group_key, interval, Instant::now(), &again);
+                open.ask(
+                    monitor,
+                    group_key,
+                    interval,
+                    tokio::time::Instant::now().into_std(),
+                    &again,
+                );
             }
         }
     }
@@ -5404,11 +5410,11 @@ mod native_loads_tests {
     #[tokio::test(start_paused = true)]
     async fn a_worker_that_pushed_ahead_of_a_stop_is_judged_by_no_silence_at_the_next_start() {
         let stale = Duration::from_millis(20);
-        let swept = |worker: &Arc<dyn Worker>| {
-            std::thread::sleep(stale * 2);
+        async fn swept(worker: &Arc<dyn Worker>, stale: Duration) -> Option<StallReason> {
+            tokio::time::advance(stale * 2).await;
             liveness::sweep_with(worker, Duration::MAX, Duration::ZERO, stale);
             worker.stall_reason()
-        };
+        }
         let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
         let worker = silent_worker("grpc://engine-a.invalid:50051", "a");
         registry.register(Arc::clone(&worker)).unwrap();
@@ -5418,11 +5424,15 @@ mod native_loads_tests {
 
         monitor.stop().await;
         monitor.start_event_loop();
-        assert_eq!(swept(&worker), None, "judged by its stream's silence");
+        assert_eq!(
+            swept(&worker, stale).await,
+            None,
+            "judged by its stream's silence"
+        );
 
         monitor.apply_pushed_load(&worker, 0, &record, Instant::now());
         assert_eq!(
-            swept(&worker),
+            swept(&worker, stale).await,
             Some(StallReason::Unreachable),
             "the next record's mark"
         );
@@ -5613,6 +5623,27 @@ mod native_loads_tests {
         assert_eq!(connector.calls(), 1);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(connector.calls(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pushed_load_suppression_expires_with_paused_clock_in_group_loop() {
+        let (connector, monitor) = polled_every(Duration::from_secs(1), &[None]);
+        let worker = monitor.worker_registry.get_all().pop().expect("the worker");
+        monitor.start_event_loop();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(connector.calls(), 1);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        monitor.apply_pushed_load(
+            &worker,
+            0,
+            &PushedRecord::requests(8, 0),
+            tokio::time::Instant::now().into_std(),
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(connector.calls(), 1, "fresh push suppresses the 1s tick");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connector.calls(), 2, "stale push falls back to polling");
+        monitor.stop().await;
     }
 
     #[tokio::test(start_paused = true)]

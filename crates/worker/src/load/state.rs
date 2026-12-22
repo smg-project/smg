@@ -45,7 +45,9 @@ pub(super) enum LoadOutcome {
 
 impl LoadOutcome {
     pub(super) fn report(load: Arc<WorkerLoadResponse>) -> Self {
-        let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
+        let sampled_at = load
+            .sampled_at
+            .unwrap_or_else(|| tokio::time::Instant::now().into_std());
         Self::Report(Reading::new(load, sampled_at, SampleState::Live))
     }
 
@@ -60,7 +62,7 @@ impl LoadOutcome {
     pub(super) fn retired(mut self) -> Self {
         if let Self::Report(sample) = &mut self {
             sample.replayed = false;
-            sample.retain(Some(Instant::now()));
+            sample.retain(Some(tokio::time::Instant::now().into_std()));
         }
         self
     }
@@ -900,7 +902,7 @@ impl<G: Generation> LoadState<G> {
         touched: &mut Vec<Arc<str>>,
         changed: &mut ChangedBuilder,
     ) -> usize {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut skipped = 0;
         for (worker, outcome) in outcomes {
@@ -2577,5 +2579,35 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_report_expires_under_paused_clock() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        time::advance(std::time::Duration::from_secs(10)).await;
+        let expected_sampled = time::Instant::now().into_std();
+        let mut busy = one_rank_load_reqs_only(1, 0.5, 10.0);
+        busy.loads[0].num_running_reqs = 1;
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(busy)),
+        )]);
+        assert_eq!(
+            state.snapshot().report_for(&worker).expect("live").1,
+            expected_sampled
+        );
+        time::advance(KEPT_REPORT_LIFE).await;
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
+
+        let mut retired = one_rank_load_reqs_only(1, 0.5, 10.0);
+        retired.loads[0].num_running_reqs = 1;
+        retired.sampled_at = Some(time::Instant::now().into_std());
+        time::advance(KEPT_REPORT_LIFE).await;
+        let outcome = LoadOutcome::report(Arc::new(retired)).retired();
+        state.publish(vec![(Arc::clone(&worker), outcome)]);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
     }
 }

@@ -780,7 +780,7 @@ impl Rounds {
             let sink_and_at = resolved.get_or_insert_with(|| {
                 sub.load_sink
                     .and_then(Weak::upgrade)
-                    .map(|sink| (sink, Instant::now()))
+                    .map(|sink| (sink, tokio::time::Instant::now().into_std()))
             });
             if let Some((sink, received_at)) = sink_and_at {
                 Arc::clone(sink).push_load(worker, dp_rank, load, *received_at);
@@ -3007,5 +3007,71 @@ mod tests {
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forward_record_received_at_advances_with_paused_tokio_clock() {
+        #[derive(Default)]
+        struct TimestampSink(Mutex<Vec<Instant>>);
+
+        impl PushedLoadSink for TimestampSink {
+            fn push_load(
+                self: Arc<Self>,
+                _: &Arc<dyn Worker>,
+                _: i32,
+                _: &EngineLoad,
+                received_at: Instant,
+            ) {
+                self.0.lock().expect("timestamp lock").push(received_at);
+            }
+
+            fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+        }
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://paused-clock:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let sink = Arc::new(TimestampSink::default());
+        let weak: Weak<dyn PushedLoadSink> = Arc::downgrade(&sink) as Weak<dyn PushedLoadSink>;
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                Arc::clone(&worker),
+            ]))),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&weak),
+            wake: None,
+            avail: &avail,
+        };
+        let load = EngineLoad {
+            running_requests: 2,
+            load_only: true,
+            ..Default::default()
+        };
+        let batch = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            load: Some(load.clone()),
+            ..Default::default()
+        };
+
+        let expected_t0 = tokio::time::Instant::now().into_std();
+        Rounds::forward_record(&sub, &batch, &load);
+        tokio::time::advance(Duration::from_secs(7)).await;
+        let expected_t1 = tokio::time::Instant::now().into_std();
+        Rounds::forward_record(&sub, &batch, &load);
+
+        let pushed = sink.0.lock().expect("timestamp lock");
+        assert_eq!(pushed.as_slice(), &[expected_t0, expected_t1]);
+        assert_eq!(
+            pushed[1].saturating_duration_since(pushed[0]),
+            Duration::from_secs(7)
+        );
     }
 }

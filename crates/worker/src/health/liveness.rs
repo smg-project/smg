@@ -529,16 +529,33 @@ pub fn budgets() -> Budgets {
     }
 }
 
-/// Milliseconds since this process took its first stamp.
+/// Offset so instants captured before `EPOCH` keep exact millisecond differences.
+const EPOCH_ORIGIN_MS: u64 = 3_600_000;
+
+/// Monotonic millisecond timestamp on the liveness clock.
 pub fn now_ms() -> u64 {
-    ms_at(Instant::now())
+    ms_at(tokio::time::Instant::now().into_std())
 }
 
 /// `at` in milliseconds on the clock [`now_ms`] reads, for a stamp read once and shared by several
 /// notes.
 pub fn ms_at(at: Instant) -> u64 {
-    let epoch = *EPOCH.get_or_init(Instant::now);
-    u64::try_from(at.saturating_duration_since(epoch).as_millis()).unwrap_or(u64::MAX)
+    let epoch = *EPOCH.get_or_init(|| at.min(Instant::now()));
+    match at.checked_duration_since(epoch) {
+        Some(after) => {
+            EPOCH_ORIGIN_MS.saturating_add(u64::try_from(after.as_millis()).unwrap_or(u64::MAX))
+        }
+        None => {
+            let before_ms = u64::try_from(
+                epoch
+                    .saturating_duration_since(at)
+                    .as_nanos()
+                    .div_ceil(1_000_000),
+            )
+            .unwrap_or(u64::MAX);
+            EPOCH_ORIGIN_MS.saturating_sub(before_ms)
+        }
+    }
 }
 
 /// A deadline or engine-side error means slow or wrong, not gone; this is not interchangeable with
@@ -3423,5 +3440,113 @@ mod tests {
             Some(StallReason::Wedged),
             "next empty-pile sweep must keep the still-silent engine vetoed"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_drives_liveness_now_ms_and_veto_thresholds() {
+        let t0 = now_ms();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(now_ms() - t0, 250);
+
+        let stale_worker = worker();
+        stale_worker.runtime_state().unwrap().note_load_record();
+        on_contact(&stale_worker);
+        tokio::time::advance(DEFAULT_STALE - Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), Some(StallReason::Unreachable));
+        on_contact(&stale_worker);
+        assert_eq!(stale_worker.stall_reason(), None);
+
+        on_contact_failed_with(&stale_worker, "kv stream", DEFAULT_STALL);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(DEFAULT_STALL - Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), Some(StallReason::Unreachable));
+        on_contact(&stale_worker);
+        assert_eq!(stale_worker.stall_reason(), None);
+
+        let wedge_worker = worker();
+        tracked_pile(&wedge_worker, WEDGE_PILE);
+        tokio::time::advance(DEFAULT_WEDGE - Duration::from_millis(1)).await;
+        sweep_with(&wedge_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(wedge_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&wedge_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(wedge_worker.stall_reason(), Some(StallReason::Wedged));
+    }
+
+    #[test]
+    fn now_ms_outside_tokio_runtime_and_ms_at_across_epoch_stay_monotonic() {
+        let before = now_ms();
+        let paused_delta = thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                let start = now_ms();
+                tokio::time::advance(Duration::from_secs(10_000)).await;
+                now_ms() - start
+            })
+        })
+        .join()
+        .expect("paused thread");
+        assert_eq!(paused_delta, 10_000_000);
+
+        let after = now_ms();
+        assert!(after >= before);
+        assert!(after - before < 60_000);
+
+        let base = Instant::now();
+        assert_eq!(ms_at(base + Duration::from_millis(250)) - ms_at(base), 250);
+        if let Some(earlier) = base.checked_sub(Duration::from_secs(600)) {
+            assert_eq!(
+                ms_at(earlier + Duration::from_secs(1_000)) - ms_at(earlier),
+                1_000_000
+            );
+            assert_eq!(
+                ms_at(earlier + Duration::from_millis(10)) - ms_at(earlier),
+                10
+            );
+            let sub_ms = earlier + Duration::from_micros(500);
+            assert_eq!(
+                ms_at(sub_ms + Duration::from_secs(1_000)) - ms_at(sub_ms),
+                1_000_000
+            );
+        }
+    }
+
+    #[test]
+    fn paused_advance_before_unpaused_read_does_not_poison_epoch() {
+        let paused_delta = thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10_000)).await;
+                let a = now_ms();
+                tokio::time::advance(Duration::from_secs(5)).await;
+                now_ms() - a
+            })
+        })
+        .join()
+        .expect("paused thread");
+        assert_eq!(paused_delta, 5_000);
+
+        let unpaused = Instant::now();
+        assert_eq!(
+            ms_at(unpaused + Duration::from_millis(50)) - ms_at(unpaused),
+            50
+        );
+        assert!(now_ms() >= ms_at(unpaused));
     }
 }
