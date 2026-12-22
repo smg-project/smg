@@ -545,8 +545,8 @@ fn wasm_plugin_name_bounds_refuse_before_compile_without_leaking_failed_loads() 
             assert!(matches!(err, LoadError::Compile { .. }), "{err}");
         }
 
-        assert!(intern_plugin("wasm-0", true).is_ok());
-        assert!(intern_plugin("wasm-1", true).is_ok());
+        assert!(intern_plugin("wasm-0").is_ok());
+        assert!(intern_plugin("wasm-1").is_ok());
 
         let err = Plugin::load(
             &runtime,
@@ -568,5 +568,110 @@ fn wasm_plugin_name_bounds_refuse_before_compile_without_leaking_failed_loads() 
     assert_eq!(
         held, 2,
         "failed compiles and refused names must consume no slots"
+    );
+}
+
+#[test]
+fn failed_wasm_plugin_instantiate_consumes_no_name_slot() {
+    use std::{path::PathBuf, sync::Arc};
+
+    use wit_component::{ComponentEncoder, StringEncoding};
+    use wit_parser::Resolve;
+
+    use super::{LoadError, Plugin, PluginSpec, Runtime};
+    use crate::{names::tests::with_plugin_cap, plugins::shared::OpenDecisions};
+
+    let mut resolve = Resolve::new();
+    let (package, _) = resolve
+        .push_path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("contracts")
+                .join("smg-policy.wit"),
+        )
+        .expect("committed WIT resolves");
+    let world = resolve
+        .select_world(&[package], Some("policy"))
+        .expect("policy world exists");
+    let mut module = wat::parse_str(
+        r#"(module
+          (import "smg:policy/host@1.3.0" "log" (func $log (param i32 i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 16) "refused")
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (i32.const 128))
+          (func (export "smg:policy/plugin@1.3.0#init") (param $ptr i32) (param $len i32) (result i32)
+            (call $log (i32.const 2) (i32.const 16) (i32.const 7))
+            (if (i32.gt_u (local.get $len) (i32.const 0))
+              (then
+                (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 1))
+                  (then
+                    (i32.store8 (i32.const 64) (i32.const 1))
+                    (i32.store (i32.const 68) (i32.const 16))
+                    (i32.store (i32.const 72) (i32.const 7))
+                    (return (i32.const 64))))
+                (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 2))
+                  (then unreachable))))
+            (i32.store8 (i32.const 64) (i32.const 0))
+            (i32.const 64))
+          (func (export "smg:policy/plugin@1.3.0#[constructor]decision") (param i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[method]decision.filter") (param i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[method]decision.score") (param i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[method]decision.pick") (param i32 i32 i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#observe") (param i32 i64 i64 i64 i32 i64 i64 i32 i64 i64 i32 i64 i32 i32 i32 i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[dtor]decision") (param i32)))"#,
+    )
+    .expect("guest WAT assembles");
+    wit_component::embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8)
+        .expect("world embeds");
+    let component = ComponentEncoder::default()
+        .module(&module)
+        .expect("module matches world")
+        .validate(true)
+        .encode()
+        .expect("component encodes");
+
+    let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("wasm runtime"));
+    let ((), held) = with_plugin_cap(2, || {
+        for i in 0..3 {
+            let mut spec = PluginSpec::new(format!("wasm-init-err-{i}"), component.clone());
+            spec.config = vec![1];
+            let err = Plugin::load(&runtime, spec).expect_err("init error refused");
+            assert_eq!(
+                err,
+                LoadError::Init {
+                    name: format!("wasm-init-err-{i}"),
+                    reason: "refused".to_owned(),
+                }
+            );
+        }
+        for i in 0..3 {
+            let mut spec = PluginSpec::new(format!("wasm-init-trap-{i}"), component.clone());
+            spec.config = vec![2];
+            let err = Plugin::load(&runtime, spec).expect_err("init trap refused");
+            assert!(
+                matches!(&err, LoadError::Trap { name, .. } if *name == format!("wasm-init-trap-{i}")),
+                "expected Trap with exact plugin name, got: {err}"
+            );
+        }
+
+        let good_a = Plugin::load(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
+            .expect("first good plugin loads");
+        assert_eq!(good_a.name(), "wasm-good-a");
+        let good_b = Plugin::load(&runtime, PluginSpec::new("wasm-good-b", component.clone()))
+            .expect("second good plugin loads");
+        assert_eq!(good_b.name(), "wasm-good-b");
+        let reload_a = Plugin::load(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
+            .expect("reloading admitted plugin reuses slot");
+        assert_eq!(reload_a.name(), "wasm-good-a");
+        let overflow = Plugin::load(&runtime, PluginSpec::new("wasm-good-c", component))
+            .expect_err("new plugin beyond cap refused");
+        assert!(
+            matches!(&overflow, LoadError::Name { name, reason } if name == "wasm-good-c" && reason.contains("2 distinct plugin names")),
+            "expected cap refusal after two successful loads, got: {overflow}"
+        );
+    });
+    assert_eq!(
+        held, 2,
+        "only the two successful plugin loads may occupy slots"
     );
 }

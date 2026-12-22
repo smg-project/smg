@@ -7,6 +7,7 @@ mod clock;
 mod runtime;
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::VecDeque,
     fmt,
@@ -45,7 +46,7 @@ use crate::plugins::shared::OpenDecisions;
 use crate::{
     document::spec::Needs,
     engine::{decision_slot::DecisionSlot, view::WorkerId},
-    plugins::shared::{breaker::Breaker, intern_plugin, Budget, Counters, Part},
+    plugins::shared::{breaker::Breaker, check_plugin_name, intern_plugin, Budget, Counters, Part},
     tracking::lease::Membership,
     Draw,
 };
@@ -405,7 +406,7 @@ impl Plugin {
         if spec.fuel_per_micro == 0 {
             return Err(LoadError::Fuel { name });
         }
-        if let Err(reason) = intern_plugin(&spec.name, false) {
+        if let Err(reason) = check_plugin_name(&spec.name) {
             return Err(LoadError::Name { name, reason });
         }
         let component =
@@ -467,11 +468,9 @@ impl Plugin {
             World::Packed => Pre::Packed(packed::PolicyPackedPre::new(pre).map_err(link)?),
         };
         let frame = spec.frame();
-        let interned =
-            intern_plugin(&spec.name, true).map_err(|reason| LoadError::Name { name, reason })?;
-        let plugin = Arc::new(Self {
+        let mut plugin = Self {
             runtime: Arc::clone(runtime),
-            name: interned,
+            name: "",
             abi,
             world,
             pre,
@@ -509,11 +508,14 @@ impl Plugin {
             digest: Digest::of(&spec.component),
             #[cfg(feature = "controller")]
             standing: Arc::default(),
-        });
-        let instance = plugin.instantiate(plugin.init_fuel())?;
+        };
+        let mut instance = plugin.make(plugin.init_fuel(), name.clone().into()).0?;
+        let interned = intern_plugin(&name).map_err(|reason| LoadError::Name { name, reason })?;
+        plugin.name = interned;
+        instance.store.data_mut().name = Cow::Borrowed(interned);
         *plugin.spare.instance.lock() = Some(instance);
         plugin.spare.left.store(true, Ordering::Relaxed);
-        Ok(plugin)
+        Ok(Arc::new(plugin))
     }
 
     /// Refuses `specs` whose `memory_mib` add up to more than `budget_mib`: the check behind the
@@ -814,6 +816,10 @@ impl Plugin {
     /// The same, with the fuel `init` used however it ended, which a decision that instantiates
     /// lazily is charged.
     fn instantiate_metered(&self, init_cap: u64) -> (Result<Instance, LoadError>, u64) {
+        self.make(init_cap, Cow::Borrowed(self.name))
+    }
+
+    fn make(&self, init_cap: u64, name: Cow<'static, str>) -> (Result<Instance, LoadError>, u64) {
         bump(&self.tally.instantiations);
         let limits = StoreLimitsBuilder::new()
             .memory_size(
@@ -834,7 +840,7 @@ impl Plugin {
             &self.runtime.engine,
             HostState {
                 limits,
-                name: self.name,
+                name: name.clone(),
                 decision_micros: None,
                 draw: Draw::new(0),
                 counters: self.counters.clone(),
@@ -853,7 +859,7 @@ impl Plugin {
             u32::try_from(init_cap / self.frame.fuel_per_micro.max(1)).unwrap_or(u32::MAX);
         store.set_epoch_deadline(deadline_ticks(init_micros));
         let _running = Running::start(&self.runtime);
-        let made = self.init_in(&mut store);
+        let made = self.init_in(&mut store, &name);
         let used = fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         self.tally.fuel_used.fetch_add(used, Ordering::Relaxed);
         let instance = made.map(|exports| Instance {
@@ -872,9 +878,9 @@ impl Plugin {
         (instance, used)
     }
 
-    fn init_in(&self, store: &mut Store<HostState>) -> Result<Exports, LoadError> {
+    fn init_in(&self, store: &mut Store<HostState>, name: &str) -> Result<Exports, LoadError> {
         let trap = |e: wasmtime::Error| LoadError::Trap {
-            name: self.name.to_string(),
+            name: name.to_owned(),
             reason: format!("{e:#}"),
         };
         match &self.pre {
@@ -886,7 +892,7 @@ impl Plugin {
                     .map_err(trap)?;
                 if let Err(reason) = init {
                     return Err(LoadError::Init {
-                        name: self.name.to_string(),
+                        name: name.to_owned(),
                         reason,
                     });
                 }
@@ -900,7 +906,7 @@ impl Plugin {
                     .map_err(trap)?;
                 if let Err(reason) = init {
                     return Err(LoadError::Init {
-                        name: self.name.to_string(),
+                        name: name.to_owned(),
                         reason,
                     });
                 }

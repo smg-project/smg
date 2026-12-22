@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "in-process")]
+use super::validate::header_place;
 use crate::{
     document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
@@ -35,7 +37,7 @@ pub struct KeySources {
     target_kept: KeptName,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
     header: Option<Arc<str>>,
     kept: KeptName,
@@ -46,34 +48,24 @@ struct Source {
     client: bool,
 }
 
-impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool {
-        self.header == other.header
-            && self.kept == other.kept
-            && self.max_bytes == other.max_bytes
-            && self.plain == other.plain
-            && self.client == other.client
-    }
-}
-
-impl Eq for Source {}
-
-enum Found<'a> {
+enum Found<'s, 'a> {
     Rid,
-    Header(&'a [u8]),
+    Header(&'s str, &'a [u8]),
 }
 
 impl Source {
     /// A miss by parsed name is final. Retrying by text would look up an absent header twice.
     #[inline(always)]
-    fn find<'a>(&self, read: &impl SourceRead<'a>) -> Option<Found<'a>> {
+    fn find<'s, 'a>(&'s self, read: &impl SourceRead<'a>) -> Option<Found<'s, 'a>> {
         #[cfg(feature = "in-process")]
         if let Some(parsed) = &self.kept.parsed {
             debug_assert!(self.header.is_some(), "a kept form is a header's");
-            return Some(Found::Header(read.by_parsed(parsed)?));
+            let value = read.by_parsed(parsed)?;
+            let name = self.header.as_deref().unwrap_or_default();
+            return Some(Found::Header(name, value));
         }
         match self.header.as_deref() {
-            Some(name) => Some(Found::Header(read.by_name(name)?)),
+            Some(name) => Some(Found::Header(name, read.by_name(name)?)),
             None => Some(Found::Rid),
         }
     }
@@ -107,25 +99,18 @@ pub struct DerivedKeys<'a> {
     pub ring_position: Option<u64>,
 }
 
-impl<'a> DerivedKeys<'a> {
-    pub(crate) const fn keyed(key: DerivedKey<'a>, ring_position: Option<u64>) -> Self {
-        Self {
-            session: Some(key),
-            client_key: 0,
-            ring_position,
-        }
+fn keys_of<'a, K: Copy, S: Copy>(
+    session: Option<(K, &'a str)>,
+    source: impl FnOnce(K) -> S,
+    client: impl FnOnce() -> Option<&'a str>,
+    place: impl FnOnce(&str, Option<S>) -> Option<u64>,
+) -> (Option<K>, u64, Option<u64>) {
+    if let Some((key, text)) = session {
+        return (Some(key), 0, place(text, Some(source(key))));
     }
-
-    pub(crate) fn of_client(
-        client: Option<&'a str>,
-        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
-    ) -> Self {
-        Self {
-            session: None,
-            client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
-            ring_position: client.and_then(|value| place(value, None)),
-        }
-    }
+    let value = client();
+    let client_key = value.map_or(0, |v| fingerprint(v.as_bytes()));
+    (None, client_key, value.and_then(|v| place(v, None)))
 }
 
 #[cfg(feature = "in-process")]
@@ -157,19 +142,9 @@ impl<'a> FoundKeys<'a> {
         client: impl FnOnce() -> Option<&'a str>,
         place: impl FnOnce(&str, Option<SessionSource>) -> Option<u64>,
     ) -> Self {
-        if let Some((key, text)) = session {
-            let ring_position = place(text, Some(key.source));
-            return Self {
-                session: Some(key),
-                client_key: 0,
-                ring_position,
-            };
-        }
-        let value = client();
-        let client_key = value.map_or(0, |v| fingerprint(v.as_bytes()));
-        let ring_position = value.and_then(|v| place(v, None));
+        let (session, client_key, ring_position) = keys_of(session, |k| k.source, client, place);
         Self {
-            session: None,
+            session,
             client_key,
             ring_position,
         }
@@ -329,10 +304,7 @@ impl KeySources {
                     .as_ref()
                     .is_none_or(|name| view.headers.contains(name)),
                 #[cfg(feature = "in-process")]
-                view_header: source
-                    .header
-                    .as_deref()
-                    .and_then(|n| view.headers.iter().position(|h| h == n)?.try_into().ok()),
+                view_header: source.header.as_deref().and_then(|n| header_place(view, n)),
                 header: source.header.as_deref().map(Arc::from),
                 kept: source
                     .header
@@ -378,20 +350,20 @@ impl KeySources {
         &'s self,
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
-    ) -> Option<(&'s Source, Identity<'a>, &'a str)> {
+    ) -> Option<(&'s Source, Identity<'a>, KeySource<'s>, &'a str)> {
         for source in self.sources.iter() {
             if source.client {
                 continue;
             }
-            let key = match source.find(header) {
-                Some(Found::Header(value)) => {
+            let (key, from) = match source.find(header) {
+                Some(Found::Header(name, value)) => {
                     if value.is_empty() || value.len() > source.max_bytes {
                         continue;
                     }
                     let Ok(value) = std::str::from_utf8(value) else {
                         continue;
                     };
-                    self.lineage(value)
+                    (self.lineage(value), KeySource::Header(name))
                 }
                 Some(Found::Rid) => {
                     let Some(rid) = rid else {
@@ -401,7 +373,7 @@ impl KeySources {
                     if key.is_empty() || key.len() > source.max_bytes {
                         continue;
                     }
-                    key
+                    (key, KeySource::Rid)
                 }
                 None => continue,
             };
@@ -410,7 +382,7 @@ impl KeySources {
             } else {
                 Identity::hashed(fingerprint(key.as_bytes()))
             };
-            return Some((source, identity, key));
+            return Some((source, identity, from, key));
         }
         None
     }
@@ -421,11 +393,7 @@ impl KeySources {
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(DerivedKey<'a>, &'a str)> {
-        let (found, key, text) = self.find_session(header, rid)?;
-        let source = found
-            .header
-            .as_deref()
-            .map_or(KeySource::Rid, KeySource::Header);
+        let (_, key, source, text) = self.find_session(header, rid)?;
         Some((DerivedKey { key, source }, text))
     }
 
@@ -436,10 +404,10 @@ impl KeySources {
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(SessionKey<'a>, &'a str)> {
-        let (found, key, text) = self.find_session(header, rid)?;
-        let source = match found.header {
-            Some(_) => SessionSource::Header(found.view_header),
-            None => SessionSource::Rid,
+        let (found, key, from, text) = self.find_session(header, rid)?;
+        let source = match from {
+            KeySource::Header(_) => SessionSource::Header(found.view_header),
+            KeySource::Rid => SessionSource::Rid,
         };
         Some((SessionKey { key, source }, text))
     }
@@ -465,7 +433,7 @@ impl KeySources {
             if !source.client {
                 continue;
             }
-            if let Some(Found::Header(value)) = source.find(header) {
+            if let Some(Found::Header(_, value)) = source.find(header) {
                 return text(value);
             }
         }
@@ -508,7 +476,7 @@ impl KeySources {
         self.derive_keys_by(header, rid, |text, _| ring.map(|ring| ring.position(text)))
     }
 
-    pub(crate) fn derive_keys_by<'a>(
+    fn derive_keys_by<'a>(
         &'a self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
         rid: Option<&'a str>,
@@ -518,15 +486,18 @@ impl KeySources {
         self.derive_keys_from(session, header, place)
     }
 
-    pub(crate) fn derive_keys_from<'a>(
+    fn derive_keys_from<'a>(
         &'a self,
         session: Option<(DerivedKey<'a>, &'a str)>,
         header: impl SourceRead<'a>,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
-        match session {
-            Some((key, text)) => DerivedKeys::keyed(key, place(text, Some(key.source))),
-            None => DerivedKeys::of_client(self.client(&header), place),
+        let (session, client_key, ring_position) =
+            keys_of(session, |key| key.source, || self.client(&header), place);
+        DerivedKeys {
+            session,
+            client_key,
+            ring_position,
         }
     }
 }
