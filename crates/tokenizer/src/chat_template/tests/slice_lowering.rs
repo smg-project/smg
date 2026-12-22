@@ -47,10 +47,10 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
 
     // (name, template, expected_rewritten)
     let cases: &[(&str, &str, bool)] = &[
-        ("01_string_sliced", "{%- set s = 'abcdef' -%}{%- set v = s[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("02_mapping_items_sliced", "{%- set m = {'a': 1, 'b': 2, 'c': 3} -%}{%- set v = (m.items() | list)[1:] -%}{%- for i in range(v | length) -%}{{ v[i][0] }}{%- endfor -%}", false),
-        ("03_mapping_items_direct_slice", "{%- set m = {'a': 1, 'b': 2} -%}{%- set v = m.items()[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("04_undefined_sliced", "{%- set v = missing_var[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
+        ("01_string_sliced", "{%- set spare = messages[:1] -%}{%- set s = 'abcdef' -%}{%- set v = s[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
+        ("02_mapping_items_sliced", "{%- set spare = messages[:1] -%}{%- set m = {'a': 1, 'b': 2, 'c': 3} -%}{%- set v = (m.items() | list)[1:] -%}{%- for i in range(v | length) -%}{{ v[i][0] }}{%- endfor -%}", false),
+        ("03_mapping_items_direct_slice", "{%- set spare = messages[:1] -%}{%- set m = {'a': 1, 'b': 2} -%}{%- set v = m.items()[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
+        ("04_undefined_sliced", "{%- set spare = messages[:1] -%}{%- set v = missing_var[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
         ("05_messages_rebound_str", "{%- set messages = 'abcdef' -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
         ("06_messages_rebound_list", "{%- set messages = [1, 2, 3] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
         ("07_messages_for_shadow", "{%- for messages in ['abc'] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endfor -%}", false),
@@ -87,6 +87,8 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("37_valid_bounded_slice", "{%- set v = messages[1:4] -%}{%- for i in range(v | length) -%}{{ v[i]['content'] }}{%- endfor -%}", true),
         ("38_valid_spaced_slice", "{%- set v = messages [ 1 : ] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
         ("39_valid_conditional_alias", "{%- set v = messages -%}{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v[-1]['content'] }}|{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
+        ("40_unindexed_slice_overwritten_before_loop", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+        ("41_valid_sibling_arms_both_slices", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages[0:2] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
     ];
 
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
@@ -107,7 +109,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
             untouched_ok += 1;
         }
     }
-    assert_eq!((rewritten_ok, untouched_ok), (4, 35));
+    assert_eq!((rewritten_ok, untouched_ok), (5, 36));
 }
 
 #[test]
