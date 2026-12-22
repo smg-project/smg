@@ -11,7 +11,7 @@ use kv_index::{
 
 const RUN_CHUNK: usize = 1024;
 const PARTIAL_HEADER_WORDS: usize = 2;
-const ARRAY_HEADER_WORDS: usize = 2;
+const ARRAY_HEADER_WORDS: usize = 1;
 const TABLE_HEADER_WORDS: usize = 2;
 const WORD_BYTES: usize = size_of::<u64>();
 
@@ -311,7 +311,7 @@ fn fine_class_28_word_hash_arrays_recycle_and_bound_in_place_appends() {
     let w = index.intern_worker("w0").unwrap();
     let mut map = ChainBlockMap::default();
 
-    // 25 blocks take one shared-header pair of fine class 5 (28 words per side, 58 words total).
+    // 25 blocks take one shared-header pair of fine class 5 (28 words per side, 57 words total).
     let first = chain_blocks(1, 25);
     index.apply_stored(w, &first, None, &mut map).unwrap();
     let at_25 = index.stats().arena_bytes;
