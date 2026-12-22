@@ -185,6 +185,8 @@ A host builds one with the list at hand.
 One built with facts reads its workers there.
 So a host whose registry makes a generation's value under its own guard builds it behind the guard, at the list's first lending, in a once-cell of that value, and a lending reads that one cell.
 The controller's holder keeps each role's list so.
+To let a nonempty list stand (rest, drawn picks, and counted states), the host passes a `PoolRoutingSummary` over exactly its workers to `PublishedList::with_summary` or `PublishedList::stating_with_summary`; a list published with no summary is read object by object.
+The host builds those summaries with the generation, under its guard, by `PoolRoutingSummary::by_worker_type`, which blocks on nothing, so no request builds one.
 
 The fill makes the list's records.
 
@@ -272,9 +274,8 @@ So does a ring's profile on an encode side: the encode pass holds a key to the e
 A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
-The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
-A list its host published with its routing summary (`PublishedList::with_summary` or `PublishedList::stating_with_summary`) asks no worker: that decision reads the summary once.
-The summary must be the one built over that list's workers: a build with debug assertions checks its length, and no build checks more.
+Availability is read in constant time from `smg-worker`'s per-pool routing summary (`PoolRoutingSummary`), with no per-worker scan after unrelated publications, and a host's admission reads its workers as it did.
+A host must attach the summary built over that list's workers (`PublishedList::with_summary` or `PublishedList::stating_with_summary`): a build with debug assertions checks its length, and a nonempty list with no summary never stands.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -283,8 +284,8 @@ A decision whose records do not rest reads no worker object's routing state eith
 The list keeps the handle of each worker's own state from its making (`Worker::runtime_state`).
 The record is written ready, and its count of requests in flight is one load of that state (`PoolRecords::counted`).
 Where no stage of the document reads a count of sessions, a write from those states over rows that stand names no worker object for its records.
-A list that holds a worker of a host's own type, or a worker under a published veto, is read object by object.
-The decision reads the process's word of published states once, ahead of its records: a state published behind that read is read by the next decision.
+A list published with no summary, holding a worker of a host's own type, or holding a worker under a published veto is read object by object.
+The decision reads the pool's routing summary once, ahead of its records: a state published behind that read is read by the next decision.
 A read of one record reads its own worker's object, as before, and asks no worker of the list.
 
 The field `engine` numbers the list's data-parallel engines: records that state one number are ranks of one engine.
@@ -652,15 +653,11 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    The request takes no turn of the whole list, as under classic.
    The rule is asked of the pick all the same, and where it refuses the pick the call decides again among the workers it took.
 
-   Over a list every worker of which publishes its state available, none of them is read for the pick of a rule that takes a third of the list's workers or more.
+   Over a list published with its routing summary every worker of which publishes its state available, none of them is read for the pick of a rule regardless of how many workers the rule takes.
    The set of the workers the rule takes is named by the list's own records, and the pick is that set's turn: the same rotation, stepped once.
-   A list with a worker that publishes a veto or no state keeps the read of each.
+   A list with no summary, or with a worker that publishes a veto or no state, keeps the read of each.
 
-   A rule of that share asks the list whether it rests: one load where no published state moved, and one question of every worker behind a state that did.
-   Behind a state that moved, a list published with its routing summary reads the summary once and asks no worker.
-   From that share on the question costs a request less than the reads it saves.
-   A rule that takes fewer asks the list nothing and reads its own workers, as before.
-   It takes no answer another decision left either: the look costs every such request, and it pays only where an answer stands.
+   Every such rule asks the list whether it rests via its O(1) routing summary, so even a narrow rule skips the pass at rest and falls back to scanning only its own workers when a veto holds.
 
    It is still one pick, and step 2 holds for it.
    Where none of the workers it takes is eligible, the request takes the full path among them.

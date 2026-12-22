@@ -290,15 +290,12 @@ fn register_replace_and_remove_do_not_call_worker_is_overloaded_without_runtime(
 
 #[test]
 fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
-    use std::sync::atomic::AtomicUsize;
-
-    use crate::test_support::count_worker_reads;
+    use crate::test_support::without_overload_setter;
 
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let _local = metrics::set_default_local_recorder(&recorder);
     let registry = WorkerRegistry::new();
-    let reads = Arc::new(AtomicUsize::new(0));
     let check = |expected: usize| {
         assert_eq!(registry.overloaded_worker_count("m"), expected);
         assert_eq!(registry.model_overloaded.contains_key("m"), expected > 0);
@@ -314,7 +311,7 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
             .runtime_state()
             .expect("runtime")
             .set_overloaded(true);
-        count_worker_reads(worker, Arc::clone(&reads))
+        without_overload_setter(worker)
     };
 
     let id = registry
@@ -334,7 +331,7 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
     let inner = ready_worker("http://127.0.0.1:9738", "m");
     inner.set_overloaded(true);
     let id = registry
-        .register(count_worker_reads(Arc::clone(&inner), Arc::clone(&reads)))
+        .register(without_overload_setter(Arc::clone(&inner)))
         .expect("registers");
     check(1);
     assert!(registry.replace(&id, Arc::clone(&inner)));
