@@ -278,20 +278,23 @@ impl WordArena {
         let mask = slots - 1;
         let mut index = head as usize & mask;
         for _ in 0..slots {
-            let entry = words.get(2 * index + 1)?.load(Ordering::Acquire);
-            if entry == 0 {
+            let run_word = words.get(2 * index + 1)?;
+            let slot_head = words.get(2 * index)?.load(Ordering::Acquire);
+            if slot_head == 0 {
                 return None;
             }
-            if entry != TOMB && words.get(2 * index)?.load(Ordering::Relaxed) == head {
-                return Some((entry as u32, (entry >> 32) as u32));
+            if slot_head == head {
+                let entry = run_word.load(Ordering::Acquire);
+                if entry != 0 && entry != TOMB {
+                    return Some((entry as u32, (entry >> 32) as u32));
+                }
             }
             index = (index + 1) & mask;
         }
         None
     }
 
-    /// The head word is taken by compare-and-swap, then the run word is published; a reader stops
-    /// at an empty run word, and a writer meeting the same head in flight waits for it.
+    /// Head is CAS-claimed before run; probes skip in-flight slots, same-key writers wait.
     pub(super) fn table_claim(&self, table: u32, key: u64, child: u32, generation: u32) -> Claim {
         if table == NONE {
             return Claim::Full;
@@ -404,11 +407,12 @@ impl WordArena {
         for _ in 0..slots {
             #[cfg(test)]
             self.take_probes.fetch_add(1, Ordering::Relaxed);
-            let entry = words[2 * index + 1].load(Ordering::Relaxed);
+            let entry = words[2 * index + 1].load(Ordering::Acquire);
             if entry == 0 {
-                break;
-            }
-            if entry != TOMB && entry as u32 == run {
+                if words[2 * index].load(Ordering::Acquire) == 0 {
+                    break;
+                }
+            } else if entry != TOMB && entry as u32 == run {
                 return self.table_tombstone(table, &words[2 * index + 1]);
             }
             index = (index + 1) & mask;
@@ -416,7 +420,7 @@ impl WordArena {
         #[cfg(test)]
         self.take_scans.fetch_add(1, Ordering::Relaxed);
         for index in 0..slots {
-            let entry = words[2 * index + 1].load(Ordering::Relaxed);
+            let entry = words[2 * index + 1].load(Ordering::Acquire);
             if entry != 0 && entry != TOMB && entry as u32 == run {
                 return self.table_tombstone(table, &words[2 * index + 1]);
             }

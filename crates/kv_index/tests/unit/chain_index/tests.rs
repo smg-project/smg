@@ -3008,3 +3008,298 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
+
+#[test]
+fn table_find_and_table_take_probe_past_in_flight_claim_slot() {
+    let arena = WordArena::new();
+    let table = arena.alloc_table(4).expect("4-slot table");
+    let words = arena.words(table + 2, 8);
+    let k1 = 0x101u64;
+    let k2 = 0x201u64;
+    words[2].store(k1, Ordering::Release);
+    assert!(matches!(
+        arena.table_claim(table, k2, 70, 3),
+        Claim::Inserted
+    ));
+    assert_eq!(arena.table_find(table, k2), Some((70, 3)));
+    assert_eq!(arena.table_find(table, k1), None);
+    assert_eq!(arena.table_find(table, 0x301), None);
+    assert_eq!(arena.table_find(table, 0x400), None);
+
+    let probes_before = arena.take_probes.load(Ordering::Relaxed);
+    let scans_before = arena.take_scans.load(Ordering::Relaxed);
+    assert_eq!(arena.table_take(table, k2, 70), 0);
+    assert_eq!(arena.take_scans.load(Ordering::Relaxed) - scans_before, 0);
+    assert_eq!(arena.take_probes.load(Ordering::Relaxed) - probes_before, 2);
+    assert_eq!(arena.table_find(table, k2), None);
+
+    let probes_before = arena.take_probes.load(Ordering::Relaxed);
+    let scans_before = arena.take_scans.load(Ordering::Relaxed);
+    assert_eq!(arena.table_take(table, 0x400, 99), 0);
+    assert_eq!(arena.take_probes.load(Ordering::Relaxed) - probes_before, 1);
+    assert_eq!(arena.take_scans.load(Ordering::Relaxed) - scans_before, 1);
+
+    let wrapped = arena.alloc_table(4).expect("wrapped 4-slot table");
+    let wwords = arena.words(wrapped + 2, 8);
+    let wk1 = 0x103u64;
+    let wk2 = 0x203u64;
+    wwords[6].store(wk1, Ordering::Release);
+    assert!(matches!(
+        arena.table_claim(wrapped, wk2, 80, 5),
+        Claim::Inserted
+    ));
+    assert_eq!(wwords[0].load(Ordering::Acquire), wk2);
+    assert_eq!(arena.table_find(wrapped, wk2), Some((80, 5)));
+    let probes_before = arena.take_probes.load(Ordering::Relaxed);
+    let scans_before = arena.take_scans.load(Ordering::Relaxed);
+    assert_eq!(arena.table_take(wrapped, wk2, 80), 0);
+    assert_eq!(arena.take_scans.load(Ordering::Relaxed) - scans_before, 0);
+    assert_eq!(arena.take_probes.load(Ordering::Relaxed) - probes_before, 2);
+
+    let full = arena.alloc_table(4).expect("full 4-slot table");
+    assert!(matches!(
+        arena.table_claim(full, 0x100, 90, 1),
+        Claim::Inserted
+    ));
+    assert!(matches!(
+        arena.table_claim(full, 0x101, 91, 1),
+        Claim::Inserted
+    ));
+    assert_eq!(arena.table_take(full, 0x100, 90), 1);
+    assert_eq!(arena.table_take(full, 0x101, 91), 0);
+    let fwords = arena.words(full + 2, 8);
+    fwords[4].store(0x102, Ordering::Release);
+    fwords[6].store(0x103, Ordering::Release);
+    assert_eq!(arena.table_find(full, 0x900), None);
+    assert_eq!(arena.table_find(full, 0x902), None);
+    assert_eq!(arena.table_take(full, 0x902, 999), 0);
+}
+
+#[test]
+fn lookups_find_committed_child_past_in_flight_claim_slot() {
+    let index = ChainIndex::with_max_workers(8);
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut map1, mut map2) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let parent = content(80, 0);
+    index
+        .apply_stored(w1, &blocks_of(&[parent]), None, &mut map1)
+        .expect("parent w1");
+    index
+        .apply_stored(w2, &blocks_of(&[parent]), None, &mut map2)
+        .expect("parent w2");
+
+    let mut next_stream = 1_000u64;
+    let mut pick_child = |slot: usize| -> ContentHash {
+        loop {
+            let candidate = content(next_stream, 0);
+            next_stream += 1;
+            if (index.child_key(1, candidate.0) as usize & 7) == slot {
+                return candidate;
+            }
+        }
+    };
+    for slot in 0..5 {
+        let child = pick_child(slot);
+        index
+            .apply_stored(w1, &blocks_of(&[parent, child]), None, &mut map1)
+            .expect("seed child");
+    }
+    let (parent_run, _) = index.head_entry(parent.0).expect("parent run");
+    let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(table), 8);
+
+    let in_flight = pick_child(5);
+    let target = pick_child(5);
+    let in_flight_key = index.child_key(1, in_flight.0);
+    let target_key = index.child_key(1, target.0);
+    assert_ne!(in_flight_key, target_key);
+    let words = index.arena.words(table + 2, 16);
+    assert_eq!(words[10].load(Ordering::Acquire), 0);
+    assert_eq!(words[12].load(Ordering::Acquire), 0);
+    words[10].store(in_flight_key, Ordering::Release);
+
+    index
+        .apply_stored(w1, &blocks_of(&[parent, target]), None, &mut map1)
+        .expect("store colliding target");
+    assert_eq!(words[12].load(Ordering::Acquire), target_key);
+
+    let query = [parent, target];
+    assert_eq!(scores(&index, &query), vec![(w1, 2), (w2, 1)]);
+    let mut scored = Vec::new();
+    index.score_into(&query, |h| h.0, false, |w, s| scored.push((w, s)));
+    scored.sort_unstable();
+    assert_eq!(scored, vec![(w1, 2), (w2, 1)]);
+    let mut kept = Vec::new();
+    index.deepest_into(&query, |h| h.0, &[u64::MAX], 1, |_| 0, &mut kept);
+    assert_eq!(kept, vec![(w1, 2)]);
+
+    let mut pick_root = |shard: u32, slot: usize| -> ContentHash {
+        loop {
+            let candidate = content(next_stream, 0);
+            next_stream += 1;
+            let (root_id, key) = index.root_for_key(candidate.0);
+            if root_id == shard && (key as usize & 7) == slot {
+                return candidate;
+            }
+        }
+    };
+    let target_shard = 3u32;
+    for slot in 0..5 {
+        let root_block = pick_root(target_shard, slot);
+        index
+            .apply_stored(w1, &blocks_of(&[root_block]), None, &mut map1)
+            .expect("seed root");
+    }
+    let root_table = index
+        .slab
+        .run(target_shard)
+        .children
+        .load(Ordering::Acquire);
+    assert_eq!(index.arena.table_slots(root_table), 8);
+    let root_in_flight = pick_root(target_shard, 5);
+    let root_target = pick_root(target_shard, 5);
+    let rwords = index.arena.words(root_table + 2, 16);
+    assert_eq!(rwords[10].load(Ordering::Acquire), 0);
+    assert_eq!(rwords[12].load(Ordering::Acquire), 0);
+    rwords[10].store(index.root_for_key(root_in_flight.0).1, Ordering::Release);
+
+    index
+        .apply_stored(w1, &blocks_of(&[root_target]), None, &mut map1)
+        .expect("store colliding root target");
+    assert_eq!(scores(&index, &[root_target]), vec![(w1, 1)]);
+    let mut kept = Vec::new();
+    index.deepest_into(&[root_target], |h| h.0, &[u64::MAX], 1, |_| 0, &mut kept);
+    assert_eq!(kept, vec![(w1, 1)]);
+}
+
+#[test]
+fn concurrent_colliding_child_inserts_and_lookups_stay_linearizable() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        Barrier,
+    };
+
+    const WRITERS: usize = 4;
+    const READERS: usize = 2;
+    const PER_WRITER: usize = 64;
+
+    let index = Arc::new(ChainIndex::with_max_workers(8));
+    let parent = content(81, 0);
+    let mut workers = Vec::with_capacity(WRITERS);
+    let mut maps = Vec::with_capacity(WRITERS);
+    for t in 0..WRITERS {
+        let w = index.intern_worker(&format!("w{t}")).expect("worker");
+        let mut map = ChainBlockMap::default();
+        index
+            .apply_stored(w, &blocks_of(&[parent]), None, &mut map)
+            .expect("parent");
+        workers.push(w);
+        maps.push(map);
+    }
+
+    let mut next_stream = 50_000u64;
+    let mut per_writer_chains: Vec<Vec<[ContentHash; 2]>> = Vec::with_capacity(WRITERS);
+    for _ in 0..WRITERS {
+        let mut chains = Vec::with_capacity(PER_WRITER);
+        while chains.len() < PER_WRITER {
+            let candidate = content(next_stream, 0);
+            next_stream += 1;
+            if (index.child_key(1, candidate.0) as usize & 31) == 0 {
+                chains.push([parent, candidate]);
+            }
+        }
+        per_writer_chains.push(chains);
+    }
+
+    let chains = Arc::new(per_writer_chains);
+    let published: Arc<Vec<AtomicUsize>> =
+        Arc::new((0..WRITERS).map(|_| AtomicUsize::new(0)).collect());
+    let writers_done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(WRITERS + READERS));
+
+    let mut handles = Vec::with_capacity(WRITERS);
+    for (t, (w, mut map)) in workers.iter().copied().zip(maps).enumerate() {
+        let index = Arc::clone(&index);
+        let chains = Arc::clone(&chains);
+        let published = Arc::clone(&published);
+        let start = Arc::clone(&start);
+        handles.push(std::thread::spawn(move || {
+            start.wait();
+            let mut kept = Vec::new();
+            for (i, chain) in chains[t].iter().enumerate() {
+                index
+                    .apply_stored(w, &blocks_of(chain), None, &mut map)
+                    .expect("store colliding child");
+                published[t].store(i + 1, Ordering::Release);
+                let mut found = None;
+                index.score_into(
+                    chain,
+                    |h| h.0,
+                    false,
+                    |worker, score| {
+                        if worker == w {
+                            found = Some(score);
+                        }
+                    },
+                );
+                assert_eq!(found, Some(2), "writer {t} missed committed child {i}");
+                index.deepest_into(chain, |h| h.0, &[1u64 << w], 1, |_| 0, &mut kept);
+                assert_eq!(kept, vec![(w, 2)], "writer {t} deepest missed child {i}");
+            }
+        }));
+    }
+
+    let mut reader_handles = Vec::with_capacity(READERS);
+    for _ in 0..READERS {
+        let index = Arc::clone(&index);
+        let chains = Arc::clone(&chains);
+        let published = Arc::clone(&published);
+        let writers_done = Arc::clone(&writers_done);
+        let start = Arc::clone(&start);
+        let workers = workers.clone();
+        reader_handles.push(std::thread::spawn(move || {
+            start.wait();
+            let mut kept = Vec::new();
+            loop {
+                let done = writers_done.load(Ordering::Acquire);
+                for (t, &w) in workers.iter().enumerate() {
+                    let count = published[t].load(Ordering::Acquire);
+                    let from = if done { 0 } else { count.saturating_sub(4) };
+                    for (offset, chain) in chains[t][from..count].iter().enumerate() {
+                        let i = from + offset;
+                        let mut found = None;
+                        index.score_into(
+                            chain,
+                            |h| h.0,
+                            false,
+                            |worker, score| {
+                                if worker == w {
+                                    found = Some(score);
+                                }
+                            },
+                        );
+                        assert_eq!(found, Some(2), "reader missed committed child ({t}, {i})");
+                        index.deepest_into(chain, |h| h.0, &[1u64 << w], 1, |_| 0, &mut kept);
+                        assert_eq!(
+                            kept,
+                            vec![(w, 2)],
+                            "reader deepest missed committed child ({t}, {i})"
+                        );
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("writer thread");
+    }
+    writers_done.store(true, Ordering::Release);
+    for h in reader_handles {
+        h.join().expect("reader thread");
+    }
+}
