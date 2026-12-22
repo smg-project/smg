@@ -5476,14 +5476,16 @@ async fn failed_sweep_routing_state_panic_preserves_partial_and_withheld_across_
         "non-refresh wake must keep FIFO turn pending while P1 remains unvalidated"
     );
 
-    // Once P1 stops panicking, a full sweep revalidates P1 at 3/3, clears partial, and keeps the
-    // waiter pending until P1 genuinely reopens.
+    // Once P1 stops panicking, the admission sweep revalidates P1 at 3/3 and clears partial
+    // itself before the ticket sweep runs.
     p1_panic.store(0, Ordering::SeqCst);
-    engine.sweep(Instant::now());
+    let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(faults, 0);
     assert!(
         !room.unobservable_partial(),
-        "clean full sweep clears unobservable_partial once all unobservable members revalidate"
+        "admission sweep clears unobservable_partial once P1's restate succeeds"
     );
+    engine.sweep(Instant::now());
     assert!(
         turn.as_mut().poll(&mut noop_cx).is_pending(),
         "revalidated P1 at 3/3 keeps FIFO turn pending"
@@ -5503,4 +5505,252 @@ async fn failed_sweep_routing_state_panic_preserves_partial_and_withheld_across_
         })
         .expect("pair ticket places once P1 opens");
     drop((fill_slot, first, placed, g_p0, g_p1));
+}
+
+#[tokio::test]
+async fn failed_sweep_still_confirms_guard_filled_unobservable_before_granting_second_fifo_turn() {
+    use std::sync::atomic::{AtomicU64, AtomicU8};
+
+    use smg_worker::test_support::{panicking_reads, without_runtime_state, PANIC_ROUTING_STATE};
+
+    use crate::engine::{
+        framework::admission::{
+            at_the_in_flight_read,
+            booked::tests::{at_the_set_step_once, reopened_for_test},
+        },
+        in_process::tickets::Wake,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 1,
+                        "metrics": [{ "name": "sent.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 1000
+                    }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" }
+        ]
+    }))
+    .expect("FIFO single-pool in_flight spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(3);
+    let u1_panic = Arc::new(AtomicU8::new(0));
+    let u0 = without_runtime_state(Arc::clone(&raw[0]));
+    let u1 = panicking_reads(
+        without_runtime_state(Arc::clone(&raw[1])),
+        Arc::clone(&u1_panic),
+    );
+    let o2 = Arc::clone(&raw[2]);
+    o2.set_status(WorkerStatus::NotReady);
+    let u0_url = u0.url().to_owned();
+    let u0_id = worker_id(u0.as_ref());
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&u0),
+        Arc::clone(&u1),
+        Arc::clone(&o2),
+    ]))));
+
+    // Join all three workers so U0 and U1 start open and O2 starts NOT_READY.
+    let join = engine
+        .place(&PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+        })
+        .expect("initial placement joins all workers");
+    drop(join);
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    assert!(!room.unobservable_partial());
+
+    // Fill U1 via classic guard so U1 is actually full (1/1) while still cached free.
+    let g_u1 = Placed::from(Arc::clone(&u1)).guard(None);
+
+    let queue_ticket = || -> Ticket {
+        assert!(room.begin_unbook_hold());
+        let facts = RequestFacts {
+            model: MODEL,
+            priority: -100,
+            ..RequestFacts::default()
+        };
+        let Step::Answer(Decision::Queue(q)) = step(
+            engine.under(&doc),
+            &room,
+            &facts,
+            FIRST,
+            None,
+            None,
+            Instant::now(),
+            true,
+        ) else {
+            panic!("expected FIFO ticket to queue while bookings are blocked");
+        };
+        assert!(room.end_unbook_hold_quiet());
+        Ticket {
+            id: q.ticket,
+            max_wait_micros: q.max_wait_micros,
+        }
+    };
+
+    let t1 = queue_ticket();
+    let t2 = queue_ticket();
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut turn2 = pin!(engine.turn(t2));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Keyed wake on open U0 sets unobservable_partial and grants T1; T2 stays waiting.
+    engine.tickets.wake_one(
+        (&room, MODEL),
+        Wake::Keyed(reopened_for_test(u0_id, 0)),
+        &*doc,
+        Instant::now(),
+    );
+    assert_eq!(
+        turn1.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "first keyed wake on open U0 grants T1"
+    );
+    assert!(
+        turn2.as_mut().poll(&mut noop_cx).is_pending(),
+        "T2 stays pending while T1 holds the one verified opening"
+    );
+    assert!(
+        room.unobservable_partial(),
+        "keyed wake with two unobservable members marks room partial"
+    );
+
+    // Arm U1's routing_state() panic and make observable sibling O2 ready. During the next keyed
+    // wake's book_with, run a sweep that reads U0 free, fills U0 with a classic guard, sees O2
+    // become ready, and fails on U1's routing_state() panic.
+    u1_panic.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
+    o2.set_status(WorkerStatus::Ready);
+
+    let g_u0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let filled_u0 = Arc::new(AtomicBool::new(false));
+    let swept_faults = Arc::new(AtomicU64::new(0));
+    let g_u0_hook = Arc::clone(&g_u0);
+    let u0_hook = Arc::clone(&u0);
+    let u0_url_hook = u0_url.clone();
+    let filled_hook = Arc::clone(&filled_u0);
+    let faults_hook = Arc::clone(&swept_faults);
+    at_the_set_step_once(move || {
+        std::thread::spawn(move || {
+            let g_u0_read = Arc::clone(&g_u0_hook);
+            let u0_read = Arc::clone(&u0_hook);
+            let filled_read = Arc::clone(&filled_hook);
+            let _load_hook = on_worker_load(move |worker| {
+                if worker.url() == u0_url_hook && !filled_read.swap(true, Ordering::SeqCst) {
+                    let g_u0_fill = Arc::clone(&g_u0_read);
+                    let u0_fill = Arc::clone(&u0_read);
+                    at_the_in_flight_read(move || {
+                        *g_u0_fill.lock() = Some(Placed::from(u0_fill).guard(None));
+                    });
+                }
+            });
+            let doc = engine.in_force();
+            let admitted = doc.spec.engine().admitted().expect("admitted");
+            let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+            faults_hook.store(faults, Ordering::SeqCst);
+        })
+        .join()
+        .expect("concurrent failed sweep thread");
+    });
+
+    engine.tickets.wake_one(
+        (&room, MODEL),
+        Wake::Keyed(reopened_for_test(u0_id, 0)),
+        &*doc,
+        Instant::now(),
+    );
+    assert!(
+        filled_u0.load(Ordering::SeqCst),
+        "sweep must read U0 free and fill it with a classic guard before confirmation"
+    );
+    assert_eq!(
+        swept_faults.load(Ordering::SeqCst),
+        1,
+        "concurrent admitted.swept must hit U1's routing_state() panic"
+    );
+    assert!(
+        turn2.as_mut().poll(&mut noop_cx).is_pending(),
+        "failed sweep must still run confirm_unobservable so guard-filled U0 is not counted alongside O2 to grant T2"
+    );
+    assert!(
+        room.unobservable_partial(),
+        "failed sweep must keep unobservable_partial set while U1's restate fails"
+    );
+
+    // Even when confirm_unobservable returns consistent on a later failed sweep, partial stays set
+    // until U1's routing_state() succeeds.
+    let (_deferred, second_faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(second_faults, 1);
+    assert!(
+        room.unobservable_partial(),
+        "repeated failed sweep must keep unobservable_partial set"
+    );
+
+    u1_panic.store(0, Ordering::SeqCst);
+    let (_deferred, clean_faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(clean_faults, 0);
+    assert!(
+        !room.unobservable_partial(),
+        "admission sweep clears unobservable_partial once U1's restate succeeds"
+    );
+    assert!(
+        turn2.as_mut().poll(&mut noop_cx).is_pending(),
+        "T2 stays pending while only O2 is open and T1 holds the one available turn"
+    );
+
+    drop(g_u0.lock().take());
+    engine.sweep(Instant::now());
+    assert_eq!(
+        turn2.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "T2 wakes once U0 genuinely reopens alongside O2"
+    );
+
+    let p1 = engine
+        .place(&PlaceRequest {
+            ticket: Some(t1),
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+        })
+        .expect("T1 places on one open worker");
+    let p2 = engine
+        .place(&PlaceRequest {
+            ticket: Some(t2),
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+        })
+        .expect("T2 places on the second open worker");
+    drop((p1, p2, g_u0, g_u1));
 }

@@ -3506,7 +3506,7 @@ impl Admitted {
         } else {
             Vec::new()
         };
-        let mut failed_unobservable: Vec<u64> = Vec::new();
+        let mut failed_unobservable = FxHashSet::default();
         let incremental = if whole {
             None
         } else {
@@ -3572,10 +3572,7 @@ impl Admitted {
                     if whole {
                         for m in &held.of {
                             if m.unobservable {
-                                let n = m.load_limits.number();
-                                if !failed_unobservable.contains(&n) {
-                                    failed_unobservable.push(n);
-                                }
+                                failed_unobservable.insert(m.load_limits.number());
                             }
                         }
                     }
@@ -3598,9 +3595,6 @@ impl Admitted {
         };
         if whole {
             for known in known.iter() {
-                if failed_unobservable.contains(&known.load_limits.number()) {
-                    continue;
-                }
                 let was_partial = known.load_limits.unobservable_partial();
                 let (confirmed_reopened, consistent) = Self::confirm_unobservable(
                     unobservable.get(&known.load_limits.number()),
@@ -3608,7 +3602,9 @@ impl Admitted {
                     was_partial,
                 );
                 reopened |= confirmed_reopened;
-                if consistent {
+                // `confirm_unobservable` trusts this pass to have restated every member on early
+                // returns and never re-reads readiness, so flag clears wait for a clean pass.
+                if consistent && !failed_unobservable.contains(&known.load_limits.number()) {
                     known.load_limits.set_unobservable_partial(false);
                     reopened |= known.load_limits.set_unobservable_withheld(false)
                         && known.load_limits.has_waiters();
