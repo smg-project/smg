@@ -340,6 +340,39 @@ fn is_const_nonneg_messages_slice(slice: &Slice<'_>) -> bool {
         && slice.stop.as_ref().is_none_or(is_nonneg_int_const)
 }
 
+/// Fast byte prefilter: any eligible `messages[const:const]` slice contains
+/// `messages` followed by optional ASCII whitespace, `[`, and `:` before `]`.
+fn may_slice_messages(template: &str) -> bool {
+    let bytes = template.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = memchr::memmem::find(&bytes[offset..], b"messages") {
+        let after = offset + rel + 8;
+        let ws = bytes[after..]
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+        #[cfg(test)]
+        tests::count_scan(ws + 1);
+        if bytes.get(after + ws) == Some(&b'[') {
+            let inside = &bytes[after + ws + 1..];
+            let found = memchr::memchr2(b':', b']', inside);
+            #[cfg(test)]
+            tests::count_scan(found.map_or(inside.len(), |at| at + 1));
+            let Some(at) = found else {
+                return false;
+            };
+            if inside[at] == b':' {
+                return true;
+            }
+            // Every `messages` before this `]` stops at it too: resume there.
+            offset = after + ws + 1 + at;
+            continue;
+        }
+        offset = after;
+    }
+    false
+}
+
 fn apply_splices(template: &str, mut splices: Vec<(usize, usize, String)>) -> Option<String> {
     if splices.is_empty() {
         return None;
@@ -372,12 +405,14 @@ pub(super) fn materialize_indexed_slices_from_ast(
     if tests::is_disabled() {
         return None;
     }
-    if !(template.contains("messages") && template.contains('[') && template.contains(':')) {
+    if !may_slice_messages(template) {
         return None;
     }
     let Stmt::Template(root) = ast else {
         return None;
     };
+    #[cfg(test)]
+    tests::count_ast_walk();
     let mut facts = TemplateFacts::default();
     facts.visit_stmts(&root.children, true, false);
     if facts.abort || facts.messages_rebound {
@@ -398,9 +433,11 @@ pub(super) fn materialize_indexed_slices_from_ast(
 /// Parses `template` (when it may slice `messages`) and materializes verified
 /// loop-indexed constant slices of `messages`, returning `None` if untouched.
 pub(super) fn materialize_indexed_slices(template: &str) -> Option<String> {
-    if !(template.contains("messages") && template.contains('[') && template.contains(':')) {
+    if !may_slice_messages(template) {
         return None;
     }
+    #[cfg(test)]
+    tests::count_parse();
     let ast = parse(template, "chat", SyntaxConfig, WhitespaceConfig::default()).ok()?;
     materialize_indexed_slices_from_ast(template, &ast)
 }
@@ -417,6 +454,9 @@ mod tests {
     std::thread_local! {
         static DISABLE_FOR_TEST: Cell<bool> = const { Cell::new(false) };
         pub(super) static BRANCH_OPS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static PREFILTER_SCANNED: Cell<usize> = const { Cell::new(0) };
+        pub(super) static AST_WALKS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static PARSE_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn is_disabled() -> bool {
@@ -436,6 +476,18 @@ mod tests {
 
     pub(super) fn count_branch_op(n: usize) {
         BRANCH_OPS.with(|c| c.set(c.get() + n));
+    }
+
+    pub(super) fn count_scan(n: usize) {
+        PREFILTER_SCANNED.with(|c| c.set(c.get() + n));
+    }
+
+    pub(super) fn count_ast_walk() {
+        AST_WALKS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn count_parse() {
+        PARSE_CALLS.with(|c| c.set(c.get() + 1));
     }
 
     #[test]
