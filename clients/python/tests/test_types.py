@@ -12,6 +12,23 @@ from smg_client.types import (
 )
 
 
+def test_prompt_logprobs_preserve_null_positions_and_token_text():
+    from smg_client.types._generated import GenerateMetaInfo
+
+    rows = [None, [[-1.25, 11, None]], None]
+    meta = GenerateMetaInfo(
+        id="req",
+        finish_reason={"type": "length", "length": 0},
+        prompt_tokens=3,
+        weight_version="",
+        completion_tokens=0,
+        cached_tokens=0,
+        e2e_latency=0,
+        input_token_ids_logprobs=rows,
+    )
+    assert meta.model_dump(mode="json")["input_token_ids_logprobs"] == rows
+
+
 def test_chat_completion_response_roundtrip():
     raw = {
         "id": "chatcmpl-abc123",

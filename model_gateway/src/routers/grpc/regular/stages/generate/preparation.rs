@@ -20,6 +20,62 @@ use crate::routers::{
 pub(crate) struct GeneratePreparationStage;
 
 const FUNCTION: &str = "GeneratePreparationStage::prepare_generate";
+const MAX_INPUT_TOKEN_IDS_LOGPROBS: usize = 4_194_304;
+
+fn validate_token_ids_logprob_rows(
+    request: &GenerateRequest,
+    rows: &[Vec<u32>],
+) -> Result<(), String> {
+    let length = match &request.input_ids {
+        Some(InputIds::Single(ids)) => ids.len(),
+        _ => 0,
+    };
+    let start = request.logprob_start_len.unwrap_or(-1);
+    let sampling = request.sampling_params.as_ref();
+    if request.return_logprob != Some(true)
+        || start < 0
+        || start as usize >= length
+        || sampling.and_then(|params| params.max_new_tokens) != Some(0)
+        || sampling.and_then(|params| params.n).unwrap_or(1) != 1
+        || request.stream
+        || request.token_ids_logprob.is_some()
+        || request.top_logprobs_num.unwrap_or(0) != 0
+        || request.return_text_in_logprobs
+        || request
+            .other
+            .get("return_full_vocab_topk")
+            .is_some_and(|v| v == true)
+        || ["multi_item_delimiter_indices", "token_indices_to_pool"]
+            .iter()
+            .any(|key| request.other.get(*key).is_some_and(|v| !v.is_null()))
+        || request.session_params.is_some()
+    {
+        return Err("token_ids_logprob_rows requires one input_ids sequence, return_logprob=true, \
+            0 <= logprob_start_len < len(input_ids), sampling_params.max_new_tokens=0, stream=false and n=1, \
+            and cannot be combined with token_ids_logprob, top_logprobs_num, return_text_in_logprobs, \
+            return_full_vocab_topk, multi_item_delimiter_indices, token_indices_to_pool or session_params.".to_owned());
+    }
+
+    let scored = length - start as usize - 1;
+    let invalid = || {
+        format!("token_ids_logprob_rows must be {scored} lists (len(input_ids) - logprob_start_len - 1) of token ids in [0, 2147483647].")
+    };
+    if rows.len() != scored {
+        return Err(invalid());
+    }
+    // Count repeats and check the total before scanning any list.
+    let n = rows
+        .iter()
+        .try_fold(0usize, |n, row| n.checked_add(row.len()))
+        .unwrap_or(usize::MAX);
+    if n > MAX_INPUT_TOKEN_IDS_LOGPROBS {
+        return Err(format!("token_ids_logprob_rows asks for {n} token ids; at most {MAX_INPUT_TOKEN_IDS_LOGPROBS} fit one request. Split the rows across requests."));
+    }
+    if rows.iter().flatten().any(|&id| id > i32::MAX as u32) {
+        return Err(invalid());
+    }
+    Ok(())
+}
 
 impl GeneratePreparationStage {
     /// The stage's work. The chat+generate dispatcher calls this directly, so
@@ -38,16 +94,9 @@ impl GeneratePreparationStage {
         ctx: &mut RequestContext,
         request: &GenerateRequest,
     ) -> Result<(), Response> {
-        // A null is no request for the rows, as an absent key is none.
-        if request
-            .other
-            .get("token_ids_logprob_rows")
-            .is_some_and(|rows| !rows.is_null())
-        {
-            return Err(error::bad_request(
-                "token_ids_logprob_rows_not_supported",
-                "token_ids_logprob_rows is not supported yet.",
-            ));
+        if let Some(rows) = &request.token_ids_logprob_rows {
+            validate_token_ids_logprob_rows(request, rows)
+                .map_err(|message| error::bad_request("token_ids_logprob_rows_invalid", message))?;
         }
         if request.return_prompt_token_ids && request.stream {
             return Err(error::bad_request(

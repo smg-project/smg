@@ -780,6 +780,7 @@ mod tests {
                         ],
                         token_ids: vec![1, 2],
                         top_logprobs: vec![],
+                        token_ids_logprobs: vec![],
                     }),
                     index: 0,
                     ..Default::default()

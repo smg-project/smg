@@ -189,6 +189,14 @@ fn a_response_names_the_reason_behind_its_class() {
             REASON_NO_CAPABLE_WORKER,
         ),
         (
+            error::bad_request("token_ids_logprob_rows_invalid", "invalid lists"),
+            REASON_INVALID_REQUEST,
+        ),
+        (
+            error::bad_request("token_ids_logprob_rows_not_supported", "unsupported worker"),
+            REASON_NO_CAPABLE_WORKER,
+        ),
+        (
             error::service_unavailable("no_compatible_pd_pair", "no pair"),
             REASON_NO_CAPABLE_WORKER,
         ),
@@ -220,6 +228,10 @@ fn a_response_names_the_reason_behind_its_class() {
         ),
         (
             error::bad_gateway("upstream_response_too_large", "big"),
+            REASON_BAD_RESPONSE,
+        ),
+        (
+            error::bad_gateway("invalid_generate_response", "unreadable"),
             REASON_BAD_RESPONSE,
         ),
         (

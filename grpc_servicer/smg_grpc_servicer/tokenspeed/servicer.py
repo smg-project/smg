@@ -1251,6 +1251,12 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         ``text`` left blank) so the TokenSpeed InputProcessor skips its own
         tokenizer pass.
         """
+        if "token_ids_logprob_rows" in request.DESCRIPTOR.fields_by_name and request.HasField(
+            "token_ids_logprob_rows"
+        ):
+            raise ValueError(
+                "token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support."
+            )
         if not request.HasField("tokenized"):
             raise ValueError("GenerateRequest.tokenized is required")
 

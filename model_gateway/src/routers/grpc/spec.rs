@@ -170,7 +170,10 @@ impl ChatResponseSpec {
 #[derive(Clone)]
 pub(crate) struct GenerateResponseSpec {
     pub return_logprob: bool,
-    /// Resolved prompt shared across attempts and choices when requested.
+    pub return_prompt_token_ids: bool,
+    pub token_ids_logprob_rows: Option<Arc<[Vec<u32>]>>,
+    pub logprob_start_len: i32,
+    /// Resolved prompt shared across attempts for echo or checking prompt logprobs.
     pub input_ids: Option<Arc<[u32]>>,
     /// `sampling_params.n`, normalized.
     pub expected_choices: u32,
@@ -180,6 +183,9 @@ impl From<&GenerateRequest> for GenerateResponseSpec {
     fn from(request: &GenerateRequest) -> Self {
         Self {
             return_logprob: request.return_logprob.unwrap_or(false),
+            return_prompt_token_ids: request.return_prompt_token_ids,
+            token_ids_logprob_rows: request.token_ids_logprob_rows.clone(),
+            logprob_start_len: request.logprob_start_len.unwrap_or(-1),
             input_ids: None,
             expected_choices: request.choices(),
         }

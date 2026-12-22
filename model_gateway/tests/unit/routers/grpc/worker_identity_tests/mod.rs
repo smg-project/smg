@@ -309,7 +309,7 @@ async fn a_zmq_workers_health_check_is_its_probes_answer() {
 /// A direct-ZMQ worker whose connect landed on one mock rank that
 /// declared `ready`, the backend injected as the connect driver leaves
 /// it, plus the rank itself for the test to answer what the worker sends.
-async fn zmq_worker_on_a_mock_rank(
+pub(super) async fn zmq_worker_on_a_mock_rank(
     dir: &std::path::Path,
     ready: EngineCoreReadyResponse,
 ) -> (BasicWorker, engine_zmq_client::mock_engine::MockEngine) {

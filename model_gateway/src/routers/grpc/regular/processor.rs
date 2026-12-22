@@ -344,10 +344,34 @@ impl ResponseProcessor {
     ) -> Result<Vec<GenerateResponse>, axum::response::Response> {
         let started = generation_start(&execution_result);
         let request_logprobs = spec.is_some_and(|spec| spec.return_logprob);
-        let input_ids = spec.and_then(|spec| spec.input_ids.as_ref());
+        let input_ids = spec
+            .filter(|spec| spec.return_prompt_token_ids)
+            .and_then(|spec| spec.input_ids.as_ref());
         // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;
+
+        let mut input_token_ids_logprobs =
+            if let Some(spec) = spec.filter(|spec| spec.token_ids_logprob_rows.is_some()) {
+                Some(
+                    utils::convert_generate_input_token_ids_logprobs(&all_responses, spec)
+                        .map_err(|reason| {
+                            warn!(
+                                request_id = %dispatch.request_id,
+                                reason,
+                                "Invalid selected prompt logprobs from worker"
+                            );
+                            let mut response = error::bad_gateway(
+                                "invalid_generate_response",
+                                "Invalid selected prompt logprobs from worker.",
+                            );
+                            mark_non_retryable(&mut response);
+                            response
+                        })?,
+                )
+            } else {
+                None
+            };
 
         // Process each completion
         let mut result_array = Vec::new();
@@ -392,6 +416,7 @@ impl ResponseProcessor {
                 )
                 .to_string(),
                 input_token_logprobs,
+                input_token_ids_logprobs: input_token_ids_logprobs.take(),
                 output_token_logprobs,
                 completion_tokens: complete.completion_tokens(),
                 cached_tokens: complete.cached_tokens(),

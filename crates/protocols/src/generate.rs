@@ -83,6 +83,13 @@ pub struct GenerateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_ids_logprob: Option<Vec<u32>>,
 
+    /// Per-position token id lists for prompt logprobs, starting one token after
+    /// `logprob_start_len`. An empty list skips that position. A null field is unset.
+    /// The gateway's gRPC path requires a direct TokenSpeed ZMQ worker with prompt
+    /// row support. HTTP routers forward the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_ids_logprob_rows: Option<Arc<[Vec<u32>]>>,
+
     /// Whether to detokenize tokens in text in the returned logprobs.
     #[serde(default)]
     pub return_text_in_logprobs: bool,
@@ -1167,12 +1174,27 @@ pub struct GenerateMetaInfo {
     pub prompt_tokens: u32,
     pub weight_version: String,
     pub input_token_logprobs: Option<Vec<Vec<Option<f64>>>>,
+    /// Prompt logprobs for the requested token ids, one entry per position from
+    /// `logprob_start_len`. The first position and skipped positions are `null`.
+    /// Each other entry lists `[logprob, token id, null]` triples in request order.
+    #[schemars(transform = nullable_input_logprob_rows)]
+    #[expect(clippy::type_complexity)]
+    pub input_token_ids_logprobs: Option<Vec<Option<Vec<(f64, u32, ())>>>>,
     pub output_token_logprobs: Option<Vec<Vec<Option<f64>>>>,
     pub completion_tokens: u32,
     pub cached_tokens: u32,
     pub reasoning_tokens: Option<u32>,
     pub e2e_latency: f64,
     pub matched_stop: Option<Value>,
+}
+
+// The Python client generator drops null from nested array types unless
+// the schema spells out the alternatives with `anyOf`.
+fn nullable_input_logprob_rows(schema: &mut schemars::Schema) {
+    if let Some(row) = schema.get_mut("items") {
+        row["type"] = "array".into();
+        *row = serde_json::json!({"anyOf": [row, {"type": "null"}]});
+    }
 }
 
 /// Finish reason for generate endpoint
@@ -1353,6 +1375,7 @@ mod tests {
         let v = serde_json::to_value(&r).expect("serialize");
         assert!(v.get("return_hidden_states").is_none());
         assert!(v.get("return_prompt_token_ids").is_none());
+        assert!(v.get("token_ids_logprob_rows").is_none());
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(!back.return_hidden_states);

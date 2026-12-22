@@ -198,7 +198,7 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
 
     fn map_output(
         &mut self,
-        output: TokenSpeedOutput,
+        mut output: TokenSpeedOutput,
     ) -> Result<vllm::GenerateResponse, tonic::Status> {
         // An engine-side failure must surface as an error, not a normal
         // completion with empty output — mirroring the vLLM stream's guard.
@@ -238,14 +238,32 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
         // The columns TokenSpeed shares with the other slim wires (counts,
         // sampled and ranked logprobs, prompt logprobs) are mapped once for
         // all of them.
-        Ok(map_slim_output(
+        let rows = std::mem::take(&mut output.input_token_ids_logprobs_val);
+        let mut response = map_slim_output(
             &mut self.state,
             self.index,
             slim_record(output, self.requested_ranks),
             finish,
             &mut self.pending,
             &mut self.input_logprobs_emitted,
-        ))
+        );
+        // A zero-token request carries the prompt logprobs on its only completion.
+        if let Some(vllm::generate_response::Response::Complete(done)) = &mut response.response {
+            if let Some(prompt) = &mut done.input_logprobs {
+                prompt.token_ids_logprobs = rows
+                    .into_iter()
+                    .map(|row| vllm::TopLogProbs {
+                        values: row
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|lp| lp as f32)
+                            .collect(),
+                        token_ids: Vec::new(),
+                    })
+                    .collect();
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -498,6 +516,9 @@ pub(crate) fn translate_request_tokenspeed_for(
         }
     };
     let logprob_start_len = req.logprob_start_len.unwrap_or(-1);
+    if req.token_ids_logprob_rows.is_some() && !logprobs.token_id_rows {
+        return Err("token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support.".to_owned());
+    }
     if logprob_start_len >= 0 && !logprobs.prompt {
         return Err(
             "prompt logprobs are not supported over the TokenSpeed ZMQ backend".to_string(),
@@ -524,6 +545,9 @@ pub(crate) fn translate_request_tokenspeed_for(
         return_logprob: req.return_logprob,
         logprob_start_len,
         top_logprobs_num,
+        token_ids_logprob_rows: req
+            .token_ids_logprob_rows
+            .map(|lists| lists.rows.into_iter().map(|row| row.token_ids).collect()),
         stream: req.stream,
         input_ids_unpadded,
         multimodal_inputs,
@@ -531,9 +555,7 @@ pub(crate) fn translate_request_tokenspeed_for(
         bootstrap_port,
         bootstrap_room,
         data_parallel_rank,
-        // Every other field keeps its neutral default (text requests do not
-        // even emit the fields after `stream`; the engine fills them from
-        // defaults).
+        // Every other field keeps its neutral default.
         ..TokenizedGenerateReqInput::default()
     })
 }
@@ -546,6 +568,8 @@ pub(crate) struct LogprobColumns {
     pub(crate) prompt: bool,
     /// Each new token's top-k candidates.
     pub(crate) top: bool,
+    /// Every rank accepts per-position token id lists and returns their prompt logprobs.
+    pub(crate) token_id_rows: bool,
 }
 
 impl LogprobColumns {
@@ -554,11 +578,19 @@ impl LogprobColumns {
             .iter()
             .map(|engine| SlimOutputLayout::declared(&engine.ready_response.positional_layouts))
             .collect();
+        let prompt = !layouts.is_empty()
+            && layouts
+                .iter()
+                .all(SlimOutputLayout::carries_prompt_logprobs);
         Self {
-            prompt: !layouts.is_empty()
-                && layouts
-                    .iter()
-                    .all(SlimOutputLayout::carries_prompt_logprobs),
+            prompt,
+            // The connector reads no optional columns if the layouts differ.
+            token_id_rows: prompt
+                && layouts[0].input_token_ids_logprobs_val.is_some()
+                && layouts.iter().all(|layout| layout == &layouts[0])
+                && engines.iter().all(|engine| {
+                    TokenSpeedProtocol::supports_token_ids_logprob_rows(&engine.ready_response)
+                }),
             top: !layouts.is_empty() && layouts.iter().all(SlimOutputLayout::carries_top_logprobs),
         }
     }

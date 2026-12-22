@@ -46,6 +46,17 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- `GenerateRequest.token_ids_logprob_rows` accepts per-position token id lists for prompt
+  logprobs after `logprob_start_len`. An empty list skips a position. When requested,
+  `GenerateMetaInfo.input_token_ids_logprobs` returns `[logprob, token id, null]` triples in
+  request order, with `null` at the first position and each skipped position. Both fields
+  are optional and omitted when unset. A `null` request field counts as unset.
+  The gateway's gRPC path supports these lists on a direct TokenSpeed ZMQ worker with
+  prompt row support. It returns HTTP 400 for an invalid scoring mode, list count, id
+  range or total (`token_ids_logprob_rows_invalid`) or an unsupported worker type
+  (`token_ids_logprob_rows_not_supported`). A collected reply that fails validation
+  returns HTTP 502 (`invalid_generate_response`). HTTP routers forward the request.
+  Callers that use a full Rust struct literal for either type must add the new field.
 - Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
   the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
   to `false` and is serialized only when true. The response omits the ids unless requested.

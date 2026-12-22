@@ -260,6 +260,7 @@ impl StreamState {
             token_logprobs: self.prompt_logprobs.clone(),
             token_ids: self.prompt_token_ids.clone(),
             top_logprobs: self.prompt_top_logprobs.clone(),
+            token_ids_logprobs: Vec::new(),
         };
         if let Some(vllm::generate_response::Response::Complete(parked)) = pending
             .as_mut()

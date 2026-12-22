@@ -114,13 +114,11 @@ pub(crate) fn error_reason_for_response(response: &Response) -> &'static str {
         MODEL_NOT_FOUND_CODE => REASON_MODEL_NOT_FOUND,
         RATE_LIMIT_ERROR_CODE => REASON_RATE_LIMITED,
         CONSTRAINT_FAILED_CODE => REASON_CONSTRAINT_FAILED,
-        // The disaggregated routers' pair verdict (`no_compatible_pd_pair`),
-        // and a policy spec that binds no plan of the request's kind: a
-        // configuration verdict like the two before it, and no failure of
-        // the gateway's own processing.
-        NO_MEDIA_REF_CAPABLE_WORKER_CODE | "no_compatible_pd_pair" | NO_PLAN_BOUND_CODE => {
-            REASON_NO_CAPABLE_WORKER
-        }
+        // The worker or the configured plan cannot serve this kind of request.
+        NO_MEDIA_REF_CAPABLE_WORKER_CODE
+        | "no_compatible_pd_pair"
+        | "token_ids_logprob_rows_not_supported"
+        | NO_PLAN_BOUND_CODE => REASON_NO_CAPABLE_WORKER,
         REQUEST_TIMEOUT_CODE => REASON_DEADLINE,
         // The HTTP router's codes for a worker connection that failed before
         // the call (a connect fault), under it (a reset or a close before the
@@ -131,12 +129,12 @@ pub(crate) fn error_reason_for_response(response: &Response) -> &'static str {
         | "call_upstream_request_error"
         | "call_upstream_body_error"
         | "read_response_body_failed" => REASON_TRANSPORT_DISCONNECT,
-        // The decisions route's code for an answer it could not read, the
-        // HTTP router's for one it could not decode or one over the payload
-        // limit.
-        "invalid_decisions_response" | "call_upstream_decode_error" | WORKER_BODY_TOO_LARGE => {
-            REASON_BAD_RESPONSE
-        }
+        // The decisions and generate routes reject malformed worker answers.
+        // The HTTP router also rejects undecodable or oversized answers.
+        "invalid_decisions_response"
+        | "invalid_generate_response"
+        | "call_upstream_decode_error"
+        | WORKER_BODY_TOO_LARGE => REASON_BAD_RESPONSE,
         "" => error_reason_from_status(status),
         // Another code of the gateway's own: a 429 under it is a shed of the
         // gateway's (a budget or a cap it holds), never a worker's pushback.

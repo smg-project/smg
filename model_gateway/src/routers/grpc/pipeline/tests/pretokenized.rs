@@ -101,16 +101,24 @@ impl Bed {
     /// The bed over a worker that carries `labels` (an engine's model-info fields, as
     /// discovery keeps them).
     async fn with_worker_labels(endpoint: Endpoint, labels: &[(&str, &str)]) -> Self {
-        let seen_ids = Arc::new(Mutex::new(Vec::new()));
-        let seen_texts = Arc::new(Mutex::new(Vec::new()));
+        let bed = Self::without_worker(endpoint).await;
         let port = spawn_stub(GatedScheduler {
-            seen_input_ids: Arc::clone(&seen_ids),
-            seen_original_texts: Arc::clone(&seen_texts),
+            seen_input_ids: Arc::clone(&bed.seen_ids),
+            seen_original_texts: Arc::clone(&bed.seen_texts),
             ..Default::default()
         })
         .await;
+        register_worker_with_labels(
+            &bed.components.worker_registry,
+            port,
+            WorkerType::Regular,
+            labels,
+        );
+        bed
+    }
+
+    async fn without_worker(endpoint: Endpoint) -> Self {
         let worker_registry = Arc::new(WorkerRegistry::new());
-        register_worker_with_labels(&worker_registry, port, WorkerType::Regular, labels);
         let deps = PipelineDeps::new(
             worker_registry.clone(),
             Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
@@ -132,25 +140,35 @@ impl Bed {
             pipeline,
             components,
             tokenizer,
-            seen_ids,
-            seen_texts,
+            seen_ids: Arc::default(),
+            seen_texts: Arc::default(),
         }
     }
 
     /// The pipeline's answer to a `/generate` `body`: its status and its bytes.
     async fn generate(&self, body: Value) -> (http::StatusCode, bytes::Bytes) {
-        let request: Arc<GenerateRequest> =
-            Arc::new(serde_json::from_value(body).expect("generate request"));
+        self.generate_with_retry(
+            serde_json::from_value(body).expect("generate request"),
+            None,
+        )
+        .await
+    }
+
+    async fn generate_with_retry(
+        &self,
+        request: GenerateRequest,
+        retry: Option<&RetryConfig>,
+    ) -> (http::StatusCode, bytes::Bytes) {
         let response = tokio::time::timeout(
             Duration::from_secs(10),
             self.pipeline.execute_generate(
-                request,
+                Arc::new(request),
                 None,
                 MODEL.to_string(),
                 Arc::clone(&self.components),
                 None,
                 None,
-                None,
+                retry,
             ),
         )
         .await
@@ -264,6 +282,130 @@ async fn ids_reach_the_worker_as_sent_without_an_encode() {
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
+async fn prompt_logprobs_replay_on_unavailability_but_a_short_row_is_final() {
+    use engine_zmq_client::{
+        codec::{decode_msgpack, encode_msgpack},
+        mock_engine::{tokenspeed_prompt_logprobs, tokenspeed_ready_response},
+        protocol::tokenspeed::request::TokenizedGenerateReqInput,
+    };
+
+    use crate::routers::grpc::worker_identity_tests::zmq_worker_on_a_mock_rank;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, mut engine) =
+        zmq_worker_on_a_mock_rank(dir.path(), tokenspeed_ready_response()).await;
+    worker.set_models(vec![ModelCard::new(MODEL)]);
+    let bed = Bed::without_worker(Endpoint::Chat).await;
+    bed.components
+        .worker_registry
+        .register(Arc::new(worker))
+        .unwrap();
+
+    let retry = fast_retry_config(2);
+    let mut run = async |request: Value, scalars: Value, scores: Value, attempts: usize| {
+        let answer = bed.generate_with_retry(
+            serde_json::from_value(request.clone()).unwrap(),
+            Some(&retry),
+        );
+        tokio::pin!(answer);
+        let mut rids = Vec::new();
+        let (status, body) = loop {
+            let frames = tokio::select! {
+                reply = &mut answer => break reply,
+                frames = engine.recv_request() => frames.unwrap(),
+            };
+            let wire: TokenizedGenerateReqInput = decode_msgpack(&frames[1]).unwrap();
+            assert_eq!(wire.input_ids, [10, 11, 12, 13]);
+            assert!(wire.return_logprob);
+            assert_eq!(wire.sampling_params.max_new_tokens, Some(0));
+            assert_eq!(request["logprob_start_len"], wire.logprob_start_len);
+            assert_eq!(
+                json!(wire.token_ids_logprob_rows),
+                request["token_ids_logprob_rows"]
+            );
+            assert!(!rids.contains(&wire.rid), "each attempt needs a fresh id");
+            let mut batch = tokenspeed_prompt_logprobs(&wire, &scalars, &scores);
+            rids.push(wire.rid);
+            if rids.len() < attempts {
+                batch[3] = json!(["abort"]);
+                batch[14] = json!([{"type":"abort", "status_code":503}]);
+                batch.as_array_mut().unwrap().truncate(15);
+            }
+            engine
+                .send_output(vec![encode_msgpack(&batch).unwrap().into()])
+                .await
+                .unwrap();
+        };
+        assert_eq!(rids.len(), attempts, "{}", String::from_utf8_lossy(&body));
+        (status, json_body(&body))
+    };
+
+    let mut request = json!({
+        "input_ids": [10, 11, 12, 13], "return_logprob": true, "logprob_start_len": 0,
+        "sampling_params": {"max_new_tokens": 0}, "return_prompt_token_ids": true,
+        "token_ids_logprob_rows": [[11, 5], [], [13]]
+    });
+    let scalars = json!([null, -1.25, -0.5, -2.0]);
+    let scores = json!([null, [-1.25, -7.5], null, [-2.0]]);
+    let (status, body) = run(request.clone(), scalars.clone(), scores, 2).await;
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert_eq!(body["prompt_token_ids"], request["input_ids"]);
+    assert_eq!(
+        body["meta_info"]["input_token_logprobs"],
+        json!([[null, 10.0], [-1.25, 11.0], [-0.5, 12.0], [-2.0, 13.0]])
+    );
+    assert_eq!(
+        body["meta_info"]["input_token_ids_logprobs"],
+        json!([
+            null,
+            [[-1.25, 11, null], [-7.5, 5, null]],
+            null,
+            [[-2.0, 13, null]]
+        ])
+    );
+
+    let short = json!([null, [-1.25], null, [-2.0]]);
+    let (status, body) = run(request.clone(), scalars, short, 1).await;
+    assert_eq!(status, http::StatusCode::BAD_GATEWAY, "{body}");
+    assert!(logs_contain("prompt row width mismatch"));
+    assert_eq!(body["error"]["code"], "invalid_generate_response");
+    assert_eq!(
+        body["error"]["message"],
+        "Invalid selected prompt logprobs from worker."
+    );
+
+    request["logprob_start_len"] = json!(3);
+    request["token_ids_logprob_rows"] = json!([]);
+    let (status, body) = run(request.clone(), json!([null]), json!([null]), 1).await;
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert_eq!(body["meta_info"]["input_token_ids_logprobs"], json!([null]));
+
+    request["logprob_start_len"] = json!(1);
+    request["token_ids_logprob_rows"] = json!([[], [13, 5, 13]]);
+    request["return_prompt_token_ids"] = json!(false);
+    let score = f64::from(-0.1_f32);
+    let (status, body) = run(
+        request,
+        json!([null, -0.5, score]),
+        json!([null, null, [score, -7.5, score]]),
+        1,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert!(body.get("prompt_token_ids").is_none());
+    assert_eq!(body["meta_info"]["input_token_logprobs"][2][0], score);
+    assert_eq!(
+        body["meta_info"]["input_token_ids_logprobs"],
+        json!([
+            null,
+            null,
+            [[score, 13, null], [-7.5, 5, null], [score, 13, null]]
+        ])
+    );
+}
+
+#[tokio::test]
 async fn a_text_request_on_the_same_path_encodes_once() {
     let bed = Bed::new(Endpoint::Chat).await;
 
@@ -340,24 +482,84 @@ async fn a_streamed_ids_request_reports_the_ids_count_on_every_event() {
 #[tokio::test]
 async fn unsupported_prompt_options_are_refused_before_tokenization() {
     let bed = Bed::new(Endpoint::Chat).await;
-    for (request, code, message) in [
-        (
-            json!({"text": "Hello world", "token_ids_logprob_rows": []}),
-            "token_ids_logprob_rows_not_supported",
-            "token_ids_logprob_rows is not supported yet.",
-        ),
-        (
-            json!({"text": "Hello world", "return_prompt_token_ids": true, "stream": true}),
-            "return_prompt_token_ids_not_supported_with_stream",
-            "return_prompt_token_ids requires stream=false.",
-        ),
-    ] {
-        let (status, body) = bed.generate(request).await;
+    let valid = json!({
+        "input_ids": [10, 11, 12], "text": "unused", "return_logprob": true,
+        "sampling_params": {"max_new_tokens": 0}, "logprob_start_len": 0,
+        "token_ids_logprob_rows": [[], []],
+    });
+    let invalid = "token_ids_logprob_rows_invalid";
+    let mode = (invalid, "token_ids_logprob_rows requires one input_ids sequence, return_logprob=true, \
+        0 <= logprob_start_len < len(input_ids), sampling_params.max_new_tokens=0, stream=false and n=1, \
+        and cannot be combined with token_ids_logprob, top_logprobs_num, return_text_in_logprobs, \
+        return_full_vocab_topk, multi_item_delimiter_indices, token_indices_to_pool or session_params.");
+    let count = (invalid, "token_ids_logprob_rows must be 2 lists (len(input_ids) - logprob_start_len - 1) of token ids in [0, 2147483647].");
+    let route = (
+        "token_ids_logprob_rows_not_supported",
+        "token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support.",
+    );
+    let refused = async |request, (code, message): (&str, &str)| {
+        let (status, body) = bed.generate_with_retry(request, None).await;
         let body = json_body(&body);
         assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["code"], code, "{body}");
         assert_eq!(body["error"]["message"], message, "{body}");
+    };
+    refused(
+        serde_json::from_value(
+            json!({"text": "Hello world", "return_prompt_token_ids": true, "stream": true}),
+        )
+        .unwrap(),
+        (
+            "return_prompt_token_ids_not_supported_with_stream",
+            "return_prompt_token_ids requires stream=false.",
+        ),
+    )
+    .await;
+    for (key, value, refusal) in [
+        ("input_ids", Value::Null, mode),
+        ("input_ids", json!([[10, 11, 12]]), mode),
+        ("return_logprob", json!(false), mode),
+        ("logprob_start_len", json!(-1), mode),
+        ("logprob_start_len", json!(3), mode),
+        ("stream", json!(true), mode),
+        ("sampling_params", json!({}), mode),
+        ("sampling_params", json!({"max_new_tokens": 1}), mode),
+        (
+            "sampling_params",
+            json!({"max_new_tokens": 0, "n": 2}),
+            mode,
+        ),
+        ("token_ids_logprob", json!([]), mode),
+        ("top_logprobs_num", json!(1), mode),
+        ("return_text_in_logprobs", json!(true), mode),
+        ("return_full_vocab_topk", json!(true), mode),
+        ("multi_item_delimiter_indices", json!([]), mode),
+        ("token_indices_to_pool", json!([]), mode),
+        ("session_params", json!({}), mode),
+        ("token_ids_logprob_rows", json!([[]]), count),
+        (
+            "token_ids_logprob_rows",
+            json!([[2147483648_u32], []]),
+            count,
+        ),
+        // Valid requests reach the route guard on this RPC worker.
+        ("token_ids_logprob_rows", json!([[], []]), route),
+        ("token_ids_logprob_rows", json!([[2147483647], []]), route),
+    ] {
+        let mut request = valid.clone();
+        request[key] = value;
+        refused(serde_json::from_value(request).unwrap(), refusal).await;
     }
+    let mut last: GenerateRequest = serde_json::from_value(valid.clone()).unwrap();
+    last.logprob_start_len = Some(2);
+    last.token_ids_logprob_rows = Some(Arc::from([]));
+    refused(last, route).await;
+
+    let mut request: GenerateRequest = serde_json::from_value(valid).unwrap();
+    request.token_ids_logprob_rows = Some(Arc::from([vec![1; 4_194_304], vec![]]));
+    refused(request.clone(), route).await;
+    Arc::make_mut(request.token_ids_logprob_rows.as_mut().unwrap())[1].push(u32::MAX);
+    refused(request, (invalid, "token_ids_logprob_rows asks for 4194305 token ids; at most 4194304 fit one request. Split the rows across requests.")).await;
     assert_eq!(bed.tokenizer.encodes(), 0);
     assert!(bed.seen_ids().is_empty());
 }
@@ -372,9 +574,39 @@ async fn null_prompt_options_are_served_as_absent_ones() {
         let (status, body) = bed.generate(request).await;
 
         answered_ok(status, &body);
-        assert!(json_body(&body).get("prompt_token_ids").is_none());
+        let body = json_body(&body);
+        assert!(body.get("prompt_token_ids").is_none());
+        assert!(body["meta_info"].get("input_token_ids_logprobs").is_none());
     }
     assert_eq!(bed.seen_ids(), vec![IDS.to_vec(); 2]);
+}
+
+#[tokio::test]
+async fn per_position_token_id_lists_use_the_generate_extractors_token_id_errors() {
+    use axum::{
+        body::Body,
+        extract::{FromRequest, Request},
+    };
+    use openai_protocol::validated::ValidatedJson;
+
+    for (rows, code) in [
+        (json!([1]), "invalid_type"),
+        (json!([[-1]]), "integer_below_min_value"),
+    ] {
+        let request = Request::post("/generate")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"input_ids":[1, 2], "token_ids_logprob_rows":rows}).to_string(),
+            ))
+            .unwrap();
+        let Err(response) = ValidatedJson::<GenerateRequest>::from_request(request, &()).await
+        else {
+            panic!("expected a malformed request")
+        };
+        let (status, body) = drain(response).await;
+        assert_eq!(status, http::StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["error"]["code"], code);
+    }
 }
 
 #[tokio::test]
@@ -513,7 +745,9 @@ async fn an_id_inside_the_reported_embedding_table_reaches_the_worker() {
         .await;
 
     answered_ok(status, &body);
-    assert!(json_body(&body).get("prompt_token_ids").is_none());
+    let body = json_body(&body);
+    assert!(body.get("prompt_token_ids").is_none());
+    assert!(body["meta_info"].get("input_token_ids_logprobs").is_none());
     assert_eq!(
         bed.seen_ids(),
         vec![ids],

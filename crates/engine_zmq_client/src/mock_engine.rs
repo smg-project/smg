@@ -21,6 +21,7 @@ use crate::{
     protocol::{
         handshake::{EngineCoreReadyResponse, HandshakeInitMessage, ReadyMessage},
         sglang::request::{ENCODER_DISPATCH_ERROR_REQ_TAG, ENCODER_DISPATCH_ERROR_WIRE_FIELDS},
+        tokenspeed::request::TokenizedGenerateReqInput,
         vllm::{
             output::{EngineCoreOutputs, UtilityCallOutput, UtilityOutput},
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
@@ -121,6 +122,87 @@ pub fn sglang_ready_response() -> EngineCoreReadyResponse {
         )]),
         ..default_ready_response()
     }
+}
+
+/// A direct worker with the request and output layouts for prompt logprobs.
+pub fn tokenspeed_ready_response() -> EngineCoreReadyResponse {
+    use crate::protocol::tokenspeed::{
+        output::{BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG},
+        request::TOKENIZED_GENERATE_REQ_INPUT_TAG,
+    };
+
+    let mut ready = default_ready_response();
+    let fields = "rid http_worker_ipc input_text input_ids sampling_params return_logprob \
+        logprob_start_len top_logprobs_num token_ids_logprob stream input_embeds session_params \
+        custom_logit_processor return_hidden_states created_time bootstrap_host bootstrap_port \
+        bootstrap_room input_multi_ids input_extra_infos input_ids_unpadded multimodal_inputs \
+        validation_error data_parallel_rank cache_session_id cache_group_id shared_prefix_tokens \
+        peer_holder peer_expected_tokens return_full_vocab_topk token_ids_logprob_rows";
+    ready.positional_layouts.insert(
+        TOKENIZED_GENERATE_REQ_INPUT_TAG.into(),
+        fields.split_whitespace().map(str::to_owned).collect(),
+    );
+    let columns = "finish_reason_details spec_verify_ct accept_draft_tokens input_token_logprobs_val \
+        input_token_logprobs_idx input_top_logprobs_val input_top_logprobs_idx \
+        output_top_logprobs_val output_top_logprobs_idx kv_used_pages output_token_cumulative_probs_val \
+        reasoning_tokens num_resident_tokens num_waiting_uncached_tokens request_timing \
+        output_full_vocab_topk estimated_running_prefill_tokens estimated_prefill_token_rate \
+        input_token_ids_logprobs_val";
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain(columns.split_whitespace())
+            .map(str::to_owned)
+            .collect(),
+    );
+    ready
+}
+
+/// A zero-token completion with prompt logprobs in the declared columns.
+pub fn tokenspeed_prompt_logprobs(
+    request: &TokenizedGenerateReqInput,
+    scalars: &serde_json::Value,
+    rows: &serde_json::Value,
+) -> serde_json::Value {
+    use crate::protocol::tokenspeed::output::BATCH_TOKEN_ID_OUT_SLIM_TAG;
+
+    let ids = &request.input_ids[request.logprob_start_len as usize..];
+    serde_json::json!([
+        BATCH_TOKEN_ID_OUT_SLIM_TAG,
+        [request.rid],
+        [[]],
+        ["length"],
+        [request.input_ids.len()],
+        [0],
+        [0],
+        [[]],
+        [[]],
+        0,
+        0,
+        0,
+        4,
+        100,
+        [null],
+        [],
+        [],
+        [scalars],
+        [ids],
+        [],
+        [],
+        [],
+        [],
+        4,
+        [],
+        [],
+        null,
+        null,
+        [],
+        [],
+        null,
+        null,
+        [rows]
+    ])
 }
 
 /// A typed request received by a mock engine from the frontend.

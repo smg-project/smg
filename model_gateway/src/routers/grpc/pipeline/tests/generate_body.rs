@@ -15,6 +15,7 @@ fn response(weight_version: &str) -> GenerateResponse {
             prompt_tokens: 3,
             weight_version: weight_version.to_string(),
             input_token_logprobs: None,
+            input_token_ids_logprobs: None,
             output_token_logprobs: None,
             completion_tokens: 3,
             cached_tokens: 0,

@@ -33,8 +33,9 @@ pub(crate) use chat_utils::{process_content_format_with_order, PERMIT_CASES};
 pub(crate) use logprobs::convert_proto_logprobs;
 pub(crate) use logprobs::{
     chat_logprobs_in_chunks, completion_logprobs_in_chunks, convert_generate_input_logprobs,
-    convert_generate_output_logprobs, convert_proto_to_completion_logprobs,
-    convert_proto_to_openai_logprobs, has_entries, requested_alternatives, token_decoder,
+    convert_generate_input_token_ids_logprobs, convert_generate_output_logprobs,
+    convert_proto_to_completion_logprobs, convert_proto_to_openai_logprobs, has_entries,
+    requested_alternatives, token_decoder,
 };
 pub use message_utils::{listed_tools, process_messages_with_encoding, template_tools};
 pub(crate) use metrics::{

@@ -1,6 +1,7 @@
 //! Generate request building stage: Build proto GenerateRequest for generate requests
 
 use axum::response::Response;
+use openai_protocol::worker::RuntimeType;
 use tracing::error;
 
 use crate::routers::{
@@ -39,7 +40,18 @@ impl GenerateRequestBuildingStage {
 
         let generate_request = ctx.generate_request_arc();
         let mut spec = GenerateResponseSpec::from(generate_request.as_ref());
-        if generate_request.return_prompt_token_ids {
+        if generate_request.token_ids_logprob_rows.is_some()
+            && !matches!(clients, ClientSelection::Single { client }
+                if client.is_zmq() && client.runtime_type() == RuntimeType::TokenSpeed)
+        {
+            return Err(error::bad_request(
+                "token_ids_logprob_rows_not_supported",
+                "token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support.",
+            ));
+        }
+        if generate_request.return_prompt_token_ids
+            || generate_request.token_ids_logprob_rows.is_some()
+        {
             spec.input_ids = Some(token_ids.as_slice().into());
         }
 
