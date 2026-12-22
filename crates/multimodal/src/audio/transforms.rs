@@ -4737,8 +4737,13 @@ mod tests {
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             // Short stride-2 clips (< 4 blocks) and non-stride-2 ratios reserve zero deinterleave scratch.
             assert_eq!(super::super::stride2_deint_scratch_len(2, true, 3, 25), 0);
-            assert_eq!(super::super::stride2_deint_scratch_len(1, true, 16, 100), 0);
-            assert_eq!(super::super::stride2_deint_scratch_len(3, true, 16, 100), 0);
+            for orig_freq in [1_usize, 3, 4, 5, 6, 8, 9, 16, 147, 160] {
+                assert_eq!(
+                    super::super::stride2_deint_scratch_len(orig_freq, true, 16, 32_768),
+                    0,
+                    "non-stride-2 orig_freq={orig_freq} must reserve 0 deinterleave scratch"
+                );
+            }
             assert_eq!(
                 super::super::stride2_deint_scratch_len(2, false, 16, 100),
                 0

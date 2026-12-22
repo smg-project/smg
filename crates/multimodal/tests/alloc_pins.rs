@@ -5473,6 +5473,28 @@ fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
             "rate={sample_rate}: expected <= 5 large allocations on 8-strip clip, got {count_8:?}"
         );
     }
+
+    // Ratio 4 (96 -> 24 kHz) must reserve 0 B of stride-2 deinterleave scratch.
+    let warm_96k = DecodedAudio {
+        samples: vec![0.1_f32; 64],
+        sample_rate: 96_000,
+    };
+    let _ = processor
+        .preprocess_decoded(std::slice::from_ref(&warm_96k))
+        .expect("warm 96 kHz");
+    let clip_96k = DecodedAudio {
+        samples: (0..32_768)
+            .map(|i| (i as f32 * 0.013).sin() * 0.5)
+            .collect(),
+        sample_rate: 96_000,
+    };
+    let (out_96k, count_96k) =
+        counted(|| processor.preprocess_decoded(std::slice::from_ref(&clip_96k)));
+    assert!(!out_96k.expect("96 kHz").encoder_input.as_f32().is_empty());
+    assert!(
+        count_96k.bytes < 500_000,
+        "96 -> 24 kHz (orig_freq=4) reserved unexpected scratch bytes: {count_96k:?}"
+    );
 }
 
 /// Uncompressed baseline RGB8 TIFF decodes straight into the warm byte pool with zero large
