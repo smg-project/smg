@@ -38,7 +38,9 @@ impl Bed {
         let old_ids = self.deregister_worker(name).await?;
         self.stop_worker_process(name).await?;
         let prior = self.worker(name)?.prior_received;
-        self.worker_mut(name)?.prior_received_at_replace = prior;
+        let worker = self.worker_mut(name)?;
+        worker.prior_received_at_replace = prior;
+        worker.replaced_at = Some(Instant::now());
         self.spawn_worker_process(name).await?;
         self.register_worker(name, Some(&old_ids)).await
     }
@@ -133,7 +135,7 @@ impl Bed {
         }
         let client = self.client.clone();
         let prior_receipts = self.receipts(&client, &worker).await?;
-        let total = self.received(&client, &worker).await?;
+        let (total, prior_calls) = self.ops_counts(&client, &worker).await?;
         ensure!(
             u64::try_from(prior_receipts.len()).ok() == Some(total),
             "worker `{name}` reported {total} received requests before stopping, \
@@ -146,6 +148,7 @@ impl Bed {
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
         entry.prior_receipts = prior_receipts;
+        entry.prior_calls = prior_calls;
         entry.alive = false;
         self.reap_program(at, running).await
     }
@@ -159,6 +162,7 @@ impl Bed {
             let dir = self.dir.clone();
             let command = mock_worker(
                 &self.paths.mock_worker,
+                &dir,
                 &worker.place.spec,
                 worker.place.ports,
                 worker.place.bootstrap_port,

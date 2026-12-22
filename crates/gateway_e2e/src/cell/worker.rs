@@ -8,7 +8,10 @@ use super::{
     expectations::COUNT_WORDS, first_named, first_written, not_supported_yet, HarnessFlag, Step,
     REQUEST_NUMBER,
 };
-use crate::written::{key_written, Written};
+use crate::{
+    invariants::rate_limit::flag_value,
+    written::{key_written, Written},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +21,8 @@ pub struct Worker {
     pub args: Vec<String>,
     #[serde(default, deserialize_with = "key_written")]
     pub wire: Written<Wire>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub tokenizer: Written<TokenizerSource>,
     #[serde(default, deserialize_with = "key_written")]
     pub role: Written<Role>,
     #[serde(default, deserialize_with = "key_written")]
@@ -55,6 +60,19 @@ impl Worker {
             self.role != Some(None),
             "the worker `{name}`: `role` is null: write `single`, `prefill`, `decode` or `encode`, or leave the key out"
         );
+        ensure!(
+            self.tokenizer != Some(None),
+            "the worker `{name}`: `tokenizer` is null: write `local` or `remote`, or leave the key out"
+        );
+        ensure!(
+            self.speaks_grpc() || !self.remote_tokenizer(),
+            "the worker `{name}`: `tokenizer: remote` requires `wire: grpc`"
+        );
+        ensure!(
+            !self.remote_tokenizer() || flag_value(&self.args, "--grpc-wire") != Some("trtllm"),
+            "the worker `{name}`: `tokenizer: remote` is not served on `--grpc-wire trtllm`: \
+             that wire states no tokenizer path"
+        );
         let unsupported = first_written([
             (
                 self.role == Some(Some(Role::Encode)),
@@ -81,6 +99,21 @@ impl Worker {
                 "the worker `{name}` names in its `args` `{word}`: write `workers[].role` instead"
             );
         }
+        if self.speaks_grpc() {
+            if let Some(word) = first_named(
+                &self.args,
+                [
+                    "--tokenizer",
+                    "--advertised-tokenizer-path",
+                    "--tokenizer-bundle",
+                ],
+            ) {
+                bail!(
+                    "the worker `{name}` names in its `args` `{word}`: the harness sets the \
+                     tokenizer for a cell with a gRPC worker"
+                );
+            }
+        }
         for flag in harness {
             let words = flag.worker_words().iter().copied();
             if let Some(word) = first_named(&self.args, words) {
@@ -95,6 +128,10 @@ impl Worker {
 
     pub(crate) fn speaks_grpc(&self) -> bool {
         self.wire == Some(Some(Wire::Grpc))
+    }
+
+    pub(crate) fn remote_tokenizer(&self) -> bool {
+        self.tokenizer.flatten() == Some(TokenizerSource::Remote)
     }
 
     pub(crate) fn starts_later(&self) -> bool {
@@ -215,6 +252,13 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
 pub enum Wire {
     Http,
     Grpc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenizerSource {
+    Local,
+    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

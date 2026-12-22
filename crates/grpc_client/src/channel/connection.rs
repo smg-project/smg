@@ -12,8 +12,8 @@ use std::{
     io,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{fence, AtomicBool, Ordering},
+        Arc, Weak,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -24,6 +24,7 @@ use h2::{
     Ping, PingPong,
 };
 use rustls::pki_types::ServerName;
+use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -33,7 +34,7 @@ use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
-use super::{keep_alive_timeout_status, BoxError};
+use super::{keep_alive_timeout_status, BoxError, Shared};
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
 pub(super) struct TlsDial(pub(super) TlsConnector, pub(super) ServerName<'static>);
@@ -91,6 +92,9 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
+    pub(super) confirmed: AtomicBool,
+    pub(super) closed: AtomicBool,
+    pub(super) failed_reported: AtomicBool,
 }
 
 impl End {
@@ -225,6 +229,7 @@ pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
     tls: Option<&TlsDial>,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -250,11 +255,11 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, Some(deadline)).await
+            connect_io(stream, peer, Some(deadline), owner).await
         })
         .await;
     }
-    connect_io(socket, peer, None).await
+    connect_io(socket, peer, None, owner).await
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -300,6 +305,7 @@ pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
     verify_by: Option<Instant>,
+    owner: Option<Weak<Shared>>,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -339,8 +345,33 @@ where
             }
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
+        ended.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if let Some(shared) = owner.and_then(|w| w.upgrade()) {
+            shared.notify(Some(&ended), TransportState::Failed);
+        }
     });
     Ok(Connection { requests, end })
+}
+
+#[cfg(feature = "test-util")]
+pub(super) async fn connect_with<F, Fut, IO>(
+    connector: &F,
+    peer: &str,
+    timeout: Duration,
+    owner: Option<Weak<Shared>>,
+) -> Result<Connection, BoxError>
+where
+    F: Fn() -> Fut + Sync,
+    Fut: Future<Output = io::Result<IO>> + Send,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::time::timeout(timeout, async {
+        let io = connector().await.map_err(|e| DialFailure::at(&peer, &e))?;
+        connect_io(io, peer.to_owned(), None, owner).await
+    })
+    .await
+    .map_err(|_| DialFailure::timed_out(&peer, timeout))?
 }
 
 /// The HTTP/2 handshake over `io` with the given receive windows and the
