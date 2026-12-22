@@ -3,7 +3,13 @@ use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
     mem,
-    sync::Arc,
+    sync::{
+        atomic::{
+            AtomicU8,
+            Ordering::{AcqRel, Acquire, Release},
+        },
+        Arc,
+    },
     time::Duration,
 };
 
@@ -173,11 +179,38 @@ pub(super) struct Held {
     wait: Option<Arc<Mark>>,
 }
 
+// Provisional decode delivery gate: 0 open, 1 sending, 2 cancelled.
+#[derive(Clone, Debug)]
+pub(super) struct DecodeGate(Arc<AtomicU8>);
+
+impl DecodeGate {
+    pub(super) fn begin_send(&self) -> bool {
+        self.0.compare_exchange(0, 1, AcqRel, Acquire).is_ok()
+    }
+
+    pub(super) fn cancel(&self) {
+        self.0.store(2, Release);
+    }
+
+    fn aborted(&self, close: bool) -> bool {
+        self.0.load(Acquire) == 2
+            || (close && self.0.compare_exchange(0, 2, AcqRel, Acquire).is_ok())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ProvisionalDecode {
+    call: u64,
+    session: u64,
+    previous: Option<Held>,
+    gate: DecodeGate,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Decode {
     pub(super) side: Held,
     named: Option<[(u64, u32); MAX_TARGETS]>,
-    call: u64,
+    provisional: Option<Box<ProvisionalDecode>>,
 }
 
 impl Decode {
@@ -187,26 +220,71 @@ impl Decode {
         Self {
             side,
             named,
-            call: 0,
+            provisional: None,
         }
     }
 
     #[inline]
-    pub(super) fn called(&mut self, called: Held, call: u64) -> Option<Held> {
+    pub(super) fn called(&mut self, called: Held, call: u64, session: u64) -> Option<DecodeGate> {
         if !self.side.still_chosen() {
             return None;
         }
-        self.call = call;
-        Some(self.side.replaced_by(called))
+        let gate = DecodeGate(Arc::new(AtomicU8::new(0)));
+        let previous = Some(self.side.replaced_by(called));
+        self.provisional = Some(Box::new(ProvisionalDecode {
+            call,
+            session,
+            previous,
+            gate: gate.clone(),
+        }));
+        Some(gate)
+    }
+
+    pub(super) fn cancel_provisional(&mut self, session: u64, id: &[u8], prefill: bool) {
+        if self.side.sent.is_none() && self.side.request.as_slice() == id {
+            if let Some(prev) = self
+                .provisional
+                .as_mut()
+                .filter(|p| p.session == session)
+                .and_then(|p| {
+                    p.gate.cancel();
+                    p.previous.take()
+                })
+            {
+                let _ = self.side.replaced_by(prev);
+                if !prefill {
+                    self.side.dated_anew();
+                }
+            }
+        }
+    }
+
+    pub(super) fn restore_provisional(&mut self, open: Option<u64>, prefill: bool) {
+        if self.side.sent.is_some() {
+            self.provisional = None;
+        } else if let Some(prev) = self.provisional.as_mut().and_then(|p| {
+            p.previous
+                .take_if(|_| p.gate.aborted(open != Some(p.session)))
+        }) {
+            let _ = self.side.replaced_by(prev);
+            if !prefill {
+                self.side.dated_anew();
+            }
+        }
     }
 
     #[inline]
-    pub(super) fn restore(&mut self, call: u64, previous: Held, prefill: bool) -> bool {
-        if self.call != call || self.side.sent.is_some() {
+    pub(super) fn restore(&mut self, call: u64, prefill: bool) -> bool {
+        if self.side.sent.is_some() {
+            self.provisional = None;
             return false;
         }
-        self.call = 0;
-        let _ = self.side.replaced_by(previous);
+        let Some(p) = self.provisional.take_if(|p| p.call == call) else {
+            return false;
+        };
+        if let Some(prev) = p.previous {
+            let _ = self.side.replaced_by(prev);
+        }
         if !prefill {
             self.side.dated_anew();
         }
@@ -226,7 +304,7 @@ impl Decode {
     #[inline]
     #[must_use]
     pub(super) fn stays_behind_its_prefill(&mut self) -> bool {
-        if self.side.still_chosen() {
+        if self.side.still_chosen() && self.provisional.is_none() {
             return false;
         }
         self.side.dated_anew();
@@ -245,12 +323,14 @@ impl Decode {
 
     #[inline]
     pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
-        self.side.dispatched(index)
+        let target = self.side.dispatched(index)?;
+        self.provisional = None;
+        Some(target)
     }
 
     pub(super) fn taken_back(&mut self) {
         if let Some(named) = self.named {
-            self.call = 0;
+            self.provisional = None;
             self.side.chosen_again(named);
         }
     }
@@ -368,7 +448,7 @@ impl Held {
         self.wait.clone()
     }
 
-    fn still_chosen(&self) -> bool {
+    pub(super) fn still_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
     }
 

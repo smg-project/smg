@@ -994,10 +994,23 @@ fn raced_decode_of_rollback_skips_superseded_and_reconciles_ended_prefill() {
             let page = within(next_peer.reports.next())
                 .await
                 .expect("replacement hello page");
-            assert!(matches!(
-                page.frame,
-                Some(gateway_frame::Frame::HelloPage(_))
-            ));
+            let Some(gateway_frame::Frame::HelloPage(redial_page)) = page.frame else {
+                panic!("expected HelloPage, got {page:?}");
+            };
+            let redial_decode = redial_page
+                .leases
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("redial page lists decode");
+            assert_eq!(
+                (
+                    redial_decode.worker_id,
+                    redial_decode.dispatched,
+                    redial_decode.chosen
+                ),
+                (80, false, true),
+                "redial HelloPage must restore chosen decode 80 before snapshotting"
+            );
             assert!(
                 poll(pin!(next_peer.reports.next())).is_pending(),
                 "stale decode_of failure must not send Released on replacement session"
@@ -1101,7 +1114,24 @@ fn raced_decode_of_rollback_skips_superseded_and_reconciles_ended_prefill() {
             let mut next_flight = f_peer_slot.borrow_mut().take().expect("replacement peer");
             let _retry_in_flight = f_retry_slot.borrow_mut().take().expect("retry in flight");
             let _ = within(next_flight.reports.next()).await.expect("hello");
-            let _ = within(next_flight.reports.next()).await.expect("page");
+            let flight_page = within(next_flight.reports.next()).await.expect("page");
+            let Some(gateway_frame::Frame::HelloPage(flight_hello_page)) = flight_page.frame else {
+                panic!("expected HelloPage, got {flight_page:?}");
+            };
+            let flight_redial_decode = flight_hello_page
+                .leases
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("in-flight redial page lists decode");
+            assert_eq!(
+                (
+                    flight_redial_decode.worker_id,
+                    flight_redial_decode.dispatched,
+                    flight_redial_decode.chosen,
+                ),
+                (80, false, true),
+                "redial HelloPage must list restored chosen decode 80, not cancelled 82"
+            );
             assert!(
                 poll(pin!(next_flight.reports.next())).is_pending(),
                 "stale decode_of must not release an in-flight again retry"
@@ -1682,6 +1712,1053 @@ async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair(
         assert!(link.shared.state().decodes.is_empty());
         assert!(link.shared.state().line.is_empty());
 
+        let _ = stop.send(());
+    };
+
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean controller stop");
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test]
+async fn cancelled_provisional_decode_of_redial_hello_restores_chosen_on_fresh_controller() {
+    use std::{
+        io::Write as _,
+        net::{Ipv4Addr, SocketAddr},
+    };
+
+    use tokio::sync::oneshot;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    use crate::{
+        document::API_VERSION,
+        engine::view::{fingerprint, Role, WorkerId},
+        service::{
+            client::hello,
+            controller::{
+                Config, Controller, Listener, Scope, State as ControllerState, PRINCIPAL_ENTRY,
+            },
+            proto::{Phase, RequestFacts},
+        },
+        store::{GatewayId, MemoryStore, Registrant, WorkerFacts},
+    };
+
+    const MODEL: &str = "m";
+    const FALLBACK_GW: &str = "gateway-fallback";
+
+    let loopback = || SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut cfg = Config::of(
+        "fresh-controller".to_owned(),
+        vec![
+            Listener::of("gateway".to_owned(), loopback(), vec![Scope::Gateway], None),
+            Listener::of("control".to_owned(), loopback(), vec![Scope::Control], None),
+            Listener::of(
+                "replication".to_owned(),
+                loopback(),
+                vec![Scope::Replication],
+                None,
+            ),
+        ],
+        loopback(),
+    );
+    cfg.shutdown_settle = Duration::from_millis(50);
+    cfg.shutdown_grace = Duration::from_secs(5);
+    cfg.decide_shards = 1;
+
+    let mut controller = Controller::bind(cfg).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    let yaml = format!(
+        r#"
+apiVersion: {API_VERSION}
+profiles:
+  p:
+    pick: round-robin
+  d:
+    pick: round-robin
+bindings:
+  - match: {{ model: "{MODEL}" }}
+    plan: pd-pair
+    profile: {{ prefill: p, decode: d }}
+"#
+    );
+    let mut spec_file = tempfile::NamedTempFile::new().expect("spec file");
+    spec_file.write_all(yaml.as_bytes()).expect("write spec");
+    controller
+        .spec_file(spec_file.path())
+        .await
+        .expect("apply pair spec");
+
+    let (store, holder) = (controller.store(), controller.workers());
+    let add_worker = |key: &str, role: Role, dp_rank: u16, dp_size: u16| -> WorkerId {
+        let facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role,
+            models: vec![MODEL.to_owned()],
+            dp_rank,
+            dp_size,
+            ..WorkerFacts::default()
+        };
+        let id = holder
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert worker")
+            .id();
+        let revision = holder.read_row(id).expect("row").revision;
+        holder.connect_row(&store, id, revision);
+        id
+    };
+    let prefill_w = add_worker("http://p0:8000", Role::Prefill, 0, 1);
+    let chosen_w = add_worker("http://d-chosen:8000", Role::Decode, 1, 2);
+    let provisional_w = add_worker("http://d-prov:8000", Role::Decode, 1, 2);
+
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let probe = async {
+        assert_eq!(
+            readiness.wait_for(ControllerState::Leader).await,
+            Some(ControllerState::Leader)
+        );
+        let addr = addresses.of(Scope::Gateway).expect("gateway listener");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+
+        let stating = |gw: &'static str, stream: ReceiverStream<GatewayFrame>| {
+            let mut req = Request::new(stream);
+            req.metadata_mut()
+                .insert(PRINCIPAL_ENTRY, AsciiMetadataValue::from_static(gw));
+            req
+        };
+        let stating_decide = |gw: &'static str, stream: ReceiverStream<DecideRequest>| {
+            let mut req = Request::new(stream);
+            req.metadata_mut()
+                .insert(PRINCIPAL_ENTRY, AsciiMetadataValue::from_static(gw));
+            req
+        };
+
+        // Case 1: cancelled provisional decode_of followed by redial + again:true retry.
+        // The actual redial HelloPage fed to a fresh controller must restore chosen_w as Chosen
+        // so again:true succeeds instead of failing with DecodeNotChosen.
+        let retry_lease = (1u64 << LeaseId::MINTED_UNDER) | 93;
+        let mut peer = Peer::speaking(8, PAGED_FROM);
+        peer.read_hello().await;
+        let link = peer.link.clone();
+        let session = link.session().expect("session stands");
+        let pair_pending = link
+            .shared
+            .begin_kept(request(1), None, 0)
+            .expect("pair queued");
+        let _ = within(peer.requests.next()).await.expect("pair sent");
+        link.shared.read_decide(
+            session,
+            DecideAnswer {
+                request_id: vec![1],
+                term: WELCOME_TERM,
+                answer: Some(picked_prefill_with_chosen_decode(
+                    retry_lease,
+                    prefill_w.0,
+                    chosen_w.0,
+                )),
+                encode: None,
+            },
+        );
+        let _ = within(pair_pending.wait()).await.expect("pair delivered");
+        link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id: retry_lease,
+            target_index: 0,
+            side: Side::Prefill.into(),
+            since_decision_micros: 0,
+        }));
+        let _ = within(peer.reports.next()).await.expect("dispatch");
+        let raced_decode = link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(retry_lease),
+                    ..request(2)
+                },
+                None,
+                0,
+            )
+            .expect("decode_of queued");
+        let _ = within(peer.requests.next()).await.expect("decode_of sent");
+
+        let peer_slot = Rc::new(RefCell::new(Some(peer)));
+        let old_slot = Rc::new(RefCell::new(None));
+        let retry_slot = Rc::new(RefCell::new(None));
+        let (peer_hook, old_hook, retry_hook, link_hook) = (
+            Rc::clone(&peer_slot),
+            Rc::clone(&old_slot),
+            Rc::clone(&retry_slot),
+            link.clone(),
+        );
+        let _clear = session::test_hook::on_before_decide_send(move || {
+            drop(raced_decode);
+            let mut peer_ref = peer_hook.borrow_mut();
+            let peer_mut = peer_ref.as_mut().expect("peer stands");
+            *old_hook.borrow_mut() = Some(peer_mut.redial_speaking(8, PAGED_FROM));
+            let retry = link_hook
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(retry_lease),
+                        again: true,
+                        ..request(2)
+                    },
+                    None,
+                    0,
+                )
+                .expect("again retry queued");
+            *retry_hook.borrow_mut() = Some(retry);
+        });
+        link.shared.read_decide(
+            session,
+            DecideAnswer {
+                request_id: vec![2],
+                term: WELCOME_TERM,
+                answer: Some(picked_decode_call(
+                    retry_lease,
+                    prefill_w.0,
+                    provisional_w.0,
+                )),
+                encode: None,
+            },
+        );
+        drop(old_slot.borrow_mut().take());
+        let mut next_peer = peer_slot.borrow_mut().take().expect("replacement peer");
+        let _retry = retry_slot.borrow_mut().take().expect("retry in flight");
+
+        let mut redial_hello = within(next_peer.reports.next())
+            .await
+            .expect("redial hello");
+        let mut redial_page = within(next_peer.reports.next()).await.expect("redial page");
+        assert!(
+            poll(pin!(next_peer.reports.next())).is_pending(),
+            "stale decode_of must not emit Released after again took it back"
+        );
+        assert!(link.shared.state().line.is_empty());
+
+        let (fresh_tx, fresh_rx) = mpsc::channel(16);
+        let mut fresh_in = client
+            .session(stating(GATEWAY, ReceiverStream::new(fresh_rx)))
+            .await
+            .expect("fresh session")
+            .into_inner();
+        redial_hello.term_floor = 0;
+        redial_page.term_floor = 0;
+        fresh_tx.send(redial_hello).await.expect("send hello");
+        fresh_tx.send(redial_page).await.expect("send page");
+        let welcome_frame = within(fresh_in.message())
+            .await
+            .expect("welcome ok")
+            .expect("welcome frame");
+        let leading = welcome_frame.term;
+        let Some(controller_frame::Frame::Welcome(welcome)) = welcome_frame.frame else {
+            panic!("expected Welcome, got {welcome_frame:?}");
+        };
+        assert_eq!(welcome.leases_restored, 2);
+
+        let (dec_tx, dec_rx) = mpsc::channel(8);
+        let mut dec_in = client
+            .decide(stating_decide(GATEWAY, ReceiverStream::new(dec_rx)))
+            .await
+            .expect("decide stream")
+            .into_inner();
+        dec_tx
+            .send(DecideRequest {
+                request_id: vec![2],
+                decode_of: Some(retry_lease),
+                again: true,
+                facts: Some(RequestFacts {
+                    model: MODEL.to_owned(),
+                    phase: Phase::Decode.into(),
+                    budget_micros: 5_000_000,
+                    ..RequestFacts::default()
+                }),
+                ..DecideRequest::default()
+            })
+            .await
+            .expect("send again decode_of");
+        let again_answer = loop {
+            let msg = within(dec_in.message())
+                .await
+                .expect("decide ok")
+                .expect("decide frame");
+            match msg.answer {
+                Some(decide_answer::Answer::Credit(_)) => continue,
+                other => break other,
+            }
+        };
+        // Fresh controller has no prefill row word for a restored pair, so it answers with a
+        // lease-free Shed("prefill-gone") Decision (never Busy(DecodeNotChosen)), leaving the
+        // decode Chosen on chosen_w so fallback Dispatched(Decode, 0) books chosen_w, not provisional_w.
+        assert!(
+            matches!(
+                again_answer,
+                Some(decide_answer::Answer::Decision(ref d)) if d.leases.is_empty()
+            ),
+            "fresh controller must not fail again:true with DecodeNotChosen on restored chosen decode, got {again_answer:?}"
+        );
+        let retry_chosen_before = holder.object_of(chosen_w).expect("chosen obj").load();
+        let retry_prov_before = holder.object_of(provisional_w).expect("prov obj").load();
+        fresh_tx
+            .send(GatewayFrame {
+                seq: 3,
+                term_floor: leading,
+                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
+                    lease_id: retry_lease,
+                    target_index: 0,
+                    side: Side::Decode.into(),
+                    since_decision_micros: 0,
+                })),
+            })
+            .await
+            .expect("send retry fallback decode dispatch");
+        fresh_tx
+            .send(hello(GATEWAY, leading, 0, Vec::new()))
+            .await
+            .expect("send retry barrier hello");
+        let retry_barrier = loop {
+            match within(fresh_in.message()).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("fresh session closed before barrier"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(retry_barrier.code(), Code::FailedPrecondition);
+        let retry_chosen_after = holder.object_of(chosen_w).expect("chosen obj").load();
+        let retry_prov_after = holder.object_of(provisional_w).expect("prov obj").load();
+        assert_eq!(
+            (
+                retry_chosen_after - retry_chosen_before,
+                retry_prov_after - retry_prov_before,
+            ),
+            (1, 0),
+            "fallback Dispatched(Decode, 0) after again retry must charge chosen_w, not provisional_w"
+        );
+        drop(dec_tx);
+        drop(dec_in);
+        drop(fresh_tx);
+        drop(fresh_in);
+
+        // Case 2: redial before Pending::drop (session closes while read_decide is unlocked)
+        // must also restore chosen_w before Hello, wake Pending with Ended, and charge chosen_w
+        // rather than provisional_w on fallback Dispatched(Decode, 0).
+        let fallback_lease = (1u64 << LeaseId::MINTED_UNDER) | 94;
+        let mut fb_peer = Peer::speaking(8, PAGED_FROM);
+        fb_peer.read_hello().await;
+        let fb_link = fb_peer.link.clone();
+        let fb_session = fb_link.session().expect("session stands");
+        let fb_pair = fb_link
+            .shared
+            .begin_kept(request(10), None, 0)
+            .expect("pair queued");
+        let _ = within(fb_peer.requests.next()).await.expect("pair sent");
+        fb_link.shared.read_decide(
+            fb_session,
+            DecideAnswer {
+                request_id: vec![10],
+                term: WELCOME_TERM,
+                answer: Some(picked_prefill_with_chosen_decode(
+                    fallback_lease,
+                    prefill_w.0,
+                    chosen_w.0,
+                )),
+                encode: None,
+            },
+        );
+        let _ = within(fb_pair.wait()).await.expect("pair delivered");
+        fb_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id: fallback_lease,
+            target_index: 0,
+            side: Side::Prefill.into(),
+            since_decision_micros: 0,
+        }));
+        let _ = within(fb_peer.reports.next()).await.expect("dispatch");
+        let fb_pending = fb_link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(fallback_lease),
+                    ..request(11)
+                },
+                None,
+                0,
+            )
+            .expect("decode_of queued");
+        let _ = within(fb_peer.requests.next())
+            .await
+            .expect("decode_of sent");
+
+        let fb_peer_slot = Rc::new(RefCell::new(Some(fb_peer)));
+        let fb_old_slot = Rc::new(RefCell::new(None));
+        let fb_retry_slot = Rc::new(RefCell::new(None));
+        let (fb_peer_hook, fb_old_hook, fb_retry_hook, fb_link_hook) = (
+            Rc::clone(&fb_peer_slot),
+            Rc::clone(&fb_old_slot),
+            Rc::clone(&fb_retry_slot),
+            fb_link.clone(),
+        );
+        let _clear_fb = session::test_hook::on_before_decide_send(move || {
+            let mut peer_ref = fb_peer_hook.borrow_mut();
+            let peer_mut = peer_ref.as_mut().expect("peer stands");
+            *fb_old_hook.borrow_mut() = Some(peer_mut.redial_speaking(8, PAGED_FROM));
+            let retry = fb_link_hook
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(fallback_lease),
+                        again: true,
+                        ..request(11)
+                    },
+                    None,
+                    0,
+                )
+                .expect("again retry queued");
+            *fb_retry_hook.borrow_mut() = Some(retry);
+        });
+        fb_link.shared.read_decide(
+            fb_session,
+            DecideAnswer {
+                request_id: vec![11],
+                term: WELCOME_TERM,
+                answer: Some(picked_decode_call(
+                    fallback_lease,
+                    prefill_w.0,
+                    provisional_w.0,
+                )),
+                encode: None,
+            },
+        );
+        drop(fb_old_slot.borrow_mut().take());
+        let mut fb_next = fb_peer_slot.borrow_mut().take().expect("replacement peer");
+        let _fb_retry = fb_retry_slot.borrow_mut().take().expect("retry");
+        assert!(
+            matches!(within(fb_pending.wait()).await, Err(DecisionUnavailable::Ended)),
+            "session-closed provisional replacement must wake Pending with Ended instead of delivering provisional_w"
+        );
+
+        let mut fb_hello = within(fb_next.reports.next()).await.expect("fb hello");
+        let mut fb_page = within(fb_next.reports.next()).await.expect("fb page");
+        if let Some(gateway_frame::Frame::Hello(ref mut body)) = fb_hello.frame {
+            body.gateway_id = FALLBACK_GW.to_owned();
+        }
+        let (fb_tx, fb_rx) = mpsc::channel(16);
+        let mut fb_in = client
+            .session(stating(FALLBACK_GW, ReceiverStream::new(fb_rx)))
+            .await
+            .expect("fallback session")
+            .into_inner();
+        fb_hello.term_floor = leading;
+        fb_page.term_floor = leading;
+        fb_tx.send(fb_hello).await.expect("send fb hello");
+        fb_tx.send(fb_page).await.expect("send fb page");
+        let fb_welcome = within(fb_in.message())
+            .await
+            .expect("fb welcome ok")
+            .expect("fb welcome frame");
+        assert!(matches!(
+            fb_welcome.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+
+        let chosen_before = holder.object_of(chosen_w).expect("chosen obj").load();
+        let prov_before = holder.object_of(provisional_w).expect("prov obj").load();
+        fb_tx
+            .send(GatewayFrame {
+                seq: 3,
+                term_floor: leading,
+                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
+                    lease_id: fallback_lease,
+                    target_index: 0,
+                    side: Side::Decode.into(),
+                    since_decision_micros: 0,
+                })),
+            })
+            .await
+            .expect("send fallback decode dispatch");
+        fb_tx
+            .send(hello(FALLBACK_GW, leading, 0, Vec::new()))
+            .await
+            .expect("send barrier hello");
+        let fb_barrier = loop {
+            match within(fb_in.message()).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("fallback session closed before barrier"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(fb_barrier.code(), Code::FailedPrecondition);
+        let chosen_after = holder.object_of(chosen_w).expect("chosen obj").load();
+        let prov_after = holder.object_of(provisional_w).expect("prov obj").load();
+        assert_eq!(
+            (chosen_after - chosen_before, prov_after - prov_before),
+            (1, 0),
+            "fallback Dispatched(Decode, 0) must charge chosen worker, not cancelled provisional worker"
+        );
+        let fb_gateway = GatewayId(fingerprint(FALLBACK_GW.as_bytes()));
+        assert_eq!(MemoryStore::live(&store, fb_gateway), 1);
+
+        let _ = stop.send(());
+    };
+
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean controller stop");
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test]
+async fn raced_decode_of_ended_prefill_empty_hello_clears_cancelled_ticket() {
+    use std::{
+        io::Write as _,
+        net::{Ipv4Addr, SocketAddr},
+    };
+
+    use tokio::sync::oneshot;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    use crate::{
+        document::API_VERSION,
+        engine::{
+            decision::{Pair as EnginePair, Target as EngineTarget, Targets},
+            sticky_sessions::SessionVerdict,
+            view::{fingerprint, Role, Session as EngineSession, WorkerId},
+        },
+        service::{
+            client::hello,
+            controller::{
+                Config, Controller, Listener, Scope, State as ControllerState, PRINCIPAL_ENTRY,
+            },
+            proto::{completed, Phase, RequestFacts},
+        },
+        store::{
+            DecodeMark, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord,
+            Registrant, WorkerFacts,
+        },
+        tracking::lease::{
+            Dispatch, Lease as TrackedLease, LeaseKind as TrackedKind, Side as TrackedSide,
+        },
+    };
+
+    const MODEL: &str = "m";
+    const OTHER_GW: &str = "gateway-other";
+
+    let loopback = || SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut cfg = Config::of(
+        "ticket-cleanup-controller".to_owned(),
+        vec![
+            Listener::of("gateway".to_owned(), loopback(), vec![Scope::Gateway], None),
+            Listener::of("control".to_owned(), loopback(), vec![Scope::Control], None),
+            Listener::of(
+                "replication".to_owned(),
+                loopback(),
+                vec![Scope::Replication],
+                None,
+            ),
+        ],
+        loopback(),
+    );
+    cfg.shutdown_settle = Duration::from_millis(50);
+    cfg.shutdown_grace = Duration::from_secs(5);
+    cfg.decide_shards = 1;
+
+    let mut controller = Controller::bind(cfg).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    let yaml = format!(
+        r#"
+apiVersion: {API_VERSION}
+profiles:
+  s:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{{ name: sent.requests }}]
+    scheduler:
+      mode: enforce
+      retry_after_s: {{ min: 1, max: 2 }}
+      queues: [{{ priority: 0, size: 4, timeout_ms: 60000 }}]
+bindings:
+  - match: {{ model: "{MODEL}" }}
+    plan: single
+    profile: s
+    admission: gate
+"#
+    );
+    let mut spec_file = tempfile::NamedTempFile::new().expect("spec file");
+    spec_file.write_all(yaml.as_bytes()).expect("write spec");
+    controller
+        .spec_file(spec_file.path())
+        .await
+        .expect("apply single limit spec");
+
+    let (store, holder) = (controller.store(), controller.workers());
+    let single_facts = WorkerFacts {
+        key: "http://s0:8000".to_owned(),
+        engine: "http://s0:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    let single_w = holder
+        .upsert(&store, single_facts, Registrant::Control)
+        .expect("upsert single worker")
+        .id();
+    let rev = holder.read_row(single_w).expect("row").revision;
+    holder.connect_row(&store, single_w, rev);
+
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let probe = async {
+        assert_eq!(
+            readiness.wait_for(ControllerState::Leader).await,
+            Some(ControllerState::Leader)
+        );
+        let addr = addresses.of(Scope::Gateway).expect("gateway listener");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+
+        let stating = |gw: &'static str, stream: ReceiverStream<GatewayFrame>| {
+            let mut req = Request::new(stream);
+            req.metadata_mut()
+                .insert(PRINCIPAL_ENTRY, AsciiMetadataValue::from_static(gw));
+            req
+        };
+        let stating_decide = |gw: &'static str, stream: ReceiverStream<DecideRequest>| {
+            let mut req = Request::new(stream);
+            req.metadata_mut()
+                .insert(PRINCIPAL_ENTRY, AsciiMetadataValue::from_static(gw));
+            req
+        };
+
+        // Open OTHER_GW and GATEWAY sessions.
+        let (other_tx, other_rx) = mpsc::channel(16);
+        let mut other_in = client
+            .session(stating(OTHER_GW, ReceiverStream::new(other_rx)))
+            .await
+            .expect("other session")
+            .into_inner();
+        other_tx
+            .send(hello(OTHER_GW, 0, 0, Vec::new()))
+            .await
+            .expect("other hello");
+        let other_welcome = within(other_in.message())
+            .await
+            .expect("other welcome ok")
+            .expect("other welcome");
+        let leading = other_welcome.term;
+
+        let (first_tx, first_rx) = mpsc::channel(8);
+        let mut first_in = client
+            .session(stating(GATEWAY, ReceiverStream::new(first_rx)))
+            .await
+            .expect("first session")
+            .into_inner();
+        first_tx
+            .send(hello(GATEWAY, leading, 0, Vec::new()))
+            .await
+            .expect("gateway hello");
+        let _ = within(first_in.message())
+            .await
+            .expect("gw welcome ok")
+            .expect("gw welcome");
+
+        let (other_dec_tx, other_dec_rx) = mpsc::channel(8);
+        let mut other_dec_in = client
+            .decide(stating_decide(OTHER_GW, ReceiverStream::new(other_dec_rx)))
+            .await
+            .expect("other decide")
+            .into_inner();
+        let (gw_dec_tx, gw_dec_rx) = mpsc::channel(8);
+        let mut gw_dec_in = client
+            .decide(stating_decide(GATEWAY, ReceiverStream::new(gw_dec_rx)))
+            .await
+            .expect("gw decide")
+            .into_inner();
+
+        let single_ask = |id: u8, ticket: Option<u64>| DecideRequest {
+            request_id: vec![id],
+            ticket,
+            holds_requests: true,
+            facts: Some(RequestFacts {
+                model: MODEL.to_owned(),
+                phase: Phase::Single.into(),
+                priority: 0,
+                budget_micros: 5_000_000,
+                ..RequestFacts::default()
+            }),
+            ..DecideRequest::default()
+        };
+        async fn next_decision(stream: &mut tonic::Streaming<DecideAnswer>) -> Decision {
+            loop {
+                let frame = within(stream.message())
+                    .await
+                    .expect("decide ok")
+                    .expect("decide frame");
+                match frame.answer {
+                    Some(decide_answer::Answer::Credit(_)) => continue,
+                    Some(decide_answer::Answer::Decision(decision)) => break decision,
+                    other => panic!("unexpected decide answer: {other:?}"),
+                }
+            }
+        }
+
+        // Fill the single worker's 1-request load limit via OTHER_GW.
+        other_dec_tx
+            .send(single_ask(1, None))
+            .await
+            .expect("other ask 1");
+        let held_decision = next_decision(&mut other_dec_in).await;
+        assert!(matches!(
+            held_decision.outcome,
+            Some(decision::Outcome::Pick(_))
+        ));
+        let other_lease = held_decision.leases[0].id;
+        other_tx
+            .send(GatewayFrame {
+                seq: 1,
+                term_floor: leading,
+                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
+                    lease_id: other_lease,
+                    target_index: 0,
+                    side: Side::Single.into(),
+                    since_decision_micros: 0,
+                })),
+            })
+            .await
+            .expect("other dispatch");
+        // Wait until OTHER_GW's dispatch is recorded, then sweep the load limit.
+        let other_gw_id = GatewayId(fingerprint(OTHER_GW.as_bytes()));
+        let deadline = StdInstant::now() + WAIT;
+        while store.dispatched_sides(other_gw_id, false).is_empty() {
+            assert!(StdInstant::now() < deadline, "other dispatch never filed");
+            tokio::task::yield_now().await;
+        }
+        store.with_snapshot(|world| world.applied().sweep(StdInstant::now()));
+
+        // Queue GATEWAY's ticket first, then OTHER_GW's ticket behind it.
+        gw_dec_tx
+            .send(single_ask(2, None))
+            .await
+            .expect("gw queue ask");
+        let gw_queued = next_decision(&mut gw_dec_in).await;
+        let Some(decision::Outcome::Queue(gw_q)) = gw_queued.outcome else {
+            panic!("expected GATEWAY ticket, got {gw_queued:?}");
+        };
+        let gw_ticket = gw_q.ticket;
+        other_dec_tx
+            .send(single_ask(3, None))
+            .await
+            .expect("other queue ask");
+        let other_queued = next_decision(&mut other_dec_in).await;
+        let Some(decision::Outcome::Queue(other_q)) = other_queued.outcome else {
+            panic!("expected OTHER_GW ticket, got {other_queued:?}");
+        };
+        let other_ticket = other_q.ticket;
+
+        // Also file GATEWAY's pair on controller: Prefill 70 dispatched, Decode 82 issued.
+        let lease_id = (leading << LeaseId::MINTED_UNDER) | 94;
+        let now = StdInstant::now();
+        let mut chosen_targets = Targets::new();
+        chosen_targets.push(EngineTarget {
+            id: WorkerId(70),
+            dp_rank: 0,
+            pair: Some(EnginePair {
+                decode_id: WorkerId(80),
+                decode_dp_rank: 1,
+                ..EnginePair::default()
+            }),
+            ..EngineTarget::default()
+        });
+        let prefill_record = LeaseRecord {
+            lease: TrackedLease {
+                id: LeaseId(lease_id),
+                kind: TrackedKind::Credit,
+                side: TrackedSide::Prefill,
+                booked: WorkerId(70),
+                ..TrackedLease::default()
+            },
+            gateway,
+            request: 3,
+            target: WorkerId(70),
+            picked: PickRecord::of(&chosen_targets),
+            decode: Some(DecodeMark),
+            untold: false,
+            term: leading,
+            issued_at: now,
+            dispatch_deadline: now + Duration::from_secs(600),
+            state: LeaseState::ISSUED,
+        };
+        let chosen_decode = DecodeSide {
+            target: WorkerId(80),
+            picked: PickRecord::of_decodes(&chosen_targets),
+            session: EngineSession::NONE,
+            session_verdict: SessionVerdict::None,
+            state: LeaseState::Chosen,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        store
+            .issue_pair(prefill_record, chosen_decode)
+            .expect("issue pair");
+        assert!(store.dispatched(
+            gateway,
+            LeaseId(lease_id),
+            Dispatch {
+                target_index: 0,
+                side: TrackedSide::Prefill,
+                ..Dispatch::default()
+            },
+            now,
+        ));
+        let mut called_targets = Targets::new();
+        called_targets.push(EngineTarget {
+            id: WorkerId(70),
+            dp_rank: 0,
+            pair: Some(EnginePair {
+                decode_id: WorkerId(82),
+                decode_dp_rank: 1,
+                ..EnginePair::default()
+            }),
+            ..EngineTarget::default()
+        });
+        let issued_decode = DecodeSide {
+            target: WorkerId(82),
+            picked: PickRecord::of_decodes(&called_targets),
+            session: EngineSession::from_raw(10),
+            session_verdict: SessionVerdict::None,
+            state: LeaseState::ISSUED,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        store
+            .issue_decode(gateway, LeaseId(lease_id), issued_decode, now)
+            .expect("issue decode");
+
+        // Drop GATEWAY's first session so controller enters grace period.
+        drop(gw_dec_tx);
+        drop(gw_dec_in);
+        drop(first_tx);
+        drop(first_in);
+
+        // Reproduce the gateway race: both Released(Ticket) and Completed(Prefill) are unread when
+        // reports close so hand_back discards both, and decode_of send fails after enter.
+        let mut peer = Peer::speaking(8, PAGED_FROM);
+        peer.read_hello().await;
+        let link = peer.link.clone();
+        let link_session = link.session().expect("session stands");
+
+        let pair_pending = link
+            .shared
+            .begin_kept(request(3), None, 0)
+            .expect("pair queued");
+        let _ = within(peer.requests.next()).await.expect("pair sent");
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![3],
+                term: WELCOME_TERM,
+                answer: Some(picked_prefill_with_chosen_decode(lease_id, 70, 80)),
+                encode: None,
+            },
+        );
+        let _ = within(pair_pending.wait()).await.expect("pair delivered");
+        let ticket_pending = link
+            .shared
+            .begin_kept(request(4), None, 0)
+            .expect("ticket queued");
+        let _ = within(peer.requests.next()).await.expect("ticket sent");
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![4],
+                term: WELCOME_TERM,
+                answer: Some(queued_ticket(gw_ticket)),
+                encode: None,
+            },
+        );
+        let _ = within(ticket_pending.wait())
+            .await
+            .expect("ticket delivered");
+        link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id,
+            target_index: 0,
+            side: Side::Prefill.into(),
+            since_decision_micros: 0,
+        }));
+        let _ = within(peer.reports.next()).await.expect("dispatch");
+        let raced_decode = link
+            .shared
+            .begin_kept(
+                DecideRequest {
+                    decode_of: Some(lease_id),
+                    ..request(5)
+                },
+                None,
+                0,
+            )
+            .expect("decode_of queued");
+        let _ = within(peer.requests.next()).await.expect("decode_of sent");
+
+        let reports = mem::replace(&mut peer.reports, Box::pin(tokio_stream::empty()));
+        let hook_link = link.clone();
+        let _clear = session::test_hook::on_before_decide_send(move || {
+            hook_link.lets_go_with(
+                gw_ticket,
+                gateway_frame::Frame::Released(Released {
+                    what: Some(released::What::Ticket(gw_ticket)),
+                    reason: released::Reason::ClientGone.into(),
+                    side: Side::Unspecified.into(),
+                }),
+            );
+            drop(raced_decode);
+            hook_link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                lease_id,
+                side: Side::Prefill.into(),
+                ..Completed::default()
+            }));
+            drop(reports);
+        });
+        link.shared.read_decide(
+            link_session,
+            DecideAnswer {
+                request_id: vec![5],
+                term: WELCOME_TERM,
+                answer: Some(picked_decode_call(lease_id, 70, 82)),
+                encode: None,
+            },
+        );
+
+        // Redial GATEWAY within grace using the link's actual Hello (+ any pages) and replayed
+        // release frame.
+        let _old = peer.redial_speaking(8, PAGED_FROM);
+        let (second_tx, second_rx) = mpsc::channel(16);
+        let mut second_in = client
+            .session(stating(GATEWAY, ReceiverStream::new(second_rx)))
+            .await
+            .expect("second session")
+            .into_inner();
+        let first_frame = within(peer.reports.next()).await.expect("redial hello");
+        let Some(gateway_frame::Frame::Hello(ref said_hello)) = first_frame.frame else {
+            panic!("expected Hello, got {first_frame:?}");
+        };
+        let (resume, lease_count, pin_count) = (
+            said_hello.resume,
+            said_hello.lease_count,
+            said_hello.pin_count,
+        );
+        let page_count = usize::from(lease_count > 0);
+        let mut hello_frame = first_frame;
+        hello_frame.term_floor = leading;
+        second_tx.send(hello_frame).await.expect("send hello");
+        for _ in 0..page_count {
+            let mut page = within(peer.reports.next()).await.expect("hello page");
+            page.term_floor = leading;
+            second_tx.send(page).await.expect("send page");
+        }
+        let redial_welcome = within(second_in.message())
+            .await
+            .expect("redial welcome ok")
+            .expect("redial welcome frame");
+        assert!(matches!(
+            redial_welcome.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+        assert!(
+            store.dispatched_sides(gateway, true).is_empty(),
+            "completed prefill must be released on redial"
+        );
+
+        // Complete OTHER_GW's held single lease and sweep: if GATEWAY's cancelled ticket was
+        // cleared by release_held, OTHER_GW's queued ticket takes the slot immediately.
+        other_tx
+            .send(GatewayFrame {
+                seq: 2,
+                term_floor: leading,
+                frame: Some(gateway_frame::Frame::Completed(Completed {
+                    lease_id: other_lease,
+                    side: Side::Single.into(),
+                    served: single_w.0,
+                    status: 200,
+                    class: completed::Class::Ok.into(),
+                    ..Completed::default()
+                })),
+            })
+            .await
+            .expect("other completed");
+        let deadline = StdInstant::now() + WAIT;
+        while !store.dispatched_sides(other_gw_id, false).is_empty() {
+            assert!(StdInstant::now() < deadline, "other completion never filed");
+            tokio::task::yield_now().await;
+        }
+        store.with_snapshot(|world| world.applied().sweep(StdInstant::now()));
+
+        other_dec_tx
+            .send(single_ask(4, Some(other_ticket)))
+            .await
+            .expect("other retry ask");
+        let after_redial = next_decision(&mut other_dec_in).await;
+        assert!(
+            matches!(after_redial.outcome, Some(decision::Outcome::Pick(_))),
+            "empty Hello must clear GATEWAY's cancelled ticket so OTHER_GW's ticket gets its turn; got {after_redial:?} (hello resume={resume}, lease_count={lease_count}, pin_count={pin_count})"
+        );
+        assert_eq!(
+            (resume, lease_count, pin_count),
+            (true, 0, 0),
+            "Hello must omit rollback-only ended-prefill chosen decode when resume covers unlisted pairs"
+        );
+
+        let mut replayed = within(peer.reports.next())
+            .await
+            .expect("replayed decode release");
+        replayed.term_floor = leading;
+        second_tx.send(replayed).await.expect("send release");
+        second_tx
+            .send(hello(GATEWAY, leading, 0, Vec::new()))
+            .await
+            .expect("send barrier hello");
+        let ticket_barrier = loop {
+            match within(second_in.message()).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("second session closed before barrier"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(ticket_barrier.code(), Code::FailedPrecondition);
+        assert_eq!(MemoryStore::live(&store, gateway), 0);
+        assert!(link.shared.state().leases.is_empty());
+        assert!(link.shared.state().decodes.is_empty());
+        assert!(link.shared.state().line.is_empty());
+
+        drop(other_dec_tx);
+        drop(other_dec_in);
+        drop(other_tx);
+        drop(other_in);
         let _ = stop.send(());
     };
 

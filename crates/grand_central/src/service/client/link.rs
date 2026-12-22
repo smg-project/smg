@@ -19,7 +19,7 @@ use tonic::{transport::Endpoint, Code};
 use tracing::warn;
 
 use self::{
-    records::{ended, Decode, Held, Id, Pins, Unanswered},
+    records::{ended, Decode, DecodeGate, Held, Id, Pins, Unanswered},
     session::{Pending, Shared},
 };
 use super::{
@@ -493,21 +493,23 @@ fn states_demand(request: &DecideRequest) -> bool {
         .is_some_and(|demands| demands != Demands::default())
 }
 
-struct ReplacedDecode {
-    lease: u64,
-    call: u64,
-    previous: Held,
-}
-
 #[derive(Default)]
 struct Provisional {
     entered: Option<u64>,
-    decode: Option<ReplacedDecode>,
+    decode: Option<(u64, u64, DecodeGate)>,
 }
 
 impl Provisional {
     fn is_for(&self, lease: u64) -> bool {
-        self.entered == Some(lease) || self.decode.as_ref().is_some_and(|d| d.lease == lease)
+        self.entered == Some(lease) || self.decode.as_ref().is_some_and(|(id, _, _)| *id == lease)
+    }
+
+    fn send(&self, sender: oneshot::Sender<Answer>, answer: Answer) -> Option<Answer> {
+        match &self.decode {
+            Some((_, _, gate)) if !gate.begin_send() => Some(answer),
+            Some((_, _, gate)) => sender.send(answer).err().inspect(|_| gate.cancel()),
+            None => sender.send(answer).err(),
+        }
     }
 }
 
@@ -741,6 +743,7 @@ impl State {
                 self.unanswered.keep(id);
             }
         }
+        self.restore_provisional(None);
         Some(open)
     }
 
@@ -788,15 +791,11 @@ impl State {
         let Some(own) = own else {
             if let (Some(called), Some(pair_decode)) = (decode, self.decodes.get_mut(&lease)) {
                 let call = self.decode_calls.wrapping_add(1).max(1);
-                if let Some(previous) = pair_decode.called(called, call) {
+                if let Some(gate) = pair_decode.called(called, call, self.session) {
                     self.decode_calls = call;
                     return Provisional {
                         entered: None,
-                        decode: Some(ReplacedDecode {
-                            lease,
-                            call,
-                            previous,
-                        }),
+                        decode: Some((lease, call, gate)),
                     };
                 }
             }
@@ -812,23 +811,25 @@ impl State {
         }
     }
 
+    fn restore_provisional(&mut self, open_session: Option<u64>) {
+        let own = &self.leases;
+        for (lease, decode) in &mut self.decodes {
+            decode.restore_provisional(open_session, own.contains_key(lease));
+        }
+    }
+
     fn rollback(&mut self, provisional: Provisional, ended: Option<(u64, Side)>) -> bool {
         if provisional.entered.is_some() {
             self.left(ended);
             return true;
         }
-        let Some(ReplacedDecode {
-            lease,
-            call,
-            previous,
-        }) = provisional.decode
-        else {
+        let Some((lease, call, _)) = provisional.decode else {
             return true;
         };
         let prefill = self.leases.contains_key(&lease);
         self.decodes
             .get_mut(&lease)
-            .is_some_and(|decode| decode.restore(call, previous, prefill))
+            .is_some_and(|decode| decode.restore(call, prefill))
     }
 
     fn waits(&mut self, lease: u64) -> Option<Arc<Mark>> {
@@ -905,11 +906,21 @@ impl State {
     /// It lists nothing rather than a list cut short, which would have the controller free the
     /// sides left out; it states all only with no ticket filed or handed out.
     fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
+        self.restore_provisional(self.open.as_ref().map(|_| self.session));
         self.leases.retain(|_, held| !held.lapsed(now));
         let own = &self.leases;
         self.decodes
             .retain(|lease, decode| own.contains_key(lease) || !decode.lapsed(now));
-        let sides = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
+        self.unfiled.retain(|(_, end)| *end > now);
+        self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
+        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
+        let no_ticket = self.tickets.is_empty() && none_unfiled;
+        let own = &self.leases;
+        let listed = |(&lease, decode): (&u64, &Decode)| {
+            own.contains_key(&lease) || !(no_ticket && decode.side.still_chosen())
+        };
+        let decodes = self.decodes.iter().filter(|entry| listed(*entry)).count();
+        let sides = u32::try_from(self.leases.len() + decodes).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
         if read && sides > HELLO_LEASES {
             warn!(sides, "a hello lists no lease: the link holds too many");
@@ -917,15 +928,15 @@ impl State {
         let whole = read && sides <= HELLO_LEASES;
         let (mut leases, mut pins) = (Vec::new(), Vec::new());
         if whole {
-            let decodes = self.decodes.values().map(Decode::listed);
+            let decodes = self
+                .decodes
+                .iter()
+                .filter(|entry| listed(*entry))
+                .map(|(_, decode)| decode.listed());
             leases = self.leases.values().cloned().chain(decodes).collect();
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
-        self.unfiled.retain(|(_, end)| *end > now);
-        self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
-        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
-        let no_ticket = self.tickets.is_empty() && none_unfiled;
         (leases, pins, whole && no_ticket)
     }
 }

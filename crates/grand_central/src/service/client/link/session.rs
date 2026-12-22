@@ -902,11 +902,13 @@ impl Shared {
         deadline: Option<Instant>,
         cut: usize,
     ) -> Result<Pending<&Self>, DecisionUnavailable> {
+        let decode_of = request.decode_of;
         let (session, id, answer) = self.queued(request, deadline, cut)?;
         Ok(Pending {
             shared: self,
             session,
             id,
+            decode_of,
             deadline,
             answer,
         })
@@ -919,11 +921,13 @@ impl Shared {
         deadline: Option<Instant>,
         cut: usize,
     ) -> Result<Pending<Arc<Self>>, DecisionUnavailable> {
+        let decode_of = request.decode_of;
         let (session, id, answer) = self.queued(request, deadline, cut)?;
         Ok(Pending {
             shared: Arc::clone(self),
             session,
             id,
+            decode_of,
             deadline,
             answer,
         })
@@ -1215,7 +1219,7 @@ impl Shared {
         #[cfg(test)]
         test_hook::before_decide_send();
         let undelivered = match sender {
-            Some(sender) if deliver => sender.send(answer).err(),
+            Some(sender) if deliver => provisional.send(sender, answer),
             _ => Some(answer),
         };
         if let Some(Answer::Decision(decision, _)) = undelivered {
@@ -1246,8 +1250,9 @@ impl Shared {
             });
             if provisional.is_for(lease.id) {
                 let mut state = self.state.lock();
-                // Undo a provisional `read_decide` entry on failed delivery; skip reporting when a
-                // provisional decode replacement was superseded or already ended.
+                // Undo `read_decide`'s provisional entry; a new lease leaves the Hello even while
+                // its release waits in `line`, as it was never dispatched. A decode call's release
+                // is skipped once `again` took it back, a dispatch named it, or the decode ended.
                 if state.rollback(mem::take(&mut provisional), ended(&frame)) {
                     Self::report_locked(state, frame, side == Side::Single);
                 }
@@ -1331,6 +1336,7 @@ pub(super) struct Pending<S: Deref<Target = Shared>> {
     shared: S,
     pub(super) session: u64,
     id: Id,
+    decode_of: Option<u64>,
     deadline: Option<Instant>,
     pub(super) answer: oneshot::Receiver<Answer>,
 }
@@ -1377,7 +1383,9 @@ impl<S: Deref<Target = Shared>> Pending<S> {
 
 impl<S: Deref<Target = Shared>> Drop for Pending<S> {
     fn drop(&mut self) {
+        let cancelled = !self.answer.is_terminated();
         self.answer.close();
+        let delivered = self.answer.try_recv().ok();
         let mut state = self.shared.state.lock();
         let own = state.session == self.session;
         if let Some(open) = state.open.as_mut().filter(|_| own) {
@@ -1390,9 +1398,15 @@ impl<S: Deref<Target = Shared>> Drop for Pending<S> {
                 }
             }
         }
+        if let Some(lease) = self.decode_of.filter(|_| cancelled && delivered.is_none()) {
+            let prefill = state.leases.contains_key(&lease);
+            if let Some(decode) = state.decodes.get_mut(&lease) {
+                decode.cancel_provisional(self.session, self.id.as_slice(), prefill);
+            }
+        }
         drop(state);
         // A send that won the race with close may still be in the channel.
-        if let Ok(Answer::Decision(decision, _)) = self.answer.try_recv() {
+        if let Some(Answer::Decision(decision, _)) = delivered {
             self.shared.release(decision);
         }
     }
