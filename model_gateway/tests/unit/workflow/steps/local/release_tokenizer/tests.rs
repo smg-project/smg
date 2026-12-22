@@ -992,6 +992,15 @@ async fn pending_restore_blocks_no_source_promotion_and_clears_state_on_put_back
             })
             .count()
     };
+    let failed_warns = || {
+        warns
+            .lines()
+            .iter()
+            .filter(|(level, msg)| {
+                *level == Level::WARN && msg.contains("Tokenizer load failed for a served model")
+            })
+            .count()
+    };
 
     let app_context = app_context();
     let first = worker(&app_context, "http://w1:8000", "m", "/tok/m");
@@ -1106,25 +1115,34 @@ async fn pending_restore_blocks_no_source_promotion_and_clears_state_on_put_back
     );
     let competing = competing_load(&app_context, "m", Arc::clone(&gate), false);
     settle().await;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test awaits the task it spawns"
-    )]
-    let put_back = tokio::spawn(ReleaseTokenizerStep::put_back(
+    let mut put_back = std::pin::pin!(ReleaseTokenizerStep::put_back(
         Arc::clone(&app_context),
         removed,
     ));
-    settle().await;
+    let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        std::future::Future::poll(put_back.as_mut(), &mut noop_cx).is_pending(),
+        "put_back must park behind competing load's per-name mutex"
+    );
     assert_eq!(
         app_context
             .tokenizer_load_failures
             .pending_restore_count("m"),
         1
     );
-    assert!(!put_back.is_finished());
 
     gate.notify_one();
     assert!(competing.await.unwrap().is_err());
+    assert!(
+        !app_context.tokenizer_registry.contains("m"),
+        "pinned put_back must remain pending until polled again"
+    );
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        1
+    );
     assert!(app_context
         .tokenizer_load_failures
         .finish_failed_load(
@@ -1136,23 +1154,39 @@ async fn pending_restore_blocks_no_source_promotion_and_clears_state_on_put_back
             |_| false,
         )
         .is_none());
+    assert!(!app_context.tokenizer_registry.contains("m"));
     assert_eq!(
-        app_context.tokenizer_load_failures.get("m"),
-        None,
-        "pending put_back must suppress terminal failure when a competing load fails"
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        1
     );
-    put_back.await.unwrap();
+    assert_eq!(app_context.tokenizer_load_failures.in_flight_count("m"), 0);
+    assert_eq!(
+        app_context.tokenizer_load_failures.terminal_failure("m"),
+        None,
+        "pending put_back must suppress terminal failure promotion when a competing load fails"
+    );
+    assert_eq!(failed_warns(), 0);
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+
+    put_back.await;
     assert_eq!(
         app_context.tokenizer_registry.get_by_name("m").unwrap().id,
         id2
     );
     assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
     assert_eq!(
+        app_context.tokenizer_load_failures.terminal_failure("m"),
+        None
+    );
+    assert_eq!(
         app_context
             .tokenizer_load_failures
             .pending_restore_count("m"),
         0
     );
+    assert_eq!(failed_warns(), 0);
 
     remove(&app_context, replacement).await;
     assert!(!app_context.tokenizer_registry.contains("m"));
@@ -1163,4 +1197,267 @@ async fn pending_restore_blocks_no_source_promotion_and_clears_state_on_put_back
         0
     );
     assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn cancelled_restore_preserves_queued_ready_recovery_on_terminal_failure() {
+    use smg_worker::worker::WorkerStatus;
+
+    use crate::workflow::tokenizer_registration::{PendingReadyRecovery, PendingRestoreGuard};
+
+    let app_context = app_context();
+    let mut rx = app_context
+        .tokenizer_load_failures
+        .attach_deferred_recoveries();
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-rep:30000")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let worker_id = app_context
+        .worker_registry
+        .register(Arc::clone(&replacement))
+        .expect("register replacement import");
+    app_context.tokenizer_load_failures.load_started_job(
+        "m",
+        "j-rep",
+        ("/tok/rep".to_owned(), None),
+    );
+    assert!(app_context
+        .tokenizer_load_failures
+        .finish_failed_load(
+            &app_context.tokenizer_registry,
+            &app_context.worker_registry,
+            "m",
+            Some("j-rep"),
+            "replacement load failed",
+            |_| false,
+        )
+        .is_none());
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "replacement load failed".to_owned()
+        ))
+    );
+
+    let restore = PendingRestoreGuard::begin(Arc::clone(&app_context), "m");
+    let rec = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&replacement),
+        candidate: ("/tok/rep".to_owned(), None),
+    };
+    assert!(
+        !app_context
+            .tokenizer_load_failures
+            .should_submit_ready_recovery("m", rec.clone()),
+        "Ready event arriving during an active restore guard queues behind it"
+    );
+    drop(restore);
+
+    let deferred = rx
+        .try_recv()
+        .expect("cancelled restore must defer queued Ready recovery instead of discarding it");
+    assert_eq!(deferred.model, "m");
+    let (_handoff_id, cand) = app_context
+        .tokenizer_load_failures
+        .finish_deferred_failed_load(
+            &app_context.tokenizer_registry,
+            &app_context.worker_registry,
+            &deferred,
+            |_| true,
+        )
+        .expect("standing Ready import must receive the deferred retry");
+    assert_eq!(cand, rec.candidate);
+}
+
+#[tokio::test]
+async fn release_reserves_restore_only_on_successful_take_under_model_lock() {
+    use smg_worker::worker::WorkerStatus;
+
+    use crate::workflow::tokenizer_registration::{PendingReadyRecovery, PendingRestoreGuard};
+
+    let app_context = app_context();
+    let first = worker(&app_context, "http://w1:8000", "m", "/tok/m");
+    worker_tokenizer(&app_context, "m", "/tok/m").await;
+    let id1 = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
+    remove_from_registries(&app_context, Arc::clone(&first)).await;
+    assert!(app_context.tokenizer_registry.remove_by_id(&id1).is_some());
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w2:30000")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let worker_id = app_context
+        .worker_registry
+        .register(Arc::clone(&replacement))
+        .expect("register replacement import");
+    app_context.tokenizer_load_failures.load_started_job(
+        "m",
+        "j-rep",
+        ("/tok/rep".to_owned(), None),
+    );
+    assert!(app_context
+        .tokenizer_load_failures
+        .finish_failed_load(
+            &app_context.tokenizer_registry,
+            &app_context.worker_registry,
+            "m",
+            Some("j-rep"),
+            "replacement load failed",
+            |_| false,
+        )
+        .is_none());
+
+    let rec = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&replacement),
+        candidate: ("/tok/rep".to_owned(), None),
+    };
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let ctx_thread = Arc::clone(&app_context);
+    let rec_thread = rec.clone();
+    let mut ready_thread = None;
+    let mut needs_restore_called = false;
+    let taken = PendingRestoreGuard::take_for_release(
+        Arc::clone(&app_context),
+        "m",
+        || {
+            assert!(
+                app_context.tokenizer_load_failures.is_entry_locked("m"),
+                "conditional take must hold the model-state lock"
+            );
+            ready_thread = Some(thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let submit = ctx_thread
+                    .tokenizer_load_failures
+                    .should_submit_ready_recovery("m", rec_thread);
+                done_tx.send(submit).unwrap();
+            }));
+            started_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(30));
+            assert!(
+                done_rx.try_recv().is_err(),
+                "Ready recovery must wait for the model-state lock during conditional take"
+            );
+            app_context.tokenizer_registry.remove_if_id("m", &id1)
+        },
+        || {
+            needs_restore_called = true;
+            false
+        },
+    );
+    assert!(taken.is_none());
+    assert!(
+        !needs_restore_called,
+        "needs_restore must not run when conditional take returns None"
+    );
+    assert!(
+        done_rx.recv().unwrap(),
+        "stale-ID release must not reserve a restore or queue/discard the Ready retry"
+    );
+    ready_thread.unwrap().join().unwrap();
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        0
+    );
+    assert!(!ReleaseTokenizerStep::release(&app_context, "m", &id1));
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        0
+    );
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "replacement load failed".to_owned()
+        ))
+    );
+    assert!(app_context
+        .tokenizer_load_failures
+        .should_submit_ready_recovery("m", rec));
+
+    worker_tokenizer(&app_context, "m", "/tok/m").await;
+    let id2 = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
+    let (started2_tx, started2_rx) = mpsc::channel();
+    let (done2_tx, done2_rx) = mpsc::channel();
+    let ctx_thread2 = Arc::clone(&app_context);
+    let mut record_thread = None;
+    let (entry, guard) = PendingRestoreGuard::take_for_release(
+        Arc::clone(&app_context),
+        "m",
+        || {
+            assert!(app_context.tokenizer_load_failures.is_entry_locked("m"));
+            app_context.tokenizer_registry.remove_if_id("m", &id2)
+        },
+        || {
+            assert!(app_context.tokenizer_load_failures.is_entry_locked("m"));
+            record_thread = Some(thread::spawn(move || {
+                started2_tx.send(()).unwrap();
+                let recorded = ctx_thread2
+                    .tokenizer_load_failures
+                    .record("m", TokenizerLoadFailure::NoSource);
+                done2_tx.send(recorded).unwrap();
+            }));
+            started2_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(30));
+            assert!(done2_rx.try_recv().is_err());
+            app_context.worker_registry.contains_canonical_model("m")
+        },
+    )
+    .expect("matching published entry must be taken");
+    let guard = guard.expect("served model must reserve a pending restore under the lock");
+    assert!(
+        !done2_rx.recv().unwrap(),
+        "concurrent NoSource must observe the reserved restore atomically"
+    );
+    record_thread.unwrap().join().unwrap();
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        1
+    );
+    ReleaseTokenizerStep::put_back_with_guard(Arc::clone(&app_context), entry, guard).await;
+    assert_eq!(
+        app_context.tokenizer_registry.get_by_name("m").unwrap().id,
+        id2
+    );
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        0
+    );
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+
+    remove_from_registries(&app_context, replacement).await;
+    let (released_entry, no_guard) = PendingRestoreGuard::take_for_release(
+        Arc::clone(&app_context),
+        "m",
+        || app_context.tokenizer_registry.remove_if_id("m", &id2),
+        || app_context.worker_registry.contains_canonical_model("m"),
+    )
+    .expect("unserved published entry must be taken");
+    assert_eq!(released_entry.id, id2);
+    assert!(
+        no_guard.is_none(),
+        "unserved release must not reserve a restore guard"
+    );
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        0
+    );
 }

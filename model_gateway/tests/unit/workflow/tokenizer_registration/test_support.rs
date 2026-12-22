@@ -61,4 +61,15 @@ impl TokenizerLoadFailures {
             .get(model)
             .map_or(0, |s| s.active_candidates.len())
     }
+
+    pub(crate) fn terminal_failure(&self, model: &str) -> Option<TokenizerLoadFailure> {
+        self.by_model.get(model).and_then(|s| s.failure.clone())
+    }
+
+    pub(crate) fn is_entry_locked(&self, model: &str) -> bool {
+        matches!(
+            self.by_model.try_get(model),
+            dashmap::try_result::TryResult::Locked
+        )
+    }
 }

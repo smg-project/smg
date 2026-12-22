@@ -108,16 +108,23 @@ impl ReleaseTokenizerStep {
     /// and run [`Self::put_back_with_guard`] separately. A load can hold the per-name lock past
     /// the step's deadline, so waiting here risks losing the removed entry.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
-        let restore = PendingRestoreGuard::begin(Arc::clone(app_context), model_id);
-        let Some(entry) = app_context
-            .tokenizer_registry
-            .remove_if_id(model_id, entry_id)
-        else {
-            restore.cancel();
+        let Some((entry, restore)) = PendingRestoreGuard::take_for_release(
+            Arc::clone(app_context),
+            model_id,
+            || {
+                app_context
+                    .tokenizer_registry
+                    .remove_if_id(model_id, entry_id)
+            },
+            || {
+                app_context
+                    .worker_registry
+                    .contains_canonical_model(model_id)
+            },
+        ) else {
             return false;
         };
-        let workers = &app_context.worker_registry;
-        if workers.contains_canonical_model(model_id) {
+        if let Some(restore) = restore {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "a put-back of a tokenizer a racing registration still needs; nothing waits for it at shutdown, and one cut short is redone by the next start's registration"
@@ -131,7 +138,6 @@ impl ReleaseTokenizerStep {
         }
         app_context.multimodal_config_registry.remove(&entry.id);
         app_context.worker_loaded_tokenizers.remove(&entry.id);
-        restore.cancel();
         info!(
             model = %model_id,
             tokenizer_id = %entry.id,
@@ -141,14 +147,14 @@ impl ReleaseTokenizerStep {
         true
     }
 
-    /// Try to restore the original ID. A fresh load may have claimed the name after removal,
-    /// in which case its entry wins and the old ID's config and ownership record can go.
     #[cfg(test)]
     async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
         let restore = PendingRestoreGuard::begin(Arc::clone(&app_context), &entry.name);
         Self::put_back_with_guard(app_context, entry, restore).await;
     }
 
+    /// Try to restore the original ID. A fresh load may have claimed the name after removal,
+    /// in which case its entry wins and the old ID's config and ownership record can go.
     async fn put_back_with_guard(
         app_context: Arc<AppContext>,
         entry: TokenizerEntry,

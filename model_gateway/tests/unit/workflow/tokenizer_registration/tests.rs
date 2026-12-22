@@ -2490,7 +2490,8 @@ fn deferred_recovery_reports_latest_failure_when_later_load_fails_before_dequeue
     );
     let deferred_c = rx.try_recv().expect("deferred recovery queued");
     workers.remove(&worker_id);
-    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert!(failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert_eq!(failures.in_flight_count("m"), 0);
     let (id_next, _) = register_ready_grpc_worker(&workers, "grpc://defer-next:30000", "m");
     failures.load_started_job("m", "j-after-cleanup", ("/src/next".to_owned(), None));
     assert!(failures
@@ -2666,4 +2667,148 @@ async fn overlapping_load_failure_between_no_source_and_delayed_success_stays_lo
     let (_id_after, _) = register_ready_grpc_worker(&workers, "grpc://ov-after:30000", "m");
     failures.finish_successful_load(&registry, &workers, "m", Some("j-9"));
     assert_eq!(failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserves_replacement_no_source(
+) {
+    let (warn_errors, _sub) = warn_error_fields();
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let mut rx = failures.attach_deferred_recoveries();
+
+    let (w1, worker1) = register_ready_grpc_worker(&workers, "grpc://defer-old:30000", "m");
+    let rec1 = PendingReadyRecovery {
+        worker_id: w1.clone(),
+        worker: Arc::downgrade(&worker1),
+        candidate: ("/src/old".to_owned(), None),
+    };
+
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec1));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale A error".to_owned()),
+    );
+    let deferred_a = rx.try_recv().expect("deferred recovery for A");
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert!(failures.failed_models().iter().any(|name| name == "m"));
+
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    assert_eq!(failures.in_flight_count("m"), 2);
+    registry
+        .load("j-b", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("concurrent load B publishes");
+
+    workers.remove(&w1);
+    assert!(registry.remove_by_id("j-b").is_some());
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert_eq!(
+        failures.in_flight_count("m"),
+        1,
+        "last-worker cleanup must release deferred A's reserved count while preserving actual load B"
+    );
+    assert_eq!(failures.active_candidate_count("m"), 1);
+
+    let (w2, worker2) = register_ready_grpc_worker(&workers, "grpc://defer-rep:30000", "m");
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_a, |_| false)
+        .is_none());
+    assert_eq!(
+        failures.in_flight_count("m"),
+        1,
+        "dequeuing invalidated deferred A must not touch actual load B's count"
+    );
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-b"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::NoSource),
+        "replacement NoSource must survive invalidated deferred A and B's unpublished success"
+    );
+    assert!(
+        warn_errors.lock().is_empty(),
+        "obsolete deferred A error must not be logged"
+    );
+
+    let rec2 = PendingReadyRecovery {
+        worker_id: w2.clone(),
+        worker: Arc::downgrade(&worker2),
+        candidate: ("/src/rep".to_owned(), None),
+    };
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec2));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale restore-overlap error".to_owned()),
+    );
+    let deferred_r = rx.try_recv().expect("deferred recovery before restore");
+    failures.restore_started("m");
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.pending_restore_count("m"), 1);
+
+    workers.remove(&w2);
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.pending_restore_count("m"),
+        1,
+        "cleanup must preserve active restore count while releasing deferred handoff count"
+    );
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_r, |_| false)
+        .is_none());
+    failures.finish_completion(
+        &registry,
+        &workers,
+        "m",
+        None,
+        CompletionKind::RestoreSuccess,
+    );
+    assert_eq!(failures.pending_restore_count("m"), 0);
+    assert_eq!(failures.get("m"), None);
+
+    let (w3, worker3) = register_ready_grpc_worker(&workers, "grpc://defer-solo:30000", "m");
+    let rec3 = PendingReadyRecovery {
+        worker_id: w3.clone(),
+        worker: Arc::downgrade(&worker3),
+        candidate: ("/src/solo".to_owned(), None),
+    };
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec3));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale solo error".to_owned()),
+    );
+    let deferred_s = rx.try_recv().expect("solo deferred recovery");
+    workers.remove(&w3);
+    assert!(
+        failures.clear_if_idle("m", || !workers.contains_canonical_model("m")),
+        "cleanup with only a deferred handoff active must remove the idle entry"
+    );
+    assert_eq!(failures.in_flight_count("m"), 0);
+
+    let (_w4, _) = register_ready_grpc_worker(&workers, "grpc://defer-final:30000", "m");
+    assert!(failures.record("m", TokenizerLoadFailure::NoSource));
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_s, |_| false)
+        .is_none());
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
+    assert!(warn_errors.lock().is_empty());
 }

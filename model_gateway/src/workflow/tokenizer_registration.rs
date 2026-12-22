@@ -245,6 +245,7 @@ pub(crate) struct PendingRestoreGuard {
 }
 
 impl PendingRestoreGuard {
+    #[cfg(test)]
     pub(crate) fn begin(app_context: Arc<AppContext>, model: &str) -> Self {
         app_context.tokenizer_load_failures.restore_started(model);
         Self {
@@ -252,6 +253,26 @@ impl PendingRestoreGuard {
             model: model.to_owned(),
             active: true,
         }
+    }
+
+    /// Run `take` under the model's failure-state lock and reserve a restore only when an entry
+    /// is taken and `needs_restore` still holds.
+    pub(crate) fn take_for_release<T>(
+        app_context: Arc<AppContext>,
+        model: &str,
+        take: impl FnOnce() -> Option<T>,
+        needs_restore: impl FnOnce() -> bool,
+    ) -> Option<(T, Option<Self>)> {
+        let (taken, reserved) =
+            app_context
+                .tokenizer_load_failures
+                .take_for_restore(model, take, needs_restore)?;
+        let guard = reserved.then(|| Self {
+            app_context,
+            model: model.to_owned(),
+            active: true,
+        });
+        Some((taken, guard))
     }
 
     pub(crate) fn finish_success(mut self) {
@@ -275,17 +296,6 @@ impl PendingRestoreGuard {
                 &self.model,
                 error,
             );
-    }
-
-    pub(crate) fn cancel(mut self) {
-        self.active = false;
-        self.app_context.tokenizer_load_failures.finish_completion(
-            &self.app_context.tokenizer_registry,
-            &self.app_context.worker_registry,
-            &self.model,
-            None,
-            CompletionKind::RestoreCancel,
-        );
     }
 }
 
@@ -337,9 +347,25 @@ impl TokenizerLoadFailures {
         false
     }
 
+    #[cfg(test)]
     fn restore_started(&self, model: &str) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.pending_restores += 1;
+    }
+
+    fn take_for_restore<T>(
+        &self,
+        model: &str,
+        take: impl FnOnce() -> Option<T>,
+        needs_restore: impl FnOnce() -> bool,
+    ) -> Option<(T, bool)> {
+        let entry = self.by_model.entry(model.to_owned());
+        let taken = take()?;
+        let reserve = needs_restore();
+        if reserve {
+            entry.or_default().pending_restores += 1;
+        }
+        Some((taken, reserve))
     }
 
     /// Count an untracked load and clear any prior failure; pair with
@@ -441,8 +467,9 @@ impl TokenizerLoadFailures {
         had
     }
 
-    /// Remove idle state for `model`, or clear stale in-flight failure markers while preserving
-    /// active counts, only when `should_clear` still holds under the entry lock.
+    /// Remove idle state for `model`, or clear stale in-flight failure markers and deferred
+    /// recoveries while preserving active load and restore counts, only when `should_clear` still
+    /// holds under the entry lock.
     pub(crate) fn clear_if_idle(&self, model: &str, should_clear: impl FnOnce() -> bool) -> bool {
         let Entry::Occupied(mut entry) = self.by_model.entry(model.to_owned()) else {
             return false;
@@ -450,11 +477,15 @@ impl TokenizerLoadFailures {
         if !should_clear() {
             return false;
         }
-        if !entry.get().has_active() {
+        let state = entry.get_mut();
+        if state.deferred_error.take().is_some() {
+            state.handoff_job_id = None;
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        if !state.has_active() {
             entry.remove();
             return true;
         }
-        let state = entry.get_mut();
         state.removed_during_flight = false;
         state.pending_failure = None;
         state.failure = None;
@@ -602,6 +633,13 @@ impl TokenizerLoadFailures {
                 }
             }
         } else if matches!(kind, CompletionKind::RestoreCancel) {
+            if let Some(TokenizerLoadFailure::Failed(err)) = s.failure.clone() {
+                if workers.contains_canonical_model(model)
+                    && self.try_defer_failed_load(&mut s, model, &err)
+                {
+                    return;
+                }
+            }
             s.clear_flight();
             if !workers.contains_canonical_model(model) {
                 s.failure = None;
@@ -880,6 +918,7 @@ impl TokenizerLoadFailures {
                 (!state.has_active() && state.failure.is_some())
                     || state.removed_during_flight
                     || state.pending_failure.is_some()
+                    || state.deferred_error.is_some()
             })
             .map(|entry| entry.key().clone())
             .collect()
