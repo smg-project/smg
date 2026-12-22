@@ -361,12 +361,14 @@ impl Shared {
 
     #[inline]
     fn sync_current(&self, state: &State) {
-        let current = if state.open.is_some() || state.seated.is_some() {
-            state.session
-        } else {
-            0
-        };
+        let active = state.open.is_some() || state.seated.is_some();
+        let current = if active { state.session } else { 0 };
         self.current_session.store(current, Ordering::Release);
+    }
+
+    pub(super) fn raise_floor(&self, floor: u64) {
+        let mut state = self.state.lock();
+        state.floor = state.floor.max(floor);
     }
 
     #[inline]
@@ -405,12 +407,12 @@ impl Shared {
         self.sync_current(&state);
         let (session, floor) = (state.session, state.floor);
         drop(state);
-        drop_open(before.0);
-        drop_open(before.1);
         let seat = SessionPlace {
             shared: self,
             session,
         };
+        drop_open(before.0);
+        drop_open(before.1);
         (seat, floor)
     }
 
@@ -1261,11 +1263,8 @@ impl Shared {
     pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
         let mut turned = state.files(id, waiter);
-        if state
-            .open
-            .as_ref()
-            .is_some_and(|open| open.total_credit() > 0)
-        {
+        let has_credit = state.open.as_ref().is_some_and(|o| o.total_credit() > 0);
+        if has_credit {
             state.roomless.remove(&id);
             turned = turned || waiter.mark_turned();
         } else {

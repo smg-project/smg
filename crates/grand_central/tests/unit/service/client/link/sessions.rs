@@ -732,6 +732,45 @@ fn grpc_open_stream<T: prost::Message>(msg: T) -> Response<Body> {
         .expect("grpc stream response")
 }
 
+#[derive(Clone)]
+struct CaptureSession {
+    welcome: ControllerFrame,
+    frames: mpsc::UnboundedSender<GatewayFrame>,
+}
+
+impl StreamingService<GatewayFrame> for CaptureSession {
+    type Response = ControllerFrame;
+    type ResponseStream = Pin<Box<dyn Stream<Item = Result<ControllerFrame, Status>> + Send>>;
+    type Future = Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, request: Request<Streaming<GatewayFrame>>) -> Self::Future {
+        let frames = self.frames.clone();
+        let drain = request.into_inner().filter_map(move |item| {
+            if let Ok(frame) = item {
+                let _ = frames.send(frame);
+            }
+            None
+        });
+        let out = iter([Ok(self.welcome.clone())]).chain(drain);
+        ready(Ok(tonic::Response::new(Box::pin(out))))
+    }
+}
+
+enum DialBehavior {
+    Normal,
+    Barrier {
+        extra_seen: Arc<Notify>,
+    },
+    PrimaryFailsExtraStalls,
+    PrimaryStallsExtraRedirect(&'static str),
+    SlowPrimaryExtraStalls {
+        primary_seen: Arc<Notify>,
+        release_primary: Arc<Notify>,
+        extra_seen: Arc<Notify>,
+        frames: mpsc::UnboundedSender<GatewayFrame>,
+    },
+}
+
 struct MockServer {
     address: SocketAddr,
     conns: Arc<AtomicUsize>,
@@ -746,6 +785,23 @@ async fn start_stream_limited_server(
     max_decide_streams: u32,
     leader_for: fn(usize) -> LeaderInfo,
 ) -> MockServer {
+    start_dial_server(
+        max_streams,
+        welcome_controller_id,
+        max_decide_streams,
+        leader_for,
+        DialBehavior::Normal,
+    )
+    .await
+}
+
+async fn start_dial_server(
+    max_streams: u32,
+    welcome_controller_id: &'static str,
+    max_decide_streams: u32,
+    leader_for: fn(usize) -> LeaderInfo,
+    behavior: DialBehavior,
+) -> MockServer {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind listener");
@@ -754,6 +810,7 @@ async fn start_stream_limited_server(
     let decides = Arc::new(AtomicUsize::new(0));
     let watches = Arc::new(AtomicUsize::new(0));
     let leader_calls = Arc::new(AtomicUsize::new(0));
+    let behavior = Arc::new(behavior);
     let (accepted, incoming) = mpsc::unbounded_channel();
     let mut serving = JoinSet::new();
     let conns_accept = Arc::clone(&conns);
@@ -774,17 +831,40 @@ async fn start_stream_limited_server(
         let decides = Arc::clone(&decides_route);
         let watches = Arc::clone(&watches_route);
         let leader_calls = Arc::clone(&leader_calls);
+        let behavior = Arc::clone(&behavior);
         async move {
             let path = request.uri().path();
             if path.ends_with("/Leader") {
                 let turn = leader_calls.fetch_add(1, Ordering::SeqCst);
+                let mut info = leader_for(turn);
+                if turn > 0 {
+                    match behavior.as_ref() {
+                        DialBehavior::Barrier { extra_seen } => extra_seen.notify_one(),
+                        DialBehavior::PrimaryFailsExtraStalls => std::future::pending::<()>().await,
+                        DialBehavior::PrimaryStallsExtraRedirect(addr) => {
+                            info = LeaderInfo {
+                                controller_id: "ctrl-2".to_owned(),
+                                is_leader: false,
+                                address: (*addr).to_owned(),
+                                term: WELCOME_TERM + 1,
+                                protocol_max: 3,
+                                ..LeaderInfo::default()
+                            };
+                        }
+                        DialBehavior::SlowPrimaryExtraStalls { extra_seen, .. } => {
+                            extra_seen.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        DialBehavior::Normal => {}
+                    }
+                }
                 return Grpc::new(tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default())
-                    .unary(FixedLeader(leader_for(turn)), request)
+                    .unary(FixedLeader(info), request)
                     .await
                     .map(Body::new);
             }
             if path.ends_with("/Session") {
-                let mut told = welcome(16, Duration::ZERO);
+                let mut told = welcome(16, GRACE);
                 told.controller_id = welcome_controller_id.to_owned();
                 told.max_decide_streams = max_decide_streams;
                 let frame = ControllerFrame {
@@ -793,6 +873,20 @@ async fn start_stream_limited_server(
                     frame: Some(controller_frame::Frame::Welcome(told)),
                     ..ControllerFrame::default()
                 };
+                if let DialBehavior::SlowPrimaryExtraStalls { frames, .. } = behavior.as_ref() {
+                    return Grpc::new(
+                        tonic_prost::ProstCodec::<ControllerFrame, GatewayFrame>::default(),
+                    )
+                    .streaming(
+                        CaptureSession {
+                            welcome: frame,
+                            frames: frames.clone(),
+                        },
+                        request,
+                    )
+                    .await
+                    .map(Body::new);
+                }
                 return grpc_open_stream(frame);
             }
             if path.ends_with("/Decide") {
@@ -803,6 +897,26 @@ async fn start_stream_limited_server(
                 assert_eq!(principal, Some(GATEWAY));
                 let lane = u64::try_from(decides.fetch_add(1, Ordering::SeqCst) + 1)
                     .expect("lane fits u64");
+                if lane == 1 {
+                    match behavior.as_ref() {
+                        DialBehavior::Barrier { extra_seen } => extra_seen.notified().await,
+                        DialBehavior::PrimaryFailsExtraStalls => {
+                            return Status::unavailable("primary down").into_http::<Body>();
+                        }
+                        DialBehavior::PrimaryStallsExtraRedirect(_) => {
+                            std::future::pending::<()>().await;
+                        }
+                        DialBehavior::SlowPrimaryExtraStalls {
+                            primary_seen,
+                            release_primary,
+                            ..
+                        } => {
+                            primary_seen.notify_one();
+                            release_primary.notified().await;
+                        }
+                        DialBehavior::Normal => {}
+                    }
+                }
                 return Grpc::new(
                     tonic_prost::ProstCodec::<DecideAnswer, DecideRequest>::default(),
                 )
@@ -844,7 +958,7 @@ async fn five_stream_http2_limit_does_not_starve_watch_workers_or_readiness() {
     let server = start_stream_limited_server(5, "ctrl-1", 256, |_| LeaderInfo {
         controller_id: "ctrl-1".to_owned(),
         is_leader: true,
-        term: LEADER_TERM,
+        term: WELCOME_TERM,
         protocol_max: 3,
         ..LeaderInfo::default()
     })
@@ -900,7 +1014,7 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     let single = start_stream_limited_server(5, "ctrl-1", 1, |_| LeaderInfo {
         controller_id: "ctrl-1".to_owned(),
         is_leader: true,
-        term: LEADER_TERM,
+        term: WELCOME_TERM,
         protocol_max: 3,
         ..LeaderInfo::default()
     })
@@ -919,7 +1033,7 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     let stepped_down = start_stream_limited_server(5, "ctrl-1", 256, |turn| LeaderInfo {
         controller_id: "ctrl-1".to_owned(),
         is_leader: turn == 0,
-        term: LEADER_TERM,
+        term: WELCOME_TERM,
         protocol_max: 3,
         ..LeaderInfo::default()
     })
@@ -937,7 +1051,7 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     let split = start_stream_limited_server(5, "ctrl-1", 256, |turn| LeaderInfo {
         controller_id: if turn == 0 { "ctrl-1" } else { "ctrl-2" }.to_owned(),
         is_leader: true,
-        term: LEADER_TERM,
+        term: WELCOME_TERM,
         protocol_max: 3,
         ..LeaderInfo::default()
     })
@@ -952,8 +1066,31 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     );
     assert_eq!(split.decides.load(Ordering::SeqCst), 1);
 
+    let stale_extra = start_stream_limited_server(5, "ctrl-1", 256, |turn| LeaderInfo {
+        controller_id: "ctrl-1".to_owned(),
+        is_leader: true,
+        term: if turn == 0 {
+            LEADER_TERM
+        } else {
+            WELCOME_TERM - 1
+        },
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    })
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", stale_extra.address)).expect("URI");
+    let link = Link::connect(endpoint, GATEWAY)
+        .await
+        .expect("fallback on lower-term extra peer");
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        1
+    );
+    assert_eq!(link.term_floor(), WELCOME_TERM);
+    assert_eq!(stale_extra.decides.load(Ordering::SeqCst), 1);
+
     let anonymous = start_stream_limited_server(5, "", 256, |_| LeaderInfo {
-        term: LEADER_TERM,
+        term: WELCOME_TERM,
         protocol_max: 3,
         ..LeaderInfo::default()
     })
@@ -968,6 +1105,205 @@ async fn extra_decide_connection_guards_single_lane_and_leader_mismatch() {
     );
     assert_eq!(anonymous.conns.load(Ordering::SeqCst), 2);
     assert_eq!(anonymous.decides.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn extra_decide_higher_term_persists_floor_and_aborts_stale_dial() {
+    let redirect = start_stream_limited_server(5, "ctrl-1", 256, |turn| {
+        if turn == 0 {
+            LeaderInfo {
+                controller_id: "ctrl-1".to_owned(),
+                is_leader: true,
+                term: LEADER_TERM,
+                protocol_max: 3,
+                ..LeaderInfo::default()
+            }
+        } else {
+            LeaderInfo {
+                controller_id: "ctrl-2".to_owned(),
+                is_leader: false,
+                address: "127.0.0.1:9999".to_owned(),
+                term: WELCOME_TERM + 1,
+                protocol_max: 3,
+                ..LeaderInfo::default()
+            }
+        }
+    })
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", redirect.address)).expect("URI");
+    let link = Link::idle();
+    let err = within(link.redial(endpoint, GATEWAY))
+        .await
+        .expect_err("term-5 redirect fails stale term-4 dial");
+    assert!(
+        matches!(err, Error::NotLeader(ref addr) if addr == "127.0.0.1:9999"),
+        "{err:?}"
+    );
+    assert_eq!(link.term_floor(), WELCOME_TERM + 1);
+    assert!(!link.stands());
+    assert!(poll(pin!(link.closed())).is_ready());
+    assert!(redirect.decides.load(Ordering::SeqCst) <= 1);
+
+    let reelected = start_stream_limited_server(5, "ctrl-1", 256, |turn| LeaderInfo {
+        controller_id: "ctrl-1".to_owned(),
+        is_leader: true,
+        address: "127.0.0.1:9998".to_owned(),
+        term: if turn == 0 {
+            LEADER_TERM
+        } else {
+            WELCOME_TERM + 1
+        },
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    })
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", reelected.address)).expect("URI");
+    let link = Link::idle();
+    let err = within(link.redial(endpoint, GATEWAY))
+        .await
+        .expect_err("same-controller newer term fails stale dial");
+    assert!(
+        matches!(err, Error::NotLeader(ref addr) if addr == "127.0.0.1:9998"),
+        "{err:?}"
+    );
+    assert_eq!(link.term_floor(), WELCOME_TERM + 1);
+    assert!(!link.stands());
+    assert!(poll(pin!(link.closed())).is_ready());
+}
+
+#[tokio::test]
+async fn concurrent_primary_and_extra_decide_dial_opens_and_cancels_together() {
+    let leader = |_: usize| LeaderInfo {
+        controller_id: "ctrl-1".to_owned(),
+        is_leader: true,
+        term: WELCOME_TERM,
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    };
+
+    let barrier = start_dial_server(
+        5,
+        "ctrl-1",
+        256,
+        leader,
+        DialBehavior::Barrier {
+            extra_seen: Arc::new(Notify::new()),
+        },
+    )
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", barrier.address)).expect("URI");
+    let link = Link::idle();
+    within(link.redial(endpoint, GATEWAY))
+        .await
+        .expect("primary and extra open concurrently");
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        4
+    );
+    assert_eq!(barrier.conns.load(Ordering::SeqCst), 2);
+    assert_eq!(barrier.decides.load(Ordering::SeqCst), 4);
+
+    let primary_fail = start_dial_server(
+        5,
+        "ctrl-1",
+        256,
+        leader,
+        DialBehavior::PrimaryFailsExtraStalls,
+    )
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", primary_fail.address)).expect("URI");
+    let link = Link::idle();
+    let err = within(link.redial(endpoint, GATEWAY))
+        .await
+        .expect_err("primary failure cancels stalled extra");
+    assert!(matches!(err, Error::Status(_)), "{err:?}");
+    assert!(!link.stands());
+    assert!(poll(pin!(link.closed())).is_ready());
+
+    let extra_redirect = start_dial_server(
+        5,
+        "ctrl-1",
+        256,
+        leader,
+        DialBehavior::PrimaryStallsExtraRedirect("127.0.0.1:9997"),
+    )
+    .await;
+    let endpoint =
+        Endpoint::from_shared(format!("http://{}", extra_redirect.address)).expect("URI");
+    let link = Link::idle();
+    let err = within(link.redial(endpoint, GATEWAY))
+        .await
+        .expect_err("extra term-5 redirect cancels stalled primary");
+    assert!(
+        matches!(err, Error::NotLeader(ref addr) if addr == "127.0.0.1:9997"),
+        "{err:?}"
+    );
+    assert_eq!(link.term_floor(), WELCOME_TERM + 1);
+    assert!(!link.stands());
+    assert!(poll(pin!(link.closed())).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_primary_and_extra_decide_dial_keeps_completion_within_grace() {
+    let mut peer = Peer::patient(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    peer.end_session().await;
+    link.queue_frame(completed(1));
+    advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+
+    let primary_seen = Arc::new(Notify::new());
+    let release_primary = Arc::new(Notify::new());
+    let extra_seen = Arc::new(Notify::new());
+    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+    let server = start_dial_server(
+        5,
+        "ctrl-1",
+        256,
+        |_| LeaderInfo {
+            controller_id: "ctrl-1".to_owned(),
+            is_leader: true,
+            term: WELCOME_TERM,
+            protocol_max: 3,
+            ..LeaderInfo::default()
+        },
+        DialBehavior::SlowPrimaryExtraStalls {
+            primary_seen: Arc::clone(&primary_seen),
+            release_primary: Arc::clone(&release_primary),
+            extra_seen: Arc::clone(&extra_seen),
+            frames: frames_tx,
+        },
+    )
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", server.address)).expect("URI");
+    let dial_link = link.clone();
+    let mut dial = JoinSet::new();
+    dial.spawn(async move { dial_link.redial(endpoint, GATEWAY).await });
+
+    within(primary_seen.notified()).await;
+    within(extra_seen.notified()).await;
+
+    tokio::time::pause();
+    advance(Duration::from_secs(4)).await;
+    tokio::time::resume();
+    release_primary.notify_one();
+
+    within(dial.join_next())
+        .await
+        .expect("dial task joined")
+        .expect("dial task did not panic")
+        .expect("redial degrades cleanly to one lane under one deadline");
+    assert!(link.stands());
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        1
+    );
+
+    let first = within(frames_rx.recv()).await.expect("hello frame");
+    assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
+    let report = within(frames_rx.recv()).await.expect("completion frame");
+    assert_eq!(report.frame, Some(completed(1)));
 }
 
 struct PanicWaker {
@@ -1026,6 +1362,9 @@ async fn assert_close_contains_waker_panics(
     assert!(ask_waker.ran.load(Ordering::SeqCst));
     assert!(closed_waker.ran.load(Ordering::SeqCst));
     assert!(!link.stands());
+    assert!(poll(pin!(link.closed())).is_ready());
+    assert!(link.shared.state().seated.is_none());
+    assert!(!link.shared.is_current_session(session + 1));
 
     peer.close_streams();
     Peer::readers_end(peer.readers).await;

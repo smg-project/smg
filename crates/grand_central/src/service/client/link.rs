@@ -102,13 +102,11 @@ fn decide_streams(welcome: &Welcome) -> usize {
 }
 
 fn lane_of(print: u64, count: usize) -> usize {
-    let Ok(lanes) = u64::try_from(count) else {
-        return 0;
-    };
-    if lanes == 0 {
-        return 0;
-    }
-    usize::try_from(print % lanes).unwrap_or(0)
+    u64::try_from(count)
+        .ok()
+        .and_then(|lanes| print.checked_rem(lanes))
+        .and_then(|idx| usize::try_from(idx).ok())
+        .unwrap_or(0)
 }
 
 async fn open_decides<T, Fut>(
@@ -159,21 +157,36 @@ type OpenedDecide = (
 async fn open_extra_decides(
     endpoint: &Endpoint,
     gateway_id: Option<&str>,
-    controller_id: &str,
-    count: usize,
+    welcome: &Welcome,
+    term: u64,
     shared: &Arc<Shared>,
     session: u64,
-) -> Result<(Stub, Vec<OpenedDecide>), Error> {
-    answered("the decide stream's open", ANSWER_WAIT, async {
+) -> Result<Option<(Stub, Vec<OpenedDecide>)>, Error> {
+    let count = decide_streams(welcome) - 1;
+    if count == 0 {
+        return Ok(None);
+    }
+    let opened = answered("the decide stream's open", ANSWER_WAIT, async {
         let principal = gateway_id.map(Principal::of).transpose()?;
         let channel = endpoint.connect().await.map_err(Error::Connect)?;
         let mut stub =
             GrandCentralClient::with_interceptor(channel, principal.unwrap_or(Principal(None)));
-        if !controller_id.is_empty() {
-            let leader = ask_leader(&mut stub, ANSWER_WAIT).await?;
-            if !leader.is_leader || leader.controller_id != controller_id {
-                return Err(Error::NotLeader(leader.address));
-            }
+        let leader = ask_leader(&mut stub, ANSWER_WAIT).await?;
+        if leader.term > term {
+            shared.raise_floor(leader.term);
+            return Ok(Err(Error::NotLeader(leader.address)));
+        }
+        if leader.term != term {
+            let floor = term;
+            return Err(Error::BelowFloor {
+                term: leader.term,
+                floor,
+            });
+        }
+        if !welcome.controller_id.is_empty()
+            && (!leader.is_leader || leader.controller_id != welcome.controller_id)
+        {
+            return Err(Error::NotLeader(leader.address));
         }
         let decides = open_decides(count, ANSWER_WAIT, || {
             let mut stub = stub.clone();
@@ -185,9 +198,17 @@ async fn open_extra_decides(
             }
         })
         .await?;
-        Ok((stub, decides))
+        Ok::<_, Error>(Ok((stub, decides)))
     })
-    .await?
+    .await;
+    match opened.and_then(|res| res) {
+        Ok(Ok(extra)) => Ok(Some(extra)),
+        Ok(Err(stale)) => Err(stale),
+        Err(why) => {
+            warn!(%why, "keeping one decide stream; extra decide connection failed");
+            Ok(None)
+        }
+    }
 }
 
 /// A host's session and decide streams, shared by its requests through clones.
@@ -286,32 +307,15 @@ impl Link {
         shared.welcomed(session, term, gateways, &welcome.hashing);
         let (request, queued) = mpsc::unbounded_channel();
         let requests = shared.decide_requests(session, queued);
-        let first = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
+        let (first, more) = tokio::try_join!(
+            Decide::opened(&mut stub, requests, ANSWER_WAIT),
+            open_extra_decides(&endpoint, told, &welcome, term, shared, session),
+        )?;
         let mut decides = vec![(request, first)];
-        let count = decide_streams(&welcome);
-        let extra = if count > 1 {
-            match open_extra_decides(
-                &endpoint,
-                told,
-                &welcome.controller_id,
-                count - 1,
-                shared,
-                session,
-            )
-            .await
-            {
-                Ok((extra, more)) => {
-                    decides.extend(more);
-                    Some(extra)
-                }
-                Err(why) => {
-                    warn!(%why, "keeping one decide stream; extra decide connection failed");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let extra = more.map(|(extra, lanes)| {
+            decides.extend(lanes);
+            extra
+        });
         match shared.start(session, welcome, term, controller, decides, extra) {
             Some(_) => Ok(()),
             None => Err(shared.unstarted(session)),

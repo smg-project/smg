@@ -416,7 +416,8 @@ impl Unanswered {
         self.ids.insert(id.clone(), seq);
         self.oldest_first.push_back((seq, id.clone()));
         if self.oldest_first.len() > 2 * UNANSWERED {
-            self.compact();
+            self.oldest_first
+                .retain(|(seq, id)| self.ids.get(id) == Some(seq));
         }
     }
 
@@ -425,11 +426,6 @@ impl Unanswered {
         if self.ids.is_empty() {
             self.oldest_first.clear();
         }
-    }
-
-    fn compact(&mut self) {
-        self.oldest_first
-            .retain(|(seq, id)| self.ids.get(id) == Some(seq));
     }
 
     pub(super) fn contains(&self, id: &Id) -> bool {
