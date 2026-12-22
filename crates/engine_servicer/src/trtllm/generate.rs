@@ -1,7 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc};
 
 use engine_zmq_adapter::{to_trtllm_response, TrtllmGenerateStream};
 use smg_grpc_client::{trtllm_proto as trt, vllm_proto as vllm};
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::State;

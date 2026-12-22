@@ -40,6 +40,7 @@ use crate::{
     metrics_labels,
     model_card::ModelCard,
     registry::event::{WorkerEvent, WorkerSignal},
+    runtime::WorkerRuntime,
     settings::RetryConfig,
     worker::{ProviderType, WorkerGroupKey, WorkerStatus},
     UNKNOWN_MODEL_ID,
@@ -304,6 +305,7 @@ type ModelGroupSummaries =
     DashMap<String, FxHashMap<(WorkerType, ConnectionMode), GroupSummaryEntry>, FxBuildHasher>;
 
 type WorkerIndexedModels = DashMap<usize, (Weak<dyn Worker>, FxHashSet<String>), FxBuildHasher>;
+type WorkerRegisteredModels = DashMap<usize, (Weak<dyn Worker>, Arc<[Arc<str>]>), FxBuildHasher>;
 
 fn same_worker_weak(weak: &Weak<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
     weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
@@ -383,6 +385,7 @@ pub struct WorkerRegistry<G> {
     model_group_summaries: ModelGroupSummaries,
 
     worker_indexed_models: WorkerIndexedModels,
+    worker_registered_models: WorkerRegisteredModels,
 
     indexed_models: AtomicUsize,
     fleet_models: AtomicUsize,
@@ -464,6 +467,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 capped_shards,
             ),
             worker_indexed_models: DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            ),
+            worker_registered_models: DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
             ),
@@ -768,6 +775,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.is_overloaded() == overloaded {
             return false;
         }
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let empty = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
@@ -1236,6 +1244,35 @@ impl<G: Generation> WorkerRegistry<G> {
         .unwrap_or_default()
     }
 
+    pub(crate) fn registered_models(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
+        let entry = self
+            .worker_registered_models
+            .get(&Arc::as_ptr(worker).addr())?;
+        let (stored, models) = entry.value();
+        same_worker_weak(stored, worker).then(|| Arc::clone(models))
+    }
+
+    fn record_registered_models<'a>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        model_ids: impl IntoIterator<Item = &'a str>,
+    ) {
+        let ptr = Arc::as_ptr(worker).addr();
+        let models: Arc<[Arc<str>]> = model_ids
+            .into_iter()
+            .filter(|id| !id.is_empty() && *id != UNKNOWN_MODEL_ID)
+            .map(Arc::from)
+            .collect();
+        self.worker_registered_models
+            .insert(ptr, (Arc::downgrade(worker), models));
+    }
+
+    fn forget_registered_models(&self, worker: &Arc<dyn Worker>) {
+        let ptr = Arc::as_ptr(worker).addr();
+        self.worker_registered_models
+            .remove_if(&ptr, |_, (stored, _)| same_worker_weak(stored, worker));
+    }
+
     fn indexed_model_ids(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[String]>> {
         self.with_indexed_models(worker, |models| {
             (!models.is_empty()).then(|| models.iter().cloned().collect())
@@ -1300,6 +1337,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut cb_open_count = 0;
         let mut cb_half_open_count = 0;
 
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         for entry in self.workers.iter() {
             let worker = entry.value();
             if worker.is_healthy() {
@@ -1587,6 +1625,7 @@ impl<G: Generation> WorkerRegistry<G> {
         import: Option<ImportRecord>,
         status_policy: ReplacementStatus,
     ) -> bool {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -1653,7 +1692,6 @@ impl<G: Generation> WorkerRegistry<G> {
         // Read before `new_worker` is current, so no refresh of its cards
         // falls between the fleet's read of them and the index's.
         let (new_model_ids, new_alias_claims) = registration_models(&new_worker);
-        let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let new_self_hosted = is_self_hosted(new_worker.as_ref());
 
         // Release the verdict while `old_worker` is still the current handle and before the swap,
@@ -1717,6 +1755,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         };
+        self.record_registered_models(&new_worker, new_model_ids.iter().map(String::as_str));
+        let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
@@ -1884,6 +1924,7 @@ impl<G: Generation> WorkerRegistry<G> {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -1936,6 +1977,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
 
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let _guard = lock.lock();
 
         let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
@@ -2259,6 +2301,7 @@ impl<G: Generation> WorkerRegistry<G> {
         condition: Option<RemovalCondition<'_>>,
         keep_reservation: bool,
     ) -> Option<Arc<dyn Worker>> {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -2499,6 +2542,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Acquire the per-worker mutation lock BEFORE making the worker visible in `workers`;
         // concurrent registrations for the same URL serialize here.
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -2526,6 +2570,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(update);
             drop(edge);
             drop(_guard);
+            drop(_defer);
             self.forget_lock_of_missing(&worker_id, lock);
             return self.register_inner(worker, origin, use_reservation);
         }
@@ -2542,15 +2587,21 @@ impl<G: Generation> WorkerRegistry<G> {
             self.overload_edges.fetch_add(1, Ordering::Relaxed);
             self.update_overload_counts(edge, &worker, true)
         });
-        // Record origin before the worker becomes visible: a visible worker with no origin would be
-        // treated as mesh-imported.
+        // Before the worker becomes visible: with no origin it would read as mesh-imported, and a
+        // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
+        self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         drop(edge);
         self.forget_emptied_overload_counts(empty);
+        if let Some(old) = &left {
+            if !Arc::ptr_eq(old, &worker) {
+                self.forget_registered_models(old);
+            }
+        }
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
@@ -3710,6 +3761,11 @@ mod overload_edge {
                 Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            if let Some(old) = &left {
+                if !entering.as_ref().is_some_and(|w| Arc::ptr_eq(old, w)) {
+                    self.forget_registered_models(old);
+                }
+            }
             (left, update)
         }
     }
