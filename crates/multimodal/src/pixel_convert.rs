@@ -2599,21 +2599,25 @@ pub(crate) mod avx2 {
     #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     macro_rules! write_f16_affine_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
-            let n = $src.len().min($dst.len() / 2);
-            let (src, dst) = (&$src[..n], &mut $dst[..n * 2]);
+            let (dst_words, _) = $dst.as_chunks_mut::<2>();
+            let n = $src.len().min(dst_words.len());
+            let (src, dst) = (&$src[..n], dst_words[..n].as_flattened_mut());
             let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            // Indexed, not zipped: without LTO, `Zip::new` stays an out-of-line call in this kernel.
             let (chunks32, rest32) = src.as_chunks::<32>();
             let (out64, out_rest64) = dst.as_chunks_mut::<64>();
-            for (chunk, out) in chunks32.iter().zip(out64.iter_mut()) {
-                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
-                *out = bytemuck::must_cast([
+            let n32 = chunks32.len().min(out64.len());
+            let (chunks32, out64) = (&chunks32[..n32], &mut out64[..n32]);
+            for i in 0..n32 {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(chunks32[i]);
+                out64[i] = bytemuck::must_cast([
                     f16_words!(c0, sl, ic, $mul_add),
                     f16_words!(c1, sl, ic, $mul_add),
                 ]);
             }
             let (chunks16, rest) = rest32.as_chunks::<16>();
             let (out32, out_rest) = out_rest64.as_chunks_mut::<32>();
-            for (chunk, out) in chunks16.iter().zip(out32.iter_mut()) {
+            if let (Some(chunk), Some(out)) = (chunks16.first(), out32.first_mut()) {
                 *out = f16_words!(*chunk, sl, ic, $mul_add);
             }
             if !rest.is_empty() {
@@ -3629,8 +3633,9 @@ pub(crate) mod avx2 {
 
     macro_rules! write_f32_broadcast_run_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $op:ident) => {{
-            let n = $src.len().min($dst.len() / 4);
-            let (src, dst) = (&$src[..n], &mut $dst[..n * 4]);
+            let (dst_words, _) = $dst.as_chunks_mut::<4>();
+            let n = $src.len().min(dst_words.len());
+            let (src, dst) = (&$src[..n], dst_words[..n].as_flattened_mut());
             let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
             let (one, [lo_m, hi_m]): (_, [__m256i; 2]) =
                 (_mm256_set1_epi32(1), bytemuck::must_cast(BCAST_RUN));
@@ -3644,13 +3649,16 @@ pub(crate) mod avx2 {
                     ])
                 }};
             }
+            // Indexed, not zipped: without LTO, `Zip::new` stays an out-of-line call in this kernel.
             let ((c32, r32), (o128, or128)) = (src.as_chunks::<32>(), dst.as_chunks_mut::<128>());
-            for (c, o) in c32.iter().zip(o128) {
-                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*c);
-                *o = bytemuck::must_cast([run16!(c0), run16!(c1)]);
+            let n32 = c32.len().min(o128.len());
+            let (c32, o128) = (&c32[..n32], &mut o128[..n32]);
+            for i in 0..n32 {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(c32[i]);
+                o128[i] = bytemuck::must_cast([run16!(c0), run16!(c1)]);
             }
             let ((c16, rest), (o64, orest)) = (r32.as_chunks::<16>(), or128.as_chunks_mut::<64>());
-            for (c, o) in c16.iter().zip(o64) {
+            if let (Some(c), Some(o)) = (c16.first(), o64.first_mut()) {
                 *o = run16!(*c);
             }
             if !rest.is_empty() {
