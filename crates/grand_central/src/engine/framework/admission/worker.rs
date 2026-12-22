@@ -70,16 +70,14 @@ impl Admitted {
 
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
         let through = self.valid_through.load(Acquire);
-        let forced = self.reads_aged_signals && self.owes.2.load(Acquire);
-        if !forced && through == u64::MAX {
+        if through == u64::MAX {
             return false;
         }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
-        if forced || due(through) {
+        if due(through) {
             let mut kept = self.kept.lock();
-            let forced = self.reads_aged_signals && self.owes.2.swap(false, SeqCst);
-            if forced || due(self.valid_through.load(Relaxed)) {
+            if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, None, clock, now);
             }
         }
@@ -704,8 +702,10 @@ impl Since {
         let ready = read_worker_routable_contained(worker);
         if ready && self.load_limits.reads_aged_signals && !self.load_limits.hears_no_report() {
             let pending = self.load.over.load(SeqCst) & (RETIRED | NOT_READY) == NOT_READY;
+            drop(ready_lock);
             if pending {
-                self.load_limits.owes.2.store(true, SeqCst);
+                let key = (self.worker.0, self.worker.1);
+                self.load_limits.owes.2.lock().insert(key);
             }
             return pending;
         }

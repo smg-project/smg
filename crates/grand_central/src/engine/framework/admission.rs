@@ -579,7 +579,7 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     held
 }
 
-type Owed = (AtomicBool, AtomicI32, AtomicBool);
+type Owed = (AtomicBool, AtomicI32, Mutex<FxHashSet<Key>>);
 
 #[derive(Debug)]
 pub(crate) struct LoadLimits {
@@ -3172,14 +3172,13 @@ impl Admitted {
                 *share_changed = false;
             }
             if is_sweep && self.reads_aged_signals {
-                self.owes.2.store(false, SeqCst);
+                self.owes.2.lock().clear();
             }
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
-                let changed =
-                    new || force_all || ((is_sweep || refresh) && held.readiness_changed());
+                let changed = new || force_all || (is_sweep && held.readiness_changed());
                 let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);
@@ -3315,10 +3314,8 @@ impl Admitted {
                 return false;
             };
             for &key in keys {
-                if let Some(held) = kept.workers.get_mut(&key) {
-                    if held.readiness_changed() {
-                        reopened |= held.restate(key, now_micros, false);
-                    }
+                if let Some(held) = kept.workers.get_mut(&key).filter(|h| h.readiness_changed()) {
+                    reopened |= held.restate(key, now_micros, false);
                 }
             }
         } else {
@@ -3329,6 +3326,34 @@ impl Admitted {
             }
         }
         self.latched(&mut kept.known);
+        drop(guard);
+        reopened | self.takes_owed()
+    }
+
+    #[cold]
+    #[must_use]
+    pub(crate) fn restated_readiness(&self, now_micros: u64) -> bool {
+        if !self.reads_aged_signals {
+            return false;
+        }
+        let keys = std::mem::take(&mut *self.owes.2.lock());
+        if keys.is_empty() {
+            return false;
+        }
+        let mut guard = self.kept.lock();
+        let kept = &mut *guard;
+        let mut reopened = false;
+        for key in keys {
+            if let Some(held) = kept.workers.get_mut(&key).filter(|h| h.readiness_changed()) {
+                let old = held.valid_through;
+                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, true);
+                update_expiry(&mut kept.expiries, key, old, until);
+                reopened |= woke;
+            }
+        }
+        self.latched(&mut kept.known);
+        let through = next_live_expiry(&kept.workers, &mut kept.expiries);
+        self.valid_through.store(through, Release);
         drop(guard);
         reopened | self.takes_owed()
     }

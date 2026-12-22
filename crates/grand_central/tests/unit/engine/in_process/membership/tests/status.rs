@@ -301,11 +301,19 @@ async fn readiness_recovery_does_not_grant_turn_against_expired_signal() {
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
 
+    let counted_ceiling = || {
+        let mut rows = Vec::new();
+        engine.admission_load_limits(|limit| rows.push((limit.workers, limit.ceiling)));
+        rows
+    };
+
     let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
     req.priority = -100;
     drop(engine.place(&req).expect("w1 has fresh signal room"));
+    assert_eq!(counted_ceiling(), vec![(2, 200.0)]);
 
     assert!(w1.set_stall(Some(StallReason::Unreachable)));
+    assert_eq!(counted_ceiling(), vec![(1, 100.0)]);
     let ticket = match engine.place(&req) {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("expected Held after stalling sole open worker, got {other:?}"),
@@ -316,6 +324,11 @@ async fn readiness_recovery_does_not_grant_turn_against_expired_signal() {
 
     tokio::time::advance(Duration::from_millis(600)).await;
     assert!(w1.set_stall(None));
+    assert_eq!(
+        counted_ceiling(),
+        vec![(1, 100.0)],
+        "aged-signal recovery must keep w1 excluded before upkeep reconciles expiry"
+    );
     settle().await;
     assert_eq!(
         wait.as_mut().poll(&mut cx),
@@ -344,7 +357,17 @@ async fn readiness_recovery_does_not_grant_turn_against_expired_signal() {
     assert_eq!(wait2.as_mut().poll(&mut cx), Poll::Pending);
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(w1.set_stall(None));
+    assert_eq!(
+        counted_ceiling(),
+        vec![(1, 100.0)],
+        "aged-signal recovery must stay excluded until upkeep reconciles signal age"
+    );
     settle().await;
+    assert_eq!(
+        counted_ceiling(),
+        vec![(2, 200.0)],
+        "upkeep readiness wake must restore w1 ceiling when signal is fresh"
+    );
     assert_eq!(
         wait2.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),

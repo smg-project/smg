@@ -2,7 +2,7 @@ use std::{
     future::Future,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc, Arc,
     },
     task::{Context, Poll, Waker},
@@ -12,10 +12,11 @@ use std::{
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
     identity::{basic::Worker, builder::BasicWorkerBuilder},
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
     model_card::ModelCard,
     runtime::StallReason,
-    test_support::{no_health_check, ready_worker},
-    worker::WorkerStatus,
+    test_support::{count_worker_reads, no_health_check, ready_worker},
+    worker::{NamedValue, WorkerLoadResponse, WorkerStatus},
 };
 use tokio::sync::Notify;
 
@@ -31,6 +32,7 @@ use crate::{
         records::{worker_id, DecisionClock, WorkerVerdict},
         view::Role,
     },
+    load::signals::SignalColumn,
     tracking::lease::{Lease, Side},
 };
 
@@ -576,4 +578,155 @@ fn formatting_live_admitted_with_expired_breaker_does_not_deadlock_or_republish(
     let mut wake = pin!(notify.notified());
     assert_eq!(wake.as_mut().poll(&mut cx), Poll::Pending);
     load_limits.waits(false);
+}
+
+#[test]
+fn request_path_refresh_does_not_scan_unrelated_workers_after_aged_signal_recovery() {
+    let col = SignalColumn::new("held", "tokens", 0, Some(500));
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(std::slice::from_ref(&col));
+    let aged_rule = LoadLimitRule {
+        reopen: 100,
+        signals: vec![(col, 1.0)].into_boxed_slice(),
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 100.0, None)
+    };
+    let plain_rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, None)
+    };
+    admitted.admit(
+        "aged",
+        (i32::MIN, -1),
+        vec![aged_rule],
+        enforced_hold(),
+        [0],
+    );
+    admitted.admit(
+        "plain",
+        (i32::MIN, -1),
+        vec![plain_rule],
+        enforced_hold(),
+        [1],
+    );
+    let notify = Arc::new(Notify::new());
+    admitted.share_readiness_wake(Arc::clone(&notify));
+    let aged_limits = admitted.load_limits(0, MODEL).expect("aged admission");
+    let plain_limits = admitted
+        .load_limits(1, "other-model")
+        .expect("unrelated admission");
+
+    let w0 = ready_worker("http://aged-0:8000", MODEL);
+    let w1 = ready_worker("http://aged-1:8000", MODEL);
+    let aged_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let aged_ids: Vec<WorkerId> = aged_workers.iter().map(|w| worker_id(&**w)).collect();
+
+    let unrelated_reads = Arc::new(AtomicUsize::new(0));
+    let unrelated = count_worker_reads(
+        ready_worker("http://unrelated-0:8000", "other-model"),
+        Arc::clone(&unrelated_reads),
+    );
+    let plain_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&unrelated)]);
+    let plain_ids = [worker_id(&*unrelated)];
+
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let report_of = |at: Instant, w0_held: f64, w1_held: f64| {
+        let mk = |val: f64| {
+            let mut r = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            r.loads[0].values = vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: val,
+                age_ms: None,
+            }];
+            r
+        };
+        LoadSnapshot::from_loads_for_test(vec![
+            (w0.url().to_owned(), mk(w0_held)),
+            (w1.url().to_owned(), mk(w1_held)),
+        ])
+    };
+
+    let initial = report_of(start, 100.0, 0.0);
+    admitted.staffed(
+        &aged_limits,
+        0,
+        (&aged_workers, &aged_ids, None),
+        Some(&initial),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &plain_limits,
+        0,
+        (&plain_workers, &plain_ids, None),
+        None,
+        &clock,
+        start,
+    );
+    assert!(aged_limits.open(), "w1 has fresh signal room");
+
+    assert!(w1.set_stall(Some(StallReason::Unreachable)));
+    assert!(!aged_limits.open(), "stalling w1 closes aged pool");
+
+    unrelated_reads.store(0, SeqCst);
+    let fresh_at = start + Duration::from_millis(100);
+    assert!(w1.set_stall(None));
+    assert!(
+        !aged_limits.open(),
+        "NOT_READY stays set until upkeep reconciles aged signal"
+    );
+
+    assert!(
+        !admitted.refresh(&clock, fresh_at),
+        "request-path Admitted::refresh must remain strictly due-only after aged-signal recovery"
+    );
+    assert!(
+        !aged_limits.open(),
+        "request-path refresh must not clear deferred NOT_READY before upkeep runs"
+    );
+    assert_eq!(
+        unrelated_reads.load(SeqCst),
+        0,
+        "request-path Admitted::refresh must perform zero routing_state scans on unrelated workers"
+    );
+
+    aged_limits.waits(true);
+    assert!(
+        admitted.restated_readiness(clock.micros(fresh_at)),
+        "upkeep readiness wake must reconcile recovered aged-signal worker and reopen waiters"
+    );
+    aged_limits.waits(false);
+    assert!(aged_limits.open(), "fresh aged signal reopens w1 on upkeep");
+    assert_eq!(
+        unrelated_reads.load(SeqCst),
+        0,
+        "queued upkeep readiness reconciliation must not scan unrelated workers"
+    );
+
+    assert!(w1.set_stall(Some(StallReason::Unreachable)));
+    assert!(!aged_limits.open());
+    let expired_at = start + Duration::from_millis(600);
+    assert!(w1.set_stall(None));
+    assert!(
+        !admitted.refresh(&clock, expired_at),
+        "due refresh after expiry must keep expired w1 closed"
+    );
+    assert!(
+        !aged_limits.open(),
+        "expired aged signal must stay closed after due refresh"
+    );
+    assert_eq!(
+        unrelated_reads.load(SeqCst),
+        0,
+        "due Admitted::refresh must still perform zero routing_state scans on unrelated workers"
+    );
+    aged_limits.waits(true);
+    assert!(!admitted.restated_readiness(clock.micros(expired_at)));
+    aged_limits.waits(false);
+    assert!(!aged_limits.open());
+    assert_eq!(unrelated_reads.load(SeqCst), 0);
 }

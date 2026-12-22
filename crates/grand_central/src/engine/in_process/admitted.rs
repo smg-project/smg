@@ -959,7 +959,8 @@ impl InProcess {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
             let refreshed = admitted.refresh(&self.clock, now);
-            if refreshed || admitted.takes_owed() {
+            let reconciled = admitted.restated_readiness(self.clock.micros(now));
+            if refreshed || reconciled || admitted.takes_owed() {
                 self.tickets.reported(&*document, now);
             }
         }
