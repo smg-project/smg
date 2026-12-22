@@ -27,9 +27,11 @@ const SHARD_WORKERS: usize = CHAIN_INDEX_MAX_WORKERS / SHARDS;
 const SHARD_BAND: usize = 8;
 const _: () = assert!(SHARDS <= 8 && SHARD_WORKERS == 128);
 
+const DONE: u32 = 1 << 31;
+type Pairs = Vec<(u32, u32)>;
 thread_local! {
     static GROUP_PREFIXES: Cell<Vec<SequenceHash>> = const { Cell::new(Vec::new()) };
-    static SHARD_DEEPEST: Cell<Vec<(u32, u32)>> = const { Cell::new(Vec::new()) };
+    static DEEPEST: Cell<[Pairs; 3]> = const { Cell::new([Vec::new(), Vec::new(), Vec::new()]) };
 }
 
 /// The gateway's KV index: one per model, written by the workers' event subscriptions and read by
@@ -85,9 +87,6 @@ impl ChainBackend {
     }
 
     fn intern_worker(&self, worker: &str) -> Result<u32, WorkerIdExhausted> {
-        if let Some(id) = self.worker_id(worker) {
-            return Ok(id);
-        }
         let mut live = self.index.1.lock();
         if let Some(id) = self.worker_id(worker) {
             return Ok(id);
@@ -149,10 +148,9 @@ impl ChainBackend {
 
     #[inline]
     fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
-        let mut out = OverlapScores::default();
-        self.index.score_into(content_hashes, early_exit, |w, s| {
-            out.scores.insert(w, s);
-        });
+        let (mut out, h, e) = (OverlapScores::default(), content_hashes, early_exit);
+        self.index
+            .score_into(h, e, |w, s| _ = out.scores.insert(w, s));
         out
     }
 
@@ -340,51 +338,45 @@ impl KvIndex {
         block_size: usize,
         overlap: &mut OverlapScores,
     ) -> Vec<GroupCap> {
-        let mut scores = overlap.scores.drain().collect();
-        let caps = self.cap_scores((content_hashes, block_size), |c| c, &mut scores, true);
-        overlap.scores.extend(scores);
-        caps
+        let (mut s, mut c, h) = (overlap.scores.drain().collect(), Vec::new(), content_hashes);
+        self.cap_in((h, block_size, |x| x), &mut s, |g| c.push(g));
+        overlap.scores.extend(s);
+        c
     }
 
-    pub(crate) fn cap_scores<T: Copy>(
+    pub(crate) fn cap_in<T: Copy>(
         &self,
-        (h, block_size): (&[T], usize),
-        f: impl Fn(T) -> ContentHash,
-        s: &mut Vec<(u32, u32)>,
-        keep: bool,
-    ) -> Vec<GroupCap> {
+        (h, block_size, f): (&[T], usize, impl Fn(T) -> ContentHash),
+        s: &mut Pairs,
+        mut on_cap: impl FnMut(GroupCap),
+    ) {
         let views = self.groups();
         if views.is_empty() {
-            return Vec::new();
+            return;
         }
         let table = views.read();
         let mut prefixes = GROUP_PREFIXES.try_with(Cell::take).unwrap_or_default();
-        prefixes.clear();
-        let mut caps = Vec::new();
         s.retain_mut(|&mut (worker, ref mut depth)| {
             let Some(view) = table.view(worker) else {
                 return true;
             };
-            let until = (*depth as usize).min(h.len());
-            for &x in &h[prefixes.len().min(until)..until] {
+            for &x in &h[prefixes.len()..(*depth as usize).min(h.len()).max(prefixes.len())] {
                 let (c, prev) = (f(x), prefixes.last().copied());
                 prefixes.push(prev.map_or(SequenceHash(c.0), |l| chain_prefix_hash(l, c)));
             }
             let cap = view.cap(&prefixes, *depth, block_size);
             if cap.depth < *depth {
-                let g = GroupCap {
+                on_cap(GroupCap {
                     worker,
                     uncapped: *depth,
                     capped: cap.depth,
                     group: cap.by.unwrap_or(0),
-                };
-                caps.extend(keep.then_some(g));
+                });
                 *depth = cap.depth;
             }
             cap.depth > 0
         });
-        let _ = GROUP_PREFIXES.try_with(|slot| slot.set(prefixes));
-        caps
+        let _ = GROUP_PREFIXES.try_with(|s| (prefixes.clear(), s.set(prefixes)));
     }
 
     pub(crate) fn score_into(&self, h: &[ContentHash], early: bool, f: impl FnMut(u32, u32)) {
@@ -565,74 +557,83 @@ impl CacheIndex for KvIndex {
         match self {
             Self::Chain(chain) => {
                 kept.clear();
-                let (h, bs) = (block_hashes, block_size as usize);
+                let (h, bs, sw) = (block_hashes, block_size as usize, SHARD_WORKERS);
                 if chain.index.2.load(Ordering::Acquire) == 0 || cap == 0 || h.is_empty() {
                     return;
                 }
-                let (mut no_groups, mut meta) = (chain.groups.is_empty(), [(0u32, 0u32); SHARDS]);
-                let mut pool = SHARD_DEEPEST.try_with(Cell::take).unwrap_or_default();
-                for _ in 0..2 {
+                let (mut u, mut run, mut next) = ([0u64; 16], 0usize, 0usize);
+                u[..within.len().min(16)].copy_from_slice(&within[..within.len().min(16)]);
+                let [mut pool, mut done, mut p] = DEEPEST.try_with(Cell::take).unwrap_or_default();
+                loop {
+                    let mut meta = [(0u32, 0u32); SHARDS + 1];
+                    let take = if run > 0 { run } else { cap };
                     pool.clear();
                     for (s, idx) in chain.index.active() {
-                        let w = within.get(s * 2..).unwrap_or(&[]);
-                        let m = [*w.first().unwrap_or(&0), *w.get(1).unwrap_or(&0)];
-                        if (m[0] | m[1]) == 0 {
-                            continue;
-                        }
-                        let off = (s * SHARD_WORKERS) as u32;
-                        if no_groups {
-                            // `ChainIndex::deepest_into` calls `below` only on its cut score, first
-                            // with the exact tie count, so one walk yields both sample and weight.
-                            let mut count = 0u32;
-                            let mut spy = |n| (count = count.max(n), below(n)).1;
-                            idx.deepest_into(h, |x| *x, w, cap, &mut spy, kept);
-                            meta[s] = (kept.iter().map(|x| x.1).min().unwrap_or(0), count);
-                            pool.extend(kept.drain(..).map(|(l, d)| (off + l, d)));
-                        } else {
-                            let hit = |l: u32| m[(l >> 6) as usize] & (1 << (l & 63)) != 0;
-                            let f = |l, d| _ = hit(l).then(|| pool.push((off + l, d)));
-                            idx.score_into(h, |x| *x, false, f);
-                        }
+                        let (m, off) = (&u[s * 2..s * 2 + 2], (s * sw) as u32);
+                        let (n, mut c) = (take * usize::from(m[0] | m[1] != 0), 0u32);
+                        // `ChainIndex::deepest_into` calls `below` only on its cut score, first
+                        // with the exact tie count, so one walk yields both sample and weight.
+                        let mut spy = |k| (c = c.max(k), if run > 0 { 0 } else { below(k) }).1;
+                        idx.deepest_into(h, |x| *x, m, n, &mut spy, &mut p);
+                        meta[s] = (p.iter().map(|x| x.1).min().unwrap_or(0), c);
+                        pool.extend(p.drain(..).map(|(l, d)| (off + l, d)));
                     }
+                    if run == 0 {
+                        pool.extend_from_slice(&done);
+                        kept.clear();
+                        if pool.len() > cap {
+                            let (top, &mut (_, d), _) =
+                                pool.select_nth_unstable_by(cap - 1, |a, b| b.1.cmp(&a.1));
+                            kept.extend(top.iter().copied().filter(|x| x.1 > d));
+                            pool.retain(|x| x.1 == d);
+                        }
+                        let room = cap - kept.len();
+                        if pool.len() <= room {
+                            kept.extend_from_slice(&pool);
+                        } else {
+                            let bkt = |w: u32| (w as usize / sw).min(SHARDS);
+                            pool.sort_unstable_by_key(|x| bkt(x.0));
+                            let (mut r, mut st) = ([0u32; SHARDS + 1], [0usize; SHARDS + 1]);
+                            pool.iter().for_each(|x| r[bkt(x.0)] += 1);
+                            let (mut c, mut pos, m) = (r, 0, !r.contains(&(pool.len() as u32)));
+                            for (s, &(d, n)) in meta.iter().enumerate() {
+                                (st[s], pos) = (pos, pos + r[s] as usize);
+                                (m && r[s] > 0 && pool[0].1 == d).then(|| c[s] = n.max(r[s]));
+                            }
+                            let mut total: u32 = c.iter().sum();
+                            let mut draw = |n| if n < 2 { 0 } else { below(n).min(n - 1) };
+                            for _ in 0..room {
+                                let (mut k, mut s) = (draw(total), 0);
+                                while s < SHARDS && k >= c[s] {
+                                    (k, s) = (k - c[s], s + 1);
+                                }
+                                let pick = if c[s] == r[s] { k } else { draw(r[s]) } as usize;
+                                let (at, tl) = (st[s] + pick, pool[st[s] + r[s] as usize - 1]);
+                                kept.push(std::mem::replace(&mut pool[at], tl));
+                                (c[s], r[s], total) = (c[s] - 1, r[s] - 1, total - 1);
+                            }
+                        }
+                        kept.iter_mut().for_each(|x| x.0 &= !DONE);
+                    }
+                    // A view is made before the stores it caps: after this fence, a view behind
+                    // any store a walk saw shows in `is_empty`, and the walks rerun capped.
                     fence(Ordering::Acquire);
-                    if !no_groups || chain.groups.is_empty() {
+                    let (full, mut hit) = (kept.len() == cap, false);
+                    let target = if run > 0 { &mut pool } else { &mut *kept };
+                    self.cap_in((h, bs, ContentHash), target, |g| {
+                        let w = g.worker;
+                        hit = true;
+                        u[w as usize / 64] &= !(1 << (w % 64));
+                        done.retain(|x| x.0 != (w | DONE));
+                        (g.capped > 0).then(|| done.push((w | DONE, g.capped)));
+                    });
+                    if run == 0 && (!full || !hit) {
                         break;
                     }
-                    (no_groups, meta) = (false, [(0, 0); SHARDS]);
+                    let step = if run > 0 { 0 } else { (next * 4).min(sw) };
+                    (run, next) = (step, next.max(step).max(cap.min(sw)));
                 }
-                (!no_groups).then(|| self.cap_scores((h, bs), ContentHash, &mut pool, false));
-                if pool.len() > cap {
-                    let (top, &mut (_, cut), _) =
-                        pool.select_nth_unstable_by(cap - 1, |a, b| b.1.cmp(&a.1));
-                    kept.extend(top.iter().copied().filter(|x| x.1 > cut));
-                    pool.retain(|x| x.1 == cut);
-                }
-                let room = cap - kept.len();
-                if pool.len() <= room {
-                    kept.extend_from_slice(&pool);
-                } else {
-                    pool.sort_unstable_by_key(|x| x.0 / SHARD_WORKERS as u32);
-                    let (mut r, mut start, it) = ([0u32; SHARDS], [0usize; SHARDS], pool.iter());
-                    it.for_each(|x| r[x.0 as usize / SHARD_WORKERS] += 1);
-                    let (mut c, mut pos, multi) = (r, 0, r.iter().filter(|&&n| n > 0).count() > 1);
-                    for (s, &(d, n)) in meta.iter().enumerate() {
-                        (start[s], pos) = (pos, pos + r[s] as usize);
-                        (multi && r[s] > 0 && pool[0].1 == d).then(|| c[s] = n.max(r[s]));
-                    }
-                    let mut total: u32 = c.iter().sum();
-                    let mut draw = |n| if n < 2 { 0 } else { below(n).min(n - 1) };
-                    for _ in 0..room {
-                        let (mut k, mut s) = (draw(total), 0);
-                        while s + 1 < SHARDS && k >= c[s] {
-                            (k, s) = (k - c[s], s + 1);
-                        }
-                        let pick = if c[s] == r[s] { k } else { draw(r[s]) } as usize;
-                        let (at, tail) = (start[s] + pick, pool[start[s] + r[s] as usize - 1]);
-                        kept.push(std::mem::replace(&mut pool[at], tail));
-                        (c[s], r[s], total) = (c[s] - 1, r[s] - 1, total - 1);
-                    }
-                }
-                let _ = SHARD_DEEPEST.try_with(|slot| slot.set(pool));
+                let _ = DEEPEST.try_with(|s| (done.clear(), s.set([pool, done, p])));
             }
             #[cfg(test)]
             Self::Reference(reference) => {
