@@ -1,7 +1,7 @@
 //! Persistent 16-way HAMT keyed by `WorkerId` for wait-free `ArcSwap` lookups and `O(log N)`
 //! path-copied updates.
 
-use std::{borrow::Borrow, slice, sync::Arc};
+use std::{borrow::Borrow, cmp::Ordering, slice, sync::Arc};
 
 use crate::engine::view::WorkerId;
 
@@ -34,8 +34,8 @@ enum Slot<V> {
 impl<V> Clone for Slot<V> {
     fn clone(&self) -> Self {
         match self {
-            Self::Leaf(key, value) => Self::Leaf(*key, Arc::clone(value)),
-            Self::Branch(child) => Self::Branch(Arc::clone(child)),
+            Self::Leaf(k, v) => Self::Leaf(*k, Arc::clone(v)),
+            Self::Branch(c) => Self::Branch(Arc::clone(c)),
         }
     }
 }
@@ -63,7 +63,7 @@ impl<V> Node<V> {
     fn insert_slot(&self, idx: usize, bit: u16, slot: Slot<V>) -> Arc<Self> {
         let mut slots = self.slots.to_vec();
         slots.insert(idx, slot);
-        Self::new(self.bitmap | bit, slots.into_boxed_slice())
+        Self::new(self.bitmap + bit, slots.into_boxed_slice())
     }
 
     fn remove_slot(&self, idx: usize, bit: u16) -> Arc<Self> {
@@ -74,45 +74,35 @@ impl<V> Node<V> {
 
     fn pair(a: (WorkerId, u64, Arc<V>), b: (WorkerId, u64, Arc<V>), shift: u32) -> Arc<Self> {
         let (b1, b2) = (bit_at(a.1, shift), bit_at(b.1, shift));
-        if b1 == b2 {
-            let child = Self::pair(a, b, shift + BITS);
-            return Self::new(b1, Box::new([Slot::Branch(child)]));
-        }
-        let ordered = if b1 < b2 {
-            [Slot::Leaf(a.0, a.2), Slot::Leaf(b.0, b.2)]
-        } else {
-            [Slot::Leaf(b.0, b.2), Slot::Leaf(a.0, a.2)]
+        let ordered = match b1.cmp(&b2) {
+            Ordering::Equal => {
+                let child = Self::pair(a, b, shift + BITS);
+                return Self::new(b1, Box::new([Slot::Branch(child)]));
+            }
+            Ordering::Less => [Slot::Leaf(a.0, a.2), Slot::Leaf(b.0, b.2)],
+            Ordering::Greater => [Slot::Leaf(b.0, b.2), Slot::Leaf(a.0, a.2)],
         };
-        Self::new(b1 | b2, Box::new(ordered))
+        Self::new(b1 + b2, Box::new(ordered))
     }
 
-    fn insert(
-        &self,
-        key: WorkerId,
-        hash: u64,
-        shift: u32,
-        val: Arc<V>,
-    ) -> (Arc<Self>, Option<Arc<V>>) {
-        let bit = bit_at(hash, shift);
+    fn insert(&self, k: WorkerId, h: u64, shift: u32, v: Arc<V>) -> (Arc<Self>, Option<Arc<V>>) {
+        let bit = bit_at(h, shift);
         let idx = slot_index(self.bitmap, bit);
         if self.bitmap & bit == 0 {
-            return (self.insert_slot(idx, bit, Slot::Leaf(key, val)), None);
+            return (self.insert_slot(idx, bit, Slot::Leaf(k, v)), None);
         }
         match &self.slots[idx] {
-            Slot::Leaf(k, v) if *k == key => (
-                self.replace_slot(idx, Slot::Leaf(key, val)),
-                Some(Arc::clone(v)),
+            Slot::Leaf(ek, ev) if *ek == k => (
+                self.replace_slot(idx, Slot::Leaf(k, v)),
+                Some(Arc::clone(ev)),
             ),
-            Slot::Leaf(k, v) => {
-                let child = Self::pair(
-                    (*k, hash_key(*k), Arc::clone(v)),
-                    (key, hash, val),
-                    shift + BITS,
-                );
+            Slot::Leaf(ek, ev) => {
+                let old = (*ek, hash_key(*ek), Arc::clone(ev));
+                let child = Self::pair(old, (k, h, v), shift + BITS);
                 (self.replace_slot(idx, Slot::Branch(child)), None)
             }
             Slot::Branch(child) => {
-                let (next, old) = child.insert(key, hash, shift + BITS, val);
+                let (next, old) = child.insert(k, h, shift + BITS, v);
                 (self.replace_slot(idx, Slot::Branch(next)), old)
             }
         }
@@ -177,6 +167,7 @@ impl<V> RowMap<V> {
         self.len
     }
 
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -215,10 +206,8 @@ impl<V> RowMap<V> {
             return (Self::of(Some(Node::singleton(key, value)), 1), None);
         };
         let (next, old) = root.insert(key, hash_key(key), 0, value);
-        (
-            Self::of(Some(next), self.len + usize::from(old.is_none())),
-            old,
-        )
+        let len = self.len + usize::from(old.is_none());
+        (Self::of(Some(next), len), old)
     }
 
     #[must_use]
@@ -234,11 +223,7 @@ impl<V> RowMap<V> {
     }
 
     pub(super) fn iter(&self) -> RowIter<'_, V> {
-        let mut stack = Vec::with_capacity(4);
-        if let Some(root) = &self.root {
-            stack.push(root.slots.iter());
-        }
-        RowIter { stack }
+        RowIter(self.root.iter().map(|r| r.slots.iter()).collect())
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &WorkerId> {
@@ -260,22 +245,19 @@ impl<'a, V> IntoIterator for &'a RowMap<V> {
     }
 }
 
-pub(super) struct RowIter<'a, V> {
-    stack: Vec<slice::Iter<'a, Slot<V>>>,
-}
+pub(super) struct RowIter<'a, V>(Vec<slice::Iter<'a, Slot<V>>>);
 
 impl<'a, V> Iterator for RowIter<'a, V> {
     type Item = (&'a WorkerId, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(top) = self.stack.last_mut() {
-            let Some(slot) = top.next() else {
-                self.stack.pop();
-                continue;
-            };
-            match slot {
-                Slot::Leaf(key, value) => return Some((key, value.as_ref())),
-                Slot::Branch(child) => self.stack.push(child.slots.iter()),
+        while let Some(top) = self.0.last_mut() {
+            match top.next() {
+                None => {
+                    self.0.pop();
+                }
+                Some(Slot::Leaf(key, value)) => return Some((key, value.as_ref())),
+                Some(Slot::Branch(child)) => self.0.push(child.slots.iter()),
             }
         }
         None

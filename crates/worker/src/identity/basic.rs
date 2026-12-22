@@ -11,6 +11,8 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
+#[cfg(feature = "workflow")]
+use bitflags::bitflags;
 use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
@@ -18,7 +20,10 @@ use tokio::{
     time,
 };
 
-use super::{metadata::http_route_url, running_window::ReportedWindow};
+use super::{
+    metadata::http_route_url,
+    running_window::{ReportedWindow, WindowSource},
+};
 pub use super::{
     metadata::WorkerMetadata,
     running_window::{running_window, WINDOW_LABELS},
@@ -375,16 +380,35 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// estimate otherwise. The PD admission gate uses it as the decode
     /// side's admission bound.
     fn max_running_requests(&self) -> Option<u16> {
-        self.metadata().running_window
+        self.metadata()
+            .running_window
+            .or_else(|| self.reported_window().and_then(WindowSource::get))
     }
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
-    fn record_running_window(&self, _load: &WorkerLoadResponse) {}
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        if self.metadata().running_window.is_none() {
+            if let Some(source) = self.reported_window() {
+                source.record(load);
+            }
+        }
+    }
+
+    /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
+    /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
+    /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
+        None
+    }
 
     /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
-    /// event says.
+    /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
+    /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        None
+        if self.metadata().running_window.is_some() {
+            return None;
+        }
+        self.reported_window().map(WindowSource::moves)
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST relay).
@@ -536,9 +560,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// An implementation that answers `true` moves the process's word
-    /// ([`published_word`](crate::runtime::published_word)) at every change of this answer: a
-    /// caller keeps a `true` for as long as the word stands.
+    /// Returns `false` by default for a worker that publishes no routing state. Pool-level
+    /// availability checks read [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary), which
+    /// tracks [`BasicWorker`] lists only; overriding this method on a custom `Worker` does not
+    /// make its pool stand.
     fn published_available(&self) -> bool {
         false
     }
@@ -926,6 +951,44 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+#[cfg(feature = "workflow")]
+bitflags! {
+    /// Card fields supplied by the operator at registration; label updates keep them pinned.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct ExplicitCardFields: u16 {
+        const MODEL_TYPE = 1 << 0;
+        const MODEL_VISION = 1 << 1;
+        const HF_MODEL_TYPE = 1 << 2;
+        const ARCHITECTURES = 1 << 3;
+        const ID2LABEL = 1 << 4;
+        const NUM_LABELS = 1 << 5;
+        const CONTEXT_LENGTH = 1 << 6;
+        const TOKENIZER_PATH = 1 << 7;
+        const TOOL_PARSER = 1 << 8;
+        const REASONING_PARSER = 1 << 9;
+    }
+}
+
+#[cfg(feature = "workflow")]
+impl ExplicitCardFields {
+    pub(crate) fn from_operator_card(card: &ModelCard) -> Self {
+        let mut fields = Self::MODEL_TYPE;
+        fields.set(Self::MODEL_VISION, card.model_type.supports_vision());
+        fields.set(Self::HF_MODEL_TYPE, card.hf_model_type.is_some());
+        fields.set(Self::ARCHITECTURES, !card.architectures.is_empty());
+        fields.set(Self::ID2LABEL, !card.id2label.is_empty());
+        fields.set(
+            Self::NUM_LABELS,
+            !card.id2label.is_empty() || card.num_labels > 0,
+        );
+        fields.set(Self::CONTEXT_LENGTH, card.context_length.is_some());
+        fields.set(Self::TOKENIZER_PATH, card.tokenizer_path.is_some());
+        fields.set(Self::TOOL_PARSER, card.tool_parser.is_some());
+        fields.set(Self::REASONING_PARSER, card.reasoning_parser.is_some());
+        fields
+    }
+}
+
 struct ActiveCards {
     models: Arc<WorkerModels>,
     index: FxHashMap<String, usize>,
@@ -1027,10 +1090,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
-    /// Operator's raw card from registration (before labels completed it);
-    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
-    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
-    pub(crate) operator_card: Option<Arc<ModelCard>>,
+    /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
+    /// and replaced on registration.
+    #[cfg(feature = "workflow")]
+    pub(crate) explicit_card_fields: ExplicitCardFields,
 }
 
 impl Clone for BasicWorker {
@@ -1062,7 +1125,8 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
-            operator_card: self.operator_card.clone(),
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: self.explicit_card_fields,
         }
     }
 }
@@ -1644,19 +1708,11 @@ impl Worker for BasicWorker {
         self.runtime.load().enable_load_timeline();
     }
 
-    fn max_running_requests(&self) -> Option<u16> {
+    fn reported_window(&self) -> Option<WindowSource<'_>> {
         self.metadata
             .running_window
-            .or_else(|| self.reported_window.get())
-    }
-
-    fn record_running_window(&self, load: &WorkerLoadResponse) {
-        self.reported_window.record(load);
-    }
-
-    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        let labelled = self.metadata.running_window.is_some();
-        (!labelled).then(|| self.reported_window.moves())
+            .is_none()
+            .then(|| self.reported_window.source())
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {

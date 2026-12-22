@@ -202,9 +202,8 @@ pub(crate) struct Listed {
     sent: AtomicU8,
     live_guards: AtomicU32,
     handoff: Mutex<Handoff>,
-    /// A listing must not keep a departed membership alive. `on[1]` keeps the first pick's decode
-    /// membership only for `restore_decode`; `gives` reads `decode`.
-    on: [Option<Weak<WorkerLoad>>; 2],
+    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
+    on: Option<Weak<WorkerLoad>>,
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
@@ -388,13 +387,6 @@ impl Listed {
         }
     }
 
-    pub(crate) fn restore_decode(&self) {
-        if self.pools & DECODES != 0 {
-            let (on, tokens) = (self.on[1].clone(), Some(self.part.tokens));
-            *self.decode.lock() = DecodeState { on, tokens };
-        }
-    }
-
     fn take(&self, to: u8) -> bool {
         self.mark.take(to)
     }
@@ -509,6 +501,7 @@ impl List {
         let at = usize::try_from(turn % SHARDS as u64).unwrap_or(0);
         let shard = self.shards.get(at)?;
         let live = shard.live.get(class)?;
+        let [first, decode] = on;
         let listed = Arc::new(Listed {
             mark,
             band,
@@ -520,10 +513,10 @@ impl List {
             live_guards: AtomicU32::new(0),
             handoff: Mutex::new(Handoff::Pending),
             decode: Mutex::new(DecodeState {
-                on: on[1].clone(),
+                on: decode,
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
-            on,
+            on: first,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             always: reach == QueuePreemptible::Always && carried.is_some(),
@@ -740,7 +733,7 @@ impl Restated {
     }
 
     /// Credit is capped at `reported` so cleared sends cannot fabricate credit against remaining
-    /// `sent.in_flight` load.
+    /// `candidate.in_flight` load.
     fn without(&self, off: [i64; 3], weighed: impl Fn([f64; 4]) -> f64) -> ((f64, f64), f64) {
         let (reported, sends) = *self.0.lock();
         let left = [0, 1, 2].map(|i| sends[i] - i128::from(off[i]));
@@ -834,7 +827,7 @@ impl LoadLimits {
                 _ => (whole, 0.0),
             };
             // Under a finite `sent_ttl_ms` after dispatch, TTL-backed dispatch
-            // credits stay until expiry while `sent.in_flight` drops with the guards.
+            // credits stay until expiry while `candidate.in_flight` drops with the guards.
             let mut added = if booking_free {
                 rule.weighed_units([
                     stays.0 as f64,
@@ -934,7 +927,7 @@ impl LoadLimits {
         if listed.holding.load(Acquire) & FIRST == 0 {
             return ([0; 3], None);
         }
-        let on = listed.on[0].as_ref().and_then(Weak::upgrade);
+        let on = listed.on.as_ref().and_then(Weak::upgrade);
         let part = listed.first_part();
         let frees = if self.sized() {
             let whole = Left(part).whole();
@@ -979,7 +972,7 @@ impl LoadLimits {
         (list.holds(band), looks)
     }
 
-    /// [`PutOut::Deferred`] means an unobservable `sent.in_flight` unbook hold or stale refresh is
+    /// [`PutOut::Deferred`] means an unobservable `candidate.in_flight` unbook hold or stale refresh is
     /// active: defer eviction until the post-unbook refresh completes.
     pub(crate) fn put_out_checked(&self, band: i32, arrival: Option<(Part, u8)>) -> PutOut {
         let Some(list) = self.outs.as_deref() else {

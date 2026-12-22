@@ -1,6 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use super::{hash_key, RowMap};
+use super::{bit_at, hash_key, Node, RowMap, Slot};
 use crate::engine::view::WorkerId;
 
 #[test]
@@ -34,12 +37,27 @@ fn row_map_shares_unrelated_subtrees_and_collapses_deep_collisions() {
     }
     assert_eq!(map.len(), 512);
     assert!(!map.is_empty());
-    let seen: HashMap<WorkerId, u64> = map.iter().map(|(&k, &v)| (k, v)).collect();
+    let cloned = map.clone();
+    assert!(cloned.shares_root(&map));
+    assert_eq!(cloned.len(), 512);
+    let seen: HashMap<WorkerId, u64> = (&map).into_iter().map(|(&k, &v)| (k, v)).collect();
     assert_eq!(seen.len(), 512);
+    let key_set: HashSet<WorkerId> = map.keys().copied().collect();
+    assert_eq!(key_set.len(), 512);
+    #[cfg(feature = "controller")]
+    {
+        let value_set: HashSet<u64> = map.values().copied().collect();
+        assert_eq!(value_set.len(), 512);
+        assert!(value_set.contains(&1));
+        assert!(value_set.contains(&512));
+    }
     for (k, v) in &values {
         assert_eq!(map.get(k), Some(v.as_ref()));
+        assert_eq!(cloned.get(k), Some(v.as_ref()));
         assert_eq!(seen.get(k), Some(&**v));
+        assert!(key_set.contains(k));
     }
+    drop(cloned);
 
     let mutated_key = WorkerId(10_000);
     let mutated_nibble = hash_key(mutated_key) & 0xf;
@@ -111,9 +129,70 @@ fn row_map_shares_unrelated_subtrees_and_collapses_deep_collisions() {
     assert_eq!(*removed, 3);
     assert_eq!(deep.len(), 1);
     assert_eq!(deep.get(&k1).copied(), Some(1));
+    let root = deep.root.as_deref().expect("singleton root");
+    assert_eq!(root.slots.len(), 1);
+    assert!(matches!(root.slots[0], Slot::Leaf(k, _) if k == k1));
 
     let (deep, removed) = deep.remove(k1).expect("drain to empty");
     assert_eq!(*removed, 1);
     assert!(deep.is_empty());
     assert_eq!(deep.len(), 0);
+}
+
+#[test]
+fn node_insert_slot_preserves_existing_bit_and_adds_disjoint_bit() {
+    let single = Node::singleton(WorkerId(1), Arc::new(10u64));
+    let bit = single.bitmap;
+
+    let other = if bit == 1 { 2 } else { 1 };
+    let idx = usize::from(other > bit);
+    let added = single.insert_slot(idx, other, Slot::Leaf(WorkerId(2), Arc::new(20)));
+    assert_eq!(added.bitmap, bit | other);
+    assert_eq!(added.bitmap.count_ones() as usize, added.slots.len());
+    assert_eq!(added.slots.len(), 2);
+    assert!(matches!(&added.slots[1 - idx], Slot::Leaf(k, v) if *k == WorkerId(1) && **v == 10));
+    assert!(matches!(&added.slots[idx], Slot::Leaf(k, v) if *k == WorkerId(2) && **v == 20));
+
+    let third = 1u16
+        << (0..16u32)
+            .find(|s| (added.bitmap & (1u16 << s)) == 0)
+            .expect("unused bit");
+    let third_idx = (added.bitmap & (third - 1)).count_ones() as usize;
+    let triple = added.insert_slot(third_idx, third, Slot::Leaf(WorkerId(3), Arc::new(30)));
+    assert_eq!(triple.bitmap, bit | other | third);
+    assert_eq!(triple.bitmap.count_ones() as usize, triple.slots.len());
+    assert_eq!(triple.slots.len(), 3);
+    assert!(matches!(&triple.slots[third_idx], Slot::Leaf(k, v) if *k == WorkerId(3) && **v == 30));
+}
+
+#[test]
+fn node_pair_orders_less_greater_and_recursively_splits_equal_bits() {
+    let lo_hash = 0x0000_0000_0000_0012_u64;
+    let hi_hash = 0x0000_0000_0000_0035_u64;
+    let (a, b) = (WorkerId(10), WorkerId(20));
+
+    let asc = Node::pair((a, lo_hash, Arc::new(1u64)), (b, hi_hash, Arc::new(2)), 0);
+    assert_eq!(asc.bitmap, bit_at(lo_hash, 0) | bit_at(hi_hash, 0));
+    assert_eq!(asc.slots.len(), 2);
+    assert!(matches!(&asc.slots[0], Slot::Leaf(k, v) if *k == a && **v == 1));
+    assert!(matches!(&asc.slots[1], Slot::Leaf(k, v) if *k == b && **v == 2));
+
+    let desc = Node::pair((a, hi_hash, Arc::new(1u64)), (b, lo_hash, Arc::new(2)), 0);
+    assert_eq!(desc.bitmap, bit_at(hi_hash, 0) | bit_at(lo_hash, 0));
+    assert_eq!(desc.slots.len(), 2);
+    assert!(matches!(&desc.slots[0], Slot::Leaf(k, v) if *k == b && **v == 2));
+    assert!(matches!(&desc.slots[1], Slot::Leaf(k, v) if *k == a && **v == 1));
+
+    let eq_hi = 0x0000_0000_0000_0082_u64;
+    let eq_lo = 0x0000_0000_0000_0012_u64;
+    let nested = Node::pair((a, eq_hi, Arc::new(3u64)), (b, eq_lo, Arc::new(4)), 0);
+    assert_eq!(nested.bitmap, bit_at(eq_hi, 0));
+    assert_eq!(nested.slots.len(), 1);
+    let Slot::Branch(child) = &nested.slots[0] else {
+        panic!("equal shift nibble must recurse into a branch");
+    };
+    assert_eq!(child.bitmap, bit_at(eq_hi, 4) | bit_at(eq_lo, 4));
+    assert_eq!(child.slots.len(), 2);
+    assert!(matches!(&child.slots[0], Slot::Leaf(k, v) if *k == b && **v == 4));
+    assert!(matches!(&child.slots[1], Slot::Leaf(k, v) if *k == a && **v == 3));
 }

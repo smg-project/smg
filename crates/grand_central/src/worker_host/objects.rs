@@ -14,7 +14,7 @@ use std::{
             AtomicBool, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -22,8 +22,13 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
 use smg_worker::{
-    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    connection::{
+        engine::EngineConnector,
+        http_client::{LazyHttpClient, WorkerHttpClientCache},
+    },
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::{BasicWorker, Worker},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
@@ -78,7 +83,10 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{GatewayId, MemoryStore, Overload, Reachability, Registrant, WorkerFacts, WorkerRow},
+    store::{
+        GatewayId, HttpVersion, MemoryStore, Overload, Reachability, Registrant, WorkerFacts,
+        WorkerRow,
+    },
     tracking::HostCount,
 };
 
@@ -141,6 +149,7 @@ enum OldLife {
 
 type RowTable = RowMap<(ObjectId, Laid)>;
 type PublishedRows = ArcSwap<RowTable>;
+type Retired = Option<Arc<RowTable>>;
 
 #[derive(Default)]
 struct Held {
@@ -149,6 +158,8 @@ struct Held {
     rows: HashMap<ObjectId, Laid>,
     by_object: FxHashMap<usize, WorkerId>,
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
+    #[cfg(feature = "discovery")]
+    by_endpoint: HashMap<EndpointKey, Vec<WorkerId>>,
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
@@ -185,11 +196,7 @@ impl Held {
     }
 
     /// The trees are not notified here: `Self::end` and `Self::tell_a_list_left` do.
-    fn leave(
-        &mut self,
-        id: WorkerId,
-        published: &PublishedRows,
-    ) -> (Option<Laid>, Option<Arc<RowTable>>) {
+    fn leave(&mut self, id: WorkerId, published: &PublishedRows) -> (Option<Laid>, Retired) {
         // The rank first: it is found by the row's object.
         self.unrank(id);
         let (stood, prev) = self.replace(id, None, published);
@@ -199,11 +206,7 @@ impl Held {
         (stood, prev)
     }
 
-    fn end(
-        &mut self,
-        id: WorkerId,
-        published: &PublishedRows,
-    ) -> (Option<Laid>, Option<Arc<RowTable>>) {
+    fn end(&mut self, id: WorkerId, published: &PublishedRows) -> (Option<Laid>, Retired) {
         // The trees first: the address is the standing object's.
         #[cfg(feature = "controller")]
         if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
@@ -238,6 +241,16 @@ impl Held {
         }
     }
 
+    #[cfg(feature = "discovery")]
+    fn unindex_discovery(&mut self, row: WorkerId, key: &EndpointKey) {
+        if let Some(rows) = self.by_endpoint.get_mut(key) {
+            rows.retain(|&id| id != row);
+            if rows.is_empty() {
+                self.by_endpoint.remove(key);
+            }
+        }
+    }
+
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
     /// writes one object twice keeps its entry. Callers pass the returned prior snapshot to
     /// `Objects::retire` after releasing `held`.
@@ -246,27 +259,52 @@ impl Held {
         row: WorkerId,
         laid: Option<(ObjectId, Laid)>,
         published: &PublishedRows,
-    ) -> (Option<Laid>, Option<Arc<RowTable>>) {
+    ) -> (Option<Laid>, Retired) {
         let Some((id, laid)) = laid else {
             let Some((next, removed)) = self.objects.remove(row) else {
                 return (None, None);
             };
             self.objects = next.clone();
             self.by_object.remove(&place_of(&removed.1.object));
+            #[cfg(feature = "discovery")]
+            if let Some(key) = discovery_key(&removed.1) {
+                self.unindex_discovery(row, &key);
+            }
             let prev_row = self.rows.remove(&removed.0);
             return (prev_row, Some(published.swap(Arc::new(next))));
         };
-        let (next, stood) = self
-            .objects
-            .insert(row, Arc::new((id.clone(), laid.clone())));
+        let entry = Arc::new((id.clone(), laid.clone()));
+        let (next, stood) = self.objects.insert(row, entry);
         self.objects = next.clone();
         if let Some(stood) = &stood {
             self.by_object.remove(&place_of(&stood.1.object));
+        }
+        #[cfg(feature = "discovery")]
+        {
+            let old_key = stood.as_deref().and_then(|(_, s)| discovery_key(s));
+            let new_key = discovery_key(&laid);
+            if old_key != new_key {
+                if let Some(key) = old_key {
+                    self.unindex_discovery(row, &key);
+                }
+                if let Some(key) = new_key {
+                    self.by_endpoint.entry(key).or_default().push(row);
+                }
+            }
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
         let prev_row = self.rows.insert(id, laid);
         (prev_row, Some(published.swap(Arc::new(next))))
+    }
+}
+
+#[cfg(feature = "discovery")]
+fn discovery_key(laid: &Laid) -> Option<EndpointKey> {
+    if matches!(&laid.remainder.maker, Registrant::Provider(b) if b.provider() == DISCOVERY) {
+        endpoint_key(laid.object.url()).ok()
+    } else {
+        None
     }
 }
 
@@ -292,6 +330,7 @@ pub struct Objects<G> {
     found: Option<String>,
     found_clients: Option<Arc<WorkerHttpClientCache>>,
     http_clients: Option<Arc<WorkerHttpClientCache>>,
+    http2_probe_slot: OnceLock<Arc<LazyHttpClient>>,
     breaker: Option<CircuitBreakerConfig>,
     host_local_unchecked: bool,
     /// Zero, which names no controller's gateway, until a watcher tells one.
@@ -372,6 +411,7 @@ impl<G: Generation> Objects<G> {
             found: None,
             found_clients: None,
             http_clients: None,
+            http2_probe_slot: OnceLock::new(),
             breaker: None,
             host_local_unchecked: false,
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
@@ -668,6 +708,45 @@ impl<G: Generation> Objects<G> {
             .map(|laid| laid.remainder.row(laid.object.as_ref()))
     }
 
+    pub(crate) fn http2_probe_client(&self, object: &ObjectId) -> Option<Arc<LazyHttpClient>> {
+        let row_id = {
+            let held = self.held.read();
+            held.rows.get(object).and_then(|laid| {
+                (laid.remainder.http_version == HttpVersion::Http2
+                    && !laid.object.http2()
+                    && matches!(
+                        &laid.remainder.maker,
+                        Registrant::Provider(by) if by.provider() == DISCOVERY
+                    )
+                    && answers_http2(&laid.remainder.row(laid.object.as_ref())))
+                .then_some(laid.remainder.standing.row)
+            })
+        };
+        let row_id = row_id?;
+        if let Some(slot) = self.http2_probe_slot.get() {
+            return Some(Arc::clone(slot));
+        }
+        let clients = self.found_clients.as_ref().or(self.http_clients.as_ref())?;
+        let probe_pool = HttpPoolConfig {
+            pool_max_idle_per_host: Some(0),
+            ..HttpPoolConfig::default()
+        };
+        match clients.slot(&probe_pool, true) {
+            Ok(slot) => Some(Arc::clone(
+                self.http2_probe_slot.get_or_init(|| Arc::new(slot)),
+            )),
+            Err(reason) => {
+                warn!(
+                    worker = ?row_id,
+                    object_id = %object.as_str(),
+                    reason,
+                    "the HTTP/2 probe client was not built; skipping HTTP/2 revalidation for this probe"
+                );
+                None
+            }
+        }
+    }
+
     fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {
         let held = self.held.read();
         held.rows
@@ -816,17 +895,21 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "a controller's word to its engine asks it")
     )]
     pub(crate) fn lists_rank(&self, row: WorkerId, rank: u16) -> bool {
-        self.published
-            .load()
-            .get(&row)
-            .is_some_and(|(_, laid)| laid.remainder.dp_rank == rank)
+        let rows = self.published.load();
+        rows.get(&row)
+            .is_some_and(|(_, l)| l.remainder.dp_rank == rank)
     }
 
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
-        self.published
-            .load()
-            .get(&row)
-            .map(|(_, laid)| Arc::clone(&laid.object))
+        let rows = self.published.load();
+        rows.get(&row).map(|(_, l)| Arc::clone(&l.object))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn object_and_id_of(&self, row: WorkerId) -> Option<(ObjectId, Arc<dyn Worker>)> {
+        let rows = self.published.load();
+        rows.get(&row)
+            .map(|(id, l)| (id.clone(), Arc::clone(&l.object)))
     }
 
     pub fn len(&self) -> usize {
@@ -834,7 +917,7 @@ impl<G: Generation> Objects<G> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.held.read().objects.is_empty()
+        self.len() == 0
     }
 
     fn dropped_by(&self, rows: &[WorkerRow]) -> Vec<WorkerId> {
@@ -1182,24 +1265,16 @@ impl<G: Generation> Objects<G> {
         stood
     }
 
-    fn retire(&self, prev: Option<Arc<RowTable>>) {
-        let Some(prev) = prev else {
-            return;
-        };
-        let _reclaimed = {
-            let mut retired = self.retired.lock();
-            let reclaimed: Vec<Arc<RowTable>> = retired
-                .extract_if(.., |table| Arc::get_mut(table).is_some())
-                .collect();
-            let unborrowed = match Arc::try_unwrap(prev) {
-                Ok(table) => Some(table),
-                Err(borrowed) => {
-                    retired.push(borrowed);
-                    None
-                }
+    fn retire(&self, prev: Retired) {
+        if let Some(prev) = prev {
+            let _reclaimed = {
+                let mut retired = self.retired.lock();
+                let done: Vec<_> = retired
+                    .extract_if(.., |t| Arc::get_mut(t).is_some())
+                    .collect();
+                (done, Arc::try_unwrap(prev).map_err(|b| retired.push(b)))
             };
-            (reclaimed, unborrowed)
-        };
+        }
     }
 }
 
@@ -1635,6 +1710,16 @@ impl<G> Objects<G> {
     #[cfg(feature = "controller")]
     pub(crate) fn ring_cache_contains(&self, model: &str) -> bool {
         self.rings.lock().iter().any(|(kept, _)| &**kept == model)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn borrow_published(&self) -> Box<dyn Any> {
+        Box::new(self.published.load())
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn retired_len(&self) -> usize {
+        self.retired.lock().len()
     }
 }
 

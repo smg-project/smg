@@ -1069,3 +1069,52 @@ fn borrowed_published_snapshots_stay_retained_until_subsequent_publication() {
     }
     assert_row_table_parity(&replica.objects);
 }
+
+#[test]
+fn put_beside_replaces_held_count_for_standing_and_left_objects_independently() {
+    let replica = Replica::new();
+
+    let a = replica.write(A);
+    let before_count = replica.objects.count_of(a).expect("initial count");
+    let before_weak = Arc::downgrade(&replica.at(A));
+    replica.relabel(A);
+    let after_count = replica.objects.count_of(a).expect("rebuilt count");
+    assert!(!Arc::ptr_eq(&before_count, &after_count));
+    drop((before_count, after_count));
+    assert!(before_weak.upgrade().is_none());
+    assert_row_table_parity(&replica.objects);
+
+    let foreign: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new(B).build());
+    let foreign_weak = Arc::downgrade(&foreign);
+    let _ = replica
+        .objects
+        .registry()
+        .register(foreign)
+        .expect("free URL");
+    let b = replica.write(B);
+    assert!(foreign_weak.upgrade().is_none());
+    let b_count = replica.objects.count_of(b).expect("row b count");
+    b_count.booked();
+    assert_eq!(replica.at(B).load(), 1);
+    b_count.freed();
+    assert_eq!(replica.at(B).load(), 0);
+    assert_row_table_parity(&replica.objects);
+
+    let row_a = replica.objects.read_row(a).expect("row a");
+    replica
+        .objects
+        .connect_row(&replica.store, row_a.id, row_a.revision);
+    assert!(replica
+        .objects
+        .drain_row(&replica.store, row_a.id, row_a.revision));
+    let drained_weak = Arc::downgrade(&replica.at(A));
+    let next_a = replica.life(A, 2);
+    assert_ne!(next_a, a);
+    assert!(drained_weak.upgrade().is_none());
+    let next_count = replica.objects.count_of(next_a).expect("next life count");
+    next_count.booked();
+    assert_eq!(replica.at(A).load(), 1);
+    next_count.freed();
+    assert_eq!(replica.at(A).load(), 0);
+    assert_row_table_parity(&replica.objects);
+}
