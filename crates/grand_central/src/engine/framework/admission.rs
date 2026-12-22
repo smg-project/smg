@@ -1151,7 +1151,7 @@ fn in_flight_decrement_suppressed(wake_id: usize) -> bool {
     IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow().contains(&wake_id))
 }
 
-pub(super) struct ObserverDeferGuard;
+pub(crate) struct ObserverDeferGuard;
 
 impl Drop for ObserverDeferGuard {
     #[inline(always)]
@@ -1170,7 +1170,7 @@ impl Drop for ObserverDeferGuard {
 /// Defer this thread's load observers until the outermost guard drops. Open before locks
 /// and [`InFlightTx`] and drop after both. Draining mid-transfer can spin in `in_flight`.
 #[inline(always)]
-pub(super) fn defer_in_flight_observers() -> ObserverDeferGuard {
+pub(crate) fn defer_in_flight_observers() -> ObserverDeferGuard {
     OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
     ObserverDeferGuard
 }
@@ -3778,6 +3778,7 @@ impl Admitted {
             };
             #[cfg(test)]
             tests::run_the_set_step();
+            let _obs_defer = (pools.len() > 1).then(defer_in_flight_observers);
             for since in &**pools {
                 if but.is_some_and(|but| Arc::ptr_eq(but, since)) {
                     continue;
@@ -3830,6 +3831,7 @@ impl Admitted {
     #[inline(never)]
     fn rejudge_ended(&self, rank: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&rank) {
+            let _obs_defer = (members.len() > 1).then(defer_in_flight_observers);
             for since in &**members {
                 if !since.load_limits.takes_ends {
                     continue;

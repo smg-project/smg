@@ -677,17 +677,12 @@ impl Booking {
 
     fn ends(&mut self, pools: u8) {
         let (ending, release_first_in_flight) = self.take_pools(pools);
-        for (pool, member) in self.on.iter().enumerate() {
-            if ending & (1 << pool) != 0 {
-                if let Some(member) = member {
-                    member.unpicked(
-                        self.part,
-                        self.left_in(pool),
-                        pool == 0 && release_first_in_flight,
-                    );
-                }
-            }
-        }
+        let member = |pool: usize| {
+            (ending & (1 << pool) != 0)
+                .then(|| self.on[pool].as_deref().map(|m| (m, self.left_in(pool))))
+                .flatten()
+        };
+        unpick_all([member(0), member(1)], self.part, release_first_in_flight);
     }
 
     fn take_ending(&mut self, pools: u8) -> Ending {
@@ -779,6 +774,9 @@ impl Booking {
             member.unpicked(self.part, left, release_in_flight);
             return false;
         }
+        let _obs_defer = (member.load.room_lock.is_some()
+            && (memberships > 1 || (release_in_flight && member.load.live_worker.is_some())))
+        .then(super::defer_in_flight_observers);
         member.went((self.part, left), (part, member.left_of(part, held)));
         if release_in_flight && member.load.live_worker.is_some() {
             member.load.add_unsent(-1);
@@ -791,6 +789,40 @@ impl Booking {
     }
 }
 
+struct RejudgeRemaining<'a>([Option<&'a Since>; 2]);
+
+impl Drop for RejudgeRemaining<'_> {
+    fn drop(&mut self) {
+        for member in self.0.iter_mut().filter_map(Option::take) {
+            super::defer_contained(|| {
+                member.rejudged();
+            });
+        }
+    }
+}
+
+/// Releases every ending pool's tally before rejudging any pool and defers observers across
+/// all rejudges so a deferred wake panic on pool 0 cannot leave pool 1 booked or unjudged.
+fn unpick_all(entries: [Option<(&Since, i64)>; 2], part: Part, release_first_in_flight: bool) {
+    let mut members = [None; 2];
+    for (pool, entry) in entries.into_iter().enumerate() {
+        if let Some((member, left)) = entry {
+            member.unpick_tally(part, left, pool == 0 && release_first_in_flight);
+            members[pool] = Some(member);
+        }
+    }
+    if members[0].is_none() && members[1].is_none() {
+        return;
+    }
+    let _obs_defer = super::defer_in_flight_observers();
+    let mut remaining = RejudgeRemaining(members);
+    for slot in &mut remaining.0 {
+        if let Some(member) = slot.take() {
+            member.rejudged();
+        }
+    }
+}
+
 struct Ending {
     on: [Option<(Arc<Since>, i64)>; 2],
     part: Part,
@@ -799,11 +831,12 @@ struct Ending {
 
 impl Ending {
     fn unpick(self) {
-        for (pool, entry) in self.on.into_iter().enumerate() {
-            if let Some((member, left)) = entry {
-                member.unpicked(self.part, left, pool == 0 && self.release_first_in_flight);
-            }
-        }
+        let entries = self.on.each_ref().map(|entry| {
+            entry
+                .as_ref()
+                .map(|(member, left)| (member.as_ref(), *left))
+        });
+        unpick_all(entries, self.part, self.release_first_in_flight);
     }
 }
 
@@ -1230,14 +1263,18 @@ impl Bookings {
     #[cfg(feature = "controller")]
     fn rekey(&self, seed: u64, lease: u64) {
         let (from, to) = (Key::Seed(seed), Key::Lease(lease));
-        let Some(mut booking) = self.of(from).lock().booked.remove(&from) else {
+        let Some(booking) = self.of(from).lock().booked.remove(&from) else {
             return;
         };
-        match self.of(to).lock().booked.entry(to) {
-            Entry::Occupied(_) => booking.ends(FIRST | DECODES),
+        let duplicate = match self.of(to).lock().booked.entry(to) {
+            Entry::Occupied(_) => Some(booking),
             Entry::Vacant(free) => {
                 free.insert(booking);
+                None
             }
+        };
+        if let Some(mut booking) = duplicate {
+            booking.ends(FIRST | DECODES);
         }
     }
 
@@ -1580,6 +1617,7 @@ impl Admitted {
     fn judge_in_flight(&self, worker: (WorkerId, u16), but: Option<&Arc<Since>>) -> bool {
         let mut reopened = false;
         if let Some(members) = self.senders.load().get(&worker) {
+            let _obs_defer = (members.len() > 1).then(super::defer_in_flight_observers);
             for since in &**members {
                 if since.load.live_worker.is_some()
                     && !but.is_some_and(|but| Arc::ptr_eq(but, since))
@@ -1594,6 +1632,7 @@ impl Admitted {
     /// A member that reopens owes its waiting tickets a wake, which the caller hands on.
     pub(crate) fn rejudge_in_flight(&self, worker: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&worker) {
+            let _obs_defer = (members.len() > 1).then(super::defer_in_flight_observers);
             for since in &**members {
                 if since.load.live_worker.is_some() {
                     since.rejudged();

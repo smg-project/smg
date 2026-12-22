@@ -1673,3 +1673,227 @@ fn follow_hosts_request_in_flight_load_panic_drops_after_locks_and_allows_reentr
         "next failure episode still warns after recovery during payload drop: {second_log}"
     );
 }
+
+#[test]
+fn pair_unbook_releases_decode_when_prefill_deferred_wake_panics() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder, test_support::no_health_check, worker::WorkerStatus,
+    };
+
+    use crate::engine::{
+        framework::admission::{RequestTerms, DECODES, NOT_READY},
+        records::WorkerVerdict,
+        view::Role,
+        Pair,
+    };
+
+    let retired: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://pair-unbook-prefill:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    retired.set_status(WorkerStatus::Ready);
+    let prefill: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://pair-unbook-prefill:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert!(prefill.inherit_shared_state_from(&*retired));
+    retired.abort_background_tasks();
+    let decode = ready_worker("http://pair-unbook-decode:8000", MODEL);
+
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+    let prefill_ids = [worker_id(&*prefill)];
+    let decode_ids = [worker_id(&*decode)];
+
+    let mut pair_admitted = Admitted::new(1);
+    let tally_p = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_d = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut rule_p = LoadLimitRule {
+        role: "prefill",
+        index: 0,
+        pool: 0,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally_p))
+    };
+    rule_p.request_terms = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let rule_d = LoadLimitRule {
+        role: "decode",
+        index: 0,
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally_d))
+    };
+    pair_admitted.admit(
+        "pair",
+        (i32::MIN, -1),
+        vec![rule_p, rule_d],
+        COUNT_ONLY,
+        [0],
+    );
+
+    let mut other_admitted = Admitted::new(1);
+    other_admitted.admit(
+        "other",
+        (i32::MIN, -1),
+        vec![live(0, 10.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    other_admitted
+        .share_in_flight_wake(1, Arc::new(|| panic_any("pair unbook deferred wake panic")));
+
+    let pair_limits = pair_admitted.load_limits(0, MODEL).expect("pair");
+    let other_limits = other_admitted.load_limits(0, MODEL).expect("other");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(t0);
+    let loads = LoadSnapshot::from_loads_for_test(
+        [
+            (prefill.url().to_owned(), report.clone()),
+            (decode.url().to_owned(), report),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    pair_admitted.staffed(
+        &pair_limits,
+        0,
+        (&prefill_list, &prefill_ids, None),
+        Some(&loads),
+        &clock,
+        t0,
+    );
+    pair_admitted.staffed(
+        &pair_limits,
+        1,
+        (&decode_list, &decode_ids, None),
+        Some(&loads),
+        &clock,
+        t0,
+    );
+    other_admitted.staffed(
+        &other_limits,
+        0,
+        (&prefill_list, &prefill_ids, None),
+        Some(&loads),
+        &clock,
+        t0,
+    );
+
+    let prefill_member = pair_admitted
+        .member_of(&pair_limits, 0, (prefill_ids[0], 0))
+        .expect("prefill member");
+    let decode_member = pair_admitted
+        .member_of(&pair_limits, 1, (decode_ids[0], 0))
+        .expect("decode member");
+    let other_member = other_admitted
+        .member_of(&other_limits, 0, (prefill_ids[0], 0))
+        .expect("other member");
+    assert!(prefill_member.load.room_lock.is_some());
+
+    // Mark only `other_admitted`'s membership NOT_READY so a Ready republish reopens it.
+    {
+        let _panic_once = on_readiness_check(|_| panic_any("mark other room not ready"));
+        let _ = other_member.readiness_changed();
+    }
+    assert_ne!(other_member.load.over.load(SeqCst) & NOT_READY, 0);
+    assert_eq!(other_limits.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(other_limits.pools[0].open[0].load(SeqCst), 0);
+    assert_eq!(prefill_member.load.over.load(SeqCst) & NOT_READY, 0);
+
+    let target = Target {
+        id: prefill_ids[0],
+        dp_rank: 0,
+        pair: Some(Pair {
+            decode_id: decode_ids[0],
+            decode_dp_rank: 0,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    let part = Part {
+        tokens: 100,
+        uncached: 100,
+        output: 0,
+    };
+    assert!(pair_admitted.record(Key::Lease(42), &pair_limits, part, FIRST | DECODES, &target,));
+    assert_eq!(prefill_member.load.on.read().1, 100);
+    assert_eq!(decode_member.load.on.read().1, 100);
+    assert_eq!(pair_limits.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(pair_limits.pools[1].free[0].load(SeqCst), 0);
+    assert_eq!(pair_limits.pools[1].open[0].load(SeqCst), 0);
+
+    // Republish a stale state from the retired worker during prefill's readiness check so
+    // `prefill.routing_state()` synchronously queues `other_admitted`'s panicking wake under
+    // `stabilize_with`'s observer deferral.
+    let fired = Arc::new(AtomicBool::new(false));
+    let retired_cb = Arc::clone(&retired);
+    let fired_cb = Arc::clone(&fired);
+    let _hook = on_readiness_check(move |_| {
+        if !fired_cb.swap(true, SeqCst) {
+            retired_cb.republish_state();
+        }
+    });
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        pair_admitted.unbook(Key::Lease(42), FIRST | DECODES);
+    }));
+    drop(_hook);
+
+    assert!(fired.load(SeqCst), "prefill readiness hook must fire");
+    assert_eq!(
+        result.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("pair unbook deferred wake panic"),
+        "deferred wake panic must propagate after both pools unbook"
+    );
+    assert_eq!(
+        other_limits.pools[0].free[0].load(SeqCst),
+        1,
+        "other room must reopen during deferred observer drain"
+    );
+    assert_eq!(
+        prefill_member.load.on.read(),
+        (0, 0, 0),
+        "prefill unsent tally must be released"
+    );
+    assert_eq!(
+        decode_member.load.on.read(),
+        (0, 0, 0),
+        "decode unsent tally must not leak when prefill's deferred wake panics"
+    );
+    assert_eq!(
+        pair_limits.pools[0].free[0].load(SeqCst),
+        1,
+        "prefill pool must reopen"
+    );
+    assert_eq!(
+        pair_limits.pools[1].free[0].load(SeqCst),
+        1,
+        "decode pool must reopen after unbooking"
+    );
+    assert_eq!(
+        pair_limits.pools[1].open[0].load(SeqCst),
+        1,
+        "decode pool open count must recover after unbooking"
+    );
+    assert_eq!(
+        pair_admitted
+            .verdicts(&pair_limits, None)
+            .overloaded(Role::Decode, (decode_ids[0], 0)),
+        Some(false),
+        "decode worker must not remain overloaded"
+    );
+
+    pair_admitted.swept(&clock, t0 + Duration::from_secs(1));
+    assert_eq!(
+        decode_member.load.on.read(),
+        (0, 0, 0),
+        "decode unsent tally must stay clear across restates"
+    );
+    assert_eq!(pair_limits.pools[1].free[0].load(SeqCst), 1);
+    assert_eq!(pair_limits.pools[1].open[0].load(SeqCst), 1);
+}

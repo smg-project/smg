@@ -969,7 +969,7 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
 ) {
     use std::{
         future::Future,
-        pin::pin,
+        pin::{pin, Pin},
         sync::Barrier,
         task::{Context, Poll, Waker},
     };
@@ -984,6 +984,20 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
             Placement,
         },
     };
+
+    struct ReleaseBarrier(Option<Arc<Barrier>>);
+    impl ReleaseBarrier {
+        fn release(&mut self) {
+            if let Some(barrier) = self.0.take() {
+                barrier.wait();
+            }
+        }
+    }
+    impl Drop for ReleaseBarrier {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
 
     let doc = cap_spec(
         json!({
@@ -1083,16 +1097,16 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
     c.ended(Side::Single, ok);
     go_look.wait();
 
-    // Restate has now dropped `turn` (restating is even) with room still at -inf, paused right
-    // before `rejudged()` republishes valid room. Retrying t1 requeues it ahead of t2 without
-    // acquiring `Admitted::kept`.
+    // Restate dropped `turn` (even) with room at -inf before `rejudged()` republishes valid room.
+    // Release the publisher on unwind and defer assertions past join so failures cannot hang on `kept`.
+    let mut wait1: Option<Pin<Box<dyn Future<Output = Turn>>>> = None;
     in_rejudge.wait();
-    let Err(Unplaced::Held(t1_again)) = place_tok(&tokens100, 0, -100, Some(t1)) else {
-        panic!("turned request t1 must wait again while published room is -inf");
-    };
-    assert_eq!(t1_again.id, t1.id);
-    let mut wait1 = pin!(engine.turn(t1_again));
-    let t1_while_invalidated = wait1.as_mut().poll(&mut cx);
+    let mut release_rejudge = ReleaseBarrier(Some(Arc::clone(&go_rejudge)));
+    let retry_t1 = place_tok(&tokens100, 0, -100, Some(t1));
+    if let Err(Unplaced::Held(ticket)) = &retry_t1 {
+        wait1 = Some(Box::pin(engine.turn(*ticket)));
+    }
+    let t1_while_invalidated = wait1.as_mut().map(|wait| wait.as_mut().poll(&mut cx));
     let turned_while_invalidated = wait2.as_mut().poll(&mut cx);
     let placed_while_invalidated = if turned_while_invalidated == Poll::Ready(Turn::Now) {
         Some(place_tok(&tokens100, 0, -100, Some(t2)).is_ok())
@@ -1100,12 +1114,17 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
         None
     };
 
-    go_rejudge.wait();
+    release_rejudge.release();
     handle.join().expect("restate thread");
 
+    let Err(Unplaced::Held(t1_again)) = retry_t1 else {
+        panic!("turned request t1 must wait again while published room is -inf");
+    };
+    assert_eq!(t1_again.id, t1.id);
+    let mut wait1 = wait1.expect("wait1 registered for Held t1");
     assert_eq!(
         t1_while_invalidated,
-        Poll::Pending,
+        Some(Poll::Pending),
         "requeued first-fit ticket must not receive a turn while published room is invalidated"
     );
     assert_eq!(

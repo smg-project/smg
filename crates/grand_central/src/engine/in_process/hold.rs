@@ -30,8 +30,8 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
-                ENCODERS, FIRST,
+                booked::Key, defer_in_flight_observers, put_out::Carried, Admitted, Judged,
+                LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
         },
@@ -267,6 +267,10 @@ impl Booking<'_> {
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
+            let _obs_defer = self
+                .load_limits
+                .reads_request()
+                .then(defer_in_flight_observers);
             let picked = pick.targets.first().filter(|_| heard != 0);
             let kept = picked
                 .is_some_and(|on| admitted.record(key, self.load_limits, self.part, heard, on));
@@ -353,6 +357,10 @@ impl Booking<'_> {
                 }
                 return;
             };
+            let _obs_defer = self
+                .load_limits
+                .reads_request()
+                .then(defer_in_flight_observers);
             let (booked, stored) =
                 admitted.record_charged(key, (self.load_limits, self.part, heard, &on), charged);
             if stored {

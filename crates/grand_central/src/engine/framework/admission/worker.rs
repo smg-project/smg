@@ -703,21 +703,22 @@ impl Since {
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
     }
 
-    pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
+    pub(super) fn unpick_tally(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
+    }
+
+    pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
+        self.unpick_tally(part, left, release_in_flight);
         self.rejudged();
     }
 
     /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
     /// capacity stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
-        self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
-            self.load.add_unsent(-1);
-        }
+        self.unpick_tally(part, left, release_in_flight);
         self.load_limits.mark_unobservable_stale();
         self.mark_sizing_dirty();
     }
