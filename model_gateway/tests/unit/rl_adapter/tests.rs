@@ -2488,8 +2488,7 @@ async fn policy_cache_clear_clears_grand_central_prefixes_in_put_pushed_pre_refr
                 let mut ca_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
                 ca_doc.generation = 2;
                 let ca_spec = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
-                // Reproduce the put_pushed window after trees_under + engine.apply and before
-                // read_spec_again refreshes the cached flag.
+                // The put_pushed window after trees_under + engine.apply, before read_spec_again.
                 let cell = policies.lent_cell();
                 let _ = LentTrees::under(&cell, ca_doc, true, ca_spec.block_size(), &workers);
                 engine.apply(ca_spec).expect("apply cache_aware spec");

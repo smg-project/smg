@@ -3704,7 +3704,7 @@ mod tests {
         let _ = LentTrees::under(&cell, ca_doc, true, ca_spec2.block_size(), &workers);
         assert!(
             reg_trees.has_cache_aware_policy(),
-            "eligibility must see installed lent_trees before refresh_cache_aware runs"
+            "eligibility must see installed lent_trees"
         );
     }
 
