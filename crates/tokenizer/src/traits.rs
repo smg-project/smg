@@ -842,15 +842,28 @@ pub trait Decoder: Send + Sync {
         self.incremental_decoder(skip_special_tokens)
     }
 
-    /// Raw byte value of a ByteFallback byte token (`<0xHH>`), if this tokenizer uses ByteFallback.
-    fn byte_fallback_byte(&self, _token_id: TokenIdType) -> Option<u8> {
+    /// Raw byte value of a ByteFallback byte token (`<0xHH>`), returning `None` when skipped.
+    fn byte_fallback_byte(&self, _token_id: TokenIdType, _skip_special_tokens: bool) -> Option<u8> {
         None
     }
 
-    /// Whether `token_id` participates in a ByteFallback byte run (a `<0xHH>` byte token, or a
-    /// skipped special token that does not break an open run).
-    fn is_byte_fallback_piece(&self, token_id: TokenIdType, _skip_special_tokens: bool) -> bool {
-        self.byte_fallback_byte(token_id).is_some()
+    /// Whether `token_id` participates in a ByteFallback byte run (`<0xHH>` byte, skipped special
+    /// token, or absent vocabulary ID that does not break an open run).
+    fn is_byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
+        self.byte_fallback_byte(token_id, skip_special_tokens)
+            .is_some()
+    }
+
+    /// Length of `pending` retained after end-of-stream truncation of an incomplete trailing
+    /// character (matching `finish_decode` / `finish_unseeded_decode`).
+    fn finish_trimmed_len(
+        &self,
+        _anchor: &[TokenIdType],
+        pending: &[TokenIdType],
+        _unseeded: bool,
+        _skip_special_tokens: bool,
+    ) -> usize {
+        pending.len()
     }
 
     /// Decodes `ids` (whose first `prefix_index` tokens already emitted `prefix`) and returns only

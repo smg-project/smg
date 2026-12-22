@@ -1418,12 +1418,22 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         fn uses_byte_fallback(&self) -> bool {
             self.inner.uses_byte_fallback()
         }
-        fn byte_fallback_byte(&self, token_id: u32) -> Option<u8> {
-            self.inner.byte_fallback_byte(token_id)
+        fn byte_fallback_byte(&self, token_id: u32, skip_special_tokens: bool) -> Option<u8> {
+            self.inner.byte_fallback_byte(token_id, skip_special_tokens)
         }
         fn is_byte_fallback_piece(&self, token_id: u32, skip_special_tokens: bool) -> bool {
             self.inner
                 .is_byte_fallback_piece(token_id, skip_special_tokens)
+        }
+        fn finish_trimmed_len(
+            &self,
+            anchor: &[u32],
+            pending: &[u32],
+            unseeded: bool,
+            skip_special_tokens: bool,
+        ) -> usize {
+            self.inner
+                .finish_trimmed_len(anchor, pending, unseeded, skip_special_tokens)
         }
         fn window_remainder(
             &self,
@@ -1748,6 +1758,86 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
             native_text, expected,
             "native ByteFallback EOS={eos_id} ids={ids:?}"
         );
+    }
+
+    let strip_bf_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": bf_vocab},
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+                {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+            ]
+        }
+    });
+    let seq_bl_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {
+            "type": "BPE",
+            "vocab": {"\u{00C3}": 0, "\u{00A9}h": 3},
+            "merges": []
+        },
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                {"type": "Fuse"}
+            ]
+        }
+    });
+    let gap_bf_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {
+            "type": "WordLevel",
+            "unk_token": "[UNK]",
+            "vocab": {"[UNK]": 0, "x": 1, "<0xE2>": 70, "<0x82>": 71, "<0xAC>": 72}
+        },
+        "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+    });
+    for (def, eos_id, ids, expected) in [
+        (&strip_bf_def, 196u32, vec![33u32, 196, 170, 260], "de"),
+        (&seq_bl_def, 0, vec![0, 3], "h"),
+        (&gap_bf_def, 70, vec![70, 71, 2, 72, 1], "x"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        std::fs::write(&tok_path, serde_json::to_vec(def).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({ "eos_token_id": eos_id })).unwrap(),
+        )
+        .unwrap();
+        let tok: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(tok_path.to_str().unwrap()).unwrap());
+        assert_eq!(tok.eos_token_ids(), &[eos_id]);
+        let mut events = Events::new();
+        let mut r = Reader::new(&beam_assignment, tools().into(), &mut events)
+            .expect("reader")
+            .with_stop_tokenizer(tok.as_ref(), false);
+        let mut dec = StopSequenceDecoder::new(tok, StopSequenceConfig::default(), false);
+        let mut all: Vec<Event<'static>> = Vec::new();
+        for &id in &ids {
+            let mut d = Delta::default();
+            let mut ev = Events::new();
+            r.read(&mut dec, &[id], &mut d, &mut ev).expect("read");
+            all.extend(ev.into_owned().drain());
+        }
+        let mut ev = Events::new();
+        r.end(EngineFinish::Length, who(), &mut ev).expect("end");
+        all.extend(ev.into_owned().drain());
+        let text: String = all
+            .iter()
+            .filter_map(|e| match e {
+                Event::Content(t) => Some(t.text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, expected, "EOS={eos_id} ids={ids:?}");
     }
 
     let qwen_assignment = Assignment {

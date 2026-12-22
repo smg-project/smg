@@ -4094,12 +4094,34 @@ impl Decoder for HuggingFaceTokenizer {
         (self.sequence_stream)(self, skip_special_tokens)
     }
 
-    fn byte_fallback_byte(&self, token_id: TokenIdType) -> Option<u8> {
-        self.byte_fallback_value(token_id)
+    fn byte_fallback_byte(&self, token_id: TokenIdType, skip_special_tokens: bool) -> Option<u8> {
+        if self.skipped_in_window(token_id, skip_special_tokens) {
+            None
+        } else {
+            self.byte_fallback_value(token_id)
+        }
     }
 
     fn is_byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
-        self.byte_fallback_piece(token_id, skip_special_tokens)
+        self.byte_fallback_value(token_id).is_some()
+            || self.skipped_in_window(token_id, skip_special_tokens)
+    }
+
+    fn finish_trimmed_len(
+        &self,
+        anchor: &[TokenIdType],
+        pending: &[TokenIdType],
+        unseeded: bool,
+        skip_special_tokens: bool,
+    ) -> usize {
+        if !self.has_byte_fallback {
+            return pending.len();
+        }
+        let through_stages = (unseeded && self.end_reads_through_stages)
+            .then(|| self.cut_tail_through_stages(pending, anchor, skip_special_tokens))
+            .flatten();
+        let cut = through_stages.unwrap_or_else(|| self.cut_tail(pending, skip_special_tokens));
+        pending.len().saturating_sub(cut)
     }
 
     fn window_remainder(

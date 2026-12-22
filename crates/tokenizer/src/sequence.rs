@@ -470,10 +470,11 @@ impl Sequence {
                 emitted: &out[before..],
                 skip_special_tokens: self.skip_special_tokens,
             };
-            prior = window_output_offset(self.tokenizer.as_ref(), &flush, pending_before, false);
+            let mut resolver = WindowOffsetResolver::new(self.tokenizer.as_ref(), &flush);
+            prior = resolver.offset(pending_before, false);
             for (s, e) in marks.drain(..) {
-                let start = window_output_offset(self.tokenizer.as_ref(), &flush, s, false);
-                let end = window_output_offset(self.tokenizer.as_ref(), &flush, e, true).max(start);
+                let start = resolver.offset(s, false);
+                let end = resolver.offset(e, true).max(start);
                 resolved.push(start..end);
             }
             self.saved_ids.clear();
@@ -517,16 +518,25 @@ impl Sequence {
         }
         let text = self.finish_other()?;
         if !marks.is_empty() {
+            let anchor = &self.saved_ids[..self.saved_prefix_index];
+            let pending = &self.saved_ids[self.saved_prefix_index..];
+            let trimmed = self.tokenizer.finish_trimmed_len(
+                anchor,
+                pending,
+                !self.seeded,
+                self.skip_special_tokens,
+            );
             let flush = WindowFlush {
-                anchor: &self.saved_ids[..self.saved_prefix_index],
+                anchor,
                 old_prefix: &self.saved_prefix,
-                flushed_tokens: &self.saved_ids[self.saved_prefix_index..],
+                flushed_tokens: &pending[..trimmed],
                 emitted: &text,
                 skip_special_tokens: self.skip_special_tokens,
             };
+            let mut resolver = WindowOffsetResolver::new(self.tokenizer.as_ref(), &flush);
             for (s, e) in marks.drain(..) {
-                let start = window_output_offset(self.tokenizer.as_ref(), &flush, s, false);
-                let end = window_output_offset(self.tokenizer.as_ref(), &flush, e, true).max(start);
+                let start = resolver.offset(s, false);
+                let end = resolver.offset(e, true).max(start);
                 resolved.push(start..end);
             }
         }
@@ -612,113 +622,302 @@ pub(crate) struct WindowFlush<'a> {
     pub(crate) skip_special_tokens: bool,
 }
 
-fn window_remainder_len(
-    tokenizer: &dyn TokenizerTrait,
-    flush: &WindowFlush<'_>,
-    take: usize,
-) -> usize {
-    if take == 0 {
-        return 0;
-    }
-    let seeded_prefix;
-    let prefix = if flush.old_prefix.is_empty() && !flush.anchor.is_empty() {
-        seeded_prefix = tokenizer
-            .decode(flush.anchor, flush.skip_special_tokens)
-            .unwrap_or_default();
-        seeded_prefix.as_str()
-    } else {
-        flush.old_prefix
-    };
-    let mut ids = Vec::with_capacity(flush.anchor.len() + take);
-    ids.extend_from_slice(flush.anchor);
-    ids.extend_from_slice(&flush.flushed_tokens[..take]);
-    let Ok(part) =
-        tokenizer.window_remainder(&ids, flush.anchor.len(), prefix, flush.skip_special_tokens)
-    else {
-        return 0;
-    };
-    if flush.emitted.starts_with(&part) {
-        return part.len();
-    }
+fn common_char_prefix_len(a: &str, b: &str) -> usize {
     let mut common = 0;
-    for (a, b) in part.chars().zip(flush.emitted.chars()) {
-        if a != b {
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
             break;
         }
-        common += a.len_utf8();
+        common += ca.len_utf8();
     }
     common
 }
 
-pub(crate) fn window_output_offset(
-    tokenizer: &dyn TokenizerTrait,
-    flush: &WindowFlush<'_>,
-    token_boundary: usize,
-    inclusive: bool,
-) -> usize {
-    if token_boundary == 0 || flush.emitted.is_empty() {
-        return 0;
-    }
-    let take = token_boundary.min(flush.flushed_tokens.len());
-    let skip = flush.skip_special_tokens;
-    if take < flush.flushed_tokens.len()
-        && tokenizer.uses_byte_fallback()
-        && tokenizer.is_byte_fallback_piece(flush.flushed_tokens[take - 1], skip)
-        && tokenizer.is_byte_fallback_piece(flush.flushed_tokens[take], skip)
-    {
-        let mut run_start = take - 1;
-        while run_start > 0
-            && tokenizer.is_byte_fallback_piece(flush.flushed_tokens[run_start - 1], skip)
-        {
-            run_start -= 1;
-        }
-        let mut run_end = take + 1;
-        while run_end < flush.flushed_tokens.len()
-            && tokenizer.is_byte_fallback_piece(flush.flushed_tokens[run_end], skip)
-        {
-            run_end += 1;
-        }
-        let base_offset = window_remainder_len(tokenizer, flush, run_start);
-        let end_offset = if run_end == flush.flushed_tokens.len() {
-            flush.emitted.len()
+enum BfRunKind {
+    Valid(Vec<(usize, usize)>),
+    Invalid { base: usize, end: usize },
+}
+
+struct BfRun {
+    start: usize,
+    kind: BfRunKind,
+}
+
+pub(crate) struct WindowOffsetResolver<'a> {
+    tokenizer: &'a dyn TokenizerTrait,
+    flush: &'a WindowFlush<'a>,
+    prefix: std::borrow::Cow<'a, str>,
+    bf_runs: Vec<BfRun>,
+    bf_run_of: Vec<Option<usize>>,
+    bf_byte_prefix: Vec<usize>,
+    rem_cache: std::collections::HashMap<usize, String>,
+}
+
+impl<'a> WindowOffsetResolver<'a> {
+    pub(crate) fn new(tokenizer: &'a dyn TokenizerTrait, flush: &'a WindowFlush<'a>) -> Self {
+        let prefix = if flush.old_prefix.is_empty() && !flush.anchor.is_empty() {
+            std::borrow::Cow::Owned(
+                tokenizer
+                    .decode(flush.anchor, flush.skip_special_tokens)
+                    .unwrap_or_default(),
+            )
         } else {
-            window_remainder_len(tokenizer, flush, run_end)
+            std::borrow::Cow::Borrowed(flush.old_prefix)
+        };
+        let mut resolver = Self {
+            tokenizer,
+            flush,
+            prefix,
+            bf_runs: Vec::new(),
+            bf_run_of: Vec::new(),
+            bf_byte_prefix: Vec::new(),
+            rem_cache: std::collections::HashMap::new(),
+        };
+        if !flush.emitted.is_empty()
+            && !flush.flushed_tokens.is_empty()
+            && tokenizer.uses_byte_fallback()
+        {
+            resolver.index_byte_fallback_runs();
         }
-        .clamp(base_offset, flush.emitted.len());
-        let mut anchor_bytes: Vec<u8> = Vec::new();
-        if run_start == 0 {
-            let mut a = flush.anchor.len();
-            while a > 0 && tokenizer.is_byte_fallback_piece(flush.anchor[a - 1], skip) {
-                a -= 1;
-            }
-            for &id in &flush.anchor[a..] {
-                if let Some(b) = tokenizer.byte_fallback_byte(id) {
-                    anchor_bytes.push(b);
-                }
-            }
-        }
-        let mut run_raw = anchor_bytes.clone();
-        let mut target_raw = anchor_bytes.len();
-        for (idx, &id) in flush.flushed_tokens[run_start..run_end].iter().enumerate() {
-            if let Some(b) = tokenizer.byte_fallback_byte(id) {
-                run_raw.push(b);
-                if run_start + idx < take {
-                    target_raw += 1;
-                }
-            }
-        }
-        if std::str::from_utf8(&run_raw).is_ok() {
-            let anchor_out =
-                crate::byte_level::lossy_output_offset_at_raw(&run_raw, anchor_bytes.len(), false);
-            let raw_out =
-                crate::byte_level::lossy_output_offset_at_raw(&run_raw, target_raw, inclusive);
-            return (base_offset + raw_out.saturating_sub(anchor_out))
-                .clamp(base_offset, end_offset);
-        }
-        let rel_bytes = target_raw.saturating_sub(anchor_bytes.len());
-        return (base_offset + rel_bytes * '\u{FFFD}'.len_utf8()).clamp(base_offset, end_offset);
+        resolver
     }
-    window_remainder_len(tokenizer, flush, take).min(flush.emitted.len())
+
+    fn index_byte_fallback_runs(&mut self) {
+        let tokens = self.flush.flushed_tokens;
+        let skip = self.flush.skip_special_tokens;
+        let len = tokens.len();
+        self.bf_run_of = vec![None; len + 1];
+        self.bf_byte_prefix = Vec::with_capacity(len + 1);
+        self.bf_byte_prefix.push(0);
+        let mut is_bf = Vec::with_capacity(len);
+        let mut bytes = Vec::with_capacity(len);
+        let mut total_bytes = 0usize;
+        for &id in tokens {
+            let piece = self.tokenizer.is_byte_fallback_piece(id, skip);
+            let b = if piece {
+                self.tokenizer.byte_fallback_byte(id, skip)
+            } else {
+                None
+            };
+            is_bf.push(piece);
+            bytes.push(b);
+            total_bytes += usize::from(b.is_some());
+            self.bf_byte_prefix.push(total_bytes);
+        }
+
+        let mut i = 0;
+        while i < len {
+            if !is_bf[i] {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < len && is_bf[i] {
+                i += 1;
+            }
+            let run_end = i;
+            let mut anchor_bytes = Vec::new();
+            if run_start == 0 {
+                let mut a = self.flush.anchor.len();
+                while a > 0
+                    && self
+                        .tokenizer
+                        .is_byte_fallback_piece(self.flush.anchor[a - 1], skip)
+                {
+                    a -= 1;
+                }
+                for &id in &self.flush.anchor[a..] {
+                    if let Some(b) = self.tokenizer.byte_fallback_byte(id, skip) {
+                        anchor_bytes.push(b);
+                    }
+                }
+            }
+            let anchor_len = anchor_bytes.len();
+            let mut run_raw = anchor_bytes;
+            let mut first_tok = vec![run_start];
+            let mut raw_at_tok = Vec::with_capacity(run_end - run_start + 1);
+            raw_at_tok.push(anchor_len);
+            for (offset, &b) in bytes[run_start..run_end].iter().enumerate() {
+                if let Some(byte) = b {
+                    run_raw.push(byte);
+                    first_tok.push(run_start + offset + 1);
+                }
+                raw_at_tok.push(run_raw.len());
+            }
+            let kind = if let Ok(valid) = std::str::from_utf8(&run_raw) {
+                let mut raw_snap = vec![(0usize, 0usize); run_raw.len() + 1];
+                for (c_start, ch) in valid.char_indices() {
+                    let c_end = c_start + ch.len_utf8();
+                    raw_snap[c_start] = (c_start, c_start);
+                    for slot in &mut raw_snap[(c_start + 1)..c_end] {
+                        *slot = (c_start, c_end);
+                    }
+                }
+                raw_snap[run_raw.len()] = (run_raw.len(), run_raw.len());
+                let tok_snap = raw_at_tok
+                    .into_iter()
+                    .map(|r| {
+                        let (excl_r, incl_r) = raw_snap[r];
+                        let excl = first_tok[excl_r.saturating_sub(anchor_len)];
+                        let incl = first_tok[incl_r.saturating_sub(anchor_len)];
+                        (excl, incl)
+                    })
+                    .collect();
+                BfRunKind::Valid(tok_snap)
+            } else {
+                let base = self.remainder_len(run_start);
+                let end = self
+                    .remainder_len(run_end)
+                    .clamp(base, self.flush.emitted.len());
+                BfRunKind::Invalid { base, end }
+            };
+            let run_idx = self.bf_runs.len();
+            self.bf_runs.push(BfRun {
+                start: run_start,
+                kind,
+            });
+            for slot in &mut self.bf_run_of[run_start..=run_end] {
+                *slot = Some(run_idx);
+            }
+        }
+    }
+
+    fn remainder_str(&mut self, take: usize) -> &str {
+        self.rem_cache
+            .entry(take)
+            .or_insert_with(|| {
+                let mut ids = Vec::with_capacity(self.flush.anchor.len() + take);
+                ids.extend_from_slice(self.flush.anchor);
+                ids.extend_from_slice(&self.flush.flushed_tokens[..take]);
+                self.tokenizer
+                    .window_remainder(
+                        &ids,
+                        self.flush.anchor.len(),
+                        self.prefix.as_ref(),
+                        self.flush.skip_special_tokens,
+                    )
+                    .unwrap_or_default()
+            })
+            .as_str()
+    }
+
+    fn remainder_len(&mut self, take: usize) -> usize {
+        if take == 0 || self.flush.emitted.is_empty() {
+            return 0;
+        }
+        if take >= self.flush.flushed_tokens.len() {
+            return self.flush.emitted.len();
+        }
+        let emitted = self.flush.emitted;
+        let part = self.remainder_str(take);
+        if emitted.starts_with(part) {
+            part.len()
+        } else {
+            common_char_prefix_len(part, emitted)
+        }
+    }
+
+    pub(crate) fn offset(&mut self, token_boundary: usize, inclusive: bool) -> usize {
+        if token_boundary == 0 || self.flush.emitted.is_empty() {
+            return 0;
+        }
+        let take = token_boundary.min(self.flush.flushed_tokens.len());
+        if let Some(&Some(run_idx)) = self.bf_run_of.get(take) {
+            let run = &self.bf_runs[run_idx];
+            match &run.kind {
+                BfRunKind::Valid(tok_snap) => {
+                    let (excl, incl) = tok_snap[take - run.start];
+                    let snap = if inclusive { incl } else { excl };
+                    return self.remainder_len(snap);
+                }
+                BfRunKind::Invalid { base, end } => {
+                    let rel_bytes = self.bf_byte_prefix[take] - self.bf_byte_prefix[run.start];
+                    return (base + rel_bytes * '\u{FFFD}'.len_utf8()).clamp(*base, *end);
+                }
+            }
+        }
+        self.offset_non_bf(take, inclusive)
+    }
+
+    fn offset_non_bf(&mut self, take: usize, inclusive: bool) -> usize {
+        if take >= self.flush.flushed_tokens.len() {
+            return self.flush.emitted.len();
+        }
+        let emitted = self.flush.emitted;
+        let (part_len, common, ends_fffd, mismatch_fffd) = {
+            let part = self.remainder_str(take);
+            let c = common_char_prefix_len(part, emitted);
+            (
+                part.len(),
+                c,
+                part.ends_with('\u{FFFD}'),
+                part[c..].starts_with('\u{FFFD}'),
+            )
+        };
+        if common == part_len {
+            if !inclusive && ends_fffd {
+                let len = self.flush.flushed_tokens.len();
+                let limit = (take + 32).min(len);
+                let mut prev_len = part_len;
+                let mut changes = 0u8;
+                for k in (take + 1)..=limit {
+                    let (k_len, k_common) = {
+                        let p = self.remainder_str(k);
+                        (p.len(), common_char_prefix_len(p, emitted))
+                    };
+                    let absorbed = k_len == prev_len
+                        && k_common == common
+                        && self
+                            .tokenizer
+                            .decode(
+                                &self.flush.flushed_tokens[k - 1..k],
+                                self.flush.skip_special_tokens,
+                            )
+                            .is_ok_and(|s| !s.is_empty());
+                    if absorbed || (k_len < prev_len && k_common == common) {
+                        return common.saturating_sub('\u{FFFD}'.len_utf8());
+                    }
+                    if k_len != prev_len {
+                        changes += 1;
+                        if changes >= 3 || k_common > common {
+                            break;
+                        }
+                    }
+                    prev_len = k_len;
+                }
+            }
+            return common;
+        }
+        if inclusive && mismatch_fffd {
+            let len = self.flush.flushed_tokens.len();
+            let limit = (take + 32).min(len);
+            let mut prev_len = part_len;
+            let mut changes = 0u8;
+            let mut collapsed = false;
+            for k in (take + 1)..=limit {
+                let k_len = self.remainder_str(k).len();
+                if k_len == common {
+                    collapsed = true;
+                    break;
+                }
+                if k_len != prev_len {
+                    changes += 1;
+                    if changes >= 2 {
+                        break;
+                    }
+                }
+                prev_len = k_len;
+            }
+            if !collapsed {
+                if let Some(ch) = emitted[common..].chars().next() {
+                    if ch.len_utf8() > 1 {
+                        return common + ch.len_utf8();
+                    }
+                }
+            }
+        }
+        common
+    }
 }
 
 #[cfg(test)]

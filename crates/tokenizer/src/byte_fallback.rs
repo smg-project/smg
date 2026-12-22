@@ -734,22 +734,12 @@ impl ByteFallbackStream {
                 emitted: &out[before..],
                 skip_special_tokens: skip,
             };
-            prior = crate::sequence::window_output_offset(
-                self.tokenizer.as_ref(),
-                &flush,
-                pending_before,
-                false,
-            );
+            let mut resolver =
+                crate::sequence::WindowOffsetResolver::new(self.tokenizer.as_ref(), &flush);
+            prior = resolver.offset(pending_before, false);
             for (s, e) in marks.drain(..) {
-                let start = crate::sequence::window_output_offset(
-                    self.tokenizer.as_ref(),
-                    &flush,
-                    s,
-                    false,
-                );
-                let end =
-                    crate::sequence::window_output_offset(self.tokenizer.as_ref(), &flush, e, true)
-                        .max(start);
+                let start = resolver.offset(s, false);
+                let end = resolver.offset(e, true).max(start);
                 resolved.push(start..end);
             }
             w.clear_saved();
@@ -811,23 +801,23 @@ impl ByteFallbackStream {
         }
         let text = step.into_text();
         if !marks.is_empty() {
+            let anchor = &w.saved_ids[..w.saved_prefix_index];
+            let pending = &w.saved_ids[w.saved_prefix_index..];
+            let trimmed = self
+                .tokenizer
+                .finish_trimmed_len(anchor, pending, !seeded, skip);
             let flush = crate::sequence::WindowFlush {
-                anchor: &w.saved_ids[..w.saved_prefix_index],
+                anchor,
                 old_prefix: &w.saved_prefix,
-                flushed_tokens: &w.saved_ids[w.saved_prefix_index..],
+                flushed_tokens: &pending[..trimmed],
                 emitted: &text,
                 skip_special_tokens: skip,
             };
+            let mut resolver =
+                crate::sequence::WindowOffsetResolver::new(self.tokenizer.as_ref(), &flush);
             for (s, e) in marks.drain(..) {
-                let start = crate::sequence::window_output_offset(
-                    self.tokenizer.as_ref(),
-                    &flush,
-                    s,
-                    false,
-                );
-                let end =
-                    crate::sequence::window_output_offset(self.tokenizer.as_ref(), &flush, e, true)
-                        .max(start);
+                let start = resolver.offset(s, false);
+                let end = resolver.offset(e, true).max(start);
                 resolved.push(start..end);
             }
         }

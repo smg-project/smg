@@ -2077,4 +2077,219 @@ mod tests {
             vec![0..0]
         );
     }
+
+    #[test]
+    fn tracking_handles_generic_byte_chains_strip_skipped_bytes_gaps_and_finish_cut() {
+        // 1. Sequence([ByteLevel, Fuse]) generic window: [0 (EOS), 3] -> "éh", stop 0..2;
+        //    and [0xEF, 0xBF (EOS), 0xBD, "é"] -> "\u{FFFD}é", stop 0..3.
+        let seq_bl_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "\u{00C3}": 0,
+                    "\u{00A9}h": 3,
+                    "\u{00EF}": 4,
+                    "\u{00BF}": 5,
+                    "\u{00BD}": 6,
+                    "\u{00C3}\u{00A9}": 7
+                },
+                "merges": []
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                    {"type": "Fuse"}
+                ]
+            }
+        });
+        let seq_bl_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(seq_bl_file.path(), serde_json::to_vec(&seq_bl_def).unwrap()).unwrap();
+        let seq_bl_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(seq_bl_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(seq_bl_tok.clone(), StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [0u32, 3].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "éh");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..2]
+        );
+
+        let mut dec = StopSequenceDecoder::new(seq_bl_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [4u32, 5, 6, 7].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "\u{FFFD}é");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..3]
+        );
+
+        // 2. ByteFallback + Fuse + Strip(" ", 1, 0): [33, 196 (EOS), 170, 260] -> "éde", stop 0..2.
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("[UNK]".into(), serde_json::json!(0));
+        for byte in 0u32..=255 {
+            vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 1));
+        }
+        vocab.insert("de".into(), serde_json::json!(260));
+        let strip_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+                ]
+            }
+        });
+        let strip_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(strip_file.path(), serde_json::to_vec(&strip_def).unwrap()).unwrap();
+        let strip_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(strip_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(strip_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [33u32, 196, 170, 260].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "éde");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..2]
+        );
+
+        // 3. Special byte token <0x81> skipped (skip_special_tokens = true): [1, 131 (EOS), 99] -> "xa", stop 1..1.
+        let mut sp_vocab = serde_json::Map::new();
+        sp_vocab.insert("[UNK]".into(), serde_json::json!(0));
+        sp_vocab.insert("x".into(), serde_json::json!(1));
+        for byte in 0u32..=255 {
+            sp_vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
+        }
+        let sp_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{
+                "id": 0x81 + 2, "content": "<0x81>", "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": sp_vocab},
+            "decoder": {"type": "ByteFallback"}
+        });
+        let sp_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(sp_file.path(), serde_json::to_vec(&sp_def).unwrap()).unwrap();
+        let sp_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(sp_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(sp_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 131, 99].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "xa");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![1..1]
+        );
+
+        // 4. Finish tail cut with skipped EOS: [241, 193, 191, 258 (EOS), 241, 193, 191, 197].
+        let mut cut_vocab = serde_json::Map::new();
+        cut_vocab.insert("[UNK]".into(), serde_json::json!(0));
+        cut_vocab.insert("x".into(), serde_json::json!(1));
+        for byte in 0u32..=255 {
+            cut_vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
+        }
+        cut_vocab.insert("<eos>".into(), serde_json::json!(258));
+        let cut_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{
+                "id": 258, "content": "<eos>", "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": cut_vocab},
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+        });
+        let cut_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(cut_file.path(), serde_json::to_vec(&cut_def).unwrap()).unwrap();
+        let cut_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(cut_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec =
+            StopSequenceDecoder::new(cut_tok.clone(), StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [241u32, 193, 191, 258, 241, 193, 191, 197]
+            .iter()
+            .enumerate()
+        {
+            dec.process_token_into_tracking(id, &mut out, idx == 3, None)
+                .unwrap();
+        }
+        dec.finish_into(&mut out).unwrap();
+        assert_eq!(out, "\u{FFFD}\u{FFFD}");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![3..3]
+        );
+
+        // 5. Many repeated skipped EOS marks in an invalid run resolve linearly without rescanning.
+        let mut dec = StopSequenceDecoder::new(cut_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        dec.process_token_into_tracking(1, &mut out, false, None)
+            .unwrap();
+        dec.process_token_into_tracking(130, &mut out, false, None)
+            .unwrap();
+        for _ in 0..500 {
+            dec.process_token_into_tracking(258, &mut out, true, None)
+                .unwrap();
+        }
+        for _ in 0..3 {
+            dec.process_token_into_tracking(130, &mut out, false, None)
+                .unwrap();
+        }
+        assert_eq!(out, "x\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        let ranges: Vec<_> = dec.drain_resolved_stop_ranges().collect();
+        assert_eq!(ranges.len(), 500);
+        assert!(ranges.iter().all(|r| *r == (4..4)), "{:?}", &ranges[..3]);
+
+        // 6. Gapped ByteFallback vocab with absent ID 2 inside UTF-8 '€': [70 (EOS), 71, 2, 72, 1].
+        let gap_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "x": 1, "<0xE2>": 70, "<0x82>": 71, "<0xAC>": 72}
+            },
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+        });
+        let gap_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(gap_file.path(), serde_json::to_vec(&gap_def).unwrap()).unwrap();
+        let gap_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(gap_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(gap_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [70u32, 71, 2, 72, 1].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "€x");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..3]
+        );
+    }
 }
