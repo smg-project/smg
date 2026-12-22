@@ -352,7 +352,7 @@ impl EncodeLists<'_> {
         let read = || engine.worker_verdicts(&request.facts, &pools, loads, now, true);
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
-            .judged_by(Role::Prefill, verdicts.as_ref());
+            .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()));
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -385,7 +385,7 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts, laid);
-            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts

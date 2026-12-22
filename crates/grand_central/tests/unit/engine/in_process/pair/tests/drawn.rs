@@ -1042,6 +1042,200 @@ fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
 }
 
 #[test]
+fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccounted_load() {
+    use openai_protocol::model_card::ModelCard;
+
+    let make_decode = |url: String| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let prefills: Arc<[Arc<dyn Worker>]> = (0..8)
+        .map(|at| worker(format!("grpc://prefill-{at}:9000"), WorkerType::Prefill))
+        .collect();
+    let decodes: Arc<[Arc<dyn Worker>]> = (0..8)
+        .map(|at| make_decode(format!("grpc://decode-{at}:9000")))
+        .collect();
+    let host = Host::over(
+        (presets("power_of_two", "power_of_two"), Arc::default()),
+        prefills,
+        decodes,
+    );
+    let off_list = make_decode("grpc://off-list-decode:9000".to_owned());
+    for (i, w) in host.decodes.iter().enumerate() {
+        let n = if i % 2 == 0 { 2 } else { 3 };
+        for _ in 0..n {
+            w.increment_load();
+        }
+    }
+    for _ in 0..8 {
+        off_list.increment_load();
+    }
+    let make_load = |running: i32, active: f64| {
+        let mut load = one_rank_load(0, active, 0.0);
+        load.loads[0].num_running_reqs = running;
+        load.loads[0].max_total_num_tokens = 1_000_000;
+        load.loads[0].active_token_usage = Some(active);
+        load
+    };
+    let mut entries: Vec<_> = host
+        .decodes
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let load = if i % 2 == 0 {
+                make_load(2, 0.40)
+            } else {
+                make_load(0, 0.0)
+            };
+            (w.url().to_owned(), load)
+        })
+        .collect();
+    entries.push((off_list.url().to_owned(), make_load(8, 0.10)));
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        if url == off_list.url() {
+            Some(Arc::clone(&off_list))
+        } else {
+            host.decodes.iter().find(|w| w.url() == url).cloned()
+        }
+    });
+    assert_eq!(
+        loads.decode_active_kv_mean(MODEL),
+        106_250,
+        "off-list report moves model-a bucket mean from 200,000 to (1,600,000 + 100,000) / 16"
+    );
+    let classes = every(8, 8);
+    let every_prefill: Vec<u32> = (0..8).collect();
+    let every_decode: Vec<u32> = (0..8).collect();
+    let now = Instant::now();
+    let run = |seed: u64, places: [Option<&[u32]>; 2], admission: &dyn PairAdmission| {
+        let [prefill, decode] = &host.lists;
+        let lists = PairLists {
+            prefill: prefill.lent(),
+            decode: decode.lent(),
+            classes: &classes,
+            admission,
+            prefill_places: places[0],
+            decode_places: places[1],
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts { seed, ..facts() },
+            constraints: Constraints::default(),
+        };
+        lists.decide(&host.engine, Some(&loads), now, &mut request, None)
+    };
+    for seed in 0..64 {
+        let drawn = run(seed, [None, None], &OPEN);
+        let whole_none = run(seed, [Some(&every_prefill), None], &OPEN);
+        let whole_all = run(seed, [None, Some(&every_decode)], &OPEN);
+        assert_eq!(
+            format!("{drawn:?}"),
+            format!("{whole_none:?}"),
+            "seed {seed}: drawn and whole (decode_places=None) must agree"
+        );
+        assert_eq!(
+            format!("{drawn:?}"),
+            format!("{whole_all:?}"),
+            "seed {seed}: drawn and whole (decode_places=all) must agree"
+        );
+    }
+
+    // When an exact RefusedSet narrows the decode pool to two survivors (0 and 1), the accelerated
+    // drawn path (4 RECORDS_WRITTEN) and whole passes must use the same pair-scoped active KV mean
+    // and both pick decoder 0 over decoder 1.
+    use crate::engine::{records::RECORDS_WRITTEN, refused_places::RefusedSet};
+
+    #[derive(Debug)]
+    struct ExactTwoDecodes {
+        prefills: RefusedSet,
+        decodes: RefusedSet,
+    }
+    impl PairAdmission for ExactTwoDecodes {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, decode: usize) -> bool {
+            decode < 2
+        }
+        fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
+            (Some(&self.prefills), Some(&self.decodes))
+        }
+    }
+    let refused_decodes = RefusedSet::new(8);
+    for at in 2..8 {
+        refused_decodes.refuse(at);
+    }
+    let only_two = ExactTwoDecodes {
+        prefills: RefusedSet::new(8),
+        decodes: refused_decodes,
+    };
+    let expected_decode = worker_id(host.decodes[0].as_ref());
+    let run_at = |seed: u64, places: [Option<&[u32]>; 2], at: Instant| {
+        let [prefill, decode] = &host.lists;
+        let lists = PairLists {
+            prefill: prefill.lent(),
+            decode: decode.lent(),
+            classes: &classes,
+            admission: &only_two,
+            prefill_places: places[0],
+            decode_places: places[1],
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts { seed, ..facts() },
+            constraints: Constraints::default(),
+        };
+        lists.decide(&host.engine, Some(&loads), at, &mut request, None)
+    };
+    for seed in 0..32 {
+        let at = now + Duration::from_micros((seed + 1) * WINDOW_MICROS);
+        for (label, places) in [
+            ("drawn", [None, None]),
+            ("whole_none", [Some(&every_prefill[..]), None]),
+            ("whole_all", [None, Some(&every_decode[..])]),
+        ] {
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let decision = run_at(seed, places, at);
+            if label == "drawn" {
+                assert_eq!(
+                    RECORDS_WRITTEN.with(Cell::get),
+                    4,
+                    "seed {seed}: two-survivor RefusedSet must stay on accelerated drawn path"
+                );
+            }
+            let picked = decision
+                .pick()
+                .expect("a pick")
+                .targets
+                .first()
+                .expect("a target")
+                .pair
+                .expect("a pair")
+                .decode_id;
+            assert_eq!(
+                picked, expected_decode,
+                "seed {seed} ({label}): two-survivor RefusedSet must pick decoder 0"
+            );
+        }
+    }
+}
+
+#[test]
 fn pinned_dp_decode_ranks_price_active_kv_in_grand_central() {
     let prefills: Arc<[Arc<dyn Worker>]> = [worker(
         "grpc://prefill-0:9000".to_owned(),

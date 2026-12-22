@@ -574,17 +574,7 @@ fn check(scenario: &Scenario, batches: &[KvEventBatch], counts: &Counts) {
         (want.group_stores, want.group_removals),
         "{name}: group lane"
     );
-    const REASONS: [DropReason; 8] = [
-        DropReason::UnknownType,
-        DropReason::UnsupportedOwnership,
-        DropReason::NonLocalLocality,
-        DropReason::UnknownMedium,
-        DropReason::UnalignedBlocks,
-        DropReason::SelfReferencingHashes,
-        DropReason::Placeholder,
-        DropReason::Malformed,
-    ];
-    let dropped: BTreeMap<&'static str, u64> = REASONS
+    let dropped: BTreeMap<&'static str, u64> = DropReason::ALL
         .into_iter()
         .filter_map(|reason| {
             let count = counts.dropped(reason);

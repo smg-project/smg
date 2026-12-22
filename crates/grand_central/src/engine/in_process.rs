@@ -181,7 +181,7 @@ pub struct InProcess {
     document: Arc<ArcSwap<InForce>>,
     /// Usually published after the spec; see `number_first` in Self::apply for the lease exception.
     applied: AtomicU64,
-    /// [`Self::apply`] enables `sent.in_flight` with Release before publishing the spec. Guard
+    /// [`Self::apply`] enables `candidate.in_flight` with Release before publishing the spec. Guard
     /// paths that test this flag need just one Acquire load to see it's disabled.
     reads_in_flight: AtomicBool,
     words: AtomicU8,
@@ -918,7 +918,7 @@ impl InProcess {
     }
 
     /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
-    /// an unleased prefill's own guard): judges the worker's `sent.in_flight` members, then takes
+    /// an unleased prefill's own guard): judges the worker's `candidate.in_flight` members, then takes
     /// the lease's guard credit.
     pub(crate) fn replica_guard_added(
         door: &'static Self,
@@ -960,7 +960,9 @@ impl InProcess {
                 };
                 let now = Instant::now();
                 door.word_caught(|| {
-                    if admitted.restated_of_added(&target, &door.clock, now) {
+                    let (reopened, faults) = admitted.restated_of_added(&target, &door.clock, now);
+                    door.note_upkeep(faults);
+                    if reopened {
                         door.tickets.reported(&*document, now);
                     }
                 });
