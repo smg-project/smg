@@ -390,7 +390,8 @@ fn membership_update_and_warm_pass_prefill_single_list_cell_before_first_decisio
     );
     assert!(first_target(&after_remove).is_some());
 
-    // Status-only events must trigger zero made_of work on drain.
+    // Status-only events must warm nothing even when standing cells are cold.
+    objects.registry().publish_again();
     let obj_id = objects
         .registry()
         .get_id_by_url("http://s2:8000")
@@ -405,6 +406,12 @@ fn membership_update_and_warm_pass_prefill_single_list_cell_before_first_decisio
         take_made_of_calls(),
         0,
         "StatusChanged must perform zero made_of work"
+    );
+    let cold_model = model_gen(&objects, MODEL);
+    let lent = objects.lent(&cold_model, Role::Single);
+    assert!(
+        store.snapshot().front().members_kept(lent).is_none(),
+        "StatusChanged warms nothing"
     );
 }
 
@@ -1698,4 +1705,156 @@ async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
         "model warmed during sustained flood must perform zero builds on first decision"
     );
     assert!(first_target(&decision).is_some());
+}
+
+#[test]
+fn lagged_broadcast_eviction_recovers_via_warm_all_in_drain_and_run() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("power_of_two", 1))
+        .expect("spec applies");
+    ready(
+        &store,
+        &objects,
+        "lag-base",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let registry = objects.registry();
+    let base_id = registry
+        .get_id_by_url("http://lag-base:8000")
+        .expect("lag-base registered");
+    let now = Instant::now();
+
+    // Register first and flood 1100 StatusChanged after so the Registered event falls out of the
+    // 1024-event broadcast ring; only the warm_all fallback on TryRecvError::Lagged can warm it.
+    let mut drain_warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+    ready(
+        &store,
+        &objects,
+        "evicted-drain",
+        "evicted-drain-model",
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let drain_gen = model_gen(&objects, "evicted-drain-model");
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&drain_gen, Role::Single))
+            .is_none(),
+        "evicted-drain-model must start cold before lag recovery"
+    );
+    toggle_status(registry, &base_id, 1_100);
+
+    assert!(
+        drain_warmer.drain(),
+        "TryRecvError::Lagged must recover and keep the warmer open"
+    );
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&drain_gen, Role::Single))
+            .is_some(),
+        "warm_all fallback must fill the model whose Registered event was evicted"
+    );
+    let _ = take_made_of_calls();
+    let drain_decision = decide_single(
+        &store,
+        &objects,
+        frame_for("evicted-drain-model", 1, 1),
+        now,
+    );
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "first decision after TryRecvError::Lagged recovery must perform zero builds"
+    );
+    assert!(first_target(&drain_decision).is_some());
+
+    // Drive RecvError::Lagged inside run() with the same register-first eviction order.
+    let run_warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut run = pin!(run_warmer.run(stop_rx));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        run.as_mut().poll(&mut cx).is_pending(),
+        "startup poll must warm standing cells and park on select"
+    );
+
+    ready(
+        &store,
+        &objects,
+        "evicted-run",
+        "evicted-run-model",
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let run_gen = model_gen(&objects, "evicted-run-model");
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&run_gen, Role::Single))
+            .is_none(),
+        "evicted-run-model must start cold before RecvError::Lagged"
+    );
+    toggle_status(registry, &base_id, 1_100);
+
+    assert!(
+        run.as_mut().poll(&mut cx).is_pending(),
+        "RecvError::Lagged must not exit run() like Closed"
+    );
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&run_gen, Role::Single))
+            .is_some(),
+        "RecvError::Lagged must recover via warm_all and fill evicted-run-model"
+    );
+    let _ = take_made_of_calls();
+    let run_decision = decide_single(&store, &objects, frame_for("evicted-run-model", 2, 2), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "first decision after RecvError::Lagged recovery must perform zero builds"
+    );
+    assert!(first_target(&run_decision).is_some());
+
+    assert!(
+        run.as_mut().poll(&mut cx).is_pending(),
+        "run() must resume select after yield_now"
+    );
+    ready(
+        &store,
+        &objects,
+        "post-run-lag",
+        "post-run-lag-model",
+        Role::Single,
+        WireModes::GRPC,
+    );
+    assert!(
+        run.as_mut().poll(&mut cx).is_pending(),
+        "run() must process new events on its resubscribed receiver"
+    );
+    let post_gen = model_gen(&objects, "post-run-lag-model");
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&post_gen, Role::Single))
+            .is_some(),
+        "events arriving after RecvError::Lagged recovery must still be warmed"
+    );
+
+    stop_tx.send_replace(true);
+    assert!(
+        run.as_mut().poll(&mut cx).is_ready(),
+        "run() must exit cleanly once stop is set"
+    );
 }
