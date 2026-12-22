@@ -10,7 +10,7 @@ use std::sync::{
 #[cfg(feature = "in-process")]
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::runtime::PoolRoutingSummary;
+use smg_worker::runtime::{DecodeMembers, PoolRoutingSummary};
 #[cfg(feature = "controller")]
 use smg_worker::UNKNOWN_MODEL_ID;
 use smg_worker::{
@@ -290,6 +290,7 @@ pub(super) struct Cut {
     workers: [Arc<[Arc<dyn Worker>]>; 4],
     facts: [Box<[FixedFacts]>; 4],
     reach: [ListReach; 4],
+    decode_members: DecodeMembers,
     /// Indirection keeps the cell at two words while weak references retain the allocation.
     ring: OnceLock<Arc<MembersRing>>,
     pairs: pairs::PairSets,
@@ -325,7 +326,13 @@ impl Members {
     fn with_cells(&self, cut: Arc<Cut>) -> ByRole {
         let cells = std::array::from_fn(|at| {
             let whole = |summary: &&Arc<PoolRoutingSummary>| summary.len() == cut.workers[at].len();
-            ListCell::with_summary(self.summaries[at].as_ref().filter(whole).cloned())
+            let summary = self.summaries[at].as_ref().filter(whole).cloned();
+            let decode_members = if at == place(Role::Decode) {
+                cut.decode_members
+            } else {
+                DecodeMembers::default()
+            };
+            ListCell::with_members(summary, decode_members)
         });
         ByRole { cut, cells }
     }
@@ -426,11 +433,15 @@ impl Members {
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
         let mut reach: [Vec<Reach>; 4] = Default::default();
+        let mut decode_members = DecodeMembers::default();
         for (member, stated) in self.members.iter().zip(stated) {
             let Some(stated) = stated else {
                 continue;
             };
             let at = place(Role::from(*member.worker_type()));
+            if at == place(Role::Decode) {
+                decode_members.add_worker(member.as_ref());
+            }
             workers[at].push(Arc::clone(member));
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
@@ -439,6 +450,7 @@ impl Members {
             workers: workers.map(Into::into),
             facts: facts.map(Into::into),
             reach: reach.map(ListReach::new),
+            decode_members,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
             encode: OnceLock::new(),

@@ -29,7 +29,7 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
+                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, WorkerVerdicts,
                 DECODES, ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
@@ -182,7 +182,9 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        let (woke, faults) =
+            admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        own.note_upkeep(faults);
         (Some((load_limits, every && catches)), woke)
     }
 
@@ -280,7 +282,7 @@ impl<'d> Loaded<'_, 'd> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         first: bool,
-    ) -> Option<Verdicts<'m>> {
+    ) -> Option<WorkerVerdicts<'m>> {
         let spec = &self.document.spec;
         if spec.engine().seat_flags() & ADMISSIONS == 0
             || !pools.first()?.admits_ahead(spec, facts.model, facts.phase)
@@ -295,7 +297,14 @@ impl<'d> Loaded<'_, 'd> {
             && !limits.scheduled()
             && limits.before_count()
             && !limits.open();
-        Some(admitted.verdicts(limits, band).shut(shut))
+        let verdicts = admitted.verdicts(limits, band).shut(shut);
+        Some(if limits.reads_request() {
+            WorkerVerdicts::Sized(
+                verdicts.for_request(facts.prompt_size(), facts.max_output_tokens),
+            )
+        } else {
+            WorkerVerdicts::Plain(verdicts)
+        })
     }
 
     fn worker_limits<'m>(
@@ -323,7 +332,9 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        if admitted.refresh(&self.clock, now) {
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
@@ -940,7 +951,7 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.reported(loads, &self.clock, now);
+            self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
         }
     }
@@ -949,7 +960,9 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            return admitted.swept(&self.clock, now);
+            let (deferred, faults) = admitted.swept(&self.clock, now);
+            self.note_upkeep(faults);
+            return deferred;
         }
         admission::DeferredDrops::default()
     }
@@ -1021,6 +1034,31 @@ impl InProcess {
         }
     }
 
+    /// [`Self::wake_owed`] for a word no `word_caught` encloses, such as a guard's drop: a
+    /// waker's panic counts toward [`Self::unheard`] instead of unwinding.
+    #[inline(always)]
+    pub(super) fn wake_owed_in_word(&self, document: &InForce) {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.takes_owed()) {
+            self.woken_caught(document);
+        }
+        if admitted.is_some() && document.applied != self.applied.load(Acquire) {
+            self.wake_in_force_caught();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn woken_caught(&self, document: &InForce) {
+        self.word_caught(|| self.woken(document));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_in_force_caught(&self) {
+        self.word_caught(|| self.wake_in_force());
+    }
+
     #[cold]
     #[inline(never)]
     fn wake_in_force(&self) {
@@ -1040,7 +1078,7 @@ impl InProcess {
             }
         };
         if frees {
-            self.wake_owed(document);
+            self.wake_owed_in_word(document);
         }
     }
 

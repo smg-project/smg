@@ -204,12 +204,12 @@ fn a_share_of_auto_is_taken_by_every_gateway() {
 }
 
 #[test]
-fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
+fn candidate_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
     let spec: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
             "admissions":{"batch":{
-                "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.in_flight"}]}]},
+                "load_limits":{"single":[{"limit":4,"metrics":[{"name":"candidate.in_flight"}]}]},
                 "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
                     "queues":[{"priority":-1,"size":4,"timeout_ms":1000}]}}},
             "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
@@ -220,7 +220,7 @@ fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
     let local_stages = local.stage_table(None);
     assert!(
         local.hosted_policy(&spec, &local_stages).is_ok(),
-        "in-process gateway accepts sent.in_flight"
+        "in-process gateway accepts candidate.in_flight"
     );
 
     let remote = RouterConfig {
@@ -234,7 +234,7 @@ fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
             Err(SpecError::NotInBuild { ref path, .. })
                 if path == "admissions.batch.load_limits.single[0].metrics[0].name"
         ),
-        "controller-backed gateway rejects sent.in_flight"
+        "controller-backed gateway rejects candidate.in_flight"
     );
 
     let pre_enabled = StageRegistry::builtin().counting_worker_load();
