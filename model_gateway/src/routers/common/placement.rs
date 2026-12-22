@@ -648,14 +648,22 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let wait = ask_wait(held.as_ref());
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
+            let place = move || {
+                consenting(engine, move || match held {
+                    Some(_) => engine.place_by(request, held).0,
+                    None => place_named(engine, request, inputs.headers),
+                })
+            };
+            let (answer, selection) = if COUNTED {
+                InProcess::with_selection(place)
+            } else {
+                (place(), None)
+            };
             placed_of::<COUNTED>(
                 policies,
                 model_id,
                 cache_trace::observe(snapshot.pool(pool)),
-                consenting(engine, move || match held {
-                    Some(_) => engine.place_by(request, held).0,
-                    None => place_named(engine, request, inputs.headers),
-                }),
+                answer,
                 |miss| {
                     let empty = drawn_list(snapshot, pool, wire).is_empty();
                     let details = keep_miss(
@@ -673,10 +681,8 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             )
             .inspect(|placed| {
                 count_fallback(request.lifted_veto());
-                if COUNTED {
-                    if let Some(class) = request.selection() {
-                        observe_selection(placed.worker(), class);
-                    }
+                if let Some(class) = selection {
+                    observe_selection(placed.worker(), class);
                 }
             })
         }
@@ -733,7 +739,6 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
-    let selection = Cell::new(None);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -749,7 +754,6 @@ fn with_single_request<const REALTIME: bool, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
-    request.selection_kept = Some(&selection);
     request.ticket = inputs.hold.and_then(RequestHold::stated);
     if !REALTIME && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();

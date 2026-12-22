@@ -893,7 +893,10 @@ where
             match taken {
                 Ok(Some(mut placement)) => {
                     request.note_lifted(decided.decision.trace().lifted);
-                    request.note_selection(placement.overlap.of, &decided.decision);
+                    // Only a placement on the pick's first target states its overlap: an alternate takes no class.
+                    if placement.overlap.of != 0 {
+                        super::note_selection(&decided.decision);
+                    }
                     placement.routing_key = key;
                     Ok(placement)
                 }
@@ -1054,7 +1057,10 @@ fn try_pin_ahead<'a>(
     match taken? {
         Some(mut placement) => {
             request.note_lifted(decided.decision.trace().lifted);
-            request.note_selection(placement.overlap.of, &decided.decision);
+            // Only a placement on the pick's first target states its overlap: an alternate takes no class.
+            if placement.overlap.of != 0 {
+                super::note_selection(&decided.decision);
+            }
             placement.routing_key = key;
             Ok(Some(placement))
         }

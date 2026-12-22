@@ -730,7 +730,6 @@ impl<G: Generation> Asked<'_, G> {
         request: &PlaceRequest<'a>,
         gave_up: &mut Option<GivenUp>,
     ) -> Result<Placement<'a>, Unplaced> {
-        request.clear_selection();
         let Self {
             engine,
             objects,

@@ -12,12 +12,11 @@ use crate::{
         AppliedSpec,
     },
     engine::{
-        decision::{Decision, LiftedVeto, LimitAmount, Pick},
+        decision::{LiftedVeto, LimitAmount},
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
         framework::{EncodeItems, MatchedTaker, SingleTakers},
         prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds},
-        selection::SelectionClass,
         view::{
             tokens_or_text, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
         },
@@ -295,8 +294,6 @@ pub struct PlaceRequest<'a> {
     pub ticket: Option<Ticket>,
     pub(crate) unjudged: bool,
     pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
-    /// Cleared at placement entry; set only on an accepted classified first-target pick.
-    pub selection_kept: Option<&'a Cell<Option<SelectionClass>>>,
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
@@ -343,7 +340,6 @@ impl<'a> PlaceRequest<'a> {
             ticket: None,
             unjudged: false,
             lifted_veto_kept: None,
-            selection_kept: None,
             refusal_amount_kept: None,
             would_refuse_kept: None,
             refusal_block_kept: None,
@@ -370,29 +366,6 @@ impl<'a> PlaceRequest<'a> {
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
         self.refusal_amount_kept.and_then(Cell::get)
-    }
-
-    /// The accepted placement's cache-aware selection class, if the host lent a cell for it.
-    #[must_use]
-    pub fn selection(&self) -> Option<SelectionClass> {
-        self.selection_kept.and_then(Cell::get)
-    }
-
-    #[inline]
-    pub(super) fn clear_selection(&self) {
-        if let Some(kept) = self.selection_kept {
-            kept.set(None);
-        }
-    }
-
-    #[inline]
-    pub(super) fn note_selection(&self, overlap_of: u16, decision: &Decision) {
-        // Only a placement on the pick's first target states its overlap: an alternate takes no class.
-        if overlap_of != 0 {
-            if let Some(kept) = self.selection_kept {
-                kept.set(decision.pick().and_then(Pick::selection));
-            }
-        }
     }
 
     /// The accepted placement's fallback, if the host lent a cell for it.
