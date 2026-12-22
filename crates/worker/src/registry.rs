@@ -3748,6 +3748,8 @@ mod overload_edge {
             let current = self.workers.get(worker_id).map(|e| Arc::clone(e.value()));
             let old_base = current.as_deref().and_then(Self::ranked_dp_base);
             let new_base = entering.as_deref().and_then(Self::ranked_dp_base);
+            // Retire the old base before the entry changes and count the new one after it, so the
+            // index never names a base no live rank carries; while it lags, a 404 only masks more.
             if old_base != new_base {
                 if let Some(base) = old_base {
                     self.decrement_ranked_dp_base(base);
