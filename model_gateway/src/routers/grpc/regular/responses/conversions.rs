@@ -10,7 +10,7 @@ use openai_protocol::{
         MessageContent,
     },
     common::{
-        ChatLogProbs, ChatLogProbsContent, ContentPart, FunctionCallResponse, ImageUrl,
+        ChatLogProbs, ChatLogProbsContent, ContentPart, Detail, FunctionCallResponse, ImageUrl,
         JsonSchemaFormat, ResponseFormat, Tool, ToolCall, ToolChoice, ToolChoiceValue, TopLogProb,
         Usage,
     },
@@ -416,6 +416,15 @@ fn push_item(
                     StringOrContentParts::Array(parts) => {
                         match parts.iter().map(ResponseContentPart::text).collect() {
                             Some(text) => MessageContent::Text(text),
+                            None if parts.iter().any(|part| {
+                                matches!(part, ResponseContentPart::Refusal { .. })
+                            }) =>
+                            {
+                                return Err(ConversionError::UnsupportedContentPart {
+                                    part: "refusal",
+                                    why: "a function output carries no refusal",
+                                });
+                            }
                             None => response_parts_to_message_content(parts)?,
                         }
                     }
@@ -675,12 +684,20 @@ fn response_parts_to_message_content(
             }
             ResponseContentPart::InputImage {
                 image_url: Some(url),
+                detail,
                 ..
             } => {
                 parts.push(ContentPart::ImageUrl {
                     image_url: ImageUrl {
                         url: url.clone().into(),
-                        detail: None,
+                        // `original` has no chat tier and reads as absent.
+                        detail: match detail {
+                            Some(Detail::Low) => Some("low"),
+                            Some(Detail::High) => Some("high"),
+                            Some(Detail::Auto) => Some("auto"),
+                            Some(Detail::Original) | None => None,
+                        }
+                        .map(str::to_owned),
                         max_long_side_pixel: None,
                     },
                 });

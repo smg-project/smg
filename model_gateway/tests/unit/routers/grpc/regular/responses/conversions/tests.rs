@@ -1738,7 +1738,7 @@ fn a_function_output_keeps_its_image_in_the_tool_message() {
         "local-model",
         input(serde_json::json!([
             {"type": "input_text", "text": "Badge image:"},
-            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}
         ])),
     ))
     .expect("the chat route takes an image in a tool message");
@@ -1754,6 +1754,7 @@ fn a_function_output_keeps_its_image_in_the_tool_message() {
                     [ContentPart::Text { text }, ContentPart::ImageUrl { image_url }]
                         if text == "Badge image:"
                             && *image_url.url == "data:image/png;base64,iVBORw0KGgo="
+                            && image_url.detail.as_deref() == Some("low")
                 ),
                 "{parts:?}"
             );
@@ -1761,7 +1762,6 @@ fn a_function_output_keeps_its_image_in_the_tool_message() {
         other => panic!("the function output is a tool message with its parts: {other:?}"),
     }
 
-    // Text parts alone still join into one string.
     let text = responses_to_chat(&items_request(
         "local-model",
         input(serde_json::json!([
@@ -1779,7 +1779,6 @@ fn a_function_output_keeps_its_image_in_the_tool_message() {
         text.messages.last()
     );
 
-    // A part the chat pipeline has no form for is still refused by name.
     let refused = responses_to_chat(&items_request(
         "local-model",
         input(serde_json::json!([
@@ -1789,6 +1788,19 @@ fn a_function_output_keeps_its_image_in_the_tool_message() {
     .expect_err("the chat pipeline carries no file part");
     assert_eq!(refused.code(), "unsupported_content_part");
     assert!(refused.to_string().contains("\"input_file\""), "{refused}");
+
+    for output in [
+        serde_json::json!([{"type": "refusal", "refusal": "No."}]),
+        serde_json::json!([
+            {"type": "refusal", "refusal": "No."},
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+        ]),
+    ] {
+        let refused = responses_to_chat(&items_request("local-model", input(output)))
+            .expect_err("a refusal is the model's, not a tool's");
+        assert_eq!(refused.code(), "unsupported_content_part");
+        assert!(refused.to_string().contains("\"refusal\""), "{refused}");
+    }
 }
 
 #[test]
