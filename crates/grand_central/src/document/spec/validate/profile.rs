@@ -2,17 +2,21 @@ use std::{cmp::Ordering, sync::Arc};
 
 use super::{
     above_zero,
-    admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET, WINDOW_ELSEWHERE},
+    admission::{
+        limit_of, whole_percent, ABOVE_ZERO, CAPACITY_LEFT, LIMIT_BOUNDS, LIMIT_FORMS, NO_CAPACITY,
+        UNSET, WHOLE_HEADROOM, WINDOW_ELSEWHERE,
+    },
     at_least_one, at_or_above_zero, named_term,
     refusal::{check_capacity_refusals, check_refusal},
     unit_interval, At, Named, NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
-        AdmissionLoadLimit, Capacity, ConsistentHashParams, FilterSpec, FilterStage, HasRoomParams,
-        HashDepth, HashDepths, LeastCostParams, Needs, PickSpec, PickStage, ProfileSpec, ScoreSpec,
-        ScoreStage, SpecError, Unreported, ViewSpec, Written, COST_PARAMETER_LIMIT, MAX_SAMPLE,
-        RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
+        AdmissionLoadLimit, Capacity, ConsistentHashParams, FilterSpec, FilterStage,
+        HasCapacityParams, HasRoomParams, HashDepth, HashDepths, LeastCostParams, Needs, PickSpec,
+        PickStage, ProfileSpec, ScoreSpec, ScoreStage, SpecError, Unreported, ViewSpec, Written,
+        COST_PARAMETER_LIMIT, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS,
+        MAX_SAMPLE, RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
     },
     engine::framework::{Filter, Picker, Profile, Scorer, WeightedScorer},
     load::signals::{column_named, SignalColumn},
@@ -23,8 +27,11 @@ use crate::{
         least_load::LeastLoad,
     },
     stages::{
-        cost_terms::signal_named,
-        filters::{HasCapacity, HasRoomRule, HasRoomSignals},
+        cost_terms::{signal_named, Coefficients, CostTerm},
+        filters::{
+            percent_of, CapacityRule, CapacityTarget, HasCapacity, HasCapacityLimits, HasRoomRule,
+            HasRoomSignals,
+        },
         pickers::{BestWithTemperature, SampledBest},
         registry::{
             profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
@@ -634,11 +641,98 @@ fn filter_of(
 ) -> Result<Box<dyn Filter>, SpecError> {
     match stage {
         FilterStage::HasRoom(p) => has_room_of(p, from.signals, sent, at),
-        FilterStage::HasCapacity(p) => {
-            check_refusal(&p.refusal, at)?;
-            Ok(Box::new(HasCapacity))
-        }
+        FilterStage::HasCapacity(p) => has_capacity_of(p, from.signals, at),
     }
+}
+
+fn has_capacity_of(
+    p: &HasCapacityParams,
+    signals: &[SignalColumn],
+    at: &At,
+) -> Result<Box<dyn Filter>, SpecError> {
+    check_refusal(&p.refusal, at)?;
+    if p.limits.is_empty() {
+        return Ok(Box::new(HasCapacity));
+    }
+    if p.limits.len() > MAX_ADMISSION_LOAD_LIMITS {
+        return Err(at.bad("limits", p.limits.len(), "a list of at most 6 limits"));
+    }
+    let mut rules = Vec::with_capacity(p.limits.len());
+    for (i, lim) in p.limits.iter().enumerate() {
+        let la = At::new(format!("{}.limits[{i}]", at.0));
+        if let Some(Written(w)) = &lim.reopen_at_percent {
+            return Err(la.bad("reopen_at_percent", w, "left out: no hysteresis"));
+        }
+        if lim.metrics.is_empty() {
+            return Err(la.bad("metrics", "[]", "at least one metric with its name"));
+        }
+        let (mut terms, mut sigs) = (Vec::with_capacity(lim.metrics.len()), Vec::new());
+        let (mut request_tokens, mut output_tokens) = (0.0, 0.0);
+        for (j, metric) in lim.metrics.iter().enumerate() {
+            let (name, mult) = (metric.name.as_str(), metric.multiplier);
+            let ma = At::new(format!("{}.metrics[{j}]", la.0));
+            if lim.metrics[..j].iter().any(|prev| prev.name == name) {
+                return Err(ma.bad("name", name, "a name stated once"));
+            }
+            match name {
+                n if n.starts_with("sent.") => {
+                    return Err(ma.bad("name", name, "stateless metric only; no `sent.`"));
+                }
+                AdmissionLoadLimit::REQUEST_PROMPT_TOKENS => request_tokens = mult,
+                AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS => output_tokens = mult,
+                AdmissionLoadLimit::IN_FLIGHT => terms.push((CostTerm::InFlight, mult)),
+                n if n.starts_with("request.") => {
+                    return Err(ma.bad("name", name, "known `request.` or worker metric"));
+                }
+                n if n.starts_with("candidate.") => {
+                    return Err(ma.bad("name", name, "only `candidate.in_flight` is read"));
+                }
+                _ => match named_term(signals, &ma, "name", name)? {
+                    Named::Field(t) => terms.push((t, mult)),
+                    Named::Signal(s) => sigs.push((name, s, mult)),
+                },
+            }
+            if !(mult > 0.0 && mult <= COST_PARAMETER_LIMIT) {
+                return Err(ma.bad("multiplier", mult, ABOVE_ZERO));
+            }
+        }
+        sigs.sort_unstable_by_key(|&(w, ..)| w);
+        let limit = lim
+            .limit
+            .as_ref()
+            .ok_or_else(|| la.bad("limit", UNSET, LIMIT_FORMS))?;
+        let resolved = limit_of(limit, signals, &la)?;
+        if let Capacity::Fixed(v) = limit {
+            if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(v) {
+                return Err(la.bad("limit", v, LIMIT_BOUNDS));
+            }
+        }
+        if terms.is_empty() && sigs.is_empty() && !matches!(resolved, Some((_, Some(_)))) {
+            return Err(la.bad(
+                "metrics",
+                &lim.metrics[0].name,
+                "a worker metric or signal limit",
+            ));
+        }
+        let Some(headroom) = whole_percent(lim.headroom_percent, 0..=99) else {
+            return Err(la.bad("headroom_percent", lim.headroom_percent, WHOLE_HEADROOM));
+        };
+        let rest = 100 - headroom;
+        let target = match resolved {
+            Some((cap, None)) => CapacityTarget::Fixed(percent_of(cap, rest)),
+            Some((_, Some(column))) => CapacityTarget::Signal { column, rest },
+            None => CapacityTarget::RunningWindow { rest },
+        };
+        rules.push(CapacityRule {
+            loads: terms.iter().any(|&(t, _)| t.reads_load()),
+            terms: Coefficients::of(&terms),
+            request_tokens,
+            output_tokens,
+            signals: sigs.into_iter().map(|(_, s, m)| (s, m)).collect(),
+            target,
+        });
+    }
+    Ok(Box::new(HasCapacityLimits(rules.into_boxed_slice())))
 }
 
 pub(super) fn capacity_of(

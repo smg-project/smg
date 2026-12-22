@@ -25,7 +25,7 @@ pub use spec::{
     routing_key::{strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources, ISSUED_SESSION},
     AcrossRanks, Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
     AdmissionScheduler, AffinitySource, Assignment, BestParams, BestWithTemperatureParams,
-    BindingSpec, BoundedLoadParams, Bounds, BucketParams, CanarySpec, Capacity,
+    BindingSpec, BoundedLoadParams, Bounds, BucketParams, CanarySpec, Capacity, CapacityLimit,
     ConsistentHashParams, CostMargin, DecodePick, Digest, ExplainSpec, FilterSpec, FilterStage,
     HasCapacityParams, HasRoomParams, HeaderMatch, IndexKind, IndexSpec, KeySourceSpec,
     KvPressureParams, LeastCostParams, LeastLoadParams, LoadLimitMetric, Match, NamedPlugin, Needs,

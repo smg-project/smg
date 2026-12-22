@@ -673,12 +673,24 @@ fn limits_tokens(document: &PolicySpec) -> bool {
 }
 
 fn reads_output_limit(doc: &PolicySpec) -> bool {
-    use super::spec::AdmissionLoadLimit as Lim;
+    use super::spec::{AdmissionLoadLimit as Lim, FilterSpec, FilterStage, LoadLimitMetric};
     let out = Lim::REQUEST_MAX_OUTPUT_TOKENS;
-    let has = |l: &Lim| l.metrics.iter().any(|m| m.name == out);
-    doc.admissions
-        .iter()
-        .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
+    let has = |ms: &[LoadLimitMetric]| ms.iter().any(|m| m.name == out);
+    if doc.admissions.iter().any(|(n, a)| {
+        doc.names_admission(n) && a.load_limits.values().flatten().any(|l| has(&l.metrics))
+    }) {
+        return true;
+    }
+    let reached = doc.reached_profiles();
+    doc.profiles.iter().any(|(n, p)| {
+        reached(n)
+            && p.filter.iter().any(|f| match f {
+                FilterSpec::Params(FilterStage::HasCapacity(c)) => {
+                    c.limits.iter().any(|l| has(&l.metrics))
+                }
+                _ => false,
+            })
+    })
 }
 
 /// Exclude the `epd` encode side even for shadows and canaries. Its ring places

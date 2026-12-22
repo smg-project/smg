@@ -1414,3 +1414,129 @@ fn an_encode_item_rotates_only_among_the_encoders_the_plan_admits() {
     cycle.sort_unstable();
     assert_eq!(cycle, [vec![1, 2], vec![2, 1]]);
 }
+
+#[test]
+fn has_capacity_limits_governs_pairs_and_prefix_affinity_without_bypass() {
+    use crate::engine::{framework::PairPools, view::Role};
+
+    let build_pair = |refuse: bool| {
+        let yaml = format!(
+            "apiVersion: smg.policy/v1
+profiles:
+  prefill:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 2
+              metrics: [{{ name: candidate.in_flight }}]
+          refuse_when_all_overloaded: {refuse}
+    score: [prefix-affinity]
+    pick: best
+  decode:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 3
+              metrics: [{{ name: candidate.in_flight }}]
+          refuse_when_all_overloaded: {refuse}
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: {{ model: \"*\" }}
+    plan: pd-pair
+    profile:
+      prefill: prefill
+      decode: decode
+"
+        );
+        let spec: PolicySpec = serde_yaml::from_str(&yaml).expect("pair spec parses");
+        spec.validate().expect("pair spec validates")
+    };
+    let make_row = |pos: u32, in_flight: u32, role: Role| Candidate {
+        position: pos,
+        id: WorkerId(200 + u64::from(pos)),
+        role,
+        pair_class: 1,
+        in_flight,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        has_capacity: true,
+        has_room: true,
+        ..Candidate::default()
+    };
+    let pool = PoolFacts {
+        pool_size: 2,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+
+    let steer = build_pair(false);
+    let shed = build_pair(true);
+
+    // Even with prefix-affinity on prefill, explicit has-capacity.limits is not bypassed.
+    let prefills_one_free = [make_row(0, 2, Role::Prefill), make_row(1, 0, Role::Prefill)];
+    let decodes_free = [make_row(0, 0, Role::Decode)];
+    let pools = PairPools::of(&prefills_one_free, &decodes_free);
+    let decision = steer.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let pick = decision.pick().expect("free prefill picked");
+    assert_eq!(pick.targets.first().expect("p").position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+
+    // All prefills at limit -> steer falls back with Overload lift; shed refuses as Saturated.
+    let prefills_full = [make_row(0, 2, Role::Prefill), make_row(1, 3, Role::Prefill)];
+    let pools = PairPools::of(&prefills_full, &decodes_free);
+    let decision = steer.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let steered = decision.pick().expect("steered pair");
+    assert_eq!(steered.trace.lifted, LiftedVeto::Overload);
+    let refused = shed.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let Decision::Shed(shed_prefill) = refused else {
+        panic!("expected prefill shed");
+    };
+    assert_eq!(shed_prefill.reason, ShedReason::Saturated);
+    assert_eq!(shed_prefill.side, Some(PairSide::Prefill));
+
+    // Free prefill, all decodes at limit -> shed refuses on Decode side as Saturated.
+    let decodes_full = [make_row(0, 3, Role::Decode)];
+    let pools = PairPools::of(&prefills_one_free, &decodes_full);
+    let refused = shed.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let Decision::Shed(shed_decode) = refused else {
+        panic!("expected decode shed");
+    };
+    assert_eq!(shed_decode.reason, ShedReason::Saturated);
+    assert_eq!(shed_decode.side, Some(PairSide::Decode));
+    assert_eq!(shed_decode.trace.profile, 0);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn applied_spec_reads_output_limit_from_has_capacity_limits() {
+    use crate::document::AppliedSpec;
+
+    let yaml = "apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 1000
+              metrics:
+                - name: load.running
+                  multiplier: 100
+                - name: request.max_output_tokens
+          refuse_when_all_overloaded: true
+    pick: round-robin
+bindings:
+  - match: { model: \"*\" }
+    profile: default
+";
+    let doc: PolicySpec = serde_yaml::from_str(yaml).expect("parses");
+    let applied = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[])
+        .expect("applied spec builds");
+    assert!(applied.reads_output_limit());
+    assert!(applied.overload_without_load_limits(&doc).is_empty());
+}

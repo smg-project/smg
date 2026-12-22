@@ -54,10 +54,10 @@ pub use self::{
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasCapacityParams,
-        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
-        PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
-        WarmupSliceParams, Weight,
+        Capacity, CapacityLimit, ConsistentHashParams, CostMargin, FilterSpec, FilterStage,
+        HasCapacityParams, HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams,
+        PickSpec, PickStage, PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage,
+        SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };

@@ -14,7 +14,7 @@ use crate::{
 };
 #[cfg(feature = "in-process")]
 use crate::{
-    document::{Build, NamedBuilds},
+    document::{spec::FilterStage, Build, NamedBuilds},
     stages::filters::HasCapacity,
 };
 
@@ -50,9 +50,13 @@ fn has_overload_veto(profile: &ProfileSpec) -> bool {
 
 #[cfg(feature = "in-process")]
 fn needs_load_limit(profile: &ProfileSpec, steers: bool, sheds: bool) -> bool {
-    let capacity = |filter: &FilterSpec| filter.name() == HasCapacity.name();
+    let bare_capacity = |filter: &FilterSpec| match filter {
+        FilterSpec::Name(name) => name == HasCapacity.name(),
+        FilterSpec::Params(FilterStage::HasCapacity(p)) => p.limits.is_empty(),
+        _ => false,
+    };
     ((steers || sheds) && has_overload_veto(profile))
-        || (sheds && profile.filter.iter().any(capacity))
+        || (sheds && profile.filter.iter().any(bare_capacity))
 }
 
 impl PolicySpec {

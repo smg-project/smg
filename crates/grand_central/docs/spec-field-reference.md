@@ -107,6 +107,7 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
+| `limits` | list of limits | At most 6 limits; each has `limit`, `metrics`, optional `headroom_percent` (0 to 99); no `reopen_at_percent` or `sent.*` | `[]` | Stateless per-worker limits for this filter alone. Empty falls back to admission limits or built-in defaults. |
 | `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 (or `refusal.status`) when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
 | `refusal` | map | See [below](#refusal); multiple explicit blocks in one profile must agree | Status 503 and no header | How a request refused on overload is answered. |
 

@@ -296,3 +296,194 @@ fn the_healthy_filter_reads_the_hosts_mask_beside_the_rows_own_bits() {
     Healthy.retain(&facts, &pool, &Constraints::default(), &mut whole);
     assert_eq!(whole, [0, 1, 2, 3, 5]);
 }
+
+#[test]
+fn has_capacity_limits_evaluates_load_in_flight_request_window_and_signals() {
+    use crate::{
+        load::signals::{SignalCell, SignalCells},
+        stages::cost_terms::LoadField,
+    };
+
+    let make_rule =
+        |terms: &[(CostTerm, f64)], request_tokens, output_tokens, signals, target| CapacityRule {
+            loads: terms.iter().any(|&(t, _)| t.reads_load()),
+            terms: Coefficients::of(terms),
+            request_tokens,
+            output_tokens,
+            signals,
+            target,
+        };
+    let rule_load = make_rule(
+        &[
+            (CostTerm::InFlight, 100.0),
+            (CostTerm::Load(LoadField::Queued), 50.0),
+            (CostTerm::Load(LoadField::ResidentTokens), 1.0),
+            (CostTerm::Load(LoadField::WaitingUncachedTokens), 1.0),
+        ],
+        1.0,
+        2.0,
+        Box::default(),
+        CapacityTarget::Fixed(percent_of(1000.0, 90)),
+    );
+    let filter = HasCapacityLimits(Box::new([rule_load]));
+    assert_eq!(filter.name(), "has-capacity");
+    assert!(!filter.soft());
+    assert!(filter.row_wise());
+    assert!(!filter.refuses_by_reports());
+    assert!(filter.needs().loads);
+    assert!(filter.needs().prompt_size);
+    assert!(!filter.needs().signal_cells);
+    assert_eq!(RowTests::of(&[Box::new(filter)]), None);
+
+    let mut row_ok = candidate(0, 1);
+    row_ok.load = Some(LoadRow {
+        queued: 2,
+        resident_tokens: 100,
+        resident_counted: true,
+        waiting_uncached_tokens: 100,
+        ..LoadRow::default()
+    });
+    let mut row_at_ceiling = row_ok;
+    row_at_ceiling.position = 1;
+    row_at_ceiling.in_flight = 4;
+    let mut row_no_report = candidate(2, 1);
+    row_no_report.load = None;
+    let mut row_uncounted_resident = row_ok;
+    row_uncounted_resident.position = 3;
+    row_uncounted_resident
+        .load
+        .as_mut()
+        .unwrap()
+        .resident_counted = false;
+    let mut row_missing_waiting = row_ok;
+    row_missing_waiting.position = 4;
+    row_missing_waiting
+        .load
+        .as_mut()
+        .unwrap()
+        .waiting_uncached_tokens = 0;
+
+    let rows = [
+        row_ok,
+        row_at_ceiling,
+        row_no_report,
+        row_uncounted_resident,
+        row_missing_waiting,
+    ];
+    let filter = HasCapacityLimits(Box::new([make_rule(
+        &[
+            (CostTerm::InFlight, 100.0),
+            (CostTerm::Load(LoadField::Queued), 50.0),
+            (CostTerm::Load(LoadField::ResidentTokens), 1.0),
+            (CostTerm::Load(LoadField::WaitingUncachedTokens), 1.0),
+        ],
+        1.0,
+        2.0,
+        Box::default(),
+        CapacityTarget::Fixed(percent_of(1000.0, 90)),
+    )]));
+    let facts = RequestFacts {
+        prompt_tokens: 200,
+        max_output_tokens: 50,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let lifted = Constraints {
+        overload_lifted: true,
+        ..cx
+    };
+    let row_by_row: Vec<u32> = rows
+        .iter()
+        .filter(|r| filter.keep(&facts, r, &cx))
+        .map(|r| r.position)
+        .collect();
+    assert_eq!(row_by_row, [0, 2]);
+    let mut retained = kept(rows.len() as u32);
+    filter.retain(&facts, &rows, &cx, &mut retained);
+    assert_eq!(retained, row_by_row);
+
+    let mut lifted_kept = kept(rows.len() as u32);
+    filter.retain(&facts, &rows, &lifted, &mut lifted_kept);
+    assert_eq!(lifted_kept, [0, 1, 2, 3, 4]);
+    assert!(rows.iter().all(|r| filter.keep(&facts, r, &lifted)));
+
+    let window_filter = HasCapacityLimits(Box::new([make_rule(
+        &[(CostTerm::InFlight, 1.0)],
+        0.0,
+        0.0,
+        Box::default(),
+        CapacityTarget::RunningWindow { rest: 80 },
+    )]));
+    assert!(window_filter.needs().loads);
+    assert!(!window_filter.needs().prompt_size);
+    let mut w_under = candidate(0, 7);
+    w_under.load = Some(LoadRow {
+        max_running: 10,
+        ..LoadRow::default()
+    });
+    let mut w_at = candidate(1, 8);
+    w_at.load = Some(LoadRow {
+        max_running: 10,
+        ..LoadRow::default()
+    });
+    let mut w_zero = candidate(2, 50);
+    w_zero.load = Some(LoadRow {
+        max_running: 0,
+        ..LoadRow::default()
+    });
+    let w_none = candidate(3, 50);
+    let w_rows = [w_under, w_at, w_zero, w_none];
+    let mut w_kept = kept(w_rows.len() as u32);
+    window_filter.retain(&facts, &w_rows, &cx, &mut w_kept);
+    assert_eq!(w_kept, [0, 2, 3]);
+
+    let col_used = SignalColumn::new("used", "tokens", 0, Some(100));
+    let col_cap = SignalColumn::new("cap", "tokens", 1, Some(100));
+    let sig_filter = HasCapacityLimits(Box::new([make_rule(
+        &[],
+        0.0,
+        0.0,
+        Box::new([(col_used, 1.0)]),
+        CapacityTarget::Signal {
+            column: col_cap,
+            rest: 90,
+        },
+    )]));
+    assert!(!sig_filter.needs().loads);
+    assert!(sig_filter.needs().signal_cells);
+    let now = 500_000;
+    let cell = |value, sampled_at_micros| SignalCell {
+        value,
+        sampled_at_micros,
+    };
+    let cells = SignalCells::new(
+        vec![
+            cell(89.0, now),
+            cell(100.0, now),
+            cell(90.0, now),
+            cell(100.0, now),
+            cell(10.0, now),
+            cell(0.0, now),
+            cell(10.0, 1),
+            cell(100.0, now),
+            SignalCell::NONE,
+            SignalCell::NONE,
+        ],
+        2,
+    );
+    let sig_facts = RequestFacts {
+        now_micros: now,
+        signal_cells: Some(&cells),
+        ..RequestFacts::default()
+    };
+    let sig_rows = [
+        candidate(0, 0),
+        candidate(1, 0),
+        candidate(2, 0),
+        candidate(3, 0),
+        candidate(4, 0),
+    ];
+    let mut sig_kept = kept(sig_rows.len() as u32);
+    sig_filter.retain(&sig_facts, &sig_rows, &cx, &mut sig_kept);
+    assert_eq!(sig_kept, [0]);
+}

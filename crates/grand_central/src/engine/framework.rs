@@ -45,7 +45,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{NotTried, RowTests},
+        filters::{HasCapacityLimits, NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
@@ -6118,7 +6118,11 @@ impl Marks {
             0
         };
         let weighing = |stage: &WeightedScorer| stage.scorer.balances_load_against_affinity();
-        let weighs = if profile.scorers.iter().any(weighing) {
+        let has_own_limits = profile
+            .filters
+            .iter()
+            .any(|filter| (filter.as_ref() as &dyn Any).is::<HasCapacityLimits>());
+        let weighs = if !has_own_limits && profile.scorers.iter().any(weighing) {
             Self::WEIGHS
         } else {
             0

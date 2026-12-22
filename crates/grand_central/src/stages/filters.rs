@@ -1,7 +1,7 @@
 use std::{any::Any, sync::Arc};
 
 use crate::{
-    document::spec::Needs,
+    document::spec::{Needs, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         framework::Filter,
         id_set::IdSets,
@@ -547,6 +547,125 @@ impl Filter for HasRoomSignals {
         kept: &mut Vec<u32>,
     ) {
         self.retain_with(facts, candidates, kept, |row| row.load.as_ref());
+    }
+}
+
+const UNDER_SLACK: f64 = 1.0 - 4096.0 * f64::EPSILON;
+
+pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
+    if percent == 100 {
+        value
+    } else {
+        value * f64::from(percent) / 100.0
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CapacityTarget {
+    Fixed(f64),
+    Signal { column: SignalColumn, rest: u8 },
+    RunningWindow { rest: u8 },
+}
+
+#[derive(Debug)]
+pub(crate) struct CapacityRule {
+    pub(crate) terms: Coefficients,
+    pub(crate) request_tokens: f64,
+    pub(crate) output_tokens: f64,
+    pub(crate) signals: Box<[SignalTerm]>,
+    pub(crate) target: CapacityTarget,
+    pub(crate) loads: bool,
+}
+
+impl CapacityRule {
+    #[inline(always)]
+    fn asked(&self, facts: &RequestFacts<'_>) -> f64 {
+        f64::from(facts.max_output_tokens) * self.output_tokens
+            + f64::from(facts.prompt_size()) * self.request_tokens
+    }
+
+    #[inline(always)]
+    fn fits(&self, asked: f64, facts: &RequestFacts<'_>, row: &Candidate) -> bool {
+        let mut used = f64::from(facts.in_flight(row)) * self.terms.in_flight + asked;
+        if self.loads {
+            if let Some(report) = row.load.as_ref() {
+                let Some(sum) = self.terms.report_sum(report) else {
+                    return false;
+                };
+                used += sum;
+            }
+        }
+        if !self.signals.is_empty() {
+            let Some(cells) = facts.signal_cells.and_then(|c| c.row(row.position)) else {
+                return false;
+            };
+            for (sig, coeff) in &self.signals {
+                let Some(val) = sig.among(cells, sig.oldest(facts)) else {
+                    return false;
+                };
+                used += val.max(0.0) * coeff;
+            }
+        }
+        let bound = match &self.target {
+            CapacityTarget::Fixed(b) => *b,
+            CapacityTarget::Signal { column, rest } => match column.read(facts, row) {
+                Some(c) if c > 0.0 => percent_of(c.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), *rest),
+                _ => return false,
+            },
+            CapacityTarget::RunningWindow { rest } => {
+                match row.load.as_ref().map(|r| r.max_running) {
+                    Some(w) if w > 0 => percent_of(f64::from(w), *rest),
+                    _ => return true,
+                }
+            }
+        };
+        used < bound * UNDER_SLACK
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HasCapacityLimits(pub(crate) Box<[CapacityRule]>);
+
+impl Filter for HasCapacityLimits {
+    fn name(&self) -> &'static str {
+        HasCapacity.name()
+    }
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+    fn row_wise(&self) -> bool {
+        true
+    }
+    fn needs(&self) -> Needs {
+        let mut n = Needs::default();
+        for r in &self.0 {
+            n.loads |= r.loads || matches!(r.target, CapacityTarget::RunningWindow { .. });
+            n.prompt_size |= r.request_tokens != 0.0;
+            n.signal_cells |=
+                !r.signals.is_empty() || matches!(r.target, CapacityTarget::Signal { .. });
+        }
+        n
+    }
+    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+        cx.overload_lifted || self.0.iter().all(|r| r.fits(r.asked(facts), facts, c))
+    }
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: &[Candidate],
+        cx: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        if cx.overload_lifted {
+            return;
+        }
+        for rule in &self.0 {
+            let asked = rule.asked(facts);
+            kept.retain(|&i| rule.fits(asked, facts, &rows[i as usize]));
+            if kept.is_empty() {
+                return;
+            }
+        }
     }
 }
 

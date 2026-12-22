@@ -638,9 +638,17 @@
       ]
     },
     "HasCapacityParams": {
-      "description": "`has-capacity` with what its profile does where the filter refuses\nevery worker it may take on overload. Written bare, it leaves that to\nthe binding's other profiles and its overload block.",
+      "description": "`has-capacity` with its own stateless limits and what its profile does\nwhere the filter refuses every worker it may take on overload. Written bare,\nit leaves that to the binding's other profiles and its overload block.",
       "type": "object",
       "properties": {
+        "limits": {
+          "description": "Stateless per-worker limits for this filter alone. Empty falls back to\nthe admission's load limits or the built-in thresholds.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CapacityLimit"
+          },
+          "maxItems": 6
+        },
         "refuse_when_all_overloaded": {
           "description": "Refuse with `refusal.status` (default 503) when role load limits close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
           "type": "boolean"
@@ -651,6 +659,71 @@
         }
       },
       "additionalProperties": false
+    },
+    "CapacityLimit": {
+      "description": "One stateless per-worker limit inside `has-capacity.limits`.",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "description": "Each worker's limit: a number from 1e-12 to 1e12, `signal.<name>`, or `load.max_running`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Capacity",
+              "minimum": 1e-12,
+              "maximum": 1000000000000.0
+            },
+            {
+              "const": "load.max_running"
+            }
+          ]
+        },
+        "metrics": {
+          "description": "What is measured against the limit: at least one metric, summed by multiplier.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LoadLimitMetric"
+          },
+          "minItems": 1
+        },
+        "headroom_percent": {
+          "description": "Percentage kept free on each worker, a whole number from 0 to 99.",
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "maximum": 99,
+          "multipleOf": 1
+        },
+        "reopen_at_percent": {
+          "description": "Stateless filter limits keep no per-worker hysteresis; refused by path.",
+          "type": "null"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "limit",
+        "metrics"
+      ]
+    },
+    "LoadLimitMetric": {
+      "description": "One metric of a load limit: one value of a worker, and what one unit of\nit counts.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single` or `prefill` role takes `candidate.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name\nits admission. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
+          "type": "string"
+        },
+        "multiplier": {
+          "description": "What one unit of the value counts: a number above zero, at most\n1e15 (default 1).",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000000.0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
     },
     "RefusalSpec": {
       "description": "The `refusal` block of a rate limit, scheduler, or `has-capacity`: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
@@ -1937,27 +2010,6 @@
       "required": [
         "limit",
         "metrics"
-      ]
-    },
-    "LoadLimitMetric": {
-      "description": "One metric of a load limit: one value of a worker, and what one unit of\nit counts.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single` or `prefill` role takes `candidate.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name\nits admission. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
-          "type": "string"
-        },
-        "multiplier": {
-          "description": "What one unit of the value counts: a number above zero, at most\n1e15 (default 1).",
-          "type": "number",
-          "format": "double",
-          "exclusiveMinimum": 0,
-          "maximum": 1000000000000000.0
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name"
       ]
     },
     "AdmissionScheduler": {

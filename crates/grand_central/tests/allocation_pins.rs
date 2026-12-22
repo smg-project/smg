@@ -2354,3 +2354,84 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
 }
+
+#[test]
+fn has_capacity_limits_decision_after_the_first_allocates_nothing() {
+    let build = |refuse: bool| {
+        let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "limited": {
+                    "filter": [
+                        "healthy",
+                        {
+                            "has-capacity": {
+                                "limits": [
+                                    {
+                                        "limit": 1000,
+                                        "headroom_percent": 10,
+                                        "metrics": [
+                                            { "name": "candidate.in_flight", "multiplier": 10 },
+                                            { "name": "load.running", "multiplier": 50 },
+                                            { "name": "request.prompt_tokens" },
+                                            { "name": "request.max_output_tokens" }
+                                        ]
+                                    }
+                                ],
+                                "refuse_when_all_overloaded": refuse
+                            }
+                        }
+                    ],
+                    "score": ["least-requests"],
+                    "pick": "best"
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "limited" }]
+        }))
+        .expect("has-capacity.limits spec parses");
+        doc.validate().expect("has-capacity.limits spec validates")
+    };
+    let steer = build(false);
+    let shed = build(true);
+    let n = 512u32;
+    let view = fleet(n);
+    let pool = pool(n);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    let mut req = facts(1);
+    req.prompt_tokens = 100;
+    req.max_output_tokens = 50;
+    assert!(steer
+        .decide(&req, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let (decision, allocations) =
+        allocations_during(|| steer.decide(&req, &pool, &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(allocations, 0, "has-capacity.limits normal pick allocated");
+
+    let mut over = facts(2);
+    over.prompt_tokens = 2000;
+    assert!(steer
+        .decide(&over, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let (steered, allocations) =
+        allocations_during(|| steer.decide(&over, &pool, &view, &cx, &mut scratch));
+    assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
+    assert_eq!(
+        allocations, 0,
+        "has-capacity.limits steer fallback allocated"
+    );
+
+    assert!(shed
+        .decide(&over, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_none());
+    let (refused, allocations) =
+        allocations_during(|| shed.decide(&over, &pool, &view, &cx, &mut scratch));
+    assert!(refused.pick().is_none());
+    assert_eq!(allocations, 0, "has-capacity.limits shed allocated");
+}
