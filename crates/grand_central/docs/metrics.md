@@ -775,7 +775,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   An end that trues a request up counts no answer.
 
 - A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` count marks a request that passed that limit on its shared no-tenant or overflow fallback budget; requests that exceed either fallback budget count under `refused` or `would-refuse` with their `amount`.
+  A `no-tenant` or `past-bound` count marks a request that passed on its shared fallback budget.
+  Requests that exceed either fallback budget count under `refused` or `would-refuse` with their `amount`.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
   It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
@@ -833,7 +834,8 @@ A gateway under a controller writes none of these lines for a load limit that re
 
 It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 
-It warns once a spec for each cause when a rate limit by tenant routes requests to a shared fallback budget: requests with no tenant, and new tenants past that limit's 65,536 tracked tenants.
+It warns once a spec for each fallback cause on a limit by tenant.
+One covers requests with no tenant, and the other covers new tenants past 65,536 tracked tenants.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.

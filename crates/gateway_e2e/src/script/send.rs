@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     bed::Bed,
-    cell::{Role, SendStep},
+    cell::{Role, SendMethod, SendStep},
     http,
     receipts::{is_acceptable_inbound_id, Receipts, REQUEST_ID_HEADER},
 };
@@ -475,7 +475,7 @@ fn requests_in(
                     receipts.rebind(&send.name, number, selected);
                 }
             }
-            let request = if send.path.as_deref() == Some("/health_generate") {
+            let request = if send.method == SendMethod::Get {
                 client.get(&url)
             } else if typed {
                 client.post(&url).body(body.to_string())

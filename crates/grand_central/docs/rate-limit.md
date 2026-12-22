@@ -680,6 +680,7 @@ The rate stays two budgets a minute: each such gateway then refuses that key unt
 - A change of leader can lose charges or refunds after the last sample the standby applied.
   Without a matching copy, a limit starts full or keeps its own earlier spending after refill.
   Both replicas must support copies.
+  Fallback spending travels only to standbys that advertise `x-smg-rate-limit-fallbacks: 1`; older copy-capable standbys omit that header and receive tracked tenant rows alone during rolling upgrades.
 
 - What a gateway decides alone reaches no controller's count.
   A request whose answer came behind its ask's wait may be charged twice: at the controller and at its gateway.

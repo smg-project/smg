@@ -378,7 +378,7 @@ Leave a limit's `mode` out, and that limit only counts:
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` (passed on the shared no-tenant fallback budget) or `past-bound` (passed on the shared overflow fallback budget). Under `refused` and `would-refuse`, `amount` says what had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`. |
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by answer: `passed`, `refused`, `would-refuse`, `no-tenant`, or `past-bound` (the last two passed on shared fallbacks). Under `refused` and `would-refuse`, `amount` names the short budget. |
 | `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | With `shared: true` the limit holds one counter. Otherwise it holds one per tracked tenant (excluding the two fixed fallback buckets) until upkeep drops refilled counters. |
 | `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of charged requests at their good ends, by `kind`: `uncached`, `cached` or `output`. Only a limit that sets a kind of token has it. |
 

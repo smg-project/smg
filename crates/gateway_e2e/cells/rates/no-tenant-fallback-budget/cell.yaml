@@ -16,7 +16,7 @@ workers:
 script:
   # GET /health_generate in PD mode resolves no tenant and reaches Grand
   # Central with tenant hash 0 (no-tenant).
-  - send: { as: no-tenant, path: /health_generate, count: 4 }
+  - send: { as: no-tenant, path: /health_generate, method: GET, count: 4 }
   - send: { as: vip, count: 6, headers: { x-smg-tenant-id: vip } }
   - send: { as: plain, count: 3, headers: { x-smg-tenant-id: plain } }
 

@@ -546,3 +546,54 @@ fn a_refund_before_the_charge_leaves_both_parts_subject_to_their_limits() {
         }
     }
 }
+
+#[test]
+fn early_fallback_refusal_latches_warning_without_latching_speculative_checks() {
+    let limit = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true);
+    let limits = [limit];
+    assert_eq!(look_ahead(&limits, NOBODY, 100, MINUTE), None);
+    assert!(
+        limits[0].says().is_empty(),
+        "speculative check must not latch no-tenant warning"
+    );
+    assert_eq!(
+        look_ahead(&limits, NOBODY, 101, MINUTE),
+        Some(out_of(LimitAmount::InputTokens, 0))
+    );
+    assert_eq!(
+        limits[0].says(),
+        [Answer::NoTenant],
+        "definitive early refusal on no-tenant fallback must latch warning"
+    );
+
+    let count = u64::try_from(TENANTS).expect("a count that fits");
+    let overflow = tenant(count);
+    let by_tenant = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0);
+    let shared = Limit::new(RateLimitBy::Admission, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true);
+    for number in 0..count {
+        assert_eq!(
+            by_tenant.charge(tenant(number), 1, MINUTE, |_| ()),
+            Answer::Passed
+        );
+    }
+    let limits = [by_tenant, shared];
+    assert_eq!(look_ahead(&limits, overflow, 100, MINUTE), None);
+    assert!(
+        limits[0].says().is_empty(),
+        "speculative check must not latch past-bound warning"
+    );
+    assert_eq!(
+        look_ahead(&limits, overflow, 101, MINUTE),
+        Some(out_of(LimitAmount::InputTokens, 0))
+    );
+    assert_eq!(
+        limits[0].says(),
+        [Answer::PastBound],
+        "definitive early would-refuse on overflow fallback must latch warning"
+    );
+}

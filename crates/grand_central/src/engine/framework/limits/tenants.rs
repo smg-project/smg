@@ -7,8 +7,8 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 use super::{
-    tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Passed, Size, TakingAlone, Told,
-    Wait, Whole, EVERY, TENANTS,
+    tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed, Size, TakingAlone,
+    Told, Wait, Whole, EVERY, TENANTS,
 };
 // `Charged` and `Limit` are named only by doc links of this module.
 #[cfg(doc)]
@@ -27,7 +27,7 @@ pub(super) struct Shard<const N: usize>(Mutex<Counted<N>>);
 struct Counted<const N: usize> {
     counters: FxHashMap<u64, Counter<N>>,
     judged: Judged<N>,
-    past_bound: u64,
+    past_bound: bool,
     inherited: bool,
     told: Told,
 }
@@ -37,7 +37,7 @@ impl<const N: usize> Default for Counted<N> {
         Self {
             counters: FxHashMap::default(),
             judged: Judged::default(),
-            past_bound: 0,
+            past_bound: false,
             inherited: false,
             told: Told::default(),
         }
@@ -71,10 +71,9 @@ impl<const N: usize> Tenants<N> {
         (slot, budget): (usize, &Budget),
         (tokens, now): (impl Size, u64),
     ) -> (Answer, Option<LimitAmount>, u8) {
-        let mut held = self.fallbacks[slot].lock();
-        let (counter, judged, _) = &mut *held;
-        let room = counter.charge(budget, tokens, now);
-        match judged.count(room, || counter.lacks(budget, tokens)) {
+        let (c, j, _) = &mut *self.fallbacks[slot].lock();
+        let room = c.charge(budget, tokens, now);
+        match j.count(room, || c.lacks(budget, tokens)) {
             None => ([Answer::NoTenant, Answer::PastBound][slot], None, 1 << slot),
             lacked => (Answer::WouldRefuse, lacked, 1 << slot),
         }
@@ -103,9 +102,9 @@ impl<const N: usize> Tenants<N> {
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    *past_bound = 1;
-                    drop(shard);
-                    return self.charge_fallback((1, default), (tokens, now));
+                    let out = self.charge_fallback((1, default), (tokens, now));
+                    *past_bound |= out.0 == Answer::PastBound;
+                    return out;
                 }
                 free.insert(Counter::default())
             }
@@ -127,22 +126,20 @@ impl<const N: usize> Tenants<N> {
     fn enforce_fallback<W: Copy, S: Size>(
         &self,
         (slot, budget): (usize, &Budget),
-        ask: Ask<S>,
-        longest: &mut Wait,
+        (ask, longest): (Ask<S>, &mut Wait),
         rest: impl FnOnce(&mut Wait) -> Passed<W>,
     ) -> (Passed<W>, u8) {
-        let mut held = self.fallbacks[slot].lock();
-        let (counter, judged, _) = &mut *held;
-        counter.refill(budget, ask.now);
-        let wait = counter.wait(budget, ask.tokens);
+        let (c, j, _) = &mut *self.fallbacks[slot].lock();
+        c.refill(budget, ask.now);
+        let wait = c.wait(budget, ask.tokens);
         *longest = (*longest).max(wait);
-        let passed = judged.settle(counter, budget, ask.tokens, wait, rest(longest));
+        let passed = j.settle(c, budget, ask.tokens, wait, rest(longest));
         let cause = u8::from(passed.is_ok() || wait != Wait::None) << slot;
         (passed, cause)
     }
 
     /// Reserves a slot before recursing so refusals leave no counter and overflows use fallback.
-    pub(super) fn enforce<W: Copy, S: Size>(
+    pub(super) fn enforce<W: Marks, S: Size>(
         &self,
         (budget, default): (&Budget, &Budget),
         ask: Ask<S>,
@@ -150,7 +147,7 @@ impl<const N: usize> Tenants<N> {
         rest: impl FnOnce(&mut Wait) -> Passed<W>,
     ) -> (Passed<W>, u8) {
         if ask.tenant == 0 {
-            return self.enforce_fallback((0, default), ask, longest, rest);
+            return self.enforce_fallback((0, default), (ask, longest), rest);
         }
         let mut shard = self.shard(ask.tenant).0.lock();
         let Counted {
@@ -171,9 +168,9 @@ impl<const N: usize> Tenants<N> {
             }
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    *past_bound = 1;
-                    drop(shard);
-                    return self.enforce_fallback((1, default), ask, longest, rest);
+                    let out = self.enforce_fallback((1, default), (ask, longest), rest);
+                    *past_bound |= out.0.is_ok();
+                    return out;
                 }
                 let mut counter = Counter::default();
                 counter.refill(budget, ask.now);
@@ -193,19 +190,19 @@ impl<const N: usize> Tenants<N> {
 
     #[cold]
     pub(super) fn true_up_fallback(&self, slot: usize, budget: &Budget, end: impl End, now: u64) {
-        let mut held = self.fallbacks[slot].lock();
+        let (c, _, told) = &mut *self.fallbacks[slot].lock();
         if N == EVERY {
-            tell(&mut held.2, end);
+            tell(told, end);
         }
-        held.0.true_up(budget, end, now);
+        c.true_up(budget, end, now);
     }
 
-    /// A word made again ([`Charged::again`]) cannot say whether its request was counted, so a
-    /// shard that passed a tenant uncounted (here or on the preceding leader) refunds it nothing.
+    /// A word made again ([`Charged::again`]) cannot say whether the tenant's own slot saw the
+    /// charge, so a shard that routed one to the overflow bucket (here or before) refunds nothing.
     pub(super) fn true_up(
         &self,
         tenant: u64,
-        budget: &Budget,
+        budgets: (&Budget, &Budget),
         end: impl End,
         now: u64,
         again: bool,
@@ -221,10 +218,10 @@ impl<const N: usize> Tenants<N> {
         if N == EVERY {
             tell(told, end);
         }
-        if again && (*past_bound != 0 || *inherited) {
-            self.settle_taking(counters, tenant, budget, end, now);
+        if again && (*past_bound || *inherited) {
+            self.settle_taking(counters, tenant, budgets, end, now);
         } else {
-            self.settle_end(counters, tenant, budget, end, now);
+            self.settle_end(counters, tenant, budgets, end, now);
         }
     }
 
@@ -234,13 +231,13 @@ impl<const N: usize> Tenants<N> {
         &self,
         counters: &mut FxHashMap<u64, Counter<N>>,
         tenant: u64,
-        budget: &Budget,
+        budgets: (&Budget, &Budget),
         end: impl End,
         now: u64,
     ) {
         let taking = TakingAlone(end);
         if Counter::<N>::taken_from_by(taking) {
-            self.settle_end(counters, tenant, budget, taking, now);
+            self.settle_end(counters, tenant, budgets, taking, now);
         }
     }
 
@@ -248,7 +245,7 @@ impl<const N: usize> Tenants<N> {
         &self,
         counters: &mut FxHashMap<u64, Counter<N>>,
         tenant: u64,
-        budget: &Budget,
+        (budget, default): (&Budget, &Budget),
         end: impl End,
         now: u64,
     ) {
@@ -257,7 +254,8 @@ impl<const N: usize> Tenants<N> {
             Entry::Vacant(_) if !Counter::<N>::taken_from_by(end) => return,
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    return;
+                    let fb = &self.fallbacks[1];
+                    return fb.lock().0.true_up(default, TakingAlone(end), now);
                 }
                 free.insert(Counter::default())
             }
@@ -266,17 +264,16 @@ impl<const N: usize> Tenants<N> {
     }
 
     /// Reads the tenant's counter, or the matching fallback bucket under the default budget.
-    pub(super) fn inspect<R, F: FnOnce(&Budget, &Counter<N>, &mut Judged<N>) -> R>(
+    pub(super) fn inspect<R, F: FnOnce(&Budget, &Counter<N>, &mut Judged<N>, u8) -> R>(
         &self,
         (budget, default): (&Budget, &Budget),
         ask: Ask<impl Size>,
         read: F,
     ) -> R {
         let fallback = |slot: usize, read: F| {
-            let mut held = self.fallbacks[slot].lock();
-            let (counter, judged, _) = &mut *held;
+            let (counter, judged, _) = &mut *self.fallbacks[slot].lock();
             counter.refill(default, ask.now);
-            read(default, counter, judged)
+            read(default, counter, judged, 1 << slot)
         };
         if ask.tenant == 0 {
             return fallback(0, read);
@@ -288,13 +285,13 @@ impl<const N: usize> Tenants<N> {
         match counters.get_mut(&ask.tenant) {
             Some(counter) => {
                 counter.refill(budget, ask.now);
-                read(budget, counter, judged)
+                read(budget, counter, judged, 0)
             }
             None if self.held.load(Relaxed) >= TENANTS => {
                 drop(shard);
                 fallback(1, read)
             }
-            None => read(budget, &Counter::default(), judged),
+            None => read(budget, &Counter::default(), judged, 0),
         }
     }
 
@@ -314,9 +311,8 @@ impl<const N: usize> Tenants<N> {
                 self.held.fetch_sub(dropped, Relaxed);
             }
         }
-        let default = budget(0);
         for slot in &self.fallbacks {
-            slot.lock().0.refill(default, now);
+            slot.lock().0.refill(budget(0), now);
         }
     }
 
@@ -351,7 +347,7 @@ impl<const N: usize> Tenants<N> {
         let mut blocked = 0;
         for (index, shard) in self.shards.iter().enumerate() {
             let shard = shard.0.lock();
-            if shard.past_bound != 0 || shard.inherited {
+            if shard.past_bound || shard.inherited {
                 blocked |= 1 << index;
             }
             if rows.len() + shard.counters.len() > TENANTS {
@@ -359,9 +355,8 @@ impl<const N: usize> Tenants<N> {
             }
             rows.extend(shard.counters.iter().map(|(&key, &counter)| (key, counter)));
         }
-        let fallbacks = self.fallbacks.each_ref().map(|slot| slot.lock().0);
         rows.sort_unstable_by_key(|&(key, _)| key);
-        Some((rows, blocked, fallbacks))
+        Some((rows, blocked, self.fallbacks.each_ref().map(|s| s.lock().0)))
     }
 
     #[cfg(feature = "controller")]

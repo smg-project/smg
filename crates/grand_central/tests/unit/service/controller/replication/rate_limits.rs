@@ -2188,6 +2188,7 @@ fn a_promoted_standby_enforces_the_leaders_no_tenant_and_past_bound_fallback_spe
             },
             true,
         );
+        feed.rate_limit_fallbacks = true;
         if snapshot {
             assert!(batch(feed.look(leader.at)).resync_required);
             let mut staged = follower.staging();

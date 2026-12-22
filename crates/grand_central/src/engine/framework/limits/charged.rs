@@ -46,6 +46,7 @@ pub(crate) struct Charged {
     tenant: u64,
     tokens: u32,
     cached: u16,
+    /// Low `LIMIT_BITS` bits hold the admission index; high bits hold each limit's overflow mark.
     admission: u8,
     /// One bit per token limit by position in the admission's list ([`LIMITS`]).
     /// The high bits encode [`Again`]. A record with no limit bits has no other marks.

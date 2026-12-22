@@ -484,21 +484,21 @@ impl<const N: usize> Counters<N> {
         &self,
         (budget, default): (&Budget, &Budget),
         ask: Ask<impl Size>,
-        read: impl FnOnce(&Budget, &Counter<N>, &mut Judged<N>) -> R,
+        read: impl FnOnce(&Budget, &Counter<N>, &mut Judged<N>, u8) -> R,
     ) -> R {
         match self {
             Self::Admission(whole) => {
                 let mut held = whole.lock();
                 let (counter, judged, _) = &mut *held;
                 counter.refill(budget, ask.now);
-                read(budget, counter, judged)
+                read(budget, counter, judged, 0)
             }
             Self::Tenants(tenants) => tenants.inspect((budget, default), ask, read),
         }
     }
 
     fn can_refuse_early(&self, budgets: (&Budget, &Budget), ask: Ask) -> bool {
-        self.inspect(budgets, ask, |budget, counter, _| {
+        self.inspect(budgets, ask, |budget, counter, _, _| {
             counter.wait_before_estimate(budget, ask.tokens)
         })
         .is_some_and(|wait| wait != Wait::None)
@@ -883,9 +883,8 @@ impl Limit {
                 let (passed, cause) = tenants.enforce::<W, S>(budgets, ask, longest, rest);
                 if cause != 0 {
                     self.latch(cause);
-                    return passed.map(|rest| rest.behind_slot(usize::from(cause == PAST_BOUND)));
                 }
-                passed.map(|rest| rest.behind(true))
+                passed.map(|rest| rest.behind_slot(usize::from(cause == PAST_BOUND)))
             }
         }
     }
@@ -936,7 +935,8 @@ impl Limit {
                 counter.true_up(&self.budget, end, now);
             }
             Counters::Tenants(tenants) if tenant != 0 => {
-                tenants.true_up(tenant, self.budget_of(tenant), end, now, again);
+                let budgets = (self.budget_of(tenant), &self.budget);
+                tenants.true_up(tenant, budgets, end, now, again);
             }
             Counters::Tenants(tenants) => tenants.true_up_fallback(0, &self.budget, end, now),
         }
@@ -953,9 +953,10 @@ impl Limit {
     #[inline(always)]
     fn look_in<S: Size, const N: usize>(&self, counters: &Counters<N>, ask: Ask<S>) {
         let budgets = (self.budget_of(ask.tenant), &self.budget);
-        counters.inspect(budgets, ask, |budget, counter, judged| {
+        counters.inspect(budgets, ask, |budget, counter, judged, cause| {
             if let Some(amount) = counter.kept_out_by(budget, ask.tokens) {
                 count_by(&mut judged.would_refuse, amount);
+                self.latch(cause);
             }
         });
     }
@@ -992,7 +993,7 @@ impl Limit {
         rest: &[Self],
     ) -> Option<NoRoom> {
         let budgets = (self.budget_of(ask.tenant), &self.budget);
-        let check = |budget: &Budget, counter: &Counter<N>, judged: &mut Judged<N>| {
+        let check = |budget: &Budget, counter: &Counter<N>, judged: &mut Judged<N>, cause| {
             let wait = counter.wait_before_estimate(budget, ask.tokens)?;
             if self.enforces {
                 longest = longest.max(wait);
@@ -1005,6 +1006,7 @@ impl Limit {
                 } else {
                     count_by(&mut judged.would_refuse, amount);
                 }
+                self.latch(cause);
             }
             Some(refusal)
         };
@@ -1327,7 +1329,8 @@ const LIMIT_BITS: usize = 4;
 
 const LIMITS: u8 = (1 << LIMIT_BITS) - 1;
 
-// A word names a list's limits in those bits and its admission's place in one byte; a bound raised
+// A word names a list's limits in the low `LIMIT_BITS` bits. `Charged::admission` keeps its
+// admission's place in those bits and each limit's overflow mark above them, so a bound raised
 // past either fails to build here.
 const _: () = assert!(MAX_ADMISSION_LIMITS <= LIMIT_BITS);
 const _: () = assert!(MAX_ADMISSIONS <= 1 << LIMIT_BITS);

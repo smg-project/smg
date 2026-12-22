@@ -53,6 +53,7 @@ Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, 
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
 | `held` | `true`, on an open send to the gateway: the gateway holds the requests. The next step is an `until` of a metric that waits for them, or the cell is refused. | The step waits for the workers' count. |
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
+| `method` | `POST` or `GET`. A `GET` send takes neither `body` nor `prompt_tokens`. | `POST` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |

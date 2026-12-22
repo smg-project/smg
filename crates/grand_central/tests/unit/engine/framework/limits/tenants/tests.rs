@@ -18,11 +18,11 @@ impl<const N: usize> Tenants<N> {
     }
 
     pub(in crate::engine::framework::limits) fn uncounted_beside(&self, tenant: u64) -> u64 {
-        self.shard(tenant).0.lock().past_bound
+        u64::from(self.shard(tenant).0.lock().past_bound)
     }
 
     pub(in crate::engine::framework::limits) fn pass_uncounted_beside(&self, tenant: u64) {
-        self.shard(tenant).0.lock().past_bound = 1;
+        self.shard(tenant).0.lock().past_bound = true;
     }
 
     pub(in crate::engine::framework::limits) fn spent(&self, tenant: u64) -> Option<[f64; N]> {
