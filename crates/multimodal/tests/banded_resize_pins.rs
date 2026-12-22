@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::{Mutex, PoisonError};
 
-use common::counting_alloc::{Counting, OWN};
+use common::counting_alloc::{counted, Counting};
 use image::{DynamicImage, RgbImage};
 use llm_multimodal::{
     buffer_pool, configure_parallelism,
@@ -20,25 +20,6 @@ use llm_multimodal::{
 static GLOBAL: Counting = Counting;
 
 static POOL_GUARD: Mutex<()> = Mutex::new(());
-
-#[derive(Debug)]
-struct Count {
-    bytes: usize,
-    large: usize,
-}
-
-fn counted<T>(run: impl FnOnce() -> T) -> (T, Count) {
-    let before = OWN.get();
-    let out = run();
-    let after = OWN.get();
-    (
-        out,
-        Count {
-            bytes: after[1] - before[1],
-            large: after[2] - before[2],
-        },
-    )
-}
 
 fn drain_pool() -> usize {
     let first = buffer_pool::trim_if_quiet();
