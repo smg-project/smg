@@ -105,14 +105,6 @@ impl LoadOutcome {
         )
     }
 
-    pub(super) fn with_push(
-        self,
-        revision: u64,
-        rank_fresh_at: Option<Arc<[Option<Instant>]>>,
-    ) -> Self {
-        self.with_push_report(revision, rank_fresh_at, None)
-    }
-
     pub(super) fn with_push_report(
         mut self,
         revision: u64,
@@ -533,34 +525,18 @@ impl Reading {
         if self.retention_at.is_none() {
             return;
         }
-        let mut reported: Option<Instant> = None;
-        let mut placeholder: Option<Instant> = None;
         let mut busy_fresh: Option<Instant> = None;
         for (i, r) in self.load.loads.iter().enumerate() {
             if r.verdict_excluded {
                 continue;
             }
-            let at = fresh.get(i).copied().flatten();
-            let row_at = match (r.sampled_at, at) {
-                (Some(a), Some(b)) => a.max(b),
-                (a, b) => a.or(b).unwrap_or(self.sampled_at),
-            };
             if r.num_running_reqs > 0 || r.num_waiting_reqs > 0 {
+                let at = fresh.get(i).copied().flatten();
+                let row_at = r.sampled_at.max(at).unwrap_or(self.sampled_at);
                 busy_fresh = Some(busy_fresh.map_or(row_at, |p| p.max(row_at)));
             }
-            if report_fresh_at.is_none() {
-                let slot = if r.is_placeholder {
-                    &mut placeholder
-                } else {
-                    &mut reported
-                };
-                *slot = Some(slot.map_or(row_at, |p| p.max(row_at)));
-            }
         }
-        let report_at = report_fresh_at
-            .or(reported)
-            .or(placeholder)
-            .unwrap_or(self.sampled_at);
+        let report_at = report_fresh_at.unwrap_or(self.sampled_at);
         self.retention_at = busy_fresh.map(|busy| report_at.min(busy));
     }
 
@@ -5893,8 +5869,8 @@ mod tests {
             }],
             ..Default::default()
         });
-        let LoadOutcome::Report(buffered, _) =
-            LoadOutcome::report(Arc::clone(&load)).with_push(1, Some(Arc::from([Some(now)])))
+        let LoadOutcome::Report(buffered, _) = LoadOutcome::report(Arc::clone(&load))
+            .with_push_report(1, Some(Arc::from([Some(now)])), Some(now))
         else {
             panic!("expected report outcome");
         };
@@ -5940,9 +5916,11 @@ mod tests {
             ],
             ..Default::default()
         });
-        let LoadOutcome::Report(reading, _) =
-            LoadOutcome::report(load).with_push(1, Some(Arc::from([Some(now), None])))
-        else {
+        let LoadOutcome::Report(reading, _) = LoadOutcome::report(load).with_push_report(
+            1,
+            Some(Arc::from([Some(now), None])),
+            Some(now),
+        ) else {
             panic!("expected report outcome");
         };
         assert_eq!(
@@ -6005,13 +5983,19 @@ mod tests {
         state.publish(vec![
             (
                 Arc::clone(&d0),
-                LoadOutcome::report(report_at(1, 0.60, t_anchor))
-                    .with_push(1, Some(Arc::from([Some(t_fresh)]))),
+                LoadOutcome::report(report_at(1, 0.60, t_anchor)).with_push_report(
+                    1,
+                    Some(Arc::from([Some(t_fresh)])),
+                    Some(t_fresh),
+                ),
             ),
             (
                 Arc::clone(&d1),
-                LoadOutcome::report(report_at(4, 0.60, t_anchor))
-                    .with_push(2, Some(Arc::from([Some(t_fresh)]))),
+                LoadOutcome::report(report_at(4, 0.60, t_anchor)).with_push_report(
+                    2,
+                    Some(Arc::from([Some(t_fresh)])),
+                    Some(t_fresh),
+                ),
             ),
         ]);
         let snap = state.snapshot();
@@ -6059,13 +6043,19 @@ mod tests {
         state.publish(vec![
             (
                 Arc::clone(&d0),
-                LoadOutcome::report(report_at(1, 0.60, t_roundtrip_anchor))
-                    .with_push(3, Some(Arc::from([Some(t_roundtrip_fresh)]))),
+                LoadOutcome::report(report_at(1, 0.60, t_roundtrip_anchor)).with_push_report(
+                    3,
+                    Some(Arc::from([Some(t_roundtrip_fresh)])),
+                    Some(t_roundtrip_fresh),
+                ),
             ),
             (
                 Arc::clone(&d1),
-                LoadOutcome::report(report_at(4, 0.60, t_roundtrip_anchor))
-                    .with_push(4, Some(Arc::from([Some(t_roundtrip_fresh)]))),
+                LoadOutcome::report(report_at(4, 0.60, t_roundtrip_anchor)).with_push_report(
+                    4,
+                    Some(Arc::from([Some(t_roundtrip_fresh)])),
+                    Some(t_roundtrip_fresh),
+                ),
             ),
         ]);
         let roundtrip_snap = state.snapshot();
@@ -6123,8 +6113,11 @@ mod tests {
         let t_burst_fresh = tick();
         state.publish(vec![(
             Arc::clone(&d2),
-            LoadOutcome::report(report_at(1, 0.60, t_burst))
-                .with_push(5, Some(Arc::from([Some(t_burst_fresh)]))),
+            LoadOutcome::report(report_at(1, 0.60, t_burst)).with_push_report(
+                5,
+                Some(Arc::from([Some(t_burst_fresh)])),
+                Some(t_burst_fresh),
+            ),
         )]);
         let burst_snap = state.snapshot();
         assert_eq!(

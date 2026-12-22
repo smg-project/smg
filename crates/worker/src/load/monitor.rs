@@ -968,14 +968,26 @@ impl PushedFile {
             }
         }
         let freshness = self.freshness_for(&load);
+        let report_fresh = freshness.as_deref().and_then(|fresh| {
+            NewestSample::of_at(
+                load.loads
+                    .iter()
+                    .zip(fresh)
+                    .filter(|(r, _)| !r.verdict_excluded)
+                    .map(|(r, &at)| (r, r.sampled_at.max(at))),
+            )
+        });
         let mut observe = Vec::new();
         for (row, sample) in load.loads.iter().zip(&self.samples) {
             if !row.verdict_excluded && row.is_placeholder {
                 observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
             }
         }
-        let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe)
-            .with_push(self.revision, freshness);
+        let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
+            self.revision,
+            freshness,
+            report_fresh,
+        );
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -1096,12 +1108,39 @@ impl NewestSample {
         self.reported.or(self.placeholder)
     }
 
-    fn of<'a>(rows: impl IntoIterator<Item = &'a SchedulerLoadSnapshot>) -> Option<Instant> {
+    fn of_at<'a>(
+        rows: impl IntoIterator<Item = (&'a SchedulerLoadSnapshot, Option<Instant>)>,
+    ) -> Option<Instant> {
         let mut newest = Self::default();
-        for row in rows {
-            newest.note(row);
+        for (row, at) in rows {
+            newest.note_at(row.is_placeholder, at);
         }
         newest.get()
+    }
+
+    fn of<'a>(rows: impl IntoIterator<Item = &'a SchedulerLoadSnapshot>) -> Option<Instant> {
+        Self::of_at(rows.into_iter().map(|row| (row, row.sampled_at)))
+    }
+
+    /// Newest instant of rows on `pushed` ranks, capped at `poll_at` once a current row was polled.
+    fn poll_cutoff<'a>(
+        rows: impl IntoIterator<Item = (&'a SchedulerLoadSnapshot, Option<Instant>)>,
+        pushed: &[i32],
+        poll_at: Instant,
+    ) -> Instant {
+        let (mut newest, mut polled) = (Self::default(), false);
+        for (row, at) in rows {
+            if pushed.contains(&row.dp_rank) {
+                newest.note_at(row.is_placeholder, at);
+            } else {
+                polled = true;
+            }
+        }
+        match newest.get() {
+            Some(at) if polled => at.min(poll_at),
+            Some(at) => at,
+            None => poll_at,
+        }
     }
 }
 
@@ -2321,20 +2360,11 @@ impl<G: Generation> WorkerMonitor<G> {
                                         load.sampled_at = Some(at);
                                     }
                                 } else {
-                                    let mut cutoff = NewestSample::default();
-                                    let mut polled = false;
-                                    for row in load.current_ranks() {
-                                        if merged.pushed_ranks.contains(&row.dp_rank) {
-                                            cutoff.note(row);
-                                        } else {
-                                            polled = true;
-                                        }
-                                    }
-                                    load.sampled_at = Some(match cutoff.get() {
-                                        Some(at) if polled => at.min(sampled_at),
-                                        Some(at) => at,
-                                        None => sampled_at,
-                                    });
+                                    load.sampled_at = Some(NewestSample::poll_cutoff(
+                                        load.current_ranks().map(|r| (r, r.sampled_at)),
+                                        &merged.pushed_ranks,
+                                        sampled_at,
+                                    ));
                                 }
                             }
                         }
@@ -2351,27 +2381,15 @@ impl<G: Generation> WorkerMonitor<G> {
                             .as_deref()
                             .zip(response.as_ref())
                             .map(|(fresh, l)| {
-                                let mut cutoff = NewestSample::default();
-                                let mut polled = false;
-                                for (row, &at) in l.loads.iter().zip(fresh) {
-                                    if row.verdict_excluded {
-                                        continue;
-                                    }
-                                    if merged.pushed_ranks.contains(&row.dp_rank) {
-                                        let ts = match (row.sampled_at, at) {
-                                            (Some(a), Some(b)) => Some(a.max(b)),
-                                            (a, b) => a.or(b),
-                                        };
-                                        cutoff.note_at(row.is_placeholder, ts);
-                                    } else {
-                                        polled = true;
-                                    }
-                                }
-                                match cutoff.get() {
-                                    Some(at) if polled => at.min(poll_sampled_at),
-                                    Some(at) => at,
-                                    None => poll_sampled_at,
-                                }
+                                NewestSample::poll_cutoff(
+                                    l.loads
+                                        .iter()
+                                        .zip(fresh)
+                                        .filter(|(r, _)| !r.verdict_excluded)
+                                        .map(|(r, &at)| (r, r.sampled_at.max(at))),
+                                    &merged.pushed_ranks,
+                                    poll_sampled_at,
+                                )
                             });
                     (f.revision, freshness, report_fresh)
                 });

@@ -1016,6 +1016,15 @@ async fn stale_busy_push_with_fresh_idle_push_demotes_to_admission_only_on_failu
     };
     stale_poll.loads[2].num_running_reqs = 1;
     publish_poll_at(&monitor, &mixed_stale_poll_cutoff, poll_asked, stale_poll);
+    let snap = monitor.load_snapshot();
+    let (report, _, _, fresh) = snap
+        .report_fresh_for_worker(&mixed_stale_poll_cutoff)
+        .expect("mixed stale poll with buffered busy push published");
+    assert_eq!(report.loads[1].num_running_reqs, 1);
+    assert_eq!(
+        fresh,
+        Some([None, Some(expected_fresh), None, None].as_slice())
+    );
     monitor.load_state.publish(vec![(
         Arc::clone(&mixed_stale_poll_cutoff),
         LoadOutcome::Failed,
@@ -1048,6 +1057,15 @@ async fn stale_busy_push_with_fresh_idle_push_demotes_to_admission_only_on_failu
     let mut polled_busy = idle_poll();
     polled_busy.loads[2].num_running_reqs = 1;
     publish_poll_at(&monitor, &mixed_placeholder_only, poll_asked, polled_busy);
+    let snap = monitor.load_snapshot();
+    let (report, _, _, fresh) = snap
+        .report_fresh_for_worker(&mixed_placeholder_only)
+        .expect("mixed fresh poll with buffered placeholder published");
+    assert!(report.loads[3].is_placeholder);
+    assert_eq!(
+        fresh,
+        Some([None, None, None, Some(expected_fresh)].as_slice())
+    );
     monitor.load_state.publish(vec![(
         Arc::clone(&mixed_placeholder_only),
         LoadOutcome::Failed,
