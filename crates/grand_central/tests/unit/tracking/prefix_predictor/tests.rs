@@ -1328,6 +1328,7 @@ fn replay_window_accounts_for_protected_prefixes_and_earlier_evictions() {
     let mut without_evict = predictor
         .replay_window(
             [four.as_slice()].into_iter(),
+            &[],
             64,
             PrefixPredictor::REPLAY_WINDOW_CAP,
         )
@@ -1340,6 +1341,7 @@ fn replay_window_accounts_for_protected_prefixes_and_earlier_evictions() {
     let mut with_evict = predictor
         .replay_window(
             [other.as_slice(), four.as_slice()].into_iter(),
+            &[],
             128,
             PrefixPredictor::REPLAY_WINDOW_CAP,
         )
@@ -1363,13 +1365,13 @@ fn replay_window_returns_none_past_cap_on_large_predictor_or_budget() {
     let query = keys(SEED + 1, &[1, 2]);
     reset_replay_window_stats();
     assert!(deep
-        .replay_window([query.as_slice()].into_iter(), cap + 1, cap)
+        .replay_window([query.as_slice()].into_iter(), &[], cap + 1, cap)
         .is_none());
     assert_eq!(replay_window_stats(), (1, 0, 0));
 
     reset_replay_window_stats();
     assert!(deep
-        .replay_window([query.as_slice()].into_iter(), 64, cap)
+        .replay_window([query.as_slice()].into_iter(), &[], 64, cap)
         .is_none());
     let (calls, built, work) = replay_window_stats();
     assert_eq!((calls, built), (1, 0));
@@ -1382,9 +1384,45 @@ fn replay_window_returns_none_past_cap_on_large_predictor_or_budget() {
     }
     reset_replay_window_stats();
     assert!(wide
-        .replay_window([shared.as_slice()].into_iter(), 16, cap)
+        .replay_window([shared.as_slice()].into_iter(), &[], 16, cap)
         .is_none());
     let (calls, built, work) = replay_window_stats();
     assert_eq!((calls, built), (1, 0));
     assert!(work <= cap);
+}
+
+#[test]
+fn replay_window_limits_probe_ancestry_and_fallback_tracks_room_and_evictions() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut predictor = PrefixPredictor::new(257);
+    let chain_raw: Vec<u64> = (1..=257).collect();
+    let chain = keys(SEED, &chain_raw);
+    let other = keys(SEED + 1, &[1]);
+    predictor.record(&chain, worker(1), 1);
+
+    reset_replay_window_stats();
+    let mut sim = predictor
+        .replay_window([other.as_slice()].into_iter(), &[chain[256]], 10, cap)
+        .expect("probe key must not walk full 257-block ancestry");
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 1));
+    assert!(work <= 12);
+    sim.record_behind(&other, 0, worker(2), 2);
+    assert!(!sim.holds_key(chain[256], worker(1)));
+
+    assert!(predictor.evicts_key(chain[256], (None, None), &[], 1, 10));
+    assert!(!predictor.evicts_key(chain[255], (None, None), &[], 1, 10));
+    assert!(predictor.evicts_key(chain[255], (None, None), &[], 2, 12));
+
+    let mut shared = PrefixPredictor::new(6);
+    let four = keys(SEED + 2, &[1, 2, 3, 4]);
+    shared.record(&four, worker(2), 1);
+    shared.record(&four[..2], worker(1), 1);
+    let (held, room, keep, _) = shared.room_on(&four, worker(1));
+    assert_eq!((held, room), (2, 0));
+    let keep = keep.expect("shared end");
+    assert_eq!(
+        shared.room_after_evict(keep, worker(1), &[], 2, 12),
+        Some(4)
+    );
 }

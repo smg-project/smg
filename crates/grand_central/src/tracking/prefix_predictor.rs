@@ -454,14 +454,171 @@ impl PrefixPredictor {
     pub(crate) const REPLAY_WINDOW_CAP: usize = 256;
 
     #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn room_on(
+        &self,
+        keys: &[u64],
+        worker: WorkerId,
+    ) -> (usize, usize, Option<u32>, Option<u32>) {
+        let (have, keep) = self.depth(keys, keys.len(), Ask::Any);
+        let (held, own) = self
+            .places
+            .get(&worker)
+            .map_or((0, NONE), |&p| self.depth(keys, have, Ask::Holds(p)));
+        let (mut cur, mut protected) = (keep, 0usize);
+        while cur != NONE && protected < self.bound {
+            let block = self.block(cur);
+            protected += usize::from(!block.unheld()) * self.holders(block).len();
+            cur = block.before;
+        }
+        (
+            held,
+            self.bound.saturating_sub(protected),
+            (keep != NONE).then_some(keep),
+            (own != NONE).then_some(own),
+        )
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn evict_margin(
+        &self,
+        target: u32,
+        (keep, own): (u32, u32),
+        touched: &[u32],
+        excess: usize,
+        max_steps: usize,
+    ) -> Option<usize> {
+        if target == NONE || excess == 0 || max_steps == 0 || target == keep || target == own {
+            return None;
+        }
+        let max_steps = max_steps.min(Self::REPLAY_WINDOW_CAP);
+        let (mut freed, mut steps) = (0usize, 0usize);
+        let mut peel = |at: u32, in_waiting: bool| -> Option<Option<usize>> {
+            if at == keep {
+                return Some(None);
+            }
+            let b = self.block(at);
+            if b.after != 0 {
+                steps += 1;
+                return (steps >= max_steps).then_some(None);
+            }
+            if at == own {
+                return Some(None);
+            }
+            let mut cur = at;
+            loop {
+                if cur == target {
+                    return Some(Some(excess - freed));
+                }
+                let cb = self.block(cur);
+                freed += usize::from(!cb.unheld()) * self.holders(cb).len();
+                steps += 1;
+                if freed >= excess || steps >= max_steps {
+                    return Some(None);
+                }
+                let parent = cb.before;
+                if parent == NONE || parent == keep {
+                    return None;
+                }
+                let pb = self.block(parent);
+                if pb.after != 1
+                    || (in_waiting && !pb.unheld())
+                    || (!pb.unheld() && (pb.older != UNLISTED || touched.contains(&parent)))
+                {
+                    return None;
+                }
+                if parent == own {
+                    return Some(None);
+                }
+                cur = parent;
+            }
+        };
+        for (mut at, in_waiting) in [(self.waiting, true), (self.oldest, false)] {
+            while at != NONE {
+                let next = self.block(at).newer;
+                if at != keep && !touched.contains(&at) {
+                    if let Some(done) = peel(at, in_waiting) {
+                        return done;
+                    }
+                }
+                at = next;
+            }
+        }
+        for &at in touched {
+            if at == keep {
+                continue;
+            }
+            if let Some(done) = peel(at, false) {
+                return done;
+            }
+        }
+        None
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn evicts_key(
+        &self,
+        key: u64,
+        (keep, own): (Option<u32>, Option<u32>),
+        touched: &[u32],
+        excess: usize,
+        max_steps: usize,
+    ) -> bool {
+        self.find(key).is_some_and(|target| {
+            self.evict_margin(
+                target,
+                (keep.unwrap_or(NONE), own.unwrap_or(NONE)),
+                touched,
+                excess,
+                max_steps,
+            )
+            .is_some()
+        })
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn room_after_evict(
+        &self,
+        keep: u32,
+        worker: WorkerId,
+        touched: &[u32],
+        excess: usize,
+        max_steps: usize,
+    ) -> Option<usize> {
+        let mut rem = self.evict_margin(keep, (NONE, NONE), touched, excess, max_steps)?;
+        let (mut cur, mut steps) = (keep, 0usize);
+        while cur != NONE && rem > 0 && steps < Self::REPLAY_WINDOW_CAP {
+            let b = self.block(cur);
+            rem = rem.saturating_sub(usize::from(!b.unheld()) * self.holders(b).len());
+            steps += 1;
+            let parent = b.before;
+            if parent == NONE || self.block(parent).after != 1 {
+                cur = parent;
+                break;
+            }
+            cur = parent;
+        }
+        let place = self.places.get(&worker).copied();
+        let mut other = 0usize;
+        while cur != NONE && other < self.bound {
+            let b = self.block(cur);
+            let holders = usize::from(!b.unheld()) * self.holders(b).len();
+            let mine = usize::from(place.is_some_and(|p| self.passes(b, Ask::Holds(p))));
+            other += holders.saturating_sub(mine);
+            cur = b.before;
+        }
+        Some(self.bound.saturating_sub(other))
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn replay_window<'a>(
         &self,
         keys: impl Iterator<Item = &'a [u64]>,
+        probes: &[u64],
         budget: usize,
         cap: usize,
     ) -> Option<Self> {
         let mut work = 0usize;
-        let built = self.build_replay_window(keys, budget, cap, &mut work);
+        let built = self.build_replay_window(keys, probes, budget, cap, &mut work);
         #[cfg(test)]
         tests::note_replay_window(built.is_some(), work);
         built
@@ -471,6 +628,7 @@ impl PrefixPredictor {
     fn build_replay_window<'a>(
         &self,
         keys: impl Iterator<Item = &'a [u64]>,
+        probes: &[u64],
         budget: usize,
         cap: usize,
         work: &mut usize,
@@ -478,6 +636,10 @@ impl PrefixPredictor {
         if budget > cap {
             return None;
         }
+        let (limit, depth) = (
+            budget.saturating_add(budget / 2 + 1),
+            budget.saturating_add(1),
+        );
         let (mut seen, mut order) = (FxHashMap::<u32, u32>::default(), Vec::<u32>::new());
         let mut add =
             |seen: &mut FxHashMap<u32, u32>, order: &mut Vec<u32>, mut at: u32, mut left: usize| {
@@ -498,20 +660,6 @@ impl PrefixPredictor {
                 }
                 true
             };
-        for ks in keys {
-            for &k in ks {
-                let Some(at) = self.find(k) else {
-                    continue;
-                };
-                if !add(&mut seen, &mut order, at, usize::MAX) {
-                    return None;
-                }
-            }
-        }
-        let (limit, depth) = (
-            budget.saturating_add(budget / 2 + 1),
-            budget.saturating_add(1),
-        );
         let (mut waiting, mut lru) = (Vec::new(), Vec::new());
         for (mut cur, out) in [(self.waiting, &mut waiting), (self.oldest, &mut lru)] {
             while cur != NONE && out.len() < limit {
@@ -520,6 +668,24 @@ impl PrefixPredictor {
                 }
                 out.push(cur);
                 cur = self.block(cur).newer;
+            }
+        }
+        for ks in keys {
+            for &k in ks {
+                let Some(at) = self.find(k) else {
+                    continue;
+                };
+                if !add(&mut seen, &mut order, at, depth) {
+                    return None;
+                }
+            }
+        }
+        for &k in probes {
+            let Some(at) = self.find(k) else {
+                continue;
+            };
+            if !add(&mut seen, &mut order, at, 1) {
+                return None;
             }
         }
         let mut listed = vec![false; order.len()];
