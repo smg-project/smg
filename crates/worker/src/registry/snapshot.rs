@@ -8,12 +8,17 @@ use std::{
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
+use super::{ConnectionMode, Generation, PublishedModelAlias, RuntimeType, Worker, WorkerType};
 use crate::{
-    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
+    identity::{
+        basic::BasicWorker,
+        running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
+    },
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    model_card::ModelCard,
     pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
+    worker::ProviderType,
     UNKNOWN_MODEL_ID,
 };
 
@@ -320,6 +325,122 @@ impl InferencePoolCounts {
     }
 }
 
+type ProviderShape = (WorkerType, Wire, Option<ProviderType>);
+type CardEntry = (bool, Option<ProviderType>);
+pub type ExternalProviderGroup = (Option<ProviderType>, Vec<Arc<dyn Worker>>);
+
+/// Published per-model supporters (with effective provider) and non-default provider overrides.
+#[derive(Debug, Default)]
+pub struct ModelProviderGroup {
+    supporters: Vec<(Arc<dyn Worker>, Option<ProviderType>)>,
+    overrides: Vec<(Arc<dyn Worker>, ProviderType)>,
+}
+
+impl ModelProviderGroup {
+    pub fn supporters(&self) -> &[(Arc<dyn Worker>, Option<ProviderType>)] {
+        &self.supporters
+    }
+
+    pub fn overrides(&self) -> &[(Arc<dyn Worker>, ProviderType)] {
+        &self.overrides
+    }
+}
+
+#[derive(Debug, Default)]
+struct FleetModelIndex {
+    wildcards: Vec<Arc<dyn Worker>>,
+    by_model: FxHashMap<Box<str>, ModelProviderGroup>,
+    provider_shapes: Vec<ProviderShape>,
+    external_by_provider: Vec<ExternalProviderGroup>,
+}
+
+fn record_card_provider(out: &mut FxHashMap<Box<str>, CardEntry>, card: &ModelCard) {
+    if out.get(card.id.as_str()).is_none_or(|(canon, _)| !canon) {
+        out.insert(card.id.as_str().into(), (true, card.provider.clone()));
+    }
+    for alias in &card.aliases {
+        if !out.contains_key(alias.as_str()) {
+            out.insert(alias.as_str().into(), (false, card.provider.clone()));
+        }
+    }
+}
+
+impl FleetModelIndex {
+    fn build(members: &[Arc<dyn Worker>]) -> Self {
+        let mut index = Self::default();
+        let mut external_map = FxHashMap::<Option<ProviderType>, Vec<Arc<dyn Worker>>>::default();
+        let mut active_cards = FxHashMap::<Box<str>, CardEntry>::default();
+        let mut spec_cards = FxHashMap::<Box<str>, CardEntry>::default();
+
+        for worker in members {
+            let spec = &worker.metadata().spec;
+            let (wt, wire) = (
+                *worker.worker_type(),
+                RoutingSnapshot::wire_of(worker.as_ref()),
+            );
+            let default_prov = worker.default_provider();
+            let mut same = index
+                .provider_shapes
+                .iter()
+                .filter(|(w, wr, _)| (*w, *wr) == (wt, wire));
+            if same.clone().count() < 2 && !same.any(|(_, _, p)| p.as_ref() == default_prov) {
+                index
+                    .provider_shapes
+                    .push((wt, wire, default_prov.cloned()));
+            }
+            if wire.0 == RuntimeType::External {
+                external_map
+                    .entry(default_prov.cloned())
+                    .or_default()
+                    .push(Arc::clone(worker));
+            }
+
+            active_cards.clear();
+            worker.any_model(&mut |card| {
+                record_card_provider(&mut active_cards, card);
+                false
+            });
+            if active_cards.is_empty() {
+                index.wildcards.push(Arc::clone(worker));
+            }
+            spec_cards.clear();
+            if !spec.models.is_wildcard()
+                && worker
+                    .as_any()
+                    .downcast_ref::<BasicWorker>()
+                    .is_none_or(|b| !b.models_override().is_wildcard())
+            {
+                for card in spec.models.all() {
+                    record_card_provider(&mut spec_cards, card);
+                }
+            }
+            for (name, (_, active_prov)) in active_cards.drain() {
+                let spec_prov = spec_cards.remove(&name).and_then(|(_, p)| p);
+                let effective = active_prov.or(spec_prov).or_else(|| default_prov.cloned());
+                let group = index.by_model.entry(name).or_default();
+                group
+                    .supporters
+                    .push((Arc::clone(worker), effective.clone()));
+                if let Some(prov) = effective.filter(|p| Some(p) != default_prov) {
+                    group.overrides.push((Arc::clone(worker), prov));
+                }
+            }
+            for (name, (_, spec_prov)) in spec_cards.drain() {
+                if let Some(prov) = spec_prov.filter(|p| Some(p) != default_prov) {
+                    index
+                        .by_model
+                        .entry(name)
+                        .or_default()
+                        .overrides
+                        .push((Arc::clone(worker), prov));
+                }
+            }
+        }
+        index.external_by_provider = external_map.into_iter().collect();
+        index
+    }
+}
+
 /// A generation's workers sorted into routing pools, with their counts, built whole before any
 /// request reads it.
 pub struct RoutingSnapshot {
@@ -334,6 +455,7 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
+    fleet_models: Option<Box<FleetModelIndex>>,
 }
 
 /// The indexes are left out: they repeat the members, and the base URLs keyed
@@ -471,7 +593,15 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
+            fleet_models: None,
         }
+    }
+
+    fn of_fleet(
+        members: &Workers,
+        _aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        Some(Self::of_fleet_members(Arc::clone(members)))
     }
 
     fn members(&self) -> &Workers {
@@ -480,6 +610,48 @@ impl Generation for RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
+    /// Build a fleet generation carrying the published model and effective-provider index.
+    pub fn of_fleet_members(members: Workers) -> Self {
+        let mut snapshot = Self::of(members);
+        snapshot.fleet_models = Some(Box::new(FleetModelIndex::build(&snapshot.members)));
+        snapshot
+    }
+
+    pub fn wildcard_workers(&self) -> &[Arc<dyn Worker>] {
+        self.fleet_models.as_deref().map_or(&[], |i| &i.wildcards)
+    }
+
+    pub fn model_provider_group(&self, model_id: &str) -> Option<&ModelProviderGroup> {
+        self.fleet_models
+            .as_deref()
+            .and_then(|i| i.by_model.get(model_id))
+    }
+
+    pub fn external_provider_groups(&self) -> &[ExternalProviderGroup] {
+        self.fleet_models
+            .as_deref()
+            .map_or(&[], |i| &i.external_by_provider)
+    }
+
+    /// Whether members matching the optional filters carry more than one distinct
+    /// `default_provider()`, computed independently of live availability or health.
+    pub fn has_multiple_default_providers(
+        &self,
+        worker_type: Option<WorkerType>,
+        connection_mode: Option<ConnectionMode>,
+        runtime_type: Option<RuntimeType>,
+    ) -> bool {
+        let Some(index) = self.fleet_models.as_deref() else {
+            return false;
+        };
+        let mut first: Option<Option<&ProviderType>> = None;
+        index.provider_shapes.iter().any(|(wt, (rt, cm), prov)| {
+            worker_type.is_none_or(|f| *wt == f)
+                && connection_mode.is_none_or(|f| *cm == f)
+                && runtime_type.is_none_or(|f| *rt == f)
+                && *first.get_or_insert(prov.as_ref()) != prov.as_ref()
+        })
+    }
     pub fn pool(&self, pool: RoutingPool) -> &Workers {
         &self.pools[pool.index()]
     }
@@ -2141,5 +2313,104 @@ mod tests {
         let match_snap = RoutingSnapshot::of(Arc::from(distinct_members));
         assert!(match_snap.has_http_pd_pairs(PdPairingMode::Lenient));
         assert!(match_snap.has_http_pd_pairs(PdPairingMode::Strict));
+    }
+
+    #[test]
+    fn fleet_model_index_tracks_supporters_overrides_aliases_wildcards_and_shapes() {
+        use crate::worker::WorkerSpec;
+
+        let make_spec = |value: serde_json::Value| -> Arc<dyn Worker> {
+            let spec: WorkerSpec = serde_json::from_value(value).expect("worker spec");
+            Arc::new(BasicWorkerBuilder::from_spec(spec).build())
+        };
+
+        let proxy = make_spec(serde_json::json!({
+            "url": "http://proxy:8000",
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [
+                {"id": "spec-ant", "aliases": ["spec-ant-alias"], "provider": "anthropic"},
+                {"id": "plain-oai"},
+            ],
+        }));
+        let wildcard = make_spec(serde_json::json!({
+            "url": "http://wild:8000",
+            "runtime_type": "external",
+            "provider": "openai",
+        }));
+        let gemini = make_spec(serde_json::json!({
+            "url": "http://gemini:8000",
+            "runtime_type": "external",
+            "provider": "gemini",
+            "models": [{"id": "gemini-2.5"}],
+        }));
+        let local = Arc::new(
+            BasicWorkerBuilder::new("grpc://local:8000")
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new("llama-3"))
+                .build(),
+        ) as Arc<dyn Worker>;
+
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        registry.register(Arc::clone(&proxy)).expect("proxy");
+        registry.register(Arc::clone(&wildcard)).expect("wildcard");
+        registry.register(Arc::clone(&gemini)).expect("gemini");
+        registry.register(Arc::clone(&local)).expect("local");
+
+        let fleet = registry.global_generation();
+        assert_eq!(fleet.wildcard_workers().len(), 1);
+        assert!(Arc::ptr_eq(&fleet.wildcard_workers()[0], &wildcard));
+        assert!(fleet.has_multiple_default_providers(None, None, None));
+        assert!(fleet.has_multiple_default_providers(
+            Some(WorkerType::Regular),
+            Some(ConnectionMode::Http),
+            Some(RuntimeType::External),
+        ));
+        assert!(!fleet.has_multiple_default_providers(
+            Some(WorkerType::Prefill),
+            Some(ConnectionMode::Grpc),
+            Some(RuntimeType::Sglang),
+        ));
+        assert_eq!(fleet.external_provider_groups().len(), 2);
+
+        for key in ["spec-ant", "spec-ant-alias"] {
+            let group = fleet.model_provider_group(key).expect("spec-ant group");
+            assert_eq!(group.supporters().len(), 1);
+            assert!(Arc::ptr_eq(&group.supporters()[0].0, &proxy));
+            assert_eq!(group.supporters()[0].1, Some(ProviderType::Anthropic));
+            assert_eq!(group.overrides().len(), 1);
+            assert_eq!(group.overrides()[0].1, ProviderType::Anthropic);
+        }
+
+        // Active cards omit `spec-ant`, override `plain-oai` to Gemini, and test canonical > alias.
+        assert!(registry.refresh_models(
+            &proxy,
+            vec![
+                ModelCard::new("plain-oai")
+                    .with_alias("canon-wins")
+                    .with_provider(ProviderType::Gemini),
+                ModelCard::new("canon-wins").with_provider(ProviderType::Anthropic),
+            ],
+        ));
+        let updated = registry.global_generation();
+        let spec_only = updated
+            .model_provider_group("spec-ant")
+            .expect("spec-only override retained");
+        assert!(spec_only.supporters().is_empty());
+        assert_eq!(spec_only.overrides().len(), 1);
+        assert_eq!(spec_only.overrides()[0].1, ProviderType::Anthropic);
+
+        let canon = updated
+            .model_provider_group("canon-wins")
+            .expect("canonical key group");
+        assert_eq!(canon.supporters()[0].1, Some(ProviderType::Anthropic));
+        assert_eq!(canon.overrides()[0].1, ProviderType::Anthropic);
+
+        // Per-model snapshots do not allocate a fleet index.
+        let per_model = registry.generation("gemini-2.5");
+        assert!(per_model.model_provider_group("gemini-2.5").is_none());
+        assert!(per_model.wildcard_workers().is_empty());
     }
 }

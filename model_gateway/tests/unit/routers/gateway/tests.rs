@@ -5,7 +5,7 @@ use axum::{http::StatusCode, response::IntoResponse};
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
-    identity::basic::{RuntimeType, WorkerType},
+    identity::basic::{RuntimeType, Worker, WorkerType},
 };
 
 use super::*;
@@ -1625,6 +1625,357 @@ fn an_external_worker_sends_the_request_to_its_provider_router() {
         .select_router_for_request(Some("claude-3-5-sonnet"))
         .expect("the Anthropic router is mounted");
     assert_eq!(router.router_type(), "pd");
+}
+
+#[test]
+fn select_router_for_model_honors_set_models_provider_overrides_and_fallback() {
+    #[derive(Debug)]
+    struct NamedRouter(&'static str);
+
+    #[async_trait]
+    impl RouterTrait for NamedRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn router_type(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    let setup = |spec: serde_json::Value, initial_override: Option<Vec<ModelCard>>| {
+        let registry = Arc::new(WorkerRegistry::new());
+        let spec: openai_protocol::worker::WorkerSpec = serde_json::from_value(spec).unwrap();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        if let Some(cards) = initial_override {
+            worker.set_models(cards);
+        }
+        registry.register(Arc::clone(&worker)).unwrap();
+        let mut gateway = Gateway::new(Arc::clone(&registry));
+        gateway.enable_igw = true;
+        let gateway = Arc::new(gateway);
+        gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(NamedRouter("default")));
+        gateway.register_router(router_ids::HTTP_OPENAI, Arc::new(NamedRouter("openai")));
+        gateway.register_router(
+            router_ids::HTTP_ANTHROPIC,
+            Arc::new(NamedRouter("anthropic")),
+        );
+        gateway.register_router(router_ids::HTTP_GEMINI, Arc::new(NamedRouter("gemini")));
+        (registry, worker, gateway)
+    };
+
+    let (registry, worker, gateway) = setup(
+        serde_json::json!({
+            "url": "https://proxy.example.com",
+            "runtime_type": "external",
+            "models": [{"id": "proxy-model", "aliases": ["proxy-alias"]}],
+        }),
+        None,
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("proxy-model"))
+            .expect("providerless spec card falls back to OpenAI router")
+            .router_type(),
+        "openai"
+    );
+
+    assert!(registry.refresh_models(
+        &worker,
+        vec![ModelCard::new("proxy-model")
+            .with_alias("proxy-alias")
+            .with_provider(ProviderType::Anthropic)],
+    ));
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("proxy-model"))
+            .expect("set_models override routes to Anthropic router")
+            .router_type(),
+        "anthropic"
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("proxy-alias"))
+            .expect("active card alias routes to Anthropic router")
+            .router_type(),
+        "anthropic"
+    );
+
+    assert!(registry.refresh_models(&worker, vec![]));
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("proxy-model"))
+            .expect("cleared override falls back to spec card")
+            .router_type(),
+        "openai"
+    );
+
+    let (registry, wildcard, gateway) = setup(
+        serde_json::json!({
+            "url": "https://wildcard.example.com",
+            "runtime_type": "external",
+            "provider": "gemini",
+        }),
+        Some(vec![ModelCard::new("discovered-claude")
+            .with_alias("discovered-alias")
+            .with_provider(ProviderType::Anthropic)]),
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("discovered-claude"))
+            .expect("discovered card on wildcard worker routes to Anthropic router")
+            .router_type(),
+        "anthropic"
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("discovered-alias"))
+            .expect("active alias on wildcard worker routes to Anthropic router")
+            .router_type(),
+        "anthropic"
+    );
+
+    assert!(registry.refresh_models(&wildcard, vec![]));
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("discovered-claude"))
+            .expect("cleared override falls back to spec.provider")
+            .router_type(),
+        "gemini"
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("discovered-alias"))
+            .expect("cleared alias falls back to spec.provider")
+            .router_type(),
+        "gemini"
+    );
+
+    let (registry, spec_card_worker, gateway) = setup(
+        serde_json::json!({
+            "url": "https://spec-card.example.com",
+            "runtime_type": "external",
+            "provider": "gemini",
+            "models": [{"id": "spec-oai", "provider": "openai"}],
+        }),
+        None,
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("spec-oai"))
+            .expect("spec card provider wins over spec.provider")
+            .router_type(),
+        "openai"
+    );
+    assert!(registry.refresh_models(
+        &spec_card_worker,
+        vec![ModelCard::new("spec-oai").with_provider(ProviderType::Anthropic)],
+    ));
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("spec-oai"))
+            .expect("active card provider wins over spec card provider")
+            .router_type(),
+        "anthropic"
+    );
+    assert!(registry.refresh_models(&spec_card_worker, vec![ModelCard::new("spec-oai")]));
+    assert_eq!(
+        gateway
+            .select_router_for_request(Some("spec-oai"))
+            .expect("providerless active card falls back to spec card before spec.provider")
+            .router_type(),
+        "openai"
+    );
+}
+
+#[tokio::test]
+async fn select_router_and_worker_honors_set_models_provider_override_in_mixed_fleet() {
+    use smg_external_router::{known, ExternalRouterSpec};
+    use smg_worker::test_support::no_health_check;
+
+    use crate::routers::common::worker_selection::{SelectWorkerRequest, WorkerSelector};
+
+    #[derive(Debug)]
+    struct SpecRouter(ExternalRouterSpec);
+
+    #[async_trait]
+    impl RouterTrait for SpecRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn router_type(&self) -> &'static str {
+            self.0.backend
+        }
+    }
+
+    let make_worker = |spec: serde_json::Value| -> Arc<dyn Worker> {
+        let spec: openai_protocol::worker::WorkerSpec = serde_json::from_value(spec).unwrap();
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        )
+    };
+
+    let build_gateway = |registry: &Arc<WorkerRegistry>| {
+        let mut gateway = Gateway::new(Arc::clone(registry));
+        gateway.enable_igw = true;
+        let gateway = Arc::new(gateway);
+        gateway.register_router(router_ids::HTTP_OPENAI, Arc::new(SpecRouter(known::OPENAI)));
+        gateway.register_router(
+            router_ids::HTTP_ANTHROPIC,
+            Arc::new(SpecRouter(known::ANTHROPIC)),
+        );
+        gateway.register_router(router_ids::HTTP_GEMINI, Arc::new(SpecRouter(known::GEMINI)));
+        gateway
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let proxy = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18120",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "proxy-claude", "aliases": ["proxy-claude-alias"]}],
+    }));
+    let gemini = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18121",
+        "runtime_type": "external",
+        "provider": "gemini",
+        "models": [{"id": "gemini-2.5"}],
+    }));
+    registry.register(Arc::clone(&proxy)).unwrap();
+    registry.register(Arc::clone(&gemini)).unwrap();
+    assert!(registry.refresh_models(
+        &proxy,
+        vec![ModelCard::new("proxy-claude")
+            .with_alias("proxy-claude-alias")
+            .with_provider(ProviderType::Anthropic)],
+    ));
+
+    let gateway = build_gateway(&registry);
+    let selector = WorkerSelector::new(&registry);
+
+    for model in ["proxy-claude", "proxy-claude-alias"] {
+        let chosen = gateway
+            .select_router_for_request(Some(model))
+            .expect("gateway selects provider router for overridden model");
+        let spec = chosen
+            .as_any()
+            .downcast_ref::<SpecRouter>()
+            .expect("chosen router carries spec")
+            .0;
+        assert_eq!(spec.router_id, known::ANTHROPIC.router_id);
+
+        let picked = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: model,
+                router: Some(spec),
+                ..Default::default()
+            })
+            .await
+            .expect("chosen provider router must select the overridden proxy in a mixed fleet");
+        assert_eq!(picked.url(), "http://127.0.0.1:18120");
+    }
+
+    assert!(registry.refresh_models(&proxy, vec![]));
+    let chosen_after_clear = gateway
+        .select_router_for_request(Some("proxy-claude"))
+        .expect("cleared override falls back to OpenAI router");
+    let spec_after_clear = chosen_after_clear
+        .as_any()
+        .downcast_ref::<SpecRouter>()
+        .expect("chosen router carries spec")
+        .0;
+    assert_eq!(spec_after_clear.router_id, known::OPENAI.router_id);
+    let picked_after_clear = selector
+        .select_worker(&SelectWorkerRequest {
+            model_id: "proxy-claude",
+            router: Some(spec_after_clear),
+            ..Default::default()
+        })
+        .await
+        .expect("OpenAI router selects proxy once override is cleared");
+    assert_eq!(picked_after_clear.url(), "http://127.0.0.1:18120");
+
+    let registry2 = Arc::new(WorkerRegistry::new());
+    let providerless = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18122",
+        "runtime_type": "external",
+        "models": [{"id": "providerless-claude"}],
+    }));
+    let openai = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18123",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "gpt-4o"}],
+    }));
+    registry2.register(Arc::clone(&providerless)).unwrap();
+    registry2.register(Arc::clone(&openai)).unwrap();
+    assert!(registry2.refresh_models(
+        &providerless,
+        vec![ModelCard::new("providerless-claude").with_provider(ProviderType::Anthropic)],
+    ));
+
+    let gateway2 = build_gateway(&registry2);
+    let chosen2 = gateway2
+        .select_router_for_request(Some("providerless-claude"))
+        .expect("gateway selects Anthropic router for providerless proxy override");
+    let spec2 = chosen2
+        .as_any()
+        .downcast_ref::<SpecRouter>()
+        .expect("chosen router carries spec")
+        .0;
+    assert_eq!(spec2.router_id, known::ANTHROPIC.router_id);
+    let picked2 = WorkerSelector::new(&registry2)
+        .select_worker(&SelectWorkerRequest {
+            model_id: "providerless-claude",
+            router: Some(spec2),
+            ..Default::default()
+        })
+        .await
+        .expect("Anthropic router must select providerless proxy with Anthropic override");
+    assert_eq!(picked2.url(), "http://127.0.0.1:18122");
+
+    let single_registry = Arc::new(WorkerRegistry::new());
+    let gw_a = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18124",
+        "runtime_type": "external",
+        "models": [{"id": "gemini-2.5-pro", "provider": "gemini"}],
+    }));
+    let gw_b = make_worker(serde_json::json!({
+        "url": "http://127.0.0.1:18125",
+        "runtime_type": "external",
+        "models": [{"id": "llama-3"}],
+    }));
+    single_registry.register(Arc::clone(&gw_a)).unwrap();
+    single_registry.register(Arc::clone(&gw_b)).unwrap();
+
+    let single_gateway = Arc::new(Gateway::new(Arc::clone(&single_registry)));
+    single_gateway.register_router(router_ids::HTTP_OPENAI, Arc::new(SpecRouter(known::OPENAI)));
+    let single_chosen = single_gateway
+        .select_router_for_request(Some("gemini-2.5-pro"))
+        .expect("single-router mode uses default OpenAI router");
+    let single_spec = single_chosen
+        .as_any()
+        .downcast_ref::<SpecRouter>()
+        .expect("chosen router carries spec")
+        .0;
+    assert_eq!(single_spec.router_id, known::OPENAI.router_id);
+    let single_picked = WorkerSelector::new(&single_registry)
+        .select_worker(&SelectWorkerRequest {
+            model_id: "gemini-2.5-pro",
+            router: Some(single_spec),
+            ..Default::default()
+        })
+        .await
+        .expect("single-router OpenAI mode must select providerless worker serving Gemini card");
+    assert_eq!(single_picked.url(), "http://127.0.0.1:18124");
 }
 
 #[test]

@@ -18,7 +18,12 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn api_key(&self) -> Option<&String>;
     fn model_id(&self) -> &str;
     fn is_healthy(&self) -> bool;
+    /// Spec-only provider for `model_id`; prefer [`Self::effective_provider_for_model`] on dispatch.
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
+    /// Effective provider for `model_id`, honoring runtime model-card overrides.
+    fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
+        self.provider_for_model(model_id).cloned()
+    }
     /// Report the upstream status so health and circuit state follow it.
     fn record_outcome(&self, status_code: u16);
     fn http_client(&self) -> Arc<reqwest::Client>;
