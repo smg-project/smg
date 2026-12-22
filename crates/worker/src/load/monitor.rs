@@ -2093,11 +2093,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 continue;
             };
-            // Replaying a push is no new evidence of engine progress.
+            // Skip liveness when every row came from an already-judged push.
             if merged.pushed < load.loads.len() {
                 let state = worker.runtime_state();
                 let waiting = load.total_waiting_reqs();
-                liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
+                liveness::on_load_poll(worker, state.as_deref(), waiting);
             }
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {

@@ -480,7 +480,7 @@ fn reading_an_interactions_request_through_the_entry_check() {
 fn reading_a_decisions_request_through_the_entry_check() {
     entry_check_allocations::<DecisionsRequest>(
         "decisions",
-        6,
+        5,
         r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","questions":[{"type":"predicate","instructions":"Is this review positive?"}]}"#,
     )
     .expect("the body is accepted");
@@ -491,7 +491,7 @@ fn reading_a_decisions_request_through_the_entry_check() {
 fn reading_a_system_one_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::systemone::SystemOneRequest>(
         "systemone",
-        8,
+        7,
         r#"{"model":"m","state":"The connection failed again after the update.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
     )
     .expect("the body is accepted");
@@ -1341,5 +1341,53 @@ fn nested_tag_last_documents_and_tool_results_allocate_linearly() {
     assert_eq!(
         last_calls, first_calls,
         "short type-last Messages blocks must stay in inline slots without heap scratch allocations"
+    );
+
+    let seq_doc_ignored = |zeros: usize| -> Bytes {
+        let mut s = String::from(
+            r#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[["document",{"type":"text","data":"ok","extra":["#,
+        );
+        for i in 0..zeros {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('0');
+        }
+        s.push_str("]},null,null,null,null]]}]}");
+        Bytes::from(s)
+    };
+    let peak_bytes = |body: Bytes| -> isize {
+        let posted = || {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .expect("request builds")
+        };
+        let _ = runtime
+            .block_on(ValidatedJson::<CountMessageTokensRequest>::from_request(
+                posted(),
+                &(),
+            ))
+            .expect("warm sequence-form document block");
+        let (res, peak) = peak_held_during(|| {
+            runtime.block_on(ValidatedJson::<CountMessageTokensRequest>::from_request(
+                posted(),
+                &(),
+            ))
+        });
+        assert!(res.is_ok());
+        peak
+    };
+    let (seq_16_peak, seq_4096_peak) = (
+        peak_bytes(seq_doc_ignored(16)),
+        peak_bytes(seq_doc_ignored(4096)),
+    );
+    eprintln!(
+        "sequence-form DocumentSource ignored-array peak bytes: n16={seq_16_peak}, n4096={seq_4096_peak}"
+    );
+    assert!(
+        seq_4096_peak <= seq_16_peak + 1024,
+        "sequence-form ignored arrays must stream without buffering (n16={seq_16_peak}, n4096={seq_4096_peak})"
     );
 }

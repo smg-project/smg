@@ -40,10 +40,10 @@ impl Drop for DirectGuard {
 }
 
 /// Enables direct reading for `ChatCompletionRequest`, `ResponsesRequest`,
-/// `CreateMessageRequest`, and `CountMessageTokensRequest` (off for other
-/// types), restoring the prior state on drop without moving `T` across a
-/// closure. On refusal, re-parse outside the guard for full error paths; other
-/// types disable it because nested requests may not retry.
+/// `CreateMessageRequest`, `CountMessageTokensRequest`, `DecisionsRequest`, and
+/// `SystemOneRequest` (off for other types), restoring the prior state on drop
+/// without moving `T` across a closure. On refusal, re-parse outside the guard for
+/// full error paths; other types disable it because nested requests may not retry.
 #[cfg(feature = "axum")]
 #[inline]
 pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
@@ -51,7 +51,9 @@ pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
     let on = id == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
         || id == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
         || id == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
-        || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>();
+        || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>()
+        || id == std::any::TypeId::of::<crate::decisions::DecisionsRequest>()
+        || id == std::any::TypeId::of::<crate::systemone::SystemOneRequest>();
     DirectGuard(DIRECT.replace(on), PhantomData)
 }
 
@@ -66,23 +68,33 @@ pub(crate) fn is_direct() -> bool {
     DIRECT.get()
 }
 
+#[cold]
+#[inline(never)]
+fn list_fallback<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    Vec::deserialize(deserializer)
+}
+
+#[inline]
 pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
     if DIRECT.get() {
         deserializer.deserialize_seq(List::<T, Outer>(PhantomData))
     } else {
-        Vec::deserialize(deserializer)
+        list_fallback(deserializer)
     }
 }
 
+#[inline]
 pub(crate) fn list_nested<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
     if DIRECT.get() {
         deserializer.deserialize_seq(List::<T, Nested>(PhantomData))
     } else {
-        Vec::deserialize(deserializer)
+        list_fallback(deserializer)
     }
 }
 
@@ -109,11 +121,11 @@ where
     let Some((first, rest)) = items.split_first() else {
         return Ok(Vec::new());
     };
-    let mut before: Option<Before<'de>> = None;
+    let mut before = ScratchBefore(None);
     let mut first_slot = FirstSlot(None);
     Item::<T, Outer, _> {
         items: &mut first_slot,
-        before: &mut before,
+        before: &mut before.0,
         of: PhantomData,
     }
     .deserialize(first)?;
@@ -124,7 +136,7 @@ where
     for item in rest {
         Item::<T, Outer, _> {
             items: &mut read,
-            before: &mut before,
+            before: &mut before.0,
             of: PhantomData,
         }
         .deserialize(item)?;
@@ -133,10 +145,24 @@ where
 }
 
 pub(crate) trait Sink<T> {
+    type Target: Sink<T>;
+
+    /// Call after the item's last fallible step with the list's `fit`, then push with `false`.
+    fn ensure_vec(&mut self, fit: bool) -> &mut Self::Target;
     fn push(&mut self, value: T, fit: bool);
 }
 
 impl<T> Sink<T> for Vec<T> {
+    type Target = Self;
+
+    #[inline]
+    fn ensure_vec(&mut self, fit: bool) -> &mut Self {
+        if fit && self.is_empty() {
+            self.reserve_exact(1);
+        }
+        self
+    }
+
     #[inline]
     fn push(&mut self, value: T, fit: bool) {
         if fit && self.is_empty() {
@@ -149,9 +175,92 @@ impl<T> Sink<T> for Vec<T> {
 struct FirstSlot<T>(Option<T>);
 
 impl<T> Sink<T> for FirstSlot<T> {
+    type Target = Self;
+
+    #[inline]
+    fn ensure_vec(&mut self, _fit: bool) -> &mut Self {
+        self
+    }
+
     #[inline]
     fn push(&mut self, value: T, _fit: bool) {
         self.0 = Some(value);
+    }
+}
+
+/// Matches std's `RawVec` `MIN_NON_ZERO_CAP`, the capacity `Vec::push` picks for element 0.
+const fn min_non_zero_cap<T>() -> usize {
+    let size = size_of::<T>();
+    if size == 0 {
+        0
+    } else if size == 1 {
+        8
+    } else if size <= 1024 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Defers initial `Vec` allocation until the first element succeeds so empty
+/// arrays and element-0 refusals allocate nothing while avoiding `RawVec::grow_one`.
+enum LazyVec<T> {
+    Hint(usize),
+    Ready(Vec<T>),
+}
+
+impl<T> LazyVec<T> {
+    #[inline]
+    fn new(hint: usize) -> Self {
+        Self::Hint(hint)
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Ready(vec) => vec,
+            Self::Hint(_) => Vec::new(),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_lazy_vec<T, const FIT: bool>(slot: &mut LazyVec<T>) -> &mut Vec<T> {
+    let hint = match *slot {
+        LazyVec::Hint(hint) => hint,
+        LazyVec::Ready(ref mut vec) => return vec,
+    };
+    let vec = if hint == 0 {
+        Vec::with_capacity(if FIT { 1 } else { min_non_zero_cap::<T>() })
+    } else {
+        Vec::with_capacity(hint)
+    };
+    *slot = LazyVec::Ready(vec);
+    match slot {
+        LazyVec::Ready(vec) => vec,
+        LazyVec::Hint(_) => init_lazy_vec::<T, FIT>(slot),
+    }
+}
+
+impl<T> Sink<T> for LazyVec<T> {
+    type Target = Vec<T>;
+
+    #[inline]
+    fn ensure_vec(&mut self, fit: bool) -> &mut Vec<T> {
+        if let Self::Ready(ref mut vec) = self {
+            return vec;
+        }
+        if fit {
+            init_lazy_vec::<T, true>(self)
+        } else {
+            init_lazy_vec::<T, false>(self)
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T, fit: bool) {
+        Sink::push(self.ensure_vec(fit), value, false);
     }
 }
 
@@ -167,13 +276,32 @@ pub(crate) trait ByKind: Sized {
     ) -> Result<(), D::Error>;
 }
 
-type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
+pub(crate) type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
+
+/// Keeps `Before` drop glue out of hot `List::visit_seq` / `slice` frames when
+/// no item needed a pre-tag spill buffer.
+struct ScratchBefore<'de>(Option<Before<'de>>);
+
+impl Drop for ScratchBefore<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            drop_before(buf);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_before<'de>(buf: Before<'de>) {
+    drop(buf);
+}
 
 /// Bounds capacity preallocation from an untrusted `size_hint` at 1 MiB,
 /// matching serde's cautious preallocation cap.
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
 
-fn cautious_capacity<T>(hint: Option<usize>) -> usize {
+pub(crate) fn cautious_capacity<T>(hint: Option<usize>) -> usize {
     if size_of::<T>() == 0 {
         0
     } else {
@@ -237,6 +365,25 @@ impl<'de> Pass<'de> for Nested {
 
 struct List<T, P>(PhantomData<(T, P)>);
 
+impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> List<T, P> {
+    #[inline(always)]
+    fn visit_seq_into<A: SeqAccess<'de>>(
+        mut seq: A,
+        items: &mut LazyVec<T>,
+    ) -> Result<(), A::Error> {
+        let mut before = ScratchBefore(None);
+        while seq
+            .next_element_seed(Item::<T, P, _> {
+                items,
+                before: &mut before.0,
+                of: PhantomData,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P> {
     type Value = Vec<T>;
 
@@ -244,17 +391,10 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
         f.write_str("a sequence")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = Vec::with_capacity(cautious_capacity::<T>(seq.size_hint()));
-        let mut before: Option<Before<'de>> = None;
-        while seq
-            .next_element_seed(Item::<T, P, _> {
-                items: &mut items,
-                before: &mut before,
-                of: PhantomData,
-            })?
-            .is_some()
-        {}
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = LazyVec::new(cautious_capacity::<T>(seq.size_hint()));
+        Self::visit_seq_into(seq, &mut items)?;
+        let mut items = items.into_vec();
         if P::FIT {
             items.shrink_to_fit();
         }
@@ -262,7 +402,7 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
     }
 }
 
-struct Item<'a, 'de, T, P = Outer, S = Vec<T>> {
+struct Item<'a, 'de, T, P = Outer, S = LazyVec<T>> {
     items: &'a mut S,
     before: &'a mut Option<Before<'de>>,
     of: PhantomData<(T, P)>,
@@ -277,9 +417,6 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> DeserializeSee
 
     #[inline]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        if let Some(before) = self.before.as_mut() {
-            before.clear();
-        }
         if P::FIT {
             deserializer.deserialize_newtype_struct(T::KEY, self)
         } else {
@@ -344,13 +481,71 @@ fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, S: Sink<T>, A: MapAccess<'de
         }
         Err(de::Error::missing_field(T::KEY))
     })();
-    if before_slot
-        .as_ref()
-        .is_some_and(|b| b.capacity() > MAX_RETAINED_SCRATCH_ENTRIES)
-    {
-        *before_slot = None;
+    if let Some(buf) = before_slot.as_mut() {
+        if buf.capacity() > MAX_RETAINED_SCRATCH_ENTRIES {
+            *before_slot = None;
+        } else {
+            buf.clear();
+        }
     }
     out
+}
+
+#[inline(never)]
+pub(crate) fn push_fast_rest<'de, T: ByKind, S: Sink<T>, A: MapAccess<'de>>(
+    kind: T::Kind,
+    map: A,
+    out: &mut S,
+) -> Result<(), A::Error> {
+    T::push_of_kind(
+        kind,
+        MapAccessDeserializer::new(FastRest::<_, T, Outer>(map, PhantomData)),
+        out,
+        false,
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn push_late_tag<'de, T: ByKind, S: Sink<T>, A: MapAccess<'de>>(
+    first: Cow<'de, str>,
+    before: &mut Option<Before<'de>>,
+    out: &mut S,
+    map: A,
+) -> Result<(), A::Error> {
+    let res = visit_late_tag_map::<T, Outer, S, A>(first, before, out, map);
+    if let Some(buf) = before.as_mut() {
+        buf.clear();
+    }
+    res
+}
+
+#[cold]
+fn push_seq_with<'de, T: ByKind, P: Pass<'de>, S: Sink<T>, A: SeqAccess<'de>>(
+    mut seq: A,
+    out: &mut S,
+) -> Result<(), A::Error> {
+    let kind = seq
+        .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
+        .ok_or_else(|| de::Error::missing_field(T::KEY))?;
+    let mut slot = FirstSlot(None);
+    P::push_seq(kind, &mut seq, &mut slot)?;
+    if seq.next_element_seed(Checked)?.is_some() {
+        return Err(other_kind());
+    }
+    if let Some(item) = slot.0 {
+        out.push(item, P::FIT);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn push_seq_item<'de, T: ByKind, S: Sink<T>, A: SeqAccess<'de>>(
+    seq: A,
+    out: &mut S,
+) -> Result<(), A::Error> {
+    push_seq_with::<T, Outer, S, A>(seq, out)
 }
 
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
@@ -370,42 +565,23 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
     // path inlined, and reading the tag through `TagSeed` avoids adding a
     // second caller to `T::Kind::deserialize` while preserving tag strictness.
     #[cold]
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let kind = seq
-            .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
-            .ok_or_else(|| de::Error::missing_field(T::KEY))?;
-        let mut slot = FirstSlot(None);
-        P::push_seq(kind, &mut seq, &mut slot)?;
-        if seq.next_element_seed(Checked)?.is_some() {
-            return Err(other_kind());
-        }
-        if let Some(item) = slot.0 {
-            self.items.push(item, P::FIT);
-        }
-        Ok(())
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        push_seq_with::<T, P, S, A>(seq, self.items)
     }
 
     #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let mut first_key: Option<Cow<'de, str>> = None;
         let first = if matches!(T::KEY.as_bytes(), b"role") {
-            map.next_key_seed(FirstKey::<true> {
-                key: T::KEY,
-                first: &mut first_key,
-            })?
+            map.next_key_seed(FirstKey::<true>(T::KEY))?
         } else {
-            map.next_key_seed(FirstKey::<false> {
-                key: T::KEY,
-                first: &mut first_key,
-            })?
+            map.next_key_seed(FirstKey::<false>(T::KEY))?
         };
-        if first != Some(true) {
-            return match first_key {
-                Some(first_key) => {
-                    visit_late_tag_map::<T, P, S, A>(first_key, self.before, self.items, map)
-                }
-                None => Err(de::Error::missing_field(T::KEY)),
-            };
+        match first {
+            Some(FirstKeyMatch::Tag) => {}
+            Some(FirstKeyMatch::Other(first_key)) => {
+                return visit_late_tag_map::<T, P, S, A>(first_key, self.before, self.items, map);
+            }
+            None => return Err(de::Error::missing_field(T::KEY)),
         }
         let kind = map.next_value_seed(PhantomData::<T::Kind>)?;
         T::push_of_kind(
@@ -417,56 +593,58 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
     }
 }
 
-/// Checks whether an item's first key is `key` without returning a `Cow` on
-/// the common kind-first path; any other key is stashed on the stack.
-struct FirstKey<'a, 'de, const ROLE: bool> {
-    key: &'static str,
-    first: &'a mut Option<Cow<'de, str>>,
+enum FirstKeyMatch<'de> {
+    Tag,
+    Other(Cow<'de, str>),
 }
 
-impl<'de, const ROLE: bool> DeserializeSeed<'de> for FirstKey<'_, 'de, ROLE> {
-    type Value = bool;
+/// Checks whether an item's first key is `T::KEY` without leaving a `Cow` live
+/// across the tag-first body.
+struct FirstKey<const ROLE: bool>(&'static str);
+
+impl<'de, const ROLE: bool> DeserializeSeed<'de> for FirstKey<ROLE> {
+    type Value = FirstKeyMatch<'de>;
 
     #[inline]
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<FirstKeyMatch<'de>, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de, const ROLE: bool> Visitor<'de> for FirstKey<'_, 'de, ROLE> {
-    type Value = bool;
+impl<'de, const ROLE: bool> Visitor<'de> for FirstKey<ROLE> {
+    type Value = FirstKeyMatch<'de>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a string key")
     }
 
     #[inline]
-    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<bool, E> {
-        if (ROLE && v == "role") || (!ROLE && v == self.key) {
-            Ok(true)
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<FirstKeyMatch<'de>, E> {
+        if (ROLE && v == "role") || (!ROLE && v == self.0) {
+            Ok(FirstKeyMatch::Tag)
         } else {
-            *self.first = Some(Cow::Borrowed(v));
-            Ok(false)
+            Ok(FirstKeyMatch::Other(Cow::Borrowed(v)))
         }
     }
 
     #[cold]
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
-        if (ROLE && v == "role") || (!ROLE && v == self.key) {
-            Ok(true)
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<FirstKeyMatch<'de>, E> {
+        if (ROLE && v == "role") || (!ROLE && v == self.0) {
+            Ok(FirstKeyMatch::Tag)
         } else {
-            *self.first = Some(Cow::Owned(v.to_owned()));
-            Ok(false)
+            Ok(FirstKeyMatch::Other(Cow::Owned(v.to_owned())))
         }
     }
 
     #[cold]
-    fn visit_string<E: de::Error>(self, v: String) -> Result<bool, E> {
-        if (ROLE && v == "role") || (!ROLE && v == self.key) {
-            Ok(true)
+    fn visit_string<E: de::Error>(self, v: String) -> Result<FirstKeyMatch<'de>, E> {
+        if (ROLE && v == "role") || (!ROLE && v == self.0) {
+            Ok(FirstKeyMatch::Tag)
         } else {
-            *self.first = Some(Cow::Owned(v));
-            Ok(false)
+            Ok(FirstKeyMatch::Other(Cow::Owned(v)))
         }
     }
 }
@@ -1063,7 +1241,7 @@ impl<'de, E: de::Error> SeqAccess<'de> for TwoShot<'de, E> {
 
 /// Hands a value on as it is. A value the reader ignores is parsed before it
 /// is dropped, as the derived read parses it, where the JSON parser skips it.
-struct Strict<T>(T);
+pub(crate) struct Strict<T>(pub(crate) T);
 
 impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for Strict<T> {
     type Value = T::Value;
@@ -1613,7 +1791,8 @@ macro_rules! by_kind {
             $($done)*
         }
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
-        $crate::kind_read::Sink::push($out, $name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* }, $fit);
+        let out = $crate::kind_read::Sink::ensure_vec($out, $fit);
+        $crate::kind_read::Sink::push(out, $name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* }, false);
         Ok(())
     }};
     (@v $emeta:tt $vis:vis $name:ident
@@ -1734,7 +1913,7 @@ macro_rules! by_kind {
                     fit: bool,
                 ) -> ::std::result::Result<(), __D::Error> {
                     match kind {
-                        $( __ByKindKind::$variant => { $crate::kind_read::Sink::push(out, $name::$variant(<$inner as serde::Deserialize>::deserialize(rest)?), fit); Ok(()) } )*
+                        $( __ByKindKind::$variant => { let inner = <$inner as serde::Deserialize>::deserialize(rest)?; let out = $crate::kind_read::Sink::ensure_vec(out, fit); $crate::kind_read::Sink::push(out, $name::$variant(inner), false); Ok(()) } )*
                     }
                 }
             }
@@ -2044,12 +2223,21 @@ mod tests {
             r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error",{"unavailable":null}]}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":null}}}"#,
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":"future_caller","a":1,"a":2,"a":3}}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","cache_control":{"type":0}},{"type":"document","source":{"type":1,"data":"plain"}}]}"#,
+            r#"{"text":"ok","type":"text","extra":[0,0,0]}"#,
+            r#"["document",{"type":"text","data":"ok","extra":[0,0,0]},null,null,null,null]"#,
         ];
         let bad = [
             r#"{"type":"unknown","text":"x"}"#,
+            r#"{"text":"ok","type":"text","extra":1e400}"#,
+            r#"{"text":"ok","type":"text","extra":"\udc00"}"#,
+            r#"["document",{"type":"text","data":"ok","extra":1e400},null,null,null,null]"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":1e400}]}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":"\udc00"}]}"#,
             r#"{"text":"x","type":"unknown"}"#,
             r#"{"text":"x"}"#,
             r"{}",
+            r#"{"type":0,"text":"x"}"#,
             r#"{"type":1,"text":"x"}"#,
             r#"{"type":null,"text":"x"}"#,
             r#"{"type":{},"text":"x"}"#,
@@ -3064,5 +3252,134 @@ mod tests {
             ));
             assert!(before.is_none());
         });
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn late_tag_clears_scratch_on_exit_and_lazy_vec_defers_allocation() {
+        use std::{borrow::Cow, marker::PhantomData};
+
+        use serde::de::{value::SeqDeserializer, DeserializeSeed, SeqAccess};
+
+        use crate::{
+            chat::{ChatMessage, MessageContent},
+            messages::{CreateMessageRequest, DocumentSource, InputContentBlock},
+        };
+
+        // Spilling late-tag items clear `before` on exit (both `Ok` and `Err`) while
+        // retaining small capacity for reuse across subsequent elements.
+        let spill_ok = r#"{"a":1,"b":2,"c":3,"d":4,"content":"m1","role":"user"}"#;
+        let spill_err = r#"{"a":1,"b":2,"c":3,"d":4,"role":"user","content":"m1","role":"user"}"#;
+        assert_eq!(
+            size_of::<super::LazyVec<ChatMessage>>(),
+            size_of::<Vec<ChatMessage>>()
+        );
+        let mut before = None;
+        let mut lazy = super::LazyVec::<ChatMessage>::new(0);
+        direct::<ChatCompletionRequest, _>(|| {
+            super::Item::<ChatMessage, super::Outer, _> {
+                items: &mut lazy,
+                before: &mut before,
+                of: PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(spill_err))
+            .expect_err("duplicate role after spill must refuse");
+            assert!(
+                matches!(lazy, super::LazyVec::Hint(0)),
+                "element-0 refusal after valid tag must not allocate output Vec"
+            );
+            assert!(before.as_ref().is_some_and(Vec::is_empty));
+
+            super::Item::<ChatMessage, super::Outer, _> {
+                items: &mut lazy,
+                before: &mut before,
+                of: PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(spill_ok))
+            .expect("reused scratch parses spilling late-tag message");
+            assert!(matches!(lazy, super::LazyVec::Ready(ref v) if v.len() == 1));
+            assert!(before.as_ref().is_some_and(Vec::is_empty));
+
+            let hinted_fail = SeqDeserializer::<_, serde_json::Error>::new(
+                vec![super::Held::Map(Vec::new())].into_iter(),
+            );
+            let mut hinted_items =
+                super::LazyVec::<InputContentBlock>::new(super::cautious_capacity::<
+                    InputContentBlock,
+                >(hinted_fail.size_hint()));
+            let hinted_res = super::List::<InputContentBlock, super::Nested>::visit_seq_into(
+                hinted_fail,
+                &mut hinted_items,
+            );
+            assert!(hinted_res.is_err());
+            assert!(matches!(hinted_items, super::LazyVec::Hint(1)));
+
+            let hinted_ok_elems: Vec<_> = (0..5)
+                .map(|_| {
+                    super::Held::Map(vec![
+                        (
+                            Cow::Borrowed("type"),
+                            super::Held::Str(Cow::Borrowed("text")),
+                        ),
+                        (Cow::Borrowed("text"), super::Held::Str(Cow::Borrowed("hi"))),
+                    ])
+                })
+                .collect();
+            let hinted_ok =
+                SeqDeserializer::<_, serde_json::Error>::new(hinted_ok_elems.into_iter());
+            let mut ok_items =
+                super::LazyVec::<InputContentBlock>::new(super::cautious_capacity::<
+                    InputContentBlock,
+                >(hinted_ok.size_hint()));
+            let ok_res = super::List::<InputContentBlock, super::Outer>::visit_seq_into(
+                hinted_ok,
+                &mut ok_items,
+            );
+            assert!(ok_res.is_ok());
+            assert!(
+                matches!(ok_items, super::LazyVec::Ready(ref v) if v.capacity() == 5 && v.len() == 5)
+            );
+
+            let mut fit_vec = Vec::<ChatMessage>::new();
+            let ensured = super::Sink::ensure_vec(&mut fit_vec, true);
+            super::Sink::push(
+                ensured,
+                ChatMessage::System {
+                    content: MessageContent::Text(String::new()),
+                    name: None,
+                    ext: Default::default(),
+                },
+                false,
+            );
+            assert_eq!(fit_vec.capacity(), 1);
+        });
+
+        let bad_doc = r#"{"content":[{}],"type":"content"}"#;
+        assert!(direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<DocumentSource>(bad_doc)
+        })
+        .is_err());
+
+        // Direct and non-direct list reads agree on spilling multi-item lists and empty lists.
+        let multi = r#"{"model":"m","messages":[{"a":1,"b":2,"c":3,"d":4,"content":"m1","role":"user"},{"a":5,"b":6,"c":7,"d":8,"content":"m2","role":"system"},{"role":"user","content":"m3"}]}"#;
+        let direct_multi = direct::<ChatCompletionRequest, _>(|| {
+            serde_json::from_str::<ChatCompletionRequest>(multi).expect("direct multi parses")
+        });
+        let stock_multi =
+            serde_json::from_str::<ChatCompletionRequest>(multi).expect("stock multi parses");
+        assert_eq!(
+            serde_json::to_string(&direct_multi).expect("serialize direct"),
+            serde_json::to_string(&stock_multi).expect("serialize stock")
+        );
+
+        let empty = r#"{"model":"m","messages":[]}"#;
+        let direct_empty = direct::<ChatCompletionRequest, _>(|| {
+            serde_json::from_str::<ChatCompletionRequest>(empty).expect("direct empty parses")
+        });
+        let stock_empty =
+            serde_json::from_str::<ChatCompletionRequest>(empty).expect("stock empty parses");
+        assert!(direct_empty.messages.is_empty());
+        assert_eq!(direct_empty.messages.capacity(), 0);
+        assert!(stock_empty.messages.is_empty());
     }
 }

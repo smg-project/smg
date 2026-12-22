@@ -162,12 +162,12 @@ pub(crate) fn at_the_rejudge(step: impl FnOnce() + 'static) {
 }
 
 pub(crate) fn released(admitted: &Admitted, pool: usize) {
-    for members in admitted.senders.load().values() {
+    admitted.senders.load().for_each(&mut |_, members| {
         let of_pool = members.iter().filter(|member| member.pool == pool);
         for member in of_pool.filter(|member| member.load.on.read().0 > 0) {
             let _ = member.unpicked(Part::default(), 0, true, true);
         }
-    }
+    });
 }
 
 /// Each shard holds one booking map and three charge maps, even when empty.

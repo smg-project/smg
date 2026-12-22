@@ -1614,6 +1614,7 @@ struct FiledDecode {
     canary: bool,
     /// `0` is none, and its decode call takes no worker.
     prefill_row: u64,
+    held_tokens: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1645,17 +1646,18 @@ pub(crate) struct HeldPair {
     pub(crate) untold: bool,
     pub(crate) canary: bool,
     pub(crate) prefill_row: u64,
+    pub(crate) held_tokens: u32,
 }
 
-pub(crate) type FirstSaid = (bool, u64);
+pub(crate) type FirstSaid = (bool, u64, u32);
 
-pub(crate) const UNSAID: FirstSaid = (false, 0);
+pub(crate) const UNSAID: FirstSaid = (false, 0, 0);
 
 impl FiledDecode {
     fn laid(side: DecodeSide, booked: Option<Count>, said: FirstSaid) -> Self {
         let booked = booked.filter(|_| side.state.is_live());
         let filed_chosen = side.state.is_chosen();
-        let (canary, prefill_row) = said;
+        let (canary, prefill_row, held_tokens) = said;
         Self {
             side,
             booked,
@@ -1667,6 +1669,7 @@ impl FiledDecode {
             due_ended: false,
             canary,
             prefill_row,
+            held_tokens,
         }
     }
 
@@ -2080,6 +2083,8 @@ impl Leases {
         let count = found.issues.wrapping_add(1);
         decode.state = LeaseState::ISSUED;
         decode.target_index = 0;
+        #[cfg(feature = "controller")]
+        decode.picked.set_issued_after(held.record.issued_at, now);
         let laid = FiledDecode {
             side: decode,
             booked,
@@ -2262,9 +2267,13 @@ impl Leases {
         {
             record.picked = record.picked.counting_issue(false);
         }
-        let pair = found.decode.map(|side| (side, counts.of_side(&side)));
+        let pair = found.decode.map(|side| {
+            #[cfg(feature = "controller")]
+            let side = side.replayed(dispatch.side, dispatch.target_index);
+            (side, counts.of_side(&side))
+        });
         let booked = counts.of(record.target);
-        let said = (kept.canary, kept.prefill_row);
+        let said = (kept.canary, kept.prefill_row, kept.held_tokens);
         self.file_as(*key, record, booked, pair, kept.keyed, said);
         self.dispatched(counts, key, dispatch, at)?;
         Some(left_whole(found))
@@ -2307,6 +2316,10 @@ impl Leases {
             }
         } else {
             decode.side.state = LeaseState::ISSUED;
+            #[cfg(feature = "controller")]
+            {
+                decode.side = decode.side.replayed(dispatch.side, dispatch.target_index);
+            }
             decode.booked = counts.of(decode.side.target);
             book_decode(decode, held.keyed);
         }
@@ -2526,7 +2539,9 @@ impl Leases {
         // the end hands back only the sides: read them before the end.
         let said = held
             .and_then(|held| self.decodes.get(held.decode, key))
-            .map_or(UNSAID, |decode| (decode.canary, decode.prefill_row));
+            .map_or(UNSAID, |decode| {
+                (decode.canary, decode.prefill_row, decode.held_tokens)
+            });
         let found = self.abandon(key)?;
         let abandoned = |state: LeaseState| state == LeaseState::Released(ReleaseReason::Abandoned);
         if abandoned(found.record.state) || found.decode.is_some_and(|side| abandoned(side.state)) {
@@ -2755,6 +2770,7 @@ impl MemoryStore {
                 untold: decode.side.untold,
                 canary: decode.canary,
                 prefill_row: decode.prefill_row,
+                held_tokens: decode.held_tokens,
             })
     }
 
@@ -3227,7 +3243,7 @@ impl MemoryStore {
             }
             if due.is_some() {
                 if let Some(kept) = leases.remembered.get(&key, now) {
-                    let said = (kept.canary, kept.prefill_row);
+                    let said = (kept.canary, kept.prefill_row, kept.held_tokens);
                     let (sides, keyed) = (kept.sides, kept.keyed);
                     leases.remembered.hold(key, sides, keyed, said, now);
                 }
@@ -3235,7 +3251,7 @@ impl MemoryStore {
             return Listed::Sent([own, decode]);
         }
         let known = leases.remembered.get(&key, now);
-        let known = known.map(|kept| (kept.sides, kept.keyed, (kept.canary, kept.prefill_row)));
+        let known = known.map(|k| (k.sides, k.keyed, (k.canary, k.prefill_row, k.held_tokens)));
         let (mut found, keyed, said) = known.unwrap_or((page, true, UNSAID));
         let Some([own, decode]) = listed_places(&found, &page) else {
             return Listed::Refused;

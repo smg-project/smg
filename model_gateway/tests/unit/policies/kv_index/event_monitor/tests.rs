@@ -14,6 +14,8 @@ use crate::{
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
+mod concurrent_recovery;
+
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     for _ in 0..200 {
         if condition() {

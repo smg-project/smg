@@ -96,7 +96,7 @@ async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
 
 #[tokio::test]
 async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let answer = bed.ask(frame(7, 7)).await;
     let lease = *lease_of(&answer);
     assert_eq!(lease.id, 1 << 32 | 1, "the term over its first count");
@@ -219,7 +219,7 @@ async fn an_answer_that_names_no_worker_or_does_not_leave_files_no_lease() {
 
 #[tokio::test]
 async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     bed.store.spend_ids(1);
     let last = bed.ask(frame(1, 1)).await;
     assert_eq!(lease_of(&last).id, 1 << 32 | u64::from(u32::MAX));
@@ -287,7 +287,7 @@ async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
 async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let spec = |generation: u64| hearing(&told, generation);
-    let mut bed = bed(Some(spec(1)), true, (2, 8), []);
+    let mut bed = bed(Some(spec(1)), true, (1, 8), []);
     let id = |count: u64| 1 << 32 | count;
     bed.ask(frame(1, 1)).await;
     bed.store.apply(spec(2)).expect("a later generation");
