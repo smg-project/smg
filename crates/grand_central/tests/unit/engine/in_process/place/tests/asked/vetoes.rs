@@ -703,8 +703,21 @@ async fn a_controller_later_decode_dedups_overload_against_encoder_overload_lift
         let mut placement = asked.place(&request).expect("an encode pair");
         assert_eq!(lifted.take(), LiftedVeto::Liveness);
         assert_eq!(placement.encoders.overload_lifted(), encode_overload);
+        let Frame::Dispatched(encode_sent) = report(&mut peer).await else {
+            panic!("the encode side's dispatch");
+        };
+        assert_eq!(
+            (encode_sent.lease_id, encode_sent.side),
+            (LEASE, i32::from(proto::Side::Encode))
+        );
         placement.sent(Side::Prefill);
-        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+        let Frame::Dispatched(prefill_sent) = report(&mut peer).await else {
+            panic!("the prefill's dispatch");
+        };
+        assert_eq!(
+            (prefill_sent.lease_id, prefill_sent.side),
+            (LEASE, i32::from(proto::Side::Prefill))
+        );
 
         let decode_request = PlaceRequest {
             request_id: Some(ID),

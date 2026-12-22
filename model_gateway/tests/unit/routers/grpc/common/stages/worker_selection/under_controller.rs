@@ -3412,19 +3412,43 @@ async fn a_controller_after_prefill_epd_decode_does_not_double_count_encoder_ove
 
         let sent = prefill.sent();
         let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
-        let wait = stage.ask_decode(&asking, &request, first);
-        let asked = wait.expect("chosen decode is owed a call").await;
-        assert_eq!(
-            served.counted_on(decode_id),
-            1,
-            "encode_over={encode_over}: controller decided the decode"
-        );
-        guards.map_decode(|ahead| {
-            metrics::with_local_recorder(&recorder, || {
-                let (moved, guard) = stage.decode_placed(&asking, &request, first, ahead, asked);
-                assert!(moved.is_none());
-                guard
-            })
+        let not_held = |page: &str| {
+            counted_in(
+                page,
+                "smg_grand_central_decide_busy_total{",
+                &["reason=\"decode_prefill_not_held\""],
+            )
+        };
+        let ask = placement::controller_answers_within(WITHIN, async {
+            loop {
+                let page_before = served.page().await;
+                let wait = stage.ask_decode(&asking, &request, first);
+                let asked = wait.expect("chosen decode is owed a call").await;
+                let booked = served.counted_on(decode_id);
+                guards.map_decode(|ahead| {
+                    metrics::with_local_recorder(&recorder, || {
+                        let (moved, guard) =
+                            stage.decode_placed(&asking, &request, first, ahead, asked);
+                        assert!(moved.is_none());
+                        guard
+                    })
+                });
+                if booked == 0 {
+                    let page_after = served.page().await;
+                    if not_held(&page_after) > not_held(&page_before) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
+                }
+                assert_eq!(
+                    booked, 1,
+                    "encode_over={encode_over}: controller decided the decode"
+                );
+                break;
+            }
+        });
+        tokio::time::timeout(WITHIN, ask).await.unwrap_or_else(|_| {
+            panic!("encode_over={encode_over}: controller heard the prefill send and answered")
         });
 
         let after = recorder.handle().render();
