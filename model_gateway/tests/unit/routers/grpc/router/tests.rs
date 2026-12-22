@@ -17,6 +17,7 @@ use smg_grpc_client::{common_proto as common, tokenspeed_proto as ts};
 use smg_worker::{
     identity::basic::{BasicWorker, ConnectionMode, RuntimeType},
     jobs::WorkerJobAsker,
+    worker::WorkerModels,
     workflow::WorkerKind,
 };
 use tokio::sync::oneshot;
@@ -646,6 +647,117 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(ctx.tokenizer_load_failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn submit_tokenizer_job_loads_every_advertised_card_with_per_card_chat_template() {
+    let tokenizer_dir = hello_tokenizer_dir();
+    let path = tokenizer_dir.path().to_str().expect("utf-8 path");
+    let cfg_tpl = tokenizer_dir.path().join("cfg.jinja");
+    let worker_tpl = tokenizer_dir.path().join("worker.jinja");
+    let default_tpl = tokenizer_dir.path().join("default.jinja");
+    fs::write(&cfg_tpl, "from-config").expect("cfg template");
+    fs::write(&worker_tpl, "from-worker").expect("worker template");
+    fs::write(&default_tpl, "from-router").expect("default template");
+
+    let config = grpc_config(regular_routing_mode())
+        .chat_template(default_tpl.to_str().expect("utf-8 path"))
+        .build_unchecked();
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    ctx.worker_job_queue
+        .set(JobQueue::new(
+            JobQueueConfig::default(),
+            Arc::downgrade(&ctx),
+        ))
+        .ok();
+    ctx.workflow_engines
+        .set(WorkflowEngines::new(&ctx.router_config))
+        .ok();
+
+    let worker_tpl_str = worker_tpl.to_str().expect("utf-8 path");
+    let cfg_tpl_str = cfg_tpl.to_str().expect("utf-8 path");
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://worker-multi:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![
+                ModelCard::new("card-a").with_chat_template(worker_tpl_str),
+                ModelCard::new("card-b").with_chat_template(worker_tpl_str),
+            ])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    ctx.worker_registry
+        .register(worker.clone())
+        .expect("register multi-card worker");
+
+    let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", path)]);
+    step.data.config.models = WorkerModels::Multi(vec![
+        ModelCard::new("card-a").with_chat_template(cfg_tpl_str),
+        ModelCard::new("card-b"),
+    ]);
+    SubmitTokenizerJobStep
+        .execute(&mut step)
+        .await
+        .expect("multi-card step runs");
+
+    let fallback_worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://worker-default-tpl:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![ModelCard::new("card-c"), ModelCard::new("card-d")])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    ctx.worker_registry
+        .register(fallback_worker.clone())
+        .expect("register fallback worker");
+    let mut fallback_step =
+        tokenizer_step_input(&ctx, &fallback_worker, &[("tokenizer_path", path)]);
+    SubmitTokenizerJobStep
+        .execute(&mut fallback_step)
+        .await
+        .expect("fallback step runs");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ["card-a", "card-b", "card-c", "card-d"]
+        .iter()
+        .any(|model| !ctx.tokenizer_registry.contains(model))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "all card tokenizers did not load"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let messages = [json!({"role": "user", "content": "hello"})];
+    for (model, expected) in [
+        ("card-a", "from-config"),
+        ("card-b", "from-worker"),
+        ("card-c", "from-router"),
+        ("card-d", "from-router"),
+    ] {
+        let entry = ctx
+            .tokenizer_registry
+            .get_by_name(model)
+            .unwrap_or_else(|| panic!("missing tokenizer for {model}"));
+        assert!(ctx.worker_loaded_tokenizers.contains(&entry.id));
+        assert_eq!(
+            entry
+                .tokenizer
+                .apply_chat_template(&messages, Default::default())
+                .expect("chat template"),
+            expected,
+            "wrong template for {model}"
+        );
+    }
 }
 
 /// Two registrations of one model: while worker A's tokenizer load is in
