@@ -263,6 +263,10 @@ impl Members for Stating {
     fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
         Members::id_by_url(&*self.registry, url)
     }
+
+    fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+        Members::worker(&*self.registry, id)
+    }
 }
 
 #[test]
@@ -1032,15 +1036,17 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
     }
     engine.follow_so_far(&mut members);
     let list = PublishedList::new(Arc::clone(&shared));
-    for prompt in 0..16u32 {
-        let tokens: Vec<u32> = (prompt * 100_000..prompt * 100_000 + 1_024).collect();
-        let hashes = engine.prompt_hashes(SHARED, Some(&tokens), None, HashSeeds::PLAIN);
-        let mut asked = request();
-        asked.facts.model = SHARED;
-        asked.facts.seed = u64::from(prompt);
-        hashes.write_to(&mut asked.facts);
-        let decided = decided(&engine, &Asks::of(asked, Some(&list)));
-        assert!(decided.decision.pick().is_some());
+    for model in [MODEL, SHARED] {
+        for prompt in 0..16u32 {
+            let tokens: Vec<u32> = (prompt * 100_000..prompt * 100_000 + 1_024).collect();
+            let hashes = engine.prompt_hashes(model, Some(&tokens), None, HashSeeds::PLAIN);
+            let mut asked = request();
+            asked.facts.model = model;
+            asked.facts.seed = u64::from(prompt);
+            hashes.write_to(&mut asked.facts);
+            let decided = decided(&engine, &Asks::of(asked, Some(&list)));
+            assert!(decided.decision.pick().is_some());
+        }
     }
     drop(list);
     let records = || engine.affinity.held().len();
@@ -1052,9 +1058,9 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
     assert_eq!(
         asked() - before,
         1,
-        "the registry is asked once of the record"
+        "the registry is asked once of the records"
     );
-    assert_eq!(records(), 1, "a worker that stands lists the model");
+    assert_eq!(records(), 2, "standing workers serve both models");
     register(&registry, 2);
     engine.follow_so_far(&mut members);
     for _ in 0..2 {
@@ -1065,13 +1071,19 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
         2,
         "and once more behind a word of membership"
     );
-    assert_eq!(records(), 1, "the worker asked anew lists the model");
+    assert_eq!(records(), 2, "standing workers still serve both models");
     for (at, first) in firsts.into_iter().enumerate() {
         assert!(registry.refresh_models(&shared[at], vec![ModelCard::new(first)]));
     }
-    engine.follow_registry(&mut members);
-    assert_eq!(asked() - before, 3, "a card dropped in place is read");
-    assert_eq!(records(), 0, "no worker that stands lists the model");
+    for _ in 0..2 {
+        engine.follow_registry(&mut members);
+    }
+    assert_eq!(asked() - before, 3, "a card dropped in place is read once");
+    assert_eq!(
+        records(),
+        1,
+        "the dropped card's record leaves while the primary model's stays"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1211,7 +1223,7 @@ async fn a_closed_channel_is_taken_again_and_no_standing_worker_is_told_twice() 
 }
 
 #[test]
-fn a_dropped_worker_does_not_pin_an_affinity_record_via_a_stale_stated_copy() {
+fn a_record_no_standing_worker_serves_leaves_without_a_removal() {
     struct MutableStanding {
         words: Sender<WorkerEvent>,
         standing: Mutex<Vec<(ObjectId, Arc<dyn Worker>)>>,
@@ -1253,12 +1265,12 @@ fn a_dropped_worker_does_not_pin_an_affinity_record_via_a_stale_stated_copy() {
     host.standing.lock().clear();
     assert!(
         weak.upgrade().is_none(),
-        "follow holds weak pointer only; clearing host drops the worker"
+        "clearing standing releases the worker handle"
     );
     engine.follow_registry(&mut members);
     assert_eq!(
         engine.affinity.held().len(),
         0,
-        "stale stated-model copy must not pin an affinity record after the worker is gone"
+        "record leaves once no standing worker serves its model"
     );
 }

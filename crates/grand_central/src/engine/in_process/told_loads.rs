@@ -43,21 +43,24 @@ impl InProcess {
         let Some(follow) = members.as_mut() else {
             return;
         };
+        let mut standing = None;
         let cursor = newest.cursor();
         if !follow.tell_all {
             if let Some(changed) = newest.changed_since(follow.told_cursor) {
                 let pending = mem::take(&mut follow.untold);
                 for object in &pending {
-                    if let Some((id, worker)) = follow.joined_object(object) {
+                    if let Some((id, worker)) = self.joined_object(follow, object, &mut standing) {
                         self.tell_one(&document, id, worker, newest, cells);
                     }
                 }
                 'delta: {
                     for url in changed {
-                        let Some(found) = self.held(|| follow.joined_at(url)).flatten() else {
+                        let Some(found) = self.held(|| follow.id_by_url(url)).flatten() else {
                             break 'delta;
                         };
-                        if let Some((id, worker)) = found {
+                        if let Some((id, worker)) =
+                            found.and_then(|obj| self.joined_object(follow, &obj, &mut standing))
+                        {
                             self.tell_one(&document, id, worker, newest, cells);
                         }
                     }
@@ -68,9 +71,9 @@ impl InProcess {
         }
         follow.tell_all = false;
         follow.untold.clear();
-        for (id, worker) in follow.joined() {
+        self.for_each_joined(follow, &mut standing, |id, worker| {
             self.tell_one(&document, id, worker, newest, cells);
-        }
+        });
         follow.told_cursor = cursor;
     }
 
@@ -100,7 +103,7 @@ impl InProcess {
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at) = self.held(|| newest.report(worker.0.url()))??;
+        let (report, sampled_at, _) = self.held(|| newest.report_for_worker(&worker.0))??;
         if !report_samples(report, sampled_at, &mut worker.1.borrow_mut()) {
             return None;
         }

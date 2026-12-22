@@ -37,8 +37,8 @@ use crate::{
 /// The engine's task calls every method, so a blocking call delays upkeep and load snapshots.
 /// [`InProcess::apply`] calls [`Self::standing`] and [`Self::facts_of`] on its caller's thread
 /// under `telling`: neither may call [`InProcess::forget`], [`InProcess::joined`] or
-/// [`InProcess::apply`]. A host keeps each standing worker alive while it stands and hands on
-/// [`Worker::runtime_state`] when wrapping anew.
+/// [`InProcess::apply`]. A host that wraps each worker anew must hand on
+/// [`Worker::runtime_state`], else a whole read takes it for a new worker.
 pub trait Members: Send + Sync {
     /// A subscription to the registry's events from this call on.
     fn events(&self) -> Receiver<WorkerEvent>;
@@ -52,8 +52,15 @@ pub trait Members: Send + Sync {
         FixedFacts::default()
     }
 
-    /// Look up the live object id at `url`; `None` if this host does not index by URL.
+    /// `Some`: the id [`Self::standing`] and the events give the worker at `url`, if one stands.
+    /// `None`: no URL index here, so each load snapshot scans every followed worker instead.
     fn id_by_url(&self, _url: &str) -> Option<Option<ObjectId>> {
+        None
+    }
+
+    /// `Some`: the standing worker under `id` from [`Self::standing`] or events, if one stands.
+    /// `None`: no id index here, so an expired handle falls back to a [`Self::standing`] scan.
+    fn worker(&self, _id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
         None
     }
 }
@@ -69,6 +76,10 @@ impl<G: Generation> Members for WorkerRegistry<G> {
 
     fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
         Some(self.get_id_by_url(url))
+    }
+
+    fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+        Some(self.get(id))
     }
 }
 
@@ -186,6 +197,8 @@ pub(super) struct Follow {
     pub(super) tell_all: bool,
 }
 
+pub(super) type StandingCache = Option<Option<FxHashMap<ObjectId, Arc<dyn Worker>>>>;
+
 impl Follow {
     fn id_of(&mut self, worker: &Arc<dyn Worker>) -> WorkerId {
         let facts = self.registry.facts_of(worker);
@@ -193,28 +206,23 @@ impl Follow {
         facts.id_or(worker_id(worker.as_ref()))
     }
 
-    fn joined_held<'a>(&self, held: &'a Held) -> Option<(WorkerId, Joined<'a>)> {
+    fn alone<'a>(&'a self, held: &'a Held) -> Option<(WorkerId, &'a RefCell<Vec<ReportSample>>)> {
         let told = held.told.as_ref()?;
-        (self.under.get(&held.id) == Some(&1))
-            .then(|| Some((held.id, Joined(held.object.upgrade()?, told))))?
+        (self.under.get(&held.id) == Some(&1)).then_some((held.id, told))
+    }
+
+    pub(super) fn id_by_url(&self, address: &str) -> Option<Option<ObjectId>> {
+        self.registry.id_by_url(address)
     }
 
     /// While two workers are held under one id, neither is named: nothing says which of the two the
     /// id is now.
+    #[cfg(test)]
     pub(super) fn joined(&self) -> impl Iterator<Item = (WorkerId, Joined<'_>)> + '_ {
-        self.workers.values().filter_map(|h| self.joined_held(h))
-    }
-
-    pub(super) fn joined_object(&self, object: &ObjectId) -> Option<(WorkerId, Joined<'_>)> {
-        self.workers.get(object).and_then(|h| self.joined_held(h))
-    }
-
-    pub(super) fn joined_at(&self, address: &str) -> Option<Option<(WorkerId, Joined<'_>)>> {
-        Some(
-            self.registry
-                .id_by_url(address)?
-                .and_then(|id| self.joined_object(&id)),
-        )
+        self.workers.values().filter_map(|held| {
+            let (id, told) = self.alone(held)?;
+            Some((id, Joined(held.object.upgrade()?, told)))
+        })
     }
 
     fn left(&mut self) -> Vec<(WorkerId, Vec<String>)> {
@@ -286,6 +294,53 @@ pub(super) async fn next(follow: Option<&mut Follow>) -> Result<WorkerEvent, Rec
 }
 
 impl InProcess {
+    fn resolve_held<'a>(
+        &self,
+        follow: &'a Follow,
+        object: &ObjectId,
+        held: &'a Held,
+        standing: &mut StandingCache,
+    ) -> Option<(WorkerId, Joined<'a>)> {
+        let (id, told) = follow.alone(held)?;
+        let worker = match held.object.upgrade() {
+            Some(worker) => worker,
+            None => match self.held(|| follow.registry.worker(object))? {
+                Some(found) => found?,
+                None => standing
+                    .get_or_insert_with(|| {
+                        self.held(|| follow.registry.standing().into_iter().collect())
+                    })
+                    .as_ref()?
+                    .get(object)
+                    .cloned()?,
+            },
+        };
+        Some((id, Joined(worker, told)))
+    }
+
+    pub(super) fn joined_object<'a>(
+        &self,
+        follow: &'a Follow,
+        object: &ObjectId,
+        standing: &mut StandingCache,
+    ) -> Option<(WorkerId, Joined<'a>)> {
+        let held = follow.workers.get(object)?;
+        self.resolve_held(follow, object, held, standing)
+    }
+
+    pub(super) fn for_each_joined(
+        &self,
+        follow: &Follow,
+        standing: &mut StandingCache,
+        mut tell: impl FnMut(WorkerId, Joined<'_>),
+    ) {
+        for (object, held) in &follow.workers {
+            if let Some((id, worker)) = self.resolve_held(follow, object, held, standing) {
+                tell(id, worker);
+            }
+        }
+    }
+
     /// A later call is ignored. The task notifies joins and removals itself, so the host calls
     /// neither [`Self::joined`] nor [`Self::forget`].
     pub fn set_registry(&self, registry: Arc<dyn Members>) {
@@ -337,21 +392,20 @@ impl InProcess {
             follow.filling = owed;
         }
         self.fill_owed(follow);
-        let mut unstated = self.affinity.unstated(|_| false);
+        let mut unstated = self.affinity.unstated();
         if !unstated.is_empty() {
             let asked = self.held(|| {
                 follow.listing.retain(|(model, worker)| {
-                    let named = |(named, _): &(Box<str>, u64)| named == model;
-                    let Some(at) = unstated.iter().position(named) else {
+                    if !unstated.contains_key(model) {
                         return true;
-                    };
+                    }
                     let lists = |worker: Arc<dyn Worker>| {
                         worker.model_id() == &**model
                             || worker.any_model(&mut |card| *card.id == **model)
                     };
                     let listed = worker.upgrade().is_some_and(lists);
                     if listed {
-                        unstated.swap_remove(at);
+                        unstated.remove(model);
                     }
                     listed
                 });
@@ -363,24 +417,16 @@ impl InProcess {
                         break;
                     }
                     let stated = worker.model_id();
-                    unstated.retain(|(model, _)| {
-                        let listed = **model == *stated;
-                        if listed {
-                            follow
-                                .listing
-                                .push((model.clone(), Arc::downgrade(&worker)));
-                        }
-                        !listed
-                    });
+                    if let Some((model, _)) = unstated.remove_entry(stated) {
+                        follow.listing.push((model, Arc::downgrade(&worker)));
+                    }
+                    if unstated.is_empty() {
+                        break;
+                    }
                     worker.any_model(&mut |card| {
-                        unstated.retain(|(model, _)| {
-                            let listed = **model == *card.id;
-                            if listed {
-                                let listing = (model.clone(), Arc::downgrade(&worker));
-                                follow.listing.push(listing);
-                            }
-                            !listed
-                        });
+                        if let Some((model, _)) = unstated.remove_entry(card.id.as_str()) {
+                            follow.listing.push((model, Arc::downgrade(&worker)));
+                        }
                         unstated.is_empty()
                     });
                 }
