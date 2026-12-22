@@ -23,6 +23,8 @@ use crate::{
     UNKNOWN_MODEL_ID,
 };
 
+/// Name index over the spec it was built from. The `Weak` pins that allocation, so a replaced
+/// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan.
 #[derive(Debug, Clone)]
 pub(crate) struct SpecCardIndex {
     spec: Weak<WorkerSpec>,

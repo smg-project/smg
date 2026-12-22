@@ -482,7 +482,7 @@ async fn refresh_worker_models(
 }
 
 fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec<ModelCard> {
-    use crate::workflow::steps::external::infer_provider_from_id;
+    use crate::workflow::steps::external::{infer_provider_from_id, is_known_passthrough_model};
 
     let spec = &worker.metadata().spec;
     let worker_provider = provider_support::provider_of(spec);
@@ -499,7 +499,11 @@ fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Ve
                 .or_else(|| worker_provider.clone())
                 .or_else(|| {
                     (is_external && unseen).then(|| {
-                        infer_provider_from_id(&card.id).or_else(|| spec_provider.cloned())
+                        infer_provider_from_id(&card.id).or_else(|| {
+                            spec_provider
+                                .filter(|_| !is_known_passthrough_model(&card.id))
+                                .cloned()
+                        })
                     })?
                 });
         }
@@ -1410,6 +1414,123 @@ mod tests {
             "openai/gpt-4.1 must not be mislabeled by single-spec-provider fallback"
         );
         assert_eq!(provider_of("private-ant-v2"), Some(ProviderType::Anthropic));
+    }
+
+    #[tokio::test]
+    async fn providerless_refresh_keeps_known_passthrough_models_untagged_on_single_provider_proxy()
+    {
+        use axum::{routing::get, Json, Router};
+
+        use crate::workflow::steps::external::{group_models_into_cards, ModelInfo};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [
+                        {"id": "grok-3"},
+                        {"id": "Qwen/Qwen2.5-Omni-7B"},
+                        {"id": "Qwen3-Omni-30B-A3B-Instruct"},
+                        {"id": "meta-llama/Llama-3.3-70B-Instruct"},
+                        {"id": "mistralai/Mistral-Small-3.1-24B-Instruct"},
+                        {"id": "deepseek-ai/DeepSeek-V3"},
+                        {"id": "google/gemma-3-27b-it"},
+                        {"id": "microsoft/Phi-4"},
+                        {"id": "openai/gpt-oss-120b"},
+                        {"id": "private-xai-v2"},
+                        {"id": "phi-internal"}
+                    ]
+                }))
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let discovered = group_models_into_cards(vec![ModelInfo {
+            id: "grok-3".to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        }]);
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(discovered)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let explicit_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{addr}"),
+            "runtime_type": "external",
+            "provider": "xai",
+            "models": [{"id": "grok-3"}],
+        }))
+        .expect("explicit xai worker spec");
+        let explicit_xai: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(explicit_spec)
+                .health_config(no_health_check())
+                .build(),
+        );
+
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register proxy");
+        let explicit_registry = WorkerRegistry::new();
+        explicit_registry
+            .register(Arc::clone(&explicit_xai))
+            .expect("register explicit xai worker");
+
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("first proxy refresh succeeds");
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("second proxy refresh succeeds");
+        refresh_worker_models(&explicit_registry, &explicit_xai, None)
+            .await
+            .expect("explicit xai refresh succeeds");
+        server.abort();
+
+        let provider_of = |w: &Arc<dyn Worker>, id: &str| {
+            w.models()
+                .into_iter()
+                .find(|card| card.id == id)
+                .unwrap_or_else(|| panic!("missing refreshed card {id}"))
+                .provider
+        };
+        assert_eq!(provider_of(&proxy, "grok-3"), Some(ProviderType::XAI));
+        for passthrough in [
+            "Qwen/Qwen2.5-Omni-7B",
+            "Qwen3-Omni-30B-A3B-Instruct",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "mistralai/Mistral-Small-3.1-24B-Instruct",
+            "deepseek-ai/DeepSeek-V3",
+            "google/gemma-3-27b-it",
+            "microsoft/Phi-4",
+            "openai/gpt-oss-120b",
+        ] {
+            assert_eq!(
+                provider_of(&proxy, passthrough),
+                None,
+                "{passthrough} must stay passthrough on providerless grok-3 proxy"
+            );
+        }
+        assert_eq!(
+            provider_of(&proxy, "private-xai-v2"),
+            Some(ProviderType::XAI),
+            "unknown custom alias still inherits uniform spec provider"
+        );
+        assert_eq!(
+            provider_of(&proxy, "phi-internal"),
+            Some(ProviderType::XAI),
+            "non-versioned phi-internal is an unknown alias, not a Phi model"
+        );
+        assert_eq!(
+            provider_of(&explicit_xai, "Qwen/Qwen2.5-Omni-7B"),
+            Some(ProviderType::XAI),
+            "explicit worker spec.provider must still beat passthrough inference"
+        );
     }
 
     #[test]

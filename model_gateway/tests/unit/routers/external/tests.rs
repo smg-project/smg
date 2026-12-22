@@ -362,6 +362,223 @@ async fn refreshed_qwen_omni_models_keep_passthrough_while_omni_moderation_uses_
     );
 }
 
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn refreshed_qwen_omni_on_grok_proxy_keeps_passthrough_responses_item_reference() {
+    use std::sync::OnceLock;
+
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+    use smg_external_router::{
+        openai::OpenAIRouter, openai_bridge::FormatRegistry, realtime::RealtimeRegistry,
+    };
+    use smg_mcp::{McpConfig, McpOrchestrator};
+    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+    use tokio::net::TcpListener;
+
+    use crate::workflow::steps::external::{group_models_into_cards, ModelInfo};
+
+    let received_responses = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let responses_for_route = Arc::clone(&received_responses);
+    let received_chat = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let chat_for_route = Arc::clone(&received_chat);
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        {"id": "grok-3"},
+                        {"id": "Qwen/Qwen2.5-Omni-7B"},
+                        {"id": "private-xai-v2"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let received = Arc::clone(&responses_for_route);
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_owned();
+                    received.lock().expect("responses lock").push(body);
+                    Json(json!({
+                        "id": "resp_test",
+                        "object": "response",
+                        "status": "completed",
+                        "model": model,
+                        "output": []
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let received = Arc::clone(&chat_for_route);
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_owned();
+                    received.lock().expect("chat lock").push(body);
+                    Json(json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub upstream");
+    let addr = listener.local_addr().expect("stub upstream addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only stub upstream aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+
+    let client = Arc::new(
+        crate::server::worker_client_builder()
+            .no_proxy()
+            .build()
+            .expect("build loopback client"),
+    );
+    let initial_cards = group_models_into_cards(vec![ModelInfo {
+        id: "grok-3".to_owned(),
+        object: "model".to_owned(),
+        created: None,
+        owned_by: None,
+    }]);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .models(initial_cards)
+            .http_client(client)
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(worker.default_provider(), None);
+    assert_eq!(worker.single_spec_provider(), Some(&ProviderType::XAI));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("register proxy");
+
+    let mcp = McpOrchestrator::new(McpConfig::default())
+        .await
+        .expect("mcp orchestrator");
+    let ctx = ExternalContext {
+        request_timeout: Duration::from_secs(5),
+        retry: RetryConfig::default(),
+        workers: GatewayWorkers::source(Arc::clone(&registry)),
+        mcp: Arc::new(OnceLock::from(Arc::new(mcp))),
+        mcp_formats: FormatRegistry::new(),
+        responses: Arc::new(MemoryResponseStorage::new()),
+        conversations: Arc::new(MemoryConversationStorage::new()),
+        conversation_items: Arc::new(MemoryConversationItemStorage::new()),
+        realtime: Arc::new(RealtimeRegistry::new()),
+        webrtc_bind_addr: None,
+        webrtc_stun_server: None,
+    };
+    let router = OpenAIRouter::new(&ctx).await.expect("build OpenAIRouter");
+    let tenant_meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+
+    let send_responses = |model: &str, item_id: &str| {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": model,
+            "input": [{"type": "item_reference", "id": item_id}]
+        }))
+        .expect("responses request");
+        req
+    };
+
+    let qwen_resp = router
+        .route_responses(
+            None,
+            &tenant_meta,
+            send_responses("Qwen/Qwen2.5-Omni-7B", "msg_qwen_1"),
+            "Qwen/Qwen2.5-Omni-7B",
+        )
+        .await;
+    assert_eq!(qwen_resp.status(), StatusCode::OK);
+
+    let grok_resp = router
+        .route_responses(
+            None,
+            &tenant_meta,
+            send_responses("grok-3", "msg_grok_1"),
+            "grok-3",
+        )
+        .await;
+    assert_eq!(grok_resp.status(), StatusCode::OK);
+
+    let qwen_chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "Qwen/Qwen2.5-Omni-7B",
+        "messages": [{"role": "user", "content": "hi"}],
+        "top_k": 5,
+        "regex": "[a-z]+"
+    }))
+    .expect("chat request");
+    let chat_resp = router
+        .route_chat(None, &tenant_meta, qwen_chat, "Qwen/Qwen2.5-Omni-7B")
+        .await;
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    server.abort();
+
+    assert_eq!(
+        worker.effective_provider_for_model("Qwen/Qwen2.5-Omni-7B"),
+        None,
+        "known passthrough model must not inherit XAI from single-spec grok-3 proxy"
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("grok-3"),
+        Some(ProviderType::XAI)
+    );
+    assert_eq!(
+        worker.effective_provider_for_model("private-xai-v2"),
+        Some(ProviderType::XAI),
+        "unknown custom alias still inherits uniform spec provider"
+    );
+
+    let responses = received_responses.lock().expect("responses lock");
+    assert_eq!(responses.len(), 2);
+    let qwen_body = &responses[0];
+    assert_eq!(qwen_body["model"], "Qwen/Qwen2.5-Omni-7B");
+    assert_eq!(qwen_body["input"][0]["type"], "item_reference");
+    assert_eq!(
+        qwen_body["input"][0]["id"], "msg_qwen_1",
+        "passthrough must preserve item_reference id (XAIProvider deletes it): {qwen_body}"
+    );
+
+    let grok_body = &responses[1];
+    assert_eq!(grok_body["model"], "grok-3");
+    assert!(
+        grok_body["input"][0].get("id").is_none(),
+        "XAIProvider must still strip item id for grok-3: {grok_body}"
+    );
+
+    let chats = received_chat.lock().expect("chat lock");
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0]["top_k"], 5);
+    assert_eq!(chats[0]["regex"], "[a-z]+");
+}
+
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn external_router_fails_closed_when_inference_pool_scope_is_present() {

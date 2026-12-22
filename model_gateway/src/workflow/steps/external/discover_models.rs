@@ -133,10 +133,61 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
     ModelType::LLM
 }
 
+fn has_prefix_boundary(seg: &str, prefix: &str) -> bool {
+    seg.strip_prefix(prefix).is_some_and(|rest| {
+        rest.as_bytes()
+            .first()
+            .is_none_or(|b| matches!(b, b'-' | b'_' | b'.' | b'0'..=b'9'))
+    })
+}
+
+fn is_passthrough_segment(seg: &str) -> bool {
+    let stem_end = seg
+        .find(|c: char| matches!(c, '-' | '_' | '.' | '0'..='9'))
+        .unwrap_or(seg.len());
+    let (stem, rest) = seg.split_at(stem_end);
+    match stem {
+        "qwen" | "qwenvl" | "qwq" | "llama" | "codellama" | "mistral" | "mistralai" | "mixtral"
+        | "ministral" | "codestral" | "pixtral" | "devstral" | "deepseek" | "gemma"
+        | "codegemma" | "paligemma" | "functiongemma" | "kimi" | "moonshot" | "moonshotai"
+        | "minimax" | "minimaxai" | "glm" | "chatglm" | "zai" | "olmo" | "nemotron"
+        | "internlm" | "minicpm" | "llava" | "starcoder" | "smollm" | "hunyuan" | "baichuan"
+        | "dbrx" => true,
+        "phi" => rest
+            .strip_prefix(['-', '_'])
+            .unwrap_or(rest)
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit),
+        "yi" => rest
+            .strip_prefix(['-', '_'])
+            .and_then(|s| s.as_bytes().first())
+            .is_some_and(u8::is_ascii_digit),
+        _ => [
+            "gpt-oss",
+            "meta-llama",
+            "open-mistral",
+            "open-mixtral",
+            "seed-oss",
+            "z-ai",
+        ]
+        .iter()
+        .any(|prefix| has_prefix_boundary(seg, prefix)),
+    }
+}
+
+pub(crate) fn is_known_passthrough_model(id: &str) -> bool {
+    let id_lower = id.to_lowercase();
+    id_lower.split(['/', ':']).any(is_passthrough_segment)
+}
+
 pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
     let id_lower = id.to_lowercase();
 
-    if id_lower.starts_with("gpt")
+    if (id_lower.starts_with("gpt")
+        && !id_lower
+            .split(['/', ':'])
+            .any(|seg| has_prefix_boundary(seg, "gpt-oss")))
         || id_lower.starts_with("o1")
         || id_lower.starts_with("o3")
         || id_lower.starts_with("dall-e")
