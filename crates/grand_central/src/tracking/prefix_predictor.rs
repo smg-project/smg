@@ -143,9 +143,57 @@ pub(crate) struct SweepSim {
     push_oldest: Vec<u32>,
     cleared: FxHashSet<u32>,
     partially_cleared: FxHashMap<u32, usize>,
-    dropped: FxHashSet<u32>,
+    dropped: FxHashMap<u32, usize>,
     unlinked: FxHashSet<u32>,
     dec_after: FxHashMap<u32, u32>,
+    queued_holders: FxHashMap<u32, u8>,
+    queued_children: FxHashMap<u32, u32>,
+}
+
+#[cfg(any(test, feature = "in-process"))]
+impl SweepSim {
+    pub(crate) fn add_queued_holder(&mut self, at: u32, bit: u8) {
+        *self.queued_holders.entry(at).or_default() |= bit;
+    }
+
+    pub(crate) fn add_queued_child(&mut self, at: u32) {
+        *self.queued_children.entry(at).or_default() += 1;
+    }
+
+    fn has_queued_liveness(&self, at: u32) -> bool {
+        self.queued_holders.contains_key(&at)
+            || self.queued_children.get(&at).copied().unwrap_or(0) > 0
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn remove_queued_holder(&mut self, at: u32) {
+        self.queued_holders.remove(&at);
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn record_drop(&mut self, at: u32, write_idx: usize) {
+        self.dropped.entry(at).or_insert(write_idx);
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn dropped_at(&self, at: u32) -> Option<usize> {
+        self.dropped.get(&at).copied()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn has_dropped(&self) -> bool {
+        !self.dropped.is_empty()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn maybe_has_waiting(&self) -> bool {
+        !self.push_waiting.is_empty() || self.waiting_head != NONE
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn take_dropped(&mut self) -> FxHashMap<u32, usize> {
+        mem::take(&mut self.dropped)
+    }
 }
 
 /// What a read found: the deepest block of the request that a worker of the pool was sent, and the
@@ -501,9 +549,34 @@ impl PrefixPredictor {
         base: usize,
         budget: &mut usize,
     ) -> Option<usize> {
+        self.protected_on_blocks(keep, stop, base, budget, None)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn protected_on_into(
+        &self,
+        keep: u32,
+        stop: Option<u32>,
+        base: usize,
+        budget: &mut usize,
+        out: Option<&mut Vec<u32>>,
+    ) -> Option<usize> {
+        self.protected_on_blocks(keep, stop, base, budget, out)
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn protected_on_blocks(
+        &self,
+        keep: u32,
+        stop: Option<u32>,
+        base: usize,
+        budget: &mut usize,
+        mut out: Option<&mut Vec<u32>>,
+    ) -> Option<usize> {
         let stop = stop.unwrap_or(NONE);
         let (mut cur, mut added) = (keep, 0usize);
         let limit = self.bound.saturating_sub(base);
+        let start_len = out.as_ref().map_or(0, |v| v.len());
         while cur != NONE && cur != stop && added < limit {
             if *budget == 0 {
                 return None;
@@ -511,9 +584,19 @@ impl PrefixPredictor {
             *budget -= 1;
             #[cfg(test)]
             tests::note_walk_steps(1);
+            if let Some(ref mut v) = out {
+                v.push(cur);
+            }
             let block = self.block(cur);
             added += usize::from(!block.unheld()) * self.holders(block).len();
             cur = block.before;
+        }
+        if let Some(v) = out {
+            if cur == stop || cur == NONE {
+                v[start_len..].reverse();
+            } else {
+                v.truncate(start_len);
+            }
         }
         let total = if cur == stop {
             base.saturating_add(added)
@@ -535,23 +618,77 @@ impl PrefixPredictor {
             push_oldest: Vec::new(),
             cleared: FxHashSet::default(),
             partially_cleared: FxHashMap::default(),
-            dropped: FxHashSet::default(),
+            dropped: FxHashMap::default(),
             unlinked: FxHashSet::default(),
             dec_after: FxHashMap::default(),
+            queued_holders: FxHashMap::default(),
+            queued_children: FxHashMap::default(),
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn committed_holders(&self, at: u32) -> usize {
+        let b = self.block(at);
+        usize::from(!b.unheld()) * self.holders(b).len()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn remaining_holders(&self, at: u32, sim: &SweepSim) -> usize {
+        let b = self.block(at);
+        if b.unheld() || sim.cleared.contains(&at) {
+            return 0;
+        }
+        let credited = sim.partially_cleared.get(&at).copied().unwrap_or(0);
+        self.holders(b).len().saturating_sub(credited)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn remove_queued_child(&self, sim: &mut SweepSim, at: u32) {
+        if let Entry::Occupied(mut e) = sim.queued_children.entry(at) {
+            if *e.get() <= 1 {
+                e.remove();
+            } else {
+                *e.get_mut() -= 1;
+                return;
+            }
+        } else {
+            return;
+        }
+        if sim.dropped.contains_key(&at) {
+            return;
+        }
+        let pb = self.block(at);
+        let dec = sim.dec_after.get(&at).copied().unwrap_or(0);
+        if pb.after != dec {
+            return;
+        }
+        let has_queued_holder = sim.queued_holders.contains_key(&at);
+        if !has_queued_holder && (pb.unheld() || sim.cleared.contains(&at)) {
+            sim.unlinked.insert(at);
+            sim.push_waiting.push(at);
+        } else {
+            let still_listed = !sim.unlinked.contains(&at) && pb.older != UNLISTED;
+            if !still_listed {
+                sim.push_oldest.push(at);
+            }
         }
     }
 
     #[cfg(any(test, feature = "in-process"))]
     fn pop_waiting(&self, sim: &mut SweepSim, keep: u32, touched: &[u32]) -> Option<u32> {
         while let Some(at) = sim.push_waiting.pop() {
-            if at != keep && !sim.dropped.contains(&at) {
+            if at != keep && !sim.dropped.contains_key(&at) && !sim.has_queued_liveness(at) {
                 return Some(at);
             }
         }
         while sim.waiting_head != NONE {
             let at = sim.waiting_head;
             sim.waiting_head = self.block(at).newer;
-            if at != keep && !sim.dropped.contains(&at) && !touched.contains(&at) {
+            if at != keep
+                && !sim.dropped.contains_key(&at)
+                && !touched.contains(&at)
+                && !sim.has_queued_liveness(at)
+            {
                 return Some(at);
             }
         }
@@ -559,9 +696,17 @@ impl PrefixPredictor {
     }
 
     #[cfg(any(test, feature = "in-process"))]
-    fn has_live_waiting(&self, mut head: u32, dropped: &FxHashSet<u32>) -> bool {
+    fn has_live_waiting(&self, sim: &SweepSim) -> bool {
+        if sim
+            .push_waiting
+            .iter()
+            .any(|&at| !sim.dropped.contains_key(&at) && !sim.has_queued_liveness(at))
+        {
+            return true;
+        }
+        let mut head = sim.waiting_head;
         while head != NONE {
-            if !dropped.contains(&head) {
+            if !sim.dropped.contains_key(&head) && !sim.has_queued_liveness(head) {
                 return true;
             }
             head = self.block(head).newer;
@@ -578,14 +723,16 @@ impl PrefixPredictor {
         let dec = sim.dec_after.entry(parent).or_default();
         *dec += 1;
         let pb = self.block(parent);
-        if pb.after != *dec || parent == keep {
+        let extra_after = sim.queued_children.get(&parent).copied().unwrap_or(0);
+        if pb.after.saturating_add(extra_after) != *dec || parent == keep {
             return;
         }
-        if pb.unheld() || sim.cleared.contains(&parent) {
+        let has_queued_holder = sim.queued_holders.contains_key(&parent);
+        if !has_queued_holder && (pb.unheld() || sim.cleared.contains(&parent)) {
             sim.unlinked.insert(parent);
             sim.push_waiting.push(parent);
         } else {
-            let still_listed = !sim.dropped.contains(&parent)
+            let still_listed = !sim.dropped.contains_key(&parent)
                 && !sim.unlinked.contains(&parent)
                 && (pb.older != UNLISTED || touched.contains(&parent));
             if !still_listed {
@@ -598,17 +745,18 @@ impl PrefixPredictor {
     pub(crate) fn record_eviction_victims(
         &self,
         sim: &mut SweepSim,
+        write_idx: usize,
         (keep, own): (Option<u32>, Option<u32>),
         touched: &[u32],
         (excess, max_steps): (usize, usize),
         budget: &mut usize,
-    ) -> bool {
+    ) -> Option<(usize, usize, usize)> {
         let (keep, own) = (keep.unwrap_or(NONE), own.unwrap_or(NONE));
         let max_steps = max_steps.min(Self::REPLAY_WINDOW_CAP);
-        let (mut freed, mut steps, mut touched_idx) = (0usize, 0usize, 0usize);
-        while freed < excess && steps < max_steps {
+        let (mut committed_freed, mut total_freed, mut steps, mut touched_idx) = (0, 0, 0, 0);
+        while total_freed < excess && steps < max_steps {
             if *budget == 0 {
-                return false;
+                return None;
             }
             let mut from_waiting = true;
             let at = match self.pop_waiting(sim, keep, touched) {
@@ -617,7 +765,7 @@ impl PrefixPredictor {
                     from_waiting = false;
                     let mut found = None;
                     while let Some(at) = sim.push_oldest.pop() {
-                        if at != keep && !sim.dropped.contains(&at) {
+                        if at != keep && !sim.dropped.contains_key(&at) {
                             found = Some(at);
                             break;
                         }
@@ -627,7 +775,7 @@ impl PrefixPredictor {
                             let at = sim.oldest_head;
                             sim.oldest_head = self.block(at).newer;
                             if at != keep
-                                && !sim.dropped.contains(&at)
+                                && !sim.dropped.contains_key(&at)
                                 && !sim.unlinked.contains(&at)
                                 && !touched.contains(&at)
                             {
@@ -640,7 +788,7 @@ impl PrefixPredictor {
                         while touched_idx < touched.len() {
                             let at = touched[touched_idx];
                             touched_idx += 1;
-                            if at != keep && !sim.dropped.contains(&at) {
+                            if at != keep && !sim.dropped.contains_key(&at) {
                                 found = Some(at);
                                 break;
                             }
@@ -657,8 +805,10 @@ impl PrefixPredictor {
             tests::note_walk_steps(1);
             steps += 1;
             let b = self.block(at);
+            let extra_after = sim.queued_children.get(&at).copied().unwrap_or(0);
             let eff_after = b
                 .after
+                .saturating_add(extra_after)
                 .saturating_sub(sim.dec_after.get(&at).copied().unwrap_or(0));
             if !from_waiting && eff_after != 0 {
                 sim.unlinked.insert(at);
@@ -667,20 +817,26 @@ impl PrefixPredictor {
             if !from_waiting && at == own {
                 break;
             }
-            sim.dropped.insert(at);
+            sim.dropped.entry(at).or_insert(write_idx);
             if !b.unheld() && !sim.cleared.contains(&at) {
                 let credited = sim.partially_cleared.remove(&at).unwrap_or(0);
-                freed += self.holders(b).len().saturating_sub(credited);
+                let pred_freed = self.holders(b).len().saturating_sub(credited);
+                committed_freed += pred_freed;
+                total_freed += pred_freed;
+            }
+            if let Some(q_mask) = sim.queued_holders.remove(&at) {
+                total_freed += q_mask.count_ones() as usize;
             }
             self.sim_drop_parent(sim, at, keep, &touched[touched_idx..]);
         }
-        true
+        Some((committed_freed, total_freed, steps))
     }
 
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn sweep_step(
         &self,
         sim: &mut SweepSim,
+        write_idx: usize,
         limit: usize,
         budget: &mut usize,
     ) -> (usize, usize, bool) {
@@ -702,7 +858,7 @@ impl PrefixPredictor {
                 #[cfg(test)]
                 tests::note_walk_steps(1);
                 steps += 1;
-                sim.dropped.insert(at);
+                sim.dropped.entry(at).or_insert(write_idx);
                 self.sim_drop_parent(sim, at, NONE, &[]);
                 continue;
             }
@@ -716,7 +872,7 @@ impl PrefixPredictor {
                 let id = (pos - pass1) as u32;
                 (id, (p1_start..p1_end).contains(&id))
             };
-            if skip_pass2 || sim.dropped.contains(&at) {
+            if skip_pass2 || sim.dropped.contains_key(&at) {
                 if *budget == 0 {
                     return (freed, visited, false);
                 }
@@ -758,23 +914,28 @@ impl PrefixPredictor {
                 }
                 (d, group.len() - d)
             };
+            let live = live
+                + sim
+                    .queued_holders
+                    .get(&at)
+                    .map_or(0, |m| m.count_ones() as usize);
             freed += dead;
             if live == 0 {
                 sim.cleared.insert(at);
+                let extra_after = sim.queued_children.get(&at).copied().unwrap_or(0);
                 let eff_after = b
                     .after
+                    .saturating_add(extra_after)
                     .saturating_sub(sim.dec_after.get(&at).copied().unwrap_or(0));
                 if eff_after == 0 {
-                    sim.dropped.insert(at);
+                    sim.dropped.entry(at).or_insert(write_idx);
                     self.sim_drop_parent(sim, at, NONE, &[]);
                 }
             } else if dead > 0 {
                 sim.partially_cleared.insert(at, dead);
             }
         }
-        let done = (self.to_visit == 0 || sim.offset >= total)
-            && sim.push_waiting.is_empty()
-            && !self.has_live_waiting(sim.waiting_head, &sim.dropped);
+        let done = (self.to_visit == 0 || sim.offset >= total) && !self.has_live_waiting(sim);
         (freed, visited, done)
     }
 
@@ -787,7 +948,7 @@ impl PrefixPredictor {
     ) -> (usize, usize, bool) {
         let mut sim = self.sweep_sim();
         sim.offset = offset;
-        self.sweep_step(&mut sim, limit, budget)
+        self.sweep_step(&mut sim, 0, limit, budget)
     }
 
     #[cfg(any(test, feature = "in-process"))]

@@ -1598,7 +1598,33 @@ fn record_eviction_victims_subtracts_partially_swept_dead_holders() {
 
     let mut sim = pred.sweep_sim();
     let mut budget = cap;
-    assert_eq!(pred.sweep_step(&mut sim, 1, &mut budget), (1, 1, false));
-    assert!(pred.record_eviction_victims(&mut sim, (None, None), &[], (2, 8), &mut budget));
-    assert_eq!(pred.sweep_step(&mut sim, 64, &mut budget), (0, 1, true));
+    assert_eq!(pred.sweep_step(&mut sim, 0, 1, &mut budget), (1, 1, false));
+    assert_eq!(
+        pred.record_eviction_victims(&mut sim, 1, (None, None), &[], (2, 8), &mut budget),
+        Some((2, 2, 2))
+    );
+    assert_eq!(pred.sweep_step(&mut sim, 2, 64, &mut budget), (0, 1, true));
+}
+
+#[test]
+fn sweep_step_respects_queued_holders_and_children() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut pred = PrefixPredictor::new(64);
+    let chain_raw: Vec<u64> = (1..=33).collect();
+    let chain = keys(SEED, &chain_raw);
+    let singleton = keys(SEED + 1, &[1]);
+    pred.record(&chain, worker(1), 1);
+    pred.record(&singleton, worker(1), 1);
+    pred.forget(worker(1));
+
+    let mut sim = pred.sweep_sim();
+    for &key in &chain {
+        sim.add_queued_holder(pred.find(key).expect("chain block"), 1);
+    }
+    sim.add_queued_child(pred.find(*chain.last().expect("tail")).expect("tail block"));
+    let mut budget = cap;
+    assert_eq!(
+        pred.sweep_step(&mut sim, 0, 64, &mut budget),
+        (34, 34, true)
+    );
 }

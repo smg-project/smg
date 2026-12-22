@@ -27,6 +27,8 @@ use smg_worker::identity::basic::Worker;
 use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
+#[cfg(test)]
+use crate::tracking::prefix_predictor::tests::note_walk_steps;
 use crate::{
     document::spec::{AppliedSpec, IndexKind},
     engine::{
@@ -2791,23 +2793,32 @@ impl Waiting {
             *replay = Replay::Capped(Box::new(CappedCursor::new(pred, sweeping)));
         }
         let simple = pred.holds_key(next, w.target) || (queued && d < pred.bound());
-        let Replay::Capped(cur) = replay else {
-            return simple;
-        };
-        while cur.cursor < i {
-            let idx = cur.cursor;
-            cur.cursor += 1;
-            if (mask & (1u8 << idx)) != 0 && !cur.advance_one(idx, mask, &self.writes, pred) {
-                *replay = Replay::Simple;
-                return simple;
+        match replay {
+            Replay::Fallback(fb) => fb.held_before(i, w, (d, next), mask, &self.writes, pred),
+            Replay::Capped(cur) => {
+                let mut failed = false;
+                while cur.cursor < i {
+                    let idx = cur.cursor;
+                    cur.cursor += 1;
+                    if (mask & (1u8 << idx)) != 0 && !cur.advance_one(idx, mask, &self.writes, pred)
+                    {
+                        failed = true;
+                        break;
+                    }
+                }
+                if !failed {
+                    if let Some(held) =
+                        cur.holds_before(i, w, (d, next), (mask, &self.writes), pred)
+                    {
+                        return held;
+                    }
+                }
+                let fb = cur.take_fallback();
+                let res = fb.held_before(i, w, (d, next), mask, &self.writes, pred);
+                *replay = Replay::Fallback(Box::new(fb));
+                res
             }
-        }
-        match cur.holds_before(i, w, (d, next), (mask, &self.writes), pred) {
-            Some(held) => held,
-            None => {
-                *replay = Replay::Simple;
-                simple
-            }
+            _ => simple,
         }
     }
 
@@ -2976,6 +2987,66 @@ struct TrieSeg {
     live: bool,
     new_holders: u8,
     lru: u32,
+    cum_pred_prot: usize,
+    pred_parent: Option<u32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrieCursor {
+    pos: usize,
+    parent: Option<u16>,
+    child_hint: Option<u16>,
+}
+
+struct FallbackVictims {
+    dropped_at: FxHashMap<u32, usize>,
+    evicted_in_pred: Vec<(u8, usize, usize, usize)>,
+}
+
+impl FallbackVictims {
+    fn evicted_before(
+        &self,
+        limit: usize,
+        (d, next): (usize, u64),
+        writes: &[WaitingWrite],
+        pred: &PrefixPredictor,
+    ) -> Option<usize> {
+        let mut ev_idx: Option<usize> = None;
+        if let Some(at) = pred.find_block(next) {
+            if let Some(&idx) = self.dropped_at.get(&at).filter(|&&idx| idx < limit) {
+                ev_idx = Some(ev_idx.map_or(idx, |prev| prev.max(idx)));
+            }
+        }
+        for &(src, lo, hi, idx) in &self.evicted_in_pred {
+            if idx < limit && d >= lo && d < hi && writes[src as usize].keys.get(d) == Some(&next) {
+                ev_idx = Some(ev_idx.map_or(idx, |prev| prev.max(idx)));
+            }
+        }
+        ev_idx
+    }
+
+    fn held_before(
+        &self,
+        i: usize,
+        w: &WaitingWrite,
+        (d, next): (usize, u64),
+        mask: u8,
+        writes: &[WaitingWrite],
+        pred: &PrefixPredictor,
+    ) -> bool {
+        let bound = pred.bound();
+        if let Some(ev_idx) = self.evicted_before(i, (d, next), writes, pred) {
+            return d < bound
+                && writes[ev_idx + 1..i].iter().enumerate().any(|(off, p)| {
+                    let j = ev_idx + 1 + off;
+                    (mask & (1u8 << j)) != 0 && p.target == w.target && p.keys.get(d) == Some(&next)
+                });
+        }
+        let queued = writes[..i].iter().enumerate().any(|(j, p)| {
+            (mask & (1u8 << j)) != 0 && p.target == w.target && p.keys.get(d) == Some(&next)
+        });
+        pred.holds_key(next, w.target) || (queued && d < bound)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2991,9 +3062,9 @@ struct EvictionStep {
 
 /// Bounded estimator when `replay_window` exceeds `REPLAY_WINDOW_CAP`, answering whether a
 /// block survives earlier standing writes. Pools eviction step budgets across merged slices,
-/// tracks queued prefixes in a compressed trie (`segs`), and falls back to `Replay::Simple` on
-/// budget or snapshot overflow. Units: `est_len`/`remaining_committed`/`cum_excess` are
-/// placements; `base_depth`, `placed_depth`, and `TrieSeg::{lo, hi}` are block depths.
+/// tracks queued prefixes in a compressed trie (`segs`), and preserves known victims on
+/// `Replay::Fallback`. Units: `est_len`/`remaining_committed`/`cum_excess` are placements;
+/// `base_depth`, `placed_depth`, and `TrieSeg::{lo, hi}` are block depths.
 struct CappedCursor {
     cursor: usize,
     budget: usize,
@@ -3008,7 +3079,11 @@ struct CappedCursor {
     targets: [WorkerId; Waiting::MOST],
     targets_len: u8,
     next_lru: u32,
+    live_roots: u16,
     segs: Vec<TrieSeg>,
+    cur_blocks: Vec<u32>,
+    known_evicted: FxHashMap<u32, usize>,
+    evicted_in_pred: Vec<(u8, usize, usize, usize)>,
     base_depth: [usize; Waiting::MOST],
     placed_depth: [usize; Waiting::MOST],
     evictions: Vec<EvictionStep>,
@@ -3030,10 +3105,52 @@ impl CappedCursor {
             targets: [WorkerId(0); Waiting::MOST],
             targets_len: 0,
             next_lru: 0,
+            live_roots: 0,
             segs: Vec::new(),
+            cur_blocks: Vec::new(),
+            known_evicted: FxHashMap::default(),
+            evicted_in_pred: Vec::new(),
             base_depth: [0; Waiting::MOST],
             placed_depth: [0; Waiting::MOST],
             evictions: Vec::new(),
+        }
+    }
+
+    fn take_fallback(&mut self) -> FallbackVictims {
+        let mut dropped_at = self.sweep.take_dropped();
+        for (at, idx) in mem::take(&mut self.known_evicted) {
+            dropped_at
+                .entry(at)
+                .and_modify(|prev| *prev = (*prev).min(idx))
+                .or_insert(idx);
+        }
+        FallbackVictims {
+            dropped_at,
+            evicted_in_pred: mem::take(&mut self.evicted_in_pred),
+        }
+    }
+
+    fn charge_budget(&mut self, steps: usize) -> bool {
+        if self.budget < steps {
+            self.budget = 0;
+            return false;
+        }
+        self.budget -= steps;
+        #[cfg(test)]
+        note_walk_steps(steps);
+        true
+    }
+
+    fn kill_seg(&mut self, idx: usize, pred: &PrefixPredictor) {
+        self.segs[idx].live = false;
+        if let Some(pb) = self.segs[idx].pred_parent.take() {
+            pred.remove_queued_child(&mut self.sweep, pb);
+        }
+        if let Some(p) = self.segs[idx].parent {
+            let ps = &mut self.segs[usize::from(p)];
+            ps.children = ps.children.saturating_sub(1);
+        } else {
+            self.live_roots = self.live_roots.saturating_sub(1);
         }
     }
 
@@ -3069,27 +3186,129 @@ impl CappedCursor {
         best
     }
 
-    fn insert_trie(
+    fn prot_at_depth(
+        &mut self,
+        (src, stop): (usize, usize),
+        parent: Option<u16>,
+        (cur_have, cur_prot): (usize, usize),
+        writes: &[WaitingWrite],
+        pred: &PrefixPredictor,
+    ) -> Option<usize> {
+        if stop == 0 {
+            return Some(0);
+        }
+        if stop == cur_have {
+            return Some(cur_prot);
+        }
+        let (base_depth, base_prot, stop_block) = match parent {
+            Some(p) => {
+                let ps = self.segs[usize::from(p)];
+                let sb = self
+                    .cur_blocks
+                    .get(ps.hi - 1)
+                    .copied()
+                    .or_else(|| pred.find_block(writes[ps.src as usize].keys[ps.hi - 1]));
+                (ps.hi, ps.cum_pred_prot, sb)
+            }
+            None => (0, 0, None),
+        };
+        if stop == base_depth {
+            return Some(base_prot);
+        }
+        let k = self
+            .cur_blocks
+            .get(stop - 1)
+            .copied()
+            .or_else(|| pred.find_block(writes[src].keys[stop - 1]))?;
+        pred.protected_on(k, stop_block, base_prot, &mut self.budget)
+    }
+
+    fn mark_queued_holders(
         &mut self,
         src: usize,
-        target_bit: u8,
-        placed: usize,
-        (pred_have, pred_held): (usize, usize),
+        (lo, hi): (usize, usize),
+        bit: u8,
         writes: &[WaitingWrite],
-    ) {
-        if placed == 0 {
-            return;
+        pred: &PrefixPredictor,
+    ) -> bool {
+        for (d, &key) in writes[src].keys.iter().enumerate().take(hi).skip(lo) {
+            let at = if let Some(&id) = self.cur_blocks.get(d) {
+                Some(id)
+            } else {
+                if !self.charge_budget(1) {
+                    return false;
+                }
+                pred.find_block(key)
+            };
+            if let Some(at) = at {
+                self.sweep.add_queued_holder(at, bit);
+            }
+        }
+        true
+    }
+
+    fn insert_trie(
+        &mut self,
+        (src, target_bit): (usize, u8),
+        (placed, is_end): (usize, bool),
+        (pred_have, pred_held, cur_have, cur_prot): (usize, usize, usize, usize),
+        cursor: &mut TrieCursor,
+        writes: &[WaitingWrite],
+        pred: &PrefixPredictor,
+    ) -> bool {
+        if placed == 0 || cursor.pos >= placed {
+            if is_end && cursor.pos == placed {
+                if let Some(p) = cursor.parent {
+                    self.next_lru += 1;
+                    self.segs[usize::from(p)].lru = self.next_lru;
+                }
+            }
+            return true;
         }
         let bit = 1u8 << target_bit;
-        let (mut pos, mut parent) = (0usize, None::<u16>);
-        while pos < placed {
+        while cursor.pos < placed {
+            let pos = cursor.pos;
+            let parent = cursor.parent;
             let key = writes[src].keys[pos];
-            let found = self.segs.iter().position(|seg| {
-                seg.live
-                    && seg.parent == parent
-                    && seg.lo == pos
-                    && writes[seg.src as usize].keys[pos] == key
-            });
+            let mut found = None;
+            if let Some(hint) = cursor.child_hint {
+                let idx = usize::from(hint);
+                if !self.charge_budget(1) {
+                    return false;
+                }
+                if let Some(seg) = self.segs.get(idx) {
+                    if seg.live
+                        && seg.parent == parent
+                        && seg.lo == pos
+                        && writes[seg.src as usize].keys[pos] == key
+                    {
+                        found = Some(idx);
+                    }
+                }
+            }
+            if found.is_none()
+                && parent.map_or(self.live_roots > 0, |p| {
+                    self.segs[usize::from(p)].children > 0
+                })
+            {
+                for idx in 0..self.segs.len() {
+                    if Some(idx as u16) == cursor.child_hint {
+                        continue;
+                    }
+                    if !self.charge_budget(1) {
+                        return false;
+                    }
+                    let seg = self.segs[idx];
+                    if seg.live
+                        && seg.parent == parent
+                        && seg.lo == pos
+                        && writes[seg.src as usize].keys[pos] == key
+                    {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+            }
             if let Some(idx) = found {
                 let seg_hi = self.segs[idx].hi;
                 let seg_src = self.segs[idx].src as usize;
@@ -3101,32 +3320,112 @@ impl CappedCursor {
                 if pos < pred_have && pred_have < stop {
                     stop = pred_have;
                 }
+                let add_bit = if pos >= pred_held { bit } else { 0 };
+                let seg_in_pred = self.segs[idx].in_pred;
+                if seg_in_pred
+                    && add_bit != 0
+                    && (self.segs[idx].new_holders & add_bit) == 0
+                    && !self.mark_queued_holders(src, (pos, stop), add_bit, writes, pred)
+                {
+                    return false;
+                }
                 if stop < seg_hi {
+                    let next_holders = self.segs[idx].new_holders | add_bit;
+                    let slide_parent = parent.filter(|&p| {
+                        let ps = self.segs[usize::from(p)];
+                        ps.live
+                            && ps.children == 1
+                            && ps.hi == pos
+                            && ps.lru == 0
+                            && ps.in_pred == seg_in_pred
+                            && ps.new_holders == next_holders
+                    });
+                    if let Some(p) = slide_parent {
+                        let pidx = usize::from(p);
+                        let new_prot = if seg_in_pred {
+                            let Some(v) = self.prot_at_depth(
+                                (src, stop),
+                                self.segs[pidx].parent,
+                                (cur_have, cur_prot),
+                                writes,
+                                pred,
+                            ) else {
+                                return false;
+                            };
+                            v
+                        } else {
+                            0
+                        };
+                        self.segs[pidx].src = src as u8;
+                        self.segs[pidx].hi = stop;
+                        if seg_in_pred {
+                            self.segs[pidx].cum_pred_prot = new_prot;
+                        }
+                        if is_end && stop == placed {
+                            self.next_lru += 1;
+                            self.segs[pidx].lru = self.next_lru;
+                        }
+                        self.segs[idx].lo = stop;
+                        cursor.pos = stop;
+                        cursor.child_hint = Some(idx as u16);
+                        continue;
+                    }
                     let old = self.segs[idx];
+                    let left_prot = if seg_in_pred {
+                        let Some(v) = self.prot_at_depth(
+                            (src, stop),
+                            parent,
+                            (cur_have, cur_prot),
+                            writes,
+                            pred,
+                        ) else {
+                            return false;
+                        };
+                        v
+                    } else {
+                        0
+                    };
                     let child_idx = self.segs.len() as u16;
-                    for s in &mut self.segs {
-                        if s.live && s.parent == Some(idx as u16) {
-                            s.parent = Some(child_idx);
+                    if old.children > 0 {
+                        if !self.charge_budget(self.segs.len()) {
+                            return false;
+                        }
+                        for s in &mut self.segs {
+                            if s.live && s.parent == Some(idx as u16) {
+                                s.parent = Some(child_idx);
+                            }
                         }
                     }
                     self.segs[idx].hi = stop;
                     self.segs[idx].children = 1;
                     self.segs[idx].lru = 0;
+                    if seg_in_pred {
+                        self.segs[idx].cum_pred_prot = left_prot;
+                    }
                     self.segs.push(TrieSeg {
                         lo: stop,
                         parent: Some(idx as u16),
+                        pred_parent: None,
                         ..old
                     });
+                    self.segs[idx].new_holders |= add_bit;
+                    if is_end && stop == placed {
+                        self.next_lru += 1;
+                        self.segs[idx].lru = self.next_lru;
+                    }
+                    cursor.pos = stop;
+                    cursor.parent = Some(idx as u16);
+                    cursor.child_hint = Some(child_idx);
+                } else {
+                    self.segs[idx].new_holders |= add_bit;
+                    if is_end && stop == placed {
+                        self.next_lru += 1;
+                        self.segs[idx].lru = self.next_lru;
+                    }
+                    cursor.pos = stop;
+                    cursor.parent = Some(idx as u16);
+                    cursor.child_hint = None;
                 }
-                if pos >= pred_held {
-                    self.segs[idx].new_holders |= bit;
-                }
-                if stop == placed {
-                    self.next_lru += 1;
-                    self.segs[idx].lru = self.next_lru;
-                }
-                pos = stop;
-                parent = Some(idx as u16);
             } else {
                 let mut stop = placed;
                 if pos < pred_held && pred_held < stop {
@@ -3137,16 +3436,32 @@ impl CappedCursor {
                 }
                 let new_holders = if pos >= pred_held { bit } else { 0 };
                 let in_pred = stop <= pred_have;
+                if in_pred
+                    && new_holders != 0
+                    && !self.mark_queued_holders(src, (pos, stop), new_holders, writes, pred)
+                {
+                    return false;
+                }
+                let seg_prot = if in_pred {
+                    let Some(v) =
+                        self.prot_at_depth((src, stop), parent, (cur_have, cur_prot), writes, pred)
+                    else {
+                        return false;
+                    };
+                    v
+                } else {
+                    0
+                };
                 if let Some(p) = parent {
                     let idx = usize::from(p);
-                    let ps = &self.segs[idx];
+                    let ps = self.segs[idx];
                     if ps.children == 0
                         && ps.src == src as u8
                         && ps.hi == pos
                         && ps.in_pred == in_pred
                         && ps.new_holders == new_holders
                     {
-                        let lru = if stop == placed {
+                        let lru = if is_end && stop == placed {
                             self.next_lru += 1;
                             self.next_lru
                         } else {
@@ -3154,12 +3469,33 @@ impl CappedCursor {
                         };
                         self.segs[idx].hi = stop;
                         self.segs[idx].lru = lru;
-                        pos = stop;
+                        if in_pred {
+                            self.segs[idx].cum_pred_prot = seg_prot;
+                        }
+                        cursor.pos = stop;
+                        cursor.child_hint = None;
                         continue;
                     }
                 }
+                let mut pred_parent = None;
                 if let Some(p) = parent {
                     let idx = usize::from(p);
+                    if !in_pred && self.segs[idx].in_pred {
+                        let pb =
+                            self.cur_blocks
+                                .get(self.segs[idx].hi - 1)
+                                .copied()
+                                .or_else(|| {
+                                    pred.find_block(
+                                        writes[self.segs[idx].src as usize].keys
+                                            [self.segs[idx].hi - 1],
+                                    )
+                                });
+                        if let Some(pb) = pb {
+                            self.sweep.add_queued_child(pb);
+                            pred_parent = Some(pb);
+                        }
+                    }
                     if self.segs[idx].children == 0 {
                         self.segs[idx].lru = 0;
                     } else if !self.segs[idx].in_pred {
@@ -3167,8 +3503,10 @@ impl CappedCursor {
                         self.segs[idx].lru = self.next_lru;
                     }
                     self.segs[idx].children += 1;
+                } else {
+                    self.live_roots += 1;
                 }
-                let lru = if stop == placed {
+                let lru = if is_end && stop == placed {
                     self.next_lru += 1;
                     self.next_lru
                 } else {
@@ -3185,11 +3523,15 @@ impl CappedCursor {
                     live: true,
                     new_holders,
                     lru,
+                    cum_pred_prot: seg_prot,
+                    pred_parent,
                 });
-                pos = stop;
-                parent = Some(new_idx);
+                cursor.pos = stop;
+                cursor.parent = Some(new_idx);
+                cursor.child_hint = None;
             }
         }
+        true
     }
 
     fn extra_on(&self, target_bit: u8, prefix: &[u64], writes: &[WaitingWrite]) -> usize {
@@ -3211,11 +3553,102 @@ impl CappedCursor {
         total
     }
 
-    fn evict_queued(&mut self, mut need: usize, slice_keys: &[u64], writes: &[WaitingWrite]) {
-        while need > 0 {
+    fn in_pred_unprotected(
+        &mut self,
+        slice_keys: &[u64],
+        (cur_have, cur_prot): (usize, usize),
+        writes: &[WaitingWrite],
+        pred: &PrefixPredictor,
+    ) -> Option<usize> {
+        let mut total = 0usize;
+        for idx in 0..self.segs.len() {
+            let seg = self.segs[idx];
+            if !seg.live || !seg.in_pred {
+                continue;
+            }
+            let prot = shared(&writes[seg.src as usize].keys[..seg.hi], slice_keys);
+            if prot >= seg.hi {
+                continue;
+            }
+            let base = if prot <= seg.lo {
+                seg.parent
+                    .map_or(0, |p| self.segs[usize::from(p)].cum_pred_prot)
+            } else if prot == cur_have {
+                cur_prot
+            } else {
+                self.prot_at_depth(
+                    (seg.src as usize, prot),
+                    seg.parent,
+                    (cur_have, cur_prot),
+                    writes,
+                    pred,
+                )?
+            };
+            total = total.saturating_add(seg.cum_pred_prot.saturating_sub(base));
+        }
+        Some(total)
+    }
+
+    fn sync_dropped_segs(
+        &mut self,
+        write_idx: usize,
+        writes: &[WaitingWrite],
+        pred: &PrefixPredictor,
+    ) {
+        loop {
+            let mut changed = false;
+            for idx in 0..self.segs.len() {
+                let seg = self.segs[idx];
+                if !seg.live || !seg.in_pred || seg.children != 0 {
+                    continue;
+                }
+                let old_hi = seg.hi;
+                let mut cur_hi = old_hi;
+                let mut dropped_prot = 0usize;
+                while cur_hi > seg.lo {
+                    let key = writes[seg.src as usize].keys[cur_hi - 1];
+                    let Some(at) = pred.find_block(key) else {
+                        break;
+                    };
+                    if self.sweep.dropped_at(at).is_none() {
+                        break;
+                    }
+                    dropped_prot = dropped_prot.saturating_add(pred.committed_holders(at));
+                    cur_hi -= 1;
+                }
+                if cur_hi < old_hi {
+                    changed = true;
+                    self.evicted_in_pred
+                        .push((seg.src, cur_hi, old_hi, write_idx));
+                    self.segs[idx].hi = cur_hi;
+                    self.segs[idx].cum_pred_prot =
+                        self.segs[idx].cum_pred_prot.saturating_sub(dropped_prot);
+                    if cur_hi == seg.lo {
+                        self.kill_seg(idx, pred);
+                    } else {
+                        self.segs[idx].lru = 0;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn evict_queued(
+        &mut self,
+        write_idx: usize,
+        (mut need, mut max_steps): (usize, usize),
+        slice_keys: &[u64],
+        writes: &[WaitingWrite],
+        pred: &PrefixPredictor,
+    ) -> Option<(usize, usize, usize)> {
+        let (mut committed_freed, mut total_freed, mut steps_used) = (0usize, 0usize, 0usize);
+        while need > 0 && max_steps > 0 {
             let mut best: Option<(usize, u32, usize)> = None;
             for (idx, seg) in self.segs.iter().enumerate() {
-                if !seg.live || seg.in_pred || seg.children != 0 || seg.new_holders == 0 {
+                if !seg.live || seg.children != 0 || (!seg.in_pred && seg.new_holders == 0) {
                     continue;
                 }
                 let prot = shared(&writes[seg.src as usize].keys[..seg.hi], slice_keys);
@@ -3231,37 +3664,153 @@ impl CappedCursor {
             let Some((idx, _, evictable)) = best else {
                 break;
             };
-            let holders = self.segs[idx].new_holders.count_ones() as usize;
-            let drop_blocks = need.div_ceil(holders).min(evictable);
-            let freed = drop_blocks.saturating_mul(holders);
-            self.segs[idx].hi -= drop_blocks;
-            if freed > need {
-                self.est_len = self.est_len.saturating_sub(freed - need);
+            let seg = self.segs[idx];
+            let q_holders = seg.new_holders.count_ones() as usize;
+            if !seg.in_pred {
+                let drop_blocks = need.div_ceil(q_holders).min(evictable).min(max_steps);
+                let freed = drop_blocks.saturating_mul(q_holders);
+                self.segs[idx].hi -= drop_blocks;
+                total_freed = total_freed.saturating_add(freed);
+                steps_used = steps_used.saturating_add(drop_blocks);
+                max_steps -= drop_blocks;
+                need = need.saturating_sub(freed);
+                if self.segs[idx].hi == self.segs[idx].lo {
+                    self.kill_seg(idx, pred);
+                } else {
+                    self.segs[idx].lru = 0;
+                }
+                continue;
             }
-            need = need.saturating_sub(freed);
-            if self.segs[idx].hi == self.segs[idx].lo {
-                self.segs[idx].live = false;
-                if let Some(p) = self.segs[idx].parent {
-                    let ps = &mut self.segs[usize::from(p)];
-                    ps.children = ps.children.saturating_sub(1);
+            let seg_len = seg.hi - seg.lo;
+            let parent_prot = seg
+                .parent
+                .map_or(0, |p| self.segs[usize::from(p)].cum_pred_prot);
+            let seg_pred = seg
+                .cum_pred_prot
+                .saturating_sub(parent_prot)
+                .min(self.remaining_committed);
+            let whole_total = seg_pred.saturating_add(seg_len.saturating_mul(q_holders));
+            if !self.sweeping && evictable == seg_len && max_steps >= seg_len && need >= whole_total
+            {
+                self.evicted_in_pred
+                    .push((seg.src, seg.lo, seg.hi, write_idx));
+                self.remaining_committed = self.remaining_committed.saturating_sub(seg_pred);
+                committed_freed = committed_freed.saturating_add(seg_pred);
+                total_freed = total_freed.saturating_add(whole_total);
+                steps_used = steps_used.saturating_add(seg_len);
+                max_steps -= seg_len;
+                need = need.saturating_sub(whole_total);
+                self.kill_seg(idx, pred);
+                continue;
+            }
+            let old_hi = seg.hi;
+            let floor = old_hi - evictable;
+            let mut cur_hi = old_hi;
+            while cur_hi > floor && need > 0 && max_steps > 0 {
+                if !self.charge_budget(1) {
+                    return None;
+                }
+                cur_hi -= 1;
+                let key = writes[seg.src as usize].keys[cur_hi];
+                let mut block_pred = 0usize;
+                let mut prot_sub = 0usize;
+                if let Some(at) = pred.find_block(key) {
+                    prot_sub = pred.committed_holders(at);
+                    if self.sweep.dropped_at(at).is_none() {
+                        block_pred = pred
+                            .remaining_holders(at, &self.sweep)
+                            .min(self.remaining_committed);
+                        self.sweep.record_drop(at, write_idx);
+                    }
+                    self.sweep.remove_queued_holder(at);
+                }
+                let block_freed = block_pred.saturating_add(q_holders);
+                self.remaining_committed = self.remaining_committed.saturating_sub(block_pred);
+                self.segs[idx].cum_pred_prot =
+                    self.segs[idx].cum_pred_prot.saturating_sub(prot_sub);
+                committed_freed = committed_freed.saturating_add(block_pred);
+                total_freed = total_freed.saturating_add(block_freed);
+                steps_used += 1;
+                max_steps -= 1;
+                need = need.saturating_sub(block_freed);
+            }
+            if cur_hi < old_hi {
+                self.evicted_in_pred
+                    .push((seg.src, cur_hi, old_hi, write_idx));
+                self.segs[idx].hi = cur_hi;
+                if cur_hi == seg.lo {
+                    self.kill_seg(idx, pred);
+                } else {
+                    self.segs[idx].lru = 0;
                 }
             } else {
-                self.segs[idx].lru = 0;
+                break;
             }
         }
+        Some((committed_freed, total_freed, steps_used))
     }
 
     fn apply_eviction(
         &mut self,
         j: usize,
-        (over, steps): (usize, usize),
-        (keep, own, cur_prot): (Option<u32>, Option<u32>, usize),
+        (over, max_steps): (usize, usize),
+        (keep, own, cur_have, cur_prot): (Option<u32>, Option<u32>, usize, usize),
         slice_keys: &[u64],
         writes: &[WaitingWrite],
         pred: &PrefixPredictor,
-    ) -> bool {
-        self.cum_excess = self.cum_excess.saturating_add(over);
-        self.cum_steps = self.cum_steps.saturating_add(steps);
+    ) -> Option<(usize, usize)> {
+        let (mut committed_freed, mut total_freed, mut steps_used) = (0usize, 0usize, 0usize);
+        if self.sweeping {
+            if self.remaining_committed > cur_prot || self.sweep.maybe_has_waiting() {
+                let (c_freed, v_freed, v_steps) = pred.record_eviction_victims(
+                    &mut self.sweep,
+                    j,
+                    (keep, own),
+                    &self.touched[..self.touched_len],
+                    (over, max_steps),
+                    &mut self.budget,
+                )?;
+                self.remaining_committed = self.remaining_committed.saturating_sub(c_freed);
+                committed_freed = committed_freed.saturating_add(c_freed);
+                total_freed = total_freed.saturating_add(v_freed);
+                steps_used = steps_used.saturating_add(v_steps);
+                if v_freed > 0 || v_steps > 0 {
+                    self.sync_dropped_segs(j, writes, pred);
+                }
+            }
+            let rem_need = over.saturating_sub(total_freed);
+            let rem_steps = max_steps.saturating_sub(steps_used);
+            if rem_need > 0 && rem_steps > 0 {
+                let (q_comm, q_total, q_steps) =
+                    self.evict_queued(j, (rem_need, rem_steps), slice_keys, writes, pred)?;
+                committed_freed = committed_freed.saturating_add(q_comm);
+                total_freed = total_freed.saturating_add(q_total);
+                steps_used = steps_used.saturating_add(q_steps);
+            }
+        } else {
+            let unprot_in_segs =
+                self.in_pred_unprotected(slice_keys, (cur_have, cur_prot), writes, pred)?;
+            let avail_outside = self
+                .remaining_committed
+                .saturating_sub(cur_prot)
+                .saturating_sub(unprot_in_segs);
+            let from_outside = over.min(avail_outside);
+            self.remaining_committed -= from_outside;
+            committed_freed = from_outside;
+            total_freed = from_outside;
+            steps_used = from_outside;
+            let rem_need = over - from_outside;
+            if rem_need > 0 {
+                let (q_comm, q_total, q_steps) =
+                    self.evict_queued(j, (rem_need, max_steps), slice_keys, writes, pred)?;
+                committed_freed = committed_freed.saturating_add(q_comm);
+                total_freed = total_freed.saturating_add(q_total);
+                steps_used = steps_used.saturating_add(q_steps);
+            }
+        }
+        let step_budget = if self.sweeping { steps_used } else { max_steps };
+        self.cum_excess = self.cum_excess.saturating_add(committed_freed);
+        self.cum_steps = self.cum_steps.saturating_add(step_budget);
         let snap = EvictionStep {
             write_idx: j,
             keep,
@@ -3280,28 +3829,9 @@ impl CappedCursor {
         } else if self.evictions.len() < PrefixPredictor::REPLAY_WINDOW_CAP {
             self.evictions.push(snap);
         } else {
-            return false;
+            return None;
         }
-        let avail_committed = self.remaining_committed.saturating_sub(cur_prot);
-        let from_committed = over.min(avail_committed);
-        self.remaining_committed -= from_committed;
-        if from_committed > 0
-            && self.sweeping
-            && !pred.record_eviction_victims(
-                &mut self.sweep,
-                (keep, own),
-                &self.touched[..self.touched_len],
-                (from_committed, steps),
-                &mut self.budget,
-            )
-        {
-            return false;
-        }
-        let queued_evict = over - from_committed;
-        if queued_evict > 0 {
-            self.evict_queued(queued_evict, slice_keys, writes);
-        }
-        true
+        Some((total_freed, steps_used))
     }
 
     fn sweep_end(
@@ -3316,17 +3846,22 @@ impl CappedCursor {
         }
         let mut rem = PrefixRecord::SWEEP;
         if self.est_len > bound {
-            let drop = (self.est_len - bound).min(rem);
-            if !self.apply_eviction(j, (drop, rem), (None, None, 0), &[], writes, pred) {
+            let need = self.est_len - bound;
+            let Some((freed, used)) =
+                self.apply_eviction(j, (need, rem), (None, None, 0, 0), &[], writes, pred)
+            else {
                 return false;
-            }
-            self.est_len -= drop;
-            rem -= drop;
+            };
+            self.est_len = self.est_len.saturating_sub(freed);
+            rem = rem.saturating_sub(used);
         }
         if rem > 0 {
-            let (freed, _, done) = pred.sweep_step(&mut self.sweep, rem, &mut self.budget);
+            let (freed, _, done) = pred.sweep_step(&mut self.sweep, j, rem, &mut self.budget);
             self.est_len = self.est_len.saturating_sub(freed);
             self.remaining_committed = self.remaining_committed.saturating_sub(freed);
+            if freed > 0 {
+                self.sync_dropped_segs(j, writes, pred);
+            }
             if done {
                 self.sweeping = false;
             } else if self.budget == 0 {
@@ -3343,6 +3878,19 @@ impl CappedCursor {
         (mask, writes): (u8, &[WaitingWrite]),
         pred: &PrefixPredictor,
     ) -> Option<bool> {
+        let block = pred.find_block(next);
+        if let Some(at) = block {
+            if self.sweep.dropped_at(at).is_some_and(|idx| idx < limit)
+                || self.known_evicted.get(&at).is_some_and(|&idx| idx < limit)
+            {
+                return Some(true);
+            }
+        }
+        if self.evicted_in_pred.iter().any(|&(src, lo, hi, idx)| {
+            idx < limit && d >= lo && d < hi && writes[src as usize].keys.get(d) == Some(&next)
+        }) {
+            return Some(true);
+        }
         for &ev in &self.evictions {
             if ev.write_idx >= limit {
                 break;
@@ -3370,6 +3918,9 @@ impl CappedCursor {
                     return None;
                 }
                 if evicted {
+                    if let Some(at) = block {
+                        self.known_evicted.entry(at).or_insert(ev.write_idx);
+                    }
                     return Some(true);
                 }
             }
@@ -3382,7 +3933,13 @@ impl CappedCursor {
         j: usize,
         target_bit: u8,
         (end, placed, slices): (usize, &mut usize, usize),
-        (held_slice, cur_keep, cur_own, cur_prot): (usize, Option<u32>, Option<u32>, usize),
+        (held_slice, cur_have, cur_keep, cur_own, cur_prot): (
+            usize,
+            usize,
+            Option<u32>,
+            Option<u32>,
+            usize,
+        ),
         writes: &[WaitingWrite],
         pred: &PrefixPredictor,
     ) -> Option<usize> {
@@ -3417,15 +3974,16 @@ impl CappedCursor {
                 let steps = need
                     .saturating_mul(2)
                     .saturating_add(slices.saturating_mul(8));
-                if !self.apply_eviction(
+                let (freed, _) = self.apply_eviction(
                     j,
                     (over, steps),
-                    (cur_keep, cur_own, cur_prot),
+                    (cur_keep, cur_own, cur_have, cur_prot),
                     &p.keys[..end],
                     writes,
                     pred,
-                ) {
-                    return None;
+                )?;
+                if freed > over {
+                    self.est_len = self.est_len.saturating_sub(freed - over);
                 }
             }
         }
@@ -3446,11 +4004,13 @@ impl CappedCursor {
         let bound = pred.bound();
         let target_bit = self.target_bit(p.target);
         let (have_all, held_all, keep_all, own_all) = pred.depths_on(&p.keys, p.target);
-        let (mut eff_have, mut eff_held) = (have_all, held_all);
-        if held_all > 0 && self.cum_excess > 0 {
+        let mut eff_have = have_all;
+        if have_all > 0
+            && (self.cum_excess > 0 || self.sweep.has_dropped() || !self.evicted_in_pred.is_empty())
+        {
             let Some(tail_evicted) = self.committed_evicted(
                 j,
-                (held_all - 1, p.keys[held_all - 1]),
+                (have_all - 1, p.keys[have_all - 1]),
                 (mask, writes),
                 pred,
             ) else {
@@ -3463,9 +4023,9 @@ impl CappedCursor {
                     return false;
                 };
                 if root_evicted {
-                    (eff_have, eff_held) = (0, 0);
+                    eff_have = 0;
                 } else {
-                    let (mut lo, mut hi) = (1usize, held_all - 1);
+                    let (mut lo, mut hi) = (1usize, have_all - 1);
                     while lo < hi {
                         let mid = lo + (hi - lo) / 2;
                         let Some(evicted) =
@@ -3479,10 +4039,11 @@ impl CappedCursor {
                             lo = mid + 1;
                         }
                     }
-                    (eff_have, eff_held) = (lo, lo);
+                    eff_have = lo;
                 }
             }
         }
+        let eff_held = held_all.min(eff_have);
         if eff_held == p.keys.len() {
             self.base_depth[j] = eff_held;
             self.placed_depth[j] = eff_held;
@@ -3499,6 +4060,7 @@ impl CappedCursor {
                 max_queued_shared = max_queued_shared.max(s);
             }
         }
+        self.cur_blocks.clear();
         let mut done = p.done.min(p.keys.len());
         let mut placed = prior_held;
         let step = placed.saturating_sub(done) / PrefixRecord::SLICE + 1;
@@ -3507,6 +4069,7 @@ impl CappedCursor {
         let shared_limit = eff_have.max(max_queued_shared);
         let (mut prev_have, mut prev_keep, mut prev_prot) = (0usize, None::<u32>, 0usize);
         let mut last_touched = None::<u32>;
+        let mut trie_cursor = TrieCursor::default();
         loop {
             if self.est_len <= bound && ends_at >= p.ends.len() && done >= shared_limit {
                 end = p.keys.len();
@@ -3514,7 +4077,9 @@ impl CappedCursor {
             let cur_have = eff_have.min(end);
             if cur_have > prev_have {
                 if let Some(k) = pred.find_block(p.keys[cur_have - 1]) {
-                    let Some(prot) = pred.protected_on(k, prev_keep, prev_prot, &mut self.budget)
+                    let out = (self.cur_blocks.len() == prev_have).then_some(&mut self.cur_blocks);
+                    let Some(prot) =
+                        pred.protected_on_into(k, prev_keep, prev_prot, &mut self.budget, out)
                     else {
                         return false;
                     };
@@ -3539,14 +4104,23 @@ impl CappedCursor {
                 j,
                 target_bit,
                 (end, &mut placed, slices),
-                (held_slice, cur_keep, cur_own, cur_prot),
+                (held_slice, cur_have, cur_keep, cur_own, cur_prot),
                 writes,
                 pred,
             ) else {
                 return false;
             };
-            if placed > before_slice {
-                self.insert_trie(j, target_bit, placed, (eff_have, eff_held), writes);
+            if placed > before_slice
+                && !self.insert_trie(
+                    (j, target_bit),
+                    (placed, false),
+                    (eff_have, eff_held, cur_have, cur_prot),
+                    &mut trie_cursor,
+                    writes,
+                    pred,
+                )
+            {
+                return false;
             }
             last_touched = cur_keep.or(last_touched);
             if placed < end {
@@ -3556,7 +4130,14 @@ impl CappedCursor {
                     if e <= placed {
                         continue;
                     }
-                    let (_, e_held, e_keep, e_own) = pred.depths_on(&p.keys[..e], p.target);
+                    let e_have = e.min(eff_have);
+                    let e_held = e.min(eff_held);
+                    let e_keep = (e_have > 0)
+                        .then(|| pred.find_block(p.keys[e_have - 1]))
+                        .flatten();
+                    let e_own = (e_held > 0)
+                        .then(|| pred.find_block(p.keys[e_held - 1]))
+                        .flatten();
                     let e_prot = match e_keep {
                         Some(k) => match pred.protected_on(k, None, 0, &mut self.budget) {
                             Some(v) => v,
@@ -3570,7 +4151,7 @@ impl CappedCursor {
                             j,
                             target_bit,
                             (e, &mut placed, 1),
-                            (e_held.min(eff_held), e_keep, e_own, e_prot),
+                            (e_held, e_have, e_keep, e_own, e_prot),
                             writes,
                             pred,
                         )
@@ -3578,8 +4159,17 @@ impl CappedCursor {
                     {
                         return false;
                     }
-                    if placed > before_end {
-                        self.insert_trie(j, target_bit, placed, (eff_have, eff_held), writes);
+                    if placed > before_end
+                        && !self.insert_trie(
+                            (j, target_bit),
+                            (placed, true),
+                            (eff_have, eff_held, e_have, e_prot),
+                            &mut trie_cursor,
+                            writes,
+                            pred,
+                        )
+                    {
+                        return false;
                     }
                 }
             }
@@ -3594,12 +4184,27 @@ impl CappedCursor {
             done = end;
             end = (done + PrefixRecord::SLICE).min(p.keys.len());
         }
-        if placed == prior_held && placed > eff_held {
-            self.insert_trie(j, target_bit, placed, (eff_have, eff_held), writes);
+        if placed > prior_held {
+            if let Some(end_idx) = trie_cursor.parent {
+                self.next_lru += 1;
+                self.segs[usize::from(end_idx)].lru = self.next_lru;
+            }
+        } else if placed == prior_held
+            && placed > eff_held
+            && !self.insert_trie(
+                (j, target_bit),
+                (placed, true),
+                (eff_have, eff_held, prev_have, prev_prot),
+                &mut trie_cursor,
+                writes,
+                pred,
+            )
+        {
+            return false;
         }
         self.base_depth[j] = prior_held;
         self.placed_depth[j] = placed;
-        if let Some(end) = last_touched.or(keep_all) {
+        if let Some(end) = last_touched {
             Waiting::touch_end(&mut self.touched, &mut self.touched_len, end);
         }
         self.sweep_end(j, bound, writes, pred)
@@ -3634,7 +4239,8 @@ impl CappedCursor {
         if !pred.holds_key(next, w.target) && !in_pred_added {
             return Some(false);
         }
-        if self.evictions.is_empty() {
+        if self.evictions.is_empty() && !self.sweep.has_dropped() && self.evicted_in_pred.is_empty()
+        {
             return Some(true);
         }
         self.committed_evicted(i, (d, next), (mask, writes), pred)
@@ -3653,7 +4259,7 @@ enum Replay {
     Pending,
     Active(Box<ReplayCursor>),
     Capped(Box<CappedCursor>),
-    Simple,
+    Fallback(Box<FallbackVictims>),
 }
 
 #[inline(always)]
