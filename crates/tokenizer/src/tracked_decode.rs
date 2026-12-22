@@ -11,20 +11,24 @@ use crate::{
 #[cfg(test)]
 thread_local! {
     static ZERO_WIDTH_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ZERO_WIDTH_PROBE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ZERO_WIDTH_FULL_SCAN_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
-fn count_zero_width_probe(bytes: usize) {
+fn count_zero_width_probe() {
     ZERO_WIDTH_PROBES.with(|c| c.set(c.get() + 1));
-    ZERO_WIDTH_PROBE_BYTES.with(|c| c.set(c.get() + bytes as u64));
+}
+
+#[cfg(test)]
+fn count_zero_width_full_scan(bytes: usize) {
+    ZERO_WIDTH_FULL_SCAN_BYTES.with(|c| c.set(c.get() + bytes as u64));
 }
 
 #[cfg(test)]
 pub(crate) fn zero_width_probe_stats() -> (u64, u64) {
     (
         ZERO_WIDTH_PROBES.with(std::cell::Cell::get),
-        ZERO_WIDTH_PROBE_BYTES.with(std::cell::Cell::get),
+        ZERO_WIDTH_FULL_SCAN_BYTES.with(std::cell::Cell::get),
     )
 }
 
@@ -343,9 +347,9 @@ fn apply_byte_level(pieces: Vec<TrackedPiece>, finish: bool) -> TrackedPiece {
 
 struct RegexProbes<'a> {
     regex: &'a SysRegex,
-    start_anchored: Option<SysRegex>,
+    zero_width_at_end: Option<SysRegex>,
     end_anchored: Option<SysRegex>,
-    has_lookbehind: bool,
+    has_keep_out: bool,
 }
 
 fn compile_wrapped_regex(prefix: &str, expr: &str, suffix: &str) -> Option<SysRegex> {
@@ -354,44 +358,60 @@ fn compile_wrapped_regex(prefix: &str, expr: &str, suffix: &str) -> Option<SysRe
         .or_else(|| SysRegex::new(&format!("{prefix}{expr}\n{suffix}")).ok())
 }
 
+fn has_unescaped_keep_out(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let mut slashes = 0usize;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                slashes += 1;
+                i += 1;
+            }
+            if slashes & 1 == 1 && i < bytes.len() && bytes[i] == b'K' {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 impl<'a> RegexProbes<'a> {
     fn new(regex: &'a SysRegex, expr: &str) -> Self {
+        let has_keep_out = has_unescaped_keep_out(expr);
+        // `\z(?=(?:expr)\z)\z` has fixed match length 0 with a trailing `\z`, so Oniguruma
+        // jumps directly to `end` in O(1) while preserving the full prefix for lookbehinds/anchors.
+        let zero_width_at_end = compile_wrapped_regex("\\z(?=(?:", expr, ")\\z)\\z");
+        let end_anchored = (has_keep_out || zero_width_at_end.is_none())
+            .then(|| compile_wrapped_regex("(?:", expr, ")\\z"))
+            .flatten();
         Self {
             regex,
-            start_anchored: compile_wrapped_regex("\\A(?:", expr, ")"),
-            end_anchored: compile_wrapped_regex("(?:", expr, ")\\z"),
-            has_lookbehind: expr.contains("(?<=") || expr.contains("(?<!"),
+            zero_width_at_end,
+            end_anchored,
+            has_keep_out,
         }
     }
 
     fn left_matches_at(&self, text: &str, start: usize) -> bool {
-        if !self.has_lookbehind {
-            let tail_start = text[..start]
-                .char_indices()
-                .rev()
-                .nth(1)
-                .map_or(0, |(idx, _)| idx);
-            let window = &text[tail_start..start];
-            let end_off = window.len();
-            #[cfg(test)]
-            count_zero_width_probe(end_off);
-            let matcher = self.end_anchored.as_ref().unwrap_or(self.regex);
-            return matcher
-                .find_iter(window)
-                .any(|(s, e)| s == end_off && e == end_off);
-        }
-        if let Some(start_re) = &self.start_anchored {
-            #[cfg(test)]
-            count_zero_width_probe(1);
-            if start_re.find_iter(&text[start..]).next() != Some((0, 0)) {
+        let prefix = &text[..start];
+        #[cfg(test)]
+        count_zero_width_probe();
+        if let Some(re) = &self.zero_width_at_end {
+            if re.find_iter(prefix).next() == Some((start, start)) {
                 return true;
+            }
+            if !self.has_keep_out {
+                return false;
             }
         }
         #[cfg(test)]
-        count_zero_width_probe(start);
+        count_zero_width_full_scan(start);
         let matcher = self.end_anchored.as_ref().unwrap_or(self.regex);
         matcher
-            .find_iter(&text[..start])
+            .find_iter(prefix)
             .any(|(s, e)| s == start && e == start)
     }
 }
