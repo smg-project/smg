@@ -836,6 +836,23 @@ pub(crate) mod fast_json {
         b.iter().position(|&c| c == b'"' || c == b'\\' || c < 0x20)
     }
 
+    fn next_special_swar(b: &[u8]) -> Option<usize> {
+        let mut off = 0usize;
+        #[cfg(target_endian = "little")]
+        for &c in b.as_chunks::<8>().0 {
+            let (w, h) = (u64::from_le_bytes(c), 0x8080_8080_8080_8080);
+            let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & h;
+            let m = (w.wrapping_sub(0x2020_2020_2020_2020) & !w & h)
+                | z(w ^ 0x2222_2222_2222_2222)
+                | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+            if m != 0 {
+                return Some(off + (m.trailing_zeros() >> 3) as usize);
+            }
+            off += 8;
+        }
+        next_special(b.get(off..)?).map(|p| off + p)
+    }
+
     pub(crate) struct Cursor<'a>(pub(crate) &'a str);
 
     impl<'a> Cursor<'a> {
@@ -901,7 +918,7 @@ pub(crate) mod fast_json {
             let rest = self.0.strip_prefix('"')?;
             let (bytes, mut i, mut end) = (rest.as_bytes(), 0usize, 0usize);
             loop {
-                end += next_special(bytes.get(end..)?)?;
+                end += next_special_swar(bytes.get(end..)?)?;
                 if *bytes.get(end)? == b'"' {
                     break;
                 }
@@ -910,7 +927,7 @@ pub(crate) mod fast_json {
             }
             let mut out = String::with_capacity(end);
             loop {
-                let p = next_special(bytes.get(i..)?)?;
+                let p = next_special_swar(bytes.get(i..)?)?;
                 out.push_str(rest.get(i..i + p)?);
                 i += p;
                 if *bytes.get(i)? == b'"' {
@@ -920,16 +937,31 @@ pub(crate) mod fast_json {
                 (*bytes.get(i)? == b'\\').then_some(())?;
                 out.push(match *bytes.get(i + 1)? {
                     b'u' => {
-                        let hex = rest.get(i + 2..i + 6).filter(|s| !s.starts_with('+'))?;
-                        let h = u32::from_str_radix(hex, 16).ok()?;
-                        if (0xD800..=0xDFFF).contains(&h) {
-                            return self.resume(0);
-                        }
-                        i += 4;
-                        char::from_u32(h)?
+                        let hex = |o| {
+                            let s = rest
+                                .get(o..o + 4)
+                                .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+                            u32::from_str_radix(s, 16).ok()
+                        };
+                        let h = hex(i + 2)?;
+                        let cp = if (0xD800..=0xDBFF).contains(&h) {
+                            (bytes.get(i + 6..i + 8) == Some(b"\\u")).then_some(())?;
+                            let lo = hex(i + 8).filter(|v| (0xDC00..=0xDFFF).contains(v))?;
+                            i += 10;
+                            0x1_0000 + (((h - 0xD800) << 10) | (lo - 0xDC00))
+                        } else {
+                            i += 4;
+                            h
+                        };
+                        char::from_u32(cp)?
                     }
-                    e => *b"\"\\/\x08\x0c\n\r\t".get(b"\"\\/bfnrt".iter().position(|&c| c == e)?)?
-                        as char,
+                    e @ (b'"' | b'\\' | b'/') => e as char,
+                    b'n' => '\n',
+                    b't' => '\t',
+                    b'r' => '\r',
+                    b'b' => '\x08',
+                    b'f' => '\x0c',
+                    _ => return None,
                 });
                 i += 2;
             }
@@ -978,11 +1010,21 @@ pub(crate) mod fast_json {
             match *self.0.as_bytes().first()? {
                 b'"' => self.str_owned().map(Value::String),
                 b'{' => {
-                    let (r, mut m) = (rem.checked_sub(1)?, Map::new());
-                    let mut more = self.open(b'{', b'}')?;
+                    let r = rem.checked_sub(1)?;
+                    let (mut more, mut n, mut s) = (self.open(b'{', b'}')?, 0, [None, None, None]);
+                    while more && n < 3 {
+                        let k = self.key()?;
+                        (n > 0 || !k.starts_with("$serde_json::private::")).then_some(())?;
+                        s[n] = Some((k.into_owned(), self.value(r)?));
+                        n += 1;
+                        more = self.more(b'}')?;
+                    }
+                    let Some(e0) = s[0].take() else {
+                        return Some(Value::Object(Map::new()));
+                    };
+                    let mut m = crate::strict_value::build_small_map(e0, s[1].take(), s[2].take());
                     while more {
                         let k = self.key()?;
-                        (!m.is_empty() || !k.starts_with("$serde_json::private::")).then_some(())?;
                         m.insert(k.into_owned(), self.value(r)?);
                         more = self.more(b'}')?;
                     }
