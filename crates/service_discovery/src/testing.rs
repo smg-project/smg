@@ -11,7 +11,7 @@ use k8s_openapi::{
     api::core::v1::{Pod, PodCondition, PodSpec, PodStatus},
     apimachinery::pkg::apis::meta::v1::ObjectMeta,
 };
-use openai_protocol::worker::WorkerSpec;
+use openai_protocol::{model_card::ModelCard, worker::WorkerSpec};
 use parking_lot::Mutex;
 use smg_worker::{
     identity::basic::Worker,
@@ -168,7 +168,17 @@ impl RecordedJobs {
 
     fn register_with_mode(&self, spec: WorkerSpec, mode: &WorkerRegistrationMode) {
         if let Some(registry) = &self.applies_to {
-            let worker = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
+            let needs_model = spec.models.is_wildcard()
+                && !spec.labels.contains_key("model_id")
+                && !spec.labels.contains_key("served_model_name");
+            let mut builder = BasicWorkerBuilder::from_spec(spec);
+            if needs_model {
+                // `TestHost::applying` simulates a completed registration without
+                // dialing the engine, so stamp a model identity as a successful
+                // `discover_metadata` step would.
+                builder = builder.model(ModelCard::new("test-model"));
+            }
+            let worker = Arc::new(builder.build());
             match mode {
                 WorkerRegistrationMode::CreateOnly => {
                     let _ = registry.register(worker);
