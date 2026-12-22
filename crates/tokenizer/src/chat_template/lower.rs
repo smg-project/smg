@@ -5,7 +5,10 @@ use std::{borrow::Cow, collections::HashSet};
 
 use minijinja::{
     machinery::{
-        ast::{CallArg, Expr, ForLoop, Macro, Slice, Stmt},
+        ast::{
+            CallArg, Compare, CompareOp, EmitExpr, Expr, Filter, ForLoop, GetItem, IfCond, IfExpr,
+            Macro, Set, SetBlock, Slice, Stmt, Template,
+        },
         parse, WhitespaceConfig,
     },
     syntax::SyntaxConfig,
@@ -24,20 +27,6 @@ struct TemplateFacts<'a> {
 }
 
 impl<'a> TemplateFacts<'a> {
-    fn collect(stmts: &'a [Stmt<'a>]) -> Self {
-        let mut facts = Self::default();
-        facts.visit_stmts(stmts, true, false);
-        facts
-    }
-
-    fn is_materializable_slice_var(&self, name: &str) -> bool {
-        !self.abort
-            && !self.messages_rebound
-            && self.slice_assigned_vars.contains(name)
-            && !self.disqualified_slice_vars.contains(name)
-            && self.loop_indexed_vars.contains(name)
-    }
-
     fn record_binding(&mut self, name: &'a str, allow_slice: bool) {
         if name == "debug" {
             self.abort = true;
@@ -52,13 +41,9 @@ impl<'a> TemplateFacts<'a> {
 
     fn bind_target(&mut self, expr: &'a Expr<'a>, in_loop: bool) {
         match expr {
-            Expr::Var(var) => self.record_binding(var.id, false),
-            Expr::List(list) => {
-                for item in &list.items {
-                    self.bind_target(item, in_loop);
-                }
-            }
-            Expr::GetAttr(get_attr) => self.visit_expr(&get_attr.expr, in_loop, false),
+            Expr::Var(n) => self.record_binding(n.id, false),
+            Expr::List(n) => n.items.iter().for_each(|i| self.bind_target(i, in_loop)),
+            Expr::GetAttr(n) => self.visit_expr(&n.expr, in_loop, false),
             _ => self.abort = true,
         }
     }
@@ -69,41 +54,49 @@ impl<'a> TemplateFacts<'a> {
                 return;
             }
             match stmt {
-                Stmt::Template(template) => {
-                    self.visit_stmts(&template.children, top_level, in_loop);
+                Stmt::Template(n) => {
+                    let Template { children } = &**n;
+                    self.visit_stmts(children, top_level, in_loop);
                 }
-                Stmt::EmitExpr(emit) => self.visit_expr(&emit.expr, in_loop, false),
+                Stmt::EmitExpr(n) => {
+                    let EmitExpr { expr } = &**n;
+                    self.visit_expr(expr, in_loop, false);
+                }
                 Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
-                Stmt::Set(set) => {
-                    if let Expr::Var(target) = &set.target {
-                        let valid_slice_rhs = top_level
-                            && is_messages_or_const_slice(&set.expr)
-                            && !self.slice_assigned_vars.contains(target.id);
-                        self.record_binding(target.id, valid_slice_rhs);
-                        if valid_slice_rhs {
-                            if let Expr::Slice(slice) = &set.expr {
-                                self.slice_assigned_vars.insert(target.id);
-                                let span = slice.span();
-                                self.slice_candidates.push((
-                                    target.id,
-                                    span.start_offset as usize,
-                                    span.end_offset as usize,
-                                ));
-                            }
+                Stmt::Set(n) => {
+                    let Set { target, expr } = &**n;
+                    if let Expr::Var(v) = target {
+                        let is_src = matches!(expr, Expr::Var(r) if r.id == "messages")
+                            || matches!(expr, Expr::Slice(s) if is_const_nonneg_messages_slice(s));
+                        let ok = top_level && is_src && !self.slice_assigned_vars.contains(v.id);
+                        self.record_binding(v.id, ok);
+                        if let (true, Expr::Slice(s)) = (ok, expr) {
+                            self.slice_assigned_vars.insert(v.id);
+                            let sp = s.span();
+                            self.slice_candidates.push((
+                                v.id,
+                                sp.start_offset as usize,
+                                sp.end_offset as usize,
+                            ));
                         }
                     } else {
-                        self.bind_target(&set.target, in_loop);
+                        self.bind_target(target, in_loop);
                     }
-                    self.visit_expr(&set.expr, in_loop, false);
+                    self.visit_expr(expr, in_loop, false);
                 }
-                Stmt::SetBlock(block) => {
-                    self.bind_target(&block.target, in_loop);
-                    if let Some(filter) = &block.filter {
+                Stmt::SetBlock(n) => {
+                    let SetBlock {
+                        target,
+                        filter,
+                        body,
+                    } = &**n;
+                    self.bind_target(target, in_loop);
+                    if let Some(filter) = filter {
                         self.visit_expr(filter, in_loop, false);
                     }
-                    self.visit_stmts(&block.body, false, in_loop);
+                    self.visit_stmts(body, false, in_loop);
                 }
-                Stmt::ForLoop(node) => {
+                Stmt::ForLoop(n) => {
                     let ForLoop {
                         target,
                         iter,
@@ -111,7 +104,7 @@ impl<'a> TemplateFacts<'a> {
                         recursive,
                         body,
                         else_body,
-                    } = &**node;
+                    } = &**n;
                     if *recursive {
                         self.abort = true;
                         return;
@@ -124,31 +117,34 @@ impl<'a> TemplateFacts<'a> {
                     self.visit_stmts(body, false, true);
                     self.visit_stmts(else_body, false, in_loop);
                 }
-                Stmt::IfCond(if_cond) => {
-                    self.visit_expr(&if_cond.expr, in_loop, false);
+                Stmt::IfCond(n) => {
+                    let IfCond {
+                        expr,
+                        true_body,
+                        false_body,
+                    } = &**n;
+                    self.visit_expr(expr, in_loop, false);
                     let saved = top_level.then(|| self.slice_assigned_vars.clone());
-                    self.visit_stmts(&if_cond.true_body, top_level, in_loop);
+                    self.visit_stmts(true_body, top_level, in_loop);
                     let after_true =
                         saved.map(|b| std::mem::replace(&mut self.slice_assigned_vars, b));
-                    self.visit_stmts(&if_cond.false_body, top_level, in_loop);
+                    self.visit_stmts(false_body, top_level, in_loop);
                     if let Some(after_true) = after_true {
                         self.slice_assigned_vars.extend(after_true);
                     }
                 }
-                Stmt::Macro(node) => {
+                Stmt::Macro(n) => {
                     let Macro {
                         name,
                         args,
                         defaults,
                         body,
-                    } = &**node;
+                    } = &**n;
                     self.record_binding(name, false);
-                    for arg in args {
-                        self.bind_target(arg, false);
-                    }
-                    for default in defaults {
-                        self.visit_expr(default, false, false);
-                    }
+                    args.iter().for_each(|a| self.bind_target(a, false));
+                    defaults
+                        .iter()
+                        .for_each(|d| self.visit_expr(d, false, false));
                     self.visit_stmts(body, false, false);
                 }
                 // Fail closed on every other statement kind (no wildcard: any new AST
@@ -194,53 +190,67 @@ impl<'a> TemplateFacts<'a> {
                 }
             }
             Expr::Const(_) => {}
-            Expr::GetAttr(get_attr) => self.visit_expr(&get_attr.expr, in_loop, false),
-            Expr::GetItem(get_item) => {
-                if in_loop && !matches!(get_item.subscript_expr, Expr::Const(_)) {
-                    if let Expr::Var(var) = &get_item.expr {
+            Expr::GetAttr(g) => self.visit_expr(&g.expr, in_loop, false),
+            Expr::GetItem(n) => {
+                let GetItem {
+                    expr,
+                    subscript_expr,
+                } = &**n;
+                if in_loop && !matches!(subscript_expr, Expr::Const(_)) {
+                    if let Expr::Var(var) = expr {
                         self.loop_indexed_vars.insert(var.id);
                     }
                 }
-                self.visit_expr(&get_item.expr, in_loop, true);
-                self.visit_expr(&get_item.subscript_expr, in_loop, false);
+                self.visit_expr(expr, in_loop, true);
+                self.visit_expr(subscript_expr, in_loop, false);
             }
-            Expr::Filter(filter) => {
-                let is_length = filter.name == "length" && filter.args.is_empty();
-                if let Some(target) = &filter.expr {
+            Expr::Filter(n) => {
+                let Filter { name, expr, args } = &**n;
+                let is_length = *name == "length" && args.is_empty();
+                if let Some(target) = expr {
                     self.visit_expr(target, in_loop, is_length);
                 }
-                self.visit_call_args(&filter.args, in_loop);
+                self.visit_call_args(args, in_loop);
             }
-            Expr::Slice(slice) => {
-                self.visit_expr(&slice.expr, in_loop, false);
-                for bound in [&slice.start, &slice.stop, &slice.step]
-                    .into_iter()
-                    .flatten()
-                {
+            Expr::Slice(n) => {
+                let Slice {
+                    expr,
+                    start,
+                    stop,
+                    step,
+                } = &**n;
+                self.visit_expr(expr, in_loop, false);
+                for bound in [start, stop, step].into_iter().flatten() {
                     self.visit_expr(bound, in_loop, false);
                 }
             }
-            Expr::UnaryOp(unary) => self.visit_expr(&unary.expr, in_loop, false),
-            Expr::BinOp(binary) => {
-                let mut cur = binary;
+            Expr::UnaryOp(u) => self.visit_expr(&u.expr, in_loop, false),
+            Expr::BinOp(n) => {
+                let mut cur = n;
                 loop {
                     self.visit_expr(&cur.right, in_loop, false);
                     match &cur.left {
-                        Expr::BinOp(left) => cur = left,
+                        Expr::BinOp(l) => cur = l,
                         other => break self.visit_expr(other, in_loop, false),
                     }
                 }
             }
-            Expr::Compare(compare) => {
-                self.visit_expr(&compare.expr, in_loop, false);
-                for op in &compare.ops {
-                    self.visit_expr(&op.expr, in_loop, false);
+            Expr::Compare(n) => {
+                let Compare { expr, ops } = &**n;
+                self.visit_expr(expr, in_loop, false);
+                for CompareOp { op: _, expr } in ops {
+                    self.visit_expr(expr, in_loop, false);
                 }
             }
-            Expr::IfExpr(if_expr) => {
-                self.visit_expr(&if_expr.test_expr, in_loop, false);
-                self.visit_expr(&if_expr.true_expr, in_loop, false);
-                if let Some(false_expr) = &if_expr.false_expr {
+            Expr::IfExpr(n) => {
+                let IfExpr {
+                    test_expr,
+                    true_expr,
+                    false_expr,
+                } = &**n;
+                self.visit_expr(test_expr, in_loop, false);
+                self.visit_expr(true_expr, in_loop, false);
+                if let Some(false_expr) = false_expr {
                     self.visit_expr(false_expr, in_loop, false);
                 }
             }
@@ -252,16 +262,15 @@ impl<'a> TemplateFacts<'a> {
                 self.visit_expr(&call.expr, in_loop, false);
                 self.visit_call_args(&call.args, in_loop);
             }
-            Expr::List(list) => {
-                for item in &list.items {
-                    self.visit_expr(item, in_loop, false);
-                }
-            }
-            Expr::Map(map) => {
-                for entry in map.keys.iter().chain(&map.values) {
-                    self.visit_expr(entry, in_loop, false);
-                }
-            }
+            Expr::List(l) => l
+                .items
+                .iter()
+                .for_each(|e| self.visit_expr(e, in_loop, false)),
+            Expr::Map(m) => m
+                .keys
+                .iter()
+                .chain(&m.values)
+                .for_each(|e| self.visit_expr(e, in_loop, false)),
         }
     }
 }
@@ -282,22 +291,13 @@ fn is_const_nonneg_messages_slice(slice: &Slice<'_>) -> bool {
         && slice.stop.as_ref().is_none_or(is_nonneg_int_const)
 }
 
-fn is_messages_or_const_slice(expr: &Expr<'_>) -> bool {
-    match expr {
-        Expr::Var(var) => var.id == "messages",
-        Expr::Slice(slice) => is_const_nonneg_messages_slice(slice),
-        _ => false,
-    }
-}
-
 /// Fast byte prefilter: any eligible `messages[const:const]` slice contains
 /// `messages` followed by optional ASCII whitespace, `[`, and `:` before `]`.
 fn may_slice_messages(template: &str) -> bool {
     let bytes = template.as_bytes();
-    let needle = b"messages";
     let mut offset = 0;
-    while let Some(rel) = memchr::memmem::find(&bytes[offset..], needle) {
-        let after = offset + rel + needle.len();
+    while let Some(rel) = memchr::memmem::find(&bytes[offset..], b"messages") {
+        let after = offset + rel + 8;
         let ws = bytes[after..]
             .iter()
             .take_while(|b| b.is_ascii_whitespace())
@@ -333,17 +333,16 @@ fn apply_splices(template: &str, mut splices: Vec<(usize, usize, String)>) -> Op
     let mut rewritten = template.to_owned();
     let mut last_start = usize::MAX;
     for (start, end, replacement) in splices {
-        if start <= end
+        if !(start <= end
             && end <= last_start
             && end <= rewritten.len()
             && rewritten.is_char_boundary(start)
-            && rewritten.is_char_boundary(end)
+            && rewritten.is_char_boundary(end))
         {
-            rewritten.replace_range(start..end, &replacement);
-            last_start = start;
-        } else {
             return None;
         }
+        rewritten.replace_range(start..end, &replacement);
+        last_start = start;
     }
     Some(rewritten)
 }
@@ -355,7 +354,7 @@ pub(super) fn materialize_indexed_slices_from_ast(
     ast: &Stmt<'_>,
 ) -> Option<String> {
     #[cfg(test)]
-    if DISABLE_FOR_TEST.with(std::cell::Cell::get) {
+    if tests::is_disabled() {
         return None;
     }
     if !may_slice_messages(template) {
@@ -364,15 +363,22 @@ pub(super) fn materialize_indexed_slices_from_ast(
     let Stmt::Template(root) = ast else {
         return None;
     };
-    let facts = TemplateFacts::collect(&root.children);
-    if facts.abort {
+    let mut facts = TemplateFacts::default();
+    facts.visit_stmts(&root.children, true, false);
+    if facts.abort || facts.messages_rebound {
         return None;
     }
-    let mut splices: Vec<(usize, usize, String)> = Vec::new();
+    let mut splices = Vec::new();
     for &(target, start, end) in &facts.slice_candidates {
-        if facts.is_materializable_slice_var(target) {
-            let original = template.get(start..end)?;
-            splices.push((start, end, format!("({original} | list)")));
+        if facts.slice_assigned_vars.contains(target)
+            && !facts.disqualified_slice_vars.contains(target)
+            && facts.loop_indexed_vars.contains(target)
+        {
+            splices.push((
+                start,
+                end,
+                format!("({} | list)", template.get(start..end)?),
+            ));
         }
     }
     apply_splices(template, splices)
@@ -381,39 +387,17 @@ pub(super) fn materialize_indexed_slices_from_ast(
 /// Parses `template` (when it may slice `messages`) and materializes verified
 /// loop-indexed constant slices of `messages`.
 pub(super) fn materialize_indexed_slices(template: &str) -> Cow<'_, str> {
-    #[cfg(test)]
-    if DISABLE_FOR_TEST.with(std::cell::Cell::get) {
-        return Cow::Borrowed(template);
-    }
     if !may_slice_messages(template) {
         return Cow::Borrowed(template);
     }
     let Ok(ast) = parse(template, "chat", SyntaxConfig, WhitespaceConfig::default()) else {
         return Cow::Borrowed(template);
     };
-    match materialize_indexed_slices_from_ast(template, &ast) {
-        Some(rewritten) => Cow::Owned(rewritten),
-        None => Cow::Borrowed(template),
-    }
+    materialize_indexed_slices_from_ast(template, &ast).map_or(Cow::Borrowed(template), Cow::Owned)
 }
 
 #[cfg(test)]
-std::thread_local! {
-    static DISABLE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub(super) fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DISABLE_FOR_TEST.with(|cell| cell.set(self.0));
-        }
-    }
-    let previous = DISABLE_FOR_TEST.with(|cell| cell.replace(true));
-    let _guard = Reset(previous);
-    f()
-}
+pub(super) use tests::with_slice_lowering_disabled;
 
 #[cfg(test)]
 mod tests {
@@ -422,7 +406,23 @@ mod tests {
     use super::*;
 
     std::thread_local! {
+        static DISABLE_FOR_TEST: Cell<bool> = const { Cell::new(false) };
         pub(super) static PREFILTER_SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn is_disabled() -> bool {
+        DISABLE_FOR_TEST.with(Cell::get)
+    }
+
+    pub(super) fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DISABLE_FOR_TEST.with(|cell| cell.set(self.0));
+            }
+        }
+        let _guard = Reset(DISABLE_FOR_TEST.with(|cell| cell.replace(true)));
+        f()
     }
 
     pub(super) fn count_scan(n: usize) {
@@ -584,6 +584,8 @@ mod tests {
     #[test]
     fn may_slice_messages_work_is_linear_on_hostile_and_real_shapes() {
         let rep_open = "messages[".repeat(1_000);
+        let rep_comment = format!("{{# {rep_open} #}}");
+        let rep_then_slice = format!("{rep_open}]messages[:]");
         let mut rep_far_close = rep_open.clone();
         rep_far_close.push(']');
         let rep_spaces = "messages   [".repeat(1_000);
@@ -592,8 +594,10 @@ mod tests {
         let minimax = include_str!("../../tests/fixtures/minimax_m2/chat_template.jinja");
 
         for (label, tmpl, expect) in [
-            ("repeated_open", rep_open.as_str(), false),
-            ("repeated_far_close", rep_far_close.as_str(), false),
+            ("repeated_open_8192", rep_open.as_str(), false),
+            ("repeated_comment_8192", rep_comment.as_str(), false),
+            ("repeated_then_slice_8192", rep_then_slice.as_str(), true),
+            ("repeated_far_close_8192", rep_far_close.as_str(), false),
             ("repeated_spaces", rep_spaces.as_str(), false),
             (
                 "repeated_spaces_far_close",
