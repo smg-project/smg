@@ -90,7 +90,7 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
             panic!("single-row {dtype:?}: missing pixel_position_ids");
         };
         assert!(
-            pos[..49 * 2].chunks_exact(2).all(|xy| xy[1] == 0),
+            pos[..49 * 2].as_chunks::<2>().0.iter().all(|xy| xy[1] == 0),
             "single-row {dtype:?} must have grid_h == 1 (all y == 0)"
         );
         let got = got_out
@@ -305,8 +305,8 @@ fn gemma4_still_wire_pools_resize_buffers_and_keeps_refusals_and_video_fresh() {
     let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     let (over_res, over_delta) = counted(|| {
         huge_proc
-            .preprocess_wire(&[&zero_w], EncoderDtype::BFloat16)
-            .expect("huge bf16 wire")
+            .preprocess_wire(&[&zero_w], EncoderDtype::Float32)
+            .expect("huge f32 wire")
     });
     assert!(
         matches!(over_res, Err(TransformError::ReserveRefused(ref msg)) if msg.contains("overflow") || msg.contains("reserve")),
