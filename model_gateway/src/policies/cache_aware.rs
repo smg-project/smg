@@ -2559,24 +2559,23 @@ impl CacheAwarePolicy {
         }
 
         let mut scores = ScoreBuf(OVERLAP_SCORES.try_with(Cell::take).unwrap_or_default());
-        let entries = &mut scores.0;
-        entries.clear();
+        scores.0.clear();
         let started = Instant::now();
-        indexer.score_into(content_hashes, false, |w, s| entries.push((w, s)));
+        indexer.score_into(content_hashes, false, |w, s| scores.0.push((w, s)));
         Metrics::record_kv_index_lookup(indexer.name(), started.elapsed().as_secs_f64());
-        if entries.is_empty() {
+        if scores.0.is_empty() {
             return Vec::new();
         }
-        let caps = indexer.cap_scores((content_hashes, block_size), |c| c, entries, true);
+        let caps = indexer.cap_scores((content_hashes, block_size), |c| c, &mut scores.0, true);
         // The reuse count is read after both reads of the index by id: an id handed on since the
         // rows were read holds its new worker's blocks.
-        if entries.is_empty() || !table.rows().numbered(indexer) {
+        if scores.0.is_empty() || !table.rows().numbered(indexer) {
             return Vec::new();
         }
 
         let mut candidates = match gather {
-            Gather::TopGroup { cap } => Self::top_group(workers, table, entries, cap, info),
-            Gather::All { cap } => Self::all_holders(workers, table, entries, cap, info),
+            Gather::TopGroup { cap } => Self::top_group(workers, table, &mut scores.0, cap, info),
+            Gather::All { cap } => Self::all_holders(workers, table, &scores.0, cap, info),
         };
         for cap in &caps {
             let Some(idx) = table.candidate(cap.worker, workers) else {
@@ -2637,9 +2636,7 @@ impl CacheAwarePolicy {
         let take = cap.map_or(tied, |c| c.min(tied));
         if take < tied {
             let mut rng = rand::rng();
-            for i in 0..take {
-                overlap.swap(i, rng.random_range(i..tied));
-            }
+            (0..take).for_each(|i| overlap.swap(i, rng.random_range(i..tied)));
         }
         let mut group = Vec::with_capacity(take);
         for &(id, _) in &overlap[..take] {

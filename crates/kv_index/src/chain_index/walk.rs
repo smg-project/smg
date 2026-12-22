@@ -33,8 +33,9 @@ impl ChainIndex {
         }
     }
 
-    /// Of the score the cap cuts, as many workers as fit are drawn by `below`, asked for a value
-    /// under its argument (at least two); an answer at or past it reads as the last.
+    /// Of the score the cap cuts, as many workers as fit are drawn without replacement by `below`,
+    /// asked once per drawn slot for a value under the remaining tie count (`count`, `count - 1`,
+    /// …; at least two), and never called otherwise; an answer at or past it reads as the last.
     pub fn deepest_into<T>(
         &self,
         content_hashes: &[T],
@@ -62,7 +63,6 @@ impl ChainIndex {
             groups: [Group::NONE, Group::NONE],
             cut: 0,
             coming: 1,
-            seen: 0,
         };
         let walked = self.walk_from(entry, content_hashes, hash_of, false, &mut deepest);
         deepest.finish();
@@ -292,6 +292,14 @@ impl Group {
         self.ones = [0; MAX_WORDS];
     }
 
+    fn add_one(&mut self, worker: u32) {
+        let (i, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
+        let w = self.words[i] & 0u64.wrapping_sub(u64::from(self.mask & (1 << i) != 0));
+        (self.mask, self.words[i]) = (self.mask | (1 << i), w | bit);
+        let add = u32::from(w & bit == 0);
+        (self.ones[i], self.count) = (self.ones[i] + add as u8, self.count + add);
+    }
+
     #[inline]
     fn take_from(&mut self, index: usize, nth: u32) -> u32 {
         let word = self.words[index];
@@ -399,16 +407,9 @@ struct Deepest<'a, B> {
     groups: [Group; 2],
     cut: u8,
     coming: u8,
-    seen: u32,
 }
 
 impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
-    fn floor(&self) -> (u32, u32) {
-        let least = self.kept.iter().map(|kept| kept.1).min().unwrap_or(0);
-        let holders = self.kept.iter().filter(|kept| kept.1 == least).count();
-        (least, holders as u32)
-    }
-
     fn draw(&mut self, under: u32) -> u32 {
         if under < 2 {
             return 0;
@@ -417,38 +418,20 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
     }
 
     fn push(&mut self, worker: u32, score: u32) {
-        if self.kept.len() < self.cap {
-            self.kept.push((worker, score));
-            if self.kept.len() == self.cap {
-                self.groups[self.cut as usize].clear();
-                self.seen = self.floor().1;
-            }
+        let cut = &mut self.groups[self.cut as usize];
+        if cut.count != 0 && score <= cut.score {
+            (score == cut.score).then(|| cut.add_one(worker));
             return;
         }
-        let (least, holders) = self.floor();
-        if score < least {
-            return;
-        }
-        let gives = if score == least {
-            self.seen += 1;
-            let at = self.draw(self.seen);
-            if at >= holders {
-                return;
-            }
-            at
-        } else {
-            self.draw(holders)
-        };
-        let place = self
-            .kept
-            .iter_mut()
-            .filter(|kept| kept.1 == least)
-            .nth(gives as usize);
-        if let Some(place) = place {
-            *place = (worker, score);
-        }
-        if score > least && holders == 1 {
-            self.seen = self.floor().1;
+        self.kept.push((worker, score));
+        if self.kept.len() == self.cap {
+            let least = self.kept.iter().map(|kept| kept.1).min().unwrap_or(0);
+            cut.clear();
+            cut.score = least;
+            self.kept.retain(|&(w, s)| {
+                (s == least).then(|| cut.add_one(w));
+                s > least
+            });
         }
     }
 
@@ -459,19 +442,15 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             return;
         }
         let score = self.groups[coming].score;
-        debug_assert!(
-            self.groups[self.cut as usize].count == 0
-                || self.groups[self.cut as usize].score < score,
-            "the scores of whole words come ascending"
-        );
-        let (mut above, mut level) = (0usize, false);
+        let cut = &self.groups[self.cut as usize];
+        if cut.count != 0 && score < cut.score {
+            self.groups[coming].clear();
+            return;
+        }
+        let (mut above, mut level) = (0usize, cut.count != 0 && score == cut.score);
         for kept in self.kept.iter() {
             above += usize::from(kept.1 > score);
             level |= kept.1 == score;
-        }
-        if above >= self.cap {
-            self.groups[coming].clear();
-            return;
         }
         if !level && above + coming_count as usize >= self.cap {
             self.kept.retain(|kept| kept.1 > score);

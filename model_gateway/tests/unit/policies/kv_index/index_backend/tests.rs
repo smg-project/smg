@@ -608,14 +608,19 @@ fn multi_shard_deepest_into_respects_second_mask_word() {
     }
 
     let mut kept = Vec::new();
-    index.deepest_into(&request, 4, &naming(&[64, 128]), 1, &mut |_| 0, &mut kept);
-    assert_eq!(kept, vec![(64, 3)]);
+    for grouped in [false, true] {
+        if grouped {
+            index.groups().get_or_create(0);
+        }
+        index.deepest_into(&request, 4, &naming(&[64, 128]), 1, &mut |_| 0, &mut kept);
+        assert_eq!(kept, vec![(64, 3)], "grouped {grouped}");
 
-    index.deepest_into(&request, 4, &naming(&[0, 128]), 1, &mut |_| 0, &mut kept);
-    assert_eq!(kept, vec![(128, 2)]);
+        index.deepest_into(&request, 4, &naming(&[0, 128]), 1, &mut |_| 0, &mut kept);
+        assert_eq!(kept, vec![(128, 2)], "grouped {grouped}");
 
-    index.deepest_into(&request, 4, &naming(&[64]), 1, &mut |_| 0, &mut kept);
-    assert_eq!(kept, vec![(64, 3)]);
+        index.deepest_into(&request, 4, &naming(&[64]), 1, &mut |_| 0, &mut kept);
+        assert_eq!(kept, vec![(64, 3)], "grouped {grouped}");
+    }
 }
 
 #[test]
@@ -877,6 +882,29 @@ fn multi_shard_deepest_into_1024_uses_per_shard_deepest_and_exact_tie_weights() 
     assert_eq!(global_first, 112);
     assert_eq!(cap3.len(), 3);
     assert_eq!(cap3.capacity(), 3);
+
+    let mut cap64 = Vec::with_capacity(64);
+    index.deepest_into(&request, 4, &all_mask, 64, &mut next_below, &mut cap64);
+    let uniq64: BTreeSet<u32> = cap64.iter().map(|x| x.0).collect();
+    assert_eq!(cap64.len(), 64);
+    assert_eq!(cap64.capacity(), 64);
+    assert_eq!(uniq64.len(), 64);
+    assert!(cap64.iter().all(|&(w, d)| w < 1024 && d == 3));
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use crate::routers::grpc::testing::bytes_allocated_during;
+
+        assert_eq!(
+            bytes_allocated_during(|| {
+                index.deepest_into(&request, 4, &all_mask, 64, &mut next_below, &mut cap64);
+            }),
+            0
+        );
+    }
 }
 
 #[test]
@@ -912,19 +940,19 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
     }
     let world_a = naming(&[1, 2, 3, 128]);
     let mut kept = Vec::with_capacity(1);
-    let mut last_n = 0u32;
+    let mut args_a = Vec::new();
     idx.deepest_into(
         &request,
         4,
         &world_a,
         1,
         &mut |n| {
-            last_n = n;
+            args_a.push(n);
             0
         },
         &mut kept,
     );
-    assert_eq!(last_n, 2);
+    assert_eq!(args_a, vec![2]);
     let (mut state, mut s0_wins) = (1u64, 0usize);
     for _ in 0..2_000 {
         idx.deepest_into(
@@ -949,19 +977,19 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
     idx.apply_stored(129, &blocks[..5], None, &mut wb129)
         .unwrap();
     let world_b = naming(&[3, 4, 128, 129]);
-    let mut last_b = 0u32;
+    let mut args_b = Vec::new();
     idx.deepest_into(
         &request,
         4,
         &world_b,
         1,
         &mut |n| {
-            last_b = n;
+            args_b.push(n);
             0
         },
         &mut kept,
     );
-    assert_eq!(last_b, 4);
+    assert_eq!(args_b, vec![2, 2, 4]);
 
     let mixed = KvIndex::chain();
     for at in 0..16usize {
@@ -984,19 +1012,19 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
     }
     let mix_mask = naming(&[0, 1, 2, 3, 4, 5, 6, 128, 129, 130]);
     let mut cap4 = Vec::with_capacity(4);
-    let mut last_mix = 0u32;
+    let mut args_mix = Vec::new();
     mixed.deepest_into(
         &request,
         4,
         &mix_mask,
         4,
         &mut |n| {
-            last_mix = n;
+            args_mix.push(n);
             0
         },
         &mut cap4,
     );
-    assert_eq!(last_mix, 4);
+    assert_eq!(args_mix, vec![4]);
     let mut mix_s0 = 0usize;
     for _ in 0..2_000 {
         mixed.deepest_into(
@@ -1061,4 +1089,36 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         wd.sort_unstable();
         assert_eq!(gd, wd, "cap {cap}");
     }
+
+    let alt = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[99, 98, 97, 96]]);
+    let split_idx = KvIndex::chain();
+    for at in 0..5usize {
+        split_idx.intern_worker(&format!("grpc://sp-{at}")).unwrap();
+    }
+    split_idx
+        .apply_stored(0, &blocks[..6], None, &mut WorkerBlocks::default())
+        .unwrap();
+    split_idx
+        .apply_stored(1, &alt, None, &mut WorkerBlocks::default())
+        .unwrap();
+    for (w, d) in [(2u32, 2usize), (3, 3), (4, 4)] {
+        split_idx
+            .apply_stored(w, &blocks[..d], None, &mut WorkerBlocks::default())
+            .unwrap();
+    }
+    let (mut sp_got, mut sp_args) = (Vec::with_capacity(2), Vec::new());
+    split_idx.deepest_into(
+        &request,
+        4,
+        &naming(&[2, 3, 4]),
+        2,
+        &mut |n| {
+            sp_args.push(n);
+            0
+        },
+        &mut sp_got,
+    );
+    sp_got.sort_unstable();
+    assert_eq!(sp_got, vec![(3, 3), (4, 4)]);
+    assert!(sp_args.is_empty());
 }
