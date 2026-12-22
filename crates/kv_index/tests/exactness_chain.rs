@@ -335,7 +335,7 @@ impl Harness {
         self.store_blocks(worker, &blocks[from..to], parent);
     }
 
-    fn store_twins(&mut self, salt: u64) -> Vec<SequenceHash> {
+    fn store_twins(&mut self, salt: u64) -> Vec<(u32, SequenceHash)> {
         let Some(index) = self.pick_held() else {
             return Vec::new();
         };
@@ -353,7 +353,7 @@ impl Harness {
             .collect();
         let parent = (from > 0).then(|| blocks[from - 1].seq_hash);
         if self.store_blocks(worker, &twins, parent) {
-            twins.iter().map(|b| b.seq_hash).collect()
+            twins.iter().map(|b| (worker, b.seq_hash)).collect()
         } else {
             Vec::new()
         }
@@ -369,9 +369,7 @@ impl Harness {
             890..=949 => {
                 if twins {
                     let salt = self.rng.next();
-                    let worker = self.held.last().map_or(0, |h| h.worker);
-                    let names = self.store_twins(salt);
-                    twin_names.extend(names.into_iter().map(|n| (worker, n)));
+                    twin_names.extend(self.store_twins(salt));
                 } else {
                     self.remove_middle();
                 }
@@ -817,7 +815,7 @@ fn wild_event_sequences_match_the_reference_at_every_step() {
 }
 
 #[test]
-fn twins_never_panic_and_never_overstate_the_reference() {
+fn twins_match_the_reference_exactly() {
     let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
     let seeds = env_or("KV_INDEX_WILD_SEEDS", 6);
     let base = env_or("KV_INDEX_EXACTNESS_SEED", 20261006);
@@ -834,11 +832,12 @@ fn twins_never_panic_and_never_overstate_the_reference() {
             if harness.events.is_multiple_of(16) {
                 let produced = harness.production.debug_blocks();
                 let expected = harness.reference.blocks();
-                let phantom: Vec<_> = produced.difference(&expected).take(4).collect();
                 assert!(
-                    phantom.is_empty(),
-                    "{label}: production holds blocks the reference does not after {} events: {phantom:?}",
-                    harness.events
+                    produced == expected,
+                    "{label}: state differs after {} events: missing e.g. {:?}; phantom e.g. {:?}",
+                    harness.events,
+                    expected.difference(&produced).take(4).collect::<Vec<_>>(),
+                    produced.difference(&expected).take(4).collect::<Vec<_>>()
                 );
                 for (&worker, map) in &harness.maps {
                     assert!(
@@ -854,16 +853,12 @@ fn twins_never_panic_and_never_overstate_the_reference() {
                         break;
                     };
                     let query = harness.held[index].contents.clone();
-                    let produced = harness.production_scores(&query);
-                    let expected = harness.reference.find_matches(&query);
-                    for (worker, score) in &produced {
-                        assert!(
-                            expected.get(worker).is_some_and(|e| e >= score),
-                            "{label}: worker {worker} scores {score} in production against {:?} in the reference after {} events",
-                            expected.get(worker),
-                            harness.events
-                        );
-                    }
+                    assert_eq!(
+                        harness.production_scores(&query),
+                        harness.reference.find_matches(&query),
+                        "{label}: scores after {} events",
+                        harness.events
+                    );
                 }
             }
         }
@@ -973,49 +968,4 @@ fn a_store_after_a_block_whose_twin_was_removed_matches_the_reference() {
         .map(|held| (held.0, held.1))
         .collect();
     assert_eq!((scores.get(&w).copied(), phantom), (Some(2), Vec::new()));
-}
-
-/// Twins corpus held to exact equality with the reference for both held blocks and scores.
-#[test]
-fn twins_match_the_reference_exactly() {
-    let events = env_or("KV_INDEX_WILD_EVENTS", 3000) as usize;
-    let seeds = env_or("KV_INDEX_WILD_SEEDS", 6);
-    let base = env_or("KV_INDEX_EXACTNESS_SEED", 20261006);
-    for seed in 0..seeds {
-        let mut harness = Harness::new(base.wrapping_add(seed.wrapping_mul(0x51f1)), 6);
-        let mut twin_names = Vec::new();
-        let label = format!("exact twins seed {seed}");
-        while harness.events < events {
-            let before = harness.events;
-            harness.step_wild(true, &mut twin_names);
-            if harness.events == before {
-                continue;
-            }
-            if harness.events.is_multiple_of(16) {
-                let produced = harness.production.debug_blocks();
-                let expected = harness.reference.blocks();
-                assert!(
-                    produced == expected,
-                    "{label}: state differs after {} events: missing e.g. {:?}; phantom e.g. {:?}",
-                    harness.events,
-                    expected.difference(&produced).take(4).collect::<Vec<_>>(),
-                    produced.difference(&expected).take(4).collect::<Vec<_>>()
-                );
-            }
-            if harness.events.is_multiple_of(64) {
-                for _ in 0..4 {
-                    let Some(index) = harness.pick_held() else {
-                        break;
-                    };
-                    let query = harness.held[index].contents.clone();
-                    assert_eq!(
-                        harness.production_scores(&query),
-                        harness.reference.find_matches(&query),
-                        "{label}: scores after {} events",
-                        harness.events
-                    );
-                }
-            }
-        }
-    }
 }

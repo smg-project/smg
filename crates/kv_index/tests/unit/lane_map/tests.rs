@@ -1114,3 +1114,352 @@ fn sequential_keys_spread_across_home_slots() {
         }
     }
 }
+
+#[test]
+fn twin_buckets_handle_one_many_splits_downgrades_and_dead_entries() {
+    use std::cell::{Cell, RefCell};
+
+    let key = TwinKey {
+        pos: 3,
+        content: 0xDEAD_BEEF,
+    };
+    let p1 = BlockRef { run: 10, offset: 1 };
+    let p1_split = BlockRef { run: 20, offset: 0 };
+    let p2 = BlockRef { run: 11, offset: 1 };
+    let p2_split = BlockRef { run: 21, offset: 0 };
+    let p3 = BlockRef { run: 12, offset: 1 };
+    let unaliased = BlockRef { run: 13, offset: 1 };
+
+    let mut map = ChainBlockMap::default();
+    let forwards: RefCell<FxHashMap<BlockRef, Option<BlockRef>>> =
+        RefCell::new(FxHashMap::default());
+    let ref_calls = Cell::new(0usize);
+    let resolve_ref = |r: BlockRef| {
+        let calls = ref_calls.get() + 1;
+        assert!(calls < 100, "unexpected resolve_ref loop");
+        ref_calls.set(calls);
+        *forwards.borrow().get(&r).unwrap_or(&Some(r))
+    };
+    let place = |r: BlockRef| resolve_ref(r).map(|c| (c, key));
+
+    assert_eq!(map.release_name(p1, |_| None, Some), Some(p1));
+    assert_eq!(map.release_name(p1, |_| None, |_| None), None);
+    map.add_twin(p1, |_| None, |_| panic!("unused"));
+    assert!(!map.has_twins());
+
+    // Direct hits on Bucket::One: count 1 -> 2 -> 3 -> 2 -> 1 -> empty with zero resolve_ref calls.
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    assert!(map.has_twins());
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    assert_eq!(map.release_name(p1, |_| None, |_| panic!("unused")), None);
+    assert_eq!(
+        map.release_name(p1, |_| Some((p1, key)), |_| panic!("no ref resolve")),
+        None
+    );
+    assert_eq!(
+        map.release_name(p1, |_| Some((p1, key)), |_| panic!("no ref resolve")),
+        None
+    );
+    assert!(map.has_twins());
+    assert_eq!(
+        map.release_name(p1, |_| Some((p1, key)), |_| panic!("no ref resolve")),
+        None
+    );
+    assert!(!map.has_twins());
+    assert_eq!(map.release_name(p1, place, resolve_ref), Some(p1));
+
+    // Bucket::One split refresh on add_twin and release_name.
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    forwards.borrow_mut().insert(p1, Some(p1_split));
+    ref_calls.set(0);
+    map.add_twin(p1, |_| Some((p1_split, key)), resolve_ref);
+    assert_eq!(ref_calls.get(), 1);
+    map.add_twin(
+        p1_split,
+        |_| Some((p1_split, key)),
+        |_| panic!("already refreshed"),
+    );
+    let p1_split2 = BlockRef { run: 30, offset: 0 };
+    forwards.borrow_mut().insert(p1_split, Some(p1_split2));
+    ref_calls.set(0);
+    assert_eq!(
+        map.release_name(p1_split, |_| Some((p1_split2, key)), resolve_ref),
+        None
+    );
+    assert_eq!(ref_calls.get(), 1);
+    assert_eq!(
+        map.release_name(
+            p1_split2,
+            |_| Some((p1_split2, key)),
+            |_| panic!("already refreshed"),
+        ),
+        None
+    );
+    assert_eq!(
+        map.release_name(
+            p1_split2,
+            |_| Some((p1_split2, key)),
+            |_| panic!("already refreshed"),
+        ),
+        None
+    );
+    assert!(!map.has_twins());
+
+    // Bucket::One dead-entry pruning on add_twin and release_name.
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    forwards.borrow_mut().insert(p1, None);
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p2
+    ));
+    forwards.borrow_mut().insert(p2, None);
+    assert_eq!(
+        map.release_name(unaliased, |_| Some((unaliased, key)), resolve_ref),
+        Some(unaliased)
+    );
+    assert!(!map.has_twins());
+
+    // Upgrade One -> Many (2, then 3 colliding places), direct hits, count 1->2->3->2->1, downgrade.
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), |_| panic!("no ref resolve"));
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    map.add_twin(p3, |_| Some((p3, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::Many(v)) if v.len() == 3
+    ));
+    map.add_twin(p2, |_| Some((p2, key)), |_| panic!("direct Many hit"));
+    map.add_twin(p2, |_| Some((p2, key)), |_| panic!("direct Many hit"));
+    assert_eq!(
+        map.release_name(p2, |_| Some((p2, key)), |_| panic!("direct Many hit")),
+        None
+    );
+    assert_eq!(
+        map.release_name(p2, |_| Some((p2, key)), |_| panic!("direct Many hit")),
+        None
+    );
+    assert_eq!(
+        map.release_name(p3, |_| Some((p3, key)), |_| panic!("direct Many hit")),
+        None
+    );
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::Many(v)) if v.len() == 2
+    ));
+
+    // Many split refresh on add_twin and release_name, then downgrade to One.
+    forwards.borrow_mut().insert(p1, Some(p1_split));
+    forwards.borrow_mut().insert(p2, Some(p2_split));
+    map.add_twin(p1, |_| Some((p1_split, key)), resolve_ref);
+    assert_eq!(
+        map.release_name(p1_split, |_| Some((p1_split, key)), |_| panic!("direct")),
+        None
+    );
+    assert_eq!(
+        map.release_name(p1_split, |_| Some((p1_split, key)), |_| panic!("direct")),
+        None
+    );
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p2_split
+    ));
+    assert_eq!(
+        map.release_name(p2_split, |_| Some((p2_split, key)), |_| panic!("direct")),
+        None
+    );
+    assert!(!map.has_twins());
+
+    // Many dead-entry pruning: partial dead -> downgrade to One; all dead -> empty/replaced.
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    forwards.borrow_mut().insert(p1, None);
+    forwards.borrow_mut().insert(p2, Some(p2_split));
+    map.add_twin(p2, |_| Some((p2_split, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 2)) if *r == p2_split
+    ));
+    map.add_twin(p3, |_| Some((p3, key)), resolve_ref);
+    forwards.borrow_mut().insert(p2_split, None);
+    assert_eq!(
+        map.release_name(unaliased, |_| Some((unaliased, key)), resolve_ref),
+        Some(unaliased)
+    );
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p3
+    ));
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    forwards.borrow_mut().insert(p3, None);
+    forwards.borrow_mut().insert(p1, None);
+    assert_eq!(
+        map.release_name(unaliased, |_| Some((unaliased, key)), resolve_ref),
+        Some(unaliased)
+    );
+    assert!(!map.has_twins());
+
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    map.add_twin(p2, |_| Some((p2, key)), resolve_ref);
+    forwards.borrow_mut().insert(p1, None);
+    forwards.borrow_mut().insert(p2, None);
+    map.add_twin(p3, |_| Some((p3, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == p3
+    ));
+
+    // Many refresh followed by post-refresh Take::Empty and Take::Kept.
+    forwards.borrow_mut().clear();
+    map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    forwards.borrow_mut().insert(p3, None);
+    forwards.borrow_mut().insert(p1, Some(p1_split));
+    assert_eq!(
+        map.release_name(p1, |_| Some((p1_split, key)), resolve_ref),
+        None
+    );
+    assert!(!map.has_twins());
+}
+
+#[test]
+fn twin_buckets_retry_concurrent_splits_and_drop_dead_targets() {
+    use std::cell::Cell;
+
+    let key = TwinKey {
+        pos: 5,
+        content: 0xCAFE,
+    };
+    let r0 = BlockRef { run: 1, offset: 2 };
+    let r1 = BlockRef { run: 2, offset: 1 };
+    let r2 = BlockRef { run: 3, offset: 0 };
+    let other = BlockRef { run: 9, offset: 0 };
+
+    // Concurrent split during add_twin: stored r0 -> r2 while canonical was r1 -> r2.
+    let mut map = ChainBlockMap::default();
+    map.add_twin(r0, |_| Some((r0, key)), |_| panic!("unused"));
+    let step = Cell::new(0usize);
+    map.add_twin(
+        r1,
+        |_| Some((r1, key)),
+        |r| {
+            let n = step.get();
+            step.set(n + 1);
+            match (n, r) {
+                (0, x) if x == r0 => Some(r2),
+                (1, x) if x == r1 => Some(r2),
+                _ => panic!("unexpected resolve_ref({r:?}) at step {n}"),
+            }
+        },
+    );
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 2)) if *r == r2
+    ));
+
+    // Concurrent split during release_name: stored r2 -> r3 while canonical was r1 -> r3.
+    let r3 = BlockRef { run: 4, offset: 0 };
+    step.set(0);
+    let released = map.release_name(
+        r1,
+        |_| Some((r1, key)),
+        |r| {
+            let n = step.get();
+            step.set(n + 1);
+            match (n, r) {
+                (0, x) if x == r2 => Some(r3),
+                (1, x) if x == r1 => Some(r3),
+                _ => panic!("unexpected resolve_ref({r:?}) at step {n}"),
+            }
+        },
+    );
+    assert_eq!(released, None);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == r3
+    ));
+
+    // Target dies during add_twin / release_name collision resolution.
+    map.add_twin(
+        other,
+        |_| Some((other, key)),
+        |r| if r == r3 { Some(r3) } else { None },
+    );
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::One(r, 1)) if *r == r3
+    ));
+    assert_eq!(
+        map.release_name(
+            other,
+            |_| Some((other, key)),
+            |r| if r == r3 { Some(r3) } else { None },
+        ),
+        None
+    );
+    assert!(map.has_twins());
+}
+
+#[test]
+fn unaliased_evictions_never_resolve_unrelated_twins() {
+    use std::cell::Cell;
+
+    const TWINS: u32 = 64;
+    const EVICTIONS: u32 = 128;
+
+    let mut map = ChainBlockMap::default();
+    let ref_calls = Cell::new(0usize);
+    let resolve_ref = |r: BlockRef| {
+        ref_calls.set(ref_calls.get() + 1);
+        Some(r)
+    };
+
+    for i in 0..TWINS {
+        let place = BlockRef {
+            run: 100 + i,
+            offset: i,
+        };
+        let key = TwinKey {
+            pos: i,
+            content: u64::from(i) ^ 0x1111_2222,
+        };
+        map.add_twin(place, |_| Some((place, key)), resolve_ref);
+    }
+    assert_eq!(ref_calls.get(), 0);
+    assert!(map.has_twins());
+
+    let place_calls = Cell::new(0usize);
+    for i in 0..EVICTIONS {
+        let raw = BlockRef {
+            run: 1000 + i,
+            offset: 0,
+        };
+        let canonical = BlockRef {
+            run: 2000 + i,
+            offset: 0,
+        };
+        let key = TwinKey {
+            pos: TWINS + i,
+            content: u64::from(i) ^ 0x9999_AAAA,
+        };
+        let got = map.release_name(
+            raw,
+            |_| {
+                place_calls.set(place_calls.get() + 1);
+                Some((canonical, key))
+            },
+            resolve_ref,
+        );
+        assert_eq!(got, Some(canonical));
+    }
+    assert_eq!(place_calls.get(), EVICTIONS as usize);
+    assert_eq!(
+        ref_calls.get(),
+        0,
+        "unaliased evictions must never scan unrelated twin buckets"
+    );
+    assert!(map.has_twins());
+}

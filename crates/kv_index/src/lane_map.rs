@@ -18,49 +18,86 @@ pub struct BlockRef {
     pub offset: u32,
 }
 
-/// Extra engine-hash counts per held canonical [`BlockRef`], lazily re-keyed on split advances.
-struct TwinTable {
-    counts: FxHashMap<BlockRef, u32>,
-    synced_splits: u64,
+/// Split- and append-invariant bucket key for a worker's twinned places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TwinKey {
+    pub(crate) pos: u32,
+    pub(crate) content: u64,
 }
 
-impl TwinTable {
-    fn resync(
-        &mut self,
-        splits: &impl Fn() -> u64,
-        resolve: &impl Fn(BlockRef) -> Option<BlockRef>,
-    ) {
-        let sync_start = splits();
-        let mut changed: Vec<(BlockRef, Option<BlockRef>, u32)> = Vec::new();
-        for (&place, &more) in &self.counts {
-            match resolve(place) {
-                Some(canonical) if canonical == place => {}
-                resolved => changed.push((place, resolved, more)),
-            }
+enum Bucket {
+    One(BlockRef, u32),
+    Many(Vec<(BlockRef, u32)>),
+}
+
+impl Bucket {
+    fn count_mut(&mut self, target: BlockRef) -> Option<&mut u32> {
+        match self {
+            Self::One(place, count) if *place == target => Some(count),
+            Self::Many(entries) => entries
+                .iter_mut()
+                .find(|(p, _)| *p == target)
+                .map(|(_, c)| c),
+            Self::One(..) => None,
         }
-        for (old, _, _) in &changed {
-            self.counts.remove(old);
-        }
-        for (_, canonical, more) in changed {
-            if let Some(canonical) = canonical {
-                *self.counts.entry(canonical).or_insert(0) += more;
-            }
-        }
-        self.synced_splits = sync_start;
     }
 
-    fn take(&mut self, canonical: BlockRef) -> bool {
-        let HashMapEntry::Occupied(mut entry) = self.counts.entry(canonical) else {
-            return false;
-        };
-        if *entry.get() > 1 {
-            *entry.get_mut() -= 1;
-        } else {
-            entry.remove();
+    fn push(&mut self, target: BlockRef) {
+        match self {
+            Self::One(place, count) => *self = Self::Many(vec![(*place, *count), (target, 1)]),
+            Self::Many(entries) => entries.push((target, 1)),
         }
-        true
+    }
+
+    fn take(&mut self, target: BlockRef) -> Option<bool> {
+        match self {
+            Self::One(place, count) if *place == target => {
+                *count -= 1;
+                Some(*count == 0)
+            }
+            Self::One(..) => None,
+            Self::Many(entries) => {
+                let idx = entries.iter().position(|(p, _)| *p == target)?;
+                if entries[idx].1 > 1 {
+                    entries[idx].1 -= 1;
+                } else {
+                    entries.swap_remove(idx);
+                    if entries.len() == 1 {
+                        *self = Self::One(entries[0].0, entries[0].1);
+                    }
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn refresh(&mut self, resolve_ref: &impl Fn(BlockRef) -> Option<BlockRef>) -> bool {
+        match self {
+            Self::One(place, _) => resolve_ref(*place).is_some_and(|r| {
+                *place = r;
+                true
+            }),
+            Self::Many(entries) => {
+                entries.retain_mut(|(p, _)| {
+                    resolve_ref(*p).is_some_and(|r| {
+                        *p = r;
+                        true
+                    })
+                });
+                match entries.len() {
+                    0 => false,
+                    1 => {
+                        *self = Self::One(entries[0].0, entries[0].1);
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        }
     }
 }
+
+type TwinBuckets = FxHashMap<TwinKey, Bucket>;
 
 const MIN_SLOTS: usize = 16;
 const AHEAD: usize = 8;
@@ -127,7 +164,7 @@ pub struct ChainBlockMap {
     /// key does not follow from the key alone.
     key_xor: u64,
     /// `None` while every held place has one engine hash (no heap allocation on the common path).
-    twins: Option<Box<TwinTable>>,
+    twins: Option<Box<TwinBuckets>>,
 }
 
 impl Default for ChainBlockMap {
@@ -179,86 +216,90 @@ impl ChainBlockMap {
         self.twins.is_some()
     }
 
-    /// Count an extra engine hash for `at`, lazily re-keying when `splits` advances.
+    /// Count an extra engine hash for `at`.
     pub(crate) fn add_twin(
         &mut self,
         at: BlockRef,
-        splits: impl Fn() -> u64,
-        resolve: impl Fn(BlockRef) -> Option<BlockRef>,
+        resolve_place: impl Fn(BlockRef) -> Option<(BlockRef, TwinKey)>,
+        resolve_ref: impl Fn(BlockRef) -> Option<BlockRef>,
     ) {
-        let Some(twins) = self.twins.as_mut() else {
-            let epoch = splits();
-            let Some(canonical) = resolve(at) else {
-                return;
-            };
-            let mut counts = FxHashMap::default();
-            counts.insert(canonical, 1);
-            self.twins = Some(Box::new(TwinTable {
-                counts,
-                synced_splits: epoch,
-            }));
+        let Some((mut canonical, key)) = resolve_place(at) else {
             return;
         };
-        let Some(mut canonical) = resolve(at) else {
+        let buckets = self.twins.get_or_insert_with(Box::default);
+        let HashMapEntry::Occupied(mut entry) = buckets.entry(key) else {
+            buckets.insert(key, Bucket::One(canonical, 1));
             return;
         };
         loop {
-            if let Some(more) = twins.counts.get_mut(&canonical) {
-                *more += 1;
+            let bucket = entry.get_mut();
+            if let Some(count) = bucket.count_mut(canonical) {
+                *count += 1;
                 return;
             }
-            if splits() == twins.synced_splits {
-                twins.counts.insert(canonical, 1);
+            if !bucket.refresh(&resolve_ref) {
+                *bucket = Bucket::One(canonical, 1);
                 return;
             }
-            twins.resync(&splits, &resolve);
-            let Some(after) = resolve(canonical) else {
-                if twins.counts.is_empty() {
-                    self.twins = None;
-                }
+            if let Some(count) = bucket.count_mut(canonical) {
+                *count += 1;
+                return;
+            }
+            let Some(after) = resolve_ref(canonical) else {
                 return;
             };
             if after == canonical {
-                *twins.counts.entry(canonical).or_insert(0) += 1;
+                bucket.push(canonical);
                 return;
             }
             canonical = after;
         }
     }
 
-    /// Drop one engine hash for `at`; returns `true` when that hash was its last name.
+    /// Drop one engine hash for `at`; returns `Some(canonical)` when it was its last name.
     pub(crate) fn release_name(
         &mut self,
         at: BlockRef,
-        splits: impl Fn() -> u64,
-        resolve: impl Fn(BlockRef) -> Option<BlockRef>,
-    ) -> bool {
-        let Some(twins) = self.twins.as_mut() else {
-            return true;
+        resolve_place: impl Fn(BlockRef) -> Option<(BlockRef, TwinKey)>,
+        resolve_ref: impl Fn(BlockRef) -> Option<BlockRef>,
+    ) -> Option<BlockRef> {
+        let Some(buckets) = self.twins.as_mut() else {
+            return resolve_ref(at);
         };
-        let Some(mut canonical) = resolve(at) else {
-            return true;
+        let (mut canonical, key) = resolve_place(at)?;
+        let HashMapEntry::Occupied(mut entry) = buckets.entry(key) else {
+            return Some(canonical);
         };
-        let released_twin = loop {
-            if twins.take(canonical) {
-                break true;
+        let result = loop {
+            let bucket = entry.get_mut();
+            if let Some(empty) = bucket.take(canonical) {
+                if empty {
+                    entry.remove();
+                }
+                break None;
             }
-            if splits() == twins.synced_splits {
-                break false;
+            if !bucket.refresh(&resolve_ref) {
+                entry.remove();
+                break Some(canonical);
             }
-            twins.resync(&splits, &resolve);
-            let Some(after) = resolve(canonical) else {
-                break false;
+            if let Some(empty) = bucket.take(canonical) {
+                if empty {
+                    entry.remove();
+                }
+                break None;
+            }
+            let Some(after) = resolve_ref(canonical) else {
+                break None;
             };
             if after == canonical {
-                break twins.take(canonical);
+                break Some(canonical);
             }
             canonical = after;
         };
-        if twins.counts.is_empty() {
+        if buckets.is_empty() {
             self.twins = None;
         }
-        !released_twin
+        result
     }
 
     #[inline]

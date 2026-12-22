@@ -44,11 +44,11 @@
 //! An engine may name one place of a worker (same content under same parent) by multiple engine
 //! hashes: a twin (e.g. when extra keys such as multimodal identifiers fold into the block hash
 //! while the content hash covers tokens and namespace alone). The extra name is filed onto the
-//! place and counted, not stored twice; `ChainBlockMap` keeps every name and its extra-name count
-//! keyed by split-resolved `BlockRef`. The place leaves the index with its last name, matching the
-//! reference indexer, so no lane-map entry outlives its place. When each place has one name, the
-//! twin table is never allocated. A lane-map slot carries its key, so a probe is settled in the map
-//! with no read into the index per block.
+//! place and counted, not stored twice; `ChainBlockMap` keeps every name and its extra-name counts
+//! in `(position, content)` buckets holding canonical `BlockRef`s. The place leaves the index with
+//! its last name, matching the reference indexer, so no lane-map entry outlives its place. When
+//! each place has one name, the twin table is never allocated. A lane-map slot carries its key, so
+//! a probe is settled in the map with no read into the index per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
@@ -145,6 +145,7 @@ enum Hop {
     Gone,
 }
 
+use crate::lane_map::TwinKey;
 pub use crate::lane_map::{BlockRef, ChainBlockMap};
 
 /// Memory and shape counters, as the replay harness reports them and the gateway exports them.
@@ -206,8 +207,6 @@ pub struct ChainIndex {
     splits_hole: AtomicUsize,
     splits_mid_run: AtomicUsize,
     splits_prefix_holders: AtomicUsize,
-    /// Bumped inside every split's version step before publishing the shorter length and suffix.
-    splits: AtomicU64,
     runs_died: AtomicUsize,
     /// Drawn per index so that content hashes, which requests control, pick no slot or root shard.
     child_key_xor: u64,
@@ -407,7 +406,6 @@ impl ChainIndex {
             splits_hole: AtomicUsize::new(0),
             splits_mid_run: AtomicUsize::new(0),
             splits_prefix_holders: AtomicUsize::new(0),
-            splits: AtomicU64::new(0),
             runs_died: AtomicUsize::new(0),
             child_key_xor: child_keys.hash_one(0u64),
             root_nonempty: AtomicU64::new(0),
@@ -633,8 +631,11 @@ impl ChainIndex {
         }
     }
 
-    fn resolve(&self, mut at: BlockRef) -> Option<(BlockRef, u32)> {
-        let mut expected: Option<u32> = None;
+    fn resolve(&self, at: BlockRef) -> Option<(BlockRef, u32)> {
+        self.resolve_from(at, None)
+    }
+
+    fn resolve_from(&self, mut at: BlockRef, mut expected: Option<u32>) -> Option<(BlockRef, u32)> {
         loop {
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
@@ -645,6 +646,34 @@ impl ChainIndex {
                 Hop::Gone => return None,
             }
         }
+    }
+
+    fn resolve_place(&self, mut at: BlockRef) -> Option<(BlockRef, TwinKey)> {
+        let mut expected = None;
+        while let Some((canonical, generation)) = self.resolve_from(at, expected) {
+            let run = self.slab.run(canonical.run);
+            let (window, version) = run.snapshot();
+            if window.len == 0 {
+                return None;
+            }
+            if (version >> 32) as u32 != generation {
+                return None;
+            }
+            if let Some(slot) = self
+                .arena
+                .words(window.block + window.base, window.len as usize)
+                .get(canonical.offset as usize)
+            {
+                let pos = run.start.load(Ordering::Relaxed) + canonical.offset;
+                let content = slot.load(Ordering::Relaxed);
+                if run.confirm(version) {
+                    return Some((canonical, TwinKey { pos, content }));
+                }
+            }
+            at = canonical;
+            expected = Some(generation);
+        }
+        None
     }
 
     fn forwards_to(&self, from: BlockRef, to: BlockRef) -> bool {
@@ -1062,7 +1091,6 @@ impl ChainIndex {
             }
         }
         let suffix_id = if !suffix_held && moved.is_empty() {
-            self.splits.fetch_add(1, Ordering::AcqRel);
             run.len.store(at as u32, Ordering::Relaxed);
             run.end_update();
             GONE
@@ -1111,7 +1139,6 @@ impl ChainIndex {
             for &(key, child, generation) in &kept {
                 self.arena.table_put(table, key, child, generation);
             }
-            self.splits.fetch_add(1, Ordering::AcqRel);
             run.len.store(at as u32, Ordering::Relaxed);
             run.children.store(table, Ordering::Relaxed);
             run.end_update();
@@ -1843,19 +1870,25 @@ impl ChainIndex {
     #[cold]
     #[inline(never)]
     fn names_added(&self, map: &mut ChainBlockMap, twinned: &[BlockRef]) {
-        let splits = || self.splits.load(Ordering::Acquire);
-        let resolve = |at| self.resolve(at).map(|(canonical, _)| canonical);
+        let resolve_place = |at| self.resolve_place(at);
+        let resolve_ref = |at| self.resolve(at).map(|(canonical, _)| canonical);
         for &at in twinned {
-            map.add_twin(at, splits, resolve);
+            map.add_twin(at, resolve_place, resolve_ref);
         }
     }
 
     #[cold]
     #[inline(never)]
     fn retain_last_names(&self, map: &mut ChainBlockMap, refs: &mut Vec<BlockRef>) {
-        let splits = || self.splits.load(Ordering::Acquire);
-        let resolve = |at| self.resolve(at).map(|(canonical, _)| canonical);
-        refs.retain(|&at| map.release_name(at, splits, resolve));
+        let resolve_place = |at| self.resolve_place(at);
+        let resolve_ref = |at| self.resolve(at).map(|(canonical, _)| canonical);
+        refs.retain_mut(|at| {
+            map.release_name(*at, resolve_place, resolve_ref)
+                .is_some_and(|canonical| {
+                    *at = canonical;
+                    true
+                })
+        });
     }
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
@@ -1870,6 +1903,28 @@ impl ChainIndex {
         }
     }
 
+    fn needs_removal_resolve(&self, refs: &[BlockRef]) -> bool {
+        refs.first().map(|at| at.run) != refs.last().map(|at| at.run)
+            && refs.iter().any(|&at| {
+                at.run != GONE && {
+                    let (run, writer) = self.slab.run_and_writer(at.run);
+                    writer.forwards.load(Ordering::Acquire) != NONE
+                        || at.offset as usize >= run.len()
+                }
+            })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_refs(&self, refs: &mut Vec<BlockRef>) {
+        refs.retain_mut(|at| {
+            self.resolve(*at).is_some_and(|(canonical, _)| {
+                *at = canonical;
+                true
+            })
+        });
+    }
+
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
     /// block of the worker.
     fn apply_removals(&self, worker: u32, mut refs: Vec<BlockRef>) -> bool {
@@ -1877,6 +1932,13 @@ impl ChainIndex {
             return false;
         }
         refs.sort_unstable_by_key(|at| at.run);
+        if self.needs_removal_resolve(&refs) {
+            self.resolve_refs(&mut refs);
+            if refs.is_empty() {
+                return false;
+            }
+            refs.sort_unstable_by_key(|at| at.run);
+        }
         let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
         let mut rest = refs.as_slice();
         while let Some((first, tail)) = rest.split_first() {
