@@ -2854,7 +2854,12 @@ fn should_submit_ready_recovery_replaces_sibling_no_source() {
 
     note_tokenizer_removed(&failures, &workers, "m");
     assert!(failures.blocks_reconcile("m", "/src/m", None));
-    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec)));
+    assert!(failures.blocks_reconcile("m", "/src/other", None));
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec.clone())));
+    assert!(
+        !failures.should_submit_reconcile("m", "/src/other", None, Some(rec)),
+        "removal must block reconcile even for a distinct source not in active_candidates"
+    );
 }
 
 #[tokio::test]

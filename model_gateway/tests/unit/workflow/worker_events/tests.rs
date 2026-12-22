@@ -2305,3 +2305,95 @@ async fn broadcast_lag_during_handoff_retry_does_not_arm_third_attempt() {
     engine_handle.abort();
     served.expect("controller stops");
 }
+
+#[tokio::test]
+async fn reconcile_walk_skips_sourceless_grpc_worker_and_preserves_existing_failure() {
+    use tracing::Level;
+
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _) = build_followed_gateway(gateway_addr, None).await;
+
+        let wildcard = Arc::new(
+            BasicWorkerBuilder::new("grpc://wildcard-reconcile-walk:30001")
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        app.worker_registry
+            .register(wildcard)
+            .expect("register card-less gRPC worker");
+
+        let churn = Arc::new(
+            BasicWorkerBuilder::new("http://wildcard-reconcile-churn:8000")
+                .model(ModelCard::new("wildcard-reconcile-churn-model"))
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let churn_id = app
+            .worker_registry
+            .register(churn)
+            .expect("register churn worker");
+
+        let sibling_failure = TokenizerLoadFailure::Failed("sibling failed".to_owned());
+        assert!(app
+            .tokenizer_load_failures
+            .record(UNKNOWN_MODEL_ID, sibling_failure.clone()));
+
+        let count_no_source_warns = || {
+            warns
+                .lines()
+                .iter()
+                .filter(|(lvl, msg)| {
+                    *lvl == Level::WARN
+                        && msg.contains("No tokenizer source for model")
+                        && msg.contains(UNKNOWN_MODEL_ID)
+                })
+                .count()
+        };
+        let before_warns = count_no_source_warns();
+
+        spawn_worker_event_reactions(&app);
+        wait_for_event_fence(&app, "wildcard-startup-walk-done").await;
+
+        assert_eq!(
+            count_no_source_warns(),
+            before_warns,
+            "startup reconcile walk must not emit a No tokenizer source warning when a failure is already recorded"
+        );
+        assert_eq!(
+            app.tokenizer_load_failures.get(UNKNOWN_MODEL_ID),
+            Some(sibling_failure),
+            "startup reconcile walk for a sourceless worker must preserve a sibling's Failed state"
+        );
+
+        assert!(app
+            .tokenizer_load_failures
+            .record(UNKNOWN_MODEL_ID, TokenizerLoadFailure::NoSource));
+        churn_worker_events_until_lagged(&app.worker_registry, &churn_id, || {});
+        wait_for_event_fence(&app, "wildcard-lag-walk-done").await;
+
+        assert_eq!(
+            count_no_source_warns(),
+            before_warns,
+            "lag reconcile walk must not re-run submit_tokenizer_job or log duplicate NoSource warnings"
+        );
+        assert_eq!(
+            app.tokenizer_load_failures.get(UNKNOWN_MODEL_ID),
+            Some(TokenizerLoadFailure::NoSource)
+        );
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}
