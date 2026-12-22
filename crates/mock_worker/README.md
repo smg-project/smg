@@ -534,6 +534,9 @@ exercised end to end without a GPU. Two port layouts are supported:
   (ROUTER), enabling multi-rank `--grpc-dp-size > 1` ZMQ publishing with
   per-rank `dp_rank`. Startup rejects non-positive bases, `u16` overflow, or
   any overlap between the PUB and replay port ranges for the configured slots.
+  When `--zmq-start-index` splits one DP group across sibling processes on the
+  same host, validation reserves slots `0..zmq_start_index` for the lower
+  sibling ranks sharing those base ports.
 
 ZMQ EngineCore ranks (`mock_worker::zmq`) bind their KV-event sockets before
 completing the handshake and advertise their concrete endpoints in
@@ -568,10 +571,10 @@ hashes (SGLang takes the first eight digest bytes signed), `BlockStored` with
 only `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`
 (one per radix node: here one per contiguous run a request completed),
 `BlockRemoved` with one node's hashes (here one per evicted block), an
-`attn_dp_rank` that names the rank of a ZMQ rank past rank 0 or of one of
-several ZMQ ranks of the process (as SGLang names it under attention DP) and
-is nil otherwise (a gRPC worker, or a ZMQ rank 0 alone in its process, also
-as rank 0 of a group split over processes), an
+`attn_dp_rank` that names the rank of a multi-rank gRPC worker, a ZMQ rank
+past rank 0, or one of several ZMQ ranks of the process (as SGLang names it
+under attention DP) and is nil otherwise (a gRPC worker of one rank, or a ZMQ
+rank 0 alone in its process, also as rank 0 of a group split over processes), an
 `AllBlocksCleared` batch at startup as the scheduler
 publishes, and replay replies without the topic frame (`[b"", seq, payload]`,
 then `[b"", END, b""]`).

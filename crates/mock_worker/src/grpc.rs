@@ -281,25 +281,32 @@ async fn serve_on(
             return;
         }
     };
+    let mut bound_publishers = Vec::new();
+    if let Some(worker_index) = addr.and_then(|a| a.port().checked_sub(cfg.grpc_base_port)) {
+        for dp_rank in 0..cfg.grpc_dp_size.max(1) {
+            if let Some(kv) = cfg.kv_zmq_for_grpc(worker_index, dp_rank) {
+                match kv_zmq::bind(&kv).await {
+                    Ok(bound) => bound_publishers.push((usize::from(dp_rank), kv, bound)),
+                    Err(e) => {
+                        for (_, _, bound) in bound_publishers {
+                            bound.close().await;
+                        }
+                        tracing::error!("grpc worker {addr:?} {e}");
+                        return;
+                    }
+                }
+            }
+        }
+    }
     let name = format!("grpc:{}", addr.map(|a| a.port()).unwrap_or(0));
     let ops = AdminOps::register(&name);
     let registration = stated_load::register(&name, Rank::reported(&cfg));
     script::register(&name);
     let ranks = Rank::spawn_all(&cfg, &name);
-    let publishers: Vec<_> = addr
-        .and_then(|a| a.port().checked_sub(cfg.grpc_base_port))
-        .map(|worker_index| {
-            ranks
-                .iter()
-                .enumerate()
-                .filter_map(|(rank_index, rank)| {
-                    let dp_rank = u16::try_from(rank_index).ok()?;
-                    cfg.kv_zmq_for_grpc(worker_index, dp_rank)
-                        .map(|kv| kv_zmq::serve(rank.engine.clone(), kv))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let publishers: Vec<_> = bound_publishers
+        .into_iter()
+        .filter_map(|(r, kv, b)| Some(kv_zmq::run_on(ranks.get(r)?.engine.clone(), kv, b)))
+        .collect();
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -5038,12 +5045,14 @@ mod tests {
 
     #[tokio::test]
     async fn multi_rank_grpc_worker_publishes_kv_events_per_rank_with_aligned_dp_rank() {
-        use engine_servicer::kv_wire::WireBatch;
+        use engine_servicer::kv_wire::{WireBatch, WireEvent, WireTokens};
         use zeromq::{
             prelude::{Socket, SocketRecv, SocketSend},
             DealerSocket, ZmqMessage,
         };
 
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
         let seed = 22_000 + (u16::try_from(std::process::id() % 1_000).unwrap_or(0) * 4);
         let base = (0..1_000u16)
             .find_map(|step| {
@@ -5057,9 +5066,6 @@ mod tests {
             })
             .expect("four contiguous free loopback ports");
         let (pub_base, replay_base) = (base, base + 2);
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local addr");
         let mut cfg = Config {
             realistic: true,
             grpc_base_port: addr.port(),
@@ -5116,13 +5122,16 @@ mod tests {
             .await
             .expect("connect");
         let mut scheduler = TokenSpeedSchedulerClient::new(channel);
+        let mut rank_hashes = Vec::new();
         for (rank, dealer) in dealers.iter_mut().enumerate() {
+            let rank_u32 = u32::try_from(rank).expect("rank fits u32");
+            let prompt: Vec<u32> = (rank_u32 * 100..rank_u32 * 100 + 32).collect();
             let rank = i32::try_from(rank).expect("rank fits i32");
             let mut stream = scheduler
                 .generate(ts::GenerateRequest {
                     request_id: format!("grpc-dp-{rank}"),
                     tokenized: Some(ts::TokenizedInput {
-                        input_ids: (0..32).collect(),
+                        input_ids: prompt.clone(),
                         ..Default::default()
                     }),
                     sampling_params: Some(ts::SamplingParams {
@@ -5154,13 +5163,74 @@ mod tests {
             let wire: WireBatch =
                 rmp_serde::from_slice(first.get(3).expect("payload")).expect("decodes");
             assert_eq!(wire.dp_rank, Some(rank));
-            assert!(!wire.events.is_empty());
+            let stored = wire
+                .events
+                .iter()
+                .find_map(|ev| match ev {
+                    WireEvent::BlockStored(s) => Some(s),
+                    _ => None,
+                })
+                .expect("replayed BlockStored event");
+            assert_eq!(stored.token_ids, WireTokens::Ids(prompt));
+            assert!(!stored.block_hashes.is_empty());
+            rank_hashes.push(stored.block_hashes.clone());
         }
+        assert_ne!(rank_hashes[0], rank_hashes[1]);
 
         let _ = stop.send(());
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("server stops before timeout")
             .expect("server task ok");
+    }
+
+    #[tokio::test]
+    async fn multi_rank_grpc_worker_fails_startup_when_kv_publisher_port_collides() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let seed = 26_000 + (u16::try_from(std::process::id() % 1_000).unwrap_or(0) * 4);
+        let base = (0..1_000u16)
+            .find_map(|step| {
+                let start = 26_000 + ((seed - 26_000 + step * 4) % 4_000);
+                let mut held = Vec::with_capacity(4);
+                for offset in 0..4u16 {
+                    held.push(std::net::TcpListener::bind(("127.0.0.1", start + offset)).ok()?);
+                }
+                drop(held);
+                Some(start)
+            })
+            .expect("four contiguous free loopback ports");
+        let (pub_base, replay_base) = (base, base + 2);
+
+        let collider = TcpListener::bind(("127.0.0.1", pub_base + 1))
+            .await
+            .expect("occupy rank 1 PUB port");
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            kv_events_zmq_base_port: Some(pub_base),
+            kv_events_zmq_replay_base_port: Some(replay_base),
+            ..Config::default()
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("worker must fail startup promptly instead of serving partial publishers");
+
+        TcpListener::bind(("127.0.0.1", addr.port()))
+            .await
+            .expect("gRPC port released on startup failure");
+        TcpListener::bind(("127.0.0.1", pub_base))
+            .await
+            .expect("rank 0 PUB port released on startup failure");
+        TcpListener::bind(("127.0.0.1", replay_base))
+            .await
+            .expect("rank 0 replay port released on startup failure");
+        drop(collider);
     }
 }

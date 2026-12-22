@@ -32,12 +32,18 @@ impl BoundPublisher {
             topic: cfg.topic.clone(),
         }
     }
+
+    pub(crate) async fn close(self) {
+        let _ = self.publisher.close().await;
+        if let Some(router) = self.replay {
+            let _ = router.close().await;
+        }
+    }
 }
 
 /// Bind PUB and optional replay ROUTER sockets on the configured host and ports.
 pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
-    let mut publisher = PubSocket::new();
-    let target = cfg.pub_endpoint();
+    let (mut publisher, target) = (PubSocket::new(), cfg.pub_endpoint());
     let endpoint = publisher
         .bind(&target)
         .await
@@ -46,12 +52,16 @@ pub async fn bind(cfg: &KvZmqConfig) -> Result<BoundPublisher, String> {
     let (mut replay, mut replay_endpoint) = (None, None);
     if let Some(target) = cfg.replay_endpoint() {
         let mut router = RouterSocket::new();
-        let bound = router
-            .bind(&target)
-            .await
-            .map_err(|e| format!("kv-events replay failed to bind {target}: {e}"))?;
-        replay_endpoint = Some(bound.to_string());
-        replay = Some(router);
+        match router.bind(&target).await {
+            Ok(bound) => {
+                replay_endpoint = Some(bound.to_string());
+                replay = Some(router);
+            }
+            Err(e) => {
+                let _ = publisher.close().await;
+                return Err(format!("kv-events replay failed to bind {target}: {e}"));
+            }
+        }
     }
     Ok(BoundPublisher {
         endpoint,
@@ -216,5 +226,33 @@ mod tests {
         drop(observed);
         drop(engine);
         publisher.await.expect("publisher exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn bind_releases_pub_port_when_replay_bind_fails() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupy replay port");
+        let replay_port = occupied.local_addr().expect("replay addr").port();
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve pub port");
+        let pub_port = free.local_addr().expect("pub addr").port();
+        drop(free);
+
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            ..KvZmqConfig::default()
+        };
+        let err = bind(&cfg)
+            .await
+            .err()
+            .expect("replay port collision must fail");
+        assert!(err.contains("kv-events replay failed to bind"), "{err}");
+        tokio::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .await
+            .expect("pub port released immediately when replay bind fails");
+        drop(occupied);
     }
 }

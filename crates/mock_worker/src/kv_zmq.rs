@@ -123,7 +123,7 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
 }
 
 /// Bind the sockets and publish the engine's events until its event channel
-/// closes.
+/// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     match bind(&cfg).await {
         Ok(bound) => run_on(engine, cfg, bound).await,
@@ -168,7 +168,8 @@ async fn run(
         cfg.wire,
     );
     let mut generation = engine.fault_status().generation;
-    // Release the sender handle so dropping the caller's Engine closes `events`.
+    // Release this handle so an unregistered engine (`Engine::spawn`) closes `events` once its
+    // caller drops it; a fleet engine never closes, so `shutdown` is what ends a rank's loop.
     drop(engine);
     if cfg.wire == Wire::Sglang {
         // SGLang's scheduler clears its cache at startup and says so.
@@ -1552,6 +1553,50 @@ mod tests {
         }
         assert_eq!(restarted, Some(0), "the sequence restarted from 0");
         drop(receivers);
+    }
+
+    #[tokio::test]
+    async fn serve_binds_configured_ports_and_answers_replay_probe() {
+        let pub_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("pub port");
+        let replay_guard = std::net::TcpListener::bind("127.0.0.1:0").expect("replay port");
+        let pub_port = pub_guard.local_addr().expect("pub addr").port();
+        let replay_port = replay_guard.local_addr().expect("replay addr").port();
+        drop((pub_guard, replay_guard));
+        let engine = Engine::spawn(EngineParams::default());
+        let cfg = KvZmqConfig {
+            port: pub_port,
+            replay_port: Some(replay_port),
+            ..KvZmqConfig::default()
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "publisher ends once test drops engine"
+        )]
+        let publisher = tokio::spawn(serve(engine.clone(), cfg));
+
+        let endpoint = format!("tcp://127.0.0.1:{replay_port}");
+        let mut dealer = DealerSocket::new();
+        timeout(Duration::from_secs(2), async {
+            while dealer.connect(&endpoint).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dealer connects to serve replay port");
+        let mut request = ZmqMessage::from(Vec::new());
+        request.push_back(0u64.to_be_bytes().to_vec().into());
+        dealer.send(request).await.expect("probe request");
+        let reply = timeout(Duration::from_secs(2), dealer.recv())
+            .await
+            .expect("probe reply before timeout")
+            .expect("probe reply ok");
+        assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+
+        drop(engine);
+        timeout(Duration::from_secs(2), publisher)
+            .await
+            .expect("serve exits before timeout")
+            .expect("serve task ok");
     }
 
     #[test]

@@ -381,20 +381,26 @@ impl Drop for StopOnDrop {
 }
 
 /// Stops a spawned KV-event publisher cleanly via `stop`, or aborts it on drop.
-struct AbortOnDrop(Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>);
+struct AbortOnDrop(
+    Option<oneshot::Sender<()>>,
+    Option<tokio::task::JoinHandle<()>>,
+);
 
 impl AbortOnDrop {
-    async fn stop(mut self) {
-        if let Some((stop, handle)) = self.0.take() {
+    async fn stop(&mut self) {
+        if let Some(stop) = self.0.take() {
             let _ = stop.send(());
+        }
+        if let Some(handle) = self.1.as_mut() {
             let _ = handle.await;
+            self.1 = None;
         }
     }
 }
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some((_, handle)) = self.0.take() {
+        if let Some(handle) = self.1.take() {
             handle.abort();
         }
     }
@@ -490,31 +496,28 @@ pub async fn serve_until_with_kv(
 
     // Bind the ZMQ KV publisher before the handshake so ready_response carries
     // concrete endpoints (required when port 0 / ephemeral bind is used).
-    let kv_publisher = if let Some(bound) = kv {
-        cfg.realistic.then_some(bound).or_else(|| {
-            tracing::warn!(
-                "zmq engine {engine_index}: ignoring pre-bound KV publisher in canned mode"
-            );
+    let kv_pub = match kv {
+        Some(pair) if cfg.realistic && cfg.engine.prefix_cache => Some(pair),
+        Some((_, bound)) => {
+            tracing::warn!("zmq engine {engine_index}: ignoring pre-bound KV publisher");
+            bound.close().await;
             None
-        })
-    } else if let Some(kv_cfg) = u16::try_from(engine_index).ok().and_then(|rank| {
-        let idx = cfg
-            .grpc_count
-            .checked_mul(cfg.grpc_dp_size.max(1))?
-            .checked_add(rank)?;
-        cfg.kv_zmq_for(idx, i32::from(rank))
-    }) {
-        match kv_zmq::bind(&kv_cfg).await {
-            Ok(bound) => Some((kv_cfg, bound)),
-            Err(e) => {
-                tracing::error!("zmq engine {engine_index}: {e}");
-                return;
-            }
         }
-    } else {
-        None
+        None => match u16::try_from(engine_index).ok().and_then(|rank| {
+            let grpc = cfg.grpc_count.checked_mul(cfg.grpc_dp_size.max(1))?;
+            cfg.kv_zmq_for(grpc.checked_add(rank)?, i32::from(rank))
+        }) {
+            Some(kv_cfg) => match kv_zmq::bind(&kv_cfg).await {
+                Ok(bound) => Some((kv_cfg, bound)),
+                Err(e) => {
+                    tracing::error!("zmq engine {engine_index}: {e}");
+                    return;
+                }
+            },
+            None => None,
+        },
     };
-    if let Some((kv_cfg, bound)) = &kv_publisher {
+    if let Some((kv_cfg, bound)) = &kv_pub {
         ready.kv_events_config = Some(bound.handshake_config(kv_cfg));
     }
     let mut shutdown = pin!(shutdown);
@@ -572,20 +575,17 @@ pub async fn serve_until_with_kv(
     let engine = cfg
         .realistic
         .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
-    let publisher = engine
-        .as_ref()
-        .zip(kv_publisher)
-        .map(|(engine, (kv, bound))| {
-            let (stop, stopped) = oneshot::channel();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "stopped and awaited on rank exit; aborted on drop"
-            )]
-            let handle = tokio::spawn(kv_zmq::run_until(engine.clone(), kv, bound, async move {
-                let _ = stopped.await;
-            }));
-            AbortOnDrop(Some((stop, handle)))
-        });
+    let publisher = engine.as_ref().zip(kv_pub).map(|(e, (kv, bound))| {
+        let (stop, stopped) = oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stopped and awaited on exit; aborted on drop"
+        )]
+        let handle = tokio::spawn(kv_zmq::run_until(e.clone(), kv, bound, async move {
+            let _ = stopped.await;
+        }));
+        AbortOnDrop(Some(stop), Some(handle))
+    });
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<EngineCoreOutputs>();
     // The frontend's aborts take their own lane to the writer so that only they drop a request's
@@ -990,10 +990,10 @@ pub async fn serve_until_with_kv(
         }
     } else {
         // The input closed with forwarders still running: they finish on their
-        // own, as before (their outputs go nowhere once the writer fails).
+        // own (their outputs go nowhere once the writer fails).
         forwarders.detach_all();
     }
-    if let Some(publisher) = publisher {
+    if let Some(mut publisher) = publisher {
         publisher.stop().await;
     }
 }
@@ -2998,6 +2998,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_omits_kv_events_config_when_prefix_cache_or_realistic_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+
+        let (hs0, in0, out0) = (ep("hs0.sock"), ep("in0.sock"), ep("out0.sock"));
+        let mut cfg0 = test_config();
+        cfg0.engine.prefix_cache = false;
+        cfg0.kv_events_zmq_base_port = Some(0);
+        cfg0.kv_events_zmq_replay_base_port = Some(0);
+        let (stop0, mut stopped0) = watch::channel(false);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test rank exits when stop0 fires"
+        )]
+        let rank0 = tokio::spawn(serve_until(Arc::new(cfg0), hs0.clone(), 0, async move {
+            let _ = stopped0.wait_for(|v| *v).await;
+        }));
+        let client0 = EngineCoreClient::new(
+            connect_handshake(&hs0, 1, &in0, &out0, Duration::from_secs(10))
+                .await
+                .expect("prefix_cache=false handshake"),
+        );
+        assert!(client0.engines()[0]
+            .ready_response
+            .kv_events_config
+            .is_none());
+        let _ = stop0.send(true);
+        drop(client0);
+        rank0.await.expect("rank0 exits");
+
+        for (tag, realistic, prefix_cache) in [("no_cache", true, false), ("canned", false, true)] {
+            let (hs, inp, outp) = (
+                ep(&format!("hs_{tag}.sock")),
+                ep(&format!("in_{tag}.sock")),
+                ep(&format!("out_{tag}.sock")),
+            );
+            let mut cfg = test_config();
+            cfg.realistic = realistic;
+            cfg.engine.prefix_cache = prefix_cache;
+            let bound = kv_zmq::bind_ephemeral(true).await.expect("ephemeral bind");
+            let (stop, mut stopped) = watch::channel(false);
+            #[expect(clippy::disallowed_methods, reason = "test rank exits when stop fires")]
+            let rank = tokio::spawn(serve_until_with_kv(
+                Arc::new(cfg),
+                hs.clone(),
+                0,
+                Some((kv_zmq::KvZmqConfig::default(), bound)),
+                async move {
+                    let _ = stopped.wait_for(|v| *v).await;
+                },
+            ));
+            let client = EngineCoreClient::new(
+                connect_handshake(&hs, 1, &inp, &outp, Duration::from_secs(10))
+                    .await
+                    .expect("pre-bound ignored handshake"),
+            );
+            assert!(
+                client.engines()[0]
+                    .ready_response
+                    .kv_events_config
+                    .is_none(),
+                "{tag} must not advertise kv_events_config"
+            );
+            let _ = stop.send(true);
+            drop(client);
+            rank.await.expect("rank exits");
+        }
+    }
+
+    #[tokio::test]
     async fn abort_on_drop_stops_cleanly_or_aborts_on_drop() {
         let (done_tx, done_rx) = oneshot::channel::<&'static str>();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -3010,8 +3080,16 @@ mod tests {
                 let _ = done_tx.send("clean");
             }
         });
-        AbortOnDrop(Some((stop, handle))).stop().await;
-        assert_eq!(done_rx.await.expect("clean stop completes task"), "clean");
+        let mut guard = AbortOnDrop(Some(stop), Some(handle));
+        guard.stop().await;
+        guard.stop().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), done_rx)
+                .await
+                .expect("clean stop completes task promptly")
+                .expect("clean stop sends clean"),
+            "clean"
+        );
 
         let (tx, mut rx) = oneshot::channel::<()>();
         let (stop, _stopped) = oneshot::channel::<()>();
@@ -3020,10 +3098,42 @@ mod tests {
             let _hold = tx;
             pending::<()>().await;
         });
-        drop(AbortOnDrop(Some((stop, handle))));
+        drop(AbortOnDrop(Some(stop), Some(handle)));
         tokio::time::timeout(Duration::from_secs(2), &mut rx)
             .await
             .expect("drop aborts task promptly")
             .expect_err("aborted task drops tx without sending");
+
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (hold_tx, mut hold_rx) = oneshot::channel::<()>();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "aborted by AbortOnDrop when guard drops after cancelled stop"
+        )]
+        let handle = tokio::spawn(async move {
+            let _hold = hold_tx;
+            let _ = started_tx.send(());
+            let _ = stopped.await;
+            pending::<()>().await;
+        });
+        started_rx.await.expect("blocked task started");
+        let mut guard = AbortOnDrop(Some(stop), Some(handle));
+        {
+            let mut stop_fut = pin!(guard.stop());
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(stop_fut.as_mut().poll(&mut cx).is_pending());
+        }
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            hold_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), &mut hold_rx)
+            .await
+            .expect("drop after cancelled stop aborts task promptly")
+            .expect_err("aborted task drops hold_tx without sending");
     }
 }
