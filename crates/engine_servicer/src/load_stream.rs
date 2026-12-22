@@ -10,13 +10,14 @@ use std::{
 use engine_zmq_client::LoadSignal;
 use futures::stream;
 use smg_grpc_client::common_proto as common;
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 use tonic::Status;
 
 use crate::{
     kv_events::{
-        add_queue_age, unix_seconds, LoadFromState, LoadSample, LoadSource, RankClock, RankLoads,
-        DEFAULT_HEARTBEAT_BACKOFF, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
+        add_queue_age, engine_dead, engine_not_alive, is_engine_dead, unix_seconds, LoadFromState,
+        LoadSample, LoadSource, RankClock, RankLoads, DEFAULT_HEARTBEAT_BACKOFF,
+        DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
     },
     BoxStream,
 };
@@ -50,6 +51,10 @@ pub(crate) trait RankedLoads: Send + Sync {
     fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
         self.rank_record(rank).map(LoadSample::measured_now)
     }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
 }
 
 impl<S: RankLoads> RankedLoads for LoadFromState<S> {
@@ -66,6 +71,17 @@ impl<S: RankLoads> RankedLoads for LoadFromState<S> {
     fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
         LoadSource::load_sample(self, Some(rank))
     }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        LoadSource::engine_closed(self)
+    }
+}
+
+async fn signal_changed(signal: Option<&LoadSignal>, seen: u64) {
+    match signal {
+        Some(signal) => signal.changed(seen).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn moves_by(record: &common::EngineLoad, now: Instant, load_tick: Duration) -> Option<Instant> {
@@ -81,6 +97,7 @@ struct LoadRecordStream {
     source: Arc<dyn RankedLoads>,
     /// Bumped at every write that may move a record; `None`: read every `load_tick`.
     signal: Option<LoadSignal>,
+    engine_closed: Option<watch::Receiver<bool>>,
     cadence: Cadence,
     rank_ids: Vec<i32>,
     ranks: BTreeMap<i32, RankClock>,
@@ -93,6 +110,7 @@ struct LoadRecordStream {
 impl LoadRecordStream {
     fn new(source: Arc<dyn RankedLoads>, signal: Option<LoadSignal>, cadence: Cadence) -> Self {
         Self {
+            engine_closed: source.engine_closed(),
             source,
             signal,
             cadence,
@@ -161,24 +179,29 @@ impl LoadRecordStream {
         true
     }
 
-    async fn next(&mut self) -> Option<common::KvEventBatch> {
+    async fn next(&mut self) -> Option<Result<common::KvEventBatch, Status>> {
         loop {
+            if is_engine_dead(self.engine_closed.as_ref()) {
+                return Some(Err(engine_not_alive()));
+            }
             if let Some((mut batch, measured_at)) = self.pending.pop_front() {
                 add_queue_age(&mut batch, measured_at);
-                return Some(batch);
+                return Some(Ok(batch));
             }
             if let Some((read_at, seen)) = self.last_read {
                 let earliest = read_at + self.cadence.min_gap;
                 if Instant::now() < earliest {
-                    tokio::time::sleep_until(earliest).await;
-                }
-                match &self.signal {
-                    Some(signal) => tokio::select! {
+                    tokio::select! {
                         biased;
-                        () = signal.changed(seen) => {}
-                        () = tokio::time::sleep_until(self.read_by) => {}
-                    },
-                    None => tokio::time::sleep_until(self.read_by).await,
+                        () = engine_dead(&mut self.engine_closed) => return Some(Err(engine_not_alive())),
+                        () = tokio::time::sleep_until(earliest) => {}
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    () = engine_dead(&mut self.engine_closed) => return Some(Err(engine_not_alive())),
+                    () = signal_changed(self.signal.as_ref(), seen) => {}
+                    () = tokio::time::sleep_until(self.read_by) => {}
                 }
             }
             // Taken before the read: a write from here on is read on the next pass.
@@ -198,11 +221,11 @@ pub(crate) fn load_records(
     cadence: Cadence,
 ) -> BoxStream<common::KvEventBatch> {
     let records = LoadRecordStream::new(source, signal, cadence);
-    Box::pin(stream::unfold(records, |mut records| async move {
-        records
-            .next()
-            .await
-            .map(|batch| (Ok::<_, Status>(batch), records))
+    Box::pin(stream::unfold(Some(records), |records| async move {
+        let mut records = records?;
+        let item = records.next().await?;
+        let next = item.is_ok().then_some(records);
+        Some((item, next))
     }))
 }
 
