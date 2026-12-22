@@ -3009,23 +3009,42 @@ async fn workflow_context_attempt_in_on_failure_reports_last_failed_attempt() {
 async fn workflow_context_attempt_stays_isolated_across_parallel_steps() {
     let seen_fast = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_slow = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let fast_log = Arc::clone(&seen_fast);
-    let slow_log = Arc::clone(&seen_slow);
+    let slow_on_attempt_2 = Arc::new(Notify::new());
+    let fast_reread = Arc::new(Notify::new());
 
+    let fast_log = Arc::clone(&seen_fast);
+    let fast_wait = Arc::clone(&slow_on_attempt_2);
+    let fast_done = Arc::clone(&fast_reread);
     let fast_step = wfaas::FunctionStep::new(move |ctx: &mut WorkflowContext<TestWorkflowData>| {
         let log = Arc::clone(&fast_log);
-        let attempt = ctx.attempt();
+        let wait = Arc::clone(&fast_wait);
+        let done = Arc::clone(&fast_done);
         Box::pin(async move {
+            let before = ctx.attempt();
+            wait.notified().await;
             tokio::task::yield_now().await;
-            log.lock().unwrap().push(attempt);
+            let after = ctx.attempt();
+            log.lock().unwrap().extend([before, after]);
+            done.notify_one();
             Ok(StepResult::Success)
         })
     });
+
+    let slow_log = Arc::clone(&seen_slow);
+    let slow_ready = Arc::clone(&slow_on_attempt_2);
+    let slow_release = Arc::clone(&fast_reread);
     let slow_step = wfaas::FunctionStep::new(move |ctx: &mut WorkflowContext<TestWorkflowData>| {
         let log = Arc::clone(&slow_log);
-        let attempt = ctx.attempt();
+        let ready = Arc::clone(&slow_ready);
+        let release = Arc::clone(&slow_release);
         Box::pin(async move {
+            let attempt = ctx.attempt();
             log.lock().unwrap().push(attempt);
+            if attempt == 2 {
+                ready.notify_one();
+                release.notified().await;
+                log.lock().unwrap().push(ctx.attempt());
+            }
             if attempt < 3 {
                 Err(WorkflowError::StepFailed {
                     step_id: StepId::new("slow"),
@@ -3054,6 +3073,6 @@ async fn workflow_context_attempt_stays_isolated_across_parallel_steps() {
         .unwrap();
 
     assert_eq!(state.status, WorkflowStatus::Completed);
-    assert_eq!(*seen_fast.lock().unwrap(), vec![1]);
-    assert_eq!(*seen_slow.lock().unwrap(), vec![1, 2, 3]);
+    assert_eq!(*seen_fast.lock().unwrap(), vec![1, 1]);
+    assert_eq!(*seen_slow.lock().unwrap(), vec![1, 2, 2, 3]);
 }

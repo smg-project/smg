@@ -1534,7 +1534,7 @@ async fn run_retry_rotation_scenario(
             Some(()) = terminal_rx.recv() => break,
             Some(_next_attempt) = retrying_rx.recv() => {
                 tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(6)).await;
+                tokio::time::advance(backoff).await;
                 tokio::time::resume();
             }
             Some(idx) = asked_rx.recv() => {
@@ -1549,6 +1549,9 @@ async fn run_retry_rotation_scenario(
                 panic!("workflow stalled after asking workers {asked_order:?}");
             }
         }
+    }
+    while let Ok(idx) = asked_rx.try_recv() {
+        asked_order.push(idx);
     }
 
     let state = engine.get_status(instance_id).await.unwrap();
