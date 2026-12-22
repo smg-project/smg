@@ -4182,7 +4182,14 @@ async fn test_flush_cache_all_strips_http_query_rank_suffix_from_errors() {
         "dpauthsecret",
     ];
     for (worker, err) in &result.failed {
-        assert!(err.contains("/flush_cache: HTTP "), "{worker}: {err}");
+        let host = worker
+            .strip_suffix("@0")
+            .or_else(|| worker.strip_suffix("@1"))
+            .unwrap_or(worker.as_str());
+        assert!(
+            err.contains(&format!("{host}/flush_cache: HTTP ")),
+            "{worker}: {err}"
+        );
         for bad in forbidden {
             assert!(
                 !worker.contains(bad) && !err.contains(bad),
