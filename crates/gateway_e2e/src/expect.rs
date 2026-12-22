@@ -3,7 +3,10 @@ mod received;
 
 use std::collections::BTreeMap;
 
-use self::{answers::answers, received::received};
+use self::{
+    answers::answers,
+    received::{calls, received},
+};
 use crate::{
     cell::{Cell, Expectation},
     metrics::{self, Metric},
@@ -32,12 +35,13 @@ pub fn check(cell: &Cell, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<Str
                             "`{}`: no answer carries status {only}, which the entry reads alone",
                             want.of
                         )),
-                        _ => answers(want, &got, &cell.workers, seen, &mut findings),
+                        _ => answers(want, &got, cell, seen, &mut findings),
                     }
                 }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),
             },
             Expectation::Received(counts) => received(&counts.counts, seen, &mut findings),
+            Expectation::Calls(want) => calls(want, seen, &mut findings),
             Expectation::Metric(want) => check_metric(want, seen, fill, &mut findings),
             Expectation::Peak(_) => findings.push("`peak` is not supported yet".to_string()),
         }
