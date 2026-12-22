@@ -1388,6 +1388,66 @@ mod tests {
     }
 
     #[test]
+    fn chunk32_boundaries_and_tail_match_frame_by_frame_reference() {
+        let processor = Qwen3AudioProcessor::new();
+        let params = processor.params().clone();
+        let make_signal = |len: usize| -> Vec<f32> {
+            let mut state = 0x9e37_79b9_u32 ^ (len as u32);
+            (0..len)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let n = (state as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                    (i as f32 * 0.017).sin() * 0.35 + (i as f32 * 0.113).cos() * 0.2 + n * 0.15
+                })
+                .collect()
+        };
+        // Sweep 1 frame, FFT batch (7/8/9), 16, chunk-32 (31/32/33), and multi-chunk tails.
+        for frames in [1_usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65] {
+            let samples = make_signal(frames * params.hop_length + 37);
+            let actual = log_mel_of(&processor, &samples);
+            let expected = frame_by_frame_reference(&samples, samples.len(), frames, &params);
+            for mel in 0..params.n_mels {
+                for f in 0..frames {
+                    let idx = mel * frames + f;
+                    assert_eq!(
+                        actual[idx].to_bits(),
+                        expected[idx].to_bits(),
+                        "frames={frames} mel={mel} frame={f}: got {:?} vs ref {:?}",
+                        actual[idx],
+                        expected[idx]
+                    );
+                }
+            }
+        }
+        // Dirty-pool reuse at >= 256 KiB class (512 frames * 128 mels * 4 B = 256 KiB).
+        std::thread::spawn(move || {
+            let proc = Qwen3AudioProcessor::new();
+            let samples = make_signal(512 * 160);
+            let expected = frame_by_frame_reference(&samples, samples.len(), 512, proc.params());
+            let clip = DecodedAudio {
+                samples,
+                sample_rate: 16_000,
+            };
+            let mut kept = scratch::take_f32(128 * 512);
+            kept.fill(f32::NAN);
+            let ptr = kept.as_ptr();
+            scratch::give_f32(kept);
+            let out = proc.preprocess_decoded_clips(&[&clip]).unwrap();
+            let EncoderInput::F32(arr) = &out.encoder_input else {
+                panic!("expected f32 features");
+            };
+            assert_eq!(arr.as_ptr(), ptr, "expected 256 KiB dirty scratch reuse");
+            assert_same_bits("dirty_pool_512f", arr.as_slice().unwrap(), &expected);
+        })
+        .join()
+        .unwrap();
+        // Zero-frame clip (< hop_length samples) stays refused.
+        assert!(processor.preprocess_decoded(decoded(159)).is_err());
+    }
+
+    #[test]
     fn a_batch_of_unequal_clips_equals_each_clip_alone() {
         let processor = Qwen3AudioProcessor::new();
         let params = processor.params().clone();
@@ -1451,6 +1511,34 @@ mod tests {
             !a_power_term_overflows(&ordinary, &params),
             "an ordinary clip should take the band product"
         );
+    }
+
+    #[test]
+    fn overflow_in_chunk_and_tail_sub_batch_takes_full_product() {
+        let processor = Qwen3AudioProcessor::new();
+        let params = processor.params().clone();
+        let burst: Vec<f32> = (0..160)
+            .map(|i| if i % 2 == 0 { 1e30 } else { -1e30 })
+            .collect();
+        // First batch, frame 31, 1-frame tail (32/33), 8-frame tail (39/40), and sub-chunk (4/5).
+        for (frames, spike_frame) in [(33_usize, 0_usize), (33, 31), (33, 32), (40, 39), (5, 4)] {
+            let mut samples: Vec<f32> = (0..frames * params.hop_length)
+                .map(|i| (i as f32 * 0.031).sin() * 0.25)
+                .collect();
+            let start = spike_frame * params.hop_length;
+            samples[start..start + params.hop_length].copy_from_slice(&burst);
+            assert!(
+                a_power_term_overflows(&samples, &params),
+                "frames={frames} spike={spike_frame}: expected power overflow"
+            );
+            let actual = log_mel_of(&processor, &samples);
+            let expected = frame_by_frame_reference(&samples, samples.len(), frames, &params);
+            assert_same_bits(
+                &format!("overflow_f{frames}_s{spike_frame}"),
+                &actual,
+                &expected,
+            );
+        }
     }
 
     #[test]
@@ -1703,6 +1791,37 @@ mod tests {
             err.to_string(),
             "Shape error: decoded audio contains a non-finite sample"
         );
+    }
+
+    #[test]
+    fn non_finite_sample_at_chunk32_positions_raises_same_error() {
+        let processor = Qwen3AudioProcessor::new();
+        // First frame, frame 31, tail chunk (32/33), sub-chunk clip (5 frames), and 1-sample clip.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (len, pos) in [
+                (33 * 160_usize, 0_usize),
+                (33 * 160, 31 * 160 + 80),
+                (33 * 160, 32 * 160 + 159),
+                (5 * 160, 4 * 160 + 159),
+                (160, 0),
+                (1, 0),
+            ] {
+                let mut samples = vec![0.125_f32; len];
+                samples[pos] = bad;
+                let clip = DecodedAudio {
+                    samples,
+                    sample_rate: 16_000,
+                };
+                let err = processor
+                    .preprocess_decoded_clips(&[&clip])
+                    .expect_err(&format!("bad={bad} len={len} pos={pos}"));
+                assert_eq!(
+                    err.to_string(),
+                    "Shape error: decoded audio contains a non-finite sample",
+                    "bad={bad} len={len} pos={pos}"
+                );
+            }
+        }
     }
 
     #[test]
