@@ -12,7 +12,7 @@ admissions:
     load_limits:
       single:
         - limit: 1
-          metrics: [{ name: load.queued }, { name: sent.in_flight }]
+          metrics: [{ name: load.queued }, { name: candidate.in_flight }]
     scheduler:
       mode: enforce
       retry_after_s: { min: 1, max: 5 }

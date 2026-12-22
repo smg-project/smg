@@ -190,7 +190,7 @@ async fn equal_age_buffered_burst_reports_update_admission_counts_across_publica
         held.read(None, Some(&snap1), &clock, &[], &mut payloads),
         Some(true)
     );
-    assert_eq!(held.report.expect("first report").0.running, 1);
+    assert_eq!(held.report.expect("first report").0.row.running, 1);
 
     let second = EngineLoad {
         running_requests: 5,
@@ -211,5 +211,5 @@ async fn equal_age_buffered_burst_reports_update_admission_counts_across_publica
         Some(true),
         "second equal-age report in a buffered burst must not be deduplicated"
     );
-    assert_eq!(held.report.expect("second report").0.running, 5);
+    assert_eq!(held.report.expect("second report").0.row.running, 5);
 }
