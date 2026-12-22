@@ -1548,4 +1548,72 @@ fn reading_multiturn_escaped_and_tool_round_chat_requests() {
     assert_entry_check_pin("chat-multiturn-escaped", esc_calls, esc_bytes, 15);
     assert_entry_check_pin("chat-tool-rounds-10", tool_calls, tool_bytes, 78);
     assert_entry_check_pin("chat-stress-tools", stress_calls, stress_bytes, 156);
+
+    // 10 rounds of reasoning_content (~400 B w/ \n) + tool_calls + plain tool turn.
+    let mut reasoning_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "Follow all instructions carefully and cite sources.\\n".repeat(30)
+        ),
+        r#"{"role":"user","content":"Inspect all ten services and summarize status."}"#.to_string(),
+    ];
+    let reason_body = "Step by step analysis of the service metrics and logs.\\n".repeat(7);
+    for i in 0..10 {
+        reasoning_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"reasoning_content":"{reason_body}","tool_calls":[{{"id":"call_{i}","type":"function","function":{{"name":"lookup_{i}","arguments":"{{\"key\":\"svc-{i}\",\"fields\":[\"a\",\"b\",\"c\"],\"limit\":10}}"}}}}]}}"#
+        ));
+        reasoning_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_{i}","content":"{{\"key\":\"svc-{i}\",\"status\":\"ok\",\"notes\":\"shard healthy for svc-{i}\",\"metrics\":[1,2,3]}}"}}"#
+        ));
+    }
+    let reasoning_rounds_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            reasoning_msgs.join(",")
+        )
+        .into_boxed_str(),
+    );
+    let (r_reason, reason_calls, reason_bytes) = read_through_entry_check::<ChatCompletionRequest>(
+        "chat-reasoning-tool-rounds-10",
+        reasoning_rounds_10,
+    )
+    .expect("10-round reasoning+tool conversation accepted");
+    assert_eq!(r_reason.messages.len(), 22);
+    assert_entry_check_pin(
+        "chat-reasoning-tool-rounds-10",
+        reason_calls,
+        reason_bytes,
+        88,
+    );
+
+    // 11-turn history with vs without a trailing `name`: only the `name` field allocates.
+    let plain_11: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            [r#"{"role":"user","content":"plain conversation turn text"}"#; 11].join(",")
+        )
+        .into_boxed_str(),
+    );
+    let mut late_name_turns =
+        vec![r#"{"role":"user","content":"plain conversation turn text"}"#; 10];
+    late_name_turns
+        .push(r#"{"role":"user","content":"plain conversation turn text","name":"alice"}"#);
+    let late_name_11: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            late_name_turns.join(",")
+        )
+        .into_boxed_str(),
+    );
+    let (_, p11_calls, p11_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-plain-11", plain_11)
+            .expect("11-turn plain accepted");
+    let (_, ln11_calls, ln11_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-plain-10-late-name", late_name_11)
+            .expect("10-plain + late name accepted");
+    assert_eq!(
+        ln11_calls,
+        p11_calls + 1,
+        "only the trailing name field should add an allocation (plain={p11_calls}/{p11_bytes}B vs late_name={ln11_calls}/{ln11_bytes}B)"
+    );
 }

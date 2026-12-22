@@ -2215,15 +2215,17 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
 
 #[cfg(feature = "axum")]
 mod fast_json {
-    use std::{marker::PhantomData as PD, mem::take, task::Poll};
+    use std::{cell::Cell, marker::PhantomData as PD, mem::take, task::Poll};
 
     use super::{ChatCompletionRequest as Req, ChatRequestField as F, *};
     use crate::{common::deserialize_optional_arc_slice as de_tools, kind_read::*, validated::*};
 
+    thread_local! { static TAIL: Cell<Vec<ChatMessage>> = const { Cell::new(Vec::new()) }; }
+
     macro_rules! de_wrap {
-        ($($n:ident($t:ty, $f:path);)*) => { $(struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { $f(d).map(Self) } })* };
+        ($($n:ident($t:ty, $f:expr);)*) => { $(struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { ($f)(d).map(Self) } })* };
     }
-    de_wrap! { ArcTools(Option<Arc<[Tool]>>, de_tools); ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); OneMsg(ChatMessage, one); }
+    de_wrap! { ArcTools(Option<Arc<[Tool]>>, de_tools); ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
 
     fn mark(seen: &mut u64, field: ChatRequestField) -> Option<()> {
         (*seen & field.bit() == 0).then(|| *seen |= field.bit())
@@ -2261,43 +2263,45 @@ mod fast_json {
         (lo <= 0x3FF).then_some((char::from_u32(cp)?, 12))
     }
 
-    macro_rules! pm {
-        ($v:ident, $c:expr) => {
-            ChatMessage::$v {
-                content: $c,
-                name: None,
-                ext: Default::default(),
-            }
-        };
+    macro_rules! msg_ctors {
+        ($($idx:literal => $v:ident;)*) => { #[inline(always)] fn push_msg(msgs: &mut Vec<ChatMessage>, role: u8, c: Option<MessageContent>, name: Option<&str>, text: Option<String>, tc: Option<(&str, &str, String)>) -> Option<()> { let (name, (refusal, audio, function_call, ext)) = (name.map(Into::into), Default::default()); Some(msgs.push(match role { $($idx => ChatMessage::$v { content: c?, name, ext: Default::default() },)* 4 => ChatMessage::Tool { content: c?, tool_call_id: name? }, _ => ChatMessage::Assistant { content: c, refusal, name, audio, tool_calls: tc.map(|(i, n, a)| vec![ToolCall { id: i.into(), tool_type: "function".into(), function: FunctionCallResponse { name: n.into(), arguments: Some(a) } }]), function_call, reasoning: AssistantReasoning { text }, ext } })) } };
     }
+    msg_ctors! { 0 => User; 1 => System; 3 => Developer; }
 
-    fn asst(content: Option<MessageContent>, tool_calls: Option<Vec<ToolCall>>) -> ChatMessage {
-        let (refusal, name, audio, function_call, reasoning, ext) = Default::default();
-        ChatMessage::Assistant {
-            content,
-            refusal,
-            name,
-            audio,
-            tool_calls,
-            function_call,
-            reasoning,
-            ext,
+    #[inline(never)]
+    fn unesc(mut rest: &str) -> Option<String> {
+        let mut out = String::with_capacity(rest.len());
+        let ok = |&&x: &&u8| x != b'\\' && x >= 0x20;
+        while !rest.is_empty() {
+            let rb = rest.as_bytes();
+            let k = swar_skip::<true>(rb);
+            let k = k + rb.get(k..)?.iter().take_while(ok).count();
+            out.push_str(rest.get(..k)?);
+            let Some(&c) = rb.get(k) else { break };
+            let &e = (c == b'\\').then(|| rb.get(k + 1))??;
+            let (ch, adv) = if e == b'u' {
+                u_esc(rest.get(k + 2..)?)?
+            } else {
+                let i = b"n\"\\tr/bf".iter().position(|&x| x == e)?;
+                (*b"\n\"\\\t\r/\x08\x0c".get(i)? as char, 2)
+            };
+            out.push(ch);
+            rest = rest.get(k + adv..)?;
         }
+        Some(out)
     }
 
     fn swar_skip<const CTRL: bool>(bytes: &[u8]) -> usize {
-        let mut off = 0;
-        for c in bytes.as_chunks::<16>().0 {
-            let mut mask = 0u16;
+        for (idx, c) in bytes.as_chunks::<16>().0.iter().enumerate() {
+            let mut m = 0u16;
             for (i, &b) in c.iter().enumerate() {
-                mask |= u16::from((CTRL && b < 0x20) || b == b'"' || b == b'\\') << i;
+                m |= u16::from((CTRL && b < 0x20) || b == b'"' || b == b'\\') << i;
             }
-            if mask != 0 {
-                return off + mask.trailing_zeros() as usize;
+            if m != 0 {
+                return idx * 16 + m.trailing_zeros() as usize;
             }
-            off += 16;
         }
-        off
+        bytes.len() & !15
     }
 
     struct Cursor<'a, B>(&'a str, usize, bool, PD<B>);
@@ -2352,68 +2356,70 @@ mod fast_json {
             Some((self.0 = rest.get(off + k + 1..)?, rest.get(..off + k)?).1)
         }
 
-        #[inline(never)]
-        fn read_esc_then(&mut self, body: &'a str, suffix: &str) -> Option<String> {
-            let inner = body.strip_prefix('"')?;
-            let (b, mut end) = (inner.as_bytes(), 0);
-            let q = loop {
+        #[inline(always)]
+        fn scan_str(&mut self, body: &'a str) -> Option<(&'a str, bool)> {
+            let (inner, mut end) = (body.strip_prefix('"')?, 0);
+            if let Some(s) = self.read_str_body(inner) {
+                return Some((s, false));
+            }
+            loop {
                 let q = end + inner.get(end..)?.find('"')?;
-                let p = b.get(..q)?;
+                let p = inner.as_bytes().get(..q)?;
                 if p.iter().rev().take_while(|&&x| x == b'\\').count() & 1 == 0 {
-                    break q;
+                    return Some((self.0 = inner.get(q + 1..)?, (inner.get(..q)?, true)).1);
                 }
                 end = q + 1;
-            };
-            let after = inner.get(q + 1..)?.strip_prefix(suffix)?;
-            let (mut rest, mut out) = (inner.get(..q)?, String::with_capacity(q));
-            let ok = |&&x: &&u8| x != b'\\' && x >= 0x20;
-            while !rest.is_empty() {
-                let rb = rest.as_bytes();
-                let mut k = swar_skip::<true>(rb);
-                k += rb.get(k..)?.iter().take_while(ok).count();
-                out.push_str(rest.get(..k)?);
-                let Some(&c) = rb.get(k) else { break };
-                let &e = (c == b'\\').then(|| rb.get(k + 1))??;
-                let (ch, adv) = if e == b'u' {
-                    u_esc(rest.get(k + 2..)?)?
-                } else {
-                    let i = b"n\"\\tr/bf".iter().position(|&x| x == e)?;
-                    (*b"\n\"\\\t\r/\x08\x0c".get(i)? as char, 2)
-                };
-                out.push(ch);
-                rest = rest.get(k + adv..)?;
-            }
-            Some((self.0 = after, out).1)
-        }
-
-        #[inline(always)]
-        fn read_str_then(&mut self, body: &'a str, suffix: &str) -> Option<String> {
-            match self.read_str_body(body.strip_prefix('"')?) {
-                Some(s) => Some((self.0 = self.0.strip_prefix(suffix)?, s.to_owned()).1),
-                None => self.read_esc_then(body, suffix),
             }
         }
 
         #[inline(never)]
-        fn read_tc(&mut self, mut r: &'a str) -> Option<Vec<ToolCall>> {
-            let mut calls = Vec::with_capacity(1);
-            let fp = r#","type":"function","function":{"name":""#;
-            loop {
-                let id = self.read_str_body(r.strip_prefix(r#"{"id":""#)?)?.into();
-                let name = self.read_str_body(self.0.strip_prefix(fp)?)?.into();
-                let a = self.read_str_then(self.0.strip_prefix(r#","arguments":"#)?, "}}")?;
-                let (tool_type, arguments) = ("function".into(), Some(a));
-                let function = FunctionCallResponse { name, arguments };
-                calls.push(ToolCall {
-                    id,
-                    tool_type,
-                    function,
-                });
-                if let Some(x) = self.0.strip_prefix("]}") {
-                    return Some((self.0 = x, calls).1);
-                }
-                r = self.0.strip_prefix(',')?;
+        fn try_rich(&mut self, role: u8, r: &'a str, msgs: &mut Vec<ChatMessage>) -> Option<()> {
+            let dec = |(s, e): (&'a str, bool)| if e { unesc(s) } else { Some(String::from(s)) };
+            if role == 4 {
+                let (id, c) = if let Some(x) = r.strip_prefix(r#"tool","tool_call_id":""#) {
+                    let id = self.read_str_body(x)?;
+                    (id, self.scan_str(self.0.strip_prefix(r#","content":"#)?)?)
+                } else {
+                    let c = self.scan_str(r.strip_prefix(r#"tool","content":"#)?)?;
+                    let x = self.0.strip_prefix(r#","tool_call_id":""#)?;
+                    (self.read_str_body(x)?, c)
+                };
+                self.0 = self.0.strip_prefix('}')?;
+                let c = Some(MessageContent::Text(dec(c)?));
+                return push_msg(msgs, 4, c, Some(id), None, None);
             }
+            if let Some(t) = r.strip_prefix(r#"[{"type":"text","text":"#) {
+                let text = self.scan_str(t)?;
+                self.0 = self.0.strip_prefix("}]}")?;
+                let c = MessageContent::Parts(vec![ContentPart::Text { text: dec(text)? }]);
+                return push_msg(msgs, role, Some(c), None, None, None);
+            }
+            let content = match (role == 2).then(|| r.strip_prefix("null")).flatten() {
+                Some(x) => (self.0 = x, None).1,
+                None => Some(self.scan_str(r)?),
+            };
+            let (mut name, mut reason, mut tc) = (None, None, None);
+            if role == 2 {
+                if let Some(x) = self.0.strip_prefix(r#","reasoning_content":"#) {
+                    reason = Some(self.scan_str(x)?);
+                }
+                if let Some(x) = self.0.strip_prefix(r#","tool_calls":[{"id":""#) {
+                    let id = self.read_str_body(x)?;
+                    let fp = r#","type":"function","function":{"name":""#;
+                    let n = self.read_str_body(self.0.strip_prefix(fp)?)?;
+                    let a = self.scan_str(self.0.strip_prefix(r#","arguments":"#)?)?;
+                    self.0 = self.0.strip_prefix("}}]")?;
+                    tc = Some((id, n, a));
+                }
+            } else if let Some(x) = self.0.strip_prefix(r#","name":""#) {
+                name = Some(self.read_str_body(x)?);
+            }
+            self.0 = self.0.strip_prefix('}')?;
+            let opt = |o: Option<(&'a str, bool)>| o.map(dec).map_or(Some(None), |v| v.map(Some));
+            let c = opt(content)?.map(MessageContent::Text);
+            let tc = tc.map(|(i, n, a)| dec(a).map(|a| (i, n, a)));
+            let tc = tc.map_or(Some(None), |v| v.map(Some))?;
+            push_msg(msgs, role, c, name, opt(reason)?, tc)
         }
 
         #[inline(always)]
@@ -2424,41 +2430,28 @@ mod fast_json {
                 b's' => (1u8, a.strip_prefix("system")?),
                 b'a' => (2u8, a.strip_prefix("assistant")?),
                 b'd' => (3u8, a.strip_prefix("developer")?),
-                b't' => {
-                    let id = self.read_str_body(a.strip_prefix(r#"tool","tool_call_id":""#)?)?;
-                    let c = self.read_str_then(self.0.strip_prefix(r#","content":"#)?, "}")?;
-                    msgs.push(ChatMessage::Tool {
-                        content: MessageContent::Text(c),
-                        tool_call_id: id.into(),
-                    });
-                    return Some(());
-                }
+                b't' => return self.try_rich(4, a, msgs),
                 _ => return None,
             };
-            let tc = r#"","content":null,"tool_calls":["#;
-            if let Some(r) = (role == 2).then_some(rest).and_then(|s| s.strip_prefix(tc)) {
-                msgs.push(asst(None, Some(self.read_tc(r)?)));
-                return Some(());
-            }
             let r = rest.strip_prefix(r#"","content":"#)?;
-            let content = MessageContent::Text(self.read_str_then(r, "}")?);
-            msgs.push(match role {
-                0 => pm!(User, content),
-                1 => pm!(System, content),
-                2 => asst(Some(content), None),
-                _ => pm!(Developer, content),
-            });
-            Some(())
+            let Some(b) = r.strip_prefix('"') else {
+                return (!msgs.is_empty()).then(|| self.try_rich(role, r, msgs))?;
+            };
+            let s = self.read_str_body(b);
+            if let Some((s, a)) = s.and_then(|s| Some((s, self.0.strip_prefix('}')?))) {
+                self.0 = a;
+                let c = Some(MessageContent::Text(s.into()));
+                return push_msg(msgs, role, c, None, None, None);
+            }
+            self.try_rich(role, r, msgs)
         }
 
         #[inline(never)]
-        fn resume<const L: usize, R: Deserialize<'a>>(&mut self) -> Option<R> {
-            let s = self.0;
-            self.2 = L > 0 && s.len() >= 2048 && (self.1 - s.len()) * 4 < s.len();
-            let _g = (!self.2).then(|| (L > 0).then(enter_direct::<Req>))?;
+        fn resume<const D: usize, R: Deserialize<'a>>(&mut self) -> Option<R> {
+            let (s, _g) = (self.0, (D > 0).then(enter_direct::<Req>));
             let mut st = serde_json::Deserializer::from_str(s).into_iter::<R>();
             let (val, n) = (st.next()?.ok()?, st.byte_offset());
-            (L == 0 || n < L * 2 || !exceeds_depth(s.as_bytes().get(..n)?, L)).then_some(())?;
+            (D == 0 || n < D * 2 || !exceeds_depth(s.as_bytes().get(..n)?, D)).then_some(())?;
             Some((self.0 = s.get(n..)?, val).1)
         }
 
@@ -2480,23 +2473,17 @@ mod fast_json {
             };
             mark(seen, field)?;
             macro_rules! opt_fields {
-                (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => {
-                    match field {
-                        F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, ArcTools>()?.0),
-                        F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, ReasoningOpt>()?.0),
-                        F::ToolChoice => write_fresh_field(&mut req.tool_choice, match [("\"auto\"", ToolChoiceValue::Auto), ("\"none\"", ToolChoiceValue::None), ("\"required\"", ToolChoiceValue::Required)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, Some(ToolChoice::Value(v))).1)) { Some(v) => v, None => self.resume::<127, _>()? }),
-                        $(F::$b => req.$fb = [("true", true), ("false", false), ("null", $d)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, v).1))?,)*
-                        $(F::$u => write_fresh_field(&mut req.$fu, self.resume::<0, _>()?),)*
-                        $(F::$s => write_fresh_field(&mut req.$fs, self.resume::<127, _>()?),)*
-                        _ => return None,
-                    }
-                };
+                (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
+                    F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, ArcTools>()?.0),
+                    F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, ReasoningOpt>()?.0),
+                    F::ToolChoice => write_fresh_field(&mut req.tool_choice, match [("\"auto\"", ToolChoiceValue::Auto), ("\"none\"", ToolChoiceValue::None), ("\"required\"", ToolChoiceValue::Required)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, Some(ToolChoice::Value(v))).1)) { Some(v) => v, None => self.resume::<127, _>()? }),
+                    $(F::$b => req.$fb = [("true", true), ("false", false), ("null", $d)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, v).1))?,)*
+                    $(F::$u => write_fresh_field(&mut req.$fu, self.resume::<0, _>()?),)*
+                    $(F::$s => write_fresh_field(&mut req.$fs, self.resume::<127, _>()?),)*
+                    _ => return None,
+                } };
             }
-            opt_fields! {
-                b: [Stream => stream: false, Logprobs => logprobs: false, NoStopTrim => no_stop_trim: false, IgnoreEos => ignore_eos: false, ContinueFinalMessage => continue_final_message: false, ReturnHiddenStates => return_hidden_states: false, ReturnPromptText => return_prompt_text: false, SkipSpecialTokens => skip_special_tokens: true, SeparateReasoning => separate_reasoning: true, StreamReasoning => stream_reasoning: true],
-                u: [ParallelToolCalls => parallel_tool_calls, AddGenerationPrompt => add_generation_prompt, ReturnAudio => return_audio, MaxTokens => max_tokens, MaxCompletionTokens => max_completion_tokens, N => n, TopLogprobs => top_logprobs, MinTokens => min_tokens, Temperature => temperature, TopP => top_p, PresencePenalty => presence_penalty, FrequencyPenalty => frequency_penalty, MinP => min_p, RepetitionPenalty => repetition_penalty, Seed => seed, TopK => top_k, SamplingSeed => sampling_seed, PromptCacheKey => prompt_cache_key, SafetyIdentifier => safety_identifier, ServiceTier => service_tier, Verbosity => verbosity, LoraPath => lora_path, Rid => rid, Regex => regex, Ebnf => ebnf],
-                s: [ChatTemplateKwargs => chat_template_kwargs, SessionParams => session_params, Stop => stop, StreamOptions => stream_options, ResponseFormat => response_format, Thinking => thinking, Metadata => metadata, Modalities => modalities, LogitBias => logit_bias, StopTokenIds => stop_token_ids, Functions => functions, FunctionCall => function_call]
-            }
+            opt_fields! { b: [Stream => stream: false, Logprobs => logprobs: false, NoStopTrim => no_stop_trim: false, IgnoreEos => ignore_eos: false, ContinueFinalMessage => continue_final_message: false, ReturnHiddenStates => return_hidden_states: false, ReturnPromptText => return_prompt_text: false, SkipSpecialTokens => skip_special_tokens: true, SeparateReasoning => separate_reasoning: true, StreamReasoning => stream_reasoning: true], u: [ParallelToolCalls => parallel_tool_calls, AddGenerationPrompt => add_generation_prompt, ReturnAudio => return_audio, MaxTokens => max_tokens, MaxCompletionTokens => max_completion_tokens, N => n, TopLogprobs => top_logprobs, MinTokens => min_tokens, Temperature => temperature, TopP => top_p, PresencePenalty => presence_penalty, FrequencyPenalty => frequency_penalty, MinP => min_p, RepetitionPenalty => repetition_penalty, Seed => seed, TopK => top_k, SamplingSeed => sampling_seed, PromptCacheKey => prompt_cache_key, SafetyIdentifier => safety_identifier, ServiceTier => service_tier, Verbosity => verbosity, LoraPath => lora_path, Rid => rid, Regex => regex, Ebnf => ebnf], s: [ChatTemplateKwargs => chat_template_kwargs, SessionParams => session_params, Stop => stop, StreamOptions => stream_options, ResponseFormat => response_format, Thinking => thinking, Metadata => metadata, Modalities => modalities, LogitBias => logit_bias, StopTokenIds => stop_token_ids, Functions => functions, FunctionCall => function_call] }
             Some(())
         }
     }
@@ -2506,28 +2493,27 @@ mod fast_json {
         let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
         let (c, r) = slice.as_chunks::<224>();
         let n: usize = c.iter().map(|x| opens(x)).sum();
-        if n + r.len() >= limit && n + opens(r) >= limit {
-            let (mut i, mut d, mut q) = (0usize, 0usize, false);
-            while d < limit {
-                let Some(&b) = slice.get(i) else { return false };
-                if q {
-                    i += swar_skip::<false>(slice.get(i..).unwrap_or(&[]));
-                    let Some(&b) = slice.get(i) else { return false };
-                    (i, q) = (i + 1 + usize::from(b == b'\\'), b != b'"');
-                } else {
-                    let k = b | 0x20;
-                    let d2 = d.saturating_sub(usize::from(k == b'}')) + usize::from(k == b'{');
-                    (q, d, i) = (b == b'"', d2, i + 1);
-                }
-            }
-            return true;
+        if n + r.len() < limit || n + opens(r) < limit {
+            return false;
         }
-        false
+        let (mut i, mut d, mut q) = (0, 0, false);
+        while let (true, Some(&b)) = (d < limit, slice.get(i)) {
+            if q {
+                i += swar_skip::<false>(slice.get(i..).unwrap_or(&[]));
+                let Some(&b) = slice.get(i) else { return false };
+                (i, q) = (i + 1 + usize::from(b == b'\\'), b != b'"');
+            } else {
+                let k = b | 0x20;
+                let d2 = d.saturating_sub(usize::from(k == b'}')) + usize::from(k == b'{');
+                (q, d, i) = (b == b'"', d2, i + 1);
+            }
+        }
+        d >= limit
     }
 
     pub(super) fn has_object_bounds(t: &str) -> bool {
-        let ok = |s: &[u8]| s.first() == Some(&b'{') && s.last() == Some(&b'}');
-        ok(t.as_bytes()) || ok(t.as_bytes().trim_ascii())
+        let b = t.as_bytes().trim_ascii();
+        b.first() == Some(&b'{') && b.last() == Some(&b'}')
     }
 
     #[inline(never)]
@@ -2540,36 +2526,39 @@ mod fast_json {
             } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
                 (cur.0 = a, Cow::Borrowed("messages")).1
             } else {
-                let k = cur
-                    .read_str_body(cur.0.strip_prefix('"')?)
-                    .map(Cow::Borrowed)
-                    .or_else(|| cur.resume::<0, String>().map(Cow::Owned))?;
-                cur.sep(b':')?;
-                k
+                let b = cur.0.strip_prefix('"')?;
+                let k = cur.read_str_body(b).map(Cow::Borrowed);
+                let k = k.or_else(|| cur.resume::<0, String>().map(Cow::Owned))?;
+                (cur.sep(b':')?, k).1
             };
             cur.skip_ws();
             match &*key {
-                "model" => {
-                    mark(&mut seen, F::Model)?;
-                    match cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b)) {
-                        Some(s) => model_slice = Some(s),
-                        None => write_fresh_field(parts(slot).1, cur.read_esc_then(cur.0, "")?),
-                    }
-                }
+                "model" => match (mark(&mut seen, F::Model)?, cur.scan_str(cur.0)?) {
+                    ((), (s, false)) => model_slice = Some(s),
+                    ((), (s, true)) => write_fresh_field(parts(slot).1, unesc(s)?),
+                },
                 "messages" => {
                     mark(&mut seen, F::Messages)?;
-                    let (msgs, start) = (parts(slot).0, cur.0);
+                    let (msgs, start, mut used_one) = (parts(slot).0, cur.0, false);
                     cur.sep(b'[')?;
                     let mut more = cur.0.strip_prefix(']').inspect(|&r| cur.0 = r).is_none();
                     while more {
                         let elem = cur.0;
                         if cur.try_plain_message(msgs).is_none() {
-                            if msgs.is_empty() {
+                            let big = elem.len() >= 512 && start.len() / 3 < elem.len();
+                            if msgs.is_empty() || used_one || big {
                                 cur.0 = start;
-                                write_fresh_field(msgs, cur.resume::<127, ChatMessages>()?.0);
+                                let r = if msgs.is_empty() {
+                                    cur.resume::<127, ChatMessages>()?.0
+                                } else {
+                                    TAIL.with(|c| c.set(take(msgs)));
+                                    let t = cur.resume::<127, TailMsgs>();
+                                    (t, TAIL.with(|c| drop(c.take()))).0?.0
+                                };
+                                write_fresh_field(msgs, r);
                                 break;
                             }
-                            cur.0 = elem;
+                            (used_one, cur.0) = (true, elem);
                             msgs.push(cur.resume_one()?);
                         }
                         more = cur.next_or_end(b']')?;
@@ -6129,6 +6118,22 @@ mod content_tests {
                     calls.len(),
                     "tool_calls not fitted on {msg}"
                 );
+                #[cfg(feature = "axum")]
+                if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) =
+                    super::typed_poll_chat(wrap(msg).into_bytes())
+                {
+                    if let ChatMessage::Assistant {
+                        tool_calls: Some(fast_calls),
+                        ..
+                    } = &req.messages[0]
+                    {
+                        assert_eq!(
+                            fast_calls.capacity(),
+                            fast_calls.len(),
+                            "ValidatedJson tool_calls not fitted on {msg}"
+                        );
+                    }
+                }
             }
         }
 
