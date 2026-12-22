@@ -1144,3 +1144,134 @@ fn pair_unplaced_all_overloaded_prefill_uses_summaries_without_scanning() {
         "pair_unplaced must short-circuit availability, partner scan, and overload verdict via summaries"
     );
 }
+
+#[test]
+fn pair_came_free_uses_summaries_without_scanning() {
+    use std::time::Duration;
+
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, WorkerStatus},
+    };
+    use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, runtime::PublishedRouting};
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let make =
+        |url: &str, worker_type: WorkerType, breaker: CircuitBreakerConfig| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new(MODEL))
+                    .worker_type(worker_type)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .circuit_breaker_config(breaker)
+                    .build(),
+            )
+        };
+
+    let registry = WorkerRegistry::new();
+    let p_open = make(
+        "grpc://p:1",
+        WorkerType::Prefill,
+        CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    p_open.set_status(WorkerStatus::Ready);
+    p_open.record_circuit_breaker_outcome(false);
+    let p_ready = make(
+        "grpc://p:2",
+        WorkerType::Prefill,
+        CircuitBreakerConfig::default(),
+    );
+    let d_ready = make(
+        "grpc://d:1",
+        WorkerType::Decode,
+        CircuitBreakerConfig::default(),
+    );
+    registry
+        .register(Arc::clone(&p_open))
+        .expect("register open prefill");
+    registry
+        .register(Arc::clone(&p_ready))
+        .expect("register ready prefill");
+    registry
+        .register(Arc::clone(&d_ready))
+        .expect("register decode");
+
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let pairs = pairs_of(&registry, &policies);
+    assert!(
+        Arc::ptr_eq(&pairs.prefill[0], &p_open),
+        "open-breaker prefill must be first in pool order"
+    );
+    let prefill_summary = pairs
+        .side_summary(PairSide::Prefill)
+        .expect("prefill summary");
+    let before = prefill_summary
+        .try_snapshot()
+        .expect("initial prefill snapshot");
+    assert_eq!(before.count(PublishedRouting::Available), 1);
+    assert_eq!(before.count(PublishedRouting::Other), 1);
+
+    let inputs = PlacementInputs::default();
+    let unplaced = shed(ShedReason::NoEndpoints, "not-overloaded", 0);
+
+    let _ = overload::take_selection_overloaded_scan_steps();
+    assert!(pair_came_free(&pairs, None, &inputs, &unplaced));
+    assert_eq!(
+        overload::take_selection_overloaded_scan_steps(),
+        0,
+        "unfiltered pair_came_free with available summary must not scan"
+    );
+    let after = prefill_summary
+        .try_snapshot()
+        .expect("prefill snapshot after pair_came_free");
+    assert_eq!(
+        after.count(PublishedRouting::Other),
+        1,
+        "unfiltered pair_came_free must read summary without calling is_available on prefill[0]"
+    );
+
+    p_open.set_status(WorkerStatus::NotReady);
+    p_ready.set_status(WorkerStatus::NotReady);
+    let _ = overload::take_selection_overloaded_scan_steps();
+    assert!(!pair_came_free(&pairs, None, &inputs, &unplaced));
+    assert_eq!(
+        overload::take_selection_overloaded_scan_steps(),
+        0,
+        "unfiltered all-NotReady pair_came_free must read summary without scanning"
+    );
+
+    p_ready.set_status(WorkerStatus::Ready);
+    let reject_ready = |w: &dyn Worker| w.url() == "grpc://p:1";
+    let filtered = PlacementInputs {
+        candidate_filter: Some(&reject_ready),
+        ..PlacementInputs::default()
+    };
+    let _ = overload::take_selection_overloaded_scan_steps();
+    assert!(!pair_came_free(&pairs, None, &filtered, &unplaced));
+    assert!(
+        overload::take_selection_overloaded_scan_steps() > 0,
+        "filtered pair_came_free must fall back to the live scan"
+    );
+
+    let accept_ready = |w: &dyn Worker| w.url() != "grpc://p:1";
+    let filtered_open = PlacementInputs {
+        candidate_filter: Some(&accept_ready),
+        ..PlacementInputs::default()
+    };
+    let _ = overload::take_selection_overloaded_scan_steps();
+    assert!(pair_came_free(&pairs, None, &filtered_open, &unplaced));
+    assert!(
+        overload::take_selection_overloaded_scan_steps() > 0,
+        "filtered available pair_came_free must scan live workers"
+    );
+}

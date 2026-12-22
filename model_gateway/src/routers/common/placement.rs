@@ -3405,8 +3405,13 @@ fn pair_came_free(
     if !no_endpoint || named || inputs.asked_again {
         return false;
     }
-    let open = |pool: &[Arc<dyn Worker>]| {
+    let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
+    let open = |pool: &[Arc<dyn Worker>], side: PairSide| {
+        if unfiltered {
+            return overload::any_available_with(pool, pairs.side_summary(side));
+        }
         pool.iter().any(|worker| {
+            overload::scan_step();
             WireConstraint::admits(wire, worker.as_ref())
                 && inputs
                     .candidate_filter
@@ -3414,7 +3419,7 @@ fn pair_came_free(
                 && worker.is_available()
         })
     };
-    open(&pairs.prefill) && open(&pairs.decode_pool)
+    open(&pairs.prefill, PairSide::Prefill) && open(&pairs.decode_pool, PairSide::Decode)
 }
 
 fn stated_before(stated: Stated) -> impl FnOnce() -> Stated {

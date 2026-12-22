@@ -288,6 +288,7 @@ pub enum PublishedRouting {
 }
 
 const SUMMARY_BUCKETS: usize = 6;
+const AVAILABLE_BUCKET: usize = classify_summary_bucket(AVAILABLE_CODE) as usize;
 
 #[inline]
 const fn classify_summary_bucket(code: u8) -> u8 {
@@ -564,8 +565,7 @@ impl PoolRoutingSummary {
             if seq & IN_FLIGHT_MASK != 0 {
                 return false;
             }
-            let avail =
-                pools[i].counts[PublishedRouting::Available as usize].load(Ordering::Relaxed);
+            let avail = pools[i].counts[AVAILABLE_BUCKET].load(Ordering::Relaxed);
             summary_hook(i as u8);
             if avail != pools[i].len {
                 return false;
