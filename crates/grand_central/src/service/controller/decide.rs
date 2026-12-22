@@ -33,7 +33,11 @@ use crate::{
     tracking::lease::ReleaseReason,
 };
 
-pub(crate) const WINDOW: u32 = 128;
+pub(crate) const WINDOW: u32 = 1_024;
+
+pub(crate) const REFILL: u32 = WINDOW / 8;
+
+const _: () = assert!(REFILL > 0);
 
 /// Per-gateway stream cap advertised as `Welcome.max_decide_streams`.
 pub(crate) const MAX_STREAMS: u32 = 256;
@@ -407,8 +411,7 @@ where
         if this.stop.has_changed().unwrap_or(true) {
             return this.end(Status::unavailable(CLOSING));
         }
-        let half = (WINDOW / 2).max(1);
-        if this.left >= half {
+        if this.left >= REFILL {
             let grant = this.left;
             this.left = 0;
             this.credit += grant;

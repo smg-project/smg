@@ -3,7 +3,7 @@
 //! the TCP keep-alive flag set, the idle time the kernel's), the HTTP/2
 //! handshake with the channel's profile, and the one task that drives the
 //! socket and keeps the connection alive with pings. `connect_io` takes any
-//! socket, so a TLS connector would slot in under it without touching the
+//! socket, so TLS streams slot in under it without touching the
 //! calls.
 
 use std::{
@@ -23,15 +23,20 @@ use h2::{
     client::{self, SendRequest},
     Ping, PingPong,
 };
+use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    time::{sleep, Instant},
+    time::{sleep, sleep_until, timeout_at, Instant},
 };
+use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
 use super::{keep_alive_timeout_status, BoxError};
+
+pub(super) const ALPN_H2: &[u8] = b"h2";
+pub(super) struct TlsDial(pub(super) TlsConnector, pub(super) ServerName<'static>);
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
 /// interval is bounded from below by the engines' gRPC servers, not by how
@@ -152,6 +157,16 @@ impl DialFailure {
         )
     }
 
+    fn tls(peer: &str, kind: io::ErrorKind, detail: impl fmt::Display, public: &str) -> io::Error {
+        io::Error::new(
+            kind,
+            Self {
+                with_peer: format!("{peer}: TLS: {detail}"),
+                without_peer: public.into(),
+            },
+        )
+    }
+
     fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
@@ -209,6 +224,7 @@ impl std::error::Error for DialFailure {}
 pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
+    tls: Option<&TlsDial>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -218,12 +234,27 @@ pub(super) async fn connect(
         .unwrap_or_default()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let port = origin.port_u16().unwrap_or(80);
+    let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let socket = tokio::time::timeout(connect_timeout, connect_tcp(host, port, connect_timeout))
+    let deadline = crate::RequestDeadline::after(connect_timeout).at();
+    let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    connect_io(socket, peer).await
+    if let Some(TlsDial(connector, server_name)) = tls {
+        return Box::pin(async {
+            let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
+                .await
+                .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
+                .map_err(|e| DialFailure::tls(&peer, e.kind(), e, "TLS handshake failed"))?;
+            if stream.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
+                let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
+                return Err(DialFailure::at(&peer, &err).into());
+            }
+            connect_io(stream, peer, Some(deadline)).await
+        })
+        .await;
+    }
+    connect_io(socket, peer, None).await
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -264,15 +295,36 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 
 /// `io` as a connection of the channel's profile: the handshake, then one
 /// task for the connection's socket and keep-alive pings, for as long as it
-/// lives. Generic over the socket: a TLS stream would enter here.
-pub(super) async fn connect_io<IO>(io: IO, peer: String) -> Result<Connection, BoxError>
+/// lives. Generic over the socket: plaintext TCP and TLS streams enter here.
+pub(super) async fn connect_io<IO>(
+    io: IO,
+    peer: String,
+    verify_by: Option<Instant>,
+) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (requests, mut driver) = open(io, STREAM_WINDOW, CONNECTION_WINDOW).await?;
-    let pings = driver
+    let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
+    if let Some(deadline) = verify_by {
+        let res = match pings.send_ping(Ping::opaque()) {
+            Err(e) => Err(e.to_string()),
+            Ok(()) => tokio::select! {
+                r = &mut driver => Err(format!("peer closed before answering: {r:?}")),
+                p = poll_fn(|cx| pings.poll_pong(cx)) => p.map(drop).map_err(|e| e.to_string()),
+                () = sleep_until(deadline) => {
+                    let err = io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 ping timed out");
+                    return Err(DialFailure::at(&peer, &err).into());
+                }
+            },
+        };
+        if let Err(w) = res {
+            let k = io::ErrorKind::ConnectionAborted;
+            return Err(DialFailure::tls(&peer, k, w, "TLS verification failed").into());
+        }
+    }
     let end = Arc::new(End::default());
     let ended = Arc::clone(&end);
     #[expect(

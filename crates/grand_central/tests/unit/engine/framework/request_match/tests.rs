@@ -3,7 +3,7 @@ use super::{
     HeaderAsked, RequestMatch, Tenant,
 };
 use crate::{
-    document::spec::{Needs, PolicySpec, ProfileSpec, SpecError},
+    document::spec::{KeySourceSpec, Needs, PolicySpec, ProfileSpec, RoutingKeySpec, SpecError},
     engine::{
         decision::{Decision, ShedReason, BINDING},
         view::{
@@ -865,11 +865,15 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             "a canary under the pd-pair plan"
         )
     );
-    let ruled = |bindings: &str| {
+    let ruled = |bindings: &str, issues: bool| {
         let mut document = document(bindings);
         document.view.headers = vec!["x-session-id".to_owned()];
-        let rule =
-            serde_json::from_str(r#"{"sticky_header":"x-session-id"}"#).expect("a sessions rule");
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-session-id".to_owned()),
+            ..KeySourceSpec::default()
+        }]));
+        let rule = serde_json::from_str(&format!(r#"{{"issue_session_id":{issues}}}"#))
+            .expect("a sessions rule");
         document.sessions.insert("sticky".to_owned(), rule);
         document
     };
@@ -880,47 +884,62 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     );
     let by_binding = StageRegistry::builtin().keying_by_binding();
     for bindings in [format!("{sized},{sessions}"), asking.to_owned()] {
-        let taken = ruled(&bindings).validate_in(&by_binding, &[]);
-        assert!(taken.is_ok(), "{bindings}");
-        assert_eq!(
-            ruled(&bindings).validate().err(),
-            Some(SpecError::NotAlikeInBuild {
-                path: "bindings[1].sessions".to_owned(),
-                what: "a sessions key chosen by a fact of the request",
-                other: 0,
-            }),
+        assert!(ruled(&bindings, false).validate().is_ok(), "{bindings}");
+        assert!(
+            ruled(&bindings, false)
+                .validate_in(&by_binding, &[])
+                .is_ok(),
             "{bindings}"
         );
     }
-    let refused = ruled(asking).validate().err();
-    assert_eq!(
-        refused.map(|refusal| refusal.to_string()).as_deref(),
-        Some(concat!(
-            "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
-            "this build: it differs from that of bindings[0], which takes requests of the ",
-            "same model"
-        ))
-    );
-    assert!(ruled(sessions).validate().is_ok());
-    assert!(ruled(sessions).validate_in(&by_binding, &[]).is_ok());
-    for matcher in [
-        r#""tenant":"acme""#,
-        r#""priority":{"max":-1}"#,
-        r#""header":{"name":"x-session-id"}"#,
-    ] {
-        if !cfg!(feature = "in-process") && matcher.contains("priority") {
-            continue;
+    assert!(ruled(sessions, false).validate().is_ok());
+    assert!(ruled(sessions, false).validate_in(&by_binding, &[]).is_ok());
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let issuing_by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        for bindings in [format!("{sized},{sessions}"), asking.to_owned()] {
+            let taken = ruled(&bindings, true).validate_in(&issuing_by_binding, &[]);
+            assert!(taken.is_ok(), "{bindings}");
+            assert_eq!(
+                ruled(&bindings, true).validate_in(&issuing, &[]).err(),
+                Some(SpecError::NotAlikeInBuild {
+                    path: "bindings[1].sessions".to_owned(),
+                    what: "a sessions key chosen by a fact of the request",
+                    other: 0,
+                }),
+                "{bindings}"
+            );
         }
-        let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{sessions}"#);
+        let refused = ruled(asking, true).validate_in(&issuing, &[]).err();
         assert_eq!(
-            ruled(&asking).validate_in(&stating(), &[]).err(),
-            Some(SpecError::NotAlikeInBuild {
-                path: "bindings[1].sessions".to_owned(),
-                what: "a sessions key chosen by a fact of the request",
-                other: 0,
-            }),
-            "{matcher}"
+            refused.map(|refusal| refusal.to_string()).as_deref(),
+            Some(concat!(
+                "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
+                "this build: it differs from that of bindings[0], which takes requests of the ",
+                "same model"
+            ))
         );
+        for matcher in [
+            r#""tenant":"acme""#,
+            r#""priority":{"max":-1}"#,
+            r#""header":{"name":"x-session-id"}"#,
+        ] {
+            let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{sessions}"#);
+            assert_eq!(
+                ruled(&asking, true)
+                    .validate_in(&stating().issuing_session_ids(), &[])
+                    .err(),
+                Some(SpecError::NotAlikeInBuild {
+                    path: "bindings[1].sessions".to_owned(),
+                    what: "a sessions key chosen by a fact of the request",
+                    other: 0,
+                }),
+                "{matcher}"
+            );
+        }
     }
 }
 
@@ -945,6 +964,7 @@ fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &
 
 #[test]
 fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
+    #[cfg(feature = "in-process")]
     const TWO_KEYS: &str = "a sessions key chosen by a fact of the request";
     const LONG: &str = r#""model":"m","prompt_tokens":{"min":8}"#;
     const REST: &str = r#""model":"m""#;
@@ -955,17 +975,16 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     let ruled = |bindings: &str, rules: &str| {
         let mut document = document(bindings);
         document.view.headers = vec!["x-a".to_owned(), "x-b".to_owned()];
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-a".to_owned()),
+            ..KeySourceSpec::default()
+        }]));
         document.sessions = serde_json::from_str(rules).expect("the named rules");
         document
     };
-    let refused = |spec: &PolicySpec| match spec.validate().err() {
-        None => None,
-        Some(SpecError::NotAlikeInBuild { path, what, other }) => Some((path, what, other)),
-        Some(other) => panic!("refused as {other:?}"),
-    };
-    let a = r#"{"sticky":{"sticky_header":"x-a"}}"#;
-    let b = r#"{"sticky":{"sticky_header":"x-b"}}"#;
-    let both = r#"{"first":{"sticky_header":"x-a"},"second":{"sticky_header":"x-b"}}"#;
+    let a = r#"{"sticky":{}}"#;
+    let b = r#"{"sticky":{"ttl_s":600}}"#;
+    let both = r#"{"first":{},"second":{"ttl_s":600}}"#;
     let long = |name| binding(LONG, "first", name);
     let rest = |name| binding(REST, "second", name);
     let one = format!("{},{}", long(Some("sticky")), rest(Some("sticky")));
@@ -976,18 +995,17 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     let other = binding(r#""model":"other""#, "third", Some("second"));
     let other = format!("{},{},{other}", long(Some("first")), rest(Some("first")));
     let none = format!("{},{}", long(None), rest(None));
-    let apart = || Some(("bindings[1].sessions".to_owned(), TWO_KEYS, 0));
-    for (bindings, rules, lacks) in [
-        (&one, a, None),
-        (&two, both, apart()),
-        (&earlier, a, apart()),
-        (&later, b, apart()),
-        (&behind, both, None),
-        (&other, both, None),
-        (&none, "{}", None),
+    for (bindings, rules) in [
+        (&one, a),
+        (&two, both),
+        (&earlier, a),
+        (&later, b),
+        (&behind, both),
+        (&other, both),
+        (&none, "{}"),
     ] {
         let spec = ruled(bindings, rules);
-        assert_eq!(refused(&spec), lacks, "{bindings}");
+        assert!(spec.validate().is_ok(), "{bindings}");
         let by_binding = StageRegistry::builtin().keying_by_binding();
         let taken = spec.validate_in(&by_binding, &[]);
         assert!(taken.is_ok(), "{bindings}: {:?}", taken.err());
@@ -996,6 +1014,31 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     #[cfg(feature = "in-process")]
     {
         let issuing = StageRegistry::builtin().issuing_session_ids();
+        let issuing_by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        let issued = r#"{"sticky":{"issue_session_id":true}}"#;
+        let mixed = r#"{"first":{"issue_session_id":true},"second":{}}"#;
+        let apart = || Some(("bindings[1].sessions".to_owned(), TWO_KEYS, 0));
+        let refused = |spec: &PolicySpec| match spec.validate_in(&issuing, &[]).err() {
+            None => None,
+            Some(SpecError::NotAlikeInBuild { path, what, other }) => Some((path, what, other)),
+            Some(other) => panic!("refused as {other:?}"),
+        };
+        for (bindings, rules, lacks) in [
+            (&one, issued, None),
+            (&two, mixed, apart()),
+            (&earlier, issued, apart()),
+            (&later, issued, apart()),
+            (&behind, mixed, None),
+            (&other, mixed, None),
+            (&none, "{}", None),
+        ] {
+            let spec = ruled(bindings, rules);
+            assert_eq!(refused(&spec), lacks, "{bindings}");
+            let taken = spec.validate_in(&issuing_by_binding, &[]);
+            assert!(taken.is_ok(), "{bindings}: {:?}", taken.err());
+        }
         for (long, rest, taken) in [
             (true, true, true),
             (false, false, true),
@@ -1009,7 +1052,6 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
             let mut spec = ruled(bindings, rules);
             for (at, issues) in [long, rest].into_iter().enumerate() {
                 let rule = spec.rule_mut(at).expect("the binding's rule");
-                rule.sticky_header = "x-a".to_owned();
                 rule.issue_session_id = issues;
             }
             let refused = spec.validate_in(&issuing, &[]).err();

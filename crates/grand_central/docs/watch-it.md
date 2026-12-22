@@ -58,8 +58,8 @@ A gateway's `/policy/explain/{id}` shows only the decisions the gateway made by 
 For a request the controller decided, ask the controller that leads, through its `Explain` call.
 `Explain` is the gRPC call `smg.policy.v1.GrandCentral/Explain` on the control listener (`--control-listen`), and it takes a `gateway_id` and a `request_id`.
 
-The `gateway_id` is the gateway's name: `<HOSTNAME>-<port>`, with its own listen port.
-With no `HOSTNAME`, under port 0, or where the controller would not take that name, the gateway takes a random `smg-<uuid>` at each start.
+The `gateway_id` is the gateway's name: under mutual TLS, its client certificate subject; otherwise `<HOSTNAME>-<port>`, with its own listen port.
+Without mutual TLS, with no `HOSTNAME`, under port 0, or where the controller would not take that name, the gateway takes a random `smg-<uuid>` at each start.
 The gateway logs its name once at its start, in the line `Grand Central: gateway <name> follows the workers of the controller at <address>`.
 The gateway's 404 for such an id ends with that name.
 

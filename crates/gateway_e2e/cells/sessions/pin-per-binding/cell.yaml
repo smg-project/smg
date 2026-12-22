@@ -1,4 +1,4 @@
-shows: One key sent under two models' bindings, each with its own sessions rule, keeps a pin under each, and the session table holds two keys.
+shows: Two models' bindings use their own sessions rules over the shared routing key, keeping separate pins for the same key while only the second rule issues a session id for a keyless request.
 
 workers:
   - name: a1
@@ -10,7 +10,8 @@ workers:
 
 script:
   # `a2` and `b2` overloaded: the key's first request under each model
-  # goes to `a1` and `b1`.
+  # goes to `a1` and `b1`, and keyless requests do the same so only
+  # `second_model` issues a session id.
   - state_load: { worker: a2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: b2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
@@ -22,9 +23,14 @@ script:
       as: first-b
       headers: { x-thread-id: talk-1 }
       body: { model: other-model, messages: [{ role: user, content: hello }] }
+  - send: { as: keyless-a, headers: { x-request-id: first-keyless } }
+  - send:
+      as: keyless-b
+      headers: { x-request-id: second-keyless }
+      body: { model: other-model, messages: [{ role: user, content: hello }] }
   # Every worker under the load limit: each model's pin holds, turn by turn.
-  # Under the first model's rule, `other-model` would read no key, and
-  # round-robin would split `again-b` between `b1` and `b2`.
+  # Both rules read the shared `view.routing_key`, keep separate per-model pins,
+  # and differ on `issue_session_id` (`keyless-a` vs `keyless-b`).
   - state_load: { worker: a2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - state_load: { worker: b2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
@@ -42,10 +48,22 @@ script:
 expect:
   - answers: { of: first-a, status: 200, worker: { a1: 1 } }
   - answers: { of: first-b, status: 200, worker: { b1: 1 } }
+  - answers:
+      of: keyless-a
+      status: 200
+      worker: { a1: 1 }
+      headers:
+        x-session-id: { present: false }
+  - answers:
+      of: keyless-b
+      status: 200
+      worker: { b1: 1 }
+      headers:
+        x-session-id: { present: true }
   - answers: { of: again-a, status: 200, worker: { a1: 2 } }
   - answers: { of: again-b, status: 200, worker: { b1: 2 } }
   - answers: { of: last-a, status: 200, worker: { a1: 2 } }
-  - received: { a1: 5, a2: 0, b1: 3, b2: 0 }
+  - received: { a1: 6, a2: 0, b1: 4, b2: 0 }
   - metric:
       name: smg_manual_policy_cache_entries
-      is: 2
+      is: 3

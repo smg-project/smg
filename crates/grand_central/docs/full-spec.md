@@ -1,7 +1,7 @@
 # The full policy spec in one file
 
 **Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, `queues[].limit_percent`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
+**Unread on main: `has-capacity.limits` and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -210,7 +210,7 @@ admissions:                        # at most 16
           size:                    # required; the most requests held in the queue at one time
           timeout_ms:              # required; the longest that a request waits in the queue
           limit_percent: 100       # the queue's own ceiling: its requests pass while a worker is under this percent of each load limit;
-                                   # not above that of the queue over it
+                                   # a whole number, 1 to 100; not above that of the queue over it
           starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities; unset = it never does
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
                                    # a request that waited half of timeout_ms is passed no more;
@@ -471,7 +471,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 
 | On main | In the target spec | What changed |
 |---|---|---|
-| A sticky rule's `sticky_header` and `headers` | Removed | The spec's `view.routing_key` is the one way to name a rule's key. |
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
@@ -484,7 +483,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | Under a scheduler, each listed non-`encode` role's load limits name at least one `sent.` name | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `load_limits.<role>[].reopen_at_percent`, `90` by default | `reopen_at_percent`, `100` by default | The default turns. A written 90 keeps main's rest. |
 | `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |
-| `queues[].reserved_share`, on the queue that gains | `queues[].limit_percent`, on the queue that is limited | A queue states its own ceiling, as a percent of each load limit. |
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
 | No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |
 | `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |

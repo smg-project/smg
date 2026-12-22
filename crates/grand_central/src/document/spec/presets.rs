@@ -20,6 +20,7 @@ fn preset_routing_key(name: &str) -> Option<RoutingKeySpec> {
     let sources = match name {
         "prefix_hash" => policies::prefix_hash::key_sources(header),
         "consistent_hashing" => policies::consistent_hashing::key_sources(header),
+        "manual" => policies::manual::key_sources(header),
         _ => return None,
     };
     Some(RoutingKeySpec {

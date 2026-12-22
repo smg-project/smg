@@ -582,6 +582,7 @@ fn served_call(
         untold: false,
         canary: false,
         prefill_row: word.unwrap_or(0),
+        held_tokens: 0,
     };
     let decided = store.deciding(|world| {
         decide_decode(

@@ -69,10 +69,12 @@ fn unexpected_type<T>() -> Result<T, EventError> {
 }
 
 struct ExactLenSerializer<'a> {
+    hr: bool,
     events: &'a mut Vec<SerEvent>,
 }
 
 struct ExactLenStruct<'a> {
+    hr: bool,
     events: &'a mut Vec<SerEvent>,
     expected: usize,
     actual: usize,
@@ -90,6 +92,7 @@ impl ser::SerializeStruct for ExactLenStruct<'_> {
         self.actual += 1;
         self.events.push(SerEvent::Field(key));
         value.serialize(ExactLenSerializer {
+            hr: self.hr,
             events: self.events,
         })
     }
@@ -117,6 +120,10 @@ impl<'a> ser::Serializer for ExactLenSerializer<'a> {
     type SerializeStruct = ExactLenStruct<'a>;
     type SerializeStructVariant = ser::Impossible<(), EventError>;
 
+    fn is_human_readable(&self) -> bool {
+        self.hr
+    }
+
     fn serialize_u32(self, v: u32) -> Result<(), Self::Error> {
         self.events.push(SerEvent::U32(v));
         Ok(())
@@ -134,6 +141,7 @@ impl<'a> ser::Serializer for ExactLenSerializer<'a> {
     ) -> Result<Self::SerializeStruct, Self::Error> {
         self.events.push(SerEvent::StructStart(name, len));
         Ok(ExactLenStruct {
+            hr: self.hr,
             events: self.events,
             expected: len,
             actual: 0,
@@ -248,12 +256,17 @@ impl<'a> ser::Serializer for ExactLenSerializer<'a> {
     }
 }
 
-fn record_events<T: Serialize>(value: &T) -> Result<Vec<SerEvent>, EventError> {
+fn record_events_mode<T: Serialize>(value: &T, hr: bool) -> Result<Vec<SerEvent>, EventError> {
     let mut events = Vec::new();
     value.serialize(ExactLenSerializer {
+        hr,
         events: &mut events,
     })?;
     Ok(events)
+}
+
+fn record_events<T: Serialize>(value: &T) -> Result<Vec<SerEvent>, EventError> {
+    record_events_mode(value, true)
 }
 
 fn push_opt_u32(events: &mut Vec<SerEvent>, key: &'static str, value: Option<u32>) {
@@ -513,7 +526,7 @@ fn usage_and_token_details_direct_serialize_matches_exact_field_order_and_skip_n
     }
 
     for mask in 0u8..4 {
-        let ptd = (mask & 2 != 0).then_some(PromptTokenUsageInfo {
+        let prompt_details = (mask & 2 != 0).then_some(PromptTokenUsageInfo {
             cached_tokens: 4,
             audio_tokens: Some(0),
             text_tokens: Some(9),
@@ -525,7 +538,7 @@ fn usage_and_token_details_direct_serialize_matches_exact_field_order_and_skip_n
             completion_tokens: 8,
             total_tokens: 24,
             reasoning_tokens: (mask & 1 != 0).then_some(5),
-            prompt_tokens_details: ptd,
+            prompt_tokens_details: prompt_details,
         };
         let mut entries = vec![
             ("prompt_tokens", "16".to_string()),
@@ -671,4 +684,669 @@ fn usage_and_token_details_round_trip_option_tagged_serde_format() {
         .filter(|event| !matches!(event, SerEvent::Some))
         .collect();
     assert!(deserialize_tagged::<CompletionTokensDetails>(&untagged).is_err());
+}
+
+#[test]
+fn slotted_usage_callers_match_standalone_serde_events_hr_and_bin() {
+    use openai_protocol::{
+        chat::ChatCompletionResponse, classify::ClassifyResponse, completion::CompletionResponse,
+        embedding::EmbeddingResponse, rerank::RerankResponse,
+    };
+
+    struct IgnoreSer {
+        hr: bool,
+    }
+    struct IgnoreCompound;
+    impl ser::SerializeSeq for IgnoreCompound {
+        type Ok = ();
+        type Error = EventError;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn end(self) -> Result<(), EventError> {
+            Ok(())
+        }
+    }
+    impl ser::SerializeMap for IgnoreCompound {
+        type Ok = ();
+        type Error = EventError;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn end(self) -> Result<(), EventError> {
+            Ok(())
+        }
+    }
+    impl ser::SerializeStruct for IgnoreCompound {
+        type Ok = ();
+        type Error = EventError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn end(self) -> Result<(), EventError> {
+            Ok(())
+        }
+    }
+    impl ser::Serializer for IgnoreSer {
+        type Ok = ();
+        type Error = EventError;
+        type SerializeSeq = IgnoreCompound;
+        type SerializeTuple = ser::Impossible<(), EventError>;
+        type SerializeTupleStruct = ser::Impossible<(), EventError>;
+        type SerializeTupleVariant = ser::Impossible<(), EventError>;
+        type SerializeMap = IgnoreCompound;
+        type SerializeStruct = IgnoreCompound;
+        type SerializeStructVariant = ser::Impossible<(), EventError>;
+        fn is_human_readable(&self) -> bool {
+            self.hr
+        }
+        fn serialize_bool(self, _: bool) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_u32(self, _: u32) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_char(self, _: char) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_str(self, _: &str) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_none(self) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_unit(self) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), EventError> {
+            Ok(())
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<IgnoreCompound, EventError> {
+            Ok(IgnoreCompound)
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, EventError> {
+            unexpected_type()
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<IgnoreCompound, EventError> {
+            Ok(IgnoreCompound)
+        }
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<IgnoreCompound, EventError> {
+            Ok(IgnoreCompound)
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, EventError> {
+            unexpected_type()
+        }
+    }
+
+    struct CaptureUsage<'a> {
+        hr: bool,
+        events: &'a mut Vec<SerEvent>,
+        saw_none: &'a mut bool,
+    }
+    struct CaptureUsageStruct<'a> {
+        hr: bool,
+        events: &'a mut Vec<SerEvent>,
+        saw_none: &'a mut bool,
+    }
+    struct OptOrExact<'a> {
+        hr: bool,
+        events: &'a mut Vec<SerEvent>,
+        saw_none: &'a mut bool,
+    }
+    impl<'a> ser::Serializer for OptOrExact<'a> {
+        type Ok = ();
+        type Error = EventError;
+        type SerializeSeq = ser::Impossible<(), EventError>;
+        type SerializeTuple = ser::Impossible<(), EventError>;
+        type SerializeTupleStruct = ser::Impossible<(), EventError>;
+        type SerializeTupleVariant = ser::Impossible<(), EventError>;
+        type SerializeMap = ser::Impossible<(), EventError>;
+        type SerializeStruct = ExactLenStruct<'a>;
+        type SerializeStructVariant = ser::Impossible<(), EventError>;
+        fn is_human_readable(&self) -> bool {
+            self.hr
+        }
+        fn serialize_none(self) -> Result<(), EventError> {
+            *self.saw_none = true;
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), EventError> {
+            self.events.push(SerEvent::Some);
+            value.serialize(ExactLenSerializer {
+                hr: self.hr,
+                events: self.events,
+            })
+        }
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            len: usize,
+        ) -> Result<ExactLenStruct<'a>, EventError> {
+            ExactLenSerializer {
+                hr: self.hr,
+                events: self.events,
+            }
+            .serialize_struct(name, len)
+        }
+        fn serialize_bool(self, _: bool) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u32(self, _: u32) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_char(self, _: char) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_str(self, _: &str) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_unit(self) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, EventError> {
+            unexpected_type()
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, EventError> {
+            unexpected_type()
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, EventError> {
+            unexpected_type()
+        }
+    }
+    impl ser::SerializeStruct for CaptureUsageStruct<'_> {
+        type Ok = ();
+        type Error = EventError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), EventError> {
+            if key == "usage" {
+                value.serialize(OptOrExact {
+                    hr: self.hr,
+                    events: self.events,
+                    saw_none: self.saw_none,
+                })
+            } else {
+                value.serialize(IgnoreSer { hr: self.hr })
+            }
+        }
+        fn end(self) -> Result<(), EventError> {
+            Ok(())
+        }
+    }
+    impl<'a> ser::Serializer for CaptureUsage<'a> {
+        type Ok = ();
+        type Error = EventError;
+        type SerializeSeq = ser::Impossible<(), EventError>;
+        type SerializeTuple = ser::Impossible<(), EventError>;
+        type SerializeTupleStruct = ser::Impossible<(), EventError>;
+        type SerializeTupleVariant = ser::Impossible<(), EventError>;
+        type SerializeMap = ser::Impossible<(), EventError>;
+        type SerializeStruct = CaptureUsageStruct<'a>;
+        type SerializeStructVariant = ser::Impossible<(), EventError>;
+        fn is_human_readable(&self) -> bool {
+            self.hr
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<CaptureUsageStruct<'a>, EventError> {
+            Ok(CaptureUsageStruct {
+                hr: self.hr,
+                events: self.events,
+                saw_none: self.saw_none,
+            })
+        }
+        fn serialize_bool(self, _: bool) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u32(self, _: u32) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_char(self, _: char) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_str(self, _: &str) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_none(self) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_unit(self) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), EventError> {
+            unexpected_type()
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, EventError> {
+            unexpected_type()
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, EventError> {
+            unexpected_type()
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, EventError> {
+            unexpected_type()
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, EventError> {
+            unexpected_type()
+        }
+    }
+
+    fn capture<T: Serialize>(value: &T, hr: bool) -> (Vec<SerEvent>, bool) {
+        let mut events = Vec::new();
+        let mut saw_none = false;
+        value
+            .serialize(CaptureUsage {
+                hr,
+                events: &mut events,
+                saw_none: &mut saw_none,
+            })
+            .unwrap();
+        (events, saw_none)
+    }
+
+    let usages = [
+        Usage::from_counts(18, 9),
+        Usage::from_counts(18, 9).with_complete_details(),
+        Usage {
+            prompt_tokens: 64,
+            completion_tokens: 24,
+            total_tokens: 88,
+            prompt_tokens_details: Some(PromptTokenUsageInfo {
+                cached_tokens: 10,
+                audio_tokens: Some(1),
+                text_tokens: Some(2),
+                image_tokens: Some(3),
+                cache_write_tokens: Some(4),
+            }),
+            completion_tokens_details: Some(CompletionTokensDetails {
+                reasoning_tokens: Some(8),
+                audio_tokens: Some(0),
+                accepted_prediction_tokens: Some(3),
+                rejected_prediction_tokens: Some(2),
+                text_tokens: Some(11),
+            }),
+        },
+        Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            prompt_tokens_details: Some(PromptTokenUsageInfo {
+                cached_tokens: 0,
+                audio_tokens: None,
+                text_tokens: None,
+                image_tokens: None,
+                cache_write_tokens: None,
+            }),
+            completion_tokens_details: Some(CompletionTokensDetails::default()),
+        },
+    ];
+
+    for usage in &usages {
+        let chat = ChatCompletionResponse {
+            id: "c1".into(),
+            object: "chat.completion".into(),
+            created: 1,
+            model: "m".into(),
+            choices: vec![],
+            usage: Some(usage.clone()),
+            system_fingerprint: None,
+            service_tier: "default".into(),
+            prompt_text: None,
+        };
+        let comp = CompletionResponse {
+            id: "c2".into(),
+            object: "text_completion".into(),
+            created: 1,
+            model: "m".into(),
+            choices: vec![],
+            usage: Some(usage.clone()),
+            system_fingerprint: None,
+        };
+        for hr in [true, false] {
+            let mut expected = vec![SerEvent::Some];
+            expected.extend(record_events_mode(usage, hr).unwrap());
+            let (chat_ev, chat_none) = capture(&chat, hr);
+            assert!(!chat_none);
+            assert_eq!(chat_ev, expected, "chat hr={hr}");
+            let (comp_ev, comp_none) = capture(&comp, hr);
+            assert!(!comp_none);
+            assert_eq!(comp_ev, expected, "comp hr={hr}");
+        }
+        assert_eq!(
+            serde_json::to_value(&chat).unwrap()["usage"],
+            serde_json::to_value(usage).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&comp).unwrap()["usage"],
+            serde_json::to_value(usage).unwrap()
+        );
+    }
+
+    let infos = [
+        UsageInfo {
+            prompt_tokens: 32,
+            completion_tokens: 0,
+            total_tokens: 32,
+            reasoning_tokens: None,
+            prompt_tokens_details: None,
+        },
+        UsageInfo {
+            prompt_tokens: 320,
+            completion_tokens: 12,
+            total_tokens: 332,
+            reasoning_tokens: Some(4),
+            prompt_tokens_details: Some(PromptTokenUsageInfo {
+                cached_tokens: 64,
+                audio_tokens: Some(8),
+                text_tokens: Some(128),
+                image_tokens: Some(64),
+                cache_write_tokens: Some(16),
+            }),
+        },
+    ];
+    for info in &infos {
+        let embed = EmbeddingResponse {
+            object: "list".into(),
+            data: vec![],
+            model: "m".into(),
+            usage: info.clone(),
+        };
+        let rerank = RerankResponse {
+            results: vec![],
+            model: "m".into(),
+            usage: Some(info.clone()),
+            object: "list".into(),
+            id: None,
+            created: 1,
+        };
+        let classify = ClassifyResponse {
+            id: "k1".into(),
+            object: "list".into(),
+            created: 1,
+            model: "m".into(),
+            data: vec![],
+            usage: info.clone(),
+        };
+        for hr in [true, false] {
+            let standalone = record_events_mode(info, hr).unwrap();
+            let mut some_expected = vec![SerEvent::Some];
+            some_expected.extend(record_events_mode(info, hr).unwrap());
+            let (embed_ev, embed_none) = capture(&embed, hr);
+            assert!(!embed_none);
+            assert_eq!(embed_ev, standalone);
+            let (rerank_ev, rerank_none) = capture(&rerank, hr);
+            assert!(!rerank_none);
+            assert_eq!(rerank_ev, some_expected);
+            let (classify_ev, classify_none) = capture(&classify, hr);
+            assert!(!classify_none);
+            assert_eq!(classify_ev, standalone);
+        }
+        let info_val = serde_json::to_value(info).unwrap();
+        assert_eq!(serde_json::to_value(&embed).unwrap()["usage"], info_val);
+        assert_eq!(serde_json::to_value(&rerank).unwrap()["usage"], info_val);
+        assert_eq!(serde_json::to_value(&classify).unwrap()["usage"], info_val);
+    }
+
+    let rerank_none = RerankResponse {
+        results: vec![],
+        model: "m".into(),
+        usage: None,
+        object: "list".into(),
+        id: None,
+        created: 1,
+    };
+    for hr in [true, false] {
+        assert_eq!(capture(&rerank_none, hr), (vec![], true));
+    }
+    assert!(serde_json::to_value(&rerank_none).unwrap()["usage"].is_null());
 }
