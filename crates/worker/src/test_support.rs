@@ -740,7 +740,9 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
-/// Test wrapper over an inner worker; each constructor's doc says what it hides or counts.
+/// Test wrapper over an inner worker. Unless built by `count_worker_reads`, it answers
+/// `published_available` with `false` and builds `routing_state` field by field. Each
+/// constructor's doc says what else it hides or counts.
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
@@ -752,7 +754,7 @@ struct UnobservableWorker {
     noop_overload_setter: bool,
 }
 
-/// Hides `runtime_state`; builds `routing_state` field by field; `published_available` is `false`.
+/// Hides `runtime_state`.
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(UnobservableWorker {
         inner: worker,
