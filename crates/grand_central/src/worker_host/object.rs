@@ -111,7 +111,7 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
 
 const CLASS_LABELS_A_ROW: u64 = 4_096;
 
-/// Without nonempty `id2label_json` the worker conversion expands `num_labels` entries per card
+/// Without valid `id2label_json` the worker conversion expands `num_labels` entries per card
 /// unbounded, so omit invalid or excessive counts from card construction alone.
 fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMap<String, String>> {
     let Some(count) = labels.get("num_labels") else {

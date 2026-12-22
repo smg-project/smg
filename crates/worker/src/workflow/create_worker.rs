@@ -597,22 +597,7 @@ fn card_from_labels(
         }
     }
 
-    if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
-        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(json) {
-            let id2label: HashMap<u32, String> = map
-                .into_iter()
-                .filter_map(|(k, v)| k.parse::<u32>().ok().map(|i| (i, v)))
-                .collect();
-            if !id2label.is_empty() {
-                card = card.with_id2label(id2label);
-            }
-        }
-    } else if let Some(n) = labels
-        .get("num_labels")
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|&n| n > 0)
-    {
-        let id2label: HashMap<u32, String> = (0..n).map(|i| (i, format!("LABEL_{i}"))).collect();
+    if let Some(id2label) = class_labels(labels, worker) {
         card = card.with_id2label(id2label);
     }
 
@@ -653,6 +638,45 @@ fn card_from_labels(
     }
 
     card
+}
+
+fn parse_id2label(json: &str) -> Option<HashMap<u32, String>> {
+    let map = serde_json::from_str::<HashMap<String, String>>(json).ok()?;
+    let id2label: HashMap<u32, String> = map
+        .into_iter()
+        .filter_map(|(k, v)| k.parse::<u32>().ok().map(|i| (i, v)))
+        .collect();
+    (!id2label.is_empty()).then_some(id2label)
+}
+
+fn class_labels(
+    labels: &HashMap<String, String>,
+    worker: Option<&str>,
+) -> Option<HashMap<u32, String>> {
+    if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
+        if let Some(id2label) = parse_id2label(json) {
+            return Some(id2label);
+        }
+        warn_skipped_class_label(worker, "id2label_json", json);
+    }
+    let raw = labels.get("num_labels").filter(|s| !s.is_empty())?;
+    if let Some(n) = raw.parse::<u32>().ok().filter(|&n| n > 0) {
+        return Some((0..n).map(|i| (i, format!("LABEL_{i}"))).collect());
+    }
+    warn_skipped_class_label(worker, "num_labels", raw);
+    None
+}
+
+fn warn_skipped_class_label(worker: Option<&str>, label: &str, value: &str) {
+    if let Some(worker) = worker {
+        warn!(
+            %worker,
+            %label,
+            value = %value.chars().take(32).collect::<String>(),
+            bytes = value.len(),
+            "skipped a label with no class labels"
+        );
+    }
 }
 
 fn infer_non_generation_type(labels: &HashMap<String, String>) -> ModelType {
