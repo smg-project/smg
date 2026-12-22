@@ -1,4 +1,4 @@
-use super::redacted_url;
+use super::{redact_urls_in_text, redacted_url};
 
 #[test]
 fn a_plain_url_reads_byte_for_byte() {
@@ -9,6 +9,7 @@ fn a_plain_url_reads_byte_for_byte() {
         "http://Worker:3000/",
         "wss://host/v1/realtime",
         "127.0.0.1:8000",
+        "search-server",
         "",
     ] {
         let shown = redacted_url(plain);
@@ -41,6 +42,67 @@ fn a_userinfo_is_masked_whole_and_a_query_is_cut() {
         assert_eq!(shown, masked, "{url}");
         for credential in ["secret", "user", "api-token", "tok-123", "x-oauth-basic"] {
             assert!(!shown.contains(credential), "{url} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn text_without_credentialed_urls_borrows_unchanged() {
+    for plain in [
+        "",
+        "search-server",
+        "team@v2",
+        "connection refused",
+        "bare :// separator",
+        "123://user:secret@not-a-scheme",
+        "error sending request for url (http://127.0.0.1:8080/mcp), when send initialize request",
+    ] {
+        let shown = redact_urls_in_text(plain);
+        assert!(matches!(shown, std::borrow::Cow::Borrowed(_)), "{plain}");
+        assert_eq!(shown, plain);
+    }
+}
+
+#[test]
+fn embedded_urls_in_error_text_are_redacted_while_delimiters_stay() {
+    for (raw, expected) in [
+        (
+            "error sending request for url (http://user:secret@127.0.0.1:1/mcp?api_key=topsecret), when send initialize request",
+            "error sending request for url (http://***@127.0.0.1:1/mcp), when send initialize request",
+        ),
+        (
+            "error sending request for url (http://user:a)b@127.0.0.1:1/mcp?api_key=x)y), when send initialize request",
+            "error sending request for url (http://***@127.0.0.1:1/mcp), when send initialize request",
+        ),
+        (
+            "server 'https://user:secret@mcp.example.com/sse?api_key=topsecret': unsupported",
+            "server 'https://***@mcp.example.com/sse': unsupported",
+        ),
+        (
+            "for url (http://user:secret@[::1]:8080/mcp?api_key=topsecret), next [http://user:secret@[::1]]",
+            "for url (http://***@[::1]:8080/mcp), next [http://***@[::1]]",
+        ),
+        (
+            "two: http://user:secret@h1/p,https://tok@h2/q?api_key=topsecret.",
+            "two: http://***@h1/p,https://***@h2/q.",
+        ),
+        (
+            "(see https://user:secret@host/mcp?next=https://u2:s2@other/x)",
+            "(see https://***@host/mcp)",
+        ),
+        (
+            "quoted \"https://user:secret@host/mcp?api_key=topsecret\" done",
+            "quoted \"https://***@host/mcp\" done",
+        ),
+        (
+            "1.https://user:secret@host/mcp?api_key=topsecret -https://tok@h2/x?k=secret",
+            "1.https://***@host/mcp -https://***@h2/x",
+        ),
+    ] {
+        let shown = redact_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["secret", "topsecret", "api_key", "user", "a)b", "x)y", "s2"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
         }
     }
 }

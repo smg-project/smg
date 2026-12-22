@@ -1161,6 +1161,201 @@ async fn a_refused_server_url_is_named_masked() {
     ));
 }
 
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_log() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port to leave closed");
+    let port = listener.local_addr().expect("bound address").port();
+    drop(listener);
+
+    let url =
+        format!("http://mcpuser:s3cr3tpass@127.0.0.1:{port}/mcp?api_key=topsecretkey#fragsecret");
+    let masked = format!("http://***@127.0.0.1:{port}/mcp");
+    let inputs = [McpServerInput {
+        label: "tools".to_string(),
+        url: Some(url),
+        authorization: None,
+        headers: HashMap::new(),
+        allowed_tools: None,
+    }];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty(), "unreachable server must not bind");
+    logs_assert(|lines: &[&str]| {
+        for secret in [
+            "mcpuser",
+            "s3cr3tpass",
+            "api_key",
+            "topsecretkey",
+            "fragsecret",
+        ] {
+            if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
+                return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
+            }
+        }
+        let prefix = format!("Failed to connect MCP server {masked}:");
+        let Some(warn_line) = lines
+            .iter()
+            .find(|line| line.contains("WARN") && line.contains(&prefix))
+        else {
+            return Err(format!(
+                "missing redacted connection warning containing '{prefix}' in {lines:?}"
+            ));
+        };
+        let expected_err_url = format!("for url (http://127.0.0.1:{port}/mcp)");
+        if !warn_line.contains(&expected_err_url) {
+            return Err(format!(
+                "expected redacted error URL '{expected_err_url}' in: {warn_line}"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error() {
+    use axum::{http::StatusCode, routing::post, Router};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port for the rejecting server");
+    let port = listener.local_addr().expect("bound address").port();
+    let echoing_url =
+        format!("http://bodyuser:bodys3cr3t@127.0.0.1:{port}/mcp?api_key=bodyquerytok");
+    let echoed_body = format!("denied for {echoing_url}");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test server that lives as long as the test's runtime; nothing waits for it"
+    )]
+    tokio::spawn(async move {
+        let body = echoed_body;
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/mcp",
+                post(move || {
+                    let body = body.clone();
+                    async move { (StatusCode::UNAUTHORIZED, body) }
+                }),
+            ),
+        )
+        .await
+        .expect("the rejecting server serves");
+    });
+
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let inputs = [
+        McpServerInput {
+            label: "auth-tools".to_string(),
+            url: Some(echoing_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://lbluser:lbls3cr3t@mcp.example.com/sse?key=lbltok".to_string(),
+            url: Some("http://sseuser:sses3cr3t@127.0.0.1:1/sse?token=ssetok".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty(), "rejected servers must not bind");
+    let masked_http = format!("http://***@127.0.0.1:{port}/mcp");
+    logs_assert(|lines: &[&str]| {
+        for secret in [
+            "bodyuser",
+            "bodys3cr3t",
+            "bodyquerytok",
+            "sseuser",
+            "sses3cr3t",
+            "ssetok",
+            "lbluser",
+            "lbls3cr3t",
+            "lbltok",
+        ] {
+            if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
+                return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
+            }
+        }
+        let http_prefix = format!("Failed to connect MCP server {masked_http}:");
+        if !lines.iter().any(|line| {
+            line.contains(&http_prefix) && line.contains(&format!("denied for {masked_http}"))
+        }) {
+            return Err(format!(
+                "missing redacted HTTP error-body warning for '{masked_http}' in {lines:?}"
+            ));
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server http://***@127.0.0.1:1/sse:")
+                && line.contains("server 'https://***@mcp.example.com/sse':")
+        }) {
+            return Err(format!(
+                "missing redacted SSE connection warning in {lines:?}"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let inputs = [
+        McpServerInput {
+            label: "missing-static-server".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "team@v2".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://lbluser:lbls3cr3t@mcp.example.com/mcp?api_key=lbltok".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty(), "unknown labels must not bind");
+    logs_assert(|lines: &[&str]| {
+        for secret in ["lbluser", "lbls3cr3t", "api_key", "lbltok"] {
+            if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
+                return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
+            }
+        }
+        for expected in [
+            "Ignoring MCP tool 'missing-static-server': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'team@v2': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@mcp.example.com/mcp': no server_url and no connected MCP server of that name",
+        ] {
+            if !lines.iter().any(|line| line.contains(expected)) {
+                return Err(format!("missing expected warning '{expected}' in {lines:?}"));
+            }
+        }
+        Ok(())
+    });
+}
+
 #[tokio::test]
 async fn test_collect_builtin_routing_with_configured_server() {
     let (orchestrator, format_registry) = create_test_orchestrator_with_builtin().await;

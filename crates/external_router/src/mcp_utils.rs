@@ -15,7 +15,7 @@ use crate::{
         self, apply_hosted_tool_overrides, extract_hosted_tool_overrides, FormatRegistry,
         ResponseFormat,
     },
-    worker::redacted_url,
+    worker::{redact_urls_in_text, redacted_url},
 };
 
 /// Default maximum tool loop iterations (safety limit).
@@ -121,7 +121,11 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to connect MCP server {}: {}", server_key, err);
+                    warn!(
+                        "Failed to connect MCP server {}: {}",
+                        redacted_url(&server_key),
+                        redact_urls_in_text(&err.to_string())
+                    );
                 }
             }
         }
@@ -130,7 +134,7 @@ pub async fn connect_mcp_servers(
         else if !mcp_orchestrator.has_static_server(&input.label) {
             warn!(
                 "Ignoring MCP tool '{}': no server_url and no connected MCP server of that name",
-                input.label
+                redact_urls_in_text(&input.label)
             );
         } else if !mcp_servers.iter().any(|b| b.server_key == input.label) {
             mcp_servers.push(McpServerBinding {

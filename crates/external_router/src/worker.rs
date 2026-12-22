@@ -108,6 +108,90 @@ pub(crate) fn redacted_url(url: &str) -> Cow<'_, str> {
     Cow::Owned(masked)
 }
 
+fn scheme_start_before(bytes: &[u8], limit: usize, sep: usize) -> Option<usize> {
+    let mut start = sep;
+    while start > limit
+        && (bytes[start - 1].is_ascii_alphanumeric() || b"+-.".contains(&bytes[start - 1]))
+    {
+        start -= 1;
+    }
+    while start < sep && !bytes[start].is_ascii_alphabetic() {
+        start += 1;
+    }
+    (start < sep).then_some(start)
+}
+
+fn url_span_end(text: &str, scheme_start: usize, after_sep: usize) -> usize {
+    let bytes = text.as_bytes();
+    let hard_end = text[after_sep..]
+        .find(|ch: char| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '<' | '>' | '{' | '}' | '`')
+        })
+        .map_or(text.len(), |idx| after_sep + idx);
+
+    let slice = &text[after_sep..hard_end];
+    let before_query = slice.find(['?', '#']).unwrap_or(slice.len());
+    let mut end = slice[..before_query]
+        .find("://")
+        .and_then(|next| scheme_start_before(bytes, after_sep, after_sep + next))
+        .filter(|&next_scheme| next_scheme > after_sep)
+        .unwrap_or(hard_end);
+
+    while end > after_sep && matches!(bytes[end - 1], b',' | b'.' | b';' | b':') {
+        end -= 1;
+    }
+    if end > after_sep {
+        let last = bytes[end - 1];
+        let drop_close = match scheme_start.checked_sub(1).map(|i| bytes[i]) {
+            Some(b'(') => last == b')',
+            Some(b'\'') => last == b'\'',
+            Some(b'[') => last == b']',
+            _ => {
+                matches!(last, b')' | b']') && {
+                    let open = if last == b')' { b'(' } else { b'[' };
+                    let span = &bytes[scheme_start..end];
+                    span.iter().filter(|&&b| b == last).count()
+                        > span.iter().filter(|&&b| b == open).count()
+                }
+            }
+        };
+        if drop_close {
+            end -= 1;
+        }
+    }
+    end
+}
+
+/// Mask userinfo and drop query/fragment from every `<scheme>://` URL embedded in `text`,
+/// borrowing `text` when nothing changes.
+pub(crate) fn redact_urls_in_text(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let (mut copied, mut search) = (0, 0);
+
+    while let Some(rel) = text[search..].find("://") {
+        let sep = search + rel;
+        let Some(scheme_start) = scheme_start_before(bytes, search, sep) else {
+            search = sep + 3;
+            continue;
+        };
+
+        let url_end = url_span_end(text, scheme_start, sep + 3);
+        if let Cow::Owned(masked) = redacted_url(&text[scheme_start..url_end]) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[copied..scheme_start]);
+            buf.push_str(&masked);
+            copied = url_end;
+        }
+        search = url_end;
+    }
+
+    out.map_or(Cow::Borrowed(text), |mut buf| {
+        buf.push_str(&text[copied..]);
+        Cow::Owned(buf)
+    })
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/worker/tests.rs"]
 mod tests;
