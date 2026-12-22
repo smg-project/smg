@@ -109,9 +109,11 @@ fn ended_request_behind_stale_report_frees_idle_single_worker() {
 
 #[test]
 fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_decode_kv() {
-    let pages = [Arc::new([4_096u32; DECODE_PAGE])];
+    let pages = [kv_page([4_096; DECODE_PAGE])];
     let foreign_kv = DecodeKv {
         pages: &pages,
+        mean_active_tokens: 0,
+        pool_rows: 0,
         covered: false,
     };
     let facts = RequestFacts {
@@ -176,9 +178,11 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
     let mut small_page = [0u32; DECODE_PAGE];
     small_page[0] = 4_096;
     small_page[1] = 1_024;
-    let kv_pages = [Arc::new(small_page)];
+    let kv_pages = [kv_page(small_page)];
     let measured_kv = DecodeKv {
         pages: &kv_pages,
+        mean_active_tokens: 0,
+        pool_rows: 2,
         covered: true,
     };
     let measured_facts = RequestFacts {

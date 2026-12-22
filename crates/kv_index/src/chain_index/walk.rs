@@ -126,8 +126,7 @@ impl ChainIndex {
                 let len = window.len as usize;
                 let available = len.min(content_hashes.len() - position);
                 let hashes = self.arena.words(window.block + window.base, available);
-                let req = &content_hashes[position..position + available];
-                let matched = match_prefix(req, hashes, &hash_of);
+                let matched = match_prefix(&content_hashes[position..], hashes, &hash_of);
                 let mut held = [0u64; MAX_WORDS];
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
@@ -236,14 +235,10 @@ impl ChainIndex {
 
 #[inline(never)]
 fn match_prefix<T>(req: &[T], hashes: &[AtomicU64], hash_of: &impl Fn(&T) -> u64) -> usize {
-    let (mut i, n) = (0, req.len().min(hashes.len()));
-    while i + 1 < n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed) {
-        if hash_of(&req[i + 1]) != hashes[i + 1].load(Ordering::Relaxed) {
-            return i + 1;
-        }
-        i += 2;
-    }
-    i + usize::from(i + 1 == n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed))
+    let eq = |k: usize| hash_of(&req[k]) == hashes[k].load(Ordering::Relaxed);
+    let pair = |&p: &usize| eq(2 * p) && eq(2 * p + 1);
+    let i = (0..hashes.len() / 2).take_while(pair).count() * 2;
+    i + usize::from(i < hashes.len() && eq(i))
 }
 
 /// Every word of one score comes before the next score or the next single worker.

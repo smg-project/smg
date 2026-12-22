@@ -1,8 +1,5 @@
 use super::*;
 
-/// Incremented when any run's 24-bit seqlock wraps to 0, widening optimistic revisions beyond 2^23.
-pub(super) static SEQLOCK_WRAPS: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
-
 #[derive(Default)]
 pub(super) struct RunMeta {
     pub(super) dead: bool,
@@ -108,11 +105,23 @@ impl Run {
     pub(super) fn generation(&self) -> u32 {
         (self.version.load(Ordering::Relaxed) >> 32) as u32
     }
+}
 
+#[derive(Clone, Copy)]
+pub(super) struct RunAt<'a>(pub(super) &'a Run, pub(super) &'a AtomicU64);
+
+impl std::ops::Deref for RunAt<'_> {
+    type Target = Run;
+    fn deref(&self) -> &Run {
+        self.0
+    }
+}
+
+impl RunAt<'_> {
     #[inline(always)]
     fn read_stable<T>(&self, read: impl Fn() -> T) -> (T, (u64, u64)) {
         loop {
-            let wraps = SEQLOCK_WRAPS.load(Ordering::Acquire);
+            let wraps = self.1.load(Ordering::Acquire);
             let before = self.version.load(Ordering::Acquire);
             if before & 1 == 1 {
                 std::hint::spin_loop();
@@ -155,16 +164,15 @@ impl Run {
     #[inline]
     pub(super) fn confirm(&self, rev: (u64, u64)) -> bool {
         fence(Ordering::Acquire);
-        self.version.load(Ordering::Acquire) == rev.0
-            && SEQLOCK_WRAPS.load(Ordering::Relaxed) == rev.1
+        self.version.load(Ordering::Acquire) == rev.0 && self.1.load(Ordering::Relaxed) == rev.1
     }
 
-    /// Opens a seqlock step; callers must hold `meta` (load+store, wraps at 2^24 without carry).
     pub(super) fn begin_update(&self) {
-        // SeqCst against inserters' `inflight` and active writers' `active_runs`; the Release
-        // fence orders the step's stores so a reader seeing any of them fails its version check.
-        let (ver, v) = (&self.version, self.version.load(Ordering::Relaxed));
-        ver.store((v & !SEQ_MASK) + ((v + 1) & SEQ_MASK), Ordering::SeqCst);
+        // SeqCst against the inserters' `inflight` increment: either they see the odd version and
+        // back off, or the writer sees their count and waits (see `wait_inflight`).
+        self.version.fetch_add(1, Ordering::SeqCst);
+        // A release fence ahead of every store of the step, so a reader that sees one of them fails
+        // its version check; the increment alone orders nothing for that reader.
         fence(Ordering::Release);
     }
 
@@ -176,11 +184,10 @@ impl Run {
     pub(super) fn end_update_flags(&self, clear: u64, set: u64) {
         let (ver, v) = (&self.version, self.version.load(Ordering::Relaxed));
         let seq = (v + 1) & SEQ_MASK;
-        (seq == 0).then(|| SEQLOCK_WRAPS.fetch_add(1, Ordering::AcqRel));
+        (seq == 0).then(|| self.1.fetch_add(1, Ordering::AcqRel));
         ver.store((v & !(SEQ_MASK + clear)) + set + seq, Ordering::Release);
     }
 
-    /// Advances the generation and resets the window; callers must hold `meta`.
     pub(super) fn reincarnate(
         &self,
         writer: &RunWriter,
@@ -188,9 +195,7 @@ impl Run {
         parent: u32,
         window: Window,
     ) {
-        let v = self.version.load(Ordering::Relaxed);
-        let next = ((v >> 32).wrapping_add(1) << 32) + ((v + 1) & SEQ_MASK);
-        self.version.store(next, Ordering::SeqCst);
+        self.version.fetch_add((1 << 32) | 1, Ordering::Acquire);
         fence(Ordering::Release);
         self.start.store(start as u32, Ordering::Relaxed);
         writer.parent.store(parent, Ordering::Relaxed);
@@ -303,6 +308,7 @@ pub(super) struct RunSlab {
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
     pub(super) hot: OnceLock<Box<HotPool>>,
+    pub(super) wraps: CachePadded<AtomicU64>,
 }
 
 impl RunSlab {
@@ -315,6 +321,7 @@ impl RunSlab {
             words,
             live_words: AtomicUsize::new(0),
             hot: OnceLock::new(),
+            wraps: CachePadded::new(AtomicU64::new(0)),
         }
     }
 
@@ -355,9 +362,10 @@ impl RunSlab {
     }
 
     #[inline]
-    pub(super) fn run(&self, id: u32) -> &Run {
+    pub(super) fn run(&self, id: u32) -> RunAt<'_> {
         let id = id as usize;
-        &self.chunk(id >> RUN_CHUNK_BITS).arrays.runs[id & (RUN_CHUNK - 1)]
+        let r = &self.chunk(id >> RUN_CHUNK_BITS).arrays.runs[id & (RUN_CHUNK - 1)];
+        RunAt(r, &self.wraps)
     }
 
     #[inline]
@@ -367,11 +375,12 @@ impl RunSlab {
     }
 
     #[inline]
-    pub(super) fn run_and_writer(&self, id: u32) -> (&Run, &RunWriter) {
+    pub(super) fn run_and_writer(&self, id: u32) -> (RunAt<'_>, &RunWriter) {
         let id = id as usize;
         let arrays = &*self.chunk(id >> RUN_CHUNK_BITS).arrays;
         let slot = id & (RUN_CHUNK - 1);
-        (&arrays.runs[slot], &arrays.writers[slot])
+        let r = RunAt(&arrays.runs[slot], &self.wraps);
+        (r, &arrays.writers[slot])
     }
 
     #[inline]
@@ -385,7 +394,7 @@ impl RunSlab {
     }
 
     #[inline]
-    pub(super) fn run_and_coverage(&self, id: u32) -> (&Run, Coverage<'_>) {
+    pub(super) fn run_and_coverage(&self, id: u32) -> (RunAt<'_>, Coverage<'_>) {
         let id = id as usize;
         let chunk = self.chunk(id >> RUN_CHUNK_BITS);
         let slot = id & (RUN_CHUNK - 1);
@@ -394,11 +403,11 @@ impl RunSlab {
             slot,
             words: self.words,
         };
-        (&chunk.arrays.runs[slot], coverage)
+        (RunAt(&chunk.arrays.runs[slot], &self.wraps), coverage)
     }
 
     #[inline]
-    pub(super) fn run_writer_and_coverage(&self, id: u32) -> (&Run, &RunWriter, Coverage<'_>) {
+    pub(super) fn run_writer_and_coverage(&self, id: u32) -> (RunAt<'_>, &RunWriter, Coverage<'_>) {
         let id = id as usize;
         let chunk = self.chunk(id >> RUN_CHUNK_BITS);
         let slot = id & (RUN_CHUNK - 1);
@@ -408,7 +417,8 @@ impl RunSlab {
             slot,
             words: self.words,
         };
-        (&arrays.runs[slot], &arrays.writers[slot], coverage)
+        let r = RunAt(&arrays.runs[slot], &self.wraps);
+        (r, &arrays.writers[slot], coverage)
     }
 
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
@@ -467,12 +477,7 @@ impl RunSlab {
     }
 
     pub(super) fn hot_get(&self, v: u64) -> Option<&HotCoverage> {
-        hot_slot(v).and_then(|s| self.hot_slot_ref(s))
-    }
-
-    #[cold]
-    fn hot_slot_ref(&self, s: usize) -> Option<&HotCoverage> {
-        self.hot.get().and_then(|p| p.0[s].get()).map(Box::as_ref)
+        hot_slot(v).and_then(|s| Some(&**self.hot.get()?.0[s].get()?))
     }
 }
 

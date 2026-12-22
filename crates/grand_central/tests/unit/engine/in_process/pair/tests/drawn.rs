@@ -620,29 +620,36 @@ fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_pair_wi
 }
 
 fn turns_inside_the_admission(summed: bool) {
-    use smg_worker::runtime::PoolRoutingSummary;
-
     use crate::engine::records::RECORDS_WRITTEN;
 
     for (preset, drawn) in [("random", 5), ("passthrough", 5), ("power_of_two", 4)] {
         let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
-        if summed {
-            host.lists = [&host.prefills, &host.decodes].map(|list| {
-                let summary = PoolRoutingSummary::from_workers(list);
-                PublishedList::with_summary(Arc::clone(list), summary)
-            });
+        if !summed {
+            host.lists =
+                [&host.prefills, &host.decodes].map(|list| PublishedList::new(Arc::clone(list)));
         }
+        assert!(host
+            .lists
+            .iter()
+            .all(|list| list.summary().is_some() == summed));
+        let expected = if summed { drawn } else { 16 };
         let turned = host.prefills[..7].iter().chain(&host.decodes[..7]);
         let turning = Turning(turned.cloned().collect());
         for seed in 0..32 {
             for worker in &turning.0 {
                 worker.set_status(WorkerStatus::Ready);
             }
+            RECORDS_WRITTEN.with(|written| written.set(0));
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
+            assert_eq!(
+                RECORDS_WRITTEN.with(Cell::get),
+                expected,
+                "{preset}, first, summed={summed}"
+            );
             RECORDS_WRITTEN.with(|written| written.set(0));
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
             let written = RECORDS_WRITTEN.with(Cell::get);
-            assert_eq!(written, drawn, "{preset}: decided by its draws");
+            assert_eq!(written, expected, "{preset}, summed={summed}");
             let decision = host.decide(&turning, seed, None);
             assert_eq!(host.picked(&decision), (7, 7), "{preset}, seed {seed}");
         }
@@ -1029,6 +1036,200 @@ fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
             assert_eq!(
                 host.engine.conversions(host.lists[1].lent()),
                 u64::from(decision >= 4)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccounted_load() {
+    use openai_protocol::model_card::ModelCard;
+
+    let make_decode = |url: String| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let prefills: Arc<[Arc<dyn Worker>]> = (0..8)
+        .map(|at| worker(format!("grpc://prefill-{at}:9000"), WorkerType::Prefill))
+        .collect();
+    let decodes: Arc<[Arc<dyn Worker>]> = (0..8)
+        .map(|at| make_decode(format!("grpc://decode-{at}:9000")))
+        .collect();
+    let host = Host::over(
+        (presets("power_of_two", "power_of_two"), Arc::default()),
+        prefills,
+        decodes,
+    );
+    let off_list = make_decode("grpc://off-list-decode:9000".to_owned());
+    for (i, w) in host.decodes.iter().enumerate() {
+        let n = if i % 2 == 0 { 2 } else { 3 };
+        for _ in 0..n {
+            w.increment_load();
+        }
+    }
+    for _ in 0..8 {
+        off_list.increment_load();
+    }
+    let make_load = |running: i32, active: f64| {
+        let mut load = one_rank_load(0, active, 0.0);
+        load.loads[0].num_running_reqs = running;
+        load.loads[0].max_total_num_tokens = 1_000_000;
+        load.loads[0].active_token_usage = Some(active);
+        load
+    };
+    let mut entries: Vec<_> = host
+        .decodes
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let load = if i % 2 == 0 {
+                make_load(2, 0.40)
+            } else {
+                make_load(0, 0.0)
+            };
+            (w.url().to_owned(), load)
+        })
+        .collect();
+    entries.push((off_list.url().to_owned(), make_load(8, 0.10)));
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        if url == off_list.url() {
+            Some(Arc::clone(&off_list))
+        } else {
+            host.decodes.iter().find(|w| w.url() == url).cloned()
+        }
+    });
+    assert_eq!(
+        loads.decode_active_kv_mean(MODEL),
+        106_250,
+        "off-list report moves model-a bucket mean from 200,000 to (1,600,000 + 100,000) / 16"
+    );
+    let classes = every(8, 8);
+    let every_prefill: Vec<u32> = (0..8).collect();
+    let every_decode: Vec<u32> = (0..8).collect();
+    let now = Instant::now();
+    let run = |seed: u64, places: [Option<&[u32]>; 2], admission: &dyn PairAdmission| {
+        let [prefill, decode] = &host.lists;
+        let lists = PairLists {
+            prefill: prefill.lent(),
+            decode: decode.lent(),
+            classes: &classes,
+            admission,
+            prefill_places: places[0],
+            decode_places: places[1],
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts { seed, ..facts() },
+            constraints: Constraints::default(),
+        };
+        lists.decide(&host.engine, Some(&loads), now, &mut request, None)
+    };
+    for seed in 0..64 {
+        let drawn = run(seed, [None, None], &OPEN);
+        let whole_none = run(seed, [Some(&every_prefill), None], &OPEN);
+        let whole_all = run(seed, [None, Some(&every_decode)], &OPEN);
+        assert_eq!(
+            format!("{drawn:?}"),
+            format!("{whole_none:?}"),
+            "seed {seed}: drawn and whole (decode_places=None) must agree"
+        );
+        assert_eq!(
+            format!("{drawn:?}"),
+            format!("{whole_all:?}"),
+            "seed {seed}: drawn and whole (decode_places=all) must agree"
+        );
+    }
+
+    // When an exact RefusedSet narrows the decode pool to two survivors (0 and 1), the accelerated
+    // drawn path (4 RECORDS_WRITTEN) and whole passes must use the same pair-scoped active KV mean
+    // and both pick decoder 0 over decoder 1.
+    use crate::engine::{records::RECORDS_WRITTEN, refused_places::RefusedSet};
+
+    #[derive(Debug)]
+    struct ExactTwoDecodes {
+        prefills: RefusedSet,
+        decodes: RefusedSet,
+    }
+    impl PairAdmission for ExactTwoDecodes {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, decode: usize) -> bool {
+            decode < 2
+        }
+        fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
+            (Some(&self.prefills), Some(&self.decodes))
+        }
+    }
+    let refused_decodes = RefusedSet::new(8);
+    for at in 2..8 {
+        refused_decodes.refuse(at);
+    }
+    let only_two = ExactTwoDecodes {
+        prefills: RefusedSet::new(8),
+        decodes: refused_decodes,
+    };
+    let expected_decode = worker_id(host.decodes[0].as_ref());
+    let run_at = |seed: u64, places: [Option<&[u32]>; 2], at: Instant| {
+        let [prefill, decode] = &host.lists;
+        let lists = PairLists {
+            prefill: prefill.lent(),
+            decode: decode.lent(),
+            classes: &classes,
+            admission: &only_two,
+            prefill_places: places[0],
+            decode_places: places[1],
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts { seed, ..facts() },
+            constraints: Constraints::default(),
+        };
+        lists.decide(&host.engine, Some(&loads), at, &mut request, None)
+    };
+    for seed in 0..32 {
+        let at = now + Duration::from_micros((seed + 1) * WINDOW_MICROS);
+        for (label, places) in [
+            ("drawn", [None, None]),
+            ("whole_none", [Some(&every_prefill[..]), None]),
+            ("whole_all", [None, Some(&every_decode[..])]),
+        ] {
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let decision = run_at(seed, places, at);
+            if label == "drawn" {
+                assert_eq!(
+                    RECORDS_WRITTEN.with(Cell::get),
+                    4,
+                    "seed {seed}: two-survivor RefusedSet must stay on accelerated drawn path"
+                );
+            }
+            let picked = decision
+                .pick()
+                .expect("a pick")
+                .targets
+                .first()
+                .expect("a target")
+                .pair
+                .expect("a pair")
+                .decode_id;
+            assert_eq!(
+                picked, expected_decode,
+                "seed {seed} ({label}): two-survivor RefusedSet must pick decoder 0"
             );
         }
     }
@@ -1508,13 +1709,19 @@ fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
         let whole = over_its_rows(preset);
         assert_eq!(written, whole, "{preset}: inside the list's window");
         let others = Host::under((presets(preset, preset), Arc::default()), 8, 8);
-        let another = PublishedList::new(Arc::clone(&others.prefills));
+        let another = PublishedList::with_summary(
+            Arc::clone(&others.prefills),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&others.prefills),
+        );
         let refused = std::mem::replace(&mut host.lists[0], another);
         stamped_at(&host, start, 2_000);
         assert!(host.decide(&OPEN, 3, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 4);
         assert!(by_its_draws(written), "{preset}: another list, {written}");
-        host.lists[0] = PublishedList::new(Arc::clone(&host.prefills));
+        host.lists[0] = PublishedList::with_summary(
+            Arc::clone(&host.prefills),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&host.prefills),
+        );
         stamped_at(&host, start, 3_000);
         assert!(host.decide(&OPEN, 5, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 6);
@@ -2415,7 +2622,7 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
 
     use smg_worker::test_support::{count_worker_reads, ready_worker};
 
-    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
+    use crate::engine::records::RECORDS_WRITTEN;
 
     let reads = Arc::new(AtomicUsize::new(0));
     let mut host = Host::under((presets("least_load", "least_load"), Arc::default()), 8, 8);
@@ -2456,38 +2663,46 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
     let gates = RevalidationGates::new(8, 8, false, || {
         unrelated.set_status(WorkerStatus::NotReady);
     });
-    AVAILABILITY_PROBED.with(|probed| probed.set(0));
     RECORDS_WRITTEN.with(|written| written.set(0));
     assert!(rested.decide(&gates, 1, None).pick().is_some());
-    assert_eq!(
-        AVAILABILITY_PROBED.with(Cell::get),
-        0,
-        "resting summed pair must probe no worker availability when an unrelated pool publishes"
-    );
     assert_eq!(
         RECORDS_WRITTEN.with(Cell::get),
         0,
         "resting summed pair must keep standing in O(1) when an unrelated pool publishes"
     );
 
+    let drawn_reads = Arc::new(AtomicUsize::new(0));
     let mut drawn = Host::under(
         (presets("power_of_two", "power_of_two"), Arc::default()),
         8,
         8,
     );
-    with_optional_summary(&mut drawn, false);
     drawn.decodes[7].set_status(WorkerStatus::Draining);
+    let drawn_prefills: Arc<[Arc<dyn Worker>]> = drawn
+        .prefills
+        .iter()
+        .map(|w| count_worker_reads(Arc::clone(w), Arc::clone(&drawn_reads)))
+        .collect();
+    let drawn_decodes: Arc<[Arc<dyn Worker>]> = drawn
+        .decodes
+        .iter()
+        .map(|w| count_worker_reads(Arc::clone(w), Arc::clone(&drawn_reads)))
+        .collect();
+    drawn.lists = [
+        PublishedList::new(drawn_prefills),
+        PublishedList::new(drawn_decodes),
+    ];
     let unrelated = ready_worker("http://unrelated-c:8000", "other");
     let gates = RevalidationGates::new(8, 8, false, || {
         unrelated.set_status(WorkerStatus::NotReady);
     });
-    AVAILABILITY_PROBED.with(|probed| probed.set(0));
+    drawn_reads.store(0, Ordering::Relaxed);
     RECORDS_WRITTEN.with(|written| written.set(0));
     assert!(drawn.decide(&gates, 0, None).pick().is_some());
     assert_eq!(
-        AVAILABILITY_PROBED.with(Cell::get),
+        drawn_reads.load(Ordering::Relaxed),
         16,
-        "unsummarized power_of_two draw fallback must not repeat availability scans after admission"
+        "unsummarized power_of_two draw fallback must read each worker once with no availability scan"
     );
     assert_eq!(
         RECORDS_WRITTEN.with(Cell::get),
@@ -2500,7 +2715,7 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
 fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at_rest() {
     use std::cell::Cell;
 
-    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
+    use crate::engine::records::RECORDS_WRITTEN;
 
     let places = [0u32, 1, 2, 3, 4, 5, 6, 7];
     let mut host = Host::under((presets("random", "random"), Arc::default()), 8, 8);
@@ -2522,7 +2737,6 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
         let gates = RevalidationGates::new(8, 8, true, || {
             restore.set_status(WorkerStatus::Ready);
         });
-        AVAILABILITY_PROBED.with(|probed| probed.set(0));
         RECORDS_WRITTEN.with(|written| written.set(0));
         let decision = host.decide_among(
             &gates,
@@ -2533,18 +2747,13 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
         );
         assert!(decision.pick().is_some(), "seed={seed}");
         assert_eq!(
-            AVAILABILITY_PROBED.with(Cell::get),
-            0,
-            "seed={seed}: summary-backed recovery must not scan worker availability"
-        );
-        assert_eq!(
             RECORDS_WRITTEN.with(Cell::get),
             0,
             "seed={seed}: summary-backed recovery after failed draw probe must stay at rest"
         );
     }
 
-    for (prefill_summed, expected_probes) in [(false, 16), (true, 8)] {
+    for prefill_summed in [false, true] {
         let mut fallback = Host::under((presets("random", "random"), Arc::default()), 8, 8);
         with_optional_summary(&mut fallback, false);
         if prefill_summed {
@@ -2557,7 +2766,6 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
         let gates = RevalidationGates::new(8, 8, true, || {
             restore.set_status(WorkerStatus::Ready);
         });
-        AVAILABILITY_PROBED.with(|probed| probed.set(0));
         RECORDS_WRITTEN.with(|written| written.set(0));
         assert!(fallback
             .decide_among(
@@ -2569,11 +2777,6 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
             )
             .pick()
             .is_some());
-        assert_eq!(
-            AVAILABILITY_PROBED.with(Cell::get),
-            expected_probes,
-            "prefill_summed={prefill_summed}: failed draw probe must not repeat availability scans after admission"
-        );
         assert_eq!(
             RECORDS_WRITTEN.with(Cell::get),
             16,

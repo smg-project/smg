@@ -375,13 +375,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Ok(Some(answer.decision))
     }
 
-    /// A pick not taken, also where `sendable` panics, is released as
-    /// [`ReleaseReason::CommitFailed`] and `stands_again` gets the restored handle; the panic goes
-    /// on to the caller.
+    /// A pick not taken, also where `sendable` panics, hands the rejected decode to `stands_again`
+    /// and restores the handle; the panic goes on to the caller.
     #[cfg(feature = "in-process")]
     pub(crate) fn decode_placed_under(
         &mut self,
-        now: Instant,
         decide: impl FnOnce(
             &D::Target,
             GatewayId,
@@ -405,15 +403,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if first.and_then(|index| self.take_decode(index)).is_some() {
             return Ok(None);
         }
-        self.released_decode(ReleaseReason::CommitFailed, now);
         let unsent = self.decided.decision;
+        let recovered = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(held) = self.held() {
+                stands_again(&held);
+            }
+        }));
         (self.decided.decision, self.decided.lease) = (decision, lease);
         (self.decided.decode_session, self.stated, self.index) = before;
         (self.target, self.decode) = (target, chosen);
-        // The handle stands as before the call, and its door hears so,
-        // behind the release and on both roads.
-        if let Some(held) = self.held() {
-            stands_again(&held);
+        if let Err(panic) = recovered {
+            resume_unwind(panic);
         }
         match walked {
             Ok(_) => Ok(Some(unsent)),
