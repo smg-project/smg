@@ -387,8 +387,29 @@ impl Members {
         &self,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &ByRole {
-        self.by_role
-            .get_or_init(|| self.with_cells(self.cut(&state(&self.members), true)))
+        self.by_role.get_or_init(|| {
+            let cut = self.cut(&state(&self.members), |reach| {
+                #[cfg(feature = "controller")]
+                {
+                    self.staged_reach
+                        .as_ref()
+                        .filter(|pre| (0..4).all(|at| pre[at].same_workers(&reach[at])))
+                        .map_or_else(
+                            || {
+                                #[cfg(test)]
+                                if !self.members.is_empty() {
+                                    STAGED_REACH_MISSES.with(|n| n.set(n.get() + 1));
+                                }
+                                Arc::new(reach.map(ListReach::lazy))
+                            },
+                            Arc::clone,
+                        )
+                }
+                #[cfg(not(feature = "controller"))]
+                Arc::new(reach.map(ListReach::new))
+            });
+            self.with_cells(cut)
+        })
     }
 
     #[inline]
@@ -420,7 +441,8 @@ impl Members {
 
     fn init_staged(&self, model: Option<&str>) {
         if let Some(stated) = staged_for(&self.members) {
-            let by_role = self.with_cells(self.cut(&stated, false));
+            let cut = self.cut(&stated, |reach| Arc::new(reach.map(ListReach::new)));
+            let by_role = self.with_cells(cut);
             #[cfg(not(feature = "controller"))]
             let _ = model;
             #[cfg(feature = "controller")]
@@ -478,7 +500,11 @@ impl Members {
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
-    fn cut(&self, stated: &[Option<Stated>], lazy: bool) -> Arc<Cut> {
+    fn cut(
+        &self,
+        stated: &[Option<Stated>],
+        reach_of: impl FnOnce([Vec<Reach>; 4]) -> Arc<[ListReach; 4]>,
+    ) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
@@ -496,29 +522,10 @@ impl Members {
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
-        #[cfg(not(all(test, feature = "controller")))]
-        let _ = lazy;
-        #[cfg(feature = "controller")]
-        let reach = self
-            .staged_reach
-            .as_ref()
-            .filter(|pre| (0..4).all(|at| pre[at].same_workers(&reach[at])))
-            .map_or_else(
-                || {
-                    #[cfg(test)]
-                    if lazy && !self.members.is_empty() {
-                        STAGED_REACH_MISSES.with(|n| n.set(n.get() + 1));
-                    }
-                    Arc::new(reach.map(ListReach::new))
-                },
-                Arc::clone,
-            );
-        #[cfg(not(feature = "controller"))]
-        let reach = Arc::new(reach.map(ListReach::new));
         Arc::new(Cut {
             workers: workers.map(Into::into),
             facts: facts.map(Into::into),
-            reach,
+            reach: reach_of(reach),
             decode_members,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),

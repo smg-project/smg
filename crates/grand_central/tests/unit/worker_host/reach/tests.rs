@@ -339,11 +339,15 @@ impl ListReach {
         gateway: Option<GatewayId>,
         wires: WireModes,
     ) -> Option<&[u32]> {
-        let index = match (&self.local, gateway) {
+        let slices = match (&self.local, gateway) {
             (None, None) => &self.by_wire,
             (Some(local), None) => &local.any.index,
             (Some(local), Some(gw)) => &local.owners.get(&gw)?.index,
             (None, Some(_)) => return None,
+        };
+        let index = match slices {
+            super::cache::WireSlices::Staged(index) => index,
+            super::cache::WireSlices::Lazy(cell) => cell.get()?,
         };
         let slots = index.slots.as_deref()?;
         let slice = &*slots[usize::from(wires.bits() & index.or.bits())];

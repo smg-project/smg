@@ -1,5 +1,7 @@
 use std::{ptr, sync::Barrier};
 
+use smg_worker::registry::Generation;
+
 use super::*;
 
 #[test]
@@ -937,7 +939,7 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     );
 
     // Removing a worker before a stale uncut fleet generation is lazily cut counts a staging miss
-    // and falls back to rebuilding the wire index aligned with the remaining workers.
+    // and defers wire indexing until a wire-filtered projection actually asks for it.
     upsert("stale-http", "model-c", any(HTTP));
     let stale_fleet = objects.registry().global_generation();
     assert!(!stale_fleet.is_cut());
@@ -951,9 +953,37 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
     let _ = Members::take_staged_reach_misses();
     let stale_lent = objects.lent(&stale_fleet, Role::Single);
     let stale_reach = objects.reach(&stale_fleet, Role::Single);
+    let expected_stale_urls: Vec<&str> = stale_fleet
+        .members()
+        .iter()
+        .map(|w| w.url())
+        .filter(|url| *url != "http://stale-http:8000")
+        .collect();
+    assert_eq!(expected_stale_urls.len() + 1, stale_fleet.members().len());
+    let actual_stale_urls: Vec<&str> = stale_lent.workers.iter().map(|w| w.url()).collect();
+    assert_eq!(actual_stale_urls, expected_stale_urls);
     assert_eq!(stale_reach.worker_count(), stale_lent.workers.len());
     assert_eq!(Members::take_staged_reach_misses(), 1);
-    assert!(ListReach::take_wire_index_builds() >= 1);
+    assert_eq!(
+        Answer::from(buffers.taken(stale_reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    let expected_stale_any: Vec<u32> = (0_u32..)
+        .zip(stale_lent.workers.iter())
+        .filter(|(_, w)| !w.url().contains("local-"))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        Answer::from(buffers.taken(stale_reach, plain(OTHER), std::iter::empty())),
+        held(Some(&expected_stale_any), &[], &[])
+    );
+    assert_eq!(
+        ListReach::take_wire_index_builds(),
+        0,
+        "unfiltered asks on a stale cut must build zero wire indexes"
+    );
+    assert_eq!(stale_reach.published_wire_slice(None, HTTP), None);
+    assert_eq!(stale_reach.published_wire_slice(Some(ASKER), HTTP), None);
     let expected_stale_http: Vec<u32> = (0_u32..)
         .zip(stale_lent.workers.iter())
         .filter(|(_, w)| w.url().contains("-http"))
@@ -963,13 +993,27 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
         Answer::from(buffers.taken(stale_reach, stating(ASKER, HTTP), std::iter::empty())),
         held(Some(&expected_stale_http), &[], &[])
     );
-    assert_eq!(stale_reach.takes_calls(), 0);
+    assert_eq!(ListReach::take_wire_index_builds(), 2);
+    assert!(stale_reach.published_wire_slice(None, HTTP).is_some());
+    assert!(stale_reach
+        .published_wire_slice(Some(ASKER), HTTP)
+        .is_some());
+    assert_eq!(
+        Answer::from(buffers.taken(stale_reach, stating(ASKER, HTTP), std::iter::empty())),
+        held(Some(&expected_stale_http), &[], &[])
+    );
+    assert_eq!(
+        (
+            ListReach::take_wire_index_builds(),
+            Members::take_staged_reach_misses(),
+            stale_reach.takes_calls()
+        ),
+        (0, 0, 0)
+    );
 }
 
 #[test]
-fn uncarried_fleet_outside_enter_staged_counts_miss_and_builds_wire_index() {
-    use smg_worker::registry::Generation;
-
+fn uncarried_fleet_outside_enter_staged_counts_miss_and_defers_wire_index() {
     let store = MemoryStore::new();
     let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
     let upsert = |name: &str, model: &str, reach: Reach| {
@@ -1008,8 +1052,23 @@ fn uncarried_fleet_outside_enter_staged_counts_miss_and_builds_wire_index() {
 
     let lent = objects.lent(&unstaged, Role::Single);
     let reach = objects.reach(&unstaged, Role::Single);
+    let expected_urls: Vec<&str> = fleet.members().iter().map(|w| w.url()).collect();
+    let actual_urls: Vec<&str> = lent.workers.iter().map(|w| w.url()).collect();
+    assert_eq!(actual_urls, expected_urls);
+    assert_eq!(actual_urls.len(), 3);
     assert_eq!(Members::take_staged_reach_misses(), 1);
-    assert!(ListReach::take_wire_index_builds() >= 1);
+    let mut buffers = GatewayPlaces::default();
+    assert_eq!(
+        Answer::from(buffers.taken(reach, plain(ASKER), std::iter::empty())),
+        held(None, &[], &[])
+    );
+    assert_eq!(
+        ListReach::take_wire_index_builds(),
+        0,
+        "unfiltered fallback cut must build zero wire indexes"
+    );
+    assert_eq!(reach.published_wire_slice(None, HTTP), None);
+    assert_eq!(reach.published_wire_slice(None, GRPC), None);
     let expected_http: Vec<u32> = (0_u32..)
         .zip(lent.workers.iter())
         .filter(|(_, w)| w.url().contains("a-http"))
@@ -1020,22 +1079,30 @@ fn uncarried_fleet_outside_enter_staged_counts_miss_and_builds_wire_index() {
         .filter(|(_, w)| w.url().contains("grpc"))
         .map(|(p, _)| p)
         .collect();
-    let http_slice = reach
-        .published_wire_slice(None, HTTP)
-        .expect("fallback builds HTTP wire slice");
-    let grpc_slice = reach
-        .published_wire_slice(None, GRPC)
-        .expect("fallback builds gRPC wire slice");
-    assert_eq!(http_slice, expected_http.as_slice());
-    assert_eq!(grpc_slice, expected_grpc.as_slice());
-    let mut buffers = GatewayPlaces::default();
     let Taken::Held(held_http) = buffers.taken(reach, stating(ASKER, HTTP), std::iter::empty())
     else {
         panic!("expected narrowed HTTP slice");
     };
+    assert_eq!(ListReach::take_wire_index_builds(), 1);
+    let http_slice = reach
+        .published_wire_slice(None, HTTP)
+        .expect("wire-filtered fallback builds HTTP wire slice on demand");
+    let grpc_slice = reach
+        .published_wire_slice(None, GRPC)
+        .expect("wire-filtered fallback builds gRPC wire slice on demand");
+    assert_eq!(http_slice, expected_http.as_slice());
+    assert_eq!(grpc_slice, expected_grpc.as_slice());
     assert!(ptr::eq(
         held_http.places.expect("narrowed HTTP").as_ptr(),
         http_slice.as_ptr()
+    ));
+    let Taken::Held(held_grpc) = buffers.taken(reach, stating(ASKER, GRPC), std::iter::empty())
+    else {
+        panic!("expected narrowed gRPC slice");
+    };
+    assert!(ptr::eq(
+        held_grpc.places.expect("narrowed gRPC").as_ptr(),
+        grpc_slice.as_ptr()
     ));
     assert_eq!(
         (
