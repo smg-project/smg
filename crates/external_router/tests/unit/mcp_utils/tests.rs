@@ -1880,6 +1880,27 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             headers: HashMap::new(),
             allowed_tools: None,
         },
+        McpServerInput {
+            label: "https://alice:one;http:two@host/mcp".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "'https://host/mcp?filter=in('a','https://two/path')&api_key=test'".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "url=\"https://token@tools.example:8443\",env=\"prod\"".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
     ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
@@ -1926,6 +1947,8 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "q\"s3cr3t",
             "qtok",
             "buser",
+            "one;http:two",
+            "api_key=test",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1957,6 +1980,9 @@ async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
             "Ignoring MCP tool 'https://host/q': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool '`https://one/mcp`,`https://two/mcp`': no server_url and no connected MCP server of that name",
             "Ignoring MCP tool '{https://***@one:8443},{https://***@two:8443}': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool ''https://host/mcp'': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'url=\"https://***@tools.example:8443\",env=\"prod\"': no server_url and no connected MCP server of that name",
         ] {
             if !lines.iter().any(|line| line.contains(expected)) {
                 return Err(format!("missing expected warning '{expected}' in {lines:?}"));
@@ -2043,6 +2069,19 @@ fn prefixed_and_wrapped_url_labels_are_redacted() {
         (
             "<https://pwuser:p<w>s3cr3t@one/pw>,<https:/pwuser2@two/pw>",
             "<https://***@one/pw>,<https://***@two/pw>",
+        ),
+        (
+            "https://alice:one;http:two@host/mcp",
+            "https://***@host/mcp",
+        ),
+        ("wss://alice:one;http:two@host/mcp", "wss://***@host/mcp"),
+        (
+            "'https://host/mcp?filter=in('a','https://two/path')&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "url=\"https://token@tools.example:8443\",env=\"prod\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod\"",
         ),
         ("  team  ", "  team  "),
         ("team:prod@v2", "team:prod@v2"),

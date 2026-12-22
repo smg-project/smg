@@ -198,40 +198,146 @@ fn http_scheme_len(bytes: &[u8]) -> Option<usize> {
     })
 }
 
-fn is_closing_delim(text: &str, at: usize, allow_bare_http: bool, skip_before: &mut usize) -> bool {
-    if at < *skip_before {
+#[derive(Default)]
+struct ScanCache {
+    authority_at: (usize, Option<usize>),
+    quote_parity: (usize, usize, u8),
+}
+
+fn quote_bit(b: u8) -> u8 {
+    match b {
+        b'"' => 1,
+        b'\'' => 2,
+        b'`' => 4,
+        _ => 0,
+    }
+}
+
+impl ScanCache {
+    fn has_authority_at(&mut self, text: &str, at: usize) -> bool {
+        if at >= self.authority_at.0 {
+            let end = text[at..]
+                .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c.is_control())
+                .map_or(text.len(), |i| at + i);
+            self.authority_at = (end, text[at..end].rfind('@').map(|i| at + i));
+        }
+        self.authority_at.1.is_some_and(|pos| pos >= at)
+    }
+
+    fn remaining_quote_even(&mut self, text: &str, from: usize, close: u8) -> bool {
+        let bit = quote_bit(close);
+        if bit == 0 {
+            return true;
+        }
+        if from >= self.quote_parity.1 || from < self.quote_parity.0 {
+            let end = text[from..]
+                .find(|c: char| c.is_whitespace() || c.is_control())
+                .map_or(text.len(), |i| from + i);
+            let mask = text.as_bytes()[from..end]
+                .iter()
+                .fold(0, |m, &b| m ^ quote_bit(b));
+            self.quote_parity = (from, end, mask);
+        } else {
+            self.quote_parity.2 = text.as_bytes()[self.quote_parity.0..from]
+                .iter()
+                .fold(self.quote_parity.2, |m, &b| m ^ quote_bit(b));
+            self.quote_parity.0 = from;
+        }
+        self.quote_parity.2 & bit == 0
+    }
+}
+
+fn starts_with_named_field(rest: &str) -> bool {
+    let Some(s) = rest
+        .trim_start_matches([')', ']', '}', '>'])
+        .strip_prefix([',', ';'])
+    else {
+        return false;
+    };
+    let (quote, b) = match s.as_bytes() {
+        [q @ (b'"' | b'\''), tail @ ..] => (Some(*q), tail),
+        b => (None, b),
+    };
+    let n = b
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c))
+        .count();
+    let valid_name = n > 0 && (b[0].is_ascii_alphabetic() || b[0] == b'_');
+    let tail = match quote {
+        Some(q) if b.get(n) == Some(&q) => &b[n + 1..],
+        Some(_) => return false,
+        None => &b[n..],
+    };
+    valid_name && matches!(tail.first(), Some(b'=' | b':'))
+}
+
+fn is_closing_delim(
+    text: &str,
+    at: usize,
+    close: u8,
+    allow_bare_http: bool,
+    (in_query, in_path, nested): (bool, bool, bool),
+    skip: &mut (usize, usize),
+    cache: &mut ScanCache,
+) -> bool {
+    let rest = &text[at + 1..];
+    if in_query && quote_bit(close) != 0 && rest.as_bytes().first() == Some(&close) {
         return false;
     }
-    let rest = &text[at + 1..];
-    let after_punct = if allow_bare_http {
-        rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\'', '"', '>'])
-    } else {
-        rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\''])
-    };
-    let had_punct = after_punct.len() != rest.len();
-    let Some(next) = after_punct.chars().next() else {
-        return true;
-    };
-    if next.is_whitespace()
-        || next.is_control()
-        || (!allow_bare_http && matches!(next, '"' | '<' | '>'))
-    {
-        return true;
+    if at >= skip.0 {
+        let after = if allow_bare_http {
+            rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\'', '"', '>'])
+        } else {
+            rest.trim_start_matches([',', '.', ';', ':', ')', ']', '}', '\''])
+        };
+        let Some(next) = after.chars().next() else {
+            return true;
+        };
+        if next.is_whitespace()
+            || next.is_control()
+            || (!allow_bare_http && matches!(next, '"' | '<' | '>'))
+        {
+            return true;
+        }
+        skip.0 = text.len() - after.len();
     }
+    if nested || at < skip.1 {
+        return false;
+    }
+    let after_punct = &text[skip.0..];
+    let had_punct = after_punct.len() != rest.len();
     let after_open = after_punct
         .strip_prefix(['(', '[', '{', '<'])
         .unwrap_or(after_punct);
     let after_open = after_open
         .strip_prefix(['`', '\'', '"'])
         .unwrap_or(after_open);
-    let is_scheme = (had_punct || after_open.len() != after_punct.len()) && {
-        let next_bytes = after_open.as_bytes();
-        starts_with_scheme(next_bytes) || (allow_bare_http && http_scheme_len(next_bytes).is_some())
-    };
-    if !is_scheme {
-        *skip_before = text.len() - after_punct.len();
+    let next_bytes = after_open.as_bytes();
+    let is_scheme = (had_punct || after_open.len() != after_punct.len())
+        && (starts_with_scheme(next_bytes)
+            || (allow_bare_http && http_scheme_len(next_bytes).is_some()))
+        && (!in_query
+            || cache.remaining_quote_even(text, at + 1, close)
+            || (close == b'`' && {
+                let end = after_open
+                    .find(|c: char| c == '`' || c.is_whitespace() || c.is_control())
+                    .unwrap_or(after_open.len());
+                after_open[..end].contains(['?', '#'])
+            }));
+    let is_field = allow_bare_http
+        && starts_with_named_field(rest)
+        && if in_query {
+            quote_bit(close) != 0 && cache.remaining_quote_even(text, at + 1, close)
+        } else {
+            in_path
+                || !cache.has_authority_at(text, at + 1)
+                || cache.remaining_quote_even(text, at + 1, close)
+        };
+    if is_scheme || is_field {
+        return true;
     }
-    is_scheme
+    skip.1 = skip.0;
+    false
 }
 
 fn url_span_end(
@@ -239,6 +345,7 @@ fn url_span_end(
     scheme_start: usize,
     after_prefix: usize,
     allow_bare_http: bool,
+    cache: &mut ScanCache,
 ) -> usize {
     let bytes = text.as_bytes();
     let prev = scheme_start.checked_sub(1).map(|i| bytes[i]);
@@ -252,25 +359,60 @@ fn url_span_end(
         Some(b'\'') if allow_bare_http => Some((None, b'\'')),
         _ => None,
     };
-    let (mut end, mut in_query, mut depth, mut skip_before) = (text.len(), false, 0usize, 0usize);
+    let authority_start = after_prefix
+        + bytes[after_prefix..]
+            .iter()
+            .take_while(|&&b| matches!(b, b'/' | b'\\'))
+            .count();
+    let (mut end, mut in_path, mut in_query, mut depth) = (text.len(), false, false, 0usize);
+    let (mut query_nested, mut inner_quote_open, mut skip) = ([0usize; 3], false, (0usize, 0usize));
     for (offset, ch) in text[after_prefix..].char_indices() {
         let at = after_prefix + offset;
         in_query |= matches!(ch, '?' | '#');
+        in_path |= !in_query && at >= authority_start && ch == '/';
+        let nested = in_query && (query_nested != [0; 3] || inner_quote_open);
         let closing_wrapper = match closing {
             Some((Some(open), _)) if ch == char::from(open) => {
                 depth += 1;
                 false
             }
-            Some((_, close)) if ch == char::from(close) => {
+            Some((open, close)) if ch == char::from(close) => {
                 if depth > 0 {
                     depth -= 1;
                     false
                 } else {
-                    is_closing_delim(text, at, allow_bare_http, &mut skip_before)
+                    let closed = is_closing_delim(
+                        text,
+                        at,
+                        close,
+                        allow_bare_http,
+                        (in_query, in_path, nested),
+                        &mut skip,
+                        cache,
+                    );
+                    if !closed
+                        && in_query
+                        && open.is_none()
+                        && (close != b'`' || bytes.get(at + 1) != Some(&b'&'))
+                    {
+                        inner_quote_open = !inner_quote_open;
+                    }
+                    closed
                 }
             }
             _ => false,
         };
+        if in_query {
+            match ch {
+                '(' => query_nested[0] += 1,
+                ')' => query_nested[0] = query_nested[0].saturating_sub(1),
+                '[' => query_nested[1] += 1,
+                ']' => query_nested[1] = query_nested[1].saturating_sub(1),
+                '{' => query_nested[2] += 1,
+                '}' => query_nested[2] = query_nested[2].saturating_sub(1),
+                _ => {}
+            }
+        }
         let hard_end = ch.is_whitespace()
             || ch.is_control()
             || (!allow_bare_http && matches!(ch, '"' | '<' | '>'))
@@ -295,6 +437,7 @@ fn url_span_end(
                     b',' | b';' | b'`' | b'(' | b'[' | b'{' | b'\'' | b'"' | b'<' | b'>'
                 )
                 && http_scheme_len(&bytes[at..]).is_some()
+                && (in_path || !cache.has_authority_at(text, at))
             {
                 end = at;
                 break;
@@ -341,11 +484,19 @@ fn url_span_end(
 fn next_url_prefix(text: &str, mut pos: usize, allow_bare_http: bool) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     if allow_bare_http {
-        return (pos..bytes.len()).find_map(|at| {
-            (at == 0 || !is_scheme_byte(bytes[at - 1]))
-                .then(|| http_scheme_len(&bytes[at..]).map(|len| (at, at + len)))
-                .flatten()
-        });
+        for at in pos..bytes.len() {
+            if at == 0 || !is_scheme_byte(bytes[at - 1]) {
+                if let Some(len) = http_scheme_len(&bytes[at..]) {
+                    return Some((at, at + len));
+                }
+            }
+            if bytes[at..].starts_with(b"://") {
+                if let Some(start) = scheme_start_before(bytes, pos, at) {
+                    return Some((start, at + 3));
+                }
+            }
+        }
+        return None;
     }
     while let Some(rel) = text[pos..].find("://") {
         let sep = pos + rel;
@@ -360,9 +511,16 @@ fn next_url_prefix(text: &str, mut pos: usize, allow_bare_http: bool) -> Option<
 fn redact_text_urls(text: &str, allow_bare_http: bool) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let (mut copied, mut search) = (0, 0);
+    let mut cache = ScanCache::default();
 
     while let Some((scheme_start, after_prefix)) = next_url_prefix(text, search, allow_bare_http) {
-        let url_end = url_span_end(text, scheme_start, after_prefix, allow_bare_http);
+        let url_end = url_span_end(
+            text,
+            scheme_start,
+            after_prefix,
+            allow_bare_http,
+            &mut cache,
+        );
         if let Cow::Owned(masked) = redacted_url(&text[scheme_start..url_end]) {
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
             buf.push_str(&text[copied..scheme_start]);

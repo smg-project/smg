@@ -228,6 +228,217 @@ fn whitespace_free_url_list_is_scanned_in_linear_time() {
     );
     assert!(matches!(shown, std::borrow::Cow::Borrowed(_)));
     assert_eq!(shown, repeated_braces);
+
+    for (label, adversarial) in [
+        ("bare http list", "http:a,".repeat(150_000)),
+        ("quoted query list", "\"https://a?k=1\",".repeat(65_000)),
+        (
+            "alternating quoted queries",
+            "'https://a?k=1',\"https://a?k=1\",".repeat(32_000),
+        ),
+        (
+            "nested open paren with repeated braces",
+            format!("{{https://a?({}x", "}".repeat(1_000_000)),
+        ),
+        (
+            "repeated quote-comma in query",
+            format!("\"https://a?{}x", "\",".repeat(500_000)),
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let _ = redact_http_urls_in_text(&adversarial);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "expected linear scan of {label} ({} bytes), took {elapsed:?}",
+            adversarial.len()
+        );
+    }
+}
+
+#[test]
+fn http_url_scan_keeps_bare_scheme_inside_unresolved_userinfo() {
+    for (raw, expected) in [
+        (
+            "https://alice:one;http:two@host/mcp",
+            "https://***@host/mcp",
+        ),
+        ("wss://alice:one;http:two@host/mcp", "wss://***@host/mcp"),
+        (
+            "https://alice:one,https:two@host/mcp",
+            "https://***@host/mcp",
+        ),
+        ("https:/alice:one;http:two@host/mcp", "https://***@host/mcp"),
+        ("https:alice:one;http:two@host/mcp", "https://***@host/mcp"),
+        (
+            "https://user:p@ss;http:two@host/mcp",
+            "https://***@host/mcp",
+        ),
+        (
+            "https://alice:one;http:two@host/a,https:/bob:three@other/b",
+            "https://***@host/a,https://***@other/b",
+        ),
+        (
+            "https://host/mcp,http:bob:three@other/mcp",
+            "https://host/mcp,http://***@other/mcp",
+        ),
+        (
+            "https://one,https:/bob:three@other/mcp",
+            "https://one,https://***@other/mcp",
+        ),
+        (
+            "https://ACME\\alice:one;http:two@host/mcp",
+            "<redacted-url>",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in [
+            "alice",
+            "http:two",
+            "https:two",
+            "p@ss",
+            "bob",
+            "three",
+            "ACME",
+        ] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn quoted_query_with_nested_scheme_strips_trailing_parameters() {
+    for (raw, expected) in [
+        (
+            "'https://host/mcp?filter=in('a','https://two/path')&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "\"https://host/mcp?filter=in(\"a\",\"https://two/path\")&api_key=test\"",
+            "\"https://host/mcp\"",
+        ),
+        (
+            "`https://host/mcp?filter=in(`a`,`https://two/path`)&api_key=test`",
+            "`https://host/mcp`",
+        ),
+        (
+            "'https://host/mcp?filter=['a','https://two/path']&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?a='1','https://two/path'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?x=','https://two/path'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "`https://host/mcp?x=`,`https://two/path`&api_key=test`",
+            "`https://host/mcp`",
+        ),
+        (
+            "`https://host/mcp?x=`&api_key=test`,`https://two/path`&api_key=test`",
+            "`https://host/mcp`",
+        ),
+        (
+            "\"https://host/mcp?x=\"a\",api_key=\"test\"\"",
+            "\"https://host/mcp\"",
+        ),
+        (
+            "\"https://host/mcp?x=\",api_key=\"test\"\"",
+            "\"https://host/mcp\"",
+        ),
+        (
+            "'https://host/mcp?filter=in('a','https://two/path')&api_key=test' (prod)",
+            "'https://host/mcp' (prod)",
+        ),
+        (
+            "'https://host/mcp?filter=in('a','https://two/path')&api_key=test','https://three/mcp?k=3'",
+            "'https://host/mcp','https://three/mcp'",
+        ),
+        (
+            "url='https://host/mcp?filter=in('a','https://two/path')&api_key=test',env='prod'",
+            "url='https://host/mcp',env='prod'",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["api_key", "test", "filter"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+    assert_eq!(
+        redact_urls_in_text("`https://host/mcp?filter=in(`a`,`https://two/path`)&api_key=test`"),
+        "`https://host/mcp`"
+    );
+}
+
+#[test]
+fn quoted_url_before_adjacent_named_field_preserves_host_and_field() {
+    for (raw, expected) in [
+        (
+            "url=\"https://token@tools.example:8443\",env=\"prod\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod\"",
+        ),
+        (
+            "url='https://token@tools.example:8443',env='prod'",
+            "url='https://***@tools.example:8443',env='prod'",
+        ),
+        (
+            "url=\"https://token@tools.example:8443\";env=\"prod\"",
+            "url=\"https://***@tools.example:8443\";env=\"prod\"",
+        ),
+        (
+            "url=\"https://token@tools.example:8443?api_key=secret\",env=\"prod\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod\"",
+        ),
+        (
+            "url=\"https://token@tools.example:8443\",env=prod",
+            "url=\"https://***@tools.example:8443\",env=prod",
+        ),
+        (
+            "{\"url\":\"https://token@tools.example:8443\",\"env\":\"prod\"}",
+            "{\"url\":\"https://***@tools.example:8443\",\"env\":\"prod\"}",
+        ),
+        (
+            "{\"url\":\"https://token@tools.example:8443?api_key=secret\",\"env\":\"prod\"}",
+            "{\"url\":\"https://***@tools.example:8443\",\"env\":\"prod\"}",
+        ),
+        (
+            "url=\"https://qtuser:q\"s3cr3t@tools.example:8443\",env=\"prod\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod\"",
+        ),
+        (
+            "url=\"https://host/mcp?x=\"a\",api_key=secret\",env=\"prod\"",
+            "url=\"https://host/mcp\",env=\"prod\"",
+        ),
+        (
+            "url=\"https://host/mcp?x=\"a\"\",env=\"prod\"",
+            "url=\"https://host/mcp\",env=\"prod\"",
+        ),
+        (
+            "url=\"https://token@tools.example:8443\",env=\"prod env\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod env\"",
+        ),
+        (
+            "url=\"https://alice:one;http:two@tools.example:8443\",env=\"prod\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod\"",
+        ),
+        (
+            "\"https://qtuser:q\",env=\"prod\"@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+    ] {
+        let shown = redact_http_urls_in_text(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in [
+            "token", "api_key", "secret", "qtuser", "s3cr3t", "alice", "http:two",
+        ] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
 }
 
 #[test]
