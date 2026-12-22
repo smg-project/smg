@@ -788,25 +788,35 @@ impl LiveState {
             .map_or(0, |entry| u32::from(entry.copies))
     }
 
-    fn hybrid_non_main(&self) -> Vec<u32> {
-        let any_main = self.groups.values().any(|&main| main)
-            || self
-                .rank_signals
-                .values()
-                .any(|(main_shown, _)| *main_shown);
-        let mut out = Vec::new();
+    fn hybrid_non_main(&self) -> Vec<(Option<i32>, Vec<u32>)> {
+        let mut out: Vec<(Option<i32>, Vec<u32>)> = Vec::new();
         for (&(rank, group), &main) in &self.groups {
-            if main || out.contains(&group) {
+            if main {
                 continue;
             }
-            let hybrid = any_main
+            let (rank_main, has_signals) = match self.rank_signals.get(&rank) {
+                Some((main_shown, signals)) => (*main_shown, !*main_shown && !signals.is_empty()),
+                None => (false, false),
+            };
+            if has_signals {
+                continue;
+            }
+            let rank_main = rank_main || self.groups.iter().any(|(&(r, _), &m)| r == rank && m);
+            let hybrid = rank_main
                 || self.ranks.get(&rank).is_some_and(|blocks| {
                     blocks.iter().any(|entry| {
                         entry.lane == group + 1 && entry.token_pool == TOKEN_POOL_EMPTY
                     })
                 });
             if hybrid {
-                out.push(group);
+                match out.iter_mut().find(|(r, _)| *r == rank) {
+                    Some((_, groups)) => {
+                        if !groups.contains(&group) {
+                            groups.push(group);
+                        }
+                    }
+                    None => out.push((rank, vec![group])),
+                }
             }
         }
         out
@@ -984,7 +994,7 @@ pub(crate) struct SnapshotCopy {
     ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     at: usize,
     blocks: u64,
-    hybrid_non_main: Vec<u32>,
+    hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
     window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
@@ -1012,7 +1022,7 @@ pub(crate) struct SnapshotEntry {
 pub struct Snapshot {
     pub(crate) ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     pub(crate) blocks: u64,
-    pub(crate) hybrid_non_main: Vec<u32>,
+    pub(crate) hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
     pub(crate) window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
@@ -1035,7 +1045,7 @@ pub struct SnapshotChunks {
     ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)>,
     cuts: Vec<(usize, usize, usize)>,
     stamps: Vec<(Option<i32>, u64, u64)>,
-    hybrid_non_main: Vec<u32>,
+    hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
     window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
     count: u32,
     next: u32,
@@ -1192,14 +1202,20 @@ impl SnapshotChunks {
             });
         }
         if let Some(&(rank_index, start, end)) = self.cuts.get(index as usize) {
+            let rank = self.ranks[rank_index].0;
+            let hybrid_non_main = self
+                .hybrid_non_main
+                .iter()
+                .find(|(r, _)| *r == rank)
+                .map_or(&[][..], |(_, groups)| groups.as_slice());
             let signals = self
                 .window_signals
                 .iter()
-                .find(|(rank, _)| *rank == self.ranks[rank_index].0)
+                .find(|(r, _)| *r == rank)
                 .map_or(&[][..], |(_, signals)| signals.as_slice());
             stored_events(
                 &self.ranks[rank_index].1[start..end],
-                &self.hybrid_non_main,
+                hybrid_non_main,
                 signals,
                 &mut events,
             );

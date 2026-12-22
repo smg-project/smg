@@ -4873,6 +4873,8 @@ fn clear_blocks_suppresses_non_main_removals_until_valid_store_readvertises() {
         one(vec![malformed_g2(1), remove_g2(1)]),
         one(vec![kindless_g2(2), window_g2(3, json!(0))]),
         one(vec![remove_g2(1)]),
+        one(vec![json!({"type": "AllBlocksCleared"}), kindless_g2(4)]),
+        one(vec![window_g2(5, json!(0))]),
     ]);
 
     assert!(
@@ -4897,4 +4899,208 @@ fn clear_blocks_suppresses_non_main_removals_until_valid_store_readvertises() {
     assert_eq!(zero_win_readv.kv_cache_spec_sliding_window, Some(128));
     assert_eq!(batches[4].events.len(), 1);
     assert_eq!(removed(&batches[4].events[0]).group_idx, Some(2));
+    // Solo kind-less store of a re-suppressed group with a cached spec is stamped, not dropped.
+    assert_eq!(batches[5].events.len(), 2);
+    let restamped = stored(&batches[5].events[1]);
+    assert_eq!(
+        restamped.kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(restamped.kv_cache_spec_sliding_window, Some(128));
+    // Solo kinded zero-window store takes the advertised positive window.
+    assert_eq!(batches[6].events.len(), 1);
+    assert_eq!(
+        stored(&batches[6].events[0]).kv_cache_spec_sliding_window,
+        Some(128)
+    );
+}
+
+#[test]
+fn migrated_fallback_routes_source_group_evictions_and_drops_multi_signal_fallbacks() {
+    use crate::kv_state::LiveState;
+
+    let window_g = |group: u32, hash: i64| {
+        with(
+            with(
+                with(
+                    store(&[hash], None, &[1, 2, 3, 4]),
+                    "group_idx",
+                    json!(group),
+                ),
+                "kv_cache_spec_kind",
+                json!("sliding_window"),
+            ),
+            "kv_cache_spec_sliding_window",
+            json!(128),
+        )
+    };
+    let kindless_g = |group: u32, hash: i64| {
+        with(
+            with(
+                store(&[hash], None, &[1, 2, 3, 4]),
+                "group_idx",
+                json!(group),
+            ),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let main_g0 = |hash: i64| {
+        with(
+            with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
+            "kv_cache_spec_kind",
+            json!("full_attention"),
+        )
+    };
+
+    // No-gap sole-signal migration: group 1 holds both its own copy and migrated group-2 copy,
+    // and partial removal of [10, 20] on group 2 splits migrated 10 to group 1 while keeping 20.
+    let (batches, _) = normalize_all(vec![
+        one(vec![window_g(1, 10)]),
+        one(vec![kindless_g(2, 10)]),
+        one(vec![main_g0(10), kindless_g(2, 20)]),
+        one(vec![remove_in(&[10], 1)]),
+        one(vec![remove_in(&[10, 20], 2)]),
+    ]);
+    assert_eq!(batches[3].events.len(), 1);
+    assert_eq!(removed(&batches[3].events[0]).group_idx, Some(1));
+    assert_eq!(batches[4].events.len(), 2, "{:?}", batches[4].events);
+    assert_eq!(removed(&batches[4].events[0]).group_idx, Some(1));
+    assert_eq!(removed(&batches[4].events[0]).block_hashes, vec![10]);
+    assert_eq!(removed(&batches[4].events[1]).group_idx, Some(2));
+    assert_eq!(removed(&batches[4].events[1]).block_hashes, vec![20]);
+
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 10), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 20), 0);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 1, 10), 0);
+
+    // Multi-signal restart drops main-lane fallbacks; later source-group removal must drop too
+    // instead of evicting the fresh full-attention main copy.
+    let (multi, multi_norm) = normalize_all(vec![
+        one(vec![window_g(1, 9)]),
+        one(vec![window_g(3, 8)]),
+        one(vec![kindless_g(2, 10)]),
+        one(vec![main_g0(10)]),
+        one(vec![remove_in(&[10], 2)]),
+    ]);
+    assert!(
+        multi[4].events.is_empty(),
+        "multi-signal dropped fallback removal must not reach main: {:?}",
+        multi[4].events
+    );
+    assert_eq!(
+        multi_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+    let mut multi_state = LiveState::new();
+    for batch in &multi {
+        multi_state.apply(batch);
+    }
+    assert_eq!(multi_state.copies(Some(0), KvCacheTier::Device, 10), 1);
+}
+
+#[test]
+fn clear_gap_blocks_preserves_parent_namespace_and_digest_until_cleared_or_evicted() {
+    use crate::engine_hash::{sglang_chain, sglang_salt_seed};
+
+    let tokens: Vec<u32> = (1..=16).collect();
+    let chain = sglang_chain(&tokens, 4, Some(&sglang_salt_seed("tenant-a")));
+    let hashes: Vec<i64> = chain.iter().map(|&(_, h)| h).collect();
+
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+
+    let root = with(
+        with(
+            with(
+                store(&[hashes[0]], None, &tokens[..4]),
+                "group_idx",
+                json!(0),
+            ),
+            "kv_cache_spec_kind",
+            json!("full_attention"),
+        ),
+        "cache_salt",
+        json!("tenant-a"),
+    );
+    let b0 = normalize(&mut normalizer, one(vec![root]), 0, &mut event_id);
+    assert_eq!(
+        stored(&b0.events[0]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+
+    // Gap clear preserves bounded parent metadata (namespace + digest) for post-gap children.
+    normalizer.clear_gap_blocks(Some(0));
+    let child1 = with(
+        with(
+            store(&[hashes[1]], Some(hashes[0]), &tokens[4..8]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let b1 = normalize(&mut normalizer, one(vec![child1]), 1, &mut event_id);
+    assert_eq!(
+        stored(&b1.events[0]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    assert_eq!(normalizer.counts().hash_checked, 2);
+    assert_eq!(normalizer.counts().hash_mismatch, 0);
+    assert_eq!(normalizer.counts().hash_unverifiable, 0);
+
+    // Explicit eviction of pre-gap root removes its retained gap parent metadata.
+    let _ = normalize(
+        &mut normalizer,
+        one(vec![remove_in(&[hashes[0]], 0)]),
+        2,
+        &mut event_id,
+    );
+    let child_after_evict = with(
+        with(
+            store(&[hashes[2]], Some(hashes[0]), &tokens[8..12]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let b3 = normalize(
+        &mut normalizer,
+        one(vec![child_after_evict]),
+        3,
+        &mut event_id,
+    );
+    assert_eq!(stored(&b3.events[0]).cache_salt, None);
+
+    // AllBlocksCleared clears all retained parent metadata (unlike gap recovery).
+    normalizer.clear_gap_blocks(Some(0));
+    let _ = normalize(
+        &mut normalizer,
+        one(vec![json!({"type": "AllBlocksCleared"})]),
+        4,
+        &mut event_id,
+    );
+    let child_after_clear = with(
+        with(
+            store(&[hashes[3]], Some(hashes[1]), &tokens[12..16]),
+            "group_idx",
+            json!(0),
+        ),
+        "kv_cache_spec_kind",
+        json!("full_attention"),
+    );
+    let b5 = normalize(
+        &mut normalizer,
+        one(vec![child_after_clear]),
+        5,
+        &mut event_id,
+    );
+    assert_eq!(stored(&b5.events[0]).cache_salt, None);
 }

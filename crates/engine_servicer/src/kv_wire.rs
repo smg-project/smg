@@ -866,14 +866,15 @@ impl Namespace {
 
 const KINDLESS_GROUPS_CAP: usize = COPIES_CAP as usize * 2;
 const NAMELESS_PARENT_CAP: usize = 256;
+const GAP_PARENT_CAP: usize = 4_096;
 
-struct BoundedCache<V> {
+struct BoundedCache<V, const CAP: usize = NAMELESS_PARENT_CAP> {
     entries: FxHashMap<i64, (u64, V)>,
     order: VecDeque<(i64, u64)>,
     next_gen: u64,
 }
 
-impl<V> Default for BoundedCache<V> {
+impl<V, const CAP: usize> Default for BoundedCache<V, CAP> {
     fn default() -> Self {
         Self {
             entries: FxHashMap::default(),
@@ -883,7 +884,7 @@ impl<V> Default for BoundedCache<V> {
     }
 }
 
-impl<V> BoundedCache<V> {
+impl<V, const CAP: usize> BoundedCache<V, CAP> {
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -908,7 +909,7 @@ impl<V> BoundedCache<V> {
         let generation = self.next_gen;
         self.entries.insert(hash, (generation, value));
         self.order.push_back((hash, generation));
-        while self.entries.len() > NAMELESS_PARENT_CAP {
+        while self.entries.len() > CAP {
             let Some((old_hash, old_gen)) = self.order.pop_front() else {
                 break;
             };
@@ -920,7 +921,7 @@ impl<V> BoundedCache<V> {
                 self.entries.remove(&old_hash);
             }
         }
-        if self.order.len() > NAMELESS_PARENT_CAP * 2 {
+        if self.order.len() > CAP * 2 {
             self.order.retain(|&(h, g)| {
                 self.entries
                     .get(&h)
@@ -1057,6 +1058,10 @@ struct TierState {
     kindless_copies: FxHashMap<i64, KindlessEntry>,
     nameless_namespaces: BoundedCache<Arc<CachedNamespace>>,
     nameless_digests: BoundedCache<Digest32>,
+    gap_namespaces: BoundedCache<Arc<CachedNamespace>, GAP_PARENT_CAP>,
+    gap_digests: BoundedCache<Digest32, GAP_PARENT_CAP>,
+    migrated_sources: FxHashMap<(u32, i64), (Option<u32>, u8)>,
+    migrated_targets: FxHashMap<(u32, i64), u8>,
 }
 
 impl TierState {
@@ -1067,25 +1072,122 @@ impl TierState {
         self.kindless_copies.clear();
     }
 
-    fn has_nameless_parents(&self) -> bool {
-        !self.nameless_namespaces.is_empty() || !self.nameless_digests.is_empty()
+    fn clear_for_gap(&mut self) {
+        for (hash, ns) in self.namespaces.drain() {
+            self.gap_namespaces.insert(hash, ns);
+        }
+        for (hash, digest) in self.digests.drain() {
+            self.gap_digests.insert(hash, digest);
+        }
+        self.copies.clear();
+        self.kindless_copies.clear();
+        self.migrated_sources.clear();
+        self.migrated_targets.clear();
     }
 
-    /// `namespaces` and `digests` hold only hashes in `copies`, so with no nameless parent they
+    fn has_retained_state(&self) -> bool {
+        !self.nameless_namespaces.is_empty()
+            || !self.nameless_digests.is_empty()
+            || !self.gap_namespaces.is_empty()
+            || !self.gap_digests.is_empty()
+            || !self.migrated_sources.is_empty()
+            || !self.migrated_targets.is_empty()
+    }
+
+    fn has_namespaces(&self) -> bool {
+        !self.namespaces.is_empty()
+            || !self.nameless_namespaces.is_empty()
+            || !self.gap_namespaces.is_empty()
+    }
+
+    fn migrate_window_signal(&mut self, target: Option<u32>, target_suppressed: bool) {
+        for (&hash, entry) in &self.kindless_copies {
+            let total = entry.eras.last().map_or(0, |era| era.budget);
+            if total == 0 {
+                continue;
+            }
+            if let Some(target_group) = target.filter(|_| target_suppressed) {
+                let slot = self
+                    .migrated_targets
+                    .entry((target_group, hash))
+                    .or_insert(0);
+                *slot = slot.saturating_add(total).min(COPIES_CAP_U8);
+            }
+            let mut by_group: Vec<(u32, u8)> = Vec::new();
+            for era in &entry.eras {
+                for &(group, kindless, _) in &era.groups {
+                    if kindless == 0 {
+                        continue;
+                    }
+                    match by_group.iter_mut().find(|(g, _)| *g == group) {
+                        Some((_, count)) => *count = count.saturating_add(kindless).min(total),
+                        None => by_group.push((group, kindless.min(total))),
+                    }
+                }
+            }
+            for (source_group, count) in by_group {
+                if target == Some(source_group) {
+                    continue;
+                }
+                let entry = self
+                    .migrated_sources
+                    .entry((source_group, hash))
+                    .or_insert((target, 0));
+                entry.0 = target;
+                entry.1 = entry.1.saturating_add(count).min(COPIES_CAP_U8);
+            }
+        }
+    }
+
+    fn take_migrated_source(&mut self, group: u32, hash: i64) -> Option<Option<u32>> {
+        let (target, count) = self.migrated_sources.get_mut(&(group, hash))?;
+        let target = *target;
+        *count -= 1;
+        if *count == 0 {
+            self.migrated_sources.remove(&(group, hash));
+        }
+        Some(target)
+    }
+
+    fn has_migrated_target(&self, group: u32) -> bool {
+        !self.migrated_targets.is_empty() && self.migrated_targets.keys().any(|&(g, _)| g == group)
+    }
+
+    fn take_migrated_target(&mut self, group: u32, hash: i64) -> bool {
+        let Some(count) = self.migrated_targets.get_mut(&(group, hash)) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.migrated_targets.remove(&(group, hash));
+        }
+        true
+    }
+
+    /// `namespaces` and `digests` hold only hashes in `copies`, so with no fallback parent they
     /// answer alone.
     fn parent_namespace(&self, hash: i64) -> Option<&Arc<CachedNamespace>> {
-        if self.nameless_namespaces.is_empty() || self.copies.contains_key(&hash) {
+        if (self.nameless_namespaces.is_empty() && self.gap_namespaces.is_empty())
+            || self.copies.contains_key(&hash)
+        {
             self.namespaces.get(&hash)
         } else {
-            self.nameless_namespaces.get(hash)
+            self.gap_namespaces
+                .get(hash)
+                .or_else(|| self.nameless_namespaces.get(hash))
         }
     }
 
     fn parent_digest(&self, hash: i64) -> Option<Digest32> {
-        if self.nameless_digests.is_empty() || self.copies.contains_key(&hash) {
+        if (self.nameless_digests.is_empty() && self.gap_digests.is_empty())
+            || self.copies.contains_key(&hash)
+        {
             self.digests.get(&hash).copied()
         } else {
-            self.nameless_digests.get(hash).copied()
+            self.gap_digests
+                .get(hash)
+                .or_else(|| self.nameless_digests.get(hash))
+                .copied()
         }
     }
 
@@ -1264,14 +1366,16 @@ struct RankState {
     /// Advertised non-main `(kind, sliding_window)`, committed only after validation so rejected
     /// stores cannot overwrite the spec stamped onto kind-less group stores.
     advertised_specs: FxHashMap<u32, (Cow<'static, str>, Option<u32>)>,
-    /// Non-main groups whose kind no forwarded store has named yet. The gateway reads their
-    /// kind-less events as main, so `admit` drops them until `advertise_group` runs.
+    /// Non-main groups no forwarded store has named since first seen or since the last clear. A
+    /// subscriber that has not seen one named reads their kind-less events as main, so `admit`
+    /// drops them until `advertise_group` runs, except stores `advertised_specs` can stamp and
+    /// removals matching live kindless or migrated copies.
     suppressed_groups: FxHashSet<u32>,
     /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
     /// reach the record once the rank has a main group.
     window_forwarded: FxHashSet<i64>,
     main_shown: bool,
-    window_signal: bool,
+    window_signals: Vec<u32>,
 }
 
 impl RankState {
@@ -1279,13 +1383,31 @@ impl RankState {
         self.main_shown || self.groups.values().any(|&main| main)
     }
 
+    fn suppress_non_main_groups(&mut self) {
+        for (&group, &main) in &self.groups {
+            if !main {
+                self.suppressed_groups.insert(group);
+            }
+        }
+    }
+
+    fn clear_migrated_targets_for(&mut self, group: u32) {
+        for tier in self.tiers.values_mut() {
+            tier.migrated_targets.retain(|&(g, _), _| g != group);
+        }
+    }
+
     fn show_main(&mut self) {
         self.main_shown = true;
-        if self.window_signal {
-            self.window_signal = false;
+        if !self.window_signals.is_empty() {
+            let signals = std::mem::take(&mut self.window_signals);
+            let target = (signals.len() == 1).then_some(signals[0]);
+            let target_suppressed =
+                target.is_some_and(|group| self.suppressed_groups.contains(&group));
             self.tiers.retain(|_, tier| {
+                tier.migrate_window_signal(target, target_suppressed);
                 tier.clear_physical();
-                tier.has_nameless_parents()
+                tier.has_retained_state()
             });
             self.window_forwarded.clear();
         }
@@ -1542,6 +1664,62 @@ impl Normalizer {
         reason
     }
 
+    /// Routes removals of pre-main kind-less blocks migrated off the main lane to their migrated
+    /// group, or drops them when a multi-signal restart discarded the fallback.
+    fn take_migrated_removed(
+        &mut self,
+        r: &mut WireRemoved,
+        rank: i32,
+    ) -> (Option<WireRemoved>, bool) {
+        let Some(g) = r
+            .tail
+            .group_idx
+            .filter(|&g| g != u32::MAX && r.tail.kv_cache_spec_kind.is_none())
+        else {
+            return (None, false);
+        };
+        let Some(state) = self.ranks.get_mut(&rank) else {
+            return (None, false);
+        };
+        if state.tiers.values().all(|t| t.migrated_sources.is_empty()) {
+            return (None, false);
+        }
+        let Some(tier) = local_tier(&r.tail).map(|tier| tier as i32) else {
+            return (None, false);
+        };
+        let Some(b) = state
+            .tiers
+            .get_mut(&tier)
+            .filter(|b| !b.migrated_sources.is_empty())
+        else {
+            return (None, false);
+        };
+        let mut target_group = None;
+        let mut rewritten = Vec::new();
+        let mut dropped = false;
+        r.block_hashes
+            .retain(|&h| match b.take_migrated_source(g, h.0) {
+                Some(Some(target)) => {
+                    target_group = Some(target);
+                    rewritten.push(h);
+                    false
+                }
+                Some(None) => {
+                    dropped = true;
+                    false
+                }
+                None => true,
+            });
+        let moved = target_group.map(|target| WireRemoved {
+            block_hashes: rewritten,
+            tail: EventTail {
+                group_idx: Some(target),
+                ..r.tail.clone()
+            },
+        });
+        (moved, dropped)
+    }
+
     /// Splits off removals of earlier kind-less main copies as `group_idx: None`, since once `g`
     /// is non-main the gateway and `LiveState` route grouped removals to `g`'s lane.
     fn take_fallback_removed(
@@ -1615,7 +1793,9 @@ impl Normalizer {
             }
             let state = self.ranks.entry(rank).or_default();
             state.groups.insert(group, true);
-            state.suppressed_groups.remove(&group);
+            if state.suppressed_groups.remove(&group) {
+                state.clear_migrated_targets_for(group);
+            }
             return;
         }
         let state = self.ranks.entry(rank).or_default();
@@ -1630,7 +1810,9 @@ impl Normalizer {
             return;
         };
         let state = self.ranks.entry(rank).or_default();
-        state.suppressed_groups.remove(&group);
+        if state.suppressed_groups.remove(&group) {
+            state.clear_migrated_targets_for(group);
+        }
         if MAIN_ATTENTION_KINDS.contains(&kind.as_ref()) {
             state.groups.insert(group, true);
             state.advertised_specs.remove(&group);
@@ -1765,6 +1947,21 @@ impl Normalizer {
         for mut event in batch.events {
             *event_id += 1;
             if let WireEvent::BlockRemoved(r) = &mut event {
+                let (migrated, dropped) = self.take_migrated_removed(r, rank);
+                let took_migrated = migrated.is_some() || dropped;
+                if let Some(moved) = migrated {
+                    if let Ok(ev) =
+                        self.normalize(WireEvent::BlockRemoved(moved), batch.dp_rank, *event_id)
+                    {
+                        events.push(ev);
+                    }
+                }
+                if took_migrated && r.block_hashes.is_empty() {
+                    if dropped {
+                        self.drop(DropReason::NonMainAttentionGroup, *event_id);
+                    }
+                    continue;
+                }
                 if let Some(main) = self.take_fallback_removed(r, rank, &kinds) {
                     if let Ok(ev) =
                         self.normalize(WireEvent::BlockRemoved(main), batch.dp_rank, *event_id)
@@ -1795,11 +1992,19 @@ impl Normalizer {
         if let Some(state) = self.ranks.get_mut(&rank) {
             state.tiers.clear();
             state.window_forwarded.clear();
-            for (&group, &main) in &state.groups {
-                if !main {
-                    state.suppressed_groups.insert(group);
-                }
-            }
+            state.suppress_non_main_groups();
+        }
+    }
+
+    pub(crate) fn clear_gap_blocks(&mut self, dp_rank: Option<i32>) {
+        let rank = dp_rank.unwrap_or(-1);
+        if let Some(state) = self.ranks.get_mut(&rank) {
+            state.tiers.retain(|_, tier| {
+                tier.clear_for_gap();
+                tier.has_retained_state()
+            });
+            state.window_forwarded.clear();
+            state.suppress_non_main_groups();
         }
     }
 
@@ -2086,7 +2291,7 @@ impl Normalizer {
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
         if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
-            && (!blocks_state.namespaces.is_empty() || !blocks_state.nameless_namespaces.is_empty())
+            && blocks_state.has_namespaces()
         {
             if let Some(parent) = stored
                 .parent_block_hash
@@ -2146,6 +2351,16 @@ impl Normalizer {
             if !blocks_state.nameless_digests.is_empty() {
                 for hash in &stored.block_hashes {
                     blocks_state.nameless_digests.remove(hash.0);
+                }
+            }
+            if !blocks_state.gap_namespaces.is_empty() {
+                for hash in &stored.block_hashes {
+                    blocks_state.gap_namespaces.remove(hash.0);
+                }
+            }
+            if !blocks_state.gap_digests.is_empty() {
+                for hash in &stored.block_hashes {
+                    blocks_state.gap_digests.remove(hash.0);
                 }
             }
             let explicit_main = stored.tail.kv_cache_spec_kind.is_some();
@@ -2208,6 +2423,7 @@ impl Normalizer {
             let parent_unresolved = stored.parent_block_hash.is_some_and(|parent| {
                 !blocks_state.copies.contains_key(&parent.0)
                     && blocks_state.nameless_namespaces.get(parent.0).is_none()
+                    && blocks_state.gap_namespaces.get(parent.0).is_none()
             });
             for hash in &stored.block_hashes {
                 if blocks_state.copies.contains_key(&hash.0) {
@@ -2276,7 +2492,11 @@ impl Normalizer {
             self.counts.window_only_stores += 1;
             let rank_state = self.ranks.entry(rank).or_default();
             if !rank_state.main_shown {
-                rank_state.window_signal = true;
+                if let Some(group) = stored.tail.group_idx {
+                    if !rank_state.window_signals.contains(&group) {
+                        rank_state.window_signals.push(group);
+                    }
+                }
             }
             rank_state
                 .window_forwarded
@@ -2326,7 +2546,7 @@ impl Normalizer {
         let Admitted {
             tier,
             locality,
-            lane,
+            mut lane,
         } = self.admit(&removed.tail, rank, event_id, false)?;
         let mut block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
         let group = removed.tail.group_idx;
@@ -2335,6 +2555,10 @@ impl Normalizer {
                 group.filter(|_| removed.tail.kv_cache_spec_kind.is_none()),
                 self.tier_mut(rank, tier),
             ) {
+                (Some(g), Some(b)) if b.has_migrated_target(g) => {
+                    block_hashes.retain(|&h| b.take_migrated_target(g, h));
+                    lane = Lane::Group;
+                }
                 (Some(g), Some(b)) => block_hashes.retain(|&h| b.take_kindless(g, h, false)),
                 _ => block_hashes.clear(),
             }
@@ -2371,6 +2595,12 @@ impl Normalizer {
                     }
                     if !blocks_state.nameless_digests.is_empty() {
                         blocks_state.nameless_digests.remove(hash);
+                    }
+                    if !blocks_state.gap_namespaces.is_empty() {
+                        blocks_state.gap_namespaces.remove(hash);
+                    }
+                    if !blocks_state.gap_digests.is_empty() {
+                        blocks_state.gap_digests.remove(hash);
                     }
                 }
             };

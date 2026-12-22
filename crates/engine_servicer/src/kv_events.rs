@@ -2598,7 +2598,7 @@ impl Relaying<'_> {
                         && shared.lose_range(self.index, Some(self.source.rank), 0, head - 1)
                 };
                 if cleared {
-                    self.normalizer.clear_blocks(Some(self.source.rank));
+                    self.normalizer.clear_gap_blocks(Some(self.source.rank));
                 }
                 first = Some(head);
                 expected = head;
@@ -2741,7 +2741,7 @@ impl Relaying<'_> {
     fn lose(&mut self, from: u64, to: u64) {
         let dp_rank = Some(self.source.rank);
         if lock(self.shared).lose_range(self.index, dp_rank, from, to) {
-            self.normalizer.clear_blocks(dp_rank);
+            self.normalizer.clear_gap_blocks(dp_rank);
         }
     }
 }

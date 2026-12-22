@@ -1895,3 +1895,164 @@ fn sole_window_signal_stamps_different_group_fallback_blocks_in_snapshot() {
         assert_eq!(block.kv_cache_spec_sliding_window, Some(128));
     }
 }
+
+#[test]
+fn multi_rank_snapshot_keeps_hybrid_stripping_and_window_signal_stamping_per_rank() {
+    use rustc_hash::FxHashSet;
+
+    use crate::kv_wire::{names_main, MAIN_ATTENTION_KINDS};
+
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+
+    // Rank 0 advertises main (plus its own hybrid non-main group 1 and kind-less group-1 fallback).
+    let mut rank0_kindless_g1 = stored(None, &[50], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut rank0_kindless_g1.data {
+        s.group_idx = Some(1);
+        s.kv_cache_spec_kind = None;
+    }
+    let mut rank0_main = stored(None, &[100], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut rank0_main.data {
+        s.group_idx = Some(0);
+        s.kv_cache_spec_kind = Some("full_attention".to_string());
+    }
+    state.apply(&batch(1, Some(0), vec![rank0_kindless_g1, rank0_main]));
+    state.apply(&batch(
+        2,
+        Some(0),
+        vec![group_stored(1, "sliding_window", Some(64), &[90])],
+    ));
+
+    // Rank 1 stays window-only: kind-less groups 1 and 2 on main lane, then window group 1 stored and evicted.
+    let mut rank1_kindless_g1 = stored(None, &[1], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut rank1_kindless_g1.data {
+        s.group_idx = Some(1);
+        s.kv_cache_spec_kind = None;
+    }
+    let mut rank1_kindless_g2 = stored(None, &[2], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut rank1_kindless_g2.data {
+        s.group_idx = Some(2);
+        s.kv_cache_spec_kind = None;
+    }
+    let mut rank1_window_g1 = stored(None, &[9], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut rank1_window_g1.data {
+        s.group_idx = Some(1);
+        s.kv_cache_spec_kind = Some("sliding_window".to_string());
+        s.kv_cache_spec_sliding_window = Some(128);
+    }
+    let mut rank1_remove_g1 = removed(&[9], device);
+    if let Some(kv_cache_event::Data::Removed(r)) = &mut rank1_remove_g1.data {
+        r.group_idx = Some(1);
+    }
+
+    state.apply(&batch(
+        1,
+        Some(1),
+        vec![rank1_kindless_g1, rank1_kindless_g2],
+    ));
+    state.apply(&batch(2, Some(1), vec![rank1_window_g1]));
+    state.apply(&batch(3, Some(1), vec![rank1_remove_g1]));
+
+    let direct: Vec<_> = SnapshotChunks::at(state.snapshot(), 3, 3.0, 0).collect();
+    let mut copy = state.begin_snapshot();
+    while !state.copy_snapshot(&mut copy, 1).0 {}
+    let stepped: Vec<_> = SnapshotChunks::at(copy.finish(), 3, 3.0, 0).collect();
+
+    for chunks in [&direct, &stepped] {
+        // Rank 0's hybrid fallback still strips group_idx so it replays on main.
+        let r0_fallback = chunks
+            .iter()
+            .filter(|c| c.dp_rank == Some(0))
+            .flat_map(|c| &c.events)
+            .find_map(|ev| match &ev.data {
+                Some(kv_cache_event::Data::Stored(s))
+                    if s.blocks.iter().any(|b| b.block_hash == 50) =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .expect("rank 0 fallback hash 50");
+        assert_eq!(r0_fallback.group_idx, None);
+
+        // Rank 1's snapshot chunks must stamp BOTH hash 1 and hash 2 with group 1's window signal
+        // and never strip hash 1 into an ungrouped main store.
+        let rank1_chunks: Vec<_> = chunks.iter().filter(|c| c.dp_rank == Some(1)).collect();
+        assert!(!rank1_chunks.is_empty());
+        for hash in [1i64, 2] {
+            let s = rank1_chunks
+                .iter()
+                .flat_map(|c| &c.events)
+                .find_map(|ev| match &ev.data {
+                    Some(kv_cache_event::Data::Stored(s))
+                        if s.blocks.iter().any(|b| b.block_hash == hash) =>
+                    {
+                        Some(s)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("rank 1 hash {hash} missing"));
+            assert_eq!(
+                s.group_idx,
+                Some(1),
+                "rank 1 hash {hash} must keep group 1 window signal"
+            );
+            assert_eq!(s.kv_cache_spec_kind.as_deref(), Some("sliding_window"));
+            assert_eq!(s.kv_cache_spec_sliding_window, Some(128));
+        }
+
+        // Gateway admission on rank 1's snapshot must keep main_shown = false and admit both 1 and 2 as main hits.
+        let mut main_shown = false;
+        let mut main_signal_groups: Vec<u32> = Vec::new();
+        let mut non_main_groups: FxHashSet<u32> = FxHashSet::default();
+        let mut main_hits: FxHashSet<i64> = FxHashSet::default();
+        for chunk in &rank1_chunks {
+            for ev in &chunk.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    if names_main(s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        main_shown = true;
+                    }
+                }
+            }
+            for ev in &chunk.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    if let (Some(kind), Some(g)) = (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        if !MAIN_ATTENTION_KINDS.contains(&kind) {
+                            let tokenful = !s.blocks.is_empty()
+                                && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                            if main_shown || !tokenful {
+                                non_main_groups.insert(g);
+                            } else if !main_signal_groups.contains(&g) {
+                                main_signal_groups.push(g);
+                            }
+                        }
+                    }
+                }
+            }
+            for ev in &chunk.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    let tokenful =
+                        !s.blocks.is_empty() && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                    let is_main = match (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        (Some(kind), _) if MAIN_ATTENTION_KINDS.contains(&kind) => true,
+                        (Some(_), Some(_)) => tokenful && !main_shown,
+                        (Some(_), None) => false,
+                        (None, Some(g)) => {
+                            main_signal_groups.contains(&g) || !non_main_groups.contains(&g)
+                        }
+                        (None, None) => true,
+                    };
+                    if is_main && tokenful {
+                        for b in &s.blocks {
+                            main_hits.insert(b.block_hash);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!main_shown, "rank 1 must remain window-only");
+        assert_eq!(main_signal_groups, vec![1]);
+        assert!(non_main_groups.is_empty());
+        assert_eq!(main_hits, FxHashSet::from_iter([1, 2]));
+    }
+}
