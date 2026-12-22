@@ -1350,3 +1350,121 @@ fn slotted_usage_callers_match_standalone_serde_events_hr_and_bin() {
     }
     assert!(serde_json::to_value(&rerank_none).unwrap()["usage"].is_null());
 }
+
+#[test]
+fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
+    use openai_protocol::common::{Function, Tool};
+    use serde_json::Value;
+
+    mod ref_model {
+        use serde::{de, Deserialize, Serialize};
+        use serde_json::{Map, Value};
+
+        fn ref_params<'de, D: de::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+            let v = Value::deserialize(d)?;
+            Ok((!v.is_null()).then_some(v))
+        }
+
+        #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+        pub(super) struct Function {
+            pub(super) name: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(super) description: Option<String>,
+            #[serde(
+                default,
+                deserialize_with = "ref_params",
+                skip_serializing_if = "Option::is_none"
+            )]
+            pub(super) parameters: Option<Value>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(super) strict: Option<bool>,
+            #[serde(flatten)]
+            pub(super) extra: Map<String, Value>,
+        }
+
+        #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+        pub(super) struct Tool {
+            #[serde(rename = "type")]
+            pub(super) tool_type: String,
+            pub(super) function: Function,
+        }
+    }
+    use ref_model::{Function as RefFunction, Tool as RefTool};
+
+    let valid_tools = [
+        r#"{"type":"function","function":{"name":"get_current_weather","description":"Get the current weather","parameters":{"type":"object","properties":{"location":{"type":"string","description":"City, state"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}"#,
+        r#"{"type":"function","function":{"name":"empty_obj","parameters":{}}}"#,
+        r#"{"type":"function","function":{"name":"null_params","description":null,"parameters":null,"strict":null}}"#,
+        r#"{"type":"function","function":{"name":"absent_params","strict":true}}"#,
+        r#"{"type":"function","function":{"name":"one_key","parameters":{"a":1}}}"#,
+        r#"{"type":"function","function":{"name":"four_keys","parameters":{"a":1,"b":2,"c":3,"d":4}}}"#,
+        r#"{"type":"function","function":{"name":"six_keys","parameters":{"a":1,"b":2,"c":3,"d":4,"e":5,"f":{"x":[1,2,3,4],"y":[]}}}}"#,
+        r#"{"type":"function","function":{"name":"dup_k1","parameters":{"a":1,"a":2}}}"#,
+        r#"{"type":"function","function":{"name":"dup_k1_many","parameters":{"a":1,"a":2,"b":3,"a":4,"c":5,"b":6,"d":7}}}"#,
+        r#"{"type":"function","function":{"name":"dup_k2","parameters":{"a":1,"b":2,"a":3}}}"#,
+        r#"{"type":"function","function":{"name":"dup_k3","parameters":{"a":1,"b":2,"c":3,"b":4,"d":5}}}"#,
+        r#"{"type":"function","function":{"name":"scalars","parameters":{"n":null,"t":true,"f":false,"neg":-9223372036854775808,"big":18446744073709551615,"fl":0.25,"esc":"line\n\"q\"\u002d\ud83d\ude80","utf8":"你好 café","arr0":[],"arr1":["x"],"arr2":["x","y"],"arr3":["x","y","z"]}}}"#,
+        r#"{"type":"function","ignored_tool_key":[1,{"k":"v"}],"function":{"strict":false,"extra_z":{"k":1},"parameters":{"type":"object"},"description":"reordered","name":"f_ext","extra_a":"hi"}}"#,
+        r#"["function",{"name":"seq_tool","description":"from seq","parameters":{"type":"object"}}]"#,
+    ];
+
+    for raw in valid_tools {
+        let got: Tool =
+            serde_json::from_str(raw).unwrap_or_else(|e| panic!("Tool failed on {raw}: {e}"));
+        let want: RefTool = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            serde_json::to_string(&got).unwrap(),
+            serde_json::to_string(&want).unwrap(),
+            "wire parity mismatch on {raw}"
+        );
+        let val: Value = serde_json::from_str(raw).unwrap();
+        let got_val: Tool = serde_json::from_value(val.clone()).unwrap();
+        let want_val: RefTool = serde_json::from_value(val).unwrap();
+        assert_eq!(
+            serde_json::to_string(&got_val).unwrap(),
+            serde_json::to_string(&want_val).unwrap(),
+            "from_value parity mismatch on {raw}"
+        );
+    }
+
+    let mut deep = String::new();
+    for _ in 0..48 {
+        deep.push_str(r#"{"a":["#);
+    }
+    deep.push_str(r#""leaf""#);
+    for _ in 0..48 {
+        deep.push_str("]}");
+    }
+    let deep_fn = format!(r#"{{"name":"deep","parameters":{deep}}}"#);
+    let got_deep: Function = serde_json::from_str(&deep_fn).unwrap();
+    let want_deep: RefFunction = serde_json::from_str(&deep_fn).unwrap();
+    assert_eq!(
+        serde_json::to_string(&got_deep).unwrap(),
+        serde_json::to_string(&want_deep).unwrap()
+    );
+
+    let invalid_tools = [
+        r#"{"function":{"name":"f"}}"#,
+        r#"{"type":"function"}"#,
+        r#"{"type":"function","function":{}}"#,
+        r#"{"type":"a","type":"b","function":{"name":"f"}}"#,
+        r#"{"type":"function","function":{"name":"a"},"function":{"name":"b"}}"#,
+        r#"{"type":"function","function":{"name":"a","name":"b"}}"#,
+        r#"{"type":"function","function":{"name":"a","description":null,"description":null}}"#,
+        r#"{"type":"function","function":{"name":"a","parameters":{},"parameters":{}}}"#,
+        r#"{"type":"function","function":{"name":"a","strict":true,"strict":false}}"#,
+        r#"{"type":123,"function":{"name":"a"}}"#,
+        r#"{"type":"function","function":{"name":123}}"#,
+        r#"{"type":"function","function":{"name":"a","description":123}}"#,
+        r#"{"type":"function","function":{"name":"a","strict":"yes"}}"#,
+        "[]",
+        r#"["function"]"#,
+    ];
+    for raw in invalid_tools {
+        let got_err = serde_json::from_str::<Tool>(raw).unwrap_err().to_string();
+        let want_err = serde_json::from_str::<RefTool>(raw)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(got_err, want_err, "error parity mismatch on {raw}");
+    }
+}
