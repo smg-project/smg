@@ -782,7 +782,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
                 // Upgrade, resync, or lost reader: retire and reap off-path.
                 drop(roster);
-                if let Some(sub) = Self::begin_removal(&mut handles, &self.start(), &key) {
+                if let Some(sub) = Self::begin_removal_with(
+                    &mut handles,
+                    &self.start(),
+                    &key,
+                    Some(Arc::clone(worker)),
+                ) {
                     if let Some(Slot::Removing(res)) = handles.get_mut(&key) {
                         res.pending_upgrade = Some(Arc::clone(worker));
                     }
@@ -1628,6 +1633,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             retire_if_unjoined(handles, start.registry, &members, None);
             return;
         }
+        // Before the respawn: `Self::roster` retains any unheld filed member still alive.
         drop((held._retained, held.pending_upgrade));
         Self::spawn_slot_task(handles, start, key);
     }
@@ -1838,11 +1844,25 @@ impl<H: KvEventHost> KvEventCollector<H> {
         start: &Start<'_, H>,
         key: &str,
     ) -> Option<WorkerSubscription> {
+        Self::begin_removal_with(handles, start, key, None)
+    }
+
+    fn begin_removal_with(
+        handles: &mut Slots<Slot>,
+        start: &Start<'_, H>,
+        key: &str,
+        extra_retained: Option<Arc<dyn Worker>>,
+    ) -> Option<WorkerSubscription> {
         match handles.remove(key) {
             Some(Slot::Active(sub)) => {
                 let retained = sub.roster.upgrade().map(|roster| {
                     let _g = start.avail_lock.lock();
-                    roster.swap(Arc::new(EngineRoster::default()))
+                    let next = if sub.kind == SubscriptionKind::Events {
+                        roster.load().purge_retained(extra_retained)
+                    } else {
+                        EngineRoster::default()
+                    };
+                    roster.swap(Arc::new(next))
                 });
                 let was_connected = sub.connected.load(Ordering::SeqCst);
                 if sub.ended || sub.done.has_changed().is_err() {

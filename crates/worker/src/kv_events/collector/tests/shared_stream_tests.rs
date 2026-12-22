@@ -5402,8 +5402,7 @@ async fn cancelled_stop_followed_by_drop_or_second_stop_retires_upgrading_rank_s
     }
 }
 
-#[test]
-fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery() {
+fn run_events_resync_purge_case(url_base: &str, drop_collector: bool) {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
 
     use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
@@ -5427,10 +5426,11 @@ fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery
         }
         fn removed(&self, (): ()) {}
         fn removed_count(&self, (): ()) -> usize {
-            if let Some((entered, release)) = self.gate.lock().take() {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
+            let Some((entered, release)) = self.gate.lock().take() else {
+                return 1;
+            };
+            let _ = entered.send(());
+            let _ = release.recv();
             metrics::with_local_recorder(&*self.recorder, || {
                 metrics::gauge!("smg_kv_index_blocks", "worker" => self.newcomer_url.clone())
                     .set(0.0);
@@ -5478,7 +5478,6 @@ fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery
         fn model_left(&self, _: &str) {}
     }
 
-    const URL_BASE: &str = "grpc://resync-purge-retain:9000";
     let series = worker_series::installed_or_default();
     let recorder = Arc::new(WorkerSeriesRecorder::new(
         PrometheusBuilder::new().build_recorder(),
@@ -5491,8 +5490,8 @@ fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery
     metrics::with_local_recorder(&*recorder, || {
         runtime.block_on(async {
             let engine = ScriptedEngine::new(Script::Open);
-            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
-            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank0 = engine.rank_worker(url_base, 0, 4);
+            let rank1 = engine.rank_worker(url_base, 1, 4);
             let rank1_url = rank1.url().to_string();
             let (entered_tx, entered_rx) = oneshot::channel();
             let (release_tx, release_rx) = sync_mpsc::channel();
@@ -5535,7 +5534,7 @@ fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery
 
             {
                 let handles = collector.worker_handles.lock().await;
-                let Some(Slot::Removing(res)) = handles.get(URL_BASE) else {
+                let Some(Slot::Removing(res)) = handles.get(url_base) else {
                     panic!("expected Removing reservation during Events resync");
                 };
                 let old_roster = res._retained.as_ref().expect("old Events roster retained");
@@ -5548,6 +5547,28 @@ fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery
             let witness1 = Arc::downgrade(&rank1);
             registry.remove_by_url(&rank1_url);
             drop(rank1);
+
+            if drop_collector {
+                drop(collector);
+                series.run_upkeep();
+                assert!(
+                    witness1.strong_count() > 0 && series.is_retired(&rank1_url),
+                    "dropping collector during Events resync must keep newcomer retained through sink purge"
+                );
+                release_tx.send(()).expect("release removed_count gate");
+                wait_until(
+                    "newcomer handle released after dropped-collector sink purge",
+                    || witness1.strong_count() == 0,
+                )
+                .await;
+                series.run_upkeep();
+                assert!(!series.is_retired(&rank1_url));
+                assert!(
+                    !listed(),
+                    "resync removed_count purge after collector drop must not recreate metric series for removed newcomer"
+                );
+                return;
+            }
 
             series.run_upkeep();
             assert!(
@@ -5570,8 +5591,22 @@ fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery
             series.run_upkeep();
             assert!(!series.is_retired(&rank1_url));
             collector.stop().await;
+            assert!(
+                !listed(),
+                "successor shutdown must not recreate metric series for removed newcomer"
+            );
         });
     });
+}
+
+#[test]
+fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery() {
+    run_events_resync_purge_case("grpc://resync-purge-retain:9000", false);
+}
+
+#[test]
+fn dropping_collector_during_events_resync_retains_newcomer_through_sink_purge() {
+    run_events_resync_purge_case("grpc://resync-purge-drop:9000", true);
 }
 
 #[test]

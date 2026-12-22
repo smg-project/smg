@@ -66,6 +66,16 @@ impl EngineRoster {
         self
     }
 
+    /// Empty delivery tables retaining current members plus `extra` through sink purge.
+    pub(super) fn purge_retained(&self, extra: Option<Arc<dyn Worker>>) -> Self {
+        let mut retained =
+            Vec::with_capacity(self.all.len() + self.retained.len() + usize::from(extra.is_some()));
+        retained.extend(self.all.iter().cloned());
+        retained.extend(self.retained.iter().cloned());
+        retained.extend(extra);
+        Self::default().with_retained(retained)
+    }
+
     #[cfg(test)]
     pub(super) fn single_cell(worker: &Arc<dyn Worker>) -> Arc<ArcSwap<Self>> {
         Arc::new(ArcSwap::from_pointee(Self::from_workers(std::iter::once(
