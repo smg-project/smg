@@ -2104,20 +2104,58 @@ fn test_remove_tenant_all_prunes_unrelated_subtrees() {
 
 #[test]
 fn test_remove_tenant_all_falls_back_after_non_prefix_closed_eviction() {
-    let tree = Tree::new();
-    tree.insert_text("apple", "tenant1");
-    tree.insert_text("application", "tenant2");
+    let snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("tenant1".to_string(), 1), ("tenant2".to_string(), 1)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "appl".to_string(),
+                tenants: vec![("tenant2".to_string(), 1)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "e".to_string(),
+                tenants: vec![("tenant1".to_string(), 2)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "ication".to_string(),
+                tenants: vec![("tenant2".to_string(), 2)],
+                child_count: 0,
+            },
+        ],
+    };
+    let tree = Tree::from_snapshot(&snap);
+    let t1: TenantId = Arc::from("tenant1");
 
-    tree.evict_by_tenant(&Arc::from("tenant1"), 3 + NODE_WEIGHT);
-    tree.remove_tenant_all(&Arc::from("tenant1"));
+    let mut pruned = Vec::new();
+    Tree::collect_tenant_nodes_pruned(&tree.root, &t1, &mut pruned);
+    assert!(pruned.is_empty());
+    assert_eq!(tree.tenant_char_size(&t1), 1 + NODE_WEIGHT);
+
+    tree.remove_tenant_all(&t1);
 
     assert!(!tree.get_tenant_char_count().contains_key("tenant1"));
     assert!(!tree.get_used_size_per_tenant().contains_key("tenant1"));
+    assert_eq!(
+        tree.total_char_size(),
+        "application".len() + 2 * NODE_WEIGHT
+    );
     assert_eq!(
         tree.match_prefix_with_counts("application")
             .matched_char_count,
         "application".chars().count()
     );
+    assert!(!tree
+        .root
+        .children
+        .get(&'a')
+        .unwrap()
+        .children
+        .contains_key(&'e'));
 }
 
 #[test]
@@ -3458,4 +3496,507 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         merged.match_prefix_with_counts("abxy").matched_char_count,
         4
     );
+}
+
+#[test]
+fn test_evict_by_tenant_detaches_empty_nodes_and_radix_prefix_match_returns_none() {
+    let tree = Tree::new();
+    let t1: TenantId = Arc::from("t1");
+    let hash = 0x1234_5678_9abc_def0;
+    tree.insert_text_with_hash("hello world", "t1", hash);
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello world").as_deref(),
+        Some("t1")
+    );
+    assert_eq!(tree.hashed_paths(), 1);
+
+    let full_size = "hello world".chars().count() + NODE_WEIGHT;
+    tree.evict_tenant_entries(&t1, 0);
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&full_size));
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello world").as_deref(),
+        Some("t1")
+    );
+
+    <Tree as RadixTree>::evict(&tree, &t1, 0);
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello world"),
+        None
+    );
+    assert!(tree.root.children.is_empty());
+    assert_eq!(tree.hashed_paths(), 0);
+    assert!(tree.entry_by_hash(hash).is_none());
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&0));
+    assert_eq!(tree.total_char_size(), 0);
+    assert!(tree.root.tenant_last_access_time.contains_key("t1"));
+
+    tree.insert_text("a", "t1");
+    tree.insert_text("ab", "t1");
+    tree.insert_text("abc", "t1");
+    let unit = 1 + NODE_WEIGHT;
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&(3 * unit)));
+
+    tree.evict_by_tenant(&t1, 2 * unit);
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&(2 * unit)));
+    assert_eq!(tree.total_char_size(), 2 * unit);
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "abc").as_deref(),
+        Some("t1")
+    );
+    assert_eq!(tree.match_prefix_with_counts("abc").matched_char_count, 2);
+    assert_eq!(tree.prefix_match_tenant("abc", "t1"), "ab");
+
+    <Tree as RadixTree>::evict(&tree, &t1, 0);
+    assert!(tree.root.children.is_empty());
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, "a"), None);
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, "abc"), None);
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&0));
+    assert_eq!(tree.total_char_size(), 0);
+    assert!(tree.root.tenant_last_access_time.contains_key("t1"));
+}
+
+#[test]
+fn test_evict_by_tenant_leaf_first_branching_and_parent_promotion_order() {
+    let tree = Tree::new();
+    let t1: TenantId = Arc::from("t1");
+    tree.insert_text("ab", "t1");
+    tree.insert_text("abc", "t1");
+    tree.insert_text("abe", "t1");
+    let size_ab = 2 + NODE_WEIGHT;
+    let size_leaf = 1 + NODE_WEIGHT;
+
+    tree.evict_by_tenant(&t1, size_ab + size_leaf);
+    assert_eq!(
+        tree.get_tenant_char_count().get("t1"),
+        Some(&(size_ab + size_leaf))
+    );
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "abc").as_deref(),
+        Some("t1")
+    );
+    assert_eq!(tree.match_prefix_with_counts("abc").matched_char_count, 2);
+    assert_eq!(tree.match_prefix_with_counts("abe").matched_char_count, 3);
+    assert_eq!(tree.prefix_match_tenant("abe", "t1"), "abe");
+
+    tree.insert_text("abx", "t1");
+    tree.evict_by_tenant(&t1, size_ab);
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&size_ab));
+    assert_eq!(tree.total_char_size(), size_ab);
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "abx").as_deref(),
+        Some("t1")
+    );
+    assert_eq!(tree.match_prefix_with_counts("abx").matched_char_count, 2);
+    assert_eq!(tree.prefix_match_tenant("abx", "t1"), "ab");
+    assert!(tree.root.children.get(&'a').unwrap().children.is_empty());
+
+    let promo = Tree::new();
+    promo.insert_text("p", "t1");
+    promo.insert_text("pq", "t1");
+    promo.insert_text("r", "t1");
+    promo.insert_text("s", "t1");
+    let unit = 1 + NODE_WEIGHT;
+
+    promo.evict_by_tenant(&t1, 2 * unit);
+    assert_eq!(promo.get_tenant_char_count().get("t1"), Some(&(2 * unit)));
+    assert_eq!(<Tree as RadixTree>::prefix_match(&promo, "pq"), None);
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&promo, "r").as_deref(),
+        Some("t1")
+    );
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&promo, "s").as_deref(),
+        Some("t1")
+    );
+    assert!(promo.root.tenant_last_access_time.contains_key("t1"));
+}
+
+#[test]
+fn test_evict_by_tenant_shared_prefix_preserves_other_tenant_and_detaches_sole_leaf() {
+    let tree = Tree::new();
+    let t1: TenantId = Arc::from("t1");
+    let t2: TenantId = Arc::from("t2");
+
+    tree.insert_text("hello ", "t1");
+    tree.insert_text("hello world", "t1");
+    tree.insert_text("hello world!", "t1");
+    tree.insert_text("hello ", "t2");
+    tree.insert_text("hello world", "t2");
+    tree.insert_text("hello there", "t2");
+
+    let size_hello = "hello ".len() + NODE_WEIGHT;
+    let size_world = "world".len() + NODE_WEIGHT;
+    let size_there = "there".len() + NODE_WEIGHT;
+    let size_bang = 1 + NODE_WEIGHT;
+    let t2_expected = size_hello + size_world + size_there;
+
+    assert_eq!(
+        tree.get_tenant_char_count().get("t1"),
+        Some(&(size_hello + size_world + size_bang))
+    );
+    assert_eq!(tree.get_tenant_char_count().get("t2"), Some(&t2_expected));
+
+    tree.evict_by_tenant(&t1, size_hello + size_world);
+    assert_eq!(
+        tree.get_tenant_char_count().get("t1"),
+        Some(&(size_hello + size_world))
+    );
+    assert_eq!(tree.get_tenant_char_count().get("t2"), Some(&t2_expected));
+    assert_eq!(
+        tree.match_prefix_with_counts("hello world!")
+            .matched_char_count,
+        "hello world".len()
+    );
+    assert_eq!(
+        tree.prefix_match_tenant("hello world!", "t1"),
+        "hello world"
+    );
+
+    tree.evict_by_tenant(&t1, 0);
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&0));
+    assert_eq!(tree.get_tenant_char_count().get("t2"), Some(&t2_expected));
+    assert_eq!(tree.total_char_size(), t2_expected);
+    assert_eq!(tree.get_used_size_per_tenant().get("t1"), Some(&0));
+    assert_eq!(
+        tree.get_used_size_per_tenant().get("t2"),
+        Some(&t2_expected)
+    );
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello world!").as_deref(),
+        Some("t2")
+    );
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello there").as_deref(),
+        Some("t2")
+    );
+    assert_eq!(tree.prefix_match_tenant("hello world", "t1"), "");
+
+    <Tree as RadixTree>::evict(&tree, &t2, 0);
+    assert!(tree.root.children.is_empty());
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello world"),
+        None
+    );
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello there"),
+        None
+    );
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&0));
+    assert_eq!(tree.get_tenant_char_count().get("t2"), Some(&0));
+    assert_eq!(tree.total_char_size(), 0);
+}
+
+#[test]
+fn test_evict_by_tenant_detaches_empty_intermediate_ancestor_chain() {
+    let tree = Tree::new();
+    let t1: TenantId = Arc::from("t1");
+    tree.insert_text("a", "t1");
+    tree.insert_text("ab", "t1");
+
+    let node_a = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let removed = tree.remove_tenant_from_node(&node_a, &t1);
+    tree.sub_tenant_chars(&t1, removed);
+    assert!(node_a.tenant_last_access_time.is_empty());
+    assert!(!node_a.children.is_empty());
+
+    tree.evict_by_tenant(&t1, 0);
+    assert!(tree.root.children.is_empty());
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, "ab"), None);
+    assert_eq!(tree.get_tenant_char_count().get("t1"), Some(&0));
+    assert_eq!(tree.total_char_size(), 0);
+}
+
+#[test]
+fn test_evict_by_tenant_concurrent_insert_guards_and_stress() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let t1: TenantId = Arc::from("t1");
+    let t2: TenantId = Arc::from("t2");
+    let unit = 1 + NODE_WEIGHT;
+
+    let tree = Tree::new();
+    tree.insert_text("0", "t1");
+    tree.insert_text("a", "t1");
+    tree.insert_text("b", "t1");
+    let node_0 = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+    let node_a = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let guard_a = node_a.text.write();
+        let evictor = scope.spawn(|| {
+            let _flag = SetOnDrop(&done);
+            tree.evict_by_tenant(&t1, 0);
+        });
+        while !done.load(Ordering::Acquire) && node_0.tenant_last_access_time.contains_key("t1") {
+            thread::yield_now();
+        }
+        tree.insert_text("bx", "t1");
+        drop(guard_a);
+        evictor.join().unwrap();
+    });
+    assert!(!tree.root.children.contains_key(&'a'));
+    assert_eq!(tree.prefix_match_tenant("bx", "t1"), "bx");
+    assert_eq!(tree.tenant_char_size(&t1), reachable_chars(&tree, "t1"));
+    assert_eq!(tree.total_char_size(), tree.tenant_char_size(&t1));
+
+    let tree = Tree::new();
+    tree.insert_text("0", "t1");
+    tree.insert_text("p", "t1");
+    tree.insert_text("px", "t1");
+    tree.insert_text("q", "t1");
+    let node_0 = Arc::clone(tree.root.children.get(&'0').unwrap().value());
+    let node_p = Arc::clone(tree.root.children.get(&'p').unwrap().value());
+    let node_px = Arc::clone(node_p.children.get(&'x').unwrap().value());
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let guard_px = node_px.text.write();
+        let evictor = scope.spawn(|| {
+            let _flag = SetOnDrop(&done);
+            tree.evict_tenant_entries(&t1, 2 * unit);
+        });
+        while !done.load(Ordering::Acquire) && node_0.tenant_last_access_time.contains_key("t1") {
+            thread::yield_now();
+        }
+        assert!(node_px.tenant_last_access_time.remove("t1").is_some());
+        tree.sub_tenant_chars(&t1, unit);
+        drop(guard_px);
+        evictor.join().unwrap();
+    });
+    assert_eq!(tree.prefix_match_tenant("p", "t1"), "p");
+    assert!(!tree.root.children.contains_key(&'q'));
+    assert_eq!(tree.tenant_char_size(&t1), reachable_chars(&tree, "t1"));
+
+    let tree = Tree::new();
+    tree.insert_text("p", "t1");
+    tree.insert_text("px", "t1");
+    tree.insert_text("q", "t1");
+    tree.insert_text("px", "t2");
+    let node_p = Arc::clone(tree.root.children.get(&'p').unwrap().value());
+    let node_px = Arc::clone(node_p.children.get(&'x').unwrap().value());
+    let t1_key = intern_tenant("t1");
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let parent_guard = node_px.parent.write();
+        let evictor = scope.spawn(|| {
+            let _flag = SetOnDrop(&done);
+            tree.evict_tenant_entries(&t1, 2 * unit);
+        });
+        while !done.load(Ordering::Acquire) && node_px.tenant_last_access_time.contains_key("t1") {
+            thread::yield_now();
+        }
+        let child_z = Arc::new(Node {
+            children: new_children_map(),
+            text: RwLock::new(NodeText::new("z".to_string())),
+            tenant_last_access_time: new_tenant_map(),
+            parent: RwLock::new(Some(Arc::downgrade(&node_px))),
+            parent_ptr: AtomicUsize::new(Arc::as_ptr(&node_px) as usize),
+            last_tenant: RwLock::new(Some(t1_key.clone())),
+            path_hash: AtomicU64::new(0),
+        });
+        child_z
+            .tenant_last_access_time
+            .insert(t1_key.clone(), get_epoch());
+        node_px.children.insert('z', child_z);
+        tree.add_tenant_chars(&t1_key, unit);
+        drop(parent_guard);
+        evictor.join().unwrap();
+    });
+    assert!(node_p.tenant_last_access_time.contains_key("t1"));
+    assert!(!tree.root.children.contains_key(&'q'));
+    assert_eq!(tree.tenant_char_size(&t1), reachable_chars(&tree, "t1"));
+    assert_eq!(tree.tenant_char_size(&t2), reachable_chars(&tree, "t2"));
+
+    let stress = Tree::new();
+    let t2_prompts = ["shared-alpha", "shared-beta", "other-gamma"];
+    for prompt in t2_prompts {
+        stress.insert_text(prompt, "t2");
+    }
+    let prefixes = ["shared-alpha-", "shared-beta-", "solo-"];
+    let barrier = std::sync::Barrier::new(3);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for worker in 0..2 {
+            let barrier = &barrier;
+            let stress = &stress;
+            workers.push(scope.spawn(move || {
+                barrier.wait();
+                for iter in 0..300 {
+                    let prefix = prefixes[(iter + worker) % prefixes.len()];
+                    stress.insert_text(&format!("{prefix}{worker}-{iter:04}"), "t1");
+                }
+            }));
+        }
+        let evictor = scope.spawn(|| {
+            barrier.wait();
+            let mut step = 0usize;
+            while !done.load(Ordering::Acquire) {
+                stress.evict_by_tenant(&t1, (step % 4) * (6 + NODE_WEIGHT));
+                step += 1;
+            }
+        });
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        evictor.join().unwrap();
+    });
+    let assert_no_empty_nodes = |root: &NodeRef| {
+        let mut stack: Vec<_> = root.children.iter().map(|c| c.value().clone()).collect();
+        while let Some(node) = stack.pop() {
+            assert!(!node.is_empty(), "empty node left attached");
+            for child in &node.children {
+                stack.push(child.value().clone());
+            }
+        }
+    };
+    assert_no_empty_nodes(&stress.root);
+    assert_eq!(stress.tenant_char_size(&t1), reachable_chars(&stress, "t1"));
+    assert_eq!(stress.tenant_char_size(&t2), reachable_chars(&stress, "t2"));
+    assert_eq!(
+        stress.total_char_size(),
+        stress.get_tenant_char_count().values().sum::<usize>()
+    );
+    for prompt in t2_prompts {
+        assert_eq!(stress.prefix_match_tenant(prompt, "t2"), prompt);
+    }
+    stress.evict_by_tenant(&t1, 0);
+    assert_no_empty_nodes(&stress.root);
+    assert_eq!(stress.tenant_char_size(&t1), 0);
+    assert_eq!(reachable_chars(&stress, "t1"), 0);
+    stress.evict_by_tenant(&t2, 0);
+    assert!(stress.root.children.is_empty());
+    assert_eq!(stress.total_char_size(), 0);
+}
+
+#[test]
+fn test_detach_empty_ancestors_retries_after_concurrent_split() {
+    let t1: TenantId = Arc::from("t1");
+    let t2_key = intern_tenant("t2");
+
+    let direct = Tree::new();
+    let hash = 0xfeed_face_cafe_0001;
+    direct.insert_text_with_hash("alpha", "t1", hash);
+    let alpha = Arc::clone(direct.root.children.get(&'a').unwrap().value());
+    assert!(!direct.detach_if_empty(&direct.root, 'a', &alpha));
+    assert!(direct.root.children.contains_key(&'a'));
+    assert_eq!(direct.hashed_paths(), 1);
+    let removed = direct.remove_tenant_from_node(&alpha, &t1);
+    direct.sub_tenant_chars(&t1, removed);
+    let decoy = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("alpha".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&direct.root))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&direct.root) as usize),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    assert!(!direct.detach_if_empty(&direct.root, 'a', &decoy));
+    assert!(direct.root.children.contains_key(&'a'));
+    assert!(direct.detach_if_empty(&direct.root, 'a', &alpha));
+    assert!(direct.root.children.is_empty());
+    assert_eq!(direct.hashed_paths(), 0);
+
+    for (idx, (full, prefix, suffix)) in [("abcdef", "abc", "def"), ("aaab", "aa", "ab")]
+        .into_iter()
+        .enumerate()
+    {
+        let tree = Tree::new();
+        let path_hash = 0xbeef_0000 + idx as u64 + 1;
+        tree.insert_text_with_hash(full, "t1", path_hash);
+        let node = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        let removed = tree.remove_tenant_from_node(&node, &t1);
+        tree.sub_tenant_chars(&t1, removed);
+        assert!(node.is_empty());
+
+        let split_node = Arc::new(Node {
+            children: new_children_map(),
+            text: RwLock::new(NodeText::new(prefix.to_string())),
+            tenant_last_access_time: new_tenant_map(),
+            parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+            parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
+            last_tenant: RwLock::new(Some(t2_key.clone())),
+            path_hash: AtomicU64::new(0),
+        });
+        split_node
+            .tenant_last_access_time
+            .insert(t2_key.clone(), get_epoch());
+        let suffix_first = suffix.chars().next().unwrap();
+
+        let done = AtomicBool::new(false);
+        let returned = thread::scope(|scope| {
+            let Entry::Occupied(mut entry) = tree.root.children.entry('a') else {
+                panic!("expected 'a' edge");
+            };
+            let detacher = scope.spawn(|| {
+                let out = tree.detach_empty_ancestors(&node);
+                done.store(true, Ordering::Release);
+                out
+            });
+            while !done.load(Ordering::Acquire) && Arc::strong_count(&tree.root) < 2 {
+                thread::yield_now();
+            }
+            split_node.children.insert(suffix_first, Arc::clone(&node));
+            let mut text_guard = node.text.write();
+            *node.parent.write() = Some(Arc::downgrade(&split_node));
+            node.parent_ptr
+                .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
+            *text_guard = NodeText::new(suffix.to_string());
+            drop(text_guard);
+            tree.add_tenant_chars(&t2_key, prefix.chars().count() + NODE_WEIGHT);
+            entry.insert(Arc::clone(&split_node));
+            drop(entry);
+            detacher.join().unwrap()
+        });
+
+        assert!(
+            returned
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &split_node)),
+            "case ({full}): expected split_node as non-empty ancestor"
+        );
+        assert!(
+            split_node.children.is_empty(),
+            "case ({full}): empty split child must be detached"
+        );
+        assert_eq!(tree.hashed_paths(), 0);
+        assert!(tree.entry_by_hash(path_hash).is_none());
+        assert_eq!(tree.prefix_match_tenant(full, "t2"), prefix);
+    }
+
+    let repop = Tree::new();
+    repop.insert_text("p", "t1");
+    repop.insert_text("px", "t1");
+    let node_p = Arc::clone(repop.root.children.get(&'p').unwrap().value());
+    let node_x = Arc::clone(node_p.children.get(&'x').unwrap().value());
+    let r1 = repop.remove_tenant_from_node(&node_x, &t1);
+    let r2 = repop.remove_tenant_from_node(&node_p, &t1);
+    repop.sub_tenant_chars(&t1, r1 + r2);
+    let done = AtomicBool::new(false);
+    let returned = thread::scope(|scope| {
+        let entry = repop.root.children.entry('p');
+        let detacher = scope.spawn(|| {
+            let out = repop.detach_empty_ancestors(&node_x);
+            done.store(true, Ordering::Release);
+            out
+        });
+        while !done.load(Ordering::Acquire) && Arc::strong_count(&repop.root) < 2 {
+            thread::yield_now();
+        }
+        node_p
+            .tenant_last_access_time
+            .insert(t2_key.clone(), get_epoch());
+        repop.add_tenant_chars(&t2_key, 1 + NODE_WEIGHT);
+        drop(entry);
+        detacher.join().unwrap()
+    });
+    assert!(returned.as_ref().is_some_and(|p| Arc::ptr_eq(p, &node_p)));
+    assert!(repop.root.children.contains_key(&'p'));
+    assert!(node_p.children.is_empty());
 }
