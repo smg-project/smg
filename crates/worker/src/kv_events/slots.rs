@@ -5,17 +5,24 @@ use std::{
 
 use tokio::sync::watch;
 
-use super::subscription::SubscriptionKind;
+use super::{roster::DeliveryGate, subscription::SubscriptionKind};
 use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
 
 pub(super) struct Member {
     pub worker: Weak<dyn Worker>,
     pub runtime: Option<Weak<WorkerRuntime>>,
     pub unavailable: Option<metrics::Gauge>,
+    pub delivery: Arc<DeliveryGate>,
     pub model_id: String,
     pub kind: SubscriptionKind,
     pub refused: bool,
     pub waiting_for_place: bool,
+}
+
+pub(super) struct Leaving {
+    pub id: u64,
+    pub done: watch::Receiver<()>,
+    pub forget_loads: Vec<Weak<dyn Worker>>,
 }
 
 /// Whether a stream may reach a worker object: the registry holds it.
@@ -59,7 +66,7 @@ pub(super) struct Slots<T> {
     engines: HashMap<String, EngineSlot<T>>,
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
-    pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
+    pub(super) leaving: HashMap<String, Vec<Leaving>>,
     pub(super) forget_slots: HashMap<String, std::collections::HashSet<String>>,
     waiting_count: usize,
 }
@@ -130,6 +137,7 @@ impl<T> Slots<T> {
             runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
             unavailable: (kind == SubscriptionKind::Events)
                 .then(|| Metrics::kv_events_unavailable_gauge(worker.url())),
+            delivery: Arc::default(),
             model_id,
             kind,
             refused: false,

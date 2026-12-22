@@ -3,54 +3,105 @@ use std::sync::Arc;
 #[cfg(test)]
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
+use tokio::sync::watch;
 
 use crate::identity::basic::Worker;
 
 const DENSE_RANK_CAP: usize = 256;
 
 #[derive(Default)]
+struct GateState {
+    active: usize,
+    closed: bool,
+    drained: Option<watch::Sender<()>>,
+}
+
+/// Fences in-flight load deliveries for one slot member across leave/stop/replace.
+#[derive(Default)]
+pub(super) struct DeliveryGate {
+    state: parking_lot::Mutex<GateState>,
+}
+
+pub(super) struct DeliveryGuard<'a>(&'a DeliveryGate);
+
+impl Drop for DeliveryGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock();
+        s.active -= 1;
+        if s.closed && s.active == 0 {
+            s.drained.take();
+        }
+    }
+}
+
+impl DeliveryGate {
+    pub(super) fn enter(&self) -> Option<DeliveryGuard<'_>> {
+        let mut s = self.state.lock();
+        if s.closed {
+            return None;
+        }
+        s.active += 1;
+        Some(DeliveryGuard(self))
+    }
+
+    pub(super) fn close(&self) -> Option<watch::Receiver<()>> {
+        let mut s = self.state.lock();
+        s.closed = true;
+        if s.active == 0 {
+            s.drained.take();
+            return None;
+        }
+        Some(
+            s.drained
+                .get_or_insert_with(|| watch::channel(()).0)
+                .subscribe(),
+        )
+    }
+}
+
+#[derive(Default)]
 pub(super) struct EngineRoster {
-    by_rank: Vec<Option<Arc<dyn Worker>>>,
-    overflow: FxHashMap<usize, Vec<Arc<dyn Worker>>>,
-    unpinned: Vec<Arc<dyn Worker>>,
+    by_rank: Vec<Option<usize>>,
+    overflow: FxHashMap<usize, Vec<usize>>,
+    unpinned: Vec<usize>,
     all: Vec<Arc<dyn Worker>>,
     /// Paired 1:1 with `all`: `gauges[i]` is `all[i]`'s enrollment availability gauge.
     gauges: Vec<Option<metrics::Gauge>>,
+    /// Paired 1:1 with `all`: `gates[i]` fences in-flight load delivery for `all[i]`.
+    gates: Vec<Arc<DeliveryGate>>,
     /// Filed `Events` members no longer held by the registry, retained until purged.
     retained: Vec<Arc<dyn Worker>>,
 }
 
+pub(super) type RosterEntry<'a> = (
+    &'a Arc<dyn Worker>,
+    Option<metrics::Gauge>,
+    Arc<DeliveryGate>,
+);
+
 impl EngineRoster {
-    pub(super) fn from_entries<'a>(
-        entries: impl IntoIterator<Item = (&'a Arc<dyn Worker>, Option<metrics::Gauge>)>,
-    ) -> Self {
+    pub(super) fn from_entries<'a>(entries: impl IntoIterator<Item = RosterEntry<'a>>) -> Self {
         let mut roster = Self::default();
-        for (worker, gauge) in entries {
+        for (worker, gauge, gate) in entries {
+            let idx = roster.all.len();
             roster.all.push(Arc::clone(worker));
             roster.gauges.push(gauge);
+            roster.gates.push(gate);
             match worker.dp_rank() {
                 Some(rank) if rank < DENSE_RANK_CAP => {
                     if roster.by_rank.len() <= rank {
                         roster.by_rank.resize(rank + 1, None);
                     }
                     if roster.by_rank[rank].is_none() {
-                        roster.by_rank[rank] = Some(Arc::clone(worker));
+                        roster.by_rank[rank] = Some(idx);
                     } else {
-                        roster
-                            .overflow
-                            .entry(rank)
-                            .or_default()
-                            .push(Arc::clone(worker));
+                        roster.overflow.entry(rank).or_default().push(idx);
                     }
                 }
                 Some(rank) => {
-                    roster
-                        .overflow
-                        .entry(rank)
-                        .or_default()
-                        .push(Arc::clone(worker));
+                    roster.overflow.entry(rank).or_default().push(idx);
                 }
-                None => roster.unpinned.push(Arc::clone(worker)),
+                None => roster.unpinned.push(idx),
             }
         }
         roster
@@ -72,6 +123,18 @@ impl EngineRoster {
         &self.all
     }
 
+    pub(super) fn contains_url(&self, url: &str) -> bool {
+        self.all.iter().any(|w| w.url() == url)
+    }
+
+    pub(super) fn contains_gate(&self, gate: &Arc<DeliveryGate>) -> bool {
+        self.gates.iter().any(|g| Arc::ptr_eq(g, gate))
+    }
+
+    pub(super) fn gates(&self) -> impl Iterator<Item = (&Arc<dyn Worker>, &Arc<DeliveryGate>)> {
+        self.all.iter().zip(self.gates.iter())
+    }
+
     pub(super) fn members(
         &self,
     ) -> impl Iterator<Item = (&Arc<dyn Worker>, Option<&metrics::Gauge>)> {
@@ -81,24 +144,32 @@ impl EngineRoster {
     /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
     /// Unpinned members receive every non-negative rank.
     pub(super) fn for_rank(&self, dp_rank: i32, mut visit: impl FnMut(&Arc<dyn Worker>)) -> bool {
+        self.for_rank_with_gate(dp_rank, |worker, _| visit(worker))
+    }
+
+    pub(super) fn for_rank_with_gate(
+        &self,
+        dp_rank: i32,
+        mut visit: impl FnMut(&Arc<dyn Worker>, &DeliveryGate),
+    ) -> bool {
         let Ok(rank) = usize::try_from(dp_rank) else {
             return false;
         };
         let mut hit = false;
-        if let Some(worker) = self.by_rank.get(rank).and_then(Option::as_ref) {
-            visit(worker);
+        if let Some(idx) = self.by_rank.get(rank).copied().flatten() {
+            visit(&self.all[idx], &self.gates[idx]);
             hit = true;
         }
         if !self.overflow.is_empty() {
-            if let Some(workers) = self.overflow.get(&rank) {
-                for worker in workers {
-                    visit(worker);
+            if let Some(indices) = self.overflow.get(&rank) {
+                for &idx in indices {
+                    visit(&self.all[idx], &self.gates[idx]);
                     hit = true;
                 }
             }
         }
-        for worker in &self.unpinned {
-            visit(worker);
+        for &idx in &self.unpinned {
+            visit(&self.all[idx], &self.gates[idx]);
             hit = true;
         }
         hit
@@ -109,7 +180,7 @@ impl EngineRoster {
 mod tests {
     use std::sync::Arc;
 
-    use super::EngineRoster;
+    use super::{DeliveryGate, EngineRoster};
     use crate::{
         identity::basic::{ConnectionMode, Worker},
         metrics::writers::Metrics,
@@ -120,11 +191,13 @@ mod tests {
         pub(in crate::kv_events) fn from_workers<'a>(
             workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
         ) -> Self {
-            Self::from_entries(
-                workers
-                    .into_iter()
-                    .map(|w| (w, Some(Metrics::kv_events_unavailable_gauge(w.url())))),
-            )
+            Self::from_entries(workers.into_iter().map(|w| {
+                (
+                    w,
+                    Some(Metrics::kv_events_unavailable_gauge(w.url())),
+                    Arc::new(DeliveryGate::default()),
+                )
+            }))
         }
     }
 

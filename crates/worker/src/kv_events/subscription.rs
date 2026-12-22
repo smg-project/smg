@@ -779,7 +779,10 @@ impl Rounds {
         let dp_rank = batch.dp_rank.unwrap_or(0);
         let roster = sub.roster.load();
         let mut resolved: Option<Option<(Arc<dyn PushedLoadSink>, Instant)>> = None;
-        roster.for_rank(dp_rank, |worker| {
+        roster.for_rank_with_gate(dp_rank, |worker, gate| {
+            let Some(_delivering) = gate.enter() else {
+                return;
+            };
             liveness::on_contact(worker);
             let sink_and_at = resolved.get_or_insert_with(|| {
                 sub.load_sink

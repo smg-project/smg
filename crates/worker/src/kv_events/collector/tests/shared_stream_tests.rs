@@ -4494,10 +4494,10 @@ async fn rejoin_invalidates_queued_forget_loads_so_old_removal_keeps_new_stream_
     let (loads_entered_tx, loads_entered_rx) = oneshot::channel();
     let (loads_release_tx, loads_release_rx) = sync_mpsc::channel();
     let sink = GatedLoadSink::new(monitor, (loads_entered_tx, loads_release_rx));
-    let engine = ScriptedEngine::new(Script::Split {
-        events: Box::new(Script::Open),
-        loads: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 5))])),
-    });
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(load_of(1, 5))]),
+        Script::Open,
+    ]));
     let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
     collector.set_worker_registry(&registry);
     collector.set_load_sink(&sink);
@@ -5930,5 +5930,678 @@ async fn generation_sync_resets_left_slot_so_canceled_old_switch_preserves_pushe
         .expect("newer switch finishes after Events teardown lifts");
     assert!(collector.slot_ids(&slot_key).await.0.is_some());
     assert!(rt.pushes_load_records());
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_carrier_stop_and_replace_fence_in_flight_load_delivery() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    struct SignaledGatedSink {
+        monitor: Arc<WorkerMonitor>,
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+        done: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl PushedLoadSink for SignaledGatedSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            received_at: Instant,
+        ) {
+            let mut gated = false;
+            if record.running_requests == 77 {
+                if let Some((entered, release)) = self.gate.lock().take() {
+                    gated = true;
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+            }
+            Arc::clone(&self.monitor).push_load(worker, dp_rank, record, received_at);
+            if gated {
+                if let Some(tx) = self.done.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.monitor.stream_connected(worker);
+        }
+    }
+
+    for mode in [
+        "stop-loads",
+        "replace-loads",
+        "stop-events",
+        "drop-stop-loads",
+    ] {
+        let base = format!("grpc://fence-{mode}:9000");
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let sink = Arc::new(SignaledGatedSink {
+            monitor,
+            gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+            done: parking_lot::Mutex::new(Some(done_tx)),
+        });
+        let engine = ScriptedEngine::new(Script::StreamOpen(vec![Ok(load_of(1, 77))]));
+        let host = Arc::new(RecordingHost::default());
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        let rank0 = engine.rank_worker(&base, 0, 4);
+        let rank1 = engine.rank_worker(&base, 1, 4);
+        registry.register(Arc::clone(&rank0)).expect("register r0");
+        registry.register(Arc::clone(&rank1)).expect("register r1");
+        let rank1_kind = if mode == "stop-events" {
+            SubscriptionKind::Events
+        } else {
+            SubscriptionKind::Loads
+        };
+        seed_shared_slot(
+            &collector,
+            &base,
+            &[(&rank0, SubscriptionKind::Events), (&rank1, rank1_kind)],
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("rank 1 push_load entered after roster.load()")
+            .expect("entered channel");
+        let carrier_slot = collector.slot_ids(rank0.url()).await;
+        let rt = rank1.runtime_state().expect("runtime");
+
+        let subject = if mode == "replace-loads" {
+            let replacement = engine.rank_worker(&base, 1, 4);
+            registry.register_or_replace(Arc::clone(&replacement));
+            assert!(Arc::ptr_eq(
+                &rt,
+                &replacement.runtime_state().expect("replacement runtime")
+            ));
+            replacement
+        } else {
+            Arc::clone(&rank1)
+        };
+
+        let mut op: std::pin::Pin<Box<dyn Future<Output = ()> + '_>> = match mode {
+            "replace-loads" => Box::pin(collector.on_worker_added_without_stream(&subject)),
+            _ => Box::pin(collector.stop_worker_stream(&subject)),
+        };
+
+        let stopped_early = if mode == "stop-events" {
+            tokio::select! {
+                biased;
+                () = &mut op => true,
+                () = async {
+                    wait_until("remove_member finished while push_load stays paused", || {
+                        host.calls()
+                            .iter()
+                            .any(|c| c.starts_with(&format!("remove_member {base}")))
+                    })
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                } => false,
+            }
+        } else {
+            poll_fn(|cx| Poll::Ready(op.as_mut().poll(cx).is_ready())).await
+        };
+
+        if mode == "drop-stop-loads" {
+            drop(op);
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), done_rx)
+                .await
+                .expect("monitor push_load returned")
+                .expect("done channel");
+            wait_until("off-path delivery drain clears leaving", || {
+                collector
+                    .worker_handles
+                    .try_lock()
+                    .is_ok_and(|h| !h.leaving.contains_key(subject.url()))
+            })
+            .await;
+        } else {
+            let _ = release_tx.send(());
+            if !stopped_early {
+                tokio::time::timeout(Duration::from_secs(5), &mut op)
+                    .await
+                    .expect("leave finishes after in-flight push_load drains");
+            }
+            tokio::time::timeout(Duration::from_secs(5), done_rx)
+                .await
+                .expect("monitor push_load returned")
+                .expect("done channel");
+        }
+
+        let stale = Duration::from_millis(1);
+        wait_until("contact ages past stale threshold", || {
+            rt.contact_age() >= stale
+        })
+        .await;
+        liveness::sweep_with(
+            &subject,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            stale,
+        );
+        assert_eq!(
+            (
+                stopped_early,
+                rt.pushes_load_records(),
+                subject.stall_reason()
+            ),
+            (false, false, None),
+            "{mode}: non-carrier leave must fence in-flight push_load before clearing pushed_loads"
+        );
+        assert_eq!(
+            collector.slot_ids(rank0.url()).await,
+            carrier_slot,
+            "{mode}: carrier Events stream stays active"
+        );
+        assert_eq!(
+            engine.calls().len(),
+            1,
+            "{mode}: shared stream did not restart"
+        );
+        collector.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_shared_events_carrier_to_loads_keeps_connection_and_first_record_and_cancellation(
+) {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    #[derive(Default)]
+    struct LoadAndConnectSink {
+        connected: parking_lot::Mutex<Vec<usize>>,
+        records: parking_lot::Mutex<Vec<(usize, i32, u32)>>,
+    }
+
+    impl PushedLoadSink for LoadAndConnectSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            _received_at: Instant,
+        ) {
+            self.records
+                .lock()
+                .push((object(worker), dp_rank, record.running_requests));
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.connected.lock().push(object(worker));
+        }
+    }
+
+    let base = "grpc://switch-events-carrier-first:9000";
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Open,
+        Script::StreamOpen(vec![Ok(load_of(0, 77)), Ok(load_of(1, 88))]),
+    ]));
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let sink = Arc::new(LoadAndConnectSink::default());
+    collector.set_load_sink(&sink);
+    let ranks = [
+        engine.rank_worker(base, 0, 4),
+        engine.rank_worker(base, 1, 4),
+    ];
+    for worker in &ranks {
+        collector
+            .on_worker_added(worker, SubscriptionKind::Events)
+            .await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("initial shared events stream opens");
+    wait_until("initial stream connected", || {
+        !sink.connected.lock().is_empty()
+    })
+    .await;
+    assert_eq!(reach(&collector, ranks[0].url()).await, objects(&ranks));
+
+    sink.connected.lock().clear();
+    sink.records.lock().clear();
+    let mut switch = Box::pin(collector.on_worker_added(&ranks[0], SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            switch.as_mut().poll(cx).is_pending(),
+            "carrier switch waits for old Events task to exit"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    wait_until(
+        "replacement Events stream connects and delivers cached sibling record before switch resumes",
+        || {
+            engine.calls().len() == 2
+                && sink.records.lock().contains(&(object(&ranks[1]), 1, 88))
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), &mut switch)
+        .await
+        .expect("carrier switch completes");
+
+    let connected = sink.connected.lock().clone();
+    assert!(
+        connected.contains(&object(&ranks[0])),
+        "switching rank must receive stream_connected from replacement stream: {connected:?}"
+    );
+    assert!(
+        connected.contains(&object(&ranks[1])),
+        "sibling rank receives stream_connected: {connected:?}"
+    );
+    let got = sink.records.lock().clone();
+    assert!(
+        got.contains(&(object(&ranks[0]), 0, 77)),
+        "switching rank must receive first cached load from replacement stream: {got:?}"
+    );
+    assert!(got.contains(&(object(&ranks[1]), 1, 88)));
+    assert_eq!(reach(&collector, ranks[0].url()).await, objects(&ranks));
+    assert!(!ranks[0]
+        .runtime_state()
+        .and_then(|s| s.kv_event_totals())
+        .is_some_and(|t| t.events_subscribed));
+    assert!(ranks[1]
+        .runtime_state()
+        .and_then(|s| s.kv_event_totals())
+        .is_some_and(|t| t.events_subscribed));
+    assert_eq!(engine.calls().len(), 2);
+    assert!(!host.calls().iter().any(|c| c.starts_with("model_left")));
+    collector.stop().await;
+
+    // Cancellation during teardown must still leave the switching rank unfiled and retired.
+    let cancel_base = "grpc://switch-events-carrier-cancel:9000";
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let cancel_host = GatedRestartHost::new((entered_tx, release_rx));
+    let cancel_engine = ScriptedEngine::new(Script::Open);
+    let registry = Arc::new(WorkerRegistry::new());
+    let cancel_collector = KvEventCollector::new(Arc::clone(&cancel_host));
+    cancel_collector.set_worker_registry(&registry);
+    let cancel_ranks = [
+        cancel_engine.rank_worker(cancel_base, 0, 4),
+        cancel_engine.rank_worker(cancel_base, 1, 4),
+    ];
+    for worker in &cancel_ranks {
+        registry.register(Arc::clone(worker)).expect("register");
+        cancel_collector
+            .on_worker_added(worker, SubscriptionKind::Events)
+            .await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), cancel_engine.wait_calls(1))
+        .await
+        .expect("initial events stream opens");
+    let rt0 = cancel_ranks[0].runtime_state().expect("runtime");
+    rt0.note_load_record();
+    liveness::on_load_report(
+        &cancel_ranks[0],
+        Some(rt0.as_ref()),
+        0,
+        Some(Duration::from_secs(5)),
+        true,
+        None,
+    );
+    assert_eq!(cancel_ranks[0].stall_reason(), Some(StallReason::Wedged));
+
+    {
+        let mut canceled =
+            Box::pin(cancel_collector.on_worker_added(&cancel_ranks[0], SubscriptionKind::Loads));
+        poll_fn(|cx| {
+            assert!(
+                canceled.as_mut().poll(cx).is_pending(),
+                "carrier switch waits on gated sink teardown"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("teardown entered GatedRestartSink")
+            .expect("entered channel");
+    }
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), cancel_engine.wait_calls(2))
+        .await
+        .expect("sibling rank opens replacement events stream");
+    let successor_roster = {
+        let handles = cancel_collector.worker_handles.lock().await;
+        let Some(Slot::Active(sub)) = handles.get(cancel_base) else {
+            panic!("replacement events slot active");
+        };
+        sub.roster
+            .upgrade()
+            .expect("live roster")
+            .load()
+            .all()
+            .iter()
+            .map(object)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        successor_roster,
+        objects([&cancel_ranks[1]]),
+        "canceled carrier switch must not join successor roster"
+    );
+    assert_eq!(
+        cancel_collector.slot_ids(cancel_ranks[0].url()).await,
+        (None, None)
+    );
+    assert!(!rt0.pushes_load_records());
+    assert_eq!(cancel_ranks[0].stall_reason(), None);
+    cancel_collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_member_excluded_from_rebuilt_roster_still_clears_replacement_pushed_loads() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    // Part A: terminal cleanup after carrier switch rebuilt roster without superseded rank 1.
+    let base = "grpc://superseded-roster-clean:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(load_of(1, 5))]),
+        Script::Open,
+    ]));
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&monitor);
+
+    let rank0 = engine.rank_worker(base, 0, 4);
+    let rank1_a = engine.rank_worker(base, 1, 4);
+    registry.register(Arc::clone(&rank0)).expect("register r0");
+    registry
+        .register(Arc::clone(&rank1_a))
+        .expect("register r1a");
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&rank0, SubscriptionKind::Events),
+            (&rank1_a, SubscriptionKind::Events),
+        ],
+    )
+    .await;
+    let rt = rank1_a.runtime_state().expect("runtime");
+    wait_until("rank 1 receives load record", || rt.pushes_load_records()).await;
+
+    let rank1_b = engine.rank_worker(base, 1, 4);
+    registry.register_or_replace(Arc::clone(&rank1_b));
+    assert!(Arc::ptr_eq(
+        &rt,
+        &rank1_b.runtime_state().expect("replacement runtime")
+    ));
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("carrier switch starts Loads stream");
+    assert_eq!(reach(&collector, rank0.url()).await, objects([&rank0]));
+    assert!(
+        collector
+            .worker_handles
+            .lock()
+            .await
+            .key_of(rank1_b.url())
+            .is_some(),
+        "superseded rank 1 remains filed under the engine slot"
+    );
+
+    collector
+        .retire_unstarted_stalls_async(&[Arc::clone(&rank1_b)])
+        .await;
+    assert!(
+        !rt.pushes_load_records(),
+        "terminal cleanup must clear replacement pushed_loads when superseded member is off roster"
+    );
+    let stale = Duration::from_millis(1);
+    wait_until("contact ages past stale threshold", || {
+        rt.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &rank1_b,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    assert_eq!(rank1_b.stall_reason(), None);
+    collector.stop().await;
+
+    // Part B: terminal cleanup while draining stream still has an in-flight push for superseded rank 1.
+    let drain_base = "grpc://superseded-roster-drain:9000";
+    let drain_registry = Arc::new(WorkerRegistry::new());
+    let drain_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&drain_registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(drain_monitor, (entered_tx, release_rx), |r| {
+        r.running_requests == 99
+    });
+    let drain_engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(load_of(1, 99))]),
+        Script::Open,
+    ]));
+    let drain_collector = new_collector();
+    drain_collector.set_worker_registry(&drain_registry);
+    drain_collector.set_load_sink(&sink);
+
+    let d_rank0 = drain_engine.rank_worker(drain_base, 0, 4);
+    let d_rank1_a = drain_engine.rank_worker(drain_base, 1, 4);
+    let d_rank2 = drain_engine.rank_worker(drain_base, 2, 4);
+    drain_registry
+        .register(Arc::clone(&d_rank0))
+        .expect("register r0");
+    drain_registry
+        .register(Arc::clone(&d_rank1_a))
+        .expect("register r1a");
+    drain_registry
+        .register(Arc::clone(&d_rank2))
+        .expect("register r2");
+    seed_shared_slot(
+        &drain_collector,
+        drain_base,
+        &[
+            (&d_rank0, SubscriptionKind::Events),
+            (&d_rank1_a, SubscriptionKind::Events),
+            (&d_rank2, SubscriptionKind::Loads),
+        ],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("draining push_load entered for superseded rank 1")
+        .expect("entered channel");
+    let d_rt = d_rank1_a.runtime_state().expect("runtime");
+
+    let d_rank1_b = drain_engine.rank_worker(drain_base, 1, 4);
+    drain_registry.register_or_replace(Arc::clone(&d_rank1_b));
+    assert!(Arc::ptr_eq(
+        &d_rt,
+        &d_rank1_b.runtime_state().expect("replacement runtime")
+    ));
+
+    let mut switch = Box::pin(drain_collector.on_worker_added(&d_rank0, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            switch.as_mut().poll(cx).is_pending(),
+            "carrier switch pauses on draining Events slot"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(drain_collector.slot_ids(drain_base).await.1.is_some());
+
+    drain_collector
+        .retire_unstarted_stalls_async(&[Arc::clone(&d_rank1_b)])
+        .await;
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut switch)
+        .await
+        .expect("carrier switch completes after draining push_load");
+    tokio::time::timeout(Duration::from_secs(5), drain_engine.wait_calls(2))
+        .await
+        .expect("replacement Loads stream opens for ranks 0 and 2");
+    assert_eq!(
+        reach(&drain_collector, d_rank0.url()).await,
+        objects([&d_rank0, &d_rank2])
+    );
+    assert!(
+        !d_rt.pushes_load_records(),
+        "draining writer exit must clear replacement pushed_loads even while superseded rank 1 remains filed"
+    );
+    wait_until("contact ages past stale threshold", || {
+        d_rt.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &d_rank1_b,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    assert_eq!(d_rank1_b.stall_reason(), None);
+    drain_collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_carrier_stop_preserves_wedged_between_retrying_add_attempts() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://leaving-claims-reset:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let host = Arc::new(RecordingHost::default());
+    let registry = Arc::new(WorkerRegistry::new());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+
+    let rank0 = engine.rank_worker(base, 0, 4);
+    let rank1 = engine.rank_worker(base, 1, 4);
+    registry.register(Arc::clone(&rank0)).expect("register r0");
+    registry.register(Arc::clone(&rank1)).expect("register r1");
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    collector
+        .on_worker_added(&rank1, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("shared events stream opens");
+
+    let rt = rank1.runtime_state().expect("runtime");
+    rt.note_load_record();
+    liveness::on_load_report(
+        &rank1,
+        Some(rt.as_ref()),
+        0,
+        Some(Duration::from_secs(5)),
+        true,
+        None,
+    );
+    assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
+    assert!(rt.engine_stalled());
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    *host.remove_gate.lock() = Some((entered_tx, release_rx));
+    {
+        let mut stop = Box::pin(collector.stop_worker_stream(&rank1));
+        poll_fn(|cx| {
+            assert!(
+                stop.as_mut().poll(cx).is_pending(),
+                "non-carrier stop waits on gated remove_member_count"
+            );
+            Poll::Ready(())
+        })
+        .await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("remove_member_count entered")
+        .expect("entered channel");
+
+    {
+        let mut retry =
+            Box::pin(collector.on_worker_added_retrying(&rank1, SubscriptionKind::Events));
+        poll_fn(|cx| {
+            assert!(
+                retry.as_mut().poll(cx).is_pending(),
+                "retrying add waits on leaving cleanup"
+            );
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    let _ = release_tx.send(());
+    wait_until("leaving cleanup finished", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| !h.leaving.contains_key(rank1.url()))
+    })
+    .await;
+    assert_eq!(
+        (rank1.stall_reason(), rt.engine_stalled()),
+        (Some(StallReason::Wedged), true),
+        "non-carrier stop must not erase Wedged between retrying add attempts"
+    );
+
+    collector
+        .retire_unstarted_stalls_async(&[Arc::clone(&rank1)])
+        .await;
+    assert_eq!(
+        (
+            rank1.stall_reason(),
+            rt.engine_stalled(),
+            rt.pushes_load_records(),
+        ),
+        (None, false, false),
+        "terminal cleanup clears Wedged and pushed_loads after retries exhaust"
+    );
     collector.stop().await;
 }
