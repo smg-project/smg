@@ -959,10 +959,15 @@ impl InProcess {
                     ..Target::default()
                 };
                 let now = Instant::now();
-                if door
-                    .word_caught(|| admitted.restated_of_added(&target, &door.clock, now))
-                    .unwrap_or_else(|| admitted.takes_owed())
-                {
+                let reopened = door
+                    .word_caught(|| {
+                        let (reopened, faults) =
+                            admitted.restated_of_added(&target, &door.clock, now);
+                        door.note_upkeep(faults);
+                        reopened
+                    })
+                    .unwrap_or_else(|| admitted.takes_owed());
+                if reopened {
                     door.word_caught(|| door.tickets.reported(&*document, now));
                 }
             }

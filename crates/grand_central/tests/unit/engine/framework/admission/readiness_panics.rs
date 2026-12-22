@@ -169,8 +169,11 @@ async fn report_only_worker_revalidates_on_sweep_after_routing_state_panic_follo
     monitor.flush_pushed_for_test();
     let s1 = monitor.load_snapshot();
     panic_rs.store(true, SeqCst);
-    let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t2)));
-    assert!(res.is_err(), "routing_state panic must unwind to caller");
+    assert_eq!(
+        admitted.reported(&s1, &clock, t2),
+        1,
+        "routing_state panic must be isolated as an upkeep fault"
+    );
     assert_eq!(overloaded(&admitted, &lim, id), Some(true));
     assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
 
@@ -259,9 +262,9 @@ async fn report_only_worker_revalidates_on_sweep_and_replay_after_readiness_pani
             assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
 
             panic_flag.store(true, SeqCst);
-            let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&fresh, &clock, t1)));
-            assert!(
-                res.is_err(),
+            assert_eq!(
+                admitted.reported(&fresh, &clock, t1),
+                1,
                 "panic_on_status={panic_on_status} {recovery:?}"
             );
             assert_eq!(overloaded(&admitted, &lim, id), Some(true));
@@ -270,26 +273,26 @@ async fn report_only_worker_revalidates_on_sweep_and_replay_after_readiness_pani
             panic_flag.store(false, SeqCst);
             match recovery {
                 Recovery::Sweep => {
-                    admitted.swept(&clock, t2);
+                    assert_eq!(admitted.swept(&clock, t2).1, 0);
                 }
                 Recovery::ReplayFullWalk | Recovery::ReplayIncremental => {
-                    admitted.reported(&fresh, &clock, t2);
+                    assert_eq!(admitted.reported(&fresh, &clock, t2), 0);
                     assert_eq!(
                         overloaded(&admitted, &lim, id),
-                        Some(true),
-                        "panic_on_status={panic_on_status} {recovery:?} must skip unchanged publication"
+                        Some(false),
+                        "panic_on_status={panic_on_status} {recovery:?} must revalidate pending retry on publication"
                     );
-                    admitted.swept(&clock, t3);
+                    assert_eq!(admitted.swept(&clock, t3).1, 0);
                 }
                 Recovery::RepeatSample => {
                     let repeat = queued_snapshot(&worker, 0, t1, false);
-                    admitted.reported(&repeat, &clock, t2);
+                    assert_eq!(admitted.reported(&repeat, &clock, t2), 0);
                     assert_eq!(
                         overloaded(&admitted, &lim, id),
-                        Some(true),
-                        "panic_on_status={panic_on_status} {recovery:?} must skip repeat sample publication"
+                        Some(false),
+                        "panic_on_status={panic_on_status} {recovery:?} must revalidate pending retry on repeat sample"
                     );
-                    admitted.swept(&clock, t3);
+                    assert_eq!(admitted.swept(&clock, t3).1, 0);
                 }
             }
             assert_eq!(
@@ -344,8 +347,7 @@ fn readiness_panic_does_not_leak_zero_valid_through_onto_unrelated_model() {
     let t1 = t0 + Duration::from_secs(1);
     let s1_a = queued_snapshot(&worker_a, 0, t1, false);
     panic_a.store(true, SeqCst);
-    let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1_a, &clock, t1)));
-    assert!(res.is_err());
+    assert_eq!(admitted.reported(&s1_a, &clock, t1), 1);
 
     // Keep worker_a panicking while checking unrelated model-b refresh behavior.
     assert_eq!(
@@ -354,8 +356,9 @@ fn readiness_panic_does_not_leak_zero_valid_through_onto_unrelated_model() {
         "caught readiness panic must not zero Admitted::valid_through"
     );
     let t2 = t1 + Duration::from_secs(1);
-    assert!(
-        !admitted.refresh(&clock, t2),
+    assert_eq!(
+        admitted.refresh(&clock, t2),
+        (false, 0),
         "refresh before model-b's deadline must stay on fast path"
     );
 
@@ -363,7 +366,10 @@ fn readiness_panic_does_not_leak_zero_valid_through_onto_unrelated_model() {
     admitted.refresh(&clock, t3);
     assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(true));
     assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
-    assert!(!admitted.refresh(&clock, t3 + Duration::from_millis(1)));
+    assert_eq!(
+        admitted.refresh(&clock, t3 + Duration::from_millis(1)),
+        (false, 0)
+    );
 
     panic_a.store(false, SeqCst);
     admitted.swept(&clock, t3 + Duration::from_secs(1));
@@ -437,10 +443,13 @@ async fn persistent_readiness_panic_does_not_block_unrelated_worker_publications
         monitor.flush_pushed_for_test();
         let s1 = monitor.load_snapshot();
         panic_a.store(true, SeqCst);
-        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
-        assert!(res.is_err(), "worker_a readiness panic must unwind");
+        assert_eq!(
+            admitted.reported(&s1, &clock, t1),
+            1,
+            "worker_a readiness panic must be isolated"
+        );
         assert_eq!(overloaded(&admitted, &lim_a, id_a), before_sweep);
-        assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
+        assert_eq!(admitted.kept.lock().last_cursor, s1.cursor());
 
         // Keep worker_a armed while worker_b crosses its overload limit.
         let t2 = t1 + Duration::from_secs(1);
@@ -448,12 +457,12 @@ async fn persistent_readiness_panic_does_not_block_unrelated_worker_publications
         monitor.flush_pushed_for_test();
         let s2 = monitor.load_snapshot();
         let replayed: Vec<&str> = s2
-            .changed_since(s0.cursor())
+            .changed_since(s1.cursor())
             .expect("incremental replay window must stay in range")
             .collect();
-        assert_eq!(replayed, vec![worker_a.url(), worker_b.url()]);
+        assert_eq!(replayed, vec![worker_b.url()]);
 
-        admitted.reported(&s2, &clock, t2);
+        assert_eq!(admitted.reported(&s2, &clock, t2), 1);
         assert_eq!(
             overloaded(&admitted, &lim_b, id_b),
             Some(true),
@@ -620,16 +629,17 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_on_replay() {
         assert_eq!(admitted.kept.lock().last_cursor, fixture.s0.cursor());
 
         panic_flag.store(true, SeqCst);
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            admitted.reported(&fixture.s1, &clock, t1);
-        }));
-        assert!(res.is_err(), "readiness panic after withdrawal must unwind");
-        assert_eq!(admitted.kept.lock().last_cursor, fixture.s0.cursor());
+        assert_eq!(
+            admitted.reported(&fixture.s1, &clock, t1),
+            1,
+            "readiness panic after withdrawal must be isolated"
+        );
+        assert_eq!(admitted.kept.lock().last_cursor, fixture.s1.cursor());
         assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
         let veto_after_panic = overloaded(&admitted, &lim_a, id_a);
 
         panic_flag.store(false, SeqCst);
-        admitted.reported(&fixture.s1, &clock, t2);
+        assert_eq!(admitted.reported(&fixture.s1, &clock, t2), 0);
         assert_eq!(
             admitted.kept.lock().last_cursor,
             fixture.s1.cursor(),
@@ -704,11 +714,12 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_and_closes_que
         assert_eq!(lim_a.counted[1].load(SeqCst), 1);
 
         panic_flag.store(true, SeqCst);
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            admitted.reported(&fixture.s1, &clock, t1);
-        }));
-        assert!(res.is_err(), "readiness panic after withdrawal must unwind");
-        assert_eq!(admitted.kept.lock().last_cursor, fixture.s0.cursor());
+        assert_eq!(
+            admitted.reported(&fixture.s1, &clock, t1),
+            1,
+            "readiness panic after withdrawal must be isolated"
+        );
+        assert_eq!(admitted.kept.lock().last_cursor, fixture.s1.cursor());
         assert_eq!(
             overloaded(&admitted, &lim_a, id_a),
             Some(false),
@@ -722,7 +733,7 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_and_closes_que
         assert_eq!(lim_a.counted[0].load(SeqCst), 0);
         assert_eq!(lim_a.counted[1].load(SeqCst), 0);
 
-        admitted.reported(&fixture.s1, &clock, t2);
+        assert_eq!(admitted.reported(&fixture.s1, &clock, t2), 1);
         assert_eq!(
             admitted.kept.lock().last_cursor,
             fixture.s1.cursor(),
@@ -1055,8 +1066,11 @@ async fn withdrawn_prefill_does_not_open_closed_priority_band_before_later_readi
         assert!(!lim.open_at(1), "50% band starts closed");
 
         panic_flag.store(true, SeqCst);
-        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
-        assert!(res.is_err(), "worker_d readiness panic must unwind");
+        assert_eq!(
+            admitted.reported(&s1, &clock, t1),
+            1,
+            "worker_d readiness panic must be isolated"
+        );
 
         assert_eq!(lim.pools[0].free[0].load(SeqCst), 1);
         assert_eq!(lim.pools[0].free[1].load(SeqCst), 0);
@@ -1219,12 +1233,10 @@ async fn mid_read_withdrawal_does_not_let_sized_ticket_book_when_no_worker_fits(
             let clock_hook = Arc::clone(&clock);
             let _hook = on_takes_step(move |who| {
                 if who == id_a && !injected_hook.swap(true, SeqCst) {
-                    let res = catch_unwind(AssertUnwindSafe(|| {
-                        admitted_hook.reported(&s1_hook, &clock_hook, t1);
-                    }));
-                    assert!(
-                        res.is_err(),
-                        "worker A readiness panic on withdrawal must unwind"
+                    assert_eq!(
+                        admitted_hook.reported(&s1_hook, &clock_hook, t1),
+                        1,
+                        "worker A readiness panic on withdrawal must be isolated"
                     );
                 }
             });
@@ -1395,8 +1407,11 @@ async fn restate_closing_decode_pool_latches_upper_band_before_later_readiness_p
         assert!(!lim.open_at(1), "50% band starts closed");
 
         panic_flag.store(true, SeqCst);
-        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
-        assert!(res.is_err(), "worker_d readiness panic must unwind");
+        assert_eq!(
+            admitted.reported(&s1, &clock, t1),
+            1,
+            "worker_d readiness panic must be isolated"
+        );
 
         assert_eq!(lim.pools[1].free[0].load(SeqCst), 0);
         assert!(
@@ -1538,8 +1553,11 @@ async fn withdrawn_prefill_closes_upper_band_when_peer_decode_pool_filled_earlie
         assert!(!lim.open_at(1), "50% band starts closed");
 
         panic_flag.store(true, SeqCst);
-        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
-        assert!(res.is_err(), "prefill_b readiness panic must unwind");
+        assert_eq!(
+            admitted.reported(&s1, &clock, t1),
+            1,
+            "prefill_b readiness panic must be isolated"
+        );
 
         assert_eq!(lim.pools[0].free[0].load(SeqCst), 1);
         assert_eq!(lim.pools[1].free[0].load(SeqCst), 0);
@@ -1677,13 +1695,13 @@ async fn withdrawal_does_not_recount_completed_sends_on_independent_send_limit()
             }
         });
 
-        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
+        let faults = admitted.reported(&s1, &clock, t1);
         drop(_hook);
         if let Some(flag) = panic_flag {
             flag.store(false, SeqCst);
-            assert!(res.is_err(), "armed readiness panic must unwind");
+            assert_eq!(faults, 1, "armed readiness panic must be isolated");
         } else {
-            assert!(res.is_ok(), "unarmed withdrawal must succeed");
+            assert_eq!(faults, 0, "unarmed withdrawal must succeed");
         }
 
         assert!(injected.load(SeqCst), "withdrawal hook must run");

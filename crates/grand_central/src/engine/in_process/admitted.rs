@@ -182,7 +182,9 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        let (woke, faults) =
+            admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        own.note_upkeep(faults);
         (Some((load_limits, every && catches)), woke)
     }
 
@@ -323,7 +325,9 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        if admitted.refresh(&self.clock, now) {
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
@@ -940,11 +944,11 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            if self
-                .held(|| admitted.reported(loads, &self.clock, now))
-                .is_some()
-                || admitted.takes_owed()
-            {
+            let faults = self.held(|| admitted.reported(loads, &self.clock, now));
+            if let Some(faults) = faults {
+                self.note_upkeep(faults);
+            }
+            if faults.is_some() || admitted.takes_owed() {
                 let _woke = self.held(|| self.tickets.reported(&*document, now));
             }
         }
@@ -954,7 +958,9 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            return admitted.swept(&self.clock, now);
+            let (deferred, faults) = admitted.swept(&self.clock, now);
+            self.note_upkeep(faults);
+            return deferred;
         }
         admission::DeferredDrops::default()
     }

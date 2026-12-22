@@ -654,8 +654,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 112),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 122),
+        ("responses-parts-all-variants", LEADING_TYPE, 110),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 118),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");

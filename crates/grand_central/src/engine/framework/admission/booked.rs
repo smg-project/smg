@@ -101,16 +101,10 @@ impl LoadLimits {
     /// Says whether a ticket of the admission waits for the model: the
     /// word a request of a held band reads first ([`Self::open`]).
     pub(crate) fn waits(&self, any: bool) {
-        let was = if any {
-            self.latch.fetch_or(WAITS, SeqCst)
+        if any {
+            self.latch.fetch_or(WAITS, SeqCst);
         } else {
-            self.latch.fetch_and(!WAITS, SeqCst)
-        };
-        if self.takes_ends
-            && ((was & WAITS != 0) != any)
-            && self.pools.iter().any(|p| p.sizing.is_some())
-        {
-            self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
+            self.latch.fetch_and(!WAITS, SeqCst);
         }
     }
 
@@ -414,10 +408,10 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.lock();
+        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members();
         let mut whole = f64::INFINITY;
         let mut best = None;
-        for member in members.values().filter_map(Weak::upgrade) {
+        for member in members.iter() {
             let caps = member.caps.load(SeqCst);
             let turn = member.restating.load(SeqCst);
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
@@ -434,7 +428,7 @@ impl LoadLimits {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let ((used, _), added) = rule.live(&member, turn, held, stated);
+            let ((used, _), added) = rule.live(member, turn, held, stated);
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
@@ -486,9 +480,10 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
-        let members = sizing.lock();
-        let mut members = members.values().filter_map(Weak::upgrade);
-        members.any(|member| self.takes(&member, pool, asked, rejudge))
+        sizing
+            .members()
+            .iter()
+            .any(|member| self.takes(member, pool, asked, rejudge))
     }
 }
 
