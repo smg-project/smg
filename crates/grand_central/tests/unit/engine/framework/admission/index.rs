@@ -1105,13 +1105,21 @@ fn rebind_panic_during_sweep_keeps_parked_unsent_booking() {
         fired_cb.store(true, SeqCst);
         panic_any("simulated rebind metadata panic");
     });
-    admitted.swept(&clock, now + Duration::from_secs(1));
+    let (_deferred, faults) = admitted.swept(&clock, now + Duration::from_secs(1));
     assert!(
         fired.load(SeqCst),
         "panicking automatic rebind must be attempted and isolated"
     );
+    assert_eq!(
+        faults, 1,
+        "isolated automatic rebind panic must count as one upkeep fault"
+    );
 
-    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(
+        admitted.swept(&clock, now + Duration::from_secs(2)).1,
+        0,
+        "recovered automatic rebind must report zero upkeep faults"
+    );
     let token_a2 = Arc::new(());
     admitted.staffed_into(
         &plain,
@@ -1168,6 +1176,111 @@ fn deferred_worker_drops_run_after_kept_unlocks() {
     drop(outgoing);
     f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     assert!(saw_worker.load(SeqCst));
+}
+
+#[test]
+fn hear_no_report_skips_suspended_rebind_and_does_not_pin_refresh_at_zero() {
+    let mut admitted = Admitted::new(2);
+    for (at, name) in ["plain", "other"].into_iter().enumerate() {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
+    }
+    let plain = admitted.load_limits(0, MODEL).expect("plain admission");
+    let other = admitted.load_limits(1, "model-b").expect("other admission");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let w_ok = ready_worker("http://hear-no-report-ok:8000", MODEL);
+    let id_ok = worker_id(&*w_ok);
+    let list_ok: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_ok)]);
+    admitted.staffed(&plain, 0, (&list_ok, &[id_ok], None), None, &clock, t0);
+
+    let url_x = "http://hear-no-report-x:8000";
+    let x_new = ready_worker(url_x, "model-b");
+    let x_old = ready_worker(url_x, "model-b");
+    let id_x = worker_id(&*x_new);
+    let list_x_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_new)]);
+    let list_x_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_old)]);
+    admitted.staffed(&other, 0, (&list_x_new, &[id_x], None), None, &clock, t0);
+    admitted.staffed(&other, 0, (&list_x_old, &[id_x], None), None, &clock, t0);
+
+    drop(list_x_old);
+    let panics = Arc::new(AtomicUsize::new(0));
+    let panics_cb = Arc::clone(&panics);
+    let _hook = at_the_rebind(move |_| {
+        panics_cb.fetch_add(1, SeqCst);
+        panic_any("simulated automatic rebind panic");
+    });
+    let _ = admitted.swept(&clock, t0 + Duration::from_secs(1));
+    assert_eq!(
+        panics.load(SeqCst),
+        1,
+        "automatic rebind must have panicked"
+    );
+    assert!(
+        admitted
+            .kept
+            .lock()
+            .workers
+            .get(&(id_x, 0))
+            .is_some_and(|held| held.rebind_failed),
+        "failed automatic rebind must leave key suspended"
+    );
+
+    admitted.hear_no_report();
+    {
+        let kept = admitted.kept.lock();
+        assert!(
+            !kept.expiries.contains(&(0, (id_x, 0))),
+            "hear_no_report must not insert suspended rebind into expiries"
+        );
+        assert!(
+            kept.expiries.contains(&(0, (id_ok, 0))),
+            "live binding must still be scheduled for follower restate"
+        );
+        assert_eq!(
+            kept.workers[&(id_x, 0)].valid_through,
+            u64::MAX,
+            "hear_no_report must keep suspended binding parked at u64::MAX"
+        );
+    }
+
+    let t2 = t0 + Duration::from_secs(2);
+    assert_eq!(admitted.refresh(&clock, t2), (false, 0));
+    assert_eq!(
+        admitted.valid_through.load(Relaxed),
+        u64::MAX,
+        "suspended rebind must not pin Admitted::valid_through at 0 across refreshes"
+    );
+
+    // Next admission request must take the lock-free fast path without touching `kept`.
+    {
+        let _kept = admitted.kept.lock();
+        assert_eq!(
+            admitted.refresh(&clock, t2 + Duration::from_millis(10)),
+            (false, 0)
+        );
+    }
+
+    // Follower publication pass must also leave expiries empty and valid_through at u64::MAX.
+    let snap = Arc::new(LoadSnapshot::from_loads_for_test(Default::default()));
+    assert_eq!(
+        admitted.reported(&snap, &clock, t0 + Duration::from_secs(3)),
+        0
+    );
+    assert!(admitted.kept.lock().expiries.is_empty());
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+    // Once the failing worker recovers, sweep reconciles the suspended binding cleanly.
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(4)).1, 0);
+    {
+        let kept = admitted.kept.lock();
+        assert!(!kept.workers[&(id_x, 0)].rebind_failed);
+        assert!(kept.expiries.is_empty());
+    }
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+    drop((list_ok, list_x_new, x_old));
 }
 
 #[test]

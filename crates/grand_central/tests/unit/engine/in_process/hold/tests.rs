@@ -2793,6 +2793,57 @@ async fn later_pool_join_panic_still_delivers_earlier_pool_capacity_wake() {
         .expect("woken waiter places on the idle replacement prefill")
         .kept();
     drop((kept1, placed1, p_list2, d_list, e_list1, e_list2));
+
+    // Also verify warm pool 0 + cold pool 1 reopening + panicking cold pool 2 (`start = 1`).
+    let decode_limits = json!({
+        "prefill": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
+    let presets2 =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd presets");
+    let engine2 = hosted(&holding(presets2, 1, decode_limits, 8));
+    let p_warm = PublishedList::new(Arc::from([ready_worker(
+        "http://pool-panic-warm-p:8000",
+        MODEL,
+    )]));
+    let d_list1 = PublishedList::new(Arc::from([ready_worker(
+        "http://pool-panic-d1:8000",
+        MODEL,
+    )]));
+    let enc_url2 = "http://pool-panic-e1:8000";
+    let e_warm = PublishedList::new(Arc::from([ready_worker(enc_url2, MODEL)]));
+    let kept2 = engine2
+        .place(&epd_req(&p_warm, &d_list1, &e_warm, &classes))
+        .expect("first placement fills decode")
+        .kept();
+    let Err(Unplaced::Held(t2)) = engine2.place(&epd_req(&p_warm, &d_list1, &e_warm, &classes))
+    else {
+        panic!("second request must queue behind full decode");
+    };
+    let (woke2, waker2) = in_flight::recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut turn2 = pin!(engine2.turn(t2));
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Pending);
+    drop(d_list1);
+    let d_list2 = PublishedList::new(Arc::from([ready_worker(
+        "http://pool-panic-d2:8000",
+        MODEL,
+    )]));
+    let e_panic = PublishedList::new(Arc::from([ready_worker(enc_url2, MODEL)]));
+    let _hook2 = at_the_rebind(move |_| panic!("simulated encoder panic after cold decode"));
+    let faulted2 = engine2.place(&epd_req(&p_warm, &d_list2, &e_panic, &classes));
+    assert!(matches!(
+        faulted2,
+        Err(Unplaced::Refused(DecisionRefused::Faulted))
+    ));
+    assert!(
+        woke2.0.load(SeqCst),
+        "cold decode reopening behind warm prefill must still wake FIFO waiter on encoder panic"
+    );
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    engine2.give_up(t2, ReleaseReason::ClientGone);
+    drop((kept2, p_warm, d_list2, e_warm, e_panic));
 }
 
 #[tokio::test]
@@ -2889,6 +2940,16 @@ async fn persistently_panicking_automatic_rebind_does_not_block_other_model_join
                 1,
                 "first failing automatic rebind caught"
             );
+            assert_eq!(
+                engine.upkeep_faults(),
+                1,
+                "first isolated automatic rebind failure must count one upkeep fault"
+            );
+            assert_eq!(
+                engine.faults(),
+                0,
+                "isolated automatic rebind failure must not count as a decision fault"
+            );
 
             let Err(Unplaced::Held(t_c)) = engine.place(&req_c) else {
                 panic!("sync_senders must publish model-c so second request queues behind sent.requests = 1");
@@ -2909,8 +2970,8 @@ async fn persistently_panicking_automatic_rebind_does_not_block_other_model_join
             );
             assert_eq!(
                 engine.upkeep_faults(),
-                0,
-                "isolated automatic rebind failure must not fault upkeep"
+                2,
+                "each isolated automatic rebind failure must count an upkeep fault"
             );
             assert!(
                 woke_c.0.load(SeqCst),
@@ -2934,6 +2995,11 @@ async fn persistently_panicking_automatic_rebind_does_not_block_other_model_join
 
     panic_on.store(false, SeqCst);
     engine.upkeep(Instant::now() + Duration::from_secs(6));
+    assert_eq!(
+        engine.upkeep_faults(),
+        2,
+        "recovered rebind must not add an upkeep fault"
+    );
     let raw_guard = WorkerLoadGuard::with_key(Arc::clone(&w_b), None);
     let Err(Unplaced::Held(t_b)) =
         engine.place(&request(-100, 0, None, WorkerLists::Single(list_b.lent())))

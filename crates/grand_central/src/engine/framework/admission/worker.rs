@@ -985,8 +985,7 @@ pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn
 
 #[cold]
 #[inline(never)]
-pub(super) fn rebind_failed((id, rank): Key, first: bool, panic: Box<dyn Any + Send>) {
-    defer_or_release(panic);
+pub(super) fn rebind_failed((id, rank): Key, first: bool) {
     if first {
         warn!(
             worker_id = id.0,

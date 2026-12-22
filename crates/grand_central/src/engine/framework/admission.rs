@@ -2988,6 +2988,9 @@ impl Admitted {
         } = &mut *kept;
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
+            if held.rebind_failed {
+                continue;
+            }
             held.forget_report();
             held.valid_through = 0;
             expiries.insert((0, key));
@@ -3431,17 +3434,15 @@ impl Admitted {
                     });
                     if let Some(stands) = stands {
                         let (old_ranks, wake) = (held.ranks, self.in_flight_wake.get());
-                        let run = AssertUnwindSafe(|| {
-                            rebind_held(held, stands, *key, wake, by_url, expiries, parked)
-                        });
-                        let Ok(old) = catch_unwind(run).map_err(|p| {
+                        let rebind =
+                            || rebind_held(held, stands, *key, wake, by_url, expiries, parked);
+                        let Some(old) = caught(rebind, payloads) else {
                             let first = held.suspend(*key, unobservable, expiries);
                             retry.remove(key);
                             if first {
                                 mark_dirty(dirty, *key, held.ranks);
                             }
-                            worker::rebind_failed(*key, first, p);
-                        }) else {
+                            worker::rebind_failed(*key, first);
                             continue;
                         };
                         mark_dirty(dirty, *key, old_ranks);

@@ -343,6 +343,26 @@ impl<'d> Loaded<'_, 'd> {
         Some(admitted.verdicts(limits, band).shut(shut))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn staff_pools<'m>(
+        self,
+        place: (&str, Phase),
+        pools: &[&'m PoolMembers],
+        mut found: Option<(&'m Arc<LoadLimits>, bool)>,
+        (loads, now): (Option<&LoadSnapshot>, Instant),
+    ) -> Option<(&'m Arc<LoadLimits>, bool)> {
+        let mut staffed = Staffed::new(self, now);
+        for (pool, members) in pools.iter().enumerate() {
+            if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
+                break;
+            }
+            let word = members.load_limits(self, place, pool, loads, now, &mut staffed);
+            found = found.or(word);
+        }
+        found
+    }
+
     fn worker_limits<'m>(
         self,
         facts: &RequestFacts<'_>,
@@ -356,15 +376,24 @@ impl<'d> Loaded<'_, 'd> {
         let place = (facts.model, facts.phase);
         // Every list is asked: a list's first ask enters its workers.
         let mut found = None;
-        let mut staffed = Staffed::new(self, now);
         for (pool, members) in pools.iter().enumerate() {
             if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
                 break;
             }
-            let word = members.load_limits(self, place, pool, loads, now, &mut staffed);
-            found = found.or(word);
+            let Some(slot) = members.load_limits.get(pool) else {
+                continue;
+            };
+            let Some((named, word)) = slot.get() else {
+                found = self.staff_pools(place, pools, found, (loads, now));
+                break;
+            };
+            if found.is_none() {
+                found = word
+                    .as_ref()
+                    .filter(|_| str_eq(named, place.0))
+                    .map(|(l, e)| (l, *e));
+            }
         }
-        drop(staffed);
         let (limits, every) = found?;
         if !every {
             let at = engine.binding_position_of(facts, facts.phase)?;
