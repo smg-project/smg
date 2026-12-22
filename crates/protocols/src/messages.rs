@@ -267,13 +267,12 @@ macro_rules! create_message_optional_fields {
         impl CreateMessageRequest {
             #[inline(always)]
             pub(crate) fn wire_default() -> Self {
-                let other = Map::new();
                 Self {
                     model: String::new(),
                     messages: Vec::new(),
                     max_tokens: 0,
                     $( $field: None, )*
-                    other,
+                    other: Map::new(),
                 }
             }
 
@@ -285,18 +284,14 @@ macro_rules! create_message_optional_fields {
                 read: &mut fast_json::Cursor<'de>,
             ) -> Option<()> {
                 if matches!(field, CreateMessageField::Stream) {
-                    self.stream = read.opt_bool()?;
-                    return Some(());
+                    return read.opt_bool().map(|v| self.stream = v);
+                }
+                if matches!(field, CreateMessageField::Tools) {
+                    return read.opt_vec::<Tool>().map(|v| self.tools = v);
                 }
                 match field {
-                    $(
-                        CreateMessageField::$variant => {
-                            write_fresh_field(&mut self.$field, read.resume(127, fast_json::stream_one)?);
-                        }
-                    )*
-                    CreateMessageField::Model
-                    | CreateMessageField::Messages
-                    | CreateMessageField::MaxTokens => return None,
+                    $( CreateMessageField::$variant => write_fresh_field(&mut self.$field, read.resume(fast_json::ROOT_VALUE_DEPTH, fast_json::stream_one)?), )*
+                    _ => return None,
                 }
                 Some(())
             }
@@ -418,6 +413,18 @@ create_message_optional_fields! {
 pub(crate) mod fast_json {
     use super::*;
 
+    // `serde_json` caps nesting at 128 levels; subtract open containers around resumed values.
+    pub(super) const ROOT_VALUE_DEPTH: usize = 127;
+    const ARRAY_ELEM_DEPTH: usize = 126;
+    pub(crate) const MAX_FAST_BYTES: usize = 4096;
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn swar_quote_or_backslash(w: u64) -> u64 {
+        let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+        z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C)
+    }
+
     #[inline]
     pub(super) fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
         let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
@@ -488,9 +495,8 @@ pub(crate) mod fast_json {
             #[cfg(target_endian = "little")]
             for &c in bytes.get(off..)?.as_chunks::<8>().0 {
                 let w = u64::from_le_bytes(c);
-                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
                 let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
-                let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                let mask = ctrl | swar_quote_or_backslash(w);
                 if mask != 0 {
                     off += (mask.trailing_zeros() >> 3) as usize;
                     break;
@@ -516,12 +522,10 @@ pub(crate) mod fast_json {
             let bytes = self.0.as_bytes();
             let &first = bytes.first().filter(|b| b.is_ascii_digit())?;
             let (mut val, mut i) = (u64::from(first - b'0'), 1usize);
-            if first != b'0' {
-                while let Some(&b) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
-                    val = val * 10 + u64::from(b - b'0');
-                    (val <= u64::from(u32::MAX)).then_some(())?;
-                    i += 1;
-                }
+            while first != b'0' && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                val = val * 10 + u64::from(bytes[i] - b'0');
+                (val <= u64::from(u32::MAX)).then_some(())?;
+                i += 1;
             }
             (!bytes
                 .get(i)
@@ -554,12 +558,10 @@ pub(crate) mod fast_json {
                 Some(s) => s.to_owned(),
                 None => self.read_escaped_str(quoted)?,
             };
+            self.skip_ws();
             self.0 = self.0.strip_prefix('}')?;
-            let msg = InputMessage {
-                role,
-                content: InputContent::String(s),
-            };
-            push_input_message(messages, msg);
+            let content = InputContent::String(s);
+            push_input_message(messages, InputMessage { role, content });
             Some(())
         }
 
@@ -591,20 +593,23 @@ pub(crate) mod fast_json {
             Some(val)
         }
 
-        #[inline(never)]
-        fn read_optional_or_other(
-            &mut self,
-            key: &str,
-            req: &mut CreateMessageRequest,
-            seen: &mut u32,
-        ) -> Option<()> {
-            let Some(field) = CreateMessageField::from_str_optional(key) else {
-                let val = self.resume(127, stream_one::<Value>)?;
-                req.other.insert(key.to_owned(), val);
-                return Some(());
-            };
-            mark(seen, field)?;
-            req.read_fast_optional(field, self)
+        pub(super) fn opt_vec<T: Deserialize<'a>>(&mut self) -> Option<Option<Vec<T>>> {
+            if let Some(r) = self.0.strip_prefix("null") {
+                self.0 = r;
+                return Some(None);
+            }
+            self.sep(b'[')?;
+            let mut items = Vec::new();
+            if let Some(r) = self.0.strip_prefix(']') {
+                self.0 = r;
+                return Some(Some(items));
+            }
+            loop {
+                items.push(self.resume(ARRAY_ELEM_DEPTH, stream_one::<T>)?);
+                if !self.next_or_end(b']')? {
+                    return Some(Some(items));
+                }
+            }
         }
     }
 
@@ -615,29 +620,35 @@ pub(crate) mod fast_json {
         if chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit {
             return false;
         }
-        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
-        for &b in slice {
-            match (in_str, esc, b) {
-                (true, true, _) => esc = false,
-                (true, false, b'\\') => esc = true,
-                (true, false, b'"') => in_str = false,
-                (false, _, b'"') => in_str = true,
-                (false, _, b'{' | b'[') if depth + 1 >= limit => return true,
-                (false, _, b'{' | b'[') => depth += 1,
-                (false, _, b'}' | b']') => depth = depth.saturating_sub(1),
+        let (mut depth, mut i) = (0usize, 0usize);
+        while let Some(&b) = slice.get(i) {
+            i += 1;
+            match b {
+                b'"' => loop {
+                    #[cfg(target_endian = "little")]
+                    for &c in slice.get(i..).unwrap_or(&[]).as_chunks::<8>().0 {
+                        let m = swar_quote_or_backslash(u64::from_le_bytes(c));
+                        if m != 0 {
+                            i += (m.trailing_zeros() >> 3) as usize;
+                            break;
+                        }
+                        i += 8;
+                    }
+                    let Some(&c) = slice.get(i) else {
+                        return false;
+                    };
+                    i += 1 + usize::from(c == b'\\');
+                    if c == b'"' {
+                        break;
+                    }
+                },
+                b'{' | b'[' if depth + 1 >= limit => return true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = depth.saturating_sub(1),
                 _ => {}
             }
         }
         false
-    }
-
-    #[inline(always)]
-    pub(crate) fn has_object_bounds(text: &str) -> bool {
-        let b = text.as_bytes();
-        (b.first() == Some(&b'{') && b.last() == Some(&b'}')) || {
-            let t = text.trim_matches([' ', '\t', '\n', '\r']);
-            t.starts_with('{') && t.ends_with('}')
-        }
     }
 
     #[inline(never)]
@@ -646,11 +657,9 @@ pub(crate) mod fast_json {
             | CreateMessageField::Messages.bit()
             | CreateMessageField::MaxTokens.bit();
 
-        let mut cur = Cursor(text);
-        let mut seen = 0u32;
+        let (mut cur, mut seen, mut model_slice) = (Cursor(text), 0u32, None);
         (|| -> Option<()> {
             cur.sep(b'{')?;
-            let mut model_slice = None;
             loop {
                 let key_owned: String;
                 let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
@@ -664,8 +673,7 @@ pub(crate) mod fast_json {
                     "messages"
                 } else {
                     let key_start = cur.0;
-                    let body = key_start.strip_prefix('"')?;
-                    let k = match cur.read_str_body(body) {
+                    let k = match cur.read_str_body(key_start.strip_prefix('"')?) {
                         Some(s) => s,
                         None => {
                             key_owned = cur.read_escaped_str(key_start)?;
@@ -679,14 +687,12 @@ pub(crate) mod fast_json {
                 match key {
                     "model" => {
                         mark(&mut seen, CreateMessageField::Model)?;
-                        if let Some(s) = cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b))
-                        {
-                            model_slice = Some(s);
-                        } else {
-                            write_fresh_field(
+                        match cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b)) {
+                            Some(s) => model_slice = Some(s),
+                            None => write_fresh_field(
                                 &mut req.model,
-                                cur.resume(127, stream_one::<String>)?,
-                            );
+                                cur.resume(ROOT_VALUE_DEPTH, stream_one)?,
+                            ),
                         }
                     }
                     "max_tokens" => {
@@ -695,23 +701,15 @@ pub(crate) mod fast_json {
                     }
                     "messages" => {
                         mark(&mut seen, CreateMessageField::Messages)?;
-                        let list_start = cur.0;
                         cur.sep(b'[')?;
                         if let Some(rest) = cur.0.strip_prefix(']') {
                             cur.0 = rest;
                         } else {
                             loop {
-                                let elem_start = cur.0;
+                                let elem = cur.0;
                                 if cur.try_plain_input_message(&mut req.messages).is_none() {
-                                    if req.messages.is_empty() {
-                                        cur.0 = list_start;
-                                        let msgs =
-                                            cur.resume(127, stream_one::<Vec<InputMessage>>)?;
-                                        write_fresh_field(&mut req.messages, msgs);
-                                        break;
-                                    }
-                                    cur.0 = elem_start;
-                                    let msg = cur.resume(126, stream_one::<InputMessage>)?;
+                                    cur.0 = elem;
+                                    let msg = cur.resume(ARRAY_ELEM_DEPTH, stream_one)?;
                                     push_input_message(&mut req.messages, msg);
                                 }
                                 if !cur.next_or_end(b']')? {
@@ -720,7 +718,15 @@ pub(crate) mod fast_json {
                             }
                         }
                     }
-                    other => cur.read_optional_or_other(other, req, &mut seen)?,
+                    other => {
+                        if let Some(f) = CreateMessageField::from_str_optional(other) {
+                            mark(&mut seen, f)?;
+                            req.read_fast_optional(f, &mut cur)?;
+                        } else {
+                            let v = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                            req.other.insert(other.to_owned(), v);
+                        }
+                    }
                 }
                 if !cur.next_or_end(b'}')? {
                     break;
