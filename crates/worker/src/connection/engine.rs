@@ -175,11 +175,10 @@ pub trait EngineConnection: Any + Send + Sync {
             .filter(|id| !id.is_empty()))
     }
 
-    /// Pre-dial any KV-event sibling; `true` iff isolated on a verified sibling with primary hook.
+    /// Pre-dial any KV-event sibling; `true` iff isolated, or `OutOfRange` once on peer change.
     async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
         Ok(false)
     }
-
     /// Subscribe to the engine's KV cache events from `start_seq` on.
     async fn subscribe_kv_events(
         &self,

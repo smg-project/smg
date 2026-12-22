@@ -175,11 +175,10 @@ pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 macro_rules! impl_subscribe_kv_events {
     () => {
-        /// Pre-dial the KV-event sibling; `true` only when isolated on a verified sibling with primary hook.
+        /// Pre-dial the KV-event sibling; `true` iff isolated, or `OutOfRange` once on peer change.
         pub async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
             self.channel.prepare_sibling().await
         }
-
         /// Subscribe to KV cache events from the backend.
         pub async fn subscribe_kv_events(
             &self,
@@ -383,7 +382,6 @@ macro_rules! impl_engine_client_basics {
         fn proto_client(channel: $crate::channel::Channel) -> $proto_client {
             <$proto_client>::new(channel)
         }
-
         /// The client's own channel, the one its generated stub rides; a request sent as body
         /// frames drives it directly.
         pub fn channel(&self) -> &$crate::channel::Channel {

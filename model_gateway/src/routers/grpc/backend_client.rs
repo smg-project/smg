@@ -453,7 +453,6 @@ impl EngineConnection for BackendClient {
             Self::Zmq(_) => Ok(false),
         }
     }
-
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,
@@ -789,7 +788,6 @@ impl EngineConnection for Fronted {
     async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
         self.front.prepare_kv_events_channel().await
     }
-
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,

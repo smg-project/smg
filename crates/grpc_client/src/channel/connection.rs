@@ -13,7 +13,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{fence, AtomicBool, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Weak,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -96,8 +96,8 @@ pub(super) struct End {
     pub(super) confirmed: AtomicBool,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
-    pub(super) peer_addr: Option<std::net::SocketAddr>,
-    driver: OnceLock<tokio::task::AbortHandle>,
+    pub(super) peer_addr: std::sync::OnceLock<std::net::SocketAddr>,
+    driver: std::sync::OnceLock<tokio::task::AbortHandle>,
 }
 
 impl End {
@@ -252,14 +252,12 @@ pub(super) async fn connect(
     let peer = super::peer_of(origin);
     let deadline = crate::RequestDeadline::after(connect_timeout).at();
     let ip = pin.map(|a| a.ip().to_string());
-    let (host, port) = (
-        ip.as_deref().unwrap_or(host),
-        pin.map_or(port, |a| a.port()),
-    );
+    let (host, port) = pin.map_or((host, port), |a| (ip.as_deref().unwrap_or(host), a.port()));
     let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
     let addr = socket.peer_addr().ok();
+    let set = |c: &Connection| _ = addr.map(|a| c.end.peer_addr.set(a));
     if let Some(TlsDial(connector, server_name)) = tls {
         return Box::pin(async {
             let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
@@ -270,11 +268,12 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, Some(deadline), owner, addr).await
+            let r = connect_io(stream, peer, Some(deadline), owner).await;
+            r.inspect(set)
         })
         .await;
     }
-    connect_io(socket, peer, None, owner, addr).await
+    connect_io(socket, peer, None, owner).await.inspect(set)
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -324,7 +323,6 @@ pub(super) async fn connect_io<IO>(
     peer: String,
     verify_by: Option<Instant>,
     owner: Option<Weak<Shared>>,
-    peer_addr: Option<std::net::SocketAddr>,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -350,10 +348,7 @@ where
             return Err(DialFailure::tls(&peer, k, w, "TLS verification failed").into());
         }
     }
-    let end = Arc::new(End {
-        peer_addr,
-        ..End::default()
-    });
+    let end = Arc::new(End::default());
     let ended = Arc::clone(&end);
     #[expect(
         clippy::disallowed_methods,
@@ -391,7 +386,7 @@ where
 {
     tokio::time::timeout(timeout, async {
         let io = connector().await.map_err(|e| DialFailure::at(&peer, &e))?;
-        connect_io(io, peer.to_owned(), None, owner, None).await
+        connect_io(io, peer.to_owned(), None, owner).await
     })
     .await
     .map_err(|_| DialFailure::timed_out(&peer, timeout))?
@@ -512,7 +507,6 @@ where
         clock.as_mut().reset(Instant::now() + interval);
     }
 }
-
 #[cfg(test)]
 pub(super) mod test_hosts {
     use std::{

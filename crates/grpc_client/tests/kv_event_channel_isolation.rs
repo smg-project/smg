@@ -177,6 +177,7 @@ struct ServerState {
     health_calls: AtomicUsize,
     second_health_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     zero_first_seq: AtomicBool,
+    silent_kv_stream: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -308,24 +309,26 @@ impl TrackingEngine {
         self.state.record_with_seq(call, &req, Some(start_seq));
         let asked = req.into_inner();
         let (tx, rx) = mpsc::channel(16);
-        let seq = if self.state.zero_first_seq.load(Ordering::Acquire) {
-            asked.start_sequence_number
-        } else {
-            asked.start_sequence_number + 1
-        };
-        let batch = common::KvEventBatch {
-            sequence_number: seq,
-            load: asked
-                .load_records_before_first_batch
-                .then(|| common::EngineLoad {
-                    running_requests: 1,
-                    waiting_requests: 0,
-                    load_only: asked.loads_only,
-                    ..Default::default()
-                }),
-            ..Default::default()
-        };
-        let _ = tx.send(Ok(batch)).await;
+        if !self.state.silent_kv_stream.load(Ordering::Acquire) {
+            let seq = if self.state.zero_first_seq.load(Ordering::Acquire) {
+                asked.start_sequence_number
+            } else {
+                asked.start_sequence_number + 1
+            };
+            let batch = common::KvEventBatch {
+                sequence_number: seq,
+                load: asked
+                    .load_records_before_first_batch
+                    .then(|| common::EngineLoad {
+                        running_requests: 1,
+                        waiting_requests: 0,
+                        load_only: asked.loads_only,
+                        ..Default::default()
+                    }),
+                ..Default::default()
+            };
+            let _ = tx.send(Ok(batch)).await;
+        }
         if self.state.hold_kv_stream.load(Ordering::Acquire) {
             self.state
                 .kv_senders
@@ -1921,7 +1924,12 @@ async fn vip_primary_redial_aborts_sibling_stream_and_reverifies_identity() {
         "aborted sibling stream must end, got {ended:?}"
     );
 
-    // Next subscription round re-verifies identity: primary is pod B (conn 3), sibling hits pod A (conn 4) -> shared fallback on pod B.
+    // Next subscription round re-verifies identity: primary is pod B (conn 3), sibling hits pod A (conn 4) -> one-shot OutOfRange on peer change, then shared fallback on pod B.
+    let prep_err = client
+        .prepare_kv_events_channel()
+        .await
+        .expect_err("prepare reports one-shot OutOfRange on pod A -> pod B instance change");
+    assert_eq!(prep_err.code(), Code::OutOfRange);
     assert!(
         !client
             .prepare_kv_events_channel()
@@ -1973,6 +1981,11 @@ async fn peer_change_at_cursor_zero_resyncs_and_loads_only_does_not_consume_flag
     server.state.cut_all();
     let _ = tokio::time::timeout(Duration::from_secs(2), kv.message()).await;
 
+    let prep_err = client
+        .prepare_kv_events_channel()
+        .await
+        .expect_err("prepare reports one-shot OutOfRange on inst-a -> inst-b");
+    assert_eq!(prep_err.code(), Code::OutOfRange);
     assert!(
         client
             .prepare_kv_events_channel()
@@ -2373,5 +2386,342 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
         .await
         .expect("after re-prepare(false), subscribe on primary succeeds");
     assert_eq!(kv2.message().await.unwrap().unwrap().sequence_number, 1);
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test]
+async fn unidentified_publisher_transition_to_known_instance_resyncs_cursor() {
+    let server = RunningServer::start_with_instance(Some("inst-a".to_owned())).await;
+    server.state.hold_kv_stream.store(true, Ordering::Release);
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let client = VllmEngineClient::connect_with(&server.url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("connect");
+    client.health_check().await.expect("primary");
+    let _ = client.prepare_kv_events_channel().await.expect("prepare A");
+    let mut kv_a = client.subscribe_kv_events(0).await.expect("sub A");
+    assert_eq!(kv_a.message().await.unwrap().unwrap().sequence_number, 1);
+
+    // Move behind the same VIP to an unidentified publisher (no smg-instance-id).
+    *server
+        .state
+        .instance_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    server.state.cut_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), kv_a.message()).await;
+    let prep_missing = client
+        .prepare_kv_events_channel()
+        .await
+        .expect_err("Known(A) -> Missing prepare reports one-shot OutOfRange");
+    assert_eq!(prep_missing.code(), Code::OutOfRange);
+    let _ = client
+        .prepare_kv_events_channel()
+        .await
+        .expect("prepare missing");
+    let err_missing = client
+        .subscribe_kv_events(1)
+        .await
+        .expect_err("Known(A) -> Missing must emit one-shot OutOfRange");
+    assert_eq!(err_missing.code(), Code::OutOfRange);
+
+    let mut kv_unid = client
+        .subscribe_kv_events(0)
+        .await
+        .expect("subscribe on unidentified publisher");
+    assert_eq!(kv_unid.message().await.unwrap().unwrap().sequence_number, 1);
+
+    // Reconnecting to the same unidentified publisher (Missing -> Missing) must not spuriously resync.
+    server.state.cut_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), kv_unid.message()).await;
+    let _ = client
+        .prepare_kv_events_channel()
+        .await
+        .expect("re-prepare missing");
+    let mut kv_unid2 = client
+        .subscribe_kv_events(1)
+        .await
+        .expect("Missing -> Missing reconnect keeps cursor");
+    assert_eq!(
+        kv_unid2.message().await.unwrap().unwrap().sequence_number,
+        2
+    );
+
+    // Move from the unidentified publisher to Known(B) behind the same VIP: MUST emit OutOfRange.
+    *server
+        .state
+        .instance_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some("inst-b".to_owned());
+    server.state.cut_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), kv_unid2.message()).await;
+    let prep_b = client
+        .prepare_kv_events_channel()
+        .await
+        .expect_err("Missing -> Known(B) prepare reports one-shot OutOfRange");
+    assert_eq!(prep_b.code(), Code::OutOfRange);
+    let _ = client.prepare_kv_events_channel().await.expect("prepare B");
+    let err_b = client.subscribe_kv_events(2).await.expect_err(
+        "Missing -> Known(B) must emit OutOfRange so unidentified cursor is not reused",
+    );
+    assert_eq!(err_b.code(), Code::OutOfRange);
+
+    let mut kv_b = client
+        .subscribe_kv_events(0)
+        .await
+        .expect("retry at cursor 0 succeeds on inst-b");
+    assert_eq!(kv_b.message().await.unwrap().unwrap().sequence_number, 1);
+}
+
+#[cfg(feature = "engine-port")]
+#[tokio::test]
+async fn previous_publisher_stall_clears_when_vip_replaces_with_poll_only_publisher() {
+    use smg_grpc_client::engine_port::GrpcConnector;
+    use smg_worker::{
+        connection::engine::NoConnector,
+        health::liveness,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        kv_events::{
+            port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+            KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+        },
+        load::monitor::{LoadConsumer, WorkerMonitor},
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::StallReason,
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+
+    struct TestConsumer;
+    impl LoadConsumer for TestConsumer {
+        fn needs_loads(&self) -> bool {
+            true
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+    }
+
+    struct DummySink;
+    impl KvEventSink for DummySink {
+        type Batch = common::KvEventBatch;
+        type Id = usize;
+        fn admit(&self, _: usize, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+            BatchOutcome::Applied
+        }
+        fn reconnected(&self, _: usize) {}
+        fn resync(&self, _: usize, _: Option<u16>, _: ResyncReason) {}
+        fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
+            None
+        }
+        fn removed(&self, _: usize) {}
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct Host;
+    impl KvEventHost for Host {
+        type Sink = DummySink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self::Sink>> {
+            Some((Arc::new(DummySink), 1))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vip");
+    let vip_addr = listener.local_addr().expect("vip addr");
+    let state_a = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-a".to_owned())),
+        hold_kv_stream: AtomicBool::new(true),
+        ..Default::default()
+    });
+    // Replacement pod B answers primary GetLoads polls, has a distinct instance ID, and pushes
+    // zero load records on its SubscribeKvEvents(loads_only=true) stream.
+    let state_b = Arc::new(ServerState {
+        instance_id: Mutex::new(Some("pod-b".to_owned())),
+        hold_kv_stream: AtomicBool::new(true),
+        silent_kv_stream: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (tx_a, rx_a) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (tx_b, rx_b) = mpsc::channel::<io::Result<CuttableIo<TcpStream>>>(16);
+    let (allow_b_tx, allow_b_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let accept_a = Arc::clone(&state_a);
+    let accept_b = Arc::clone(&state_b);
+    #[expect(clippy::disallowed_methods, reason = "test VIP accept loop")]
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        let mut allow_b = Some(allow_b_rx);
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    idx += 1;
+                    let (io, cut_tx) = CuttableIo::new(stream, idx);
+                    if idx <= 2 {
+                        accept_a.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_a.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        if let Some(rx) = allow_b.take() {
+                            let _ = rx.await;
+                        }
+                        accept_b.cutters.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, cut_tx);
+                        if tx_b.send(Ok(io)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    for (st, rx) in [(Arc::clone(&state_a), rx_a), (Arc::clone(&state_b), rx_b)] {
+        let health = MockHealth {
+            state: Arc::clone(&st),
+        };
+        let engine = TrackingEngine { state: st };
+        #[expect(clippy::disallowed_methods, reason = "test replica server")]
+        tokio::spawn(
+            Server::builder()
+                .add_service(health)
+                .add_service(vllm_proto::vllm_engine_server::VllmEngineServer::new(
+                    engine,
+                ))
+                .serve_with_incoming(ReceiverStream::new(rx)),
+        );
+    }
+
+    let vip_url = format!("grpc://{vip_addr}");
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(&vip_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .engine_connector(Arc::new(GrpcConnector))
+            .build(),
+    );
+    let runtime = worker.runtime_state().expect("runtime");
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    registry.register(Arc::clone(&worker)).expect("register");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(TestConsumer),
+        1,
+        false,
+        false,
+    ));
+    monitor.start_event_loop();
+
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let _ = conn.health_answer().await.expect("primary conn 1 on pod A");
+    liveness::on_contact(&worker);
+
+    let collector = KvEventCollector::new(Arc::new(Host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&monitor);
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Loads)
+        .await;
+
+    // Wait for pod A's isolated sibling stream (conn 2) and send a stalled engine load record.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tx = state_a
+                .kv_senders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last()
+                .cloned();
+            if let Some(tx) = tx {
+                let _ = tx
+                    .send(Ok(common::KvEventBatch {
+                        sequence_number: 10,
+                        load: Some(common::EngineLoad {
+                            running_requests: 1,
+                            waiting_requests: 0,
+                            load_only: true,
+                            engine_silence_ms: Some(120_000),
+                            engine_reports_steps: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }))
+                    .await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while worker.stall_reason() != Some(StallReason::Wedged) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("pod A sibling reports engine stall -> Wedged");
+    assert!(runtime.engine_stalled());
+
+    // Keep primary quiet past the 2 s stall bound while pod A's sibling keeps pushing the stall
+    // verdict, so cutting primary conn 1 immediately transitions Wedged -> Unreachable BEFORE any
+    // redial aborts pod A's sibling, preserving pod A's engine_stalled verdict into Unreachable.
+    for seq in 11u64..=13 {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let tx = state_a
+            .kv_senders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last()
+            .cloned();
+        if let Some(tx) = tx {
+            let _ = tx
+                .send(Ok(common::KvEventBatch {
+                    sequence_number: seq,
+                    load: Some(common::EngineLoad {
+                        running_requests: 1,
+                        waiting_requests: 0,
+                        load_only: true,
+                        engine_silence_ms: Some(120_000),
+                        engine_reports_steps: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+                .await;
+        }
+    }
+    state_a.cut_connection(1);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while worker.stall_reason() != Some(StallReason::Unreachable) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("primary cut past stall bound transitions Wedged -> Unreachable while preserving engine_stalled");
+    assert!(runtime.engine_stalled());
+
+    // Allow VIP redial onto healthy replacement pod B, which answers primary GetLoads polls
+    // and pushes zero load records. Primary redial aborts pod A's sibling, and once the
+    // collector detects the publisher change onto pod B, pod A's stall MUST be retired.
+    let _ = allow_b_tx.send(());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while worker.stall_reason().is_some() || runtime.engine_stalled() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("replacement pod B answering polls must not be indefinitely vetoed by pod A's stall");
+
+    collector.stop().await;
+    monitor.stop().await;
     let _ = stop_tx.send(());
 }

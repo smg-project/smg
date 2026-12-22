@@ -1440,6 +1440,9 @@ impl WorkerRuntime {
     pub(crate) fn contact_failure_seq(&self) -> u64 {
         self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK
     }
+    pub(crate) fn contact_epoch(&self) -> u64 {
+        self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK
+    }
 
     pub(crate) fn queue_contact_failure(&self) -> u64 {
         self.contact_state
@@ -1953,10 +1956,12 @@ impl WorkerRuntime {
         let sibling = self.last_sibling_contact_ms.load(Ordering::Relaxed);
         Self::age_of(primary.max(sibling))
     }
-
     pub(crate) fn has_live_sibling(&self, stale: Duration) -> bool {
         let s = self.last_sibling_contact_ms.load(Ordering::Relaxed);
-        s != 0 && (stale.is_zero() || Self::age_of(s) < stale)
+        s != 0 && !stale.is_zero() && Self::age_of(s) < stale
+    }
+    pub(crate) fn clear_sibling_contact(&self) {
+        self.last_sibling_contact_ms.store(0, Ordering::Relaxed);
     }
 
     pub fn note_load_record(&self) {

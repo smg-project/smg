@@ -35,11 +35,10 @@ use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
-    net::SocketAddr,
     pin::{pin, Pin},
     sync::{
         atomic::{fence, AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Mutex, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -47,7 +46,6 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
-use http_body_util::{BodyExt as _, Full};
 use rustls::{
     crypto::{ring, CryptoProvider},
     pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
@@ -86,11 +84,18 @@ enum SiblingMode {
     Verified,
     Shared,
 }
+#[derive(Default, PartialEq, Eq)]
+enum PeerId {
+    #[default]
+    Unprobed,
+    Missing,
+    Known(HeaderValue),
+}
 #[derive(Default)]
 struct PeerState {
-    addr: Option<SocketAddr>,
-    id: Option<HeaderValue>,
-    peer_changed: bool,
+    addr: Option<std::net::SocketAddr>,
+    id: PeerId,
+    moved: u8,
     mode: SiblingMode,
     prepared: Option<bool>,
 }
@@ -197,12 +202,13 @@ impl Service<Request<tonic::body::Body>> for Channel {
             && !path.ends_with("/GetLoads")
             && !path.ends_with("/Generate"))
         .then(|| Arc::downgrade(&self.shared));
+        let probe = path == "/grpc.health.v1.Health/Check";
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
         let policy = self.policy.clone();
         Box::pin(async move {
-            let mut connection = shared.ready().await?;
+            let mut connection = shared.ready(probe).await?;
             // A queued call or a retained client's Abort can outlive plaintext permission.
             if let Some(policy) = policy {
                 policy.check().map_err(|reason| {
@@ -497,7 +503,7 @@ pub(crate) struct Shared {
     dials: AtomicU64,
     transport_hook: Option<TransportStateHook>,
     notify_lock: Mutex<()>,
-    sibling: OnceLock<Arc<Shared>>,
+    sibling: std::sync::OnceLock<Arc<Shared>>,
     primary: Option<Weak<Shared>>,
     peer_state: Mutex<PeerState>,
     #[cfg(feature = "test-util")]
@@ -609,12 +615,11 @@ impl Channel {
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
     }
-
     async fn probe_id(&self) -> Result<Option<HeaderValue>, tonic::Status> {
-        let b = Full::new(Bytes::from_static(&[0; 5])).map_err(|e| match e {});
+        let b = tonic::body::Body::new(http_body_util::Full::new(Bytes::from_static(&[0; 5])));
         let req = Request::post("/grpc.health.v1.Health/Check")
             .header("content-type", "application/grpc")
-            .body(tonic::body::Body::new(b))
+            .body(b)
             .map_err(|e| tonic::Status::from_error(e.into()))?;
         let r = tokio::time::timeout(self.shared.connect_timeout, self.clone().call(req))
             .await
@@ -623,36 +628,35 @@ impl Channel {
         let h = r.headers().get(INSTANCE_ID_METADATA_KEY);
         Ok(h.filter(|v| !v.is_empty()).cloned())
     }
-
-    /// `Unverified` probes `smg-instance-id` on primary/sibling (sibling dials only while
-    /// `Unverified`) -> `Verified` or `Shared` until primary redials; `Some(true)` resets on move.
+    /// Probes `smg-instance-id` -> `Verified`/`Shared` until primary redials; `moved` resets peer.
     pub(crate) async fn kv_channel(&self, ev_sub: Option<bool>) -> Result<Self, tonic::Status> {
         use SiblingMode::{Shared as ModeShared, Unverified, Verified};
-        let s = &self.shared;
+        let (s, policy) = (&self.shared, self.policy.clone());
         #[cfg(feature = "test-util")]
         if s.custom_dial.is_some() {
             return Ok(self.clone());
         }
-        let p = s.ready().await.map_err(tonic::Status::from_error)?;
-        let (sib, mut shared) = (s.sibling(), Arc::clone(s));
+        let p = s.ready(false).await.map_err(tonic::Status::from_error)?;
+        let (sib, mut shared, mut still) = (s.sibling(), Arc::clone(s), true);
         let (pinned, mode) = (ev_sub.and_then(|_| s.peer().prepared.take()), s.peer().mode);
         let same = || s.live().is_some_and(|c| Arc::ptr_eq(&c.end, &p.end));
-        if mode == Verified && pinned != Some(false) && sib.live_peer().is_some() {
+        let peer = p.end.peer_addr.get().copied();
+        if mode == Verified && pinned != Some(false) && sib.live_peer().is_some() && same() {
             shared = Arc::clone(&sib);
-        } else if mode != ModeShared {
-            let id_p = self.probe_id().await?;
-            let ok = same();
-            ok.then(|| s.note_peer(p.end.peer_addr, Some(id_p.clone())));
+        } else if mode != ModeShared && !(mode == Verified && pinned == Some(false)) {
+            let (id_p, ok) = (self.probe_id().await?, same());
+            let pid = id_p.clone().map_or(PeerId::Missing, PeerId::Known);
+            ok.then(|| s.note_peer(peer, Some(pid)));
             if pinned != Some(false) {
                 s.peer().mode = Unverified;
                 let mut hit = false;
                 if let Some(id) = id_p.filter(|_| ok) {
                     let mut sc = self.clone();
                     sc.shared = Arc::clone(&sib);
-                    hit = sc.probe_id().await? == Some(id) && sib.live_peer() == p.end.peer_addr;
+                    hit = sc.probe_id().await? == Some(id);
                 }
                 let mut g = s.peer();
-                match (ok && same(), hit) {
+                match (ok && same(), hit && sib.live_peer() == peer) {
                     (true, true) => (g.mode, shared) = (Verified, Arc::clone(&sib)),
                     (true, false) => g.mode = ModeShared,
                     _ => {}
@@ -660,20 +664,21 @@ impl Channel {
                 drop(g);
                 (!Arc::ptr_eq(&shared, &sib)).then(|| sib.abort_stale_live());
             }
+            still = ok && same();
         }
-        if ev_sub == Some(true) && std::mem::replace(&mut s.peer().peer_changed, false) {
+        let (bit, is_sib) = (ev_sub.map_or(2, u8::from), Arc::ptr_eq(&shared, &sib));
+        let mut g = s.peer();
+        if g.moved & bit != 0 {
+            g.moved &= !bit;
             return Err(tonic::Status::out_of_range("KV peer changed"));
         }
-        let is_sib = Arc::ptr_eq(&shared, &sib);
-        if ev_sub.is_none() {
-            s.peer().prepared = Some(is_sib);
-        } else if pinned == Some(true) && s.transport_hook.is_some() && !is_sib {
+        let lost = pinned == Some(true) && s.transport_hook.is_some() && !is_sib;
+        if lost || (ev_sub.is_none() && !still) {
             return Err(tonic::Status::unavailable("KV sibling lost; re-preparing"));
         }
-        let policy = self.policy.clone();
+        ev_sub.is_none().then(|| g.prepared = Some(is_sib));
         Ok(Self { shared, policy })
     }
-
     pub(crate) async fn prepare_sibling(&self) -> Result<bool, tonic::Status> {
         let ch = self.kv_channel(None).await?;
         Ok(self.shared.transport_hook.is_some() && !Arc::ptr_eq(&self.shared, &ch.shared))
@@ -784,7 +789,6 @@ impl Shared {
             ..Default::default()
         }))
     }
-
     fn sibling(self: &Arc<Self>) -> Arc<Self> {
         Arc::clone(self.sibling.get_or_init(|| {
             Arc::new(Self {
@@ -797,37 +801,30 @@ impl Shared {
             })
         }))
     }
-
-    fn peer(&self) -> MutexGuard<'_, PeerState> {
+    fn peer(&self) -> std::sync::MutexGuard<'_, PeerState> {
         self.peer_state.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn note_peer(&self, peer: Option<SocketAddr>, id: Option<Option<HeaderValue>>) {
-        use SiblingMode::Unverified;
+    fn note_peer(&self, peer: Option<std::net::SocketAddr>, id: Option<PeerId>) {
         let mut g = self.peer();
         let moved = g.addr.is_some() && peer.is_some() && g.addr != peer;
+        let diff = matches!(&id, Some(n) if g.id != PeerId::Unprobed && g.id != *n);
+        g.addr = if moved { peer } else { g.addr.or(peer) };
+        g.moved |= u8::from(moved || diff) * 3;
         match (moved, id) {
-            (true, Some(new)) => (g.addr, g.id, g.peer_changed) = (peer, new, true),
-            (true, None) => (g.addr, g.id, g.peer_changed, g.mode) = (peer, None, true, Unverified),
-            (false, Some(new)) => {
-                g.peer_changed |= g.id.is_some() && g.id != new;
-                (g.addr, g.id) = (g.addr.or(peer), new);
-            }
-            (false, None) => (g.addr, g.mode) = (g.addr.or(peer), Unverified),
+            (_, Some(new)) => g.id = new,
+            (true, None) => (g.id, g.mode) = (PeerId::Unprobed, SiblingMode::Unverified),
+            (false, None) => g.mode = SiblingMode::Unverified,
         }
     }
-
-    fn live_peer(&self) -> Option<SocketAddr> {
+    fn live_peer(&self) -> Option<std::net::SocketAddr> {
         let c = self.live()?;
-        (!c.end.closed.load(Ordering::Acquire)).then_some(c.end.peer_addr)?
+        (!c.end.closed.load(Ordering::Acquire)).then(|| c.end.peer_addr.get().copied())?
     }
-
-    fn primary_live_peer(&self) -> Option<SocketAddr> {
+    fn primary_live_peer(&self) -> Option<std::net::SocketAddr> {
         let p = self.primary.as_ref()?.upgrade()?;
-        p.live_peer()
-            .filter(|_| p.peer().mode == SiblingMode::Unverified)
+        let ok = p.peer().mode == SiblingMode::Unverified;
+        ok.then(|| p.live_peer())?
     }
-
     fn abort_stale_live(&self) {
         debug_assert!(self.transport_hook.is_none(), "hooked channel aborted");
         let c = { self.live.lock().unwrap_or_else(|e| e.into_inner()).take() };
@@ -868,11 +865,19 @@ impl Shared {
     /// has room for a stream (h2 queues the call behind the peer's
     /// concurrency limit here, no error), else the one a dial under the
     /// call gives.
-    async fn ready(self: &Arc<Self>) -> Result<Connection, BoxError> {
+    async fn ready(self: &Arc<Self>, probe: bool) -> Result<Connection, BoxError> {
+        let sib = self.primary.is_some() && !probe;
+        let p = sib.then(|| self.primary.as_ref()?.upgrade()).flatten();
+        if sib && !p.is_some_and(|p| p.peer().mode == SiblingMode::Verified) {
+            return Err(tonic::Status::unavailable("KV sibling invalidated").into());
+        }
         if let Some(mut live) = self.live() {
             if poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
                 return Ok(live);
             }
+        }
+        if sib {
+            return Err(tonic::Status::unavailable("KV sibling invalidated").into());
         }
         let mut connection = self.connected().await?;
         poll_fn(|cx| connection.requests.poll_ready(cx))
@@ -911,9 +916,8 @@ impl Shared {
     async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
         let (o, tls, is_sib) = (&self.origin, self.tls.as_ref(), self.primary.is_some());
-        let pin = is_sib
-            .then(|| self.primary_live_peer().ok_or("primary down"))
-            .transpose()?;
+        let get_pin = || self.primary_live_peer().ok_or("primary down");
+        let pin = is_sib.then(get_pin).transpose()?;
         #[cfg(feature = "test-util")]
         let dialled = if let Some(custom_dial) = &self.custom_dial {
             custom_dial(self.connect_timeout, owner).await
@@ -929,7 +933,7 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(connection.clone());
         fence(Ordering::SeqCst);
-        if is_sib && self.primary_live_peer() != connection.end.peer_addr {
+        if is_sib && self.primary_live_peer() != connection.end.peer_addr.get().copied() {
             self.abort_stale_live();
             return Err("primary peer changed".into());
         }
@@ -937,7 +941,7 @@ impl Shared {
             self.notify(Some(&connection.end), TransportState::Failed);
         }
         if !is_sib {
-            self.note_peer(connection.end.peer_addr, None);
+            self.note_peer(connection.end.peer_addr.get().copied(), None);
             self.sibling.get().inspect(|sib| sib.abort_stale_live());
         }
         if previous.is_some() {

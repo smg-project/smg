@@ -1,7 +1,7 @@
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use futures::Stream;
-use smg_grpc_client::INSTANCE_ID_METADATA_KEY;
+use smg_grpc_client::INSTANCE_ID_METADATA_KEY as ID_KEY;
 use tonic::{Request, Response, Status};
 use tonic_health::pb::{
     health_check_response::ServingStatus, health_server::Health, HealthCheckRequest,
@@ -57,8 +57,7 @@ impl Health for HealthReporter {
         let mut res = Response::new(HealthCheckResponse {
             status: status as i32,
         });
-        res.metadata_mut()
-            .insert(INSTANCE_ID_METADATA_KEY, self.instance_id.clone());
+        res.metadata_mut().insert(ID_KEY, self.instance_id.clone());
         Ok(res)
     }
 

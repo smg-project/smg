@@ -271,7 +271,6 @@ impl GrpcClient {
             Self::Mlx(_) => Ok(false),
         }
     }
-
     /// Asks the servicer for load records before the first batch: the stream reader skips a
     /// `load_only` batch before any sequence check, so a worker's first request is judged like any
     /// later one.

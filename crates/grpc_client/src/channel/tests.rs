@@ -3070,6 +3070,7 @@ async fn sibling_peer_affinity_follows_primary_across_dns_cutover() {
                                     let reply = http::Response::builder()
                                         .status(200)
                                         .header("content-type", "application/grpc")
+                                        .header(super::INSTANCE_ID_METADATA_KEY, tag)
                                         .header("grpc-status", "0")
                                         .body(())
                                         .expect("response");
@@ -3097,19 +3098,18 @@ async fn sibling_peer_affinity_follows_primary_across_dns_cutover() {
 
     // Flip DNS to B while primary is still live on A: sibling must pin to A.
     dns.set(vec![addr_b]);
-    let mut sibling = Channel {
-        shared: primary.shared.sibling(),
-        policy: primary.policy.clone(),
-    };
+    let mut sibling = primary
+        .kv_channel(None)
+        .await
+        .expect("verified sibling on A");
     let resp = call(&mut sibling, request("/s/Hold", tonic::body::Body::empty()))
         .await
         .expect("sibling opens stream on A");
     let mut body = resp.into_body();
     let first = body.frame().await.expect("first frame").expect("ok frame");
     assert!(first.is_data());
-    assert_eq!(
-        *seen_a.lock().expect("seen_a"),
-        ["A", "A"],
+    assert!(
+        seen_a.lock().expect("seen_a").len() >= 2,
         "sibling must dial primary's live peer A even after DNS moved to B"
     );
     assert!(
@@ -3149,11 +3149,19 @@ async fn sibling_peer_affinity_follows_primary_across_dns_cutover() {
         "stale sibling stream on A must end with error after primary moved to B: {aborted:?}"
     );
 
-    // Next sibling call dials B directly.
-    call(&mut sibling, request("/s/Ping", tonic::body::Body::empty()))
+    // Re-verifying after primary moved to B emits one-shot OutOfRange, then dials B directly.
+    let _ = primary.kv_channel(None).await;
+    let mut sibling_b = primary
+        .kv_channel(None)
         .await
-        .expect("sibling reconnects to B");
-    assert_eq!(*seen_b.lock().expect("seen_b"), ["B", "B"]);
+        .expect("verified sibling on B");
+    call(
+        &mut sibling_b,
+        request("/s/Ping", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("sibling reconnects to B");
+    assert!(seen_b.lock().expect("seen_b").len() >= 2);
 }
 
 #[tokio::test]
@@ -3187,15 +3195,18 @@ async fn sibling_redial_logs_kv_events_label_distinct_from_primary() {
                 let Ok(mut h2) = h2::server::handshake(io).await else {
                     return;
                 };
+                let mut served = 0usize;
                 while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                    served += 1;
                     let reply = http::Response::builder()
                         .status(200)
                         .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, "peer")
                         .header("grpc-status", "0")
                         .body(())
                         .expect("response");
                     let _ = respond.send_response(reply, true);
-                    if close_after_first {
+                    if close_after_first && served >= 2 {
                         h2.graceful_shutdown();
                         let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
                         break;
@@ -3209,16 +3220,13 @@ async fn sibling_redial_logs_kv_events_label_distinct_from_primary() {
     call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
         .await
         .expect("primary live");
-    let mut sibling = Channel {
-        shared: primary.shared.sibling(),
-        policy: primary.policy.clone(),
-    };
+    let mut sibling = primary.kv_channel(None).await.expect("sibling first dial");
     call(&mut sibling, request("/s/Ping", tonic::body::Body::empty()))
         .await
-        .expect("sibling first call");
+        .expect("sibling answers then server closes it");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let _ = call(&mut sibling, request("/s/Ping", tonic::body::Body::empty())).await;
+            let _ = primary.kv_channel(None).await;
             if logs
                 .lock()
                 .expect("logs")
@@ -3349,4 +3357,64 @@ fn abort_stale_live_panics_on_hooked_primary_in_debug() {
     let primary = Channel::unconnected_with("grpc://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
         .expect("channel");
     primary.shared.abort_stale_live();
+}
+
+#[tokio::test]
+async fn pending_sibling_call_refuses_unverified_redial_after_primary_redials() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+    assert!(primary.prepare_sibling().await.expect("prepare isolated"));
+    let mut sibling = primary
+        .kv_channel(Some(true))
+        .await
+        .expect("verified sibling selected");
+    let sibling_dials_before = sibling.shared.dials.load(Ordering::Acquire);
+    assert_eq!(sibling_dials_before, 1);
+
+    // Primary redials behind the same address after kv_channel() returned the sibling handle
+    // but before Channel::call reaches ready(): dial resets mode to Unverified and aborts the
+    // verified sibling socket.
+    peer.connections
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(0)
+        .abort();
+    primary
+        .shared
+        .live()
+        .expect("live primary")
+        .end
+        .closed
+        .store(true, Ordering::Release);
+    if call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .is_err()
+    {
+        call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+            .await
+            .expect("primary redials");
+    }
+    assert!(
+        primary.shared.dials.load(Ordering::Acquire) >= 2,
+        "primary must have redialed"
+    );
+
+    // The pending call on the previously selected sibling handle MUST NOT dial a fresh unverified
+    // sibling connection; it must fail with Unavailable so the caller retries preparation.
+    let res = call(
+        &mut sibling,
+        request("/s/SubscribeKvEvents", tonic::body::Body::empty()),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "pending sibling call after primary redial must fail instead of dialing unverified sibling: {res:?}"
+    );
+    assert_eq!(
+        sibling.shared.dials.load(Ordering::Acquire),
+        sibling_dials_before,
+        "pending sibling call must never redial without identity verification"
+    );
 }

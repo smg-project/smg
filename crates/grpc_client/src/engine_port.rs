@@ -264,7 +264,6 @@ impl EngineConnection for SglangSchedulerClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Sglang(Box::new(self.get_server_info().await?)).to_labels())
     }
-
     async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
         self.prepare_kv_events_channel().await
     }
@@ -323,7 +322,6 @@ impl EngineConnection for VllmEngineClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Vllm(Box::new(self.get_server_info().await?)).to_labels())
     }
-
     async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
         self.prepare_kv_events_channel().await
     }
@@ -380,7 +378,6 @@ impl EngineConnection for TrtllmServiceClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Trtllm(self.get_server_info().await?).to_labels())
     }
-
     async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
         self.prepare_kv_events_channel().await
     }
@@ -493,7 +490,6 @@ impl EngineConnection for TokenSpeedSchedulerClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::TokenSpeed(Box::new(self.get_server_info().await?)).to_labels())
     }
-
     async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
         self.prepare_kv_events_channel().await
     }

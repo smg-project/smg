@@ -12,8 +12,8 @@
 //! (the second reached by two rules):
 //!
 //! - **unreachable**: a failure (primary channel, load poll, unisolated KV) while
-//!   nothing has been heard for the stall threshold; primary contact clears it
-//!   (isolated KV only refreshes sibling). Health probes count as contact when they
+//!   nothing has been heard from the worker for the stall threshold. Any
+//!   primary contact clears it (isolated KV refreshes sibling). Health probes count as contact when they
 //!   pass; a failed probe is left to the health state machine, because probe
 //!   timeouts on a slow but streaming worker are not unreachability.
 //! - **wedged**: the worker still answers polls but has produced no token or
@@ -601,11 +601,17 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
 }
 
 pub(crate) fn needs_recovery(w: &Arc<dyn Worker>) -> bool {
-    let rt = w.runtime_state();
-    w.stall_reason() == Some(StallReason::Unreachable)
-        || rt.is_some_and(|s| s.transport_failure_pending())
+    let f = |s: Arc<WorkerRuntime>| s.transport_failure_pending();
+    w.stall_reason() == Some(StallReason::Unreachable) || w.runtime_state().is_some_and(f)
 }
-
+pub(crate) fn on_sibling_ended(workers: &[Arc<dyn Worker>], moved: bool) {
+    for w in workers {
+        if !is_superseded(w) {
+            w.runtime_state().inspect(|s| s.clear_sibling_contact());
+        }
+        moved.then(|| retire_engine_stall(w, "publisher changed"));
+    }
+}
 fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
@@ -713,6 +719,16 @@ pub(crate) fn on_primary_transport_failed(worker: &Arc<dyn Worker>, what: &'stat
     let state = worker.runtime_state();
     on_contact_failed_on(worker, state.as_deref(), what, thresholds().0);
 }
+pub(crate) fn on_probe_failed(w: &Arc<dyn Worker>, ep: Option<u64>) {
+    let (Some(rt), Some(e)) = (w.runtime_state(), ep) else {
+        return on_contact_failed(w, "primary probe");
+    };
+    with_live_worker(&rt, w, true, |t| {
+        let (_l, u) = (rt.liveness_lock(), Some(StallReason::Unreachable));
+        rt.note_contact_failure(thresholds().0, e)
+            .inspect(|&p| finish_stall(t, Some(&rt), (p, u), "primary probe", true));
+    });
+}
 
 fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: Duration) {
     match worker.runtime_state() {
@@ -777,9 +793,9 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
         state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
-    if let Some(s) = state.filter(|_| records_stopped) {
-        s.note_engine_stall(false);
-    }
+    state
+        .filter(|s| records_stopped || (silent_after_failure && !s.has_live_sibling(stale)))
+        .inspect(|s| s.note_engine_stall(false));
     match worker.stall_reason() {
         Some(u @ StallReason::Unreachable) => {
             if let Some(s) = state.filter(|s| {
@@ -1162,16 +1178,15 @@ fn finish_stall(
                 "Worker vetoed by liveness"
             );
             if let Some(previous) = previous.filter(|previous| *previous != reason) {
-                if previous == StallReason::Unreachable && cause != TRIAL_CAUSE {
-                    worker.reset_circuit_breaker();
-                }
+                (previous == StallReason::Unreachable && cause != TRIAL_CAUSE)
+                    .then(|| worker.reset_circuit_breaker());
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
             }
             // The channel the engine's silence came on is gone with the
             // transport; the next record speaks for the engine again.
-            let keep_stall = cause != "load records stopped"
+            let keep = cause != "load records stopped"
                 && state.is_some_and(|s| s.has_live_sibling(thresholds().2));
-            if reason == StallReason::Unreachable && !keep_stall {
+            if reason == StallReason::Unreachable && !keep {
                 if let Some(state) = state {
                     state.note_engine_stall(false);
                 }
@@ -5452,6 +5467,40 @@ mod tests {
         assert!(
             !rt.engine_stalled(),
             "once sibling records also stop, engine_stalled must clear"
+        );
+    }
+
+    #[test]
+    fn zero_stale_threshold_does_not_keep_sibling_stall_across_unreachable() {
+        let stall = Duration::from_millis(20);
+        let wedge = Duration::from_secs(3);
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+
+        rt.note_transport_failure();
+        on_sibling_contact(&w);
+        on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        thread::sleep(Duration::from_millis(30));
+        on_sibling_contact(&w);
+        assert!(
+            !rt.has_live_sibling(Duration::ZERO),
+            "stale == 0 disables the stale rule and must not claim a sibling is live forever"
+        );
+        sweep_with(&w, stall, wedge, Duration::ZERO);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            !rt.engine_stalled(),
+            "entering Unreachable with stale == 0 must clear engine_stalled"
+        );
+
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "primary contact must readmit worker when stale == 0 cleared engine_stalled"
         );
     }
 }
