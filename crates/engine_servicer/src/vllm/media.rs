@@ -130,37 +130,32 @@ pub(crate) struct MediaGate {
     inflight: Arc<Semaphore>,
     waiting: AtomicUsize,
     limit: usize,
-    tasks: watch::Sender<(bool, usize)>,
+    cancelled: watch::Sender<bool>,
+    active: watch::Sender<usize>,
 }
 
-impl Drop for MediaGate {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-struct ActiveMediaTask(watch::Sender<(bool, usize)>);
+struct ActiveMediaTask(watch::Sender<usize>);
 
 impl Drop for ActiveMediaTask {
     fn drop(&mut self) {
-        self.0.send_modify(|s| s.1 -= 1);
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 
-struct MediaTaskRun(ActiveMediaTask, watch::Receiver<(bool, usize)>);
+struct MediaTaskRun(ActiveMediaTask, watch::Receiver<bool>);
 
 #[cfg(any(test, feature = "test-util"))]
-pub(super) struct MediaTasksWatch(watch::Receiver<(bool, usize)>);
+pub(super) struct MediaTasksWatch(watch::Receiver<usize>);
 
 #[cfg(any(test, feature = "test-util"))]
 impl MediaTasksWatch {
     pub(super) async fn wait_idle(&mut self) {
-        let _ = self.0.wait_for(|&(_, active)| active == 0).await;
+        let _ = self.0.wait_for(|&active| active == 0).await;
     }
 
     #[cfg(test)]
     pub(super) fn active(&self) -> usize {
-        self.0.borrow().1
+        *self.0.borrow()
     }
 }
 
@@ -172,27 +167,36 @@ impl MediaGate {
             inflight: Arc::new(Semaphore::new(limit)),
             waiting: AtomicUsize::new(0),
             limit,
-            tasks: watch::channel((false, 0)).0,
+            cancelled: watch::channel(false).0,
+            active: watch::channel(0).0,
         }
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub(super) fn cancel(&self) {
-        self.tasks.send_modify(|s| s.0 = true);
+        self.cancelled
+            .send_if_modified(|c| !std::mem::replace(c, true));
         self.inflight.close();
     }
 
     #[cfg(any(test, feature = "test-util"))]
     pub(super) fn tasks_watch(&self) -> MediaTasksWatch {
-        MediaTasksWatch(self.tasks.subscribe())
+        MediaTasksWatch(self.active.subscribe())
+    }
+
+    #[cfg(test)]
+    pub(super) fn cancel_watch(&self) -> watch::Receiver<bool> {
+        self.cancelled.subscribe()
     }
 
     fn enter_task(&self) -> MediaTaskRun {
-        self.tasks.send_modify(|s| s.1 += 1);
-        MediaTaskRun(ActiveMediaTask(self.tasks.clone()), self.tasks.subscribe())
+        self.active.send_modify(|n| *n += 1);
+        let task = ActiveMediaTask(self.active.clone());
+        MediaTaskRun(task, self.cancelled.subscribe())
     }
 
     fn cancelled_status(&self, metrics: &crate::metrics::ServicerMetrics) -> Status {
-        if self.tasks.borrow().0 {
+        if *self.cancelled.borrow() {
             return Status::unavailable("media processing is shutting down");
         }
         metrics.media_outcome(MediaOutcome::Internal);
@@ -405,7 +409,7 @@ pub(super) async fn process_media_refs(
         let started = Instant::now();
         let outcome = tokio::select! {
             biased;
-            _ = shutdown.wait_for(|&(closed, _)| closed) => return,
+            () = async { let _ = shutdown.wait_for(|&closed| closed).await; } => return,
             outcome = processor.process(request) => outcome,
         };
         let took = started.elapsed();

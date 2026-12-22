@@ -310,24 +310,35 @@ impl Shared {
         }
     }
 
-    pub(crate) fn store_kv_relay(&self, relay: Arc<KvEventRelay>) -> KvRelayState {
+    pub(crate) fn store_kv_relay(
+        &self,
+        relay: Arc<KvEventRelay>,
+    ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
         if let Some(source) = self.kv_load_source.get() {
-            relay.set_load_source(Arc::clone(source));
+            if !relay.set_load_source(Arc::clone(source)) {
+                let msg = "KV event relay already has a load source".to_string();
+                return Err(ServicerError::InvalidConfig(msg));
+            }
         }
-        std::mem::replace(
+        let replaced = std::mem::replace(
             &mut *self
                 .kv_relay
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
             KvRelayState::Ready(relay),
-        )
+        );
+        Ok(match replaced {
+            KvRelayState::Ready(prev) => Some(prev),
+            KvRelayState::Pending | KvRelayState::Disabled => None,
+        })
     }
 
     pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
         // Drop any replaced relay outside the write guard so its Drop impl
         // never runs while holding the `kv_relay` lock.
-        let _replaced = self.store_kv_relay(Arc::clone(&relay));
-        relay.start_at_boot();
+        if self.store_kv_relay(Arc::clone(&relay)).is_ok() {
+            relay.start_at_boot();
+        }
     }
 
     pub(crate) fn disable_kv_relay(&self) {

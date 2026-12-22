@@ -394,14 +394,13 @@ impl VllmServicerServer {
 #[cfg(feature = "test-util")]
 mod in_process {
     use std::{
-        future::Future,
         io,
         pin::Pin,
         sync::{Mutex, PoisonError, Weak},
         task::{Context, Poll},
     };
 
-    use futures::{FutureExt, Stream, StreamExt};
+    use futures::{Future, FutureExt, Stream, StreamExt};
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
         runtime::Handle,
@@ -412,20 +411,14 @@ mod in_process {
     use tonic_health::pb::health_server::HealthServer;
 
     use super::*;
-    use crate::{
-        engine_link::ConnectInputs,
-        kv_events::{KvEventRelay, LoadFromState},
-    };
+    use crate::kv_events::KvEventRelay;
 
     type RuntimeSlot = Arc<Mutex<Option<Handle>>>;
     type CancelFut = Pin<Box<dyn Future<Output = ()> + Send>>;
     type IoRes<T> = Poll<io::Result<T>>;
 
-    struct CancelIo<IO>(
-        IO,
-        Option<CancelFut>,
-        #[expect(dead_code, reason = "drop guard")] mpsc::UnboundedSender<()>,
-    );
+    #[expect(dead_code, reason = "tuple field 2 is a connection drop guard")]
+    struct CancelIo<IO>(IO, Option<CancelFut>, mpsc::UnboundedSender<()>);
 
     impl<IO: Unpin> CancelIo<IO> {
         fn poll_or_cancel<T>(
@@ -451,12 +444,9 @@ mod in_process {
     }
 
     impl<IO: AsyncRead + Unpin> AsyncRead for CancelIo<IO> {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            b: &mut ReadBuf<'_>,
-        ) -> IoRes<()> {
-            self.poll_or_cancel(cx, |inner, cx| inner.poll_read(cx, b))
+        fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> IoRes<()> {
+            self.get_mut()
+                .poll_or_cancel(cx, |io, cx| io.poll_read(cx, b))
         }
     }
 
@@ -508,19 +498,24 @@ mod in_process {
             self.0.upgrade().and_then(|s| s.shared.kv_relay())
         }
 
-        /// Install a KV-event relay, deferring `start_at_boot` until `serve_with_incoming_shutdown`
-        /// runs and entering the serving Tokio runtime when called mid-serve from any thread.
-        pub fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
-            let Some(s) = self.0.upgrade() else { return };
-            let (rt, _prev) = {
-                let guard = self.1.lock().unwrap_or_else(PoisonError::into_inner);
-                let _g = guard.as_ref().map(Handle::enter);
-                (guard.clone(), s.shared.store_kv_relay(Arc::clone(&relay)))
-            };
-            if let Some(rt) = rt {
-                let _g = rt.enter();
-                relay.start_at_boot();
-            }
+        /// Install an unbound KV-event relay, returning any replaced relay; defers `start_at_boot`
+        /// until serving begins and rejects a relay whose load source is already set.
+        pub fn install_kv_relay(
+            &self,
+            relay: Arc<KvEventRelay>,
+        ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
+            self.0.upgrade().map_or(Ok(None), |s| {
+                let (rt, prev) = {
+                    let g = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _enter = g.as_ref().map(Handle::enter);
+                    (g.clone(), s.shared.store_kv_relay(Arc::clone(&relay))?)
+                };
+                if let Some(rt) = rt {
+                    let _enter = rt.enter();
+                    relay.start_at_boot();
+                }
+                Ok(prev)
+            })
         }
     }
 
@@ -529,7 +524,7 @@ mod in_process {
         state: Arc<State>,
         runtime: RuntimeSlot,
         routes: Routes,
-        inputs: ConnectInputs,
+        inputs: crate::engine_link::ConnectInputs,
     }
 
     impl VllmInProcessServicer {
@@ -543,7 +538,7 @@ mod in_process {
             let parallel_config = std::mem::take(&mut config.parallel_config);
             let (state, routes, cfg) = VllmServicerServer::build_parts(config, tokenizer)?;
             let weak = Arc::downgrade(&state);
-            let source = Arc::new(LoadFromState(weak.clone()));
+            let source = Arc::new(crate::kv_events::LoadFromState(weak.clone()));
             state.shared.set_kv_load_source(source);
             let probe = Arc::new(move || weak.upgrade().is_some_and(|s| s.shared.is_serving()));
             let health = crate::health::HealthReporter::new(&["", SERVICE_NAME], probe);
@@ -551,7 +546,7 @@ mod in_process {
                 state,
                 runtime: Default::default(),
                 routes: routes.add_service(HealthServer::new(health)),
-                inputs: ConnectInputs {
+                inputs: crate::engine_link::ConnectInputs {
                     silence: cfg.silence_bounds(),
                     ipc_base_url: cfg.ipc_base_url,
                     handshake_address: cfg.handshake_address,
@@ -652,19 +647,15 @@ mod in_process {
             drop(self.state);
             // Drain force-closed connection tasks so `State` (and `EngineLink`'s ZMQ client) drops.
             while conn_rx.recv().await.is_some() {}
-            let bound = servicer::HANDSHAKE_RELEASE_BOUND;
+            let (mut media_timed_out, bound) = (false, servicer::HANDSHAKE_RELEASE_BOUND);
             let _ = timeout(bound, async {
-                loop {
-                    let v = signal.version();
-                    if weak.upgrade().is_none() {
-                        break;
-                    }
+                while let (v, true) = (signal.version(), weak.upgrade().is_some()) {
                     signal.changed(v).await;
                 }
             })
             .await;
             if let Some(mut watch) = media_tasks {
-                let _ = timeout(bound, watch.wait_idle()).await;
+                media_timed_out = timeout(bound, watch.wait_idle()).await.is_err();
             }
             if weak.upgrade().is_some() {
                 tracing::warn!("in-process servicer state outlived shutdown");
@@ -674,7 +665,10 @@ mod in_process {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 servicer::await_handshake_release(path, rem).await;
             }
-            result.map_err(ServicerError::Startup)
+            result.map_err(ServicerError::Startup)?;
+            (!media_timed_out)
+                .then_some(())
+                .ok_or(ServicerError::StopTimeout)
         }
     }
 }

@@ -7914,3 +7914,150 @@ async fn media_gate_cancel_and_drop_cancel_in_flight_tasks() {
     assert_eq!(watch2.active(), 0);
     assert!(dropped2.load(Ordering::Acquire));
 }
+
+#[tokio::test]
+async fn media_gate_second_request_does_not_wake_unrelated_cancel_watcher() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::atomic::AtomicUsize,
+        task::{Context, Poll},
+    };
+
+    struct DropGuard(Arc<AtomicBool>);
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct CountingPending {
+        started: Option<Arc<tokio::sync::Notify>>,
+        polls: Arc<AtomicUsize>,
+        _guard: DropGuard,
+    }
+
+    impl Future for CountingPending {
+        type Output = Result<ProcessedMedia, MediaError>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::AcqRel);
+            if let Some(started) = self.started.take() {
+                started.notify_one();
+            }
+            Poll::Pending
+        }
+    }
+
+    struct SplitSignalProcessor {
+        started: Arc<tokio::sync::Notify>,
+        polls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl MediaProcessor for SplitSignalProcessor {
+        fn name(&self) -> &str {
+            "split-signal"
+        }
+
+        fn schemes(&self) -> String {
+            "https".to_string()
+        }
+
+        fn source(&self) -> &str {
+            "test"
+        }
+
+        fn max_inflight(&self) -> usize {
+            2
+        }
+
+        fn modalities(&self) -> &'static [&'static str] {
+            PIXEL_MODALITIES
+        }
+
+        fn applies_item_hints(&self) -> bool {
+            false
+        }
+
+        fn probe(&self) -> BoxFuture<bool> {
+            Box::pin(async { true })
+        }
+
+        fn process(&self, request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
+            if request.request_id == "hold" {
+                Box::pin(CountingPending {
+                    started: Some(Arc::clone(&self.started)),
+                    polls: Arc::clone(&self.polls),
+                    _guard: DropGuard(Arc::clone(&self.dropped)),
+                })
+            } else {
+                Box::pin(async { Ok(processed_media()) })
+            }
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.media_processor = Some(Arc::new(SplitSignalProcessor {
+        started: Arc::clone(&started),
+        polls: Arc::clone(&polls),
+        dropped: Arc::clone(&dropped),
+    }));
+    let (state, _routes, _servicer) =
+        VllmServicerServer::build_parts(cfg, None).expect("build parts");
+    let gate = state.media.as_ref().expect("media gate");
+    let mut tasks = gate.tasks_watch();
+    let mut cancel_rx = gate.cancel_watch();
+
+    let mut hold_req = media_request("hold");
+    let hold_state = Arc::clone(&state);
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let hold_call =
+        tokio::spawn(async move { media::process_media_refs(&hold_state, &mut hold_req).await });
+    started.notified().bounded().await;
+    assert_eq!(tasks.active(), 1);
+    assert!(!*cancel_rx.borrow());
+    assert!(!cancel_rx.has_changed().expect("cancel channel open"));
+
+    {
+        let mut cancel_fut = std::pin::pin!(cancel_rx.changed());
+        assert!(futures::poll!(cancel_fut.as_mut()).is_pending());
+        let polls_before = polls.load(Ordering::Acquire);
+
+        let mut second_req = media_request("finish");
+        media::process_media_refs(&state, &mut second_req)
+            .bounded()
+            .await
+            .expect("second media request succeeds");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tasks.active(), 1);
+        assert_eq!(polls.load(Ordering::Acquire), polls_before);
+        assert!(futures::poll!(cancel_fut.as_mut()).is_pending());
+
+        gate.cancel();
+        cancel_fut
+            .bounded()
+            .await
+            .expect("cancel wakes watcher immediately");
+    }
+    assert!(*cancel_rx.borrow_and_update());
+    gate.cancel();
+    assert!(!cancel_rx.has_changed().expect("cancel channel still open"));
+
+    let err = hold_call
+        .bounded()
+        .await
+        .expect("hold call join")
+        .expect_err("cancelled by gate");
+    assert_eq!(err.code(), Code::Unavailable);
+    tasks.wait_idle().bounded().await;
+    assert_eq!(tasks.active(), 0);
+    assert!(dropped.load(Ordering::Acquire));
+}

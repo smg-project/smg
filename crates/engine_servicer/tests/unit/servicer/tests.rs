@@ -239,21 +239,57 @@ fn the_start_hands_the_connect_the_configurations_inputs_once_bound() {
 }
 
 #[test]
-fn store_kv_relay_replaces_and_returns_previous_relay() {
-    let shared = shared();
+fn store_kv_relay_replaces_previous_and_rejects_already_bound_relay() {
+    struct StubLoadSource;
+    impl LoadSource for StubLoadSource {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<smg_grpc_client::common_proto::EngineLoad> {
+            None
+        }
+    }
+
+    let state = shared();
     let cfg = || crate::kv_events::RelayConfig::for_publisher("ipc:///tmp/unused", None, "kv", 1);
     let first = KvEventRelay::new(cfg());
     let second = KvEventRelay::new(cfg());
-    assert!(matches!(
-        shared.store_kv_relay(Arc::clone(&first)),
-        KvRelayState::Disabled
+    assert!(state
+        .store_kv_relay(Arc::clone(&first))
+        .expect("store first")
+        .is_none());
+    assert!(Arc::ptr_eq(&state.kv_relay().expect("first"), &first));
+    let replaced = state
+        .store_kv_relay(Arc::clone(&second))
+        .expect("store second")
+        .expect("replaced first");
+    assert!(Arc::ptr_eq(&replaced, &first));
+    assert!(Arc::ptr_eq(&state.kv_relay().expect("second"), &second));
+
+    let bound_shared = shared();
+    bound_shared.set_kv_load_source(Arc::new(StubLoadSource));
+    let third = KvEventRelay::new(cfg());
+    assert!(bound_shared
+        .store_kv_relay(Arc::clone(&third))
+        .expect("store unbound relay")
+        .is_none());
+    assert!(Arc::ptr_eq(
+        &bound_shared.kv_relay().expect("third"),
+        &third
     ));
-    assert!(Arc::ptr_eq(&shared.kv_relay().expect("first"), &first));
     assert!(matches!(
-        shared.store_kv_relay(Arc::clone(&second)),
-        KvRelayState::Ready(replaced) if Arc::ptr_eq(&replaced, &first)
+        bound_shared.store_kv_relay(Arc::clone(&third)),
+        Err(ServicerError::InvalidConfig(_))
     ));
-    assert!(Arc::ptr_eq(&shared.kv_relay().expect("second"), &second));
+    assert!(Arc::ptr_eq(
+        &bound_shared.kv_relay().expect("unchanged"),
+        &third
+    ));
+
+    let other_shared = shared();
+    other_shared.set_kv_load_source(Arc::new(StubLoadSource));
+    assert!(matches!(
+        other_shared.store_kv_relay(Arc::clone(&third)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(other_shared.kv_relay().is_none());
 }
 
 #[tokio::test]

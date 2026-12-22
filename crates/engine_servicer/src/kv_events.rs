@@ -9,11 +9,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::poll_fn,
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -700,6 +702,24 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
     if let (Some(load), Some(at)) = (batch.load.as_mut(), at) {
         load.age_ms = load.age_ms.saturating_add(ceil_millis(at.elapsed()));
     }
+}
+
+/// Returns `Poll::Pending` once so tonic flushes the previous load-bearing frame before polling
+/// and stamping the next queued batch under HTTP/2 backpressure. Production servicers always
+/// install `LoadFromState`, so replay and snapshot bursts flush per batch rather than coalescing
+/// up to tonic's 32 KiB threshold.
+pub(crate) async fn yield_for_flush() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn ceil_millis(duration: Duration) -> u32 {
@@ -1538,8 +1558,8 @@ impl KvEventRelay {
     }
 
     #[cfg(not(feature = "test-util"))]
-    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
-        let _ = self.load_source.set(source);
+    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        self.load_source.set(source)
     }
 
     /// Install the relay's load source once; returns `true` if installed or `false` if already set.
@@ -1892,6 +1912,7 @@ impl KvEventRelay {
             prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
+            yield_before_next: false,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -2140,6 +2161,7 @@ struct Subscriber {
     prefer_live: bool,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
+    yield_before_next: bool,
 }
 
 enum Waited {
@@ -2180,6 +2202,7 @@ impl Subscriber {
             }
         }
         add_queue_age(&mut batch, measured_at);
+        self.yield_before_next = batch.load.is_some();
         batch
     }
 
@@ -2282,6 +2305,10 @@ impl Subscriber {
         if self.done {
             return None;
         }
+        if self.yield_before_next {
+            self.yield_before_next = false;
+            yield_for_flush().await;
+        }
         loop {
             self.refresh_engine_closed();
             if is_engine_dead(self.engine_closed.as_ref()) {
@@ -2289,6 +2316,7 @@ impl Subscriber {
             }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
+                self.yield_before_next = batch.load.is_some();
                 return Some(Ok(batch));
             }
             match &mut self.snapshot {

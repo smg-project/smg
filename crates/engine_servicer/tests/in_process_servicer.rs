@@ -7,7 +7,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::ThreadId,
     time::Duration,
@@ -19,7 +19,8 @@ use engine_servicer::{
         BoxFuture, MediaError, MediaProcessor, MediaRequest, ProcessedMedia, VllmModelInfo,
         VllmServicerConfig, PIXEL_MODALITIES,
     },
-    KvEventRelay, LoadSample, LoadSource, RelayConfig, ServicerConfig, VllmInProcessServicer,
+    KvEventRelay, LoadSample, LoadSource, RelayConfig, ServicerConfig, ServicerError,
+    VllmInProcessServicer,
 };
 use engine_zmq_client::mock_engine::{connect_to_frontend, default_ready_response};
 use futures::StreamExt;
@@ -59,12 +60,16 @@ async fn connect_vllm(
 }
 
 fn kv_frame(seq: u64) -> ZmqMessage {
+    kv_frame_with_tokens(seq, 4)
+}
+
+fn kv_frame_with_tokens(seq: u64, token_count: usize) -> ZmqMessage {
     let events = vec![json!({
         "type": "BlockStored",
         "block_hashes": [i64::try_from(seq + 1).expect("hash")],
         "parent_block_hash": null,
-        "token_ids": [1u32, 2, 3, 4],
-        "block_size": 4,
+        "token_ids": vec![100_000u32; token_count],
+        "block_size": i64::try_from(token_count).expect("block_size"),
         "lora_id": null,
         "medium": "GPU",
         "lora_name": null,
@@ -1044,14 +1049,17 @@ async fn in_process_vllm_connected_shutdown_releases_data_sockets_and_refills_la
 
     let mut relay_cfg = RelayConfig::for_publisher(&kv_endpoint, None, "kv", 1);
     relay_cfg.history_batches = 64;
-    relay_cfg.history_bytes = 1024 * 1024;
+    relay_cfg.history_bytes = 4 * 1024 * 1024;
     let relay = KvEventRelay::with_live_channel_capacity(relay_cfg, 2);
 
     let config = test_vllm_config(dir.path());
     let handshake = config.servicer.handshake_address.clone();
     let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
     let handle = servicer.handle();
-    handle.install_kv_relay(Arc::clone(&relay));
+    assert!(handle
+        .install_kv_relay(Arc::clone(&relay))
+        .expect("install relay")
+        .is_none());
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
@@ -1124,23 +1132,24 @@ async fn in_process_vllm_connected_shutdown_releases_data_sockets_and_refills_la
     assert_eq!(first.sequence_number, 0);
     assert!(first.load.is_some());
 
-    timed("publish burst", async {
-        for seq in 1..=8u64 {
-            publisher.send(kv_frame(seq)).await.expect("publish burst");
+    let burst_len = 16u64;
+    timed("publish backpressured burst", async {
+        for seq in 1..=burst_len {
+            publisher
+                .send(kv_frame_with_tokens(seq, 16_384))
+                .await
+                .expect("publish burst");
+            while relay.counts().relayed <= seq {
+                tokio::task::yield_now().await;
+            }
         }
     })
     .await;
-    timed("relay ingests burst", async {
-        while relay.counts().relayed < 9 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    assert_eq!(relay.counts().relayed, 9);
+    assert_eq!(relay.counts().relayed, burst_len + 1);
 
     let seqs = timed("read refilled burst", async {
         let mut seqs = Vec::new();
-        while seqs.len() < 8 {
+        while seqs.len() < usize::try_from(burst_len).expect("burst_len") {
             let batch = stream.message().await.expect("ok").expect("burst batch");
             if batch.load.as_ref().is_some_and(|load| load.load_only) {
                 continue;
@@ -1151,7 +1160,7 @@ async fn in_process_vllm_connected_shutdown_releases_data_sockets_and_refills_la
         seqs
     })
     .await;
-    assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+    assert_eq!(seqs, (1..=burst_len).collect::<Vec<_>>());
     assert!(relay.counts().subscribers_lagged >= 1);
 
     drop(stream);
@@ -1282,7 +1291,10 @@ fn vllm_in_process_install_kv_relay_from_sync_thread_pre_and_mid_serve() {
     let servicer =
         VllmInProcessServicer::new(test_vllm_config(dir.path()), None).expect("servicer");
     let handle = servicer.handle();
-    handle.install_kv_relay(Arc::clone(&relay));
+    assert!(handle
+        .install_kv_relay(Arc::clone(&relay))
+        .expect("pre-serve install")
+        .is_none());
     assert!(Arc::ptr_eq(
         &handle.kv_relay().expect("pre-installed relay"),
         &relay
@@ -1337,11 +1349,14 @@ fn vllm_in_process_install_kv_relay_from_sync_thread_pre_and_mid_serve() {
 
         let sync_handle = handle.clone();
         let sync_replacement = Arc::clone(&replacement);
-        std::thread::spawn(move || {
-            sync_handle.install_kv_relay(sync_replacement);
-        })
-        .join()
-        .expect("mid-serve install from sync thread must not panic");
+        let replaced = std::thread::spawn(move || sync_handle.install_kv_relay(sync_replacement))
+            .join()
+            .expect("mid-serve install from sync thread must not panic")
+            .expect("mid-serve replacement install");
+        assert!(Arc::ptr_eq(
+            &replaced.expect("replaced pre-serve relay"),
+            &relay
+        ));
 
         assert!(Arc::ptr_eq(
             &handle.kv_relay().expect("replacement relay"),
@@ -1523,4 +1538,283 @@ async fn in_process_vllm_cancels_in_flight_media_task_on_shutdown_and_abort() {
     drop(client2);
     drop(incoming_tx2);
     drop(engine2);
+}
+
+#[tokio::test]
+async fn in_process_vllm_rejects_reusing_kv_relay_bound_to_previous_servicer() {
+    let dir_a = tempfile::tempdir().expect("tempdir a");
+    let kv_endpoint = format!("ipc://{}", dir_a.path().join("kv-reuse.ipc").display());
+    let mut cfg = RelayConfig::for_publisher(&kv_endpoint, None, "kv", 1);
+    cfg.history_batches = 64;
+    cfg.history_bytes = 1024 * 1024;
+    let relay = KvEventRelay::with_live_channel_capacity(cfg, 4);
+
+    let servicer_a =
+        VllmInProcessServicer::new(test_vllm_config(dir_a.path()), None).expect("servicer a");
+    let handle_a = servicer_a.handle();
+    assert!(handle_a
+        .install_kv_relay(Arc::clone(&relay))
+        .expect("bind relay to servicer a")
+        .is_none());
+    let (_tx_a, rx_a) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_tx_a, shutdown_rx_a) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server_a = tokio::spawn(
+        servicer_a.serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx_a), async move {
+            shutdown_rx_a.await.unwrap_or(Duration::ZERO)
+        }),
+    );
+    shutdown_tx_a.send(Duration::ZERO).expect("shutdown a");
+    timed("servicer a shutdown", server_a)
+        .await
+        .expect("server a join")
+        .expect("server a clean exit");
+
+    let post_stop_relay = KvEventRelay::with_live_channel_capacity(
+        RelayConfig::for_publisher(&kv_endpoint, None, "kv", 1),
+        4,
+    );
+    assert!(handle_a
+        .install_kv_relay(Arc::clone(&post_stop_relay))
+        .expect("stopped handle install is a no-op")
+        .is_none());
+
+    let dir_b = tempfile::tempdir().expect("tempdir b");
+    let cfg_b = test_vllm_config(dir_b.path());
+    let handshake_b = cfg_b.servicer.handshake_address.clone();
+    let servicer_b = VllmInProcessServicer::new(cfg_b, None).expect("servicer b");
+    let handle_b = servicer_b.handle();
+    assert!(matches!(
+        handle_b.install_kv_relay(Arc::clone(&relay)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(handle_b.kv_relay().is_none());
+
+    let (incoming_tx_b, incoming_rx_b) = mpsc::unbounded_channel();
+    let (shutdown_tx_b, shutdown_rx_b) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server_b =
+        tokio::spawn(servicer_b.serve_with_incoming_shutdown(
+            UnboundedReceiverStream::new(incoming_rx_b),
+            async move { shutdown_rx_b.await.unwrap_or(Duration::ZERO) },
+        ));
+    let engine_b = timed(
+        "servicer b handshake",
+        connect_to_frontend(&handshake_b, b"engine-0", default_ready_response()),
+    )
+    .await
+    .expect("handshake b");
+    timed("servicer b engine ready", async {
+        while !handle_b.engine_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let client_b = timed("connect servicer b", connect_vllm(incoming_tx_b.clone())).await;
+    let status = timed("subscribe unset relay", client_b.subscribe_kv_events(0))
+        .await
+        .expect_err("relay must remain unset after rejected reuse");
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+
+    assert!(handle_b
+        .install_kv_relay(Arc::clone(&post_stop_relay))
+        .expect("fresh relay unbound by stopped servicer a succeeds on b")
+        .is_none());
+    assert!(matches!(
+        handle_b.install_kv_relay(Arc::clone(&relay)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &handle_b.kv_relay().expect("existing relay preserved"),
+        &post_stop_relay
+    ));
+
+    drop(client_b);
+    drop(incoming_tx_b);
+    shutdown_tx_b.send(Duration::ZERO).expect("shutdown b");
+    timed("servicer b shutdown", server_b)
+        .await
+        .expect("server b join")
+        .expect("server b clean exit");
+    drop(engine_b);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_vllm_media_drain_timeout_returns_stop_timeout_and_releases_ipc() {
+    use std::sync::{mpsc as std_mpsc, PoisonError};
+
+    struct ReleaseOnDrop(Option<std_mpsc::SyncSender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct BlockingDropGuard {
+        release: Arc<Mutex<std_mpsc::Receiver<()>>>,
+        dropped: Arc<AtomicBool>,
+        done: Arc<Notify>,
+    }
+
+    impl Drop for BlockingDropGuard {
+        fn drop(&mut self) {
+            let _ = self
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv();
+            self.dropped.store(true, Ordering::Release);
+            self.done.notify_one();
+        }
+    }
+
+    struct StuckDropMediaProcessor {
+        started: Arc<Notify>,
+        release: Arc<Mutex<std_mpsc::Receiver<()>>>,
+        dropped: Arc<AtomicBool>,
+        done: Arc<Notify>,
+    }
+
+    impl MediaProcessor for StuckDropMediaProcessor {
+        fn name(&self) -> &str {
+            "stuck-drop"
+        }
+
+        fn schemes(&self) -> String {
+            "https".to_string()
+        }
+
+        fn source(&self) -> &str {
+            "test"
+        }
+
+        fn max_inflight(&self) -> usize {
+            1
+        }
+
+        fn modalities(&self) -> &'static [&'static str] {
+            PIXEL_MODALITIES
+        }
+
+        fn applies_item_hints(&self) -> bool {
+            false
+        }
+
+        fn probe(&self) -> BoxFuture<bool> {
+            Box::pin(async { true })
+        }
+
+        fn process(&self, _request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            let dropped = Arc::clone(&self.dropped);
+            let done = Arc::clone(&self.done);
+            Box::pin(async move {
+                let _guard = BlockingDropGuard {
+                    release,
+                    dropped,
+                    done,
+                };
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(Notify::new());
+    let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+    let release_guard = ReleaseOnDrop(Some(release_tx));
+
+    let mut cfg = test_vllm_config(dir.path());
+    cfg.media_processor = Some(Arc::new(StuckDropMediaProcessor {
+        started: Arc::clone(&started),
+        release: Arc::new(Mutex::new(release_rx)),
+        dropped: Arc::clone(&dropped),
+        done: Arc::clone(&done),
+    }));
+    let handshake = cfg.servicer.handshake_address.clone();
+    let handshake_path = handshake
+        .strip_prefix("ipc://")
+        .expect("ipc handshake")
+        .to_string();
+    let servicer = VllmInProcessServicer::new(cfg, None).expect("servicer");
+    let handle = servicer.handle();
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server = tokio::spawn(
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            }),
+    );
+
+    let engine = timed(
+        "stuck media handshake",
+        connect_to_frontend(&handshake, b"engine-0", default_ready_response()),
+    )
+    .await
+    .expect("handshake");
+    timed("stuck media engine ready", async {
+        while !handle.engine_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let input_path = engine.init.addresses.inputs[0]
+        .strip_prefix("ipc://")
+        .expect("ipc input");
+    let output_path = engine.init.addresses.outputs[0]
+        .strip_prefix("ipc://")
+        .expect("ipc output");
+    assert!(tokio::net::UnixStream::connect(input_path).await.is_ok());
+    assert!(tokio::net::UnixStream::connect(output_path).await.is_ok());
+
+    let client = timed("stuck media connect", connect_vllm(incoming_tx.clone())).await;
+    let gen_client = client.clone();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let rpc = tokio::spawn(async move {
+        gen_client
+            .generate(media_generate_request("m-stuck-drop"))
+            .await
+    });
+    timed("stuck media started", started.notified()).await;
+
+    shutdown_tx.send(Duration::ZERO).expect("shutdown");
+    let result = timed("stuck media shutdown returns StopTimeout", server)
+        .await
+        .expect("server join");
+    assert!(
+        matches!(result, Err(ServicerError::StopTimeout)),
+        "expected StopTimeout when media task outlives drain bound, got {result:?}"
+    );
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(!handle.engine_ready());
+    assert!(handle.kv_relay().is_none());
+    assert!(std::fs::metadata(&handshake_path).is_err());
+    assert!(
+        tokio::net::UnixStream::connect(input_path).await.is_err(),
+        "ZMQ input IPC socket must still be released on media StopTimeout"
+    );
+    assert!(
+        tokio::net::UnixStream::connect(output_path).await.is_err(),
+        "ZMQ output IPC socket must still be released on media StopTimeout"
+    );
+
+    drop(release_guard);
+    timed("stuck media drop released", done.notified()).await;
+    assert!(dropped.load(Ordering::Acquire));
+    assert!(timed("stuck media rpc ended", rpc)
+        .await
+        .expect("rpc join")
+        .is_err());
+    drop(client);
+    drop(incoming_tx);
+    drop(engine);
 }
