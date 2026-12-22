@@ -205,7 +205,14 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
     }
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
-        let id = metadata.model_id.to_ascii_lowercase();
+        // A local parent directory such as "vllm" does not identify a vision model.
+        let id = metadata
+            .model_id
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let model_type = metadata.config_model_type();
         let is_qwen3_vl = id.contains("qwen3") && id.contains("vl")
             || model_type.is_some_and(|mt| mt == "qwen3_vl");
