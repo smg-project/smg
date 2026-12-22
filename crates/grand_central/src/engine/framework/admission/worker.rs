@@ -759,7 +759,7 @@ impl Since {
             return false;
         };
         let mut deferred = DeferredPanics::default();
-        let _guard = lock.lock();
+        let guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
             let turn = self.load.restating.load(SeqCst);
@@ -771,8 +771,10 @@ impl Since {
                 }
                 continue;
             }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
             let over = self.load.over.load(SeqCst);
             let mut rooms = [[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut reads_full = false;
             for (at, ((rule, stated), row)) in
                 limits.readings(&self.load).zip(&mut rooms).enumerate()
             {
@@ -795,15 +797,26 @@ impl Since {
                 } else {
                     (held, 0.0)
                 };
+                if live.1 == f64::INFINITY {
+                    reads_full = true;
+                }
                 for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
                 }
             }
-            if self.load.restating.load(SeqCst) == turn {
-                let raised = self.store_rooms(&rooms);
-                self.mark_sizing_dirty();
-                return raised && over & (NOT_READY | RETIRED) == 0 && limits.resized(self.pool);
+            if self.load.restating.load(SeqCst) != turn {
+                continue;
             }
+            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                drop(guard);
+                return self.stabilize(false);
+            }
+            let raised = self.store_rooms(&rooms);
+            self.mark_sizing_dirty();
+            return raised
+                && !reads_full
+                && over & (NOT_READY | RETIRED) == 0
+                && limits.resized(self.pool);
         }
     }
 
@@ -904,7 +917,7 @@ impl Since {
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
@@ -966,9 +979,11 @@ impl Since {
                 drop(room_guard);
                 continue;
             }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
             let mut next = was;
             let mut rooms = [[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut reads_full = false;
             let rules = load_limits.readings(&self.load);
             for (at, ((rule, stated), row)) in rules.zip(&mut rooms).enumerate() {
                 if rule.pool != self.pool {
@@ -997,6 +1012,9 @@ impl Since {
                 } else {
                     (held, 0.0)
                 };
+                if cap.is_finite() && added == f64::INFINITY {
+                    reads_full = true;
+                }
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
                     if track {
@@ -1018,15 +1036,19 @@ impl Since {
                     }
                 }
             }
-            if self.load.restating.load(SeqCst) != turn {
-                // A restate began inside the reads: judge again.
+            if self.load.restating.load(SeqCst) != turn
+                || (!panicked_before && self.load.load_panicked.load(SeqCst))
+            {
+                // A restate began or load_panicked latched inside the reads: judge again.
                 drop(room_guard);
                 continue;
             }
             if let Some(_guard) = room_guard {
                 if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
                     self.mark_sizing_dirty();
-                    let _ = load_limits.resized(self.pool);
+                    if !reads_full {
+                        let _ = load_limits.resized(self.pool);
+                    }
                 }
             }
             if next == was {
@@ -1038,7 +1060,7 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized {
+                if notify_resized && !reads_full {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {

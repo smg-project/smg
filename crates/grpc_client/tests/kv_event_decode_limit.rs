@@ -233,17 +233,66 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
                 start_sequence_number: 3,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
             },
             common::SubscribeKvEventsRequest {
                 start_sequence_number: 5,
                 load_records_before_first_batch: true,
                 loads_only: false,
+                content_hashes_only: false,
             },
             common::SubscribeKvEventsRequest {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: true,
+                content_hashes_only: false,
             },
         ]
+    );
+}
+
+#[test]
+fn flat_store_fields_and_content_hashes_only_wire_round_trip() {
+    let opt_in = common::SubscribeKvEventsRequest {
+        start_sequence_number: 9,
+        load_records_before_first_batch: true,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let decoded_opt_in =
+        common::SubscribeKvEventsRequest::decode(opt_in.encode_to_vec().as_slice())
+            .expect("SubscribeKvEventsRequest decodes");
+    assert_eq!(decoded_opt_in, opt_in);
+    assert!(
+        !common::SubscribeKvEventsRequest::decode(&[][..])
+            .expect("empty request decodes")
+            .content_hashes_only
+    );
+
+    let hashes_only = common::KvBlocksStored {
+        block_hashes: vec![-1, i64::MIN],
+        ..Default::default()
+    };
+    let hashes_wire = hashes_only.encode_to_vec();
+    // Packed field 14: tag ((14 << 3) | 2 = 0x72) and 16-byte length.
+    assert_eq!(hashes_wire.len(), 1 + 1 + 16);
+    assert_eq!(&hashes_wire[..2], &[0x72, 0x10]);
+    assert_eq!(
+        common::KvBlocksStored::decode(hashes_wire.as_slice()).expect("group store decodes"),
+        hashes_only
+    );
+
+    let flat = common::KvBlocksStored {
+        block_hashes: vec![-1, i64::MIN, 42],
+        content_hashes: vec![0x0123_4567_89ab_cdef, u64::MAX, 0],
+        block_size: 16,
+        ..Default::default()
+    };
+    let flat_wire = flat.encode_to_vec();
+    // Tag, length, and 8 bytes per hash for packed fields 14 and 15; field 16 tag is 2 bytes.
+    assert_eq!(flat_wire.len(), (1 + 1 + 24) + (1 + 1 + 24) + (2 + 1));
+    assert_eq!(
+        common::KvBlocksStored::decode(flat_wire.as_slice()).expect("flat store decodes"),
+        flat
     );
 }
