@@ -4367,8 +4367,9 @@ mod tests {
                 .unwrap()
                 .encoder_input
                 .write_as(EncoderDtype::Float32);
-            let (before_kept, before_res, before_bf) = (
+            let (before_kept, before_fused, before_res, before_bf) = (
                 kept_f32_entries(),
+                kept_f32_fused_avx2_calls(),
                 resized_f32_entries(),
                 resized_bf16_entries(),
             );
@@ -4388,6 +4389,16 @@ mod tests {
                 assert_same_bytes(&got, &want, &format!("kept f32 {w}x{h}"));
             });
             assert_eq!(kept_f32_entries() - before_kept, 1, "kept road {w}x{h}");
+            let expected_strips = if kept_f32_avx2_runs() {
+                h as usize / PATCH_SIZE
+            } else {
+                0
+            };
+            assert_eq!(
+                kept_f32_fused_avx2_calls() - before_fused,
+                expected_strips,
+                "kept f32 avx2 strip calls {w}x{h}"
+            );
             assert_eq!(resized_f32_entries() - before_res, 0, "no resize {w}x{h}");
             assert_eq!(resized_bf16_entries() - before_bf, 0, "no bf16 {w}x{h}");
         }
@@ -4571,7 +4582,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                matches!(err, TransformError::ShapeError(_)),
+                matches!(&err, TransformError::ShapeError(msg)
+                    if msg == &format!("kept Nemotron-H Omni grid {bad_w}x{bad_h} disagrees with {bad_cols} patch columns")),
                 "bad grid {bad_w}x{bad_h} cols={bad_cols}: {err:?}"
             );
             assert!(
@@ -4665,15 +4677,26 @@ mod tests {
             }
         }
 
-        // Rejected calls on both scalar and dispatched strip writers must leave the output untouched.
+        // Failures detected before patch 0 starts leave output untouched; a later missing run
+        // may leave earlier patches written (the sole caller drops `wire` on error).
         let one_patch_bytes = PATCH_SIZE * PATCH_SIZE * 3;
         let wrap_cols = (1usize << (usize::BITS - 8)) / 3 + 1;
+        let wrapped_strip_len = wrap_cols.wrapping_mul(one_patch_bytes);
+        assert!(
+            kept_f32_strip_stride(&strip[..wrapped_strip_len], wrap_cols).is_none(),
+            "wrapping strip product must be rejected even when input matches wrapped length"
+        );
         type StripFn =
             fn(&[u8], usize, [f32; 3], [f32; 3], &mut std::slice::ChunksExactMut<'_, u8>) -> bool;
         let writers: [(&str, StripFn); 2] = [
             ("scalar", write_kept_f32_strip_scalar),
             ("dispatched", write_kept_f32_strip),
         ];
+        let mut two_col_strip = vec![0_u8; 2 * one_patch_bytes];
+        for dy in 0..PATCH_SIZE {
+            let src_row = &strip[dy * width * 3..][..2 * PATCH_SIZE * 3];
+            two_col_strip[dy * 2 * PATCH_SIZE * 3..][..2 * PATCH_SIZE * 3].copy_from_slice(src_row);
+        }
         for (name, writer) in writers {
             for (case, input, bad_cols, out_len, chunk_sz) in [
                 (
@@ -4693,13 +4716,20 @@ mod tests {
                 ("zero_cols", &strip[..0], 0, run_bytes, run_bytes),
                 (
                     "wrap_cols",
-                    &strip[..one_patch_bytes],
+                    &strip[..wrapped_strip_len],
                     wrap_cols,
                     run_bytes,
                     run_bytes,
                 ),
                 ("exhausted_runs", &strip[..one_patch_bytes], 1, 0, run_bytes),
                 ("sub_patch_chunk", &strip[..one_patch_bytes], 1, 1024, 1024),
+                (
+                    "overlong_patch_chunk",
+                    &strip[..one_patch_bytes],
+                    1,
+                    4096,
+                    4096,
+                ),
             ] {
                 let mut out = vec![0xA5_u8; out_len];
                 assert!(
@@ -4717,42 +4747,33 @@ mod tests {
                     "{name} {case} must leave output untouched"
                 );
             }
-            let mut one_run = vec![0xA5_u8; run_bytes];
+            let mut one_run_and_guard = vec![0xA5_u8; run_bytes + 64];
             assert!(
                 !writer(
-                    &strip[..2 * one_patch_bytes],
+                    &two_col_strip,
                     2,
                     mean,
                     std,
-                    &mut one_run.chunks_exact_mut(run_bytes),
+                    &mut one_run_and_guard[..run_bytes].chunks_exact_mut(run_bytes),
                 ),
                 "{name} exhausted second patch must refuse"
+            );
+            assert_same_bytes(
+                &one_run_and_guard[..run_bytes],
+                &want[..run_bytes],
+                &format!("{name} exhausted second patch wrote patch 0"),
+            );
+            assert!(
+                one_run_and_guard[run_bytes..].iter().all(|&b| b == 0xA5),
+                "{name} exhausted second patch must not write past run 0"
             );
         }
     }
 
     #[test]
-    fn kept_f32_fused_road_skips_non_kept_and_other_dtypes_and_overwrites_dirty_pool() {
-        use crate::test_support::{assert_same_bytes, lcg_rgb_image};
-        static FUSED_DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+    fn kept_f32_fused_road_skips_other_dtypes_and_reference_layout() {
+        use crate::test_support::lcg_rgb_image;
         let proc = NemotronOmniProcessor::new();
-        let expect_avx2 = kept_f32_avx2_runs();
-
-        for (w, h) in [(513_u32, 511_u32), (256, 256), (512, 500), (1, 320)] {
-            let img = lcg_rgb_image(w, h, w * 7 + h);
-            let (be, ba) = (kept_f32_entries(), kept_f32_fused_avx2_calls());
-            let _ = proc
-                .preprocess_wire(&[&img], EncoderDtype::Float32)
-                .unwrap()
-                .unwrap();
-            assert_eq!(kept_f32_entries() - be, 0, "resized {w}x{h} entries");
-            assert_eq!(
-                kept_f32_fused_avx2_calls() - ba,
-                0,
-                "resized {w}x{h} avx2 calls"
-            );
-        }
-
         let kept_img = lcg_rgb_image(512, 512, 991);
         for dtype in [
             EncoderDtype::BFloat16,
@@ -4792,42 +4813,6 @@ mod tests {
             .is_none());
         assert_eq!(kept_f32_entries() - be, 0);
         assert_eq!(kept_f32_fused_avx2_calls() - ba, 0);
-
-        for (w, h) in [(512_u32, 512_u32), (640, 480)] {
-            let img = lcg_rgb_image(w, h, w * 19 + h);
-            let want = proc
-                .preprocess(&[&img])
-                .unwrap()
-                .encoder_input
-                .write_as(EncoderDtype::Float32);
-            let (be, ba) = (kept_f32_entries(), kept_f32_fused_avx2_calls());
-            buffer_pool::with_pool(&FUSED_DIRTY_POOL, || {
-                let mut dirty = buffer_pool::take(want.len());
-                dirty.fill(0xA5);
-                let dirty_ptr = dirty.as_ptr();
-                buffer_pool::recycle(dirty);
-                let got = proc
-                    .preprocess_wire(&[&img], EncoderDtype::Float32)
-                    .unwrap()
-                    .unwrap()
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::Float32)
-                    .unwrap();
-                assert_eq!(got.as_ptr(), dirty_ptr, "{w}x{h}: reused dirty pointer");
-                assert_same_bytes(&got, &want, &format!("dirty kept f32 {w}x{h}"));
-            });
-            assert_eq!(kept_f32_entries() - be, 1, "{w}x{h}: kept f32 entries");
-            let strips = if expect_avx2 {
-                h as usize / PATCH_SIZE
-            } else {
-                0
-            };
-            assert_eq!(
-                kept_f32_fused_avx2_calls() - ba,
-                strips,
-                "{w}x{h}: avx2 strip calls"
-            );
-        }
     }
 
     #[cfg(all(
