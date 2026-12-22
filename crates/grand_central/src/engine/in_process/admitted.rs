@@ -1058,7 +1058,7 @@ impl InProcess {
                 sends.admitted().is_some_and(|admitted| admitted.holds())
             }
         };
-        if frees {
+        if self.rejudge_released_in_flight(document, held, said) || frees {
             self.wake_owed_on(document, Self::releasing_key(held));
         }
     }

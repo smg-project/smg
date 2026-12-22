@@ -12,6 +12,7 @@ use super::{Admitted, Bookings, Part, Reopened, Standing, WorkerId, SHARDS};
 thread_local! {
     static LOOKUPS: Cell<u32> = const { Cell::new(0) };
     static PARTIAL_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static VERIFIED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(crate) use super::super::tests::at_the_set_step_once;
@@ -22,6 +23,16 @@ pub(crate) fn at_the_partial_read(step: impl FnOnce() + 'static) {
 
 pub(super) fn run_the_partial_read_step() {
     if let Some(step) = PARTIAL_READ.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_verified_read(step: impl FnOnce() + 'static) {
+    VERIFIED_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_verified_read_step() {
+    if let Some(step) = VERIFIED_READ.with(|slot| slot.borrow_mut().take()) {
         step();
     }
 }

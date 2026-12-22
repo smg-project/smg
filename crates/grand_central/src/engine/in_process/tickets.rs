@@ -2060,6 +2060,7 @@ impl File {
         verified: &Verified,
         under: u64,
         at: Instant,
+        retry_raw: bool,
     ) -> Option<u64> {
         let ages = room.entries().ages();
         let handed = Handed {
@@ -2075,7 +2076,7 @@ impl File {
                 .is_some();
         if (verified.withheld.get() || skipped) && self.order_has_waiting(admission, model) {
             let _ = room.set_unobservable_withheld(true);
-            if !room.unobservable_partial() && room.set_unobservable_withheld(false) {
+            if retry_raw && !room.unobservable_partial() && room.set_unobservable_withheld(false) {
                 self.wake(admission, model, room, ages, under, at);
                 deferred = self.deferred_for(admission, model, room, under, at);
             }
@@ -2169,7 +2170,11 @@ impl File {
                 Self::hand_owed_of(&room, owed);
                 let id = match room.load_limits() {
                     Some(limits) if limits.unobservable_partial() => {
-                        locked.wake_partial((&adm, &model), limits, &v, under, now)
+                        let retry_raw = !limits.sized_pool(0);
+                        locked.wake_partial((&adm, &model), limits, &v, under, now, retry_raw)
+                    }
+                    Some(limits) if limits.sized_pool(0) && v.has_member() => {
+                        locked.wake_partial((&adm, &model), limits, &v, under, now, false)
                     }
                     _ => {
                         locked.wake(&adm, &model, &room, room.entries().ages(), under, now);
@@ -3545,9 +3550,11 @@ impl Tickets {
                 room.waits(false);
                 return;
             }
-            let was_partial = matches!(refresh, Wake::Keyed(_)) && room.unobservable_partial();
-            let id = if was_partial {
-                file.wake_partial((admission, model), room, &verified, under, at)
+            let keyed = matches!(refresh, Wake::Keyed(_));
+            let partial = keyed && room.unobservable_partial();
+            let id = if partial || (keyed && room.sized_pool(0) && verified.has_member()) {
+                let retry_raw = partial && !room.sized_pool(0);
+                file.wake_partial((admission, model), room, &verified, under, at, retry_raw)
             } else {
                 let ages = room.entries().ages();
                 file.wake(admission, model, &**room, ages, under, at);

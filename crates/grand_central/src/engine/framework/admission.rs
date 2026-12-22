@@ -1008,7 +1008,7 @@ impl LoadLimits {
         }
     }
 
-    fn sized_pool(&self, pool: usize) -> bool {
+    pub(crate) fn sized_pool(&self, pool: usize) -> bool {
         self.pools
             .get(pool)
             .is_some_and(|room| room.sizing.is_some())
@@ -1103,6 +1103,7 @@ struct WorkerLoad {
     tx_epoch: AtomicU64,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
+    keyed_rejudge: AtomicBool,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
@@ -1361,6 +1362,11 @@ impl WorkerLoad {
     /// before rereading `restating`, which the restate bumps before taking the ask.
     pub(super) fn leave_to_restate(&self, turn: u32) -> bool {
         self.rejudge.store(true, SeqCst);
+        self.restating.load(SeqCst) == turn
+    }
+
+    pub(super) fn leave_verified_to_restate(&self, turn: u32) -> bool {
+        self.keyed_rejudge.store(true, SeqCst);
         self.restating.load(SeqCst) == turn
     }
 }
@@ -1702,7 +1708,13 @@ impl Held {
     /// and the part read can count twice until the next restate, but cannot slip between them.
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
-    fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
+    fn restate(
+        &mut self,
+        (id, first): Key,
+        now_micros: u64,
+        wake_sized: bool,
+        mut keyed: Option<&mut Vec<(Arc<LoadLimits>, Key)>>,
+    ) -> bool {
         let worker = &self.worker;
         let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
@@ -1871,6 +1883,7 @@ impl Held {
             let mut cleared = since.restated(was, is);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
+            let retry_keyed = load.keyed_rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
@@ -1881,6 +1894,12 @@ impl Held {
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
+            } else if retry_keyed && load_limits.latch.load(SeqCst) & WAITS != 0 {
+                if let Some(retries) = keyed.as_deref_mut() {
+                    retries.push((Arc::clone(&member.load_limits), (id, first)));
+                } else {
+                    reopened_for_waiters = true;
+                }
             }
             if to_warn != 0 {
                 for (at, (rule, _)) in load_limits.limits().enumerate() {
@@ -1942,6 +1961,7 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
+                keyed_rejudge: AtomicBool::new(false),
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
@@ -2949,9 +2969,8 @@ impl Admitted {
             load_limits.set_unobservable_partial(false);
         }
         let checked = since.load.over.load(SeqCst);
-        let in_flight = since.last_unobservable_in_flight.load(SeqCst);
         booked::Verified {
-            member: Some((Arc::clone(since), checked, in_flight)),
+            member: Some((Arc::clone(since), checked)),
             withheld: Cell::new(false),
         }
     }
@@ -3340,9 +3359,10 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
-        self.restated_of_with(went, clock, now, true)
+        self.restated_of_with(went, clock, now, true, None)
     }
 
+    #[cfg(test)]
     #[inline(never)]
     #[must_use]
     pub(crate) fn restated_of_added(
@@ -3351,7 +3371,23 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
-        self.restated_of_with(went, clock, now, false)
+        self.restated_of_added_keyed(went, clock, now).0
+    }
+
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn restated_of_added_keyed(
+        &self,
+        went: &crate::engine::Target,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> (bool, Vec<(Arc<LoadLimits>, Key)>) {
+        let mut keyed = Vec::new();
+        let wake_all = self.restated_of_with(went, clock, now, false, Some(&mut keyed));
+        if wake_all {
+            keyed.clear();
+        }
+        (wake_all, keyed)
     }
 
     fn restated_of_with(
@@ -3360,6 +3396,7 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
         wake_sized: bool,
+        mut keyed: Option<&mut Vec<(Arc<LoadLimits>, Key)>>,
     ) -> bool {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
@@ -3375,7 +3412,8 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    reopened_for_waiters |= held.restate(key, now_micros, wake_sized);
+                    reopened_for_waiters |=
+                        held.restate(key, now_micros, wake_sized, keyed.as_deref_mut());
                 }
             }
         }

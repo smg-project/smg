@@ -3959,7 +3959,6 @@ async fn keyed_partial_wake_first_fit_rejects_verified_member_mid_restate() {
     }) else {
         panic!("expected gate ticket to queue");
     };
-    let tokens100: Vec<u32> = (0..100).collect();
     let tokens500: Vec<u32> = (0..500).collect();
     let tokens900: Vec<u32> = (0..900).collect();
     let place_on = |worker: &Arc<dyn Worker>, toks: Option<&[u32]>| {
@@ -4086,7 +4085,8 @@ async fn keyed_partial_wake_first_fit_rejects_verified_member_mid_restate() {
         id: u0_id,
         ..Target::default()
     };
-    let woke = admitted.restated_of_added(&target, &engine.clock, Instant::now());
+    let (wake_all, keyed) =
+        admitted.restated_of_added_keyed(&target, &engine.clock, Instant::now());
     t2.join().expect("woken thread finished");
 
     assert!(
@@ -4094,22 +4094,50 @@ async fn keyed_partial_wake_first_fit_rejects_verified_member_mid_restate() {
         "keyed partial wake must not grant 500-token first-fit ticket over 1000-token limit mid-restate"
     );
     assert!(
-        woke,
-        "mid-restate rejection in takes_verified must arm leave_to_restate so restate requests a recheck"
+        !wake_all,
+        "mid-restate verified-fit deferral must not trigger a global wake obligation"
     );
+    assert_eq!(
+        keyed.len(),
+        1,
+        "mid-restate rejection in takes_verified must propagate a keyed retry"
+    );
+    assert_eq!(keyed[0].1, (u0_id, 0));
 
-    // Once restate has settled on an even turn, a 100-token ticket fits behind the 900 tokens.
-    let Err(Unplaced::Held(t_100)) = engine.place(&PlaceRequest {
+    // Once restate has settled on an even turn, file a 100-token ticket while bookings are
+    // blocked so it cannot turn during filing, release the hold quietly, and verify it is
+    // Pending before the keyed partial wake and Ready afterward.
+    assert!(room.unobservable_partial());
+    assert!(room.begin_unbook_hold());
+    let facts_100 = RequestFacts {
+        model: MODEL,
         priority: -100,
-        prompt: Prompt {
-            tokens: Some(&tokens100),
-            ..Prompt::NONE
-        },
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
-    }) else {
-        panic!("expected 100-token ticket to queue behind t_500");
+        prompt_tokens: 100,
+        ..RequestFacts::default()
     };
+    let Step::Answer(Decision::Queue(queued_100)) = step(
+        engine.under(&doc),
+        &room,
+        &facts_100,
+        FIRST,
+        None,
+        None,
+        Instant::now(),
+        true,
+    ) else {
+        panic!("expected 100-token ticket to queue behind t_500 while bookings are blocked");
+    };
+    let t_100 = Ticket {
+        id: queued_100.ticket,
+        max_wait_micros: queued_100.max_wait_micros,
+    };
+    assert!(room.end_unbook_hold_quiet());
+    assert!(room.unobservable_partial());
     let mut turn_100 = pin!(engine.turn(t_100));
+    assert!(
+        turn_100.as_mut().poll(&mut noop_cx).is_pending(),
+        "100-token ticket must remain Pending before the post-restate keyed wake"
+    );
     engine.tickets.wake_one(
         (&room, MODEL),
         Wake::Keyed(reopened_for_test(u0_id, 0)),
@@ -4422,4 +4450,867 @@ async fn steadily_panicking_unobservable_member_does_not_pin_partial_room() {
         .kept();
     assert_ne!(after_sweep.worker.url(), w2_url);
     drop(after_sweep);
+}
+
+#[tokio::test]
+async fn takes_verified_retry_rereads_published_in_flight_across_restate() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    use crate::engine::{
+        framework::admission::booked::tests::{at_the_verified_read, reopened_for_test},
+        in_process::tickets::Wake,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 10,
+                        "metrics": [
+                            { "name": "load.queued" },
+                            { "name": "sent.tokens" },
+                            { "name": "sent.in_flight" }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 1000,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" }
+        ]
+    }))
+    .expect("first-fit combined queued+tokens+in_flight spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(2);
+    let u0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let u1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let u0_url = u0.url().to_owned();
+    let u1_url = u1.url().to_owned();
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&u0),
+        Arc::clone(&u1),
+    ]))));
+
+    let snapshot = |q0: i32, q1: i32| {
+        LoadSnapshot::from_loads_for_test(vec![
+            (u0_url.clone(), one_rank_load_reqs_only(q0, 0.0, 0.0)),
+            (u1_url.clone(), one_rank_load_reqs_only(q1, 0.0, 0.0)),
+        ])
+    };
+
+    // Join both unobservable workers; workers are uncounted before the first load report.
+    let Err(Unplaced::Held(init_t)) = engine.place(&PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+    }) else {
+        panic!("expected initial request to queue before first report");
+    };
+    engine.give_up(init_t, ReleaseReason::ClientGone);
+
+    // Generation 1: u0 has (queued = 8, in_flight = 0) and u1 is full (queued = 10).
+    // A 2-token ticket costs 3 (sent.tokens = 2 + sent.in_flight = 1): 8 + 0 + 3 = 11 > 10.
+    engine.reported(&snapshot(8, 10), Instant::now());
+
+    let doc = engine.in_force();
+    let admitted = Arc::clone(doc.spec.engine().admitted().expect("admitted"));
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let u0_id = worker_id(u0.as_ref());
+    let _ = admitted.recheck_unobservable_member(&room, reopened_for_test(u0_id, 0));
+    assert!(room.unobservable_partial());
+
+    let file_tokens = |tokens: u32| -> Ticket {
+        assert!(room.begin_unbook_hold());
+        let facts = RequestFacts {
+            model: MODEL,
+            priority: -100,
+            prompt_tokens: tokens,
+            ..RequestFacts::default()
+        };
+        let Step::Answer(Decision::Queue(q)) = step(
+            engine.under(&doc),
+            &room,
+            &facts,
+            FIRST,
+            None,
+            None,
+            Instant::now(),
+            true,
+        ) else {
+            panic!("expected {tokens}-token ticket to queue while bookings are blocked");
+        };
+        assert!(room.end_unbook_hold_quiet());
+        Ticket {
+            id: q.ticket,
+            max_wait_micros: q.max_wait_micros,
+        }
+    };
+
+    let t_2 = file_tokens(2);
+    let mut turn_2 = pin!(engine.turn(t_2));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn_2.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Mid-check, transition u0 from (queued = 8, in_flight = 0) to (queued = 7, in_flight = 1):
+    // both consistent generations total 11 > 10, while mixing queued = 7 with stale in_flight = 0
+    // would wrongly accept 7 + 0 + 3 = 10.
+    let g_u0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let g_u0_hook = Arc::clone(&g_u0);
+    let u0_hook = Arc::clone(&u0);
+    let admitted_hook = Arc::clone(&admitted);
+    let loads_gen2 = snapshot(7, 10);
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_ran_flag = Arc::clone(&hook_ran);
+    at_the_verified_read(move || {
+        hook_ran_flag.store(true, Ordering::SeqCst);
+        *g_u0_hook.lock() = Some(Placed::from(u0_hook).guard(None));
+        admitted_hook.reported(&loads_gen2, &engine.clock, Instant::now());
+    });
+
+    engine.tickets.wake_one(
+        (&room, MODEL),
+        Wake::Keyed(reopened_for_test(u0_id, 0)),
+        &*doc,
+        Instant::now(),
+    );
+    assert!(
+        hook_ran.load(Ordering::SeqCst),
+        "verified-read hook must fire"
+    );
+    assert!(
+        turn_2.as_mut().poll(&mut noop_cx).is_pending(),
+        "takes_verified retry must reread published last_unobservable_in_flight instead of mixing queued=7 with stale in_flight=0"
+    );
+
+    // Positive control: a 1-token ticket costs 2 (7 + 1 + 2 = 10 <= 10) and must fit after restate.
+    let t_1 = file_tokens(1);
+    let mut turn_1 = pin!(engine.turn(t_1));
+    assert!(
+        turn_1.as_mut().poll(&mut noop_cx).is_pending(),
+        "1-token ticket must stay Pending before the keyed wake"
+    );
+    engine.tickets.wake_one(
+        (&room, MODEL),
+        Wake::Keyed(reopened_for_test(u0_id, 0)),
+        &*doc,
+        Instant::now(),
+    );
+    assert_eq!(
+        turn_1.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "1-token ticket (7 + 1 + 2 = 10) must fit on u0 after restate"
+    );
+    assert!(
+        turn_2.as_mut().poll(&mut noop_cx).is_pending(),
+        "2-token ticket (7 + 1 + 3 = 11) must still stay Pending"
+    );
+
+    drop(g_u0.lock().take());
+    engine.give_up(t_2, ReleaseReason::ClientGone);
+    engine.give_up(t_1, ReleaseReason::ClientGone);
+}
+
+#[tokio::test]
+async fn verified_fit_mid_restate_deferral_retries_keyed_without_global_scan() {
+    use std::{sync::mpsc, time::Duration};
+
+    use crate::engine::{
+        framework::admission::{
+            at_the_put_out_look,
+            booked::tests::{at_the_partial_read, reopened_for_test},
+        },
+        in_process::tickets::Wake,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 1000,
+                        "order": "first-fit"
+                    }]
+                }
+            },
+            "other": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 5000 }]
+                }
+            },
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" },
+            { "match": { "model": "other-model" }, "profile": "rr", "admission": "other" },
+            { "match": { "model": "gate-model" }, "profile": "rr", "admission": "gate" }
+        ]
+    }))
+    .expect("three-room spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(5);
+    let u0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let u1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let other_u0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[2]));
+    let other_u1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[3]));
+    let u1_url = u1.url().to_owned();
+    let other_u0_url = other_u0.url().to_owned();
+    let other_u1_url = other_u1.url().to_owned();
+
+    let batch_list: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&u0),
+        Arc::clone(&u1),
+    ]))));
+    let other_list: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&other_u0),
+        Arc::clone(&other_u1),
+    ]))));
+    let gate_list: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(
+            &raw[4],
+        )]))));
+
+    // Fill unrelated waiting room "other" (with unobservable workers) and "gate".
+    let gate_fill = engine
+        .place(&PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("gate-model", WorkerLists::Single(gate_list.lent()))
+        })
+        .expect("fill gate")
+        .kept();
+    let Err(Unplaced::Held(t_gate)) = engine.place(&PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("gate-model", WorkerLists::Single(gate_list.lent()))
+    }) else {
+        panic!("expected gate ticket to queue");
+    };
+    let mut other_kept = Vec::new();
+    for _ in 0..4 {
+        other_kept.push(
+            engine
+                .place(&PlaceRequest {
+                    priority: -100,
+                    ..PlaceRequest::of("other-model", WorkerLists::Single(other_list.lent()))
+                })
+                .expect("fill other room")
+                .kept(),
+        );
+    }
+    let Err(Unplaced::Held(t_other)) = engine.place(&PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("other-model", WorkerLists::Single(other_list.lent()))
+    }) else {
+        panic!("expected other-room ticket to queue");
+    };
+
+    let tokens500: Vec<u32> = (0..500).collect();
+    let tokens900: Vec<u32> = (0..900).collect();
+    let place_on = |worker: &Arc<dyn Worker>, toks: Option<&[u32]>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                admits: Some(&admits),
+                prompt: Prompt {
+                    tokens: toks,
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(batch_list.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let u1_a = place_on(&u1, None).expect("u1_a");
+    let u1_b = place_on(&u1, None).expect("u1_b");
+    let mut first = place_on(&u0, Some(&tokens900)).expect("900-token send on u0");
+    first.sent(Side::Single);
+    let fill_u0 = place_on(&u0, None).expect("fill u0 second slot");
+
+    let Err(Unplaced::Held(t_500)) = engine.place(&PlaceRequest {
+        priority: -100,
+        prompt: Prompt {
+            tokens: Some(&tokens500),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(batch_list.lent()))
+    }) else {
+        panic!("expected 500-token ticket to queue");
+    };
+    drop(fill_u0);
+
+    let doc = engine.in_force();
+    let admitted = Arc::clone(doc.spec.engine().admitted().expect("admitted"));
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let gate_room = Rooms::room(&*doc, "gate", "gate-model", FIRST).expect("gate room");
+    let u0_id = worker_id(u0.as_ref());
+    let _ = admitted.recheck_unobservable_member(&room, reopened_for_test(u0_id, 0));
+    assert!(room.unobservable_partial());
+
+    // Queue a fitting 100-token ticket while bookings are blocked so only the post-restate
+    // keyed retry can grant it after the mid-restate deferral.
+    assert!(room.begin_unbook_hold());
+    let facts_100 = RequestFacts {
+        model: MODEL,
+        priority: -100,
+        prompt_tokens: 100,
+        ..RequestFacts::default()
+    };
+    let Step::Answer(Decision::Queue(q_100)) = step(
+        engine.under(&doc),
+        &room,
+        &facts_100,
+        FIRST,
+        None,
+        None,
+        Instant::now(),
+        true,
+    ) else {
+        panic!("expected 100-token ticket to queue while bookings are blocked");
+    };
+    let t_100 = Ticket {
+        id: q_100.ticket,
+        max_wait_micros: q_100.max_wait_micros,
+    };
+    assert!(room.end_unbook_hold_quiet());
+    assert!(room.unobservable_partial());
+
+    let mut turn_500 = pin!(engine.turn(t_500));
+    let mut turn_100 = pin!(engine.turn(t_100));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn_500.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(turn_100.as_mut().poll(&mut noop_cx).is_pending());
+
+    let wait = Duration::from_secs(5);
+    let (in_recheck_tx, in_recheck_rx) = mpsc::channel();
+    let (proceed_recheck_tx, proceed_recheck_rx) = mpsc::channel();
+    let (holding_file_tx, holding_file_rx) = mpsc::channel();
+    let (release_file_tx, release_file_rx) = mpsc::channel();
+
+    let room_t1 = Arc::clone(&room);
+    let t1 = std::thread::spawn(move || {
+        let doc_t1 = engine.in_force();
+        let paused = AtomicBool::new(false);
+        let _hook = on_worker_load(move |_| {
+            if !paused.swap(true, Ordering::SeqCst) {
+                in_recheck_tx.send(()).expect("signal recheck entered");
+                proceed_recheck_rx
+                    .recv_timeout(wait)
+                    .expect("proceed past recheck");
+            }
+        });
+        engine.tickets.wake_one(
+            (&room_t1, MODEL),
+            Wake::Keyed(reopened_for_test(u0_id, 0)),
+            &*doc_t1,
+            Instant::now(),
+        );
+    });
+
+    in_recheck_rx
+        .recv_timeout(wait)
+        .expect("t1 entered keyed recheck");
+
+    let t2 = std::thread::spawn(move || {
+        let doc_t2 = engine.in_force();
+        at_the_partial_read(move || {
+            holding_file_tx.send(()).expect("signal file locked");
+            release_file_rx
+                .recv_timeout(wait)
+                .expect("release file lock");
+        });
+        engine.tickets.wake_one(
+            (&gate_room, "gate-model"),
+            Wake::Full,
+            &*doc_t2,
+            Instant::now(),
+        );
+    });
+
+    holding_file_rx
+        .recv_timeout(wait)
+        .expect("t2 holds Tickets::file");
+    proceed_recheck_tx
+        .send(())
+        .expect("let t1 wait on Tickets::file");
+
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let u1_reads = Arc::new(AtomicUsize::new(0));
+    let other_u0_reads = Arc::new(AtomicUsize::new(0));
+    let other_u1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let scans_hook = Arc::clone(&full_scans);
+    at_the_unobservable_recheck(move |_| {
+        scans_hook.fetch_add(1, Ordering::SeqCst);
+    });
+    let u1_hook = Arc::clone(&u1_reads);
+    let o0_hook = Arc::clone(&other_u0_reads);
+    let o1_hook = Arc::clone(&other_u1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let _main_load_hook = on_worker_load(move |worker| {
+        if worker.url() == u1_url {
+            u1_hook.fetch_add(1, Ordering::SeqCst);
+        } else if worker.url() == other_u0_url {
+            o0_hook.fetch_add(1, Ordering::SeqCst);
+        } else if worker.url() == other_u1_url {
+            o1_hook.fetch_add(1, Ordering::SeqCst);
+        }
+        if engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let t1_cell = std::sync::Mutex::new(Some(t1));
+    let locked_reset = Arc::clone(&saw_file_locked);
+    let wake_one_entered = Arc::new(AtomicUsize::new(0));
+    let wake_one_hook = Arc::clone(&wake_one_entered);
+    at_the_put_out_look(move || {
+        release_file_tx
+            .send(())
+            .expect("release file lock while u0 is mid-restate");
+        t1_cell
+            .lock()
+            .expect("t1 slot")
+            .take()
+            .expect("t1 handle")
+            .join()
+            .expect("keyed wake_one finished mid-restate");
+        // Both t2 (gate) and t1 have released Tickets::file; track only post-restate retry reads.
+        locked_reset.store(false, Ordering::SeqCst);
+        let wake_one_inner = Arc::clone(&wake_one_hook);
+        at_the_wake_one(move || {
+            wake_one_inner.fetch_add(1, Ordering::SeqCst);
+        });
+    });
+
+    // Production guard-addition path: must service the deferred verified fit via a keyed retry
+    // after releasing `kept`, without calling `tickets.reported` or scanning unrelated rooms.
+    let _ = InProcess::in_flight_guard_added(engine, u0_id, 0, None);
+    t2.join().expect("gate thread finished");
+
+    assert_eq!(
+        wake_one_entered.load(Ordering::SeqCst),
+        1,
+        "in_flight_guard_added must service the deferred verified fit via a single keyed wake_one"
+    );
+
+    assert_eq!(
+        full_scans.load(Ordering::SeqCst),
+        0,
+        "mid-restate verified-fit deferral must not turn in_flight_guard_added into a global scan"
+    );
+    assert_eq!(
+        other_u0_reads.load(Ordering::SeqCst),
+        0,
+        "unrelated waiting room other_u0 must not be read"
+    );
+    assert_eq!(
+        other_u1_reads.load(Ordering::SeqCst),
+        0,
+        "unrelated waiting room other_u1 must not be read"
+    );
+    assert_eq!(
+        u1_reads.load(Ordering::SeqCst),
+        0,
+        "unverified sibling u1 must not be read during keyed retry"
+    );
+    assert!(
+        !saw_file_locked.load(Ordering::SeqCst),
+        "keyed retry must read u0 load with Tickets::file unlocked"
+    );
+    assert!(
+        turn_500.as_mut().poll(&mut noop_cx).is_pending(),
+        "500-token ticket must not fit behind 900 tokens on u0"
+    );
+    assert_eq!(
+        turn_100.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "keyed retry after releasing kept must admit the fitting 100-token ticket"
+    );
+
+    drop((first, u1_a, u1_b, gate_fill, other_kept));
+    engine.give_up(t_500, ReleaseReason::ClientGone);
+    engine.give_up(t_100, ReleaseReason::ClientGone);
+    engine.give_up(t_other, ReleaseReason::ClientGone);
+    engine.give_up(t_gate, ReleaseReason::ClientGone);
+}
+
+#[tokio::test]
+async fn pinned_rank_release_on_sole_wide_unobservable_member_preserves_keyed_first_fit_sizing() {
+    use crate::engine::framework::admission::booked::tests::reopened_for_test;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "wide_room": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 1000,
+                        "order": "first-fit"
+                    }]
+                }
+            },
+            "pinned_room": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "wide-model" }, "profile": "rr", "admission": "wide_room" },
+            { "match": { "model": "pinned-model" }, "profile": "rr", "admission": "pinned_room" }
+        ]
+    }))
+    .expect("wide first-fit and pinned spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let make_worker = |addr: &str,
+                       rank: Option<usize>,
+                       ranks: Option<usize>,
+                       unobservable: bool|
+     -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(addr.to_owned());
+        (spec.dp_rank, spec.dp_size) = (rank, ranks);
+        let worker = <BasicWorkerBuilder>::from_spec(spec)
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        let arc: Arc<dyn Worker> = Arc::new(worker);
+        if unobservable {
+            smg_worker::test_support::without_runtime_state(arc)
+        } else {
+            arc
+        }
+    };
+
+    // Sole unobservable wide member plus two observable siblings.
+    let wide_u0 = make_worker("http://wide-dp-sized:8000", None, Some(4), true);
+    let obs_0 = make_worker("http://obs-sized-0:8000", None, None, false);
+    let obs_1 = make_worker("http://obs-sized-1:8000", None, None, false);
+    let pinned_r2 = make_worker("http://wide-dp-sized:8000", Some(2), None, true);
+    let wide_id = worker_id(wide_u0.as_ref());
+    let obs0_id = worker_id(obs_0.as_ref());
+    assert_eq!(worker_id(pinned_r2.as_ref()), wide_id);
+
+    let wide_url = wide_u0.url().to_owned();
+    let obs0_url = obs_0.url().to_owned();
+    let obs1_url = obs_1.url().to_owned();
+    let wide_list: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&wide_u0),
+        Arc::clone(&obs_0),
+        Arc::clone(&obs_1),
+    ]))));
+    let pinned_list: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(
+            &pinned_r2,
+        )]))));
+
+    let place_on = |model: &'static str,
+                    list: &'static PublishedList,
+                    worker: &Arc<dyn Worker>,
+                    toks: Option<&[u32]>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                admits: Some(&admits),
+                prompt: Prompt {
+                    tokens: toks,
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(model, WorkerLists::Single(list.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let tokens950: Vec<u32> = (0..950).collect();
+    let tokens900: Vec<u32> = (0..900).collect();
+    let tokens800: Vec<u32> = (0..800).collect();
+    let tokens500: Vec<u32> = (0..500).collect();
+
+    // obs_0 has 200 tokens left (fits 150, not 500); obs_1 has 50 tokens left; wide_u0 holds
+    // 900 tokens plus pinned_r2 (2/2 full; after pinned_r2 ends, wide_u0 has 100 tokens left).
+    let mut obs0_800 = place_on("wide-model", wide_list, &obs_0, Some(&tokens800)).expect("obs0");
+    obs0_800.sent(Side::Single);
+    let mut obs1_950 = place_on("wide-model", wide_list, &obs_1, Some(&tokens950)).expect("obs1");
+    obs1_950.sent(Side::Single);
+    let mut wide_900 = place_on("wide-model", wide_list, &wide_u0, Some(&tokens900)).expect("u0");
+    wide_900.sent(Side::Single);
+    let mut pinned_req =
+        place_on("pinned-model", pinned_list, &pinned_r2, None).expect("pinned_req");
+    pinned_req.sent(Side::Single);
+
+    let doc = engine.in_force();
+    let admitted = Arc::clone(doc.spec.engine().admitted().expect("admitted"));
+    let wide_room = Rooms::room(&*doc, "wide_room", "wide-model", FIRST).expect("wide_room");
+
+    let file_wide = |tokens: u32| -> Ticket {
+        assert!(wide_room.begin_unbook_hold());
+        let facts = RequestFacts {
+            model: "wide-model",
+            priority: -100,
+            prompt_tokens: tokens,
+            ..RequestFacts::default()
+        };
+        let Step::Answer(Decision::Queue(q)) = step(
+            engine.under(&doc),
+            &wide_room,
+            &facts,
+            FIRST,
+            None,
+            None,
+            Instant::now(),
+            true,
+        ) else {
+            panic!("expected {tokens}-token ticket to queue");
+        };
+        assert!(wide_room.end_unbook_hold_quiet());
+        Ticket {
+            id: q.ticket,
+            max_wait_micros: q.max_wait_micros,
+        }
+    };
+
+    let t_500 = file_wide(500);
+    let t_150 = file_wide(150);
+    let mut turn_500 = pin!(engine.turn(t_500));
+    let mut turn_150 = pin!(engine.turn(t_150));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn_500.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(turn_150.as_mut().poll(&mut noop_cx).is_pending());
+
+    // An observable-key miss leaves the room partial.
+    let _ = admitted.recheck_unobservable_member(&wide_room, reopened_for_test(obs0_id, 0));
+    assert!(wide_room.unobservable_partial());
+
+    let wide_u0_reads = Arc::new(AtomicUsize::new(0));
+    let obs0_reads = Arc::new(AtomicUsize::new(0));
+    let obs1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let u0_hook = Arc::clone(&wide_u0_reads);
+    let o0_hook = Arc::clone(&obs0_reads);
+    let o1_hook = Arc::clone(&obs1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let o0_url = obs0_url.clone();
+    let o1_url = obs1_url.clone();
+    let load_hook = on_worker_load(move |worker| {
+        if worker.url() == wide_url {
+            u0_hook.fetch_add(1, Ordering::SeqCst);
+        } else if worker.url() == o0_url {
+            o0_hook.fetch_add(1, Ordering::SeqCst);
+        } else if worker.url() == o1_url {
+            o1_hook.fetch_add(1, Ordering::SeqCst);
+        }
+        if engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
+        }
+    });
+
+    // Ending the pinned rank-2 send matches sole unobservable wide_u0 via rank-0 fallback and
+    // clears partial, but must preserve keyed sizing without scanning observable siblings under
+    // Tickets::file.
+    pinned_req.ended(
+        Side::Single,
+        Outcome {
+            side: Side::Single,
+            served: wide_id,
+            status: 200,
+            class: TransportClass::Ok,
+            ttft_micros: 0,
+            duration_micros: 0,
+            tokens_in: 1,
+            tokens_out: 1,
+            tokens_cached: 0,
+        },
+    );
+
+    assert!(
+        !wide_room.unobservable_partial(),
+        "sole unobservable member verification clears unobservable_partial"
+    );
+    assert!(
+        wide_u0_reads.load(Ordering::SeqCst) > 0,
+        "keyed wake must revalidate sole wide_u0"
+    );
+    assert_eq!(
+        obs0_reads.load(Ordering::SeqCst),
+        0,
+        "keyed wake must not scan observable sibling obs_0 under Tickets::file"
+    );
+    assert_eq!(
+        obs1_reads.load(Ordering::SeqCst),
+        0,
+        "keyed wake must not scan observable sibling obs_1 under Tickets::file"
+    );
+    assert!(
+        !saw_file_locked.load(Ordering::SeqCst),
+        "keyed wake must not read worker load while holding Tickets::file"
+    );
+    assert!(turn_500.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(
+        turn_150.as_mut().poll(&mut noop_cx).is_pending(),
+        "observable-only fit must defer to reconciliation rather than scanning obs_0 inline"
+    );
+    drop(load_hook);
+
+    // Reconciliation on the next arrival consumes unobservable_withheld and wakes t_150 on obs_0.
+    let Err(Unplaced::Held(t_arr)) = engine.place(&PlaceRequest {
+        priority: -100,
+        prompt: Prompt {
+            tokens: Some(&tokens500),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of("wide-model", WorkerLists::Single(wide_list.lent()))
+    }) else {
+        panic!("expected 500-token arrival to queue");
+    };
+    assert_eq!(
+        turn_150.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "reconciliation must wake t_150 onto observable sibling obs_0"
+    );
+    assert!(turn_500.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Sub-case B: a ticket that fits wide_u0 (50 tokens behind 900) wakes immediately on a
+    // pinned rank-2 release with zero scans of observable siblings.
+    let mut pinned_req2 =
+        place_on("pinned-model", pinned_list, &pinned_r2, None).expect("pinned_req2");
+    pinned_req2.sent(Side::Single);
+    let t_50 = file_wide(50);
+    let mut turn_50 = pin!(engine.turn(t_50));
+    assert!(turn_50.as_mut().poll(&mut noop_cx).is_pending());
+    let _ = admitted.recheck_unobservable_member(&wide_room, reopened_for_test(obs0_id, 0));
+    assert!(wide_room.unobservable_partial());
+
+    obs0_reads.store(0, Ordering::SeqCst);
+    obs1_reads.store(0, Ordering::SeqCst);
+    saw_file_locked.store(false, Ordering::SeqCst);
+    let o0_hook = Arc::clone(&obs0_reads);
+    let o1_hook = Arc::clone(&obs1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let _load_hook2 = on_worker_load(move |worker| {
+        if worker.url() == obs0_url {
+            o0_hook.fetch_add(1, Ordering::SeqCst);
+        } else if worker.url() == obs1_url {
+            o1_hook.fetch_add(1, Ordering::SeqCst);
+        }
+        if engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
+        }
+    });
+    pinned_req2.ended(
+        Side::Single,
+        Outcome {
+            side: Side::Single,
+            served: wide_id,
+            status: 200,
+            class: TransportClass::Ok,
+            ttft_micros: 0,
+            duration_micros: 0,
+            tokens_in: 1,
+            tokens_out: 1,
+            tokens_cached: 0,
+        },
+    );
+    assert_eq!(
+        turn_50.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "50-token ticket fitting wide_u0 must wake immediately on pinned rank-2 release"
+    );
+    assert_eq!(obs0_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(obs1_reads.load(Ordering::SeqCst), 0);
+    assert!(!saw_file_locked.load(Ordering::SeqCst));
+
+    drop((pinned_req, pinned_req2, wide_900, obs0_800, obs1_950));
+    engine.give_up(t_500, ReleaseReason::ClientGone);
+    engine.give_up(t_150, ReleaseReason::ClientGone);
+    engine.give_up(t_arr, ReleaseReason::ClientGone);
+    engine.give_up(t_50, ReleaseReason::ClientGone);
 }

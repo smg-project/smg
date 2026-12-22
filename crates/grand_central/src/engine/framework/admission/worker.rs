@@ -95,7 +95,7 @@ impl Held {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return (self.valid_through, false);
         }
-        let reopened = self.restate(key, now, true);
+        let reopened = self.restate(key, now, true, None);
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;

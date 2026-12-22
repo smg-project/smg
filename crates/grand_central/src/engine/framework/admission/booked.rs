@@ -302,14 +302,11 @@ impl LoadLimits {
         if unobs == 0 {
             return (free, free);
         }
-        let v_free = v
-            .and_then(|v| v.member.as_ref())
-            .map_or(0, |(s, checked, _)| {
-                let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
-                let open =
-                    w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level);
-                i64::from(open && s.unobservable)
-            });
+        let v_free = v.and_then(|v| v.member.as_ref()).map_or(0, |(s, checked)| {
+            let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+            let open = w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level);
+            i64::from(open && s.unobservable)
+        });
         ((free - (unobs - v_free).max(0)).max(v_free).min(free), free)
     }
 
@@ -494,7 +491,7 @@ impl LoadLimits {
     }
 
     fn takes_verified(&self, v: &Verified, level: usize, part: Part) -> bool {
-        let Some((s, checked, in_f)) = v.member.as_ref() else {
+        let Some((s, checked)) = v.member.as_ref() else {
             return false;
         };
         let q = self.queue_rules;
@@ -509,18 +506,19 @@ impl LoadLimits {
                 return false;
             }
             if turn & 1 != 0 {
-                if s.load.leave_to_restate(turn) {
+                if s.load.leave_verified_to_restate(turn) {
                     return false;
                 }
                 turn = s.load.restating.load(SeqCst);
                 continue;
             }
+            let in_f = s.last_unobservable_in_flight.load(SeqCst);
             let takes = self.readings(&s.load).all(|(rule, stated)| {
                 if rule.pool != 0 || !rule.reads_sends() {
                     return true;
                 }
                 let (held, cap) = stated.read();
-                let (held, added) = rule.live_cached(&s.load, turn, held, stated, *in_f);
+                let (held, added) = rule.live_cached(&s.load, turn, held, stated, in_f);
                 let (marks, asked) = (
                     rule.marks(&self.hold.entries, level, cap),
                     rule.added(counted),
@@ -531,6 +529,8 @@ impl LoadLimits {
                     self.is_back(marks, held, added, 0.0)
                 }
             });
+            #[cfg(test)]
+            tests::run_the_verified_read_step();
             let next = s.load.restating.load(SeqCst);
             if next == turn {
                 return takes;
@@ -597,18 +597,19 @@ impl LoadLimits {
         if rule.pool != 0 {
             return self.room_on(level, at, rule);
         }
-        let (s, checked, in_f) = self.pools.first()?.sizing.as_ref().and(v.member.as_ref())?;
+        let (s, checked) = self.pools.first()?.sizing.as_ref().and(v.member.as_ref())?;
         let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
         if w & RETIRED != 0 || !has_room(*checked & q, level) || !has_room(w & q, level) {
             return None;
         }
         let (turn, stated) = (s.load.restating.load(SeqCst), s.load.stated.get(at)?);
+        let in_f = s.last_unobservable_in_flight.load(SeqCst);
         let (held, cap) = stated.read();
         if cap.is_infinite() {
             return None;
         }
         let mark = self.hold.entries.ceiling_of(level, cap);
-        let ((used, _), added) = rule.live_cached(&s.load, turn, held, stated, *in_f);
+        let ((used, _), added) = rule.live_cached(&s.load, turn, held, stated, in_f);
         let load = used + added;
         let room = if reaches(load, mark, 0.0) {
             (mark - load).min(0.0)
@@ -651,7 +652,7 @@ impl LoadLimits {
             return Measure::FULL;
         }
         if self.pools.first().is_some_and(|p| p.sizing.is_some()) {
-            let open = v.member.as_ref().is_some_and(|(s, checked, _)| {
+            let open = v.member.as_ref().is_some_and(|(s, checked)| {
                 let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
                 w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level)
             });
@@ -782,8 +783,15 @@ impl Reopened {
 /// `withheld` turns true when that exclusion holds back a grant the raw counts would allow.
 #[derive(Default)]
 pub(crate) struct Verified {
-    pub(super) member: Option<(Arc<Since>, u64, i64)>,
+    pub(super) member: Option<(Arc<Since>, u64)>,
     pub(crate) withheld: Cell<bool>,
+}
+
+impl Verified {
+    #[inline(always)]
+    pub(crate) fn has_member(&self) -> bool {
+        self.member.is_some()
+    }
 }
 
 /// One request whose part stands on the workers that its placing call
