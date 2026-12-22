@@ -669,12 +669,13 @@ impl Tree {
                 (above, prev, remaining) = (None, Arc::clone(&self.root), text);
                 continue;
             }
-            let pt = above.as_ref().map(|_| {
+            // the evictor's child check waits on this guard
+            let parent_text = above.as_ref().map(|_| {
                 let g = prev.text.read();
                 prev.tenant_last_access_time.get(&tenant_id).map(|_| g)
             });
-            if matches!(pt, Some(None)) {
-                drop((pt, edge));
+            if matches!(parent_text, Some(None)) {
+                drop((parent_text, edge));
                 (above, prev, remaining) = (None, Arc::clone(&self.root), text);
                 continue;
             }
@@ -788,7 +789,7 @@ impl Tree {
                 }
             };
 
-            drop(pt);
+            drop(parent_text);
             drop(edge);
             match step {
                 InsertStep::Done => return, // New leaf created with timestamp, we're done
@@ -803,11 +804,11 @@ impl Tree {
             }
         }
 
-        // Stamp only if still owned so a concurrent eviction cannot suffer an uncounted reattach.
+        // Stamp only if still owned so a concurrent eviction cannot suffer an uncounted reattach;
+        // hold the guard across hash publication so eviction cannot detach before `record`.
         let epoch = get_epoch();
         if let Some(mut stamp) = prev.tenant_last_access_time.get_mut(&tenant_id) {
             *stamp = epoch;
-            drop(stamp);
             self.record(&prev, naming);
         };
     }
@@ -1026,11 +1027,12 @@ impl Tree {
                 continue;
             }
             let parent = if i == 0 { &self.root } else { &path[i - 1] };
-            let pt = i.checked_sub(1).map(|_| {
+            // the evictor's child check waits on this guard
+            let parent_text = i.checked_sub(1).map(|_| {
                 let g = parent.text.read();
                 parent.tenant_last_access_time.get(&tenant_id).map(|_| g)
             });
-            if matches!(pt, Some(None)) {
+            if matches!(parent_text, Some(None)) {
                 lost_edge = true;
                 break;
             }
@@ -1049,7 +1051,7 @@ impl Tree {
             self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT);
             drop(text_guard);
             drop(edge);
-            drop(pt);
+            drop(parent_text);
         }
 
         if lost_edge {
@@ -1067,7 +1069,6 @@ impl Tree {
             };
             if let Some(mut stamp) = leaf.tenant_last_access_time.get_mut(&tenant_id) {
                 *stamp = epoch;
-                drop(stamp);
                 self.record_hash(leaf, path_hash);
             }
         } else {
@@ -1436,6 +1437,8 @@ impl Tree {
             .any(|c| c.tenant_last_access_time.contains_key(tenant_id))
     }
 
+    /// Holds `text` for writing across the child check and the removal; a path that gives a child a
+    /// tenant holds the parent's `text` for reading after confirming the parent still owns it.
     fn evict_leaf_and_promote(&self, node: &NodeRef, tenant: &TenantId) -> Option<(NodeRef, u64)> {
         let text = node.text.write();
         if Self::has_child_with_tenant(node, tenant)
@@ -2236,6 +2239,9 @@ impl Tree {
     /// (remote wins on newer epoch) and reconciles children using the
     /// three-case edge comparison.
     pub fn merge_tree(&self, remote: &Tree) {
+        if std::ptr::eq(self, remote) {
+            return;
+        }
         self.active_merges.fetch_add(1, Ordering::AcqRel);
         self.merge_epoch.fetch_add(1, Ordering::Release);
         let _guard = MergeEpochGuard {
@@ -2247,27 +2253,48 @@ impl Tree {
     }
 
     fn merge_nodes(&self, at: Option<(&NodeRef, char)>, local: &NodeRef, remote: &NodeRef) -> bool {
-        // Merge children
-        for remote_entry in &remote.children {
-            let rc = *remote_entry.key();
-            let remote_child = remote_entry.value().clone();
+        let mut remote_children = Vec::new();
+        for e in &remote.children {
+            remote_children.push((*e.key(), Arc::clone(e.value())));
+        }
+        if remote_children.is_empty() {
+            return true;
+        }
+        let mut remote_keys = Vec::new();
+        if at.is_some() {
+            for e in &remote.tenant_last_access_time {
+                remote_keys.push(TenantKey::clone(e.key()));
+            }
+        }
+        'children: for (rc, mut remote_child) in remote_children {
             while let Some((nl, nr)) = {
+                let remote_edge = loop {
+                    let text = remote_child.text.read();
+                    if node_parent_is(&remote_child, remote) && text.first_char() == Some(rc) {
+                        break text.as_str().to_string();
+                    }
+                    drop(text);
+                    let Some(next) = remote.children.get(&rc).map(|e| Arc::clone(e.value())) else {
+                        continue 'children;
+                    };
+                    remote_child = next;
+                };
                 let _edge = at.map(|(p, k)| p.children.get(&k).filter(|e| Arc::ptr_eq(e, local)));
                 if matches!(_edge, Some(None)) {
                     return false;
                 }
-                let _t = at.map(|_| {
+                // the evictor's child check waits on this guard
+                let _parent_text = at.map(|_| {
                     let g = local.text.read();
-                    remote
-                        .tenant_last_access_time
+                    remote_keys
                         .iter()
-                        .all(|e| local.tenant_last_access_time.contains_key(e.key()))
+                        .all(|k| local.tenant_last_access_time.contains_key(k))
                         .then_some(g)
                 });
-                if matches!(_t, Some(None)) {
+                if matches!(_parent_text, Some(None)) {
                     return false;
                 }
-                self.merge_child(local, rc, Arc::clone(&remote_child))
+                self.merge_child(local, rc, Arc::clone(&remote_child), remote_edge)
             } {
                 if self.merge_nodes(Some((local, rc)), &nl, &nr) {
                     break;
@@ -2277,8 +2304,13 @@ impl Tree {
         true
     }
 
-    fn merge_child(&self, local: &NodeRef, rc: char, remote_child: NodeRef) -> Option<NodePair> {
-        let remote_edge = remote_child.text.read().as_str().to_string();
+    fn merge_child(
+        &self,
+        local: &NodeRef,
+        rc: char,
+        remote_child: NodeRef,
+        remote_edge: String,
+    ) -> Option<NodePair> {
         match local.children.entry(rc) {
             Entry::Occupied(mut local_entry) => {
                 let local_child = local_entry.get().clone();
@@ -2315,16 +2347,19 @@ impl Tree {
                         &remote_child,
                         NodeText::new(remote_remainder.to_string()),
                         None,
-                    );
+                    )?;
                     let below_local_child = Arc::new(Node {
                         children: new_children_map(),
                         text: RwLock::new(NodeText::empty()),
-                        tenant_last_access_time: remote_child.tenant_last_access_time.clone(),
+                        tenant_last_access_time: trimmed_remote.tenant_last_access_time.clone(),
                         parent: RwLock::new(None),
                         parent_ptr: AtomicUsize::new(0),
                         last_tenant: RwLock::new(None),
                         path_hash: AtomicU64::new(0),
                     });
+                    *trimmed_remote.parent.write() = Some(Arc::downgrade(&below_local_child));
+                    let ptr = Arc::as_ptr(&below_local_child) as usize;
+                    trimmed_remote.parent_ptr.store(ptr, Ordering::Release);
                     below_local_child.children.insert(rem_first, trimmed_remote);
                     Some((local_child, below_local_child))
                 } else {
@@ -2387,13 +2422,14 @@ impl Tree {
                     // rewritten.
                     let remote_remainder = advance_by_chars(&remote_edge, shared);
                     if let Some(rem_first) = remote_remainder.chars().next() {
-                        let remote_subtree = Self::clone_subtree_as(
+                        if let Some(remote_subtree) = Self::clone_subtree_as(
                             &remote_child,
                             NodeText::new(remote_remainder.to_string()),
                             Some(&split_node),
-                        );
-                        self.accumulate_tenant_counts(&remote_subtree);
-                        split_node.children.insert(rem_first, remote_subtree);
+                        ) {
+                            self.accumulate_tenant_counts(&remote_subtree);
+                            split_node.children.insert(rem_first, remote_subtree);
+                        }
                         local_entry.insert(split_node);
                         None
                     } else {
@@ -2409,9 +2445,11 @@ impl Tree {
             }
             Entry::Vacant(vacant) => {
                 // No local child at this char — copy entire remote subtree
-                let cloned = Self::clone_subtree(&remote_child, Some(local));
-                self.accumulate_tenant_counts(&cloned);
-                vacant.insert(cloned);
+                let text = NodeText::new(remote_edge);
+                if let Some(cloned) = Self::clone_subtree_as(&remote_child, text, Some(local)) {
+                    self.accumulate_tenant_counts(&cloned);
+                    vacant.insert(cloned);
+                }
                 None
             }
         }
@@ -2423,24 +2461,20 @@ impl Tree {
         remote_tenants: &TenantMap<u64>,
         edge_chars: impl Fn() -> usize,
     ) {
-        for entry in remote_tenants {
-            let tenant_id = TenantKey::clone(entry.key());
-            let remote_epoch = *entry.value();
-
-            let is_new = !node.tenant_last_access_time.contains_key(&tenant_id);
-
-            let should_update = node
-                .tenant_last_access_time
-                .get(&tenant_id)
-                .map(|local_epoch| remote_epoch > *local_epoch)
-                .unwrap_or(true);
-
-            if should_update {
-                node.tenant_last_access_time
-                    .insert(TenantKey::clone(&tenant_id), remote_epoch);
-
-                if is_new {
-                    self.add_tenant_chars(&tenant_id, edge_chars() + self.weight_of(node));
+        let remote_entries: Vec<(TenantKey, u64)> = remote_tenants
+            .iter()
+            .map(|e| (TenantKey::clone(e.key()), *e.value()))
+            .collect();
+        for (tenant_id, remote_epoch) in remote_entries {
+            match node.tenant_last_access_time.entry(tenant_id) {
+                Entry::Occupied(mut local) => {
+                    if remote_epoch > *local.get() {
+                        *local.get_mut() = remote_epoch;
+                    }
+                }
+                Entry::Vacant(vacant) => {
+                    self.add_tenant_chars(vacant.key(), edge_chars() + self.weight_of(node));
+                    vacant.insert(remote_epoch);
                 }
             }
         }
@@ -2479,7 +2513,7 @@ impl Tree {
     }
 
     /// Deep clone a subtree, setting parent pointers correctly.
-    fn clone_subtree(node: &NodeRef, parent: Option<&NodeRef>) -> NodeRef {
+    fn clone_subtree(node: &NodeRef, parent: Option<&NodeRef>) -> Option<NodeRef> {
         let text = node.text.read().clone_text();
         Self::clone_subtree_as(node, text, parent)
     }
@@ -2487,7 +2521,11 @@ impl Tree {
     /// Deep clone a subtree whose root carries `text` instead of the node's own
     /// edge (a remote edge trimmed to the part below a local prefix), setting
     /// parent pointers correctly.
-    fn clone_subtree_as(node: &NodeRef, text: NodeText, parent: Option<&NodeRef>) -> NodeRef {
+    fn clone_subtree_as(
+        node: &NodeRef,
+        text: NodeText,
+        parent: Option<&NodeRef>,
+    ) -> Option<NodeRef> {
         let new_node = Arc::new(Node {
             children: new_children_map(),
             text: RwLock::new(text),
@@ -2499,11 +2537,12 @@ impl Tree {
         });
 
         for entry in &node.children {
-            let child_clone = Self::clone_subtree(entry.value(), Some(&new_node));
-            new_node.children.insert(*entry.key(), child_clone);
+            if let Some(child_clone) = Self::clone_subtree(entry.value(), Some(&new_node)) {
+                new_node.children.insert(*entry.key(), child_clone);
+            }
         }
 
-        new_node
+        (!new_node.is_empty()).then_some(new_node)
     }
 }
 
