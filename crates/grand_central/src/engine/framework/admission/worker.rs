@@ -751,17 +751,19 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn publish_request_room(&self) -> bool {
-        let Some(lock) = self.load.room_lock.as_deref() else {
+        let Some((lock, seq)) = self.load.room_lock.as_deref() else {
             return false;
         };
         let mut deferred = DeferredPanics::default();
-        let _guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
+            let room_gen = seq.load(SeqCst);
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
+                let _guard = lock.lock();
                 if self.load.leave_to_restate(turn) {
                     self.invalidate_rooms();
+                    seq.fetch_add(1, SeqCst);
                     self.mark_sizing_dirty();
                     return false;
                 }
@@ -789,8 +791,14 @@ impl Since {
                     *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
                 }
             }
-            if self.load.restating.load(SeqCst) == turn {
+            if self.load.load_panicked.load(SeqCst) {
+                return self.stabilize(false);
+            }
+            let guard = lock.lock();
+            if self.load.restating.load(SeqCst) == turn && seq.load(SeqCst) == room_gen {
                 let raised = self.store_rooms(&rooms);
+                seq.fetch_add(1, SeqCst);
+                drop(guard);
                 self.mark_sizing_dirty();
                 return raised && over & (NOT_READY | RETIRED) == 0 && limits.resized(self.pool);
             }
@@ -941,15 +949,17 @@ impl Since {
                     }
                     drop(ready_lock);
                     let queue = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
-                    let opened = queue
-                        && (0..self.load_limits.hold.entries.levels())
-                            .any(|level| has_room(next & self.load_limits.queue_rules, level));
-                    if !opened {
+                    let has_queue_room = |word| {
+                        (0..self.load_limits.hold.entries.levels())
+                            .any(|level| has_room(word & self.load_limits.queue_rules, level))
+                    };
+                    if !queue || !has_queue_room(next) {
                         return false;
                     }
                     let _ = self.judged();
                     self.load_limits.latched();
-                    let wakes = self.load_limits.has_waiters();
+                    let wakes = has_queue_room(self.load.over.load(SeqCst))
+                        && self.load_limits.has_waiters();
                     if wakes {
                         self.load_limits.owe();
                     }
@@ -1007,16 +1017,20 @@ impl Since {
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
+        let room_lock = self.load.room_lock.as_deref();
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
-            let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+            let panicked_before = self.load.load_panicked.load(SeqCst);
+            let room_gen = room_lock.map(|(_, seq)| seq.load(SeqCst));
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
+                let _guard = room_lock.map(|(l, _)| l.lock());
                 if self.load.leave_to_restate(turn) {
-                    if room_guard.is_some() {
+                    if let Some((_, seq)) = room_lock {
                         self.invalidate_rooms();
+                        seq.fetch_add(1, SeqCst);
                     }
                     self.mark_sizing_dirty();
                     return RecheckStep {
@@ -1026,7 +1040,6 @@ impl Since {
                         deferred: true,
                     };
                 }
-                drop(room_guard);
                 continue;
             }
             let was = self.load.over.load(SeqCst);
@@ -1046,7 +1059,7 @@ impl Since {
                         turn,
                         held,
                         stated,
-                        room_guard.is_some().then_some(&mut *deferred),
+                        room_lock.is_some().then_some(&mut *deferred),
                     )
                 } else {
                     (held, 0.0)
@@ -1072,13 +1085,22 @@ impl Since {
                     }
                 }
             }
-            if self.load.restating.load(SeqCst) != turn {
-                // A restate began inside the reads: judge again.
+            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                continue;
+            }
+            let room_guard = room_lock.map(|(l, _)| l.lock());
+            if self.load.restating.load(SeqCst) != turn
+                || room_lock.is_some_and(|(_, seq)| Some(seq.load(SeqCst)) != room_gen)
+            {
+                // A restate or concurrent room publication ran inside the reads: judge again.
                 drop(room_guard);
                 continue;
             }
-            if let Some(_guard) = room_guard {
-                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
+            if let Some((_, seq)) = room_lock {
+                let raised = self.store_rooms(&rooms);
+                seq.fetch_add(1, SeqCst);
+                drop(room_guard);
+                if raised && was & (NOT_READY | RETIRED) == 0 {
                     self.mark_sizing_dirty();
                     let _ = load_limits.resized(self.pool);
                 }
@@ -1230,8 +1252,8 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Holds [`unread`]'s panic payloads until the enclosing scope releases `room_lock`: a payload's
-/// destructor can re-enter the engine (for example via `swept()`) and reacquire `room_lock`.
+/// Holds [`unread`]'s panic payloads until the enclosing room/stabilize pass finishes so a
+/// payload's destructor cannot re-enter mid-pass.
 #[derive(Default)]
 pub(super) struct DeferredPanics(Vec<Box<dyn Any + Send>>);
 
@@ -1244,7 +1266,7 @@ impl Drop for DeferredPanics {
 }
 
 /// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
-/// failure episode), releases the payload (or queues it in `deferred` while `room_lock` is held),
+/// failure episode), releases the payload (or queues it in `deferred` until the pass ends),
 /// and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]

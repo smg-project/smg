@@ -1,17 +1,22 @@
 use std::{
     future::Future,
+    panic::panic_any,
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc, Arc,
     },
     task::{Context, Poll, Waker},
+    thread,
     time::{Duration, Instant},
 };
 
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{
+        basic::{Worker, WorkerLoadGuard},
+        builder::BasicWorkerBuilder,
+    },
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
     model_card::ModelCard,
     runtime::StallReason,
@@ -21,14 +26,15 @@ use smg_worker::{
 use tokio::sync::Notify;
 
 use super::{
-    load_limit, room_holding, Admitted, BandEntries, CostTerm, DispatchCredit, Hold, LoadLimitRule,
-    Part, Room, SentSettings, WorkerId, COUNT_ONLY, MODEL, QUEUED,
+    load_limit, load_panics::on_worker_load, room_holding, Admitted, BandEntries, CostTerm,
+    DispatchCredit, Hold, LoadLimitRule, Part, Room, SentSettings, WorkerId, COUNT_ONLY, MODEL,
+    QUEUED,
 };
 use crate::{
     document::spec::QueueOrder,
     engine::{
         decision::Target,
-        framework::admission::{BandTerms, FIRST},
+        framework::admission::{over_bit, BandTerms, RequestTerms, FIRST},
         records::{worker_id, DecisionClock, WorkerVerdict},
         view::Role,
     },
@@ -388,7 +394,7 @@ fn breaker_timeout_republish_during_restate_defers_wake_until_kept_unlocks() {
     let mut wake = pin!(notify.notified());
     assert_eq!(wake.as_mut().poll(&mut cx), Poll::Pending);
 
-    std::thread::sleep(Duration::from_millis(30));
+    thread::sleep(Duration::from_millis(30));
     admitted.swept(&clock, start + Duration::from_secs(1));
     assert_eq!(
         wake.as_mut().poll(&mut cx),
@@ -558,10 +564,10 @@ fn formatting_live_admitted_with_expired_breaker_does_not_deadlock_or_republish(
     assert!(!load_limits.open());
     load_limits.waits(true);
 
-    std::thread::sleep(Duration::from_millis(30));
+    thread::sleep(Duration::from_millis(30));
     let (tx, rx) = mpsc::channel();
     let to_fmt = Arc::clone(&admitted);
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let _ = tx.send(format!("{to_fmt:?}"));
     });
     let formatted = rx
@@ -736,4 +742,236 @@ fn request_path_refresh_does_not_scan_unrelated_workers_after_aged_signal_recove
     aged_limits.waits(false);
     assert!(!aged_limits.open());
     assert_eq!(unrelated_reads.load(SeqCst), 0);
+}
+
+#[test]
+fn reentrant_breaker_recovery_in_worker_load_during_rejudged_does_not_deadlock() {
+    let short_cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_millis(15),
+        window_duration: Duration::from_secs(60),
+    };
+    let w0 = <BasicWorkerBuilder>::new("http://reentrant-room-0:8000")
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .circuit_breaker_config(short_cb)
+        .build();
+    w0.set_status(WorkerStatus::Ready);
+    let worker: Arc<dyn Worker> = Arc::new(w0);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let id = worker_id(&*worker);
+    let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+    rule.request_terms = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&workers, &[id], None),
+        None,
+        &clock,
+        start,
+    );
+    assert!(load_limits.open());
+
+    let guard = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "load 1 publishes room 900 before decrement"
+    );
+
+    worker.record_circuit_breaker_outcome(false);
+    assert!(!load_limits.open());
+    thread::sleep(Duration::from_millis(30));
+    load_limits.waits(true);
+    let _ = admitted.takes_owed();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _hook = on_worker_load(|w| {
+            let _ = w.routing_state();
+        });
+        drop(guard);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("load decrement triggering breaker recovery inside Worker::load() must not deadlock on room_lock");
+    handle
+        .join()
+        .expect("load decrement thread must exit cleanly");
+    load_limits.waits(false);
+    assert!(
+        load_limits.open(),
+        "breaker recovery during load decrement must reopen LoadLimits"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "published request room must reflect decremented load 0"
+    );
+    assert!(
+        admitted.takes_owed(),
+        "readiness recovery during load decrement must owe a waiter wake"
+    );
+
+    worker.record_circuit_breaker_outcome(false);
+    assert!(!load_limits.open());
+    thread::sleep(Duration::from_millis(30));
+    load_limits.waits(true);
+    let _ = admitted.takes_owed();
+
+    let worker_inc = Arc::clone(&worker);
+    let (done2_tx, done2_rx) = mpsc::channel();
+    let handle2 = thread::spawn(move || {
+        let calls = AtomicUsize::new(0);
+        let _hook = on_worker_load(move |w| {
+            if calls.fetch_add(1, SeqCst) == 1 {
+                let _ = w.routing_state();
+            }
+        });
+        let guard = WorkerLoadGuard::with_key(worker_inc, None);
+        let _ = done2_tx.send(guard);
+    });
+    let guard2 = done2_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("load increment triggering breaker recovery inside publish_request_room must not deadlock on room_lock");
+    handle2
+        .join()
+        .expect("load increment thread must exit cleanly");
+    load_limits.waits(false);
+    assert!(load_limits.open());
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(950, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "published request room must reflect incremented load 1"
+    );
+    assert!(admitted.takes_owed());
+    drop(guard2);
+}
+
+#[test]
+fn readiness_recovery_room_publish_load_panic_blocks_fifo_booking() {
+    let worker = ready_worker("http://panic-room-0:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let id = worker_id(&*worker);
+    let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+    rule.request_terms = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+    let notify = Arc::new(Notify::new());
+    admitted.share_readiness_wake(Arc::clone(&notify));
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&workers, &[id], None),
+        None,
+        &clock,
+        start,
+    );
+    assert!(load_limits.open());
+
+    worker.set_status(WorkerStatus::NotReady);
+    assert!(!load_limits.open());
+    load_limits.waits(true);
+    let _ = admitted.takes_owed();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wake = pin!(notify.notified());
+    assert_eq!(wake.as_mut().poll(&mut cx), Poll::Pending);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let hook = on_worker_load(move |_| {
+        if reads_cb.fetch_add(1, SeqCst) == 1 {
+            panic_any("room publication load panic during readiness recovery");
+        }
+    });
+    worker.set_status(WorkerStatus::Ready);
+    drop(hook);
+
+    assert_eq!(
+        reads.load(SeqCst),
+        2,
+        "threshold read must succeed before room-publication read panics"
+    );
+    let member = admitted
+        .member_of(&load_limits, 0, (id, 0))
+        .expect("member");
+    assert!(
+        member.load.load_panicked.load(SeqCst),
+        "room-publication panic must latch load_panicked"
+    );
+    assert!(
+        !load_limits.book(Part::default(), FIRST),
+        "FIFO booking must not grant a turn after room-publication load panic"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "standing overload mark must be set after room-publication load panic"
+    );
+    assert!(
+        !admitted.takes_owed(),
+        "panicked readiness recovery must not owe a waiter wake"
+    );
+    assert_eq!(
+        wake.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "panicked readiness recovery must not notify readiness wake"
+    );
+    load_limits.waits(false);
+    assert!(
+        !load_limits.open(),
+        "LoadLimits must remain closed after room-publication load panic"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "standing verdict must mark worker overloaded after room-publication load panic"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, None)
+            .for_request(1, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "request verdict must mark worker overloaded after room-publication load panic"
+    );
+
+    admitted.swept(&clock, start + Duration::from_secs(1));
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(
+        load_limits.open(),
+        "subsequent restate after load panic clears must reopen LoadLimits"
+    );
+    assert!(
+        load_limits.book(Part::default(), FIRST),
+        "FIFO booking succeeds after restate clears load_panicked"
+    );
+    load_limits.unbook(FIRST);
 }

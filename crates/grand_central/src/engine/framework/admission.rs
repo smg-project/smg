@@ -1125,7 +1125,7 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    room_lock: Option<Box<Mutex<()>>>,
+    room_lock: Option<Box<(Mutex<()>, AtomicU64)>>,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -2157,13 +2157,14 @@ impl Held {
                     }
                 }
             }
-            if let Some(lock) = load.room_lock.as_deref() {
+            if let Some((lock, seq)) = load.room_lock.as_deref() {
                 let _guard = lock.lock();
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
                 } else {
                     since.store_rooms(&rooms);
                 }
+                seq.fetch_add(1, SeqCst);
             }
             let mut cleared = since.restated(was, is, ready_gen);
             drop(turn);

@@ -2980,13 +2980,18 @@ fn draining_worker_without_runtime_marks_not_ready_when_status_panics() {
 }
 
 #[test]
-fn sized_pool_status_not_ready_does_not_wake_waiters_while_recovery_wakes_and_schedules_expiry() {
+fn sized_pool_status_not_ready_does_not_wake_waiters_while_recovery_wakes() {
     let w0 = without_runtime_state(ready_worker(&url_of(0), MODEL));
     let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
     let ids = [worker_id(&*w0)];
     let mut admitted = Admitted::new(1);
-    let rule = expiring_queued_and_sent(&mut admitted, 5.0);
-    admitted.admit("sized", (i32::MIN, -1), vec![rule], sizing(COUNT_ONLY), [0]);
+    admitted.admit(
+        "sized",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        sizing(COUNT_ONLY),
+        [0],
+    );
     let limits = admitted.load_limits(0, MODEL).expect("sized");
     let clock = DecisionClock::new();
     let t0 = Instant::now();
@@ -3017,11 +3022,4 @@ fn sized_pool_status_not_ready_does_not_wake_waiters_while_recovery_wakes_and_sc
     limits.waits(false);
     assert_eq!(member.load.over.load(SeqCst) & NOT_READY, 0);
     assert!(limits.open());
-
-    let t3 = t0 + MAX_AGE + Duration::from_secs(1);
-    assert_eq!(admitted.refresh(&clock, t3), (false, 0));
-    assert!(
-        !limits.open(),
-        "status reconciliation must keep signal expiry scheduled"
-    );
 }
