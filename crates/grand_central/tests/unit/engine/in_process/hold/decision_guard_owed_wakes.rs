@@ -38,7 +38,7 @@ fn single_spec(generation: u64) -> PolicySpec {
 
 fn in_flight_spec(generation: u64) -> PolicySpec {
     let load_limits =
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     putting_out(holding(stock("round_robin"), generation, load_limits, 8))
 }
 
