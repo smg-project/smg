@@ -299,12 +299,17 @@ fn resolve_tags(run: &TrackedRun, judge: &mut InsertionJudge<'_>) -> Option<Vec<
         Some(ordinal) => resolved.get(ordinal).copied(),
         None => Some(owner),
     };
+    let mut exact = vec![None; run.events.len()];
     let mut resolved: Vec<Owner> = Vec::with_capacity(run.events.len());
     for (ordinal, &(left, right)) in run.events.iter().enumerate() {
-        let (left, right) = (resolve(left, &resolved)?, resolve(right, &resolved)?);
-        let take_left =
-            judge.relevant(left, right) && judge.covers(right.0, last[ordinal], &run.text);
-        resolved.push(if take_left { left } else { right });
+        let (l, r) = (resolve(left, &resolved)?, resolve(right, &resolved)?);
+        // An unchecked right neighbor holds a stand-in owner from the same buckets, but the
+        // render boundary needs its exact owner.
+        let take_left = judge.relevant(l, r) && {
+            let boundary = exact_owner(right, run, &last, judge, &mut exact)?.0;
+            judge.covers(boundary, last[ordinal], &run.text)
+        };
+        resolved.push(if take_left { l } else { r });
     }
     run.owners
         .iter()
@@ -312,7 +317,33 @@ fn resolve_tags(run: &TrackedRun, judge: &mut InsertionJudge<'_>) -> Option<Vec<
         .collect()
 }
 
-/// Decides each insertion in order by rerunning the chain with it on its left owner, which
+/// The owner `owner` stands for with every insertion it depends on checked, cut or not.
+fn exact_owner(
+    owner: Owner,
+    run: &TrackedRun,
+    last: &[Option<usize>],
+    judge: &mut InsertionJudge<'_>,
+    exact: &mut [Option<Owner>],
+) -> Option<Owner> {
+    let Some(ordinal) = zw_tag_ordinal(owner) else {
+        return Some(owner);
+    };
+    if let Some(done) = *exact.get(ordinal)? {
+        return Some(done);
+    }
+    let &(left, right) = run.events.get(ordinal)?;
+    let left = exact_owner(left, run, last, judge, exact)?;
+    let right = exact_owner(right, run, last, judge, exact)?;
+    let owner = if left != right && judge.covers(right.0, *last.get(ordinal)?, &run.text) {
+        left
+    } else {
+        right
+    };
+    *exact.get_mut(ordinal)? = Some(owner);
+    Some(owner)
+}
+
+/// Decides every insertion in order by rerunning the chain with it on its left owner, which
 /// stays exact when a stage merges an inserted byte with others.
 fn decide_by_reruns(
     decoder: &DecoderWrapper,
@@ -330,7 +361,7 @@ fn decide_by_reruns(
     let mut ordinal = 0;
     while ordinal < run.events.len() {
         let (left, right) = run.events[ordinal];
-        if judge.relevant(left, right) {
+        if left != right {
             #[cfg(test)]
             count_zero_width_rerun();
             lefts.push(ordinal);

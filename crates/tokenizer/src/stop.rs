@@ -3848,5 +3848,84 @@ mod tests {
             crate::tracked_decode::zero_width_reruns() - reruns_before,
             2
         );
+
+        // 40. An unchecked insertion (`X`, between `b` and `c`) that is the right neighbor of a
+        //     checked one (`Y`) is resolved exactly before it sets `Y`'s render boundary, so sparse
+        //     cuts give the same EOS boundaries as the unfiltered run.
+        let neighbor_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1, "b": 2, "c": 3}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "b\\K"}, "content": "X"},
+                    {"type": "Replace", "pattern": {"String": "b"}, "content": ""},
+                    {"type": "Replace", "pattern": {"Regex": "(?=X)"}, "content": "Y"}
+                ]
+            }
+        });
+        let neighbor_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            neighbor_file.path(),
+            serde_json::to_vec(&neighbor_def).unwrap(),
+        )
+        .unwrap();
+        let neighbor_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(neighbor_file.path().to_str().unwrap()).unwrap(),
+        );
+        let neighbor_owners = |query_boundaries: Option<&[usize]>| {
+            neighbor_tok
+                .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                    ids: &[1, 2, 3],
+                    prefix_index: 0,
+                    prefix: "",
+                    emitted: "aYXc",
+                    skip_special_tokens: false,
+                    finish: None,
+                    query_boundaries,
+                })
+                .expect("neighbor owners")
+                .byte_owners
+        };
+        let sparse = neighbor_owners(Some(&[0, 1]));
+        let full = neighbor_owners(None);
+        assert_eq!(full, vec![(0, 1), (1, 2), (1, 2), (2, 3)]);
+        for cut in [0usize, 1] {
+            assert_eq!(
+                sparse.partition_point(|&(_, end)| (end as usize) <= cut),
+                full.partition_point(|&(_, end)| (end as usize) <= cut)
+            );
+            assert_eq!(
+                sparse.partition_point(|&(start, _)| (start as usize) < cut),
+                full.partition_point(|&(start, _)| (start as usize) < cut)
+            );
+        }
+
+        // 41. Streamed with a skipped EOS: `[end\u{FFFD}, [S] (EOS), mid, end\u{FFFD}, tail]` keeps
+        //     the `+` that only the continuation renders on the continuation side (stop 6..6).
+        let skipped_neighbor_tok = mid_tail_tok(serde_json::json!([
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "mid\\K"}, "content": "x\u{FFFD}"},
+            {"type": "Replace", "pattern": {"String": "mid"}, "content": ""},
+            {"type": "Replace", "pattern": {"Regex": "(?=x)"}, "content": "+"}
+        ]));
+        let mut dec =
+            StopSequenceDecoder::new(skipped_neighbor_tok, StopSequenceConfig::default(), true);
+        let mut out = String::new();
+        for (idx, &id) in [4u32, 2, 1, 4, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "end\u{FFFD}+x\u{FFFD}end\u{FFFD}tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![6..6]
+        );
     }
 }
