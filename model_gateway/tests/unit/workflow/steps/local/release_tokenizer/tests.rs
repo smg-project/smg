@@ -976,3 +976,191 @@ async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
     );
     assert_eq!(app_context.tokenizer_registry.len(), 1);
 }
+
+#[tokio::test]
+async fn pending_restore_blocks_no_source_promotion_and_clears_state_on_put_back() {
+    use crate::routers::{error, grpc::utils::missing_tokenizer_response};
+
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let no_source_warns = || {
+        warns
+            .lines()
+            .iter()
+            .filter(|(level, msg)| {
+                *level == Level::WARN && msg.contains("No tokenizer source for a served model")
+            })
+            .count()
+    };
+
+    let app_context = app_context();
+    let first = worker(&app_context, "http://w1:8000", "m", "/tok/m");
+    app_context
+        .tokenizer_load_failures
+        .load_started_job("m", "j-old", ("/tok/m".to_owned(), None));
+    worker_tokenizer(&app_context, "m", "/tok/m").await;
+    let id = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
+    remove_from_registries(&app_context, Arc::clone(&first)).await;
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w2:8000")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context
+        .worker_registry
+        .register(Arc::clone(&replacement));
+
+    assert!(!ReleaseTokenizerStep::release(&app_context, "m", &id));
+    assert!(
+        !app_context.tokenizer_registry.contains("m"),
+        "entry is transiently absent before spawned put_back runs"
+    );
+
+    assert!(!app_context
+        .tokenizer_load_failures
+        .record("m", TokenizerLoadFailure::NoSource));
+    app_context.tokenizer_load_failures.finish_successful_load(
+        &app_context.tokenizer_registry,
+        &app_context.worker_registry,
+        "m",
+        Some("j-old"),
+    );
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("m"),
+        None,
+        "pending put_back must prevent old job completion from promoting NoSource"
+    );
+    assert_eq!(no_source_warns(), 0);
+    let during_restore = missing_tokenizer_response(
+        "test",
+        "m",
+        true,
+        true,
+        app_context.tokenizer_load_failures.get("m").as_ref(),
+    );
+    assert_eq!(
+        during_restore.status(),
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        error::extract_error_code_from_response(&during_restore),
+        "tokenizer_not_ready"
+    );
+    assert!(
+        during_restore
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .is_some(),
+        "clients must keep receiving Retry-After while put_back is pending"
+    );
+
+    settle().await;
+    assert_eq!(
+        app_context.tokenizer_registry.get_by_name("m").unwrap().id,
+        id,
+        "put_back restored the original tokenizer entry"
+    );
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+    assert_eq!(no_source_warns(), 0);
+
+    assert!(app_context.tokenizer_registry.remove("m").is_some());
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("m"),
+        None,
+        "restoration must clear any pending NoSource so a later miss stays retryable"
+    );
+
+    worker_tokenizer(&app_context, "m", "/tok/m").await;
+    let id2 = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
+    assert!(!ReleaseTokenizerStep::release(&app_context, "m", &id2));
+    assert!(!app_context.tokenizer_registry.contains("m"));
+    assert!(
+        !app_context
+            .tokenizer_load_failures
+            .record("m", TokenizerLoadFailure::NoSource),
+        "even with no prior load in flight, pending put_back must defer NoSource"
+    );
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+    settle().await;
+    assert_eq!(
+        app_context.tokenizer_registry.get_by_name("m").unwrap().id,
+        id2
+    );
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        0
+    );
+    assert_eq!(no_source_warns(), 0);
+
+    let removed = app_context.tokenizer_registry.remove("m").unwrap();
+    let gate = Arc::new(Notify::new());
+    app_context.tokenizer_load_failures.load_started_job(
+        "m",
+        "j-competing",
+        ("/tok/m".to_owned(), None),
+    );
+    let competing = competing_load(&app_context, "m", Arc::clone(&gate), false);
+    settle().await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the task it spawns"
+    )]
+    let put_back = tokio::spawn(ReleaseTokenizerStep::put_back(
+        Arc::clone(&app_context),
+        removed,
+    ));
+    settle().await;
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        1
+    );
+    assert!(!put_back.is_finished());
+
+    gate.notify_one();
+    assert!(competing.await.unwrap().is_err());
+    assert!(app_context
+        .tokenizer_load_failures
+        .finish_failed_load(
+            &app_context.tokenizer_registry,
+            &app_context.worker_registry,
+            "m",
+            Some("j-competing"),
+            "competing load failed",
+            |_| false,
+        )
+        .is_none());
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("m"),
+        None,
+        "pending put_back must suppress terminal failure when a competing load fails"
+    );
+    put_back.await.unwrap();
+    assert_eq!(
+        app_context.tokenizer_registry.get_by_name("m").unwrap().id,
+        id2
+    );
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        0
+    );
+
+    remove(&app_context, replacement).await;
+    assert!(!app_context.tokenizer_registry.contains("m"));
+    assert_eq!(
+        app_context
+            .tokenizer_load_failures
+            .pending_restore_count("m"),
+        0
+    );
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+}

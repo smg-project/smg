@@ -9,7 +9,10 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 use crate::{
     app_context::AppContext,
     routers::common::snapshot::WorkerRegistry,
-    workflow::data::{require_app_context, WorkerRemovalWorkflowData},
+    workflow::{
+        data::{require_app_context, WorkerRemovalWorkflowData},
+        tokenizer_registration::PendingRestoreGuard,
+    },
 };
 
 /// Registration autoloads tokenizers only for the gRPC pipeline, under each advertised canonical
@@ -102,13 +105,15 @@ impl ReleaseTokenizerStep {
     /// Return true only for a completed release. Matching the published name and ID spares
     /// replacements with another ID and unpublished restores of the same ID. A new worker's
     /// job may have seen the entry as loaded. If the model is served again, keep the config
-    /// and run [`Self::put_back`] separately. A load can hold the per-name lock past the
-    /// step's deadline, so waiting here risks losing the removed entry.
+    /// and run [`Self::put_back_with_guard`] separately. A load can hold the per-name lock past
+    /// the step's deadline, so waiting here risks losing the removed entry.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
+        let restore = PendingRestoreGuard::begin(Arc::clone(app_context), model_id);
         let Some(entry) = app_context
             .tokenizer_registry
             .remove_if_id(model_id, entry_id)
         else {
+            restore.cancel();
             return false;
         };
         let workers = &app_context.worker_registry;
@@ -117,11 +122,16 @@ impl ReleaseTokenizerStep {
                 clippy::disallowed_methods,
                 reason = "a put-back of a tokenizer a racing registration still needs; nothing waits for it at shutdown, and one cut short is redone by the next start's registration"
             )]
-            tokio::spawn(Self::put_back(Arc::clone(app_context), entry));
+            tokio::spawn(Self::put_back_with_guard(
+                Arc::clone(app_context),
+                entry,
+                restore,
+            ));
             return false;
         }
         app_context.multimodal_config_registry.remove(&entry.id);
         app_context.worker_loaded_tokenizers.remove(&entry.id);
+        restore.cancel();
         info!(
             model = %model_id,
             tokenizer_id = %entry.id,
@@ -133,7 +143,17 @@ impl ReleaseTokenizerStep {
 
     /// Try to restore the original ID. A fresh load may have claimed the name after removal,
     /// in which case its entry wins and the old ID's config and ownership record can go.
+    #[cfg(test)]
     async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
+        let restore = PendingRestoreGuard::begin(Arc::clone(&app_context), &entry.name);
+        Self::put_back_with_guard(app_context, entry, restore).await;
+    }
+
+    async fn put_back_with_guard(
+        app_context: Arc<AppContext>,
+        entry: TokenizerEntry,
+        restore: PendingRestoreGuard,
+    ) {
         let tokenizer = Arc::clone(&entry.tokenizer);
         match app_context
             .tokenizer_registry
@@ -143,14 +163,17 @@ impl ReleaseTokenizerStep {
             .await
         {
             Ok(LoadOutcome::Loaded { .. }) => {
+                restore.finish_success();
                 Self::release_if_unserved(&app_context, &entry.name);
             }
             Ok(LoadOutcome::AlreadyExists { id }) if id == entry.id => {
+                restore.finish_success();
                 Self::release_if_unserved(&app_context, &entry.name);
             }
             Ok(LoadOutcome::AlreadyExists { .. }) => {
                 app_context.multimodal_config_registry.remove(&entry.id);
                 app_context.worker_loaded_tokenizers.remove(&entry.id);
+                restore.finish_success();
                 Self::release_if_unserved(&app_context, &entry.name);
             }
             Err(error) => {
@@ -158,6 +181,7 @@ impl ReleaseTokenizerStep {
                     model = %entry.name,
                     "A model registered again under the release of its tokenizer could not take it back: {error}"
                 );
+                restore.finish_failed(&error.to_string());
             }
         }
     }

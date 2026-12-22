@@ -2233,9 +2233,17 @@ async fn delayed_success_after_delete_cleanup_and_sourceless_replacement_promote
     assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
     failures.load_started_job("m", "j-new", ("/src/new".to_owned(), None));
     failures.finish_successful_load(&registry, &workers, "m", Some("j-old"));
+    assert_eq!(failures.get("m"), None);
+    registry
+        .load("j-new", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
     failures.finish_successful_load(&registry, &workers, "m", Some("j-new"));
     assert_eq!(failures.get("m"), None);
     assert_eq!(no_source_warning_count(&warns), 2);
+    assert!(registry.remove_by_id("j-new").is_some());
 
     failures.load_started_job("m", "j-del", ("/src/del".to_owned(), None));
     assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
@@ -2505,4 +2513,157 @@ fn deferred_recovery_reports_latest_failure_when_later_load_fails_before_dequeue
             "fresh after cleanup".to_owned()
         ))
     );
+}
+
+#[tokio::test]
+async fn overlapping_load_failure_between_no_source_and_delayed_success_stays_load_failed() {
+    use crate::routers::{error, grpc::utils::missing_tokenizer_response};
+
+    let (warn_errors, _sub) = warn_error_fields();
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (id_old, _) = register_ready_grpc_worker(&workers, "grpc://ov-old:30000", "m");
+
+    failures.load_started_job("m", "j-1", ("/src/1".to_owned(), None));
+    registry
+        .load("j-1", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("j-1").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    workers.remove(&id_old);
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+
+    let (id_rep, _) = register_ready_grpc_worker(&workers, "grpc://ov-rep:30000", "m");
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started("m");
+    assert_eq!(failures.in_flight_count("m"), 2);
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("untracked second load failed".to_owned()),
+    );
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.get("m"), None);
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-1"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "untracked second load failed".to_owned()
+        )),
+        "delayed unpublished success must promote the overlapping load failure instead of clearing state"
+    );
+    assert_eq!(
+        warn_errors.lock().as_slice(),
+        ["untracked second load failed"]
+    );
+
+    let response = missing_tokenizer_response("test", "m", true, true, failures.get("m").as_ref());
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "tokenizer_load_failed"
+    );
+    assert!(response.headers().get(http::header::RETRY_AFTER).is_none());
+
+    failures.load_started_job("m", "j-2", ("/src/2".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started_job("m", "j-3", ("/src/3".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-3"),
+            "first overlapping failure",
+            |_| false,
+        )
+        .is_none());
+    failures.load_started_job("m", "j-4", ("/src/4".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-4"),
+            "latest overlapping failure",
+            |_| false,
+        )
+        .is_none());
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-2"));
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "latest overlapping failure".to_owned()
+        ))
+    );
+    assert_eq!(
+        warn_errors.lock().as_slice(),
+        ["untracked second load failed", "latest overlapping failure"]
+    );
+
+    failures.load_started_job("m", "j-5", ("/src/5".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started_job("m", "j-6", ("/src/6".to_owned(), None));
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-5"));
+    assert_eq!(failures.get("m"), None);
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-6"));
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
+
+    failures.load_started_job("m", "j-7", ("/src/7".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started("m");
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("cleared by publication".to_owned()),
+    );
+    registry
+        .load("j-7", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-7"));
+    assert_eq!(failures.get("m"), None);
+    assert!(registry.remove_by_id("j-7").is_some());
+
+    failures.load_started_job("m", "j-8", ("/src/8".to_owned(), None));
+    assert!(!failures.record(
+        "m",
+        TokenizerLoadFailure::Failed("queue rejected during flight".to_owned())
+    ));
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-8"));
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "queue rejected during flight".to_owned()
+        ))
+    );
+
+    failures.load_started_job("m", "j-9", ("/src/9".to_owned(), None));
+    failures.load_started("m");
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale before last worker cleanup".to_owned()),
+    );
+    assert!(failures.failed_models().iter().any(|name| name == "m"));
+    workers.remove(&id_rep);
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert!(!failures.failed_models().iter().any(|name| name == "m"));
+    let (_id_after, _) = register_ready_grpc_worker(&workers, "grpc://ov-after:30000", "m");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-9"));
+    assert_eq!(failures.get("m"), None);
 }

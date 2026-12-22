@@ -52,6 +52,10 @@ impl TokenizerLoadFailures {
         self.by_model.get(model).map_or(0, |s| s.in_flight)
     }
 
+    pub(crate) fn pending_restore_count(&self, model: &str) -> u32 {
+        self.by_model.get(model).map_or(0, |s| s.pending_restores)
+    }
+
     pub(crate) fn active_candidate_count(&self, model: &str) -> usize {
         self.by_model
             .get(model)
