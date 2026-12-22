@@ -125,23 +125,21 @@ fn a_profile_weighs_by_a_scorers_own_word_and_by_no_need() {
     catalog
         .scorer("reads-column", || Box::new(ReadsColumn))
         .expect("a free name");
-    let said = |score: &str, view: &str| {
+    let said = |score: &str| {
         let document = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"score":[{score}],"pick":"best"}}}}}}"#
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":[{score}],"pick":"best"}}}}}}"#
         ));
         let (engine, ..) = document
             .built(&catalog, &[])
             .expect("the document validates");
         (engine.profiles()[0].needs().affinity, engine.weighs(0))
     };
-    for view in ["{}", r#"{"max_report_age_ms":500}"#] {
-        assert_eq!(said(r#""prefix-affinity""#, view), (true, true), "{view}");
-        assert_eq!(said(r#""warmup-slice""#, view), (true, true), "{view}");
-        assert_eq!(said(r#""reads-column""#, view), (true, false), "{view}");
-        let both = r#""reads-column","warmup-slice""#;
-        assert_eq!(said(both, view), (true, true), "{view}");
-        assert_eq!(said(r#""least-load""#, view), (false, false), "{view}");
-    }
+    assert_eq!(said(r#""prefix-affinity""#), (true, true));
+    assert_eq!(said(r#""warmup-slice""#), (true, true));
+    assert_eq!(said(r#""reads-column""#), (true, false));
+    let both = r#""reads-column","warmup-slice""#;
+    assert_eq!(said(both), (true, true));
+    assert_eq!(said(r#""least-load""#), (false, false));
 }
 
 pub(in crate::document) fn doc(text: &str) -> PolicySpec {
@@ -189,6 +187,18 @@ impl PolicySpec {
             Some(rule) => {
                 let name = binding.sessions.get_or_insert_with(|| format!("rule_{at}"));
                 self.sessions.insert(name.clone(), rule);
+                if self.view.routing_key.is_none() {
+                    let header = self
+                        .view
+                        .headers
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| MANUAL_SESSION_HEADER.to_owned());
+                    self.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+                        header: Some(header),
+                        ..KeySourceSpec::default()
+                    }]));
+                }
             }
             None => {
                 if let Some(name) = binding.sessions.take() {
@@ -216,6 +226,10 @@ pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
 
 pub(super) fn spec_with_rule(binding: &str, rule: &str) -> PolicySpec {
     let mut document = spec_with_binding(&format!(r#"{{{binding},"sessions":"sticky"}}"#));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".into()),
+        ..KeySourceSpec::default()
+    }]));
     document.set_rule(
         0,
         Some(serde_json::from_str(rule).expect("a well-formed rule")),
@@ -555,6 +569,19 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
           "bindings": [ { "profile": "p", "sessions": "sticky" } ] }"#,
     );
     assert!(err.contains("unknown field `ttl`"), "{err}");
+}
+
+#[test]
+fn a_view_that_writes_a_report_age_limit_is_refused_as_an_unknown_field() {
+    let err = parse_error(
+        r#"{ "apiVersion": "smg.policy/v1", "view": { "max_report_age_ms": 15000 },
+          "profiles": { "p": { "pick": "random" } } }"#,
+    );
+    assert!(err.contains("unknown field `max_report_age_ms`"), "{err}");
+    let yaml = "apiVersion: smg.policy/v1\nview:\n  max_report_age_ms: 15000\nprofiles:\n  p:\n    pick: random\n";
+    let err = serde_yaml::from_str::<PolicySpec>(yaml).expect_err("a refused document");
+    let err = err.to_string();
+    assert!(err.contains("unknown field `max_report_age_ms`"), "{err}");
 }
 
 #[test]
@@ -1170,7 +1197,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
           "apiVersion": "smg.policy/v1",
           "generation": 7,
           "tenants": { "acme": {} },
-          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128 },
+          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128, "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "index": { "*": { "kind": "hash", "ttl_s": 180, "max_size": 67108864, "sweep_s": 120 } },
           "profiles": {
             "cache_aware": {
@@ -1192,7 +1219,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             "spare": { "filter": ["not-overloaded"], "pick": "random" }
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
+          "sessions": { "sticky": { "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
           "bindings": [
             { "match": { "model": "pd/*", "tenant": "acme", "priority": { "max": -1 },
                          "header": { "name": "x-tenant-tier", "values": ["gold"] },
@@ -1604,4 +1631,19 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         let (_, _, applies_first) = build(forms).reads_for("m", Phase::Single);
         assert!(!applies_first, "a stock stage says no line: {forms:?}");
     }
+}
+
+#[test]
+fn a_threshold_load_limit_uses_the_default_reopen_percent() {
+    let limit = AdmissionLoadLimit::for_threshold("load.active_kv_permille", 800.0);
+    assert_eq!(limit.reopen_at_percent.to_bits(), 90.0_f64.to_bits());
+    assert_eq!(limit.headroom_percent.to_bits(), 0.0_f64.to_bits());
+    let serialized = serde_json::to_value(&limit).expect("a load limit serializes");
+    assert_eq!(
+        serialized,
+        serde_json::json!({ "limit": 800.0, "metrics": [{ "name": "load.active_kv_permille" }] })
+    );
+    let round_tripped: AdmissionLoadLimit =
+        serde_json::from_value(serialized).expect("a load limit deserializes");
+    assert_eq!(round_tripped, limit);
 }

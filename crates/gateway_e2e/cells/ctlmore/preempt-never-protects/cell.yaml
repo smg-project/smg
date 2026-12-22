@@ -13,7 +13,7 @@ gateway:
   args: [--grand-central-answer-wait-ms, "50"]
 
 workers:
-  # One decode pass every 250 ms: a request of 16 output tokens runs 4 seconds.
+  # The prefill gives the first output token; each later one takes a 250 ms decode pass.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
@@ -35,7 +35,7 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # The default band: it runs 4 seconds and fills the load limit, with no
+  # The default band: 15 decode passes (~3.75 s) fill the load limit, with no
   # byte sent before its end. Put out, it would end with a 503, and an open
   # request that ends so fails the cell: it does under `before_first_byte`
   # in the place of `never`.
@@ -53,7 +53,7 @@ script:
   - send:
       as: high
       headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers:

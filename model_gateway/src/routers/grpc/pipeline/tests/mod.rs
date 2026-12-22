@@ -769,9 +769,9 @@ async fn chat_response(
         pipeline.execute_chat(
             request,
             None,
+            None,
             MODEL.to_string(),
             components,
-            None,
             None,
             None,
             None,
@@ -2765,9 +2765,9 @@ async fn v41_run_chat_on(
         .execute_chat(
             request,
             None,
+            None,
             MODEL.to_string(),
             components,
-            None,
             None,
             None,
             None,
@@ -3308,6 +3308,43 @@ fn a_refusal_for_a_drained_pool_is_counted_as_unavailable_not_as_a_backend_error
     assert!(line.ends_with(" 1"), "{line}");
 }
 
+#[test]
+fn a_preempted_request_is_counted_as_unavailable_overload_shed_on_regular_and_pd_pipelines() {
+    use std::num::NonZeroU16;
+
+    let refusal = placement::preempted(Some(NonZeroU16::MIN));
+    assert_eq!(refusal.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(RequestPipeline::stage_refusal(&refusal));
+
+    for (mode, backend_type) in [
+        (Mode::Regular, metrics_labels::BACKEND_REGULAR),
+        (Mode::PrefillDecode, metrics_labels::BACKEND_PD),
+    ] {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let pipeline = completion_pipeline(&worker_registry, mode);
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            pipeline.record_error(Some(metrics_labels::ENDPOINT_COMPLETIONS), MODEL, &refusal);
+        });
+        let rendered = handle.render();
+        let line = rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("smg_router_request_errors_total{")
+                    && line.contains(&format!("router_type=\"{}\"", metrics_labels::ROUTER_GRPC))
+            })
+            .unwrap_or_else(|| panic!("a router error is counted:\n{rendered}"));
+        assert!(
+            line.contains(&format!("backend_type=\"{backend_type}\"")),
+            "{line}"
+        );
+        assert!(line.contains("error_type=\"unavailable\""), "{line}");
+        assert!(line.contains("reason=\"overload_shed\""), "{line}");
+        assert!(line.ends_with(" 1"), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn a_streamed_request_to_a_silent_worker_ends_at_the_request_timeout_and_is_aborted() {
     let (pipeline, worker, scheduler, components) =
@@ -3572,7 +3609,6 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_refused_dial_is_answered_without_the_workers_address() {
     use smg_worker::test_support::RefusedAddress;
@@ -3582,11 +3618,11 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
 
     // The worker comes up on a port that stays taken after it: the port
     // refuses again once the worker's listener is gone.
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let router =
         Server::builder().add_service(TokenSpeedSchedulerServer::new(GatedScheduler::default()));
     let (stop, stopped) = oneshot::channel();
-    let server = serve_until(router, address.listen_shared(), stopped);
+    let server = serve_until(router, address.listen(), stopped);
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, address.port(), WorkerType::Regular);
     let deps = PipelineDeps::new(
@@ -3653,8 +3689,8 @@ async fn a_stopped_test_worker_ends_once_its_port_refuses() {
 
     use crate::routers::grpc::test_engine::serve_until;
 
-    let address = RefusedAddress::reserve_shared();
-    let listener = address.listen_shared();
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
     let copy = listener
         .as_fd()
         .try_clone_to_owned()

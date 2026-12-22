@@ -18,7 +18,7 @@ use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     fingerprint,
     framework::admission::booked,
-    in_process::{GuardHold, InProcess},
+    in_process::{GuardHold, InFlightDrop, InProcess},
     view::WorkerId,
     PlaceRequest, Unplaced,
 };
@@ -173,10 +173,17 @@ impl Of {
         }
     }
 
+    fn reads_in_flight(&self) -> bool {
+        match self {
+            Self::Whole(_) => false,
+            Self::Shared(pair) => pair.lock().placement.reads_in_flight(),
+        }
+    }
+
     fn in_flight_target(&self) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
         match self {
             Self::Whole(placement) => placement.in_flight_target(),
-            Self::Shared(_) => None,
+            Self::Shared(pair) => pair.lock().placement.in_flight_target(),
         }
     }
 
@@ -184,6 +191,13 @@ impl Of {
     fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
         match self {
             Self::Whole(placement) => placement.in_flight_booking_key(),
+            Self::Shared(pair) => pair.lock().placement.in_flight_booking_key(),
+        }
+    }
+
+    fn dispatch_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Whole(placement) => placement.dispatch_deadline(),
             Self::Shared(_) => None,
         }
     }
@@ -329,6 +343,16 @@ impl PlacementSide {
         }
     }
 
+    pub(super) fn reads_in_flight(&self) -> bool {
+        if self.side != Side::Prefill {
+            return false;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.reads_in_flight(),
+            Kept::Told(told) => told.lock().of.reads_in_flight(),
+        }
+    }
+
     pub(super) fn recheck_in_flight_on_drop(&mut self) {
         self.recheck_in_flight = true;
     }
@@ -352,7 +376,7 @@ impl PlacementSide {
     pub(super) fn in_flight_target(
         &self,
     ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
-        if self.side != Side::Single {
+        if !matches!(self.side, Side::Single | Side::Prefill) {
             return None;
         }
         match &self.kept {
@@ -361,14 +385,24 @@ impl PlacementSide {
         }
     }
 
-    /// [`Placement::in_flight_booking_key`], for an unsent single placement.
+    /// [`Placement::in_flight_booking_key`], for an unsent single or prefill placement.
     pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
-        if self.side != Side::Single {
+        if !matches!(self.side, Side::Single | Side::Prefill) {
             return None;
         }
         match &self.kept {
             Kept::Own(of) => of.in_flight_booking_key(),
             Kept::Told(told) => told.lock().of.in_flight_booking_key(),
+        }
+    }
+
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        if self.side != Side::Single {
+            return None;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.dispatch_deadline(),
+            Kept::Told(told) => told.lock().of.dispatch_deadline(),
         }
     }
 
@@ -517,10 +551,22 @@ impl Drop for PlacementSide {
                 }
             }
             Kept::Own(Of::Shared(pair)) => {
-                let mut pair = pair.lock();
-                if pair.placement.owes_events() {
-                    let at = Instant::now();
-                    pair.ended(self.side, End { at, outcome: None });
+                let target = {
+                    let mut pair = pair.lock();
+                    let owes = pair.placement.owes_events();
+                    if owes {
+                        let at = Instant::now();
+                        pair.ended(self.side, End { at, outcome: None });
+                    }
+                    (self.side == Side::Prefill
+                        && self.recheck_in_flight
+                        && (!owes || pair.held_end.is_some())
+                        && pair.placement.reads_in_flight())
+                    .then(|| pair.placement.in_flight_target())
+                    .flatten()
+                };
+                if let Some((door, (worker, rank), _)) = target {
+                    InProcess::in_flight_guard_dropped(door, worker, rank);
                 }
             }
             Kept::Told(told) => {
@@ -530,9 +576,13 @@ impl Drop for PlacementSide {
                     if owes {
                         locked.dropped = Some(Instant::now());
                     }
+                    let prefill_live = self.side == Side::Prefill
+                        && self.recheck_in_flight
+                        && locked.of.reads_in_flight();
                     // `Told::drop` rejudges only where it says an end right here: something is owed
-                    // and no other handle holds `told`. Else rejudge live `sent.in_flight` now.
-                    (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1))
+                    // and no other handle holds `told`. A prefill can also defer its end for decode.
+                    (prefill_live
+                        || (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1)))
                         .then(|| locked.of.in_flight_target())
                         .flatten()
                 };
@@ -705,7 +755,29 @@ impl RequestEnd {
     #[inline(never)]
     pub fn kept_by_replica_of(guard: &WorkerLoadGuard) -> WorkerLoadGuard {
         let end = Self::of(guard);
-        let replica = guard.replicate();
+        let target = end
+            .0
+             .0
+            .as_ref()
+            .and_then(|told| {
+                let locked = told.lock();
+                matches!(locked.side, Side::Single | Side::Prefill)
+                    .then(|| locked.of.in_flight_target())
+                    .flatten()
+            })
+            .or_else(|| guard.kept_ref::<PlacementSide>()?.in_flight_target())
+            .or_else(|| guard.kept_ref::<GuardedSide>()?.side.in_flight_target());
+        let mut replica = guard.replicate();
+        if let Some((door, (worker, rank), lease)) = target {
+            let hook: Box<dyn GuardKept> =
+                match InProcess::replica_guard_added(door, worker, rank, lease) {
+                    Some(hold) => Box::new(hold),
+                    None => Box::new(InFlightDrop::new(door, worker, rank)),
+                };
+            replica = replica.keeping_with_release(hook);
+        } else if let Some(drop) = guard.kept_ref::<InFlightDrop>() {
+            replica = replica.keeping_with_release(Box::new(drop.replicate()));
+        }
         if end.0.is_empty() {
             replica
         } else {

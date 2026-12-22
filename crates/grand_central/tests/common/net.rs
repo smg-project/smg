@@ -10,12 +10,28 @@ pub fn loopback() -> SocketAddr {
 }
 
 pub async fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String), String> {
+    request(addr, "GET", path, "").await
+}
+
+pub async fn http_post(addr: SocketAddr, path: &str) -> Result<(u16, String), String> {
+    request(addr, "POST", path, "Content-Length: 0\r\n").await
+}
+
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect(addr)
         .await
         .map_err(|error| format!("connect {addr}: {error}"))?;
     stream
         .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .map_err(|error| error.to_string())?;

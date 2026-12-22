@@ -4,6 +4,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin, x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
   labels: [max_model_len=65536, max_model_len=32768]
 profiles:
   default:
@@ -11,7 +14,6 @@ profiles:
     pick: round-robin
 sessions:
   sticky:
-    sticky_header: x-session-id
     assignment: min_load
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [a] } }

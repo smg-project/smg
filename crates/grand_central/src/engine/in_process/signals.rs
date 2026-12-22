@@ -8,6 +8,7 @@ use smg_worker::load::state::LoadSnapshot;
 use super::{
     admitted, binding_labels, hold,
     made::Made,
+    short_eq::eq as str_eq,
     single::{Stepped, Unstepped},
     with_shadow::Beside,
     Loaded, PoolMembers,
@@ -42,7 +43,7 @@ impl PoolMembers {
     #[inline]
     fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
         match self.ahead.get() {
-            Some((named, asked, words)) if **named == *model && *asked == phase => *words,
+            Some((named, asked, words)) if str_eq(named, model) && *asked == phase => *words,
             Some(_) => ahead_found(spec, model, phase),
             None => self.ahead_first(spec, model, phase),
         }

@@ -996,3 +996,429 @@ fn sparse_non_instruction_metrics_stay_unpaired_while_instructions_stay_paired()
         out.gate
     );
 }
+
+#[test]
+fn report_refuses_an_explicit_growth_bound_for_an_unknown_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    let bad_growth = dir.path().join("bad-growth.toml");
+    let good_growth = dir.path().join("good-growth.toml");
+    let custom_growth = dir.path().join("custom-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    fs::write(
+        &good_growth,
+        "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    fs::write(
+        &custom_growth,
+        "[[bound]]\ncell = \"custom-cell\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let over = results(
+        &[],
+        &[
+            (
+                "cache-aware-held/64/valgrind_instructions_per_decision",
+                &[33_842.0],
+            ),
+            (
+                "cache-aware-held/512/valgrind_instructions_per_decision",
+                &[38_918.3],
+            ),
+        ],
+    );
+    let err = match pages(
+        &over,
+        &["cache-aware-held"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&bad_growth),
+        &FailingMetrics::default(),
+    ) {
+        Ok(out) => panic!(
+            "misspelled bound must fail, got code {}:\n{}",
+            out.code, out.scaling
+        ),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(
+        err.contains("cache-aware-hled") && err.contains("bound"),
+        "{err}"
+    );
+
+    let failed = pages(
+        &over,
+        &["cache-aware-held"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&good_growth),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(failed.code, 1);
+
+    let subset = results(
+        &[],
+        &[
+            ("plain/64/valgrind_instructions_per_decision", &[3_000.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[3_000.0]),
+        ],
+    );
+    let ok = pages(
+        &subset,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&good_growth),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(ok.code, 0);
+
+    let custom = results(
+        &[],
+        &[
+            (
+                "custom-cell/64/valgrind_instructions_per_decision",
+                &[1_000.0],
+            ),
+            (
+                "custom-cell/512/valgrind_instructions_per_decision",
+                &[1_100.0],
+            ),
+        ],
+    );
+    let custom_ok = pages(
+        &custom,
+        &[],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&custom_growth),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(custom_ok.code, 0);
+}
+
+#[test]
+fn report_preserves_legacy_full_pass_for_an_unselected_custom_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    let custom_full_pass = dir.path().join("custom-full-pass.toml");
+    let custom_with_flat = dir.path().join("custom-with-flat.toml");
+    let good_full_pass = dir.path().join("good-full-pass.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &custom_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &custom_with_flat,
+        "flat_under = 1.02\nper_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &good_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"admitted\"]\n",
+    )
+    .unwrap();
+
+    let plain_over = results(
+        &[],
+        &[
+            ("plain/64/valgrind_instructions_per_decision", &[1_000.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[1_200.0]),
+        ],
+    );
+    let unselected_ok = pages(
+        &plain_over,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&custom_full_pass),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(unselected_ok.code, 0);
+
+    let flat_fails = pages(
+        &plain_over,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&custom_with_flat),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(flat_fails.code, 1);
+
+    let over = results(
+        &[],
+        &[
+            ("admitted/64/valgrind_instructions_per_decision", &[1_000.0]),
+            (
+                "admitted/512/valgrind_instructions_per_decision",
+                &[8_800.0],
+            ),
+        ],
+    );
+    let failed = pages(
+        &over,
+        &["admitted"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&good_full_pass),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(failed.code, 1);
+
+    let custom = results(
+        &[],
+        &[
+            (
+                "custom-cell/64/valgrind_instructions_per_decision",
+                &[1_000.0],
+            ),
+            (
+                "custom-cell/512/valgrind_instructions_per_decision",
+                &[8_000.0],
+            ),
+        ],
+    );
+    let custom_ok = pages(
+        &custom,
+        &[],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&custom_full_pass),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(custom_ok.code, 0);
+}
+
+#[test]
+fn growth_rule_512_over_8_fails_report_even_when_512_over_64_is_within() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let mut run = results(
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+    );
+    run.base.binary = "base".to_string();
+    run.pr.binary = "head".to_string();
+    let out = pages(
+        &run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(out.code, 1, "{}", out.failures);
+    assert!(
+        out.failures.contains(
+            "- `plain` (flat, 512/8): 8 workers 2,300.0, 512 workers 2,400.0, ratio 1.0435 over bound 1.02 (valgrind_instructions_per_decision)"
+        ),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.scaling.contains("### Growth gate: FAIL"),
+        "{}",
+        out.scaling
+    );
+    assert!(
+        out.scaling.contains(
+            "| cell | sizes | kind | instructions at from | instructions at to | ratio | spread | bound | verdict |"
+        ),
+        "{}",
+        out.scaling
+    );
+    assert!(
+        out.scaling.contains(
+            "| plain | 512/8 | flat | 2,300.0 | 2,400.0 | 1.0435 | - | <= 1.02 | FAIL over |"
+        ),
+        "{}",
+        out.scaling
+    );
+
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[growth]]\ncell = \"unknown-cell\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let err = format!(
+        "{:#}",
+        pages(
+            &run,
+            &["plain"],
+            &[],
+            None,
+            Some(&no_bars),
+            Some(&bad_growth),
+            &FailingMetrics::default(),
+        )
+        .err()
+        .unwrap()
+    );
+    assert!(
+        err.contains("growth") && err.contains("unknown-cell"),
+        "{err}"
+    );
+}
+
+#[test]
+fn report_diagnoses_missing_explicit_growth_pairs_and_distinguishes_filtered_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let explicit_16 = dir.path().join("explicit-16.toml");
+    fs::write(
+        &explicit_16,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 16\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let other_cell = dir.path().join("other-cell.toml");
+    fs::write(
+        &other_cell,
+        "[[growth]]\ncell = \"admitted\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 16\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+
+    let valgrind_8_64_512 = results(
+        &[],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_310.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let missing = pages(
+        &valgrind_8_64_512,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&explicit_16),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(missing.code, 1, "{}", missing.scaling);
+    assert!(
+        missing.scaling.contains("### Growth gate: FAIL"),
+        "{}",
+        missing.scaling
+    );
+    assert!(
+        missing.scaling.contains("Not judged:")
+            && missing.scaling.contains("not run at 16 workers"),
+        "{}",
+        missing.scaling
+    );
+    assert!(
+        missing.failures.contains("`plain` (512/16, valgrind_instructions_per_decision): not judged (not run at 16 workers)"),
+        "{}",
+        missing.failures
+    );
+
+    let filtered = pages(
+        &valgrind_8_64_512,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&other_cell),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(filtered.code, 0, "{}", filtered.failures);
+
+    let perf_only = results(
+        &[],
+        &[
+            ("plain/8/user_instructions_per_decision", &[2_300.0]),
+            ("plain/64/user_instructions_per_decision", &[2_310.0]),
+            ("plain/512/user_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let perf_out = pages(
+        &perf_only,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(perf_out.code, 0, "{}", perf_out.failures);
+    assert!(
+        perf_out.scaling.contains("Not judged:")
+            && perf_out
+                .scaling
+                .contains("`plain` (512/8, valgrind_instructions_per_decision):"),
+        "{}",
+        perf_out.scaling
+    );
+
+    let broken_valgrind = results(
+        &[],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[0.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_310.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let broken_out = pages(
+        &broken_valgrind,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(broken_out.code, 1, "{}", broken_out.scaling);
+    assert!(
+        broken_out.scaling.contains("### Growth gate: FAIL"),
+        "{}",
+        broken_out.scaling
+    );
+    assert!(
+        broken_out
+            .failures
+            .contains("`plain` (512/8, valgrind_instructions_per_decision):"),
+        "{}",
+        broken_out.failures
+    );
+}

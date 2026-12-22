@@ -16,7 +16,7 @@ use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
     document::{operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
-    service::worker_follower::{LinkKeeper, PemFile, Tls},
+    service::worker_follower::{ClientIdentity, LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
 };
 use smg_mcp::McpOrchestrator;
@@ -437,15 +437,37 @@ fn gateway_name(hostname: Option<String>, port: u16) -> String {
 }
 
 const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
+const CONTROLLER_CERT: &str = "--grand-central-client-cert-path";
+const CONTROLLER_KEY: &str = "--grand-central-client-key-path";
 
-fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
-    let Some(path) = &config.grand_central_ca_cert_path else {
-        return Ok(None);
+pub(crate) fn controller_tls(cfg: &RouterConfig) -> Result<(Option<Tls>, Option<String>), String> {
+    let paths = (
+        cfg.grand_central_ca_cert_path.as_ref(),
+        cfg.grand_central_client_cert_path.as_ref(),
+        cfg.grand_central_client_key_path.as_ref(),
+    );
+    let req = |a, b| Err(format!("Grand Central: {a} requires {b}"));
+    let (ca, pair) = match paths {
+        (None, None, None) => return Ok((None, None)),
+        (None, Some(_), _) => return req(CONTROLLER_CERT, CONTROLLER_ROOT),
+        (None, None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_ROOT),
+        (Some(ca), None, None) => (ca, None),
+        (Some(ca), Some(c), Some(k)) => (ca, Some((c, k))),
+        (Some(_), Some(_), None) => return req(CONTROLLER_CERT, CONTROLLER_KEY),
+        (Some(_), None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_CERT),
     };
-    let root = PemFile::of(CONTROLLER_ROOT, path.clone());
+    let root = PemFile::of(CONTROLLER_ROOT, ca.clone());
     root.check_as_root()
-        .map_err(|unusable| format!("Grand Central: {unusable}"))?;
-    Ok(Some(Tls::of(root, None)))
+        .map_err(|e| format!("Grand Central: {e}"))?;
+    let Some((c, k)) = pair else {
+        return Ok((Some(Tls::of(root, None)), None));
+    };
+    let id = ClientIdentity::of(
+        PemFile::of(CONTROLLER_CERT, c.clone()),
+        PemFile::of(CONTROLLER_KEY, k.clone()),
+    );
+    let subject = id.check().map_err(|e| format!("Grand Central: {e}"))?;
+    Ok((Some(Tls::of(root, Some(id))), Some(subject)))
 }
 
 type SpecInForce = (PolicySpec, AppliedSpec);
@@ -1214,8 +1236,8 @@ impl AppContextBuilder {
         };
         {
             use smg_grand_central::{
-                service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
-                worker_host::Objects,
+                document::OverloadSwitch, service::worker_follower::WorkerFollowerSettings,
+                store::MemoryStore, worker_host::Objects,
             };
 
             let unset = |field: &str| format!("{field} must be set before the worker follower");
@@ -1236,9 +1258,14 @@ impl AppContextBuilder {
                 .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::clone(&followed_cache));
             let objects = Arc::new(objects);
-            let tls = controller_tls(config)?;
-            let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
-            let dial = if tls.is_some() { ", under TLS" } else { "" };
+            let (tls, subject) = controller_tls(config)?;
+            let name = subject
+                .unwrap_or_else(|| gateway_name(std::env::var("HOSTNAME").ok(), config.port));
+            let dial = match &tls {
+                Some(tls) if tls.identity.is_some() => ", under mutual TLS",
+                Some(_) => ", under TLS",
+                None => "",
+            };
             info!(
                 "Grand Central: gateway {name} follows the workers of the controller at {address}{dial}"
             );
@@ -1247,8 +1274,19 @@ impl AppContextBuilder {
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
+            objects.state_overload_switch(
+                &store,
+                engine.spec().overload_switch() != OverloadSwitch::Off,
+                &|| false,
+            );
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
-            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
+            let followed_windows =
+                pd_admission::FollowedDecodeWindows::new(registry, config.disable_pd_admission);
+            let followed_registry = Arc::clone(registry);
+            let followed_objects = Arc::clone(&objects);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
+                followed_windows.drain(&followed_registry, &followed_objects);
+            });
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
@@ -1371,6 +1409,10 @@ impl AppContextBuilder {
         let orchestrator = McpOrchestrator::new(config)
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
+        if let Some(mcp_config) = router_config.mcp_config.as_ref() {
+            orchestrator
+                .note_configured_static_servers(mcp_config.servers.iter().map(|s| s.name.clone()));
+        }
 
         mcp_orchestrator_lock
             .set(Arc::new(orchestrator))

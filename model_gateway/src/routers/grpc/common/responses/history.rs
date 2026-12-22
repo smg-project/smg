@@ -25,10 +25,20 @@ use super::{
 use crate::routers::{
     common::{
         persistence_utils::split_stored_message_content,
-        responses_compat::lower_responses_request_for_local_backend,
+        responses_compat::lower_responses_request_for_local_backend_mapped,
     },
     error,
 };
+
+pub(crate) struct LoadedHistory {
+    pub request: ResponsesRequest,
+    /// Maps each `request.input` item index to the caller's submitted `input` index,
+    /// or `None` for replayed history, text inputs, and gateway-appended items.
+    pub input_item_indices: Vec<Option<usize>>,
+}
+
+pub(crate) const CONVERSATION_NOT_FOUND_CODE: &str = "conversation_not_found";
+pub(crate) const ITEM_NOT_FOUND_CODE: &str = "item_not_found";
 
 /// A cut window begins at its first turn boundary (a client message, or a call with its output).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
@@ -51,11 +61,22 @@ impl ResponsesContext {
 }
 
 /// A previous response or a conversation of another tenant answers as a missing one does.
+#[cfg(test)]
 pub(crate) async fn load_history(
     stores: HistoryStores<'_>,
     request: &ResponsesRequest,
     tenant: Option<&str>,
 ) -> Result<ResponsesRequest, Response> {
+    load_history_mapped(stores, request, tenant)
+        .await
+        .map(|loaded| loaded.request)
+}
+
+pub(crate) async fn load_history_mapped(
+    stores: HistoryStores<'_>,
+    request: &ResponsesRequest,
+    tenant: Option<&str>,
+) -> Result<LoadedHistory, Response> {
     let mut history: Vec<ResponseInputOutputItem> = Vec::new();
     let mut continues = false;
 
@@ -76,6 +97,10 @@ pub(crate) async fn load_history(
         continues = true;
     }
 
+    let own_len = match &request.input {
+        ResponseInput::Items(items) => Some(items.len()),
+        ResponseInput::Text(_) => None,
+    };
     let mut loaded = request.clone();
     if continues {
         let own_input = std::mem::replace(&mut loaded.input, ResponseInput::Items(Vec::new()));
@@ -114,9 +139,20 @@ pub(crate) async fn load_history(
         }
     }
 
+    // After chain pruning above, the caller's items are the final `own_len` items.
+    let own_start = match (&loaded.input, own_len) {
+        (ResponseInput::Items(items), Some(len)) if continues => items.len().saturating_sub(len),
+        _ => 0,
+    };
     // The caller's `request` stays untouched for persistence, so later turns can replay its
     // `additional_tools` and `agent_message` items.
-    lower_responses_request_for_local_backend(&mut loaded)?;
+    let kept = lower_responses_request_for_local_backend_mapped(&mut loaded)?;
+    let input_item_indices = match (&loaded.input, own_len) {
+        (ResponseInput::Items(items), Some(_)) => (0..items.len())
+            .map(|i| kept.as_deref().map_or(i, |m| m[i]).checked_sub(own_start))
+            .collect(),
+        _ => Vec::new(),
+    };
     if continues && loaded.tool_choice.is_none() {
         loaded.normalize();
     }
@@ -130,7 +166,10 @@ pub(crate) async fn load_history(
         "Loaded conversation history"
     );
 
-    Ok(loaded)
+    Ok(LoadedHistory {
+        request: loaded,
+        input_item_indices,
+    })
 }
 
 pub(crate) fn current_input_items(input: ResponseInput) -> Vec<ResponseInputOutputItem> {
@@ -356,7 +395,7 @@ async fn conversation_items(
         })?;
     if !conversation.is_some_and(|conversation| conversation.is_visible_to(tenant)) {
         return Err(error::not_found(
-            "conversation_not_found",
+            CONVERSATION_NOT_FOUND_CODE,
             format!(
                 "Conversation '{conversation_id}' not found. Please create the conversation first using the conversations API."
             ),
@@ -492,7 +531,7 @@ async fn resolve_item_references(
         }
         let Some(candidate) = at.and_then(|at| held.as_ref()?.items.get(at)) else {
             return Err(error::not_found(
-                "item_not_found",
+                ITEM_NOT_FOUND_CODE,
                 format!("Item with id '{id}' not found."),
             ));
         };

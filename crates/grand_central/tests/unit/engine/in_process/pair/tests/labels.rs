@@ -59,10 +59,18 @@ fn seeing(carries: [&[bool]; 2], sees: impl Fn(usize, usize) -> bool) -> Host {
     let mut host = carrying(gold("round_robin", "round_robin"), carries);
     let said = |side: usize, list: &Arc<[Arc<dyn Worker>]>| {
         let mut places = 0..;
-        PublishedList::with_facts(Arc::clone(list), |_| FixedFacts {
-            vision: sees(side, places.next().expect("a place")),
-            ..FixedFacts::default()
-        })
+        let facts = list
+            .iter()
+            .map(|_| FixedFacts {
+                vision: sees(side, places.next().expect("a place")),
+                ..FixedFacts::default()
+            })
+            .collect();
+        PublishedList::stating_with_summary(
+            Arc::clone(list),
+            facts,
+            smg_worker::runtime::PoolRoutingSummary::from_workers(list),
+        )
     };
     host.lists = [said(0, &host.prefills), said(1, &host.decodes)];
     host
@@ -486,7 +494,6 @@ fn decided_behind_a_pick(passed: bool) -> Decision {
     let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
     let admission = serde_json::from_value(written).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
-    document.view.max_report_age_ms = Some(15_000);
     let binding = &mut document.bindings[0];
     binding.admission = Some("batch".to_owned());
     let mut overload = binding.overload.take().unwrap_or_default();

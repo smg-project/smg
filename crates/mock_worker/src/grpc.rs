@@ -4,7 +4,11 @@
 use std::{
     collections::VecDeque,
     convert::Infallible,
+    fmt::Write as _,
+    fs::{self, File},
     future::{pending, ready, Future},
+    io::{self, Cursor},
+    path::{Path, PathBuf},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -19,6 +23,7 @@ use axum::{
 };
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
+use sha2::{Digest, Sha256};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -33,6 +38,7 @@ use tonic_health::pb::{
     health_server::{Health, HealthServer},
     HealthCheckRequest, HealthCheckResponse,
 };
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{
     admin_ops::{AdminOps, Call, Media, ProfileOptions},
@@ -73,7 +79,8 @@ fn recorded_model() -> Option<RecordedModel> {
 }
 
 fn own_tokenizer(cfg: &Config) -> bool {
-    !cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id
+    cfg.advertised_tokenizer_path.is_some()
+        || (!cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id)
 }
 
 fn state_tokenizer(cfg: &Config, args: Option<&mut prost_types::Struct>, key: &str) {
@@ -85,11 +92,9 @@ fn state_tokenizer(cfg: &Config, args: Option<&mut prost_types::Struct>, key: &s
     let Some(entry) = args.and_then(|args| args.fields.get_mut(key)) else {
         return;
     };
-    if let Some(Kind::StringValue(path)) = &mut entry.kind {
-        path.clone_from(&cfg.tokenizer_path);
-    } else {
-        entry.kind = Some(Kind::StringValue(cfg.tokenizer_path.clone()));
-    }
+    entry.kind = Some(Kind::StringValue(
+        cfg.advertised_tokenizer_path().to_string(),
+    ));
 }
 
 pub async fn serve(cfg: Arc<Config>, host: String, port: u16) {
@@ -428,7 +433,7 @@ async fn serve_on(
 
 /// tonic ignores its own `tcp_nodelay` for a caller-provided incoming stream, and with Nagle on the
 /// first token waits for the gateway's delayed ACK (~40 ms).
-fn connections(listener: TcpListener) -> impl Stream<Item = std::io::Result<TcpStream>> {
+fn connections(listener: TcpListener) -> impl Stream<Item = io::Result<TcpStream>> {
     TcpListenerStream::new(listener).map(|conn| {
         if let Ok(stream) = &conn {
             if let Err(e) = stream.set_nodelay(true) {
@@ -790,13 +795,95 @@ pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame, Status>> +
 pub(crate) type TokenizerStream =
     Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
 
-fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
-    if own_tokenizer(cfg) {
-        return Ok(None);
+const TOKENIZER_CHUNK_SIZE: usize = 64 * 1024;
+const TOKENIZER_FILES: [&str; 15] = [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "config.json",
+    "generation_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer.model",
+    "tiktoken.model",
+    "tekken.json",
+    "chat_template.json",
+    "preprocessor_config.json",
+    "image_preprocessing.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
+];
+const TOKENIZER_SUFFIXES: [&str; 3] = [".tiktoken", ".jinja", ".model"];
+
+async fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
+    if !own_tokenizer(cfg) {
+        if let Some(fetch) = script::recorded_fetch(call) {
+            return fetch.map(|recorded| Some(tokenizer_chunks(recorded)));
+        }
     }
-    script::recorded_fetch(call)
-        .map(|fetch| fetch.map(tokenizer_chunks))
-        .transpose()
+    match cfg.tokenizer_bundle.as_deref() {
+        Some(dir) => bundle_tokenizer(dir.to_path_buf()).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn bundle_tokenizer(dir: PathBuf) -> Result<TokenizerStream, Status> {
+    let (zip, sha256) = tokio::task::spawn_blocking(move || {
+        zip_dir(&dir)
+            .map_err(|e| Status::internal(format!("tokenizer bundle {}: {e}", dir.display())))
+    })
+    .await
+    .map_err(|e| Status::internal(format!("tokenizer bundle task failed: {e}")))??;
+    let mut chunks: Vec<_> = zip
+        .chunks(TOKENIZER_CHUNK_SIZE)
+        .map(|data| common::GetTokenizerChunk {
+            data: data.to_vec(),
+            sha256: String::new(),
+        })
+        .collect();
+    if let Some(last) = chunks.last_mut() {
+        last.sha256 = sha256;
+    }
+    Ok(Box::pin(stream::iter(chunks.into_iter().map(Ok))))
+}
+
+fn is_tokenizer_file(name: &str) -> bool {
+    TOKENIZER_FILES.contains(&name)
+        || TOKENIZER_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+fn zip_dir(dir: &Path) -> io::Result<(Vec<u8>, String)> {
+    let mut files: Vec<(String, PathBuf)> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok().map(|n| (n, e.path())))
+        .filter(|(n, _)| is_tokenizer_file(n))
+        .collect();
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no tokenizer files found",
+        ));
+    }
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .unix_permissions(0o644);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, path) in &files {
+        writer.start_file(name, options).map_err(io::Error::other)?;
+        io::copy(&mut File::open(path)?, &mut writer)?;
+    }
+    let zip = writer.finish().map_err(io::Error::other)?.into_inner();
+    let sha256 = Sha256::digest(&zip)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+    Ok((zip, sha256))
 }
 
 fn tokenizer_chunks(mut recorded: impl Buf + Send + 'static) -> TokenizerStream {
@@ -2066,6 +2153,7 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
             != current.engine_silence_ms.map(|ms| ms / 1000)
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
+        || last.dp_rank_mask != current.dp_rank_mask
 }
 
 /// Rate noise is no change; a move of 5 % or 50 tokens per second is, as in the engine servicer's
@@ -2168,6 +2256,8 @@ impl RankLoadSource {
             record.prefill_pending_tokens = Some(pending_u32(&rank.prefill_pending));
         }
         record.dp_rank_count = Some(self.dp_rank_count);
+        record.dp_rank_mask =
+            smg_grpc_client::engine_load::dp_rank_mask(self.dp_rank_count as usize);
         Some(LoadSample {
             record,
             values: fields.values.unwrap_or_else(|| Arc::clone(&self.values)),
@@ -2910,7 +3000,7 @@ mod tests {
             .expect("stop")
             .into_inner();
         assert!(stopped.success, "{}", stopped.message);
-        let files: Vec<_> = std::fs::read_dir(&traces)
+        let files: Vec<_> = fs::read_dir(&traces)
             .expect("the output directory")
             .map(|entry| entry.expect("entry").path())
             .collect();
@@ -3369,6 +3459,7 @@ mod tests {
                 start_sequence_number: 0,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
             }))
             .await
             .expect("subscribed")
@@ -3967,6 +4058,7 @@ mod tests {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only,
+                content_hashes_only: false,
             }))
         };
         let refused = subscribe(false).await.err().expect("no KV events");
@@ -3988,6 +4080,7 @@ mod tests {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: false,
+                content_hashes_only: false,
             }))
             .await
             .expect("subscribed")
@@ -4444,6 +4537,48 @@ mod tests {
         assert!(load_changed(&last, &with(Some(22_000.0))), "5 % more");
         assert!(load_changed(&last, &with(None)), "expired");
         assert!(load_changed(&with(None), &last), "appeared");
+    }
+
+    #[tokio::test]
+    async fn dp_rank_mask_stamps_sample_bounds_and_triggers_load_changed() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        for (count, expected) in [
+            (0, None),
+            (1, Some(0b1)),
+            (2, Some(0b11)),
+            (63, Some((1_u64 << 63) - 1)),
+            (64, Some(u64::MAX)),
+            (65, None),
+        ] {
+            let mut source = load_source(engine.clone(), 0);
+            source.dp_rank_count = count;
+            for core_only in [false, true] {
+                let sample = source.sample(core_only).expect("sample");
+                assert_eq!(sample.record.dp_rank_count, Some(count));
+                assert_eq!(
+                    sample.record.dp_rank_mask, expected,
+                    "count={count}, core_only={core_only}"
+                );
+            }
+        }
+
+        let first = common::EngineLoad {
+            dp_rank_count: Some(2),
+            dp_rank_mask: Some(0b0011),
+            ..Default::default()
+        };
+        let remapped = common::EngineLoad {
+            dp_rank_mask: Some(0b1100),
+            ..first.clone()
+        };
+        let unmasked = common::EngineLoad {
+            dp_rank_mask: None,
+            ..first.clone()
+        };
+        assert!(!load_changed(&first, &first));
+        assert!(load_changed(&first, &remapped));
+        assert!(load_changed(&first, &unmasked));
+        assert!(load_changed(&unmasked, &first));
     }
 
     #[test]

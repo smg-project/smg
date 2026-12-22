@@ -2,7 +2,6 @@
 # 100 and 1 as band -100.
 apiVersion: smg.policy/v1
 view:
-  max_report_age_ms: 5000
   priority:
     header: x-smg-priority
     values: { "0": 100, "1": -100 }

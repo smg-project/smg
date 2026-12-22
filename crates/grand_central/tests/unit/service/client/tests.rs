@@ -38,8 +38,8 @@ use super::{
     MAX_REQUEST_ID, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::service::proto::{
-    busy, Completed, Credit, Dispatched, EncodePlaced, LeaderInfo, LeaderRequest, NotLeader,
-    Released, RequestFacts, Target, VetoAssertion,
+    busy, Completed, Credit, Dispatched, EncodePlaced, HashKind, LeaderInfo, LeaderRequest,
+    ModelHashing, NotLeader, Released, RequestFacts, Target, VetoAssertion,
 };
 
 const SHORT: Duration = Duration::from_millis(300);
@@ -1539,5 +1539,96 @@ async fn a_frame_below_the_floor_on_the_way_to_a_streams_end_is_refused() {
     assert!(
         matches!(refused, Err(Error::BelowFloor { term: 1, floor: 2 })),
         "a frame below the floor is refused on the way to a stream's end: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_decide_open_still_applies_and_clears_welcome_hashing() {
+    struct FixedLeader(LeaderInfo);
+    impl UnaryService<LeaderRequest> for FixedLeader {
+        type Response = LeaderInfo;
+        type Future = Ready<Result<tonic::Response<Self::Response>, Status>>;
+
+        fn call(&mut self, _request: Request<LeaderRequest>) -> Self::Future {
+            ready(Ok(tonic::Response::new(self.0.clone())))
+        }
+    }
+
+    async fn serve(
+        term: u64,
+        hashing: Vec<ModelHashing>,
+    ) -> (Endpoint, JoinSet<Result<(), tonic::transport::Error>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a listener");
+        let address = listener.local_addr().expect("its address");
+        let answer = Router::new().fallback(move |request: axum::extract::Request| {
+            let hashing = hashing.clone();
+            async move {
+                match request.uri().path().rsplit('/').next() {
+                    Some("Leader") => {
+                        let info = LeaderInfo {
+                            term,
+                            protocol_max: PROTOCOL_VERSION,
+                            ..LeaderInfo::default()
+                        };
+                        Grpc::new(tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default())
+                            .unary(FixedLeader(info), request)
+                            .await
+                            .map(Body::new)
+                    }
+                    Some("Session") => {
+                        let welcome = Welcome {
+                            hashing,
+                            ..Welcome::default()
+                        };
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(one_frame(term, controller_frame::Frame::Welcome(welcome)))
+                            .expect("a response")
+                    }
+                    _ => Status::unavailable("decide refused").into_http::<Body>(),
+                }
+            }
+        });
+        let mut serving = JoinSet::new();
+        serving.spawn(
+            Server::builder()
+                .add_routes(Routes::from(answer))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+        let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
+        (endpoint, serving)
+    }
+
+    let sized = |block_size| {
+        vec![ModelHashing {
+            model: "model-a".to_owned(),
+            block_size,
+            kind: HashKind::Token.into(),
+            seed_rule: String::new(),
+        }]
+    };
+    let peer = Peer::hashing(1, sized(256));
+    let link = peer.link.clone();
+    assert_eq!(link.hashing_block_size("model-a"), Some(256));
+
+    let (updated, _serving1) = serve(10, sized(64)).await;
+    let err = link.redial(updated, "gateway-1").await;
+    assert!(err.is_err(), "decide open should fail: {err:?}");
+    assert!(!link.stands());
+    assert_eq!(
+        link.hashing_block_size("model-a"),
+        Some(64),
+        "accepted Welcome.hashing must stand even if Decide fails to open"
+    );
+
+    let (cleared, _serving2) = serve(11, Vec::new()).await;
+    let err = link.redial(cleared, "gateway-1").await;
+    assert!(err.is_err(), "decide open should fail: {err:?}");
+    assert_eq!(
+        link.hashing_block_size("model-a"),
+        None,
+        "an empty Welcome.hashing must clear obsolete sizes even if Decide fails to open"
     );
 }

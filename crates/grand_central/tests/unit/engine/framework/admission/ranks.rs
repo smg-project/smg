@@ -9,10 +9,15 @@ use smg_worker::{
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
-use super::{super::Held, *};
+use super::{
+    super::{DeferredPayloads, Held},
+    *,
+};
 use crate::load::load_report::tests::{poll_steps, ranked_load};
 
 const ADDRESS: &str = "http://worker:8000";
+/// The poll interval of the cases that poll.
+const INTERVAL: Duration = Duration::from_secs(15);
 
 fn pushing(url: &str, start: Instant) -> (Room, Arc<WorkerMonitor>) {
     let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 100.0, None)], 0);
@@ -56,18 +61,6 @@ async fn each_push_of_one_rank_restates_the_workers_part() {
     }
 }
 
-#[tokio::test]
-async fn a_report_is_stale_by_its_silent_rank_while_another_rank_pushes() {
-    let start = Instant::now();
-    let (room, monitor) = pushing(ADDRESS, start);
-    push(&room, &monitor, 1, start);
-    room.staffed(&monitor.load_snapshot(), start);
-    assert_eq!(room.first(), (2.0, 100.0, 1));
-    let stale = start + MAX_AGE + Duration::from_secs(1);
-    push(&room, &monitor, 2, stale);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "rank 1 is past the bound");
-}
-
 fn snapshot(room: &Room, pushed: Instant, ranks: &[(i32, Option<Instant>)]) -> Arc<LoadSnapshot> {
     let url = room.workers[0].url().to_owned();
     LoadSnapshot::from_loads_for_test(vec![(url, ranked_load(pushed, ranks))])
@@ -109,15 +102,15 @@ async fn two_polls_that_carry_the_same_push_each_refresh_the_quiet_rank() {
         connection_mode: ConnectionMode::Http,
     };
     let tick = now - Duration::from_secs(1);
-    let (room, monitor) = pushing(&url, tick - MAX_AGE);
+    let (room, monitor) = pushing(&url, tick - INTERVAL);
     push(&room, &monitor, 2, now);
     let loads = monitor.load_snapshot();
     room.staffed(&loads, now);
-    assert_eq!(room.first(), (0.0, 0.0, 0));
+    assert_eq!(room.first(), (3.0, 100.0, 1));
     let (_, pushed) = loads.report(&url).expect("rank 0 pushed");
     let mut totals = Vec::new();
     for _ in 0..2 {
-        poll_group_once_for_test(&monitor, &group, MAX_AGE, tick).await;
+        poll_group_once_for_test(&monitor, &group, INTERVAL, tick).await;
         let polled = monitor.load_snapshot();
         let (report, at) = polled.report(&url).expect("the poll answered");
         assert_eq!(at, pushed);
@@ -154,10 +147,69 @@ fn admission_reads_each_change_at_the_last_push_instant_once() {
     let mut held = Held::of(&worker);
     let clock = DecisionClock::new();
     let pushed = Instant::now() + Duration::from_secs(1);
+    let mut payloads = DeferredPayloads::default();
     for (step, (report, expected)) in poll_steps(pushed).enumerate() {
         let reports = report.into_iter().map(|row| (worker.url().to_owned(), row));
         let snapshot = LoadSnapshot::from_loads_for_test(reports.collect());
-        let new = held.read(None, Some(&snapshot), &clock, &[]);
-        assert_eq!(new, expected.is_some(), "publication {step}");
+        let new = held.read(None, Some(&snapshot), &clock, &[], &mut payloads);
+        assert_eq!(new, Some(expected.is_some()), "publication {step}");
     }
+}
+
+#[tokio::test]
+async fn equal_age_buffered_burst_reports_update_admission_counts_across_publications() {
+    let worker = ready_worker("grpc://burst-equal-age:9000", MODEL);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("a free address");
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let mut held = Held::of(&worker);
+    let clock = DecisionClock::new();
+    let mut payloads = DeferredPayloads::default();
+    let burst_start = Instant::now();
+    let t1 = burst_start + Duration::from_millis(20);
+    let t2 = burst_start + Duration::from_millis(80);
+
+    let first = EngineLoad {
+        running_requests: 1,
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &first, t1, burst_start);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    assert_eq!(
+        held.read(None, Some(&snap1), &clock, &[], &mut payloads),
+        Some(true)
+    );
+    assert_eq!(held.report.expect("first report").0.row.running, 1);
+
+    let second = EngineLoad {
+        running_requests: 5,
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &second, t2, burst_start);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    assert_eq!(
+        snap1.report(worker.url()).expect("first").1,
+        snap2.report(worker.url()).expect("second").1,
+        "equal-age records in one burst keep the same conservative sampled_at"
+    );
+    assert_eq!(
+        held.read(None, Some(&snap2), &clock, &[], &mut payloads),
+        Some(true),
+        "second equal-age report in a buffered burst must not be deduplicated"
+    );
+    assert_eq!(held.report.expect("second report").0.row.running, 5);
 }

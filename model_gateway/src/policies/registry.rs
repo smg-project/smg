@@ -14,7 +14,7 @@ use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
-    document::{AppliedSpec, Needs, PolicySpec},
+    document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
     engine::{Engine, InProcess, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
@@ -142,6 +142,7 @@ impl TextNeeds {
     /// No text question reads this bit: a route holding the body reads the id off the request and
     /// renders no text for it.
     const REQUEST_ID: u8 = 1 << 4;
+    const OUTPUT_LIMIT: u8 = 1 << 5;
 
     fn of(policy: &dyn LoadBalancingPolicy) -> Self {
         Self::from_answers(
@@ -182,7 +183,10 @@ impl TextNeeds {
     }
 
     fn of_spec(spec: &AppliedSpec) -> Self {
-        let text = Self::of_document(spec.needs());
+        let mut text = Self::of_document(spec.needs());
+        if spec.reads_output_limit() {
+            text.0 |= Self::OUTPUT_LIMIT;
+        }
         if spec.reads_request_id() {
             Self(text.0 | Self::REQUEST_ID)
         } else {
@@ -797,6 +801,11 @@ impl PolicyRegistry {
         self.controller.get()?.get()
     }
 
+    #[inline]
+    pub(crate) fn dispatch_shed(&self, workers: &WorkerRegistry) -> bool {
+        self.controller.get().is_none() && workers.overload_shed_enabled()
+    }
+
     pub(crate) fn controller_answer_wait(&self) -> Duration {
         self.controller_answer_wait
     }
@@ -816,6 +825,7 @@ impl PolicyRegistry {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let shed = RouterConfig::shed_word_of(&document);
+        let overload_on = spec.overload_switch() != OverloadSwitch::Off;
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
@@ -832,7 +842,16 @@ impl PolicyRegistry {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false
         });
+        // Lower vetoes before writing the shed word and raise them after so readers never pair a
+        // new shed word with vetoes the old document suppressed.
+        let under = self.controller();
+        if let Some(under) = under.as_deref().filter(|_| !overload_on) {
+            under.state_overload_switch(false);
+        }
         workers.set_overload_shed(shed);
+        if let Some(under) = under.as_deref().filter(|_| overload_on) {
+            under.state_overload_switch(true);
+        }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.
         if let Some(owner) = trees.get() {
@@ -1318,6 +1337,9 @@ impl PolicyRegistry {
 
     /// Whether a route reads this request's body before it sends the request on.
     pub fn any_policy_needs_request_body(&self, headers: Option<&HeaderMap>) -> bool {
+        if self.text_needs.load(Ordering::Acquire) & TextNeeds::OUTPUT_LIMIT != 0 {
+            return true;
+        }
         self.read_text_needs(headers, TextNeeds::reads_body)
     }
 
@@ -1382,6 +1404,16 @@ impl PolicyRegistry {
     pub(crate) fn pair_needs_request_text(&self) -> bool {
         self.get_prefill_policy().needs_request_text()
             || self.get_decode_policy().needs_request_text()
+    }
+
+    pub(crate) fn single_needs_prompt_size(&self) -> bool {
+        self.engine().is_some_and(|engine| {
+            engine
+                .spec()
+                .engine()
+                .needs_for_phase(Phase::Single)
+                .prompt_size
+        })
     }
 
     /// Whether `worker`'s stream carries its KV events into its model's
@@ -1480,7 +1512,16 @@ impl PolicyRegistry {
     }
 
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
-        if !self.classic || worker_urls.is_empty() {
+        if worker_urls.is_empty() {
+            return;
+        }
+        if !self.classic {
+            if let Some(engine) = self.engine() {
+                engine.forget_prefixes(worker_urls);
+            }
+            if let Some(trees) = self.lent_trees.get() {
+                trees.forget_workers(worker_urls);
+            }
             return;
         }
         let mut policies = Vec::new();
@@ -1900,6 +1941,74 @@ mod tests {
         let reading_encode = under(three_sides, round_robin(), None);
         let streams = [false, false, false, true];
         assert_eq!(asked(&reading_encode), (streams, false, true));
+    }
+
+    #[test]
+    fn under_the_engine_an_uncached_tokens_match_streams_kv_events_for_its_estimated_role() {
+        let under = |bindings: &str| {
+            let text = format!(
+                r#"{{
+                  "apiVersion": "smg.policy/v1",
+                  "profiles": {{
+                    "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+                    "cold": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                    "side": {{ "filter": ["healthy"], "pick": "round-robin" }}
+                  }},
+                  "bindings": [{bindings}]
+                }}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+            let config = RouterConfig {
+                grand_central: true,
+                ..RouterConfig::default()
+            };
+            let stages = config.stage_table(None);
+            let spec = config
+                .hosted_policy(&document, &stages)
+                .expect("the gateway takes the document");
+            let registry =
+                PolicyRegistry::for_engine(PolicyConfig::RoundRobin, config.routing_key_override);
+            registry.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+            registry
+        };
+        let asked = |registry: &PolicyRegistry, model: &str| {
+            let stream = |kind| {
+                registry.worker_needs_kv_events(
+                    worker_with_model_aliases("grpc://w:9000", model, &[], kind).as_ref(),
+                )
+            };
+            [
+                stream(WorkerType::Prefill),
+                stream(WorkerType::Decode),
+                stream(WorkerType::Regular),
+                stream(WorkerType::Encode),
+            ]
+        };
+
+        let single = under(
+            r#"{ "match": { "model": "chat-*", "uncached_tokens": { "max": 32 } }, "profile": "warm" },
+               { "match": { "model": "chat-*" }, "profile": "cold" }"#,
+        );
+        assert_eq!(asked(&single, "chat-1"), [true, false, true, false]);
+        assert_eq!(asked(&single, "other"), [false; 4]);
+
+        let pair = under(
+            r#"{ "match": { "model": "pd-*", "uncached_tokens": { "max": 32 } },
+                 "plan": "pd-pair", "profile": { "prefill": "warm", "decode": "side" } },
+               { "match": { "model": "pd-*" },
+                 "plan": "pd-pair", "profile": { "prefill": "cold", "decode": "side" } }"#,
+        );
+        assert_eq!(asked(&pair, "pd-1"), [true, false, false, false]);
+        assert_eq!(asked(&pair, "other"), [false; 4]);
+
+        let epd = under(
+            r#"{ "match": { "model": "epd-*", "uncached_tokens": { "max": 32 } },
+                 "plan": "epd", "profile": { "encode": "side", "prefill": "warm", "decode": "side" } },
+               { "match": { "model": "epd-*" },
+                 "plan": "epd", "profile": { "encode": "side", "prefill": "cold", "decode": "side" } }"#,
+        );
+        assert_eq!(asked(&epd, "epd-1"), [true, false, false, false]);
+        assert_eq!(asked(&epd, "other"), [false; 4]);
     }
 
     #[test]
@@ -4054,6 +4163,326 @@ mod tests {
             assert_eq!(reg.pair_needs_request_text(), text, "{name}");
             assert_eq!(reg.classic_made_or_asked(), 0, "{name}");
         }
+    }
+
+    #[test]
+    fn request_prompt_tokens_load_limit_asks_single_and_pair_gateways_for_request_text() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let single_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" } },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "cap" }]
+        }))
+        .expect("single spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(
+            &reg,
+            AppliedSpec::validate(&single_doc).expect("valid single"),
+        );
+        assert!(reg.any_policy_needs_request_text(None));
+        assert!(reg.any_policy_needs_request_body(None));
+        assert!(reg.pair_needs_request_text());
+
+        let output_only_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" } },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "cap" }]
+        }))
+        .expect("output-only spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(
+            &reg,
+            AppliedSpec::validate(&output_only_doc).expect("valid output-only"),
+        );
+        assert!(!reg.any_policy_needs_request_text(None));
+        assert!(reg.any_policy_needs_request_body(None));
+        assert!(reg.any_policy_needs_request_body(Some(&headers_with_tokens("1,2,3"))));
+        assert!(!reg.pair_needs_request_text());
+
+        let pair_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" },
+                "d": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" }
+            },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "prefill": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "d" },
+                "admission": "cap"
+            }]
+        }))
+        .expect("pair spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(&reg, AppliedSpec::validate(&pair_doc).expect("valid pair"));
+        assert!(reg.any_policy_needs_request_text(None));
+        assert!(reg.pair_needs_request_text());
+    }
+
+    #[test]
+    fn an_admission_that_sizes_prompts_asks_for_request_text() {
+        use serde_json::{json, Value};
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            stages::StageRegistry,
+        };
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let catalog = StageRegistry::builtin()
+            .holding_requests()
+            .stating_tenants();
+        let install = |written: Value| {
+            let document: PolicySpec = serde_json::from_value(written).expect("a policy spec");
+            let spec =
+                AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
+            let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+            engine_on(&reg, spec);
+            reg
+        };
+        let single_ordered = |order: &str, metric: &str, enforce: bool| {
+            let mut queue = json!({ "size": 8, "timeout_ms": 1000, "order": order });
+            if order != "fifo" {
+                queue["starvation_threshold_ms"] = json!(500);
+            }
+            let mut scheduler = json!({
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [queue]
+            });
+            if enforce {
+                scheduler["mode"] = json!("enforce");
+            }
+            json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "profiles": { "default": { "pick": "round-robin" } },
+                "admissions": {
+                    "gate": {
+                        "load_limits": {
+                            "single": [{ "limit": 1, "metrics": [{ "name": metric }] }]
+                        },
+                        "scheduler": scheduler
+                    }
+                },
+                "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }]
+            })
+        };
+        let hinted = headers_with_tokens("1,2,3");
+        for (order, metric, enforce, wants) in [
+            ("smallest-first", "sent.requests", true, true),
+            ("smallest-first", "sent.requests", false, false),
+            ("smallest-first", "sent.tokens", false, true),
+            ("first-fit", "sent.tokens", true, true),
+            ("best-fit", "sent.tokens", true, true),
+            ("fifo", "sent.tokens", true, true),
+            ("fifo", "sent.uncached_tokens", true, true),
+            ("fifo", "sent.requests", true, false),
+            ("tenant-fair", "sent.requests", true, false),
+            ("first-fit", "sent.requests", true, false),
+            ("best-fit", "sent.requests", true, false),
+        ] {
+            let reg = install(single_ordered(order, metric, enforce));
+            assert_eq!(
+                reg.any_policy_needs_request_text(None),
+                wants,
+                "single {order} / {metric} enforce={enforce}"
+            );
+            assert_eq!(
+                reg.any_policy_needs_request_body(None),
+                wants,
+                "single body {order} / {metric} enforce={enforce}"
+            );
+            assert_eq!(
+                reg.single_needs_prompt_size(),
+                wants,
+                "single prompt_size {order} / {metric} enforce={enforce}"
+            );
+            assert!(
+                !reg.any_policy_needs_request_body(Some(&hinted)),
+                "hinted tokens stay streamed for {order} / {metric} enforce={enforce}"
+            );
+        }
+
+        let pair_admitted = |admission: Value| {
+            json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "profiles": { "default": { "pick": "round-robin" } },
+                "admissions": { "gate": admission },
+                "bindings": [{
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" },
+                    "admission": "gate"
+                }]
+            })
+        };
+        let pair_queue = |role: &str, metric: &str, order: &str| {
+            let mut queue = json!({ "size": 8, "timeout_ms": 1000, "order": order });
+            if order != "fifo" {
+                queue["starvation_threshold_ms"] = json!(500);
+            }
+            json!({
+                "load_limits": {
+                    role: [{ "limit": 1, "metrics": [{ "name": metric }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [queue]
+                }
+            })
+        };
+        for (name, admission, wants) in [
+            (
+                "smallest-first requests",
+                pair_queue("prefill", "sent.requests", "smallest-first"),
+                true,
+            ),
+            (
+                "first-fit tokens",
+                pair_queue("prefill", "sent.tokens", "first-fit"),
+                true,
+            ),
+            (
+                "best-fit tokens",
+                pair_queue("prefill", "sent.tokens", "best-fit"),
+                true,
+            ),
+            (
+                "prefill uncached",
+                pair_queue("prefill", "sent.uncached_tokens", "fifo"),
+                true,
+            ),
+            (
+                "decode uncached",
+                pair_queue("decode", "sent.uncached_tokens", "fifo"),
+                true,
+            ),
+            (
+                "token rate limit",
+                json!({ "rate_limits": [{ "by": "admission", "tokens_per_minute": 1000 }] }),
+                true,
+            ),
+            (
+                "fifo requests",
+                pair_queue("prefill", "sent.requests", "fifo"),
+                false,
+            ),
+            (
+                "count-only smallest-first requests",
+                json!({
+                    "load_limits": {
+                        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{
+                            "size": 8,
+                            "timeout_ms": 1000,
+                            "starvation_threshold_ms": 500,
+                            "order": "smallest-first"
+                        }]
+                    }
+                }),
+                false,
+            ),
+        ] {
+            let reg = install(pair_admitted(admission));
+            assert_eq!(reg.pair_needs_request_text(), wants, "pair {name}");
+            assert!(!reg.single_needs_prompt_size(), "pair single {name}");
+        }
+
+        let mixed = install(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "default": { "pick": "round-robin" } },
+            "admissions": {
+                "gate": pair_queue("single", "sent.requests", "smallest-first")
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" }
+                },
+                { "match": { "model": "*" }, "profile": "default", "admission": "gate" }
+            ]
+        }));
+        assert!(mixed.any_policy_needs_request_text(None));
+        assert!(!mixed.pair_needs_request_text());
+        assert!(mixed.single_needs_prompt_size());
+
+        let conditional_pair = install(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "view": { "headers": ["x-tier"] },
+            "profiles": { "default": { "pick": "round-robin" } },
+            "admissions": {
+                "gate": pair_queue("prefill", "sent.requests", "smallest-first")
+            },
+            "bindings": [
+                {
+                    "match": {
+                        "model": "*",
+                        "header": { "name": "x-tier", "values": ["vip"] }
+                    },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" }
+                },
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" },
+                    "admission": "gate"
+                }
+            ]
+        }));
+        assert!(conditional_pair.pair_needs_request_text());
+        assert!(!conditional_pair.single_needs_prompt_size());
+        assert!(!PolicyRegistry::new(PolicyConfig::RoundRobin).single_needs_prompt_size());
     }
 
     #[test]

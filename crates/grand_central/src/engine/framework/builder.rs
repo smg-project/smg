@@ -1,5 +1,4 @@
-//! The stages' report reader and the engine's rank decisions must use the same load report age
-//! limit, in milliseconds.
+//! [`Engine::builder`] fixes the stage table number at the start of a build.
 
 use std::sync::Arc;
 
@@ -11,7 +10,6 @@ use crate::{
 
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
-    max_report_age_ms: Option<u64>,
     sent_credits: Vec<Arc<DispatchCredit>>,
     sent_of: Vec<Option<usize>>,
     #[cfg(feature = "in-process")]
@@ -19,21 +17,16 @@ pub(crate) struct EngineBuilder {
 }
 
 impl EngineBuilder {
-    fn new(max_report_age_ms: Option<u64>, stage_table: u64) -> Self {
+    fn new(stage_table: u64) -> Self {
         #[cfg(not(feature = "in-process"))]
         let _ = stage_table;
         Self {
             profiles: Vec::new(),
-            max_report_age_ms,
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table,
         }
-    }
-
-    pub(crate) fn max_report_age_ms(&self) -> Option<u64> {
-        self.max_report_age_ms
     }
 
     /// Reuse the count for matching settings. The engine reports each counted send to
@@ -74,8 +67,8 @@ impl EngineBuilder {
 }
 
 impl Engine {
-    pub(crate) fn builder(max_report_age_ms: Option<u64>, stage_table: u64) -> EngineBuilder {
-        EngineBuilder::new(max_report_age_ms, stage_table)
+    pub(crate) fn builder(stage_table: u64) -> EngineBuilder {
+        EngineBuilder::new(stage_table)
     }
 
     /// In process, the stock table (zero) has no reader of per-row report ages, so rows need no age
@@ -87,7 +80,6 @@ impl Engine {
         needs: Needs,
     ) -> Self {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
-        engine.max_report_age_ms = build.max_report_age_ms;
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();

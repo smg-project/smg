@@ -7,10 +7,11 @@ use std::sync::{
 };
 
 use axum::{
-    http::{header::RETRY_AFTER, HeaderValue},
+    http::{header::RETRY_AFTER, HeaderValue, StatusCode},
     response::Response,
 };
 use rand::RngExt;
+use smg_grand_central::engine::RefusalBlock;
 use smg_worker::{
     health::overload::{
         BRANCH_ALL_OVERLOADED_FALLBACK, BRANCH_ALL_OVERLOADED_SHED, BRANCH_ALL_STALLED_FALLBACK,
@@ -18,6 +19,7 @@ use smg_worker::{
         STAGE_PD_ADMISSION, STAGE_SELECTION,
     },
     identity::basic::Worker,
+    runtime::{PoolRoutingSnapshot, PoolRoutingSummary, RoutingState},
 };
 use tracing::debug;
 
@@ -34,8 +36,7 @@ use crate::{
 static SHED_RETRY_AFTER_SECS: AtomicU64 = AtomicU64::new(10);
 
 /// Client-visible, gateway-owned code for a worker-overload-protection shed.
-pub(crate) const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str =
-    "worker_overload_protection_shed";
+pub(crate) use smg_external_router::error::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE;
 
 /// Sets the Retry-After seconds that shed responses advertise, raised to at least 1.
 pub fn set_shed_retry_after_secs(secs: u64) {
@@ -52,18 +53,49 @@ pub(crate) fn routable_but_for_veto(worker: &dyn Worker) -> bool {
 /// worker-type / connection-mode filter selection used. Unhealthy or circuit-blocked workers must
 /// not suppress the verdict on the ready pool.
 pub fn all_overloaded(candidates: &[Arc<dyn Worker>]) -> bool {
-    selection_overloaded(candidates, false)
+    selection_overloaded(candidates, None, false)
+}
+
+#[inline(always)]
+pub(crate) fn scan_step() {
+    #[cfg(test)]
+    tests::note_selection_scan_step();
 }
 
 pub(crate) fn selection_overloaded(
     candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
     saturated_by_policy: bool,
 ) -> bool {
+    debug_assert!(summary.is_none_or(|s| s.len() == candidates.len()));
+    if let Some(verdict) = summary
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .and_then(|snap| snap.selection_overloaded(saturated_by_policy))
+    {
+        return verdict;
+    }
     let mut ready = candidates
         .iter()
+        .inspect(|_| scan_step())
         .filter(|w| routable_but_for_veto(w.as_ref()))
         .peekable();
     ready.peek().is_some() && (saturated_by_policy || ready.all(|w| w.is_overloaded()))
+}
+
+pub(crate) fn any_available_with(
+    candidates: &[Arc<dyn Worker>],
+    summary: Option<&PoolRoutingSummary>,
+) -> bool {
+    debug_assert!(summary.is_none_or(|s| s.len() == candidates.len()));
+    summary
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .and_then(PoolRoutingSnapshot::has_available)
+        .unwrap_or_else(|| {
+            candidates
+                .iter()
+                .inspect(|_| scan_step())
+                .any(|w| w.is_available())
+        })
 }
 
 /// `None` when not all-overloaded or shedding is off; the caller then steers through
@@ -77,11 +109,16 @@ pub fn shed_if_all_overloaded(
 }
 
 pub(crate) fn selection_shed(model_id: &str) -> Response {
+    selection_shed_with(model_id, None)
+}
+
+pub(crate) fn selection_shed_with(model_id: &str, block: Option<&RefusalBlock>) -> Response {
     shed(
         BRANCH_ALL_OVERLOADED_SHED,
         STAGE_SELECTION,
         "none",
         format!("All workers for model '{model_id}' are overloaded"),
+        block,
     )
 }
 
@@ -110,6 +147,33 @@ pub(crate) enum VetoOutcome {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VetoRead {
+    Published,
+    Live,
+}
+
+fn live_routing_state(worker: &dyn Worker) -> RoutingState {
+    if !(worker.is_healthy() && worker.circuit_breaker_can_execute()) {
+        return RoutingState {
+            healthy: false,
+            can_execute: false,
+            load: 0,
+            processed: 0,
+            overloaded: false,
+            stalled: false,
+        };
+    }
+    RoutingState {
+        healthy: true,
+        can_execute: true,
+        load: worker.load(),
+        processed: 0,
+        overloaded: worker.is_overloaded(),
+        stalled: worker.stall_reason().is_some(),
+    }
+}
+
 pub(crate) fn evaluate_veto_miss(
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
@@ -117,6 +181,7 @@ pub(crate) fn evaluate_veto_miss(
     shedding: bool,
     overload_lifted: bool,
     collect_available: bool,
+    read: VetoRead,
 ) -> VetoOutcome {
     let (mut any_routable, mut any_unvetoed, mut all_overloaded) = (false, false, true);
     let mut available = Vec::new();
@@ -124,7 +189,10 @@ pub(crate) fn evaluate_veto_miss(
     let mut rng = rand::rng();
 
     for worker in candidates {
-        let state = worker.routing_state();
+        let state = match read {
+            VetoRead::Published => worker.routing_state(),
+            VetoRead::Live => live_routing_state(worker.as_ref()),
+        };
         if !(state.healthy && state.can_execute) {
             continue;
         }
@@ -201,7 +269,15 @@ pub fn fallback_if_all_vetoed(
     stage: &'static str,
     shedding: bool,
 ) -> Option<Arc<dyn Worker>> {
-    match evaluate_veto_miss(candidates, model_id, stage, shedding, false, false) {
+    match evaluate_veto_miss(
+        candidates,
+        model_id,
+        stage,
+        shedding,
+        false,
+        false,
+        VetoRead::Published,
+    ) {
         VetoOutcome::Steered(worker) => Some(worker),
         VetoOutcome::AllOverloaded | VetoOutcome::AvailableNow(..) | VetoOutcome::Unavailable => {
             None
@@ -225,6 +301,7 @@ pub fn shed_if_worker_overloaded(
         STAGE_DISPATCH,
         url,
         format!("Worker '{url}' for model '{model_id}' became overloaded before dispatch"),
+        None,
     ))
 }
 
@@ -243,6 +320,7 @@ pub(crate) fn shed_pd_admission(
             "Decode worker '{worker}' for model '{model_id}' could not admit {rooms} \
              request(s) within its running window of {window}"
         ),
+        None,
     )
 }
 
@@ -265,12 +343,24 @@ pub(crate) fn refuse_wider_than_decode_window(
 
 /// Marked non-retryable: no backoff window outlives the poll interval a veto needs to clear, nor
 /// the admission wait a PD admission shed has already spent.
-fn shed(branch: &'static str, stage: &'static str, worker: &str, message: String) -> Response {
+fn shed(
+    branch: &'static str,
+    stage: &'static str,
+    worker: &str,
+    message: String,
+    block: Option<&RefusalBlock>,
+) -> Response {
     Metrics::record_worker_overload_shed(stage);
     debug!(branch, stage, worker, "Overload shed");
     let reason = message.clone();
+    let status = block.map_or(StatusCode::SERVICE_UNAVAILABLE, RefusalBlock::status);
     let mut response =
-        error::service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, message);
+        error::create_error(status, WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, message);
+    if let Some(block) = block {
+        response
+            .headers_mut()
+            .extend(block.headers().iter().cloned());
+    }
     placement::attach_refusal_reason(&mut response, reason);
     response.headers_mut().insert(
         RETRY_AFTER,
@@ -294,3 +384,6 @@ pub(crate) fn least_loaded_uniform<'a, R: RngExt>(
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/overload/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::take_selection_overloaded_scan_steps;

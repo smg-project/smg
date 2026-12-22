@@ -66,31 +66,6 @@ fn told(room: &Room) -> Vec<(f64, f64, u32)> {
 }
 
 #[test]
-fn a_missed_poll_keeps_the_sample_until_it_expires() {
-    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
-    let room = room(vec![rule], 2);
-    let start = Instant::now();
-    let loads = room.loads(&[(0, 0), (1, 4)], start);
-    room.staffed(&loads, start);
-    let end = start + MAX_AGE;
-    let tick = Duration::from_micros(1);
-    room.admitted.reported(&loads, &room.clock, end - 2 * tick);
-    for now in [end - tick, end] {
-        room.admitted.refresh(&room.clock, now);
-        assert_eq!(room.first(), (4.0, 8.0, 2));
-        assert!(!room.overloaded(0) && room.overloaded(1));
-    }
-    room.admitted.refresh(&room.clock, end + tick);
-    assert_eq!(room.first(), (0.0, 0.0, 0));
-    assert!(room.overloaded(0) && room.overloaded(1));
-    let fresh = end + 2 * tick;
-    let loads = room.loads(&[(0, 0), (1, 3)], fresh);
-    room.admitted.reported(&loads, &room.clock, fresh);
-    assert!(!room.overloaded(0));
-    assert!(room.overloaded(1), "still over the reopen mark of two");
-}
-
-#[test]
 fn a_controller_takes_over_named_signals_even_if_a_local_poll_finishes_late() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
@@ -209,7 +184,7 @@ fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() 
     assert_eq!(
         told(&room),
         [(3.0, 30.0, 3), (0.0, 0.0, 0)],
-        "the report is fresh by the view's age, and the value has ended"
+        "the report still counts, and the value has ended"
     );
 }
 
@@ -386,4 +361,135 @@ fn a_worker_with_no_record_is_vetoed_only_by_limits_that_read_no_report() {
         room.send(&tally, 0, 1, at);
         assert_eq!(room.overloaded(0), vetoed, "{limit}");
     }
+}
+
+#[test]
+fn an_expired_signal_keeps_the_over_mark_across_the_uncounted_gap() {
+    let room = room_of(|admitted| vec![expiring_queued_rule(admitted, 4.0)], 2);
+    let snapshot = |queued: &[(usize, i32)], at: Instant| {
+        let reports = queued.iter().map(|&(worker, waiting)| {
+            let mut report = one_rank_load_reqs_only(waiting, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            report.loads[0].values = vec![stated("held", 0.0)];
+            (room.workers[worker].url().to_owned(), report)
+        });
+        LoadSnapshot::from_loads_for_test(reports.collect())
+    };
+    let start = Instant::now();
+    let loads = snapshot(&[(0, 0), (1, 4)], start);
+    room.staffed(&loads, start);
+    let end = start + MAX_AGE;
+    let tick = Duration::from_micros(1);
+    room.admitted.reported(&loads, &room.clock, end - 2 * tick);
+    for now in [end - tick, end] {
+        room.admitted.refresh(&room.clock, now);
+        assert_eq!(room.first(), (4.0, 8.0, 2));
+        assert!(!room.overloaded(0) && room.overloaded(1));
+    }
+    room.admitted.refresh(&room.clock, end + tick);
+    assert_eq!(room.first(), (0.0, 0.0, 0));
+    assert!(room.overloaded(0) && room.overloaded(1));
+    let fresh = end + 2 * tick;
+    let loads = snapshot(&[(0, 0), (1, 3)], fresh);
+    room.admitted.reported(&loads, &room.clock, fresh);
+    assert!(!room.overloaded(0));
+    assert!(room.overloaded(1), "still over the reopen mark of two");
+}
+
+#[tokio::test]
+async fn sustained_ready_burst_longer_than_max_age_keeps_signal_admission_limit_open() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    };
+
+    let cols = [
+        SignalColumn::new("kv_tokens_capacity", "tokens", 0, Some(1_000)),
+        SignalColumn::new("kv_tokens_used", "tokens", 1, Some(1_000)),
+    ];
+    let rule = LoadLimitRule {
+        signals: [(cols[1].clone(), 1.0)].into_iter().collect(),
+        capacity: Some(OwnLimit::Signal(cols[0].clone())),
+        rest: 100,
+        ..load_limit(&[], 1.0, None)
+    };
+    let mut room = room(vec![rule], 0);
+    room.admitted.name_signals(&cols);
+    let worker = ready_worker("grpc://burst-signal-admission:9000", MODEL);
+    room.ids.push(worker_id(worker.as_ref()));
+    room.workers = [Arc::clone(&worker)].into();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("a free address");
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let burst_start = Instant::now();
+    let t1 = burst_start + Duration::from_secs(2);
+    let fresh = EngineLoad {
+        running_requests: 1,
+        num_used_tokens: Some(200),
+        max_total_num_tokens: Some(1_000),
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &fresh, t1, burst_start);
+    monitor.flush_pushed_for_test();
+    room.staffed(&monitor.load_snapshot(), t1);
+    assert!(
+        !room.overloaded(0),
+        "zero-age reading 2s into a continuous burst must keep max_age_ms=1000 limit open"
+    );
+
+    let t2 = t1 + Duration::from_millis(400);
+    let partial_recent = EngineLoad {
+        running_requests: 1,
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &partial_recent, t2, burst_start);
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t2);
+    assert!(
+        !room.overloaded(0),
+        "retained token count 400ms after being stated must stay open under max_age_ms=1000"
+    );
+
+    let t3 = t1 + Duration::from_millis(1_500);
+    monitor.apply_pushed_load_sent_by(&worker, 0, &partial_recent, t3, burst_start);
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t3);
+    assert!(
+        room.overloaded(0),
+        "retained token count 1500ms after being stated must expire under max_age_ms=1000"
+    );
+
+    let t4 = t1 + Duration::from_secs(2);
+    let genuinely_stale = EngineLoad {
+        running_requests: 1,
+        num_used_tokens: Some(200),
+        max_total_num_tokens: Some(1_000),
+        age_ms: 1_500,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &genuinely_stale, t4, burst_start);
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t4);
+    assert!(
+        room.overloaded(0),
+        "genuinely stale engine reading must still close max_age_ms=1000 limit"
+    );
 }

@@ -3,7 +3,7 @@
 
 use image::DynamicImage;
 
-use super::moonvit::{self, MoonVitF32Road, MoonVitParams};
+use super::moonvit::{self, MoonVitF16Road, MoonVitF32Road, MoonVitParams};
 use crate::{
     encoder_inputs::EncoderDtype,
     vision::{
@@ -26,6 +26,7 @@ pub(crate) const DEFAULT_PATCH_LIMIT_ON_ONE_SIDE: usize = 512;
 pub struct KimiK25Processor {
     params: MoonVitParams,
     f32_road: MoonVitF32Road,
+    f16_road: MoonVitF16Road,
 }
 
 impl Default for KimiK25Processor {
@@ -35,25 +36,32 @@ impl Default for KimiK25Processor {
 }
 
 impl KimiK25Processor {
-    pub(crate) fn new() -> Self {
-        Self {
-            params: MoonVitParams {
-                patch_size: DEFAULT_PATCH_SIZE,
-                merge_size: DEFAULT_MERGE_SIZE,
-                in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
-                patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
-                mean: KIMI_K25_MEAN,
-                std: KIMI_K25_STD,
-            },
-            f32_road: MoonVitF32Road::default(),
+    fn default_params() -> MoonVitParams {
+        MoonVitParams {
+            patch_size: DEFAULT_PATCH_SIZE,
+            merge_size: DEFAULT_MERGE_SIZE,
+            in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
+            patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
+            mean: KIMI_K25_MEAN,
+            std: KIMI_K25_STD,
         }
     }
 
-    pub(crate) fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
+    fn from_params(params: MoonVitParams) -> Self {
+        let f16_road = MoonVitF16Road::for_params(&params);
         Self {
-            params: Self::new().params.resolved(config),
+            params,
             f32_road: MoonVitF32Road::default(),
+            f16_road,
         }
+    }
+
+    pub(crate) fn new() -> Self {
+        Self::from_params(Self::default_params())
+    }
+
+    pub(crate) fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
+        Self::from_params(Self::default_params().resolved(config))
     }
 }
 
@@ -79,7 +87,14 @@ impl VisionPreProcessor for KimiK25Processor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        moonvit::preprocess_wire(self.params, images, None, dtype, &self.f32_road)
+        moonvit::preprocess_wire(
+            self.params,
+            images,
+            None,
+            dtype,
+            &self.f32_road,
+            self.f16_road,
+        )
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {

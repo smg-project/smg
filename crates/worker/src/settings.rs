@@ -79,6 +79,17 @@ pub const DEFAULT_CB_TIMEOUT_DURATION_SECS: u64 = 60;
 /// a new streak.
 pub const DEFAULT_CB_WINDOW_DURATION_SECS: u64 = 120;
 
+/// Default seconds a single worker health probe may take.
+pub const DEFAULT_HEALTH_CHECK_TIMEOUT_SECS: u64 = 5;
+/// Default seconds between periodic health probes of a worker.
+pub const DEFAULT_HEALTH_CHECK_INTERVAL_SECS: u64 = 60;
+/// Default consecutive passing probes before a NotReady or Failed worker returns to Ready.
+pub const DEFAULT_HEALTH_SUCCESS_THRESHOLD: u32 = 2;
+/// Default consecutive failing probes before a Ready worker leaves rotation.
+pub const DEFAULT_HEALTH_FAILURE_THRESHOLD: u32 = 3;
+/// Default seconds to keep a Ready worker in Draining before removal.
+pub const DEFAULT_DRAIN_SETTLE_SECS: u64 = 5;
+
 /// Retry configuration for request handling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetryConfig {

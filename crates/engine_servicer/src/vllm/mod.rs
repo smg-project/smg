@@ -32,7 +32,7 @@ use tonic::service::Routes;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
-    kv_events::{record_with_queue, EndpointLocality, RankLoads},
+    kv_events::{record_with_queue, EndpointLocality, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -184,10 +184,10 @@ impl RankLoads for State {
     fn rank_load_with_status(
         &self,
         dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, Sample)> {
         let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            record_with_queue(&load, load.num_waiting_uncached_tokens, reported),
             reported,
         ))
     }
@@ -272,6 +272,8 @@ impl VllmServicerServer {
                 max_model_len: config.model.max_context_length,
                 matches_string_stops: true,
                 processes_media: true,
+                // `--disable-log-stats` sends no scheduler stats: no family that would read zero.
+                reports_cache_hits: config.model.log_stats != Some(false),
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;

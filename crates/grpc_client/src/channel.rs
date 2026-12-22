@@ -4,7 +4,7 @@
 //! Each gRPC client of this crate (`vllm_engine`, `sglang_scheduler`,
 //! `tokenspeed_scheduler`, `trtllm_service`, `mlx_engine`, and the EPD
 //! encode client `tokenspeed_encoder`) connects to its backend the same
-//! way: accept either an `http://` or a `grpc://` endpoint, convert the
+//! way: accept `http://`/`grpc://` (or TLS `https://`/`grpcs://`), convert the
 //! gRPC scheme to its HTTP equivalent, dial under a connect timeout, and
 //! run every call over a [`Channel`] with the same keep-alive and window
 //! profile. This module centralises that pipeline so adding a new engine,
@@ -30,13 +30,15 @@ mod connection;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "test-util")]
+use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        atomic::{fence, AtomicU64, Ordering},
+        Arc, Mutex, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -44,7 +46,19 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
-use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
+use rustls::{
+    crypto::{ring, CryptoProvider},
+    pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
+    server::ParsedCertificate,
+    version::{TLS12, TLS13},
+    ClientConfig, RootCertStore,
+};
+use smg_worker::worker::{
+    EngineDial, GrpcPolicyRefusal, GrpcSendPolicy, TransportState, TransportStateHook,
+};
+#[cfg(feature = "test-util")]
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
         http::{
@@ -58,7 +72,7 @@ use tonic::{
 };
 use tracing::{debug, info};
 
-use self::connection::{Connection, DialFailure, End, KeepAliveTimeout};
+use self::connection::{Connection, DialFailure, End, KeepAliveTimeout, TlsDial, ALPN_H2};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -85,6 +99,48 @@ pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
+    confirm: Option<Weak<Shared>>,
+    framing: GrpcFraming,
+}
+
+#[derive(Debug, Default)]
+struct GrpcFraming {
+    header: [u8; 5],
+    header_len: u8,
+    remaining: usize,
+    complete: bool,
+    invalid: bool,
+    allow_compressed: bool,
+}
+
+impl GrpcFraming {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.invalid {
+            if self.remaining > 0 {
+                let take = self.remaining.min(bytes.len());
+                self.remaining -= take;
+                bytes = &bytes[take..];
+                self.complete |= self.remaining == 0;
+            } else {
+                let start = usize::from(self.header_len);
+                let take = (5 - start).min(bytes.len());
+                self.header[start..start + take].copy_from_slice(&bytes[..take]);
+                self.header_len += take as u8;
+                bytes = &bytes[take..];
+                if self.header_len == 5 {
+                    self.header_len = 0;
+                    let [flag, b0, b1, b2, b3] = self.header;
+                    self.invalid = flag > u8::from(self.allow_compressed);
+                    self.remaining = u32::from_be_bytes([b0, b1, b2, b3]) as usize;
+                    self.complete |= !self.invalid && self.remaining == 0;
+                }
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.invalid && self.complete && self.header_len == 0 && self.remaining == 0
+    }
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -114,6 +170,14 @@ impl Service<Request<tonic::body::Body>> for Channel {
         if let Some(authorization) = &self.shared.authorization {
             parts.headers.insert(AUTHORIZATION, authorization.clone());
         }
+        let path = parts.uri.path();
+        let confirm = (self.shared.transport_hook.is_some()
+            && !path.ends_with("/SubscribeKvEvents")
+            && !path.ends_with("/HealthCheck")
+            && !path.starts_with("/grpc.health.v1.Health/")
+            && !path.ends_with("/GetLoads")
+            && !path.ends_with("/Generate"))
+        .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
@@ -132,7 +196,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, ended).await
+            exchange(response, stream, body, connection.end, confirm, ended).await
         })
     }
 }
@@ -144,8 +208,8 @@ impl Service<Request<tonic::body::Body>> for Channel {
 /// The endpoint may use `http://` or `grpc://`; the gRPC scheme is
 /// normalised to its HTTP equivalent before the URI is parsed. A userinfo in
 /// the endpoint is not forwarded: every call's `:authority` is the host and
-/// port. TLS endpoints are refused (see [`normalize_grpc_endpoint`] for the
-/// scheme rewrite and the config validator for the refusal at start-up).
+/// port. TLS endpoints are refused here; use [`connect_channel_with_tls`]
+/// for `grpcs://` or `https://` endpoints.
 pub async fn connect_channel(
     endpoint: &str,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
@@ -160,13 +224,132 @@ pub async fn connect_channel_with_timeout(
     connect_channel_with(endpoint, connect_timeout, &EngineDial::default()).await
 }
 
+/// TLS and optional mTLS settings for `grpcs://` (`https://`) channels.
+#[derive(Clone)]
+pub struct GrpcTlsConfig {
+    connector: TlsConnector,
+    sni_override: Option<ServerName<'static>>,
+}
+
+impl fmt::Debug for GrpcTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GrpcTlsConfig")
+    }
+}
+
+impl GrpcTlsConfig {
+    /// Build from CA PEM bundles and an optional combined client certificate + private key PEM.
+    pub fn from_pem(ca_pems: &[Vec<u8>], client_identity: Option<&[u8]>) -> Result<Self, BoxError> {
+        let mut roots = RootCertStore::empty();
+        for (i, pem) in ca_pems.iter().enumerate() {
+            validate_pem_framing(pem).map_err(|r| format!("CA bundle #{i}: {r}"))?;
+            let mut certs = CertificateDer::pem_slice_iter(pem).peekable();
+            if certs.peek().is_none() {
+                return Err(format!("CA bundle #{i} has no certificates").into());
+            }
+            for cert in certs {
+                roots.add(cert.map_err(|_| format!("malformed CA cert #{i}"))?)?;
+            }
+        }
+        if roots.is_empty() {
+            return Err("TLS config has no trusted CA certificates".into());
+        }
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ring::default_provider()));
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13, &TLS12])?
+            .with_root_certificates(roots);
+        let Some(pem) = client_identity else {
+            return Ok(Self::from_client_config(builder.with_no_client_auth()));
+        };
+        // Never echo PEM parser errors: they can quote private-key bytes.
+        validate_pem_framing(pem).map_err(|_| "malformed client identity PEM")?;
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<_, _>>()
+            .map_err(|_| "malformed client certificate PEM")?;
+        let mut keys = PrivateKeyDer::pem_slice_iter(pem);
+        let key = keys
+            .next()
+            .transpose()
+            .map_err(|_| "malformed client key PEM")?;
+        let Some(key) = key.filter(|_| !certs.is_empty() && keys.next().is_none()) else {
+            return Err("client identity must hold cert(s) and one private key".into());
+        };
+        ParsedCertificate::try_from(&certs[0])
+            .map_err(|e| format!("client leaf certificate: {e}"))?;
+        // DER check only, the store is dropped: `RootCertStore::add` parses with webpki's
+        // trust-anchor rules, which skip CA-only critical extensions `ParsedCertificate` refuses.
+        let mut chain = RootCertStore::empty();
+        for (i, cert) in certs.iter().enumerate().skip(1) {
+            chain
+                .add(CertificateDer::from(cert.as_ref()))
+                .map_err(|_| format!("malformed client intermediate cert #{i}"))?;
+        }
+        Ok(Self::from_client_config(
+            builder.with_client_auth_cert(certs, key)?,
+        ))
+    }
+
+    /// Wrap a prebuilt `rustls::ClientConfig`, enforcing HTTP/2 ALPN (`h2`) and SNI (RFC 9113 §9.2).
+    pub fn from_client_config(mut config: ClientConfig) -> Self {
+        config.enable_sni = true;
+        config.alpn_protocols = vec![ALPN_H2.to_vec()];
+        Self {
+            connector: TlsConnector::from(Arc::new(config)),
+            sni_override: None,
+        }
+    }
+
+    /// Override wire SNI and certificate hostname verification for IP-addressed engines.
+    pub fn with_sni_hostname(mut self, hostname: &str) -> Result<Self, BoxError> {
+        let dns = DnsName::try_from(hostname.to_owned())
+            .map_err(|_| format!("invalid TLS SNI hostname {hostname:?}"))?;
+        self.sni_override = Some(ServerName::DnsName(dns));
+        Ok(self)
+    }
+}
+
+fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
+    let text = std::str::from_utf8(pem).map_err(|_| "non-UTF-8 PEM")?;
+    let mut open = None;
+    for line in text.split(['\r', '\n']).map(str::trim_end) {
+        let t = line.trim_start();
+        if t.len() != line.len() && (t.starts_with("-----BEGIN ") || t.starts_with("-----END ")) {
+            return Err("indented PEM boundary");
+        }
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            let label = rest.strip_suffix("-----").ok_or("malformed PEM BEGIN")?;
+            if label.is_empty() || open.replace(label).is_some() {
+                return Err("unclosed or nested PEM BEGIN");
+            }
+        } else if let Some(rest) = line.strip_prefix("-----END ") {
+            let label = rest.strip_suffix("-----").ok_or("malformed PEM END")?;
+            if open.take() != Some(label) {
+                return Err("mismatched PEM END");
+            }
+        }
+    }
+    open.map_or(Ok(()), |_| Err("unclosed PEM block"))
+}
+
 /// An empty key clears the header; an invalid key fails before dialing without exposing the key.
 pub async fn connect_channel_with(
     endpoint: &str,
     connect_timeout: Duration,
     dial: &EngineDial,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::unconnected_with(endpoint, connect_timeout, dial)?;
+    connect_channel_with_tls(endpoint, connect_timeout, dial, None).await
+}
+
+/// Connect a [`Channel`] with optional TLS/mTLS configuration for `grpcs://` (`https://`) endpoints.
+pub async fn connect_channel_with_tls(
+    endpoint: &str,
+    connect_timeout: Duration,
+    dial: &EngineDial,
+    tls: Option<GrpcTlsConfig>,
+) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
+    let channel = Channel::unconnected_with_tls(endpoint, connect_timeout, dial, tls)?;
     channel.shared.dial().await?;
     Ok(channel)
 }
@@ -261,8 +444,18 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
     }
 }
 
+#[cfg(feature = "test-util")]
+type CustomDial = Arc<
+    dyn Fn(
+            Duration,
+            Option<Weak<Shared>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Connection, BoxError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct Shared {
-    /// The `http://` origin: the scheme and authority of every call's URI.
+    /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
     /// The worker's API key as every call's `authorization` header, made
     /// once and marked sensitive (HPACK never indexes it, and its debug
@@ -271,6 +464,7 @@ pub(crate) struct Shared {
     /// worker's key is the channel's.
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
+    tls: Option<TlsDial>,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
@@ -281,9 +475,77 @@ pub(crate) struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
+    transport_hook: Option<TransportStateHook>,
+    notify_lock: Mutex<()>,
+    #[cfg(feature = "test-util")]
+    custom_dial: Option<CustomDial>,
 }
 
 impl Channel {
+    /// Build an unconnected channel that dials and re-dials through `connector`.
+    #[cfg(feature = "test-util")]
+    pub fn from_connector<F, Fut, IO>(connector: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IoResult<IO>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let origin = Uri::from_static("http://in-memory.invalid");
+        let peer = peer_of(&origin);
+        let connector = Arc::new(connector);
+        let custom_dial: CustomDial = Arc::new(move |timeout, owner| {
+            let connector = Arc::clone(&connector);
+            let peer = peer.clone();
+            Box::pin(
+                async move { connection::connect_with(&*connector, &peer, timeout, owner).await },
+            )
+        });
+        let shared = Arc::new(Shared {
+            origin,
+            authorization: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            tls: None,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            custom_dial: Some(custom_dial),
+        });
+        Self {
+            shared,
+            policy: None,
+        }
+    }
+
+    /// Connect a channel eagerly through `connector`, reusing it on redials.
+    #[cfg(feature = "test-util")]
+    pub async fn connect_with_connector<F, Fut, IO>(connector: F) -> Result<Self, BoxError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IoResult<IO>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let channel = Self::from_connector(connector);
+        channel.shared.dial().await?;
+        Ok(channel)
+    }
+
+    /// Connect a channel over one in-memory stream; subsequent redials fail with `NotConnected`.
+    #[cfg(feature = "test-util")]
+    pub async fn connect_io<IO>(io: IO) -> Result<Self, BoxError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let slot = Mutex::new(Some(io));
+        Self::connect_with_connector(move || {
+            let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
+            std::future::ready(io.ok_or_else(closed))
+        })
+        .await
+    }
+
     /// A channel to `endpoint` that dials on its first call.
     #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
@@ -292,13 +554,24 @@ impl Channel {
 
     /// A channel to `endpoint` that dials on its first call, every call
     /// carrying the API key of `dial`.
+    #[cfg(test)]
     pub(crate) fn unconnected_with(
         endpoint: &str,
         connect_timeout: Duration,
         dial: &EngineDial,
     ) -> Result<Self, BoxError> {
+        Self::unconnected_with_tls(endpoint, connect_timeout, dial, None)
+    }
+
+    pub(crate) fn unconnected_with_tls(
+        endpoint: &str,
+        connect_timeout: Duration,
+        dial: &EngineDial,
+        tls: Option<GrpcTlsConfig>,
+    ) -> Result<Self, BoxError> {
         let key = checked_key(dial)?.map(Arc::as_ref);
-        let shared = Shared::unconnected(endpoint, connect_timeout, key)?;
+        let hook = dial.transport_hook().cloned();
+        let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls, hook)?;
         Ok(Self::from_shared(shared, dial))
     }
 
@@ -314,7 +587,7 @@ impl Channel {
     }
 }
 
-/// `endpoint` as the origin of a channel's calls: a plain `http://` URI with
+/// `endpoint` as the origin of a channel's calls: an `http://` or `https://` URI with
 /// a host, the gRPC scheme normalised first, its authority the host and port
 /// alone.
 ///
@@ -325,21 +598,15 @@ impl Channel {
 /// origin is built. The host and port stay as the endpoint wrote them (an
 /// IPv6 literal's brackets, a port left to the default).
 ///
-/// `https://` (`grpcs://`) is refused: the channel speaks plain HTTP/2 over
-/// TCP. tonic's channel carried its TLS code into the gateway binary (a
-/// feature another crate of the workspace enables) but no root store to
-/// validate an engine's certificate against, so no TLS endpoint ever
-/// completed a validated handshake; the config validator refuses the scheme
-/// at start-up now, and a TLS connector, when one is wanted, slots in under
-/// `connection::connect_io`, which takes any socket.
-fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
+/// `https://` (`grpcs://`) requires TLS configuration (`has_tls`).
+fn origin_of(endpoint: &str, has_tls: bool) -> Result<Uri, BoxError> {
     let origin: Uri = normalize_grpc_endpoint(endpoint).parse()?;
-    if origin.scheme_str() != Some("http") {
-        return Err(format!(
-            "{}: only plain http (grpc) endpoints are supported",
-            peer_of(&origin)
-        )
-        .into());
+    match (origin.scheme_str(), has_tls) {
+        (Some("http"), _) | (Some("https"), true) => {}
+        (Some("https"), false) => {
+            return Err(format!("{}: TLS config required", peer_of(&origin)).into())
+        }
+        _ => return Err(format!("{}: unsupported scheme", peer_of(&origin)).into()),
     }
     let host_port = match origin.authority().map(|a| a.as_str().rsplit_once('@')) {
         None => return Err("the endpoint names no host".into()),
@@ -352,6 +619,11 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
 }
 
 const INVALID_KEY: &str = "the worker's API key is not a valid header value";
+
+/// Whether `reason` from a stock gRPC channel connect is independent of the worker's API key.
+pub fn is_key_independent_connect_failure(reason: &str) -> bool {
+    reason != INVALID_KEY
+}
 
 pub(crate) fn checked_key(dial: &EngineDial) -> Result<Option<&Arc<str>>, &'static str> {
     if dial.key_unsent() {
@@ -370,15 +642,16 @@ fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
     Ok(value)
 }
 
+pub(super) fn port_of(origin: &Uri) -> u16 {
+    let https = origin.scheme_str() == Some("https");
+    origin.port_u16().unwrap_or(if https { 443 } else { 80 })
+}
+
 /// What the diagnostics call `origin`'s peer: host and port, never the
 /// origin whole (a worker URL may carry userinfo, which no log line or
 /// error gets).
 fn peer_of(origin: &Uri) -> String {
-    format!(
-        "{}:{}",
-        origin.host().unwrap_or_default(),
-        origin.port_u16().unwrap_or(80)
-    )
+    format!("{}:{}", origin.host().unwrap_or_default(), port_of(origin))
 }
 
 impl Shared {
@@ -387,14 +660,63 @@ impl Shared {
         connect_timeout: Duration,
         key: Option<&str>,
     ) -> Result<Arc<Self>, BoxError> {
+        Self::unconnected_tls(endpoint, connect_timeout, key, None, None)
+    }
+
+    fn unconnected_tls(
+        endpoint: &str,
+        connect_timeout: Duration,
+        key: Option<&str>,
+        tls: Option<GrpcTlsConfig>,
+        transport_hook: Option<TransportStateHook>,
+    ) -> Result<Arc<Self>, BoxError> {
+        let origin = origin_of(endpoint, tls.is_some())?;
+        let tls = if let (Some("https"), Some(cfg)) = (origin.scheme_str(), tls) {
+            let host = origin.host().unwrap_or_default().trim_matches(['[', ']']);
+            let sni = cfg
+                .sni_override
+                .map_or_else(|| ServerName::try_from(host.to_owned()), Ok)
+                .map_err(|_| format!("{}: invalid TLS server name", peer_of(&origin)))?;
+            Some(TlsDial(cfg.connector, sni))
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
-            origin: origin_of(endpoint)?,
+            origin,
             authorization: key.map(bearer).transpose()?,
             connect_timeout,
+            tls,
             live: Mutex::new(None),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
+            transport_hook,
+            notify_lock: Mutex::new(()),
+            #[cfg(feature = "test-util")]
+            custom_dial: None,
         }))
+    }
+
+    fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
+        if let Some(hook) = &self.transport_hook {
+            let _g = self.notify_lock.lock();
+            match end {
+                Some(e) if self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e)) => match state {
+                    TransportState::Failed if !e.failed_reported.swap(true, Ordering::AcqRel) => {}
+                    TransportState::Connected
+                        if !e.closed.load(Ordering::Acquire)
+                            && !e.failed_reported.load(Ordering::Acquire)
+                            && !e.confirmed.swap(true, Ordering::AcqRel) => {}
+                    _ => return,
+                },
+                Some(_) => return,
+                None => {
+                    if let (TransportState::Failed, Some(l)) = (state, self.live()) {
+                        l.end.confirmed.store(true, Ordering::Release);
+                    }
+                }
+            }
+            hook(state);
+        }
     }
 
     fn live(&self) -> Option<Connection> {
@@ -408,7 +730,7 @@ impl Shared {
     /// has room for a stream (h2 queues the call behind the peer's
     /// concurrency limit here, no error), else the one a dial under the
     /// call gives.
-    async fn ready(&self) -> Result<Connection, BoxError> {
+    async fn ready(self: &Arc<Self>) -> Result<Connection, BoxError> {
         if let Some(mut live) = self.live() {
             if poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
                 return Ok(live);
@@ -421,7 +743,7 @@ impl Shared {
         Ok(connection)
     }
 
-    async fn connected(&self) -> Result<Connection, BoxError> {
+    async fn connected(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let dials_before = self.dials.load(Ordering::Acquire);
         let mut last_dial = self.dial.lock().await;
         if let Some(mut live) = self.live() {
@@ -448,13 +770,27 @@ impl Shared {
     }
 
     /// Dials the origin and publishes the connection to the clones.
-    async fn dial(&self) -> Result<Connection, BoxError> {
-        let connection = connection::connect(&self.origin, self.connect_timeout).await?;
+    async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
+        let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
+        #[cfg(feature = "test-util")]
+        let dialled = if let Some(custom_dial) = &self.custom_dial {
+            custom_dial(self.connect_timeout, owner).await
+        } else {
+            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner).await
+        };
+        #[cfg(not(feature = "test-util"))]
+        let dialled =
+            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner).await;
+        let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
         let previous = self
             .live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(connection.clone());
+        fence(Ordering::SeqCst);
+        if connection.end.closed.load(Ordering::Acquire) {
+            self.notify(Some(&connection.end), TransportState::Failed);
+        }
         if previous.is_some() {
             info!(
                 "re-dialled {} after its connection ended",
@@ -472,6 +808,7 @@ async fn exchange(
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
     end: Arc<End>,
+    confirm: Option<Weak<Shared>>,
     ended: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
@@ -490,10 +827,36 @@ async fn exchange(
     .await?
     .map_err(|e| end.failure(e))?;
     let (mut parts, stream) = head.into_parts();
+    let confirm = confirm.filter(|_| {
+        !end.confirmed.load(Ordering::Acquire)
+            && parts.status == 200
+            && !stream.is_end_stream()
+            && !parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
+                matches!(
+                    Code::from_bytes(s.as_bytes()),
+                    Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Aborted
+                )
+            })
+    });
+    let allow_compressed = confirm.is_some()
+        && parts
+            .headers
+            .get("grpc-encoding")
+            .is_some_and(|v| v != "identity");
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
-    Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
+    let body = RecvBody {
+        stream,
+        write,
+        end,
+        confirm,
+        framing: GrpcFraming {
+            allow_compressed,
+            ..Default::default()
+        },
+    };
+    Ok(Response::from_parts(parts, body))
 }
 
 enum Unwritten {
@@ -644,10 +1007,22 @@ impl http_body::Body for RecvBody {
                 .flow_control()
                 .release_capacity(data.len())
                 .map_err(|e| this.end.failure(e))?;
+            if this.confirm.is_some() && !data.is_empty() {
+                this.framing.feed(&data);
+            }
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
             Some(mut trailers) => {
+                if this.framing.is_complete()
+                    && trailers
+                        .get(&GRPC_STATUS)
+                        .is_some_and(|s| Code::from_bytes(s.as_bytes()) == Code::Ok)
+                {
+                    if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
+                        shared.notify(Some(&this.end), TransportState::Connected);
+                    }
+                }
                 redact_grpc_status(&mut trailers);
                 Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }
@@ -662,26 +1037,23 @@ impl http_body::Body for RecvBody {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 
-    use tokio::net::TcpSocket;
-
-    /// The port is bound but not listening, so the host answers the connect with a reset; a made-up
-    /// scheme such as `invalid://endpoint` is dialled as HTTP/2 instead.
+    /// Holds a connection, not a listener. A made-up scheme would be dialled as HTTP/2 instead.
     pub(crate) struct RefusedEndpoint {
-        _reservation: TcpSocket,
+        _connection: (TcpStream, TcpStream),
         pub(crate) url: String,
     }
 
     pub(crate) fn refused_endpoint() -> RefusedEndpoint {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");
-        let port = socket.local_addr().expect("the bound port").port();
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
         RefusedEndpoint {
-            _reservation: socket,
-            url: format!("grpc://127.0.0.1:{port}"),
+            _connection: (dialed, accepted),
+            url: format!("grpc://{addr}"),
         }
     }
 
@@ -696,7 +1068,7 @@ pub(crate) mod testing {
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn black_hole_endpoint() -> BlackHoleEndpoint {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
         socket
             .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("a loopback port of the system's choice");
