@@ -1582,9 +1582,24 @@ fn main_store_in(group: u32, hash: i64, tokens: &[u32]) -> KvCacheEvent {
     store_event(stored)
 }
 
+fn kindless_store(group: u32, hash: i64, tokens: &[u32]) -> KvCacheEvent {
+    let mut stored = stored_event(hash, tokens);
+    stored.group_idx = Some(group);
+    store_event(stored)
+}
+
 fn kstore(group: u32) -> KvBlocksStored {
     KvBlocksStored {
         group_idx: Some(group),
+        ..Default::default()
+    }
+}
+
+fn typed_store(group: u32, kind: &str, tok: bool) -> KvBlocksStored {
+    KvBlocksStored {
+        blocks: if tok { vec![block(1, &TOKENS)] } else { vec![] },
+        group_idx: Some(group),
+        kv_cache_spec_kind: Some(kind.to_string()),
         ..Default::default()
     }
 }
@@ -1601,55 +1616,82 @@ fn bare(s: &mut GroupsShown, g: u32) -> Admission {
     s.admit(None, Some(g), false, None, None)
 }
 
-fn six_signals() -> Vec<KvCacheEvent> {
-    (64..=69u32)
+fn signals_in(range: std::ops::RangeInclusive<u32>) -> Vec<KvCacheEvent> {
+    range
         .enumerate()
         .map(|(i, g)| window_only_store(g, (i + 1) as i64, None, &[g, 1, 2, 3]))
         .collect()
 }
 
-#[test]
-fn groups_shown_uses_bounded_storage_across_many_group_indices() {
-    assert!(size_of::<GroupsShown>() <= 128);
-    let mut non_main = GroupsShown::default();
-    assert_eq!(fa(&mut non_main, 0), Admission::Main);
-    for g in 1..256u32 {
-        assert_eq!(sw(&mut non_main, g, false), Admission::Group(g));
+fn cleared_event(ownership: Option<&str>) -> KvCacheEvent {
+    KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared {
+            ownership: ownership.map(str::to_string),
+        })),
     }
-    assert_eq!(sw(&mut non_main, 1, false), Admission::Group(1));
-    assert_eq!(non_main.non_main_groups, u64::MAX ^ 1);
-    assert!(non_main.non_main_overflow.is_lower_bound());
-    assert_eq!(non_main.non_main_overflow.min_count(), OVERFLOW_CAP + 1);
-    assert!(!non_main.knows_group(0) && (1..256u32).all(|g| non_main.knows_group(g)));
-    assert_eq!(bare(&mut non_main, 64), Admission::Group(64));
-    assert_eq!(bare(&mut non_main, 0), Admission::Main);
-
-    let mut signals = GroupsShown::default();
-    for g in 0..256u32 {
-        assert_eq!(sw(&mut signals, g, true), Admission::MainSignal);
-    }
-    assert_eq!(sw(&mut signals, 0, true), Admission::MainSignal);
-    assert_eq!(signals.main_signal_groups, u64::MAX);
-    assert!(signals.main_signal_overflow.is_lower_bound());
-    assert_eq!(signals.main_signal_overflow.min_count(), OVERFLOW_CAP + 1);
-    assert!((0..256u32).all(|g| signals.is_main_signal(g)));
-    assert!((64..68u32).all(|g| signals.is_confirmed_main_signal(g)));
-    assert!(!signals.is_confirmed_main_signal(68));
-
-    let main = [main_store_in(0, 1, &TOKENS)];
-    assert_eq!(signals.show_batch_inner(&main), (Some((0, 69, true)), true));
-    assert!((0..256u32).all(|g| !signals.is_main_signal(g) && signals.knows_group(g)));
-
-    let mut plain = GroupsShown::default();
-    assert_eq!(plain.show_batch(&main), (None, false));
-    assert_eq!(
-        plain.show_batch(&[group_store(1, Some("mamba"), None, &[1])]),
-        (None, true)
-    );
 }
 
 #[test]
-fn groups_shown_preserves_in_range_and_out_of_range_non_main_groups_and_reclaim() {
+fn groups_shown_uses_bounded_storage_and_exact_overflow_cap() {
+    assert!(size_of::<GroupsShown>() <= 128);
+    let mut non_main = GroupsShown::default();
+    assert_eq!(fa(&mut non_main, 0), Admission::Main);
+    for g in 1..80u32 {
+        assert_eq!(sw(&mut non_main, g, false), Admission::Group(g));
+    }
+    assert_eq!(sw(&mut non_main, 1, false), Admission::Group(1));
+    assert_eq!(sw(&mut non_main, 64, false), Admission::Group(64));
+    assert!(non_main.overflow.is_full());
+    assert_eq!(sw(&mut non_main, 80, false), Admission::GroupNameless);
+    assert_eq!(fa(&mut non_main, 80), Admission::GroupNameless);
+    assert_eq!(bare(&mut non_main, 80), Admission::GroupNameless);
+    assert_eq!(
+        non_main.admit_checked(None, Some(80), true, None, None),
+        None
+    );
+    assert_eq!(non_main.non_main_groups, u64::MAX ^ 1);
+    assert!(!non_main.knows_group(0) && !non_main.knows_group(80));
+    assert!((1..80u32).all(|g| non_main.knows_group(g)));
+    assert_eq!(bare(&mut non_main, 64), Admission::Group(64));
+    assert_eq!(bare(&mut non_main, 79), Admission::Group(79));
+    assert_eq!(bare(&mut non_main, 0), Admission::Main);
+    assert!(non_main.is_group_store(&typed_store(1, "mamba", false)));
+    assert!(non_main.is_group_store(&typed_store(64, "mamba", false)));
+    assert!(!non_main.is_group_store(&typed_store(80, "mamba", false)));
+    assert!(!non_main.is_group_store(&typed_store(1, "full_attention", true)));
+    assert!(non_main.is_group_store(&kstore(64)) && !non_main.is_group_store(&kstore(80)));
+    assert!(!non_main.is_group_store(&kstore(0)));
+    assert!(!non_main.is_group_store(&KvBlocksStored::default()));
+
+    let mut signals = GroupsShown::default();
+    for g in 0..80u32 {
+        assert_eq!(sw(&mut signals, g, true), Admission::MainSignal);
+    }
+    assert_eq!(sw(&mut signals, 0, true), Admission::MainSignal);
+    assert_eq!(sw(&mut signals, 64, true), Admission::MainSignal);
+    assert_eq!(sw(&mut signals, 80, true), Admission::GroupNameless);
+    assert_eq!(signals.main_signal_groups, u64::MAX);
+    assert!((0..80u32).all(|g| signals.is_main_signal(g)) && !signals.is_main_signal(80));
+    let main = [main_store_in(0, 1, &TOKENS)];
+    assert_eq!(signals.show_batch(&main), (Some((0, 80)), true));
+    assert!((0..80u32).all(|g| !signals.is_main_signal(g) && signals.knows_group(g)));
+
+    let (idx, w, mut wb) = new_worker();
+    let mut nameless_main = stored_event(1, &TOKENS);
+    nameless_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    let mut nameless_mamba = stored_event(2, &SECOND);
+    nameless_mamba.kv_cache_spec_kind = Some("mamba".to_string());
+    apply_events(&signals_in(64..=79), w, &idx, &mut wb);
+    apply_events(&[store_event(nameless_mamba)], w, &idx, &mut wb);
+    assert!(!wb.shown.main_shown && wb.counters.group_nameless == 1);
+    apply_events(&[store_event(nameless_main)], w, &idx, &mut wb);
+    assert!(wb.shown.main_shown && restart_view(&wb) == (false, 16, 1));
+    assert_eq!(idx.current_size(), 1);
+}
+
+#[test]
+fn groups_shown_preserves_in_range_and_overflow_reclaim_and_restarts() {
     let (idx, w1, mut wb) = new_worker();
     let main = main_store_in(0, 1, &TOKENS);
     let boundary = [1u32, 15, 16, 17, 63];
@@ -1658,13 +1700,6 @@ fn groups_shown_preserves_in_range_and_out_of_range_non_main_groups_and_reclaim(
         batch.push(group_store(g, Some("mamba"), None, &[1]));
     }
     apply_events(&batch, w1, &idx, &mut wb);
-    assert_eq!(idx.current_size(), 1);
-    assert!(!wb.shown.is_group_store(&kstore(0)));
-    let typed_mamba = KvBlocksStored {
-        kv_cache_spec_kind: Some("mamba".to_string()),
-        ..kstore(1)
-    };
-    assert!(wb.shown.is_group_store(&typed_mamba));
     for &g in &boundary {
         assert!(wb.shown.knows_group(g) && wb.shown.is_group_store(&kstore(g)));
         apply_event(&removal_in(g, 1), w1, &idx, &mut wb);
@@ -1686,304 +1721,248 @@ fn groups_shown_preserves_in_range_and_out_of_range_non_main_groups_and_reclaim(
     }
 
     let mut shown = GroupsShown::default();
+    assert!(shown.is_group_store(&typed_store(200, "mamba", false)));
+    assert!(!shown.is_group_store(&typed_store(200, "sliding_window", true)));
+    assert!(!shown.is_group_store(&typed_store(200, "full_attention", false)));
     assert_eq!(fa(&mut shown, 0), Admission::Main);
-    shown.show_group(64);
-    assert!(shown.knows_group(64) && !shown.knows_group(65));
+    assert!(shown.is_group_store(&typed_store(200, "sliding_window", true)));
+    assert!(shown.show_group(64) && shown.show_group(65));
     assert_eq!(fa(&mut shown, 65), Admission::Main);
-    assert!(shown.knows_group(64));
-    assert_eq!(fa(&mut shown, 64), Admission::Main);
-    assert_eq!(shown.non_main_overflow, OverflowGroups::default());
-    assert!(!shown.knows_group(64) && bare(&mut shown, 64) == Admission::Main);
-    for g in 64..=69u32 {
-        shown.show_group(g);
-    }
-    assert!(shown.non_main_overflow.is_lower_bound() && shown.knows_group(69));
-    assert_eq!(fa(&mut shown, 64), Admission::Main);
-    assert!(!shown.knows_group(64) && shown.knows_group(65) && shown.knows_group(69));
-    assert!(!shown.knows_group(0));
-}
-
-#[test]
-fn groups_shown_handles_overflow_window_only_signals_main_and_group_and_restart() {
-    let (idx, w_pre, mut wb_pre) = new_worker();
-    let s100 = [window_only_store(100, 1, None, &TOKENS)];
-    apply_events(&s100, w_pre, &idx, &mut wb_pre);
-    assert!(wb_pre.shown.is_main_signal(100) && !wb_pre.shown.is_main_signal(101));
-    apply_events(&[removal_in(100, 1)], w_pre, &idx, &mut wb_pre);
-    assert_eq!(counts(&idx, &wb_pre), (0, 0, 1));
+    assert!(shown.knows_group(64) && !shown.knows_group(65));
+    assert_eq!(bare(&mut shown, 65), Admission::Main);
 
     let m = [main_store_in(1, 1, &TOKENS)];
+    let mut rev = GroupsShown::default();
+    assert_eq!(sw(&mut rev, 2, true), Admission::MainSignal);
+    assert_eq!(sw(&mut rev, 2, false), Admission::Group(2));
+    assert_eq!(bare(&mut rev, 2), Admission::MainAndGroup(2));
+    assert_eq!(sw(&mut rev, 0, true), Admission::MainSignal);
+    assert!(!rev.is_group_store(&kstore(2)));
+    assert_eq!(rev.show_batch(&m), (Some((2, 2)), true));
+    assert_eq!(bare(&mut rev, 2), Admission::Group(2));
+    assert!(rev.knows_group(0) && rev.is_group_store(&kstore(2)));
+
     let mut same = GroupsShown::default();
     assert_eq!(sw(&mut same, 100, true), Admission::MainSignal);
     assert_eq!(sw(&mut same, 100, false), Admission::Group(100));
     assert_eq!(bare(&mut same, 100), Admission::MainAndGroup(100));
     assert!(!same.is_group_store(&kstore(100)));
-    assert_eq!(same.show_batch_inner(&m), (Some((100, 1, false)), true));
-    assert!(!same.non_main_overflow.is_lower_bound() && same.non_main_overflow.min_count() == 1);
-    assert!(same.non_main_overflow.contains_exact(100));
+    assert_eq!(same.show_batch(&m), (Some((100, 1)), true));
     assert!(same.knows_group(100) && !same.knows_group(101) && same.is_group_store(&kstore(100)));
-
-    let mut distinct = GroupsShown::default();
-    assert_eq!(sw(&mut distinct, 64, true), Admission::MainSignal);
-    assert_eq!(sw(&mut distinct, 65, false), Admission::Group(65));
-    assert_eq!(bare(&mut distinct, 65), Admission::Group(65));
-    assert_eq!(distinct.show_batch_inner(&m), (Some((64, 1, false)), true));
-    assert!(
-        !distinct.non_main_overflow.is_lower_bound() && distinct.non_main_overflow.min_count() == 2
-    );
-    assert!(distinct.knows_group(64) && distinct.knows_group(65) && !distinct.knows_group(66));
 
     let mut mixed = GroupsShown::default();
     assert_eq!(sw(&mut mixed, 0, true), Admission::MainSignal);
-    assert_eq!(sw(&mut mixed, 64, false), Admission::Group(64));
-    assert_eq!(mixed.show_batch_inner(&m), (Some((0, 1, false)), true));
-    assert!(!mixed.non_main_overflow.is_lower_bound() && mixed.non_main_overflow.min_count() == 1);
-    assert!(mixed.knows_group(0) && mixed.knows_group(64) && !mixed.knows_group(65));
-
-    let (ridx, w1, mut wb) = new_worker();
-    apply_events(&s100, w1, &ridx, &mut wb);
-    assert_eq!(ridx.current_size(), 1);
-    apply_events(&m, w1, &ridx, &mut wb);
-    assert_eq!(restart_view(&wb), (false, 1, 1));
-    assert!(wb.shown.non_main_overflow.contains_exact(100) && !wb.shown.knows_group(101));
-    apply_events(&[removal_in(100, 1)], w1, &ridx, &mut wb);
-    assert_eq!(counts(&ridx, &wb), (1, 1, 0));
-    apply_events(&[removal_in(1, 1)], w1, &ridx, &mut wb);
-    assert_eq!(ridx.current_size(), 0);
-}
-
-#[test]
-fn groups_shown_restart_counts_exact_and_lower_bound_signals() {
-    let m = [main_store_in(1, 1, &TOKENS)];
-    let mut rev = GroupsShown::default();
-    assert_eq!(sw(&mut rev, 2, true), Admission::MainSignal);
-    assert_eq!(sw(&mut rev, 0, true), Admission::MainSignal);
-    assert_eq!(sw(&mut rev, 2, false), Admission::Group(2));
-    assert_eq!(bare(&mut rev, 2), Admission::MainAndGroup(2));
-    assert!(!rev.is_group_store(&kstore(2)));
-    assert_eq!(rev.show_batch(&m), (Some((2, 2)), true));
-    assert_eq!(bare(&mut rev, 2), Admission::Group(2));
-    assert!(rev.is_group_store(&kstore(2)));
+    assert_eq!(sw(&mut mixed, 100, true), Admission::MainSignal);
+    assert_eq!(mixed.show_batch(&m), (Some((0, 2)), true));
+    assert!(mixed.knows_group(0) && mixed.knows_group(100));
 
     let mut already = GroupsShown::default();
     assert_eq!(sw(&mut already, 100, true), Admission::MainSignal);
     assert_eq!(fa(&mut already, 1), Admission::Main);
     assert_eq!(already.main_group_shown(), None);
 
-    let mut rep = GroupsShown::default();
-    for _ in 0..=OVERFLOW_CAP {
-        assert_eq!(sw(&mut rep, 64, true), Admission::MainSignal);
-    }
-    assert_eq!(rep.show_batch_inner(&m), (Some((64, 1, false)), true));
+    let mut plain = GroupsShown::default();
+    assert_eq!(plain.show_batch(&m), (None, false));
+    let mamba = [group_store(1, Some("mamba"), None, &[1])];
+    assert_eq!(GroupsShown::default().show_batch(&mamba), (None, true));
+    assert_eq!(plain.show_batch(&mamba), (None, true));
 
-    let mut in_ov = GroupsShown::default();
-    assert_eq!(sw(&mut in_ov, 0, true), Admission::MainSignal);
-    assert_eq!(sw(&mut in_ov, 100, true), Admission::MainSignal);
-    assert_eq!(in_ov.show_batch_inner(&m), (Some((0, 2, false)), true));
-
-    let mut two_ov = GroupsShown::default();
-    assert_eq!(sw(&mut two_ov, 64, true), Admission::MainSignal);
-    assert_eq!(sw(&mut two_ov, 65, true), Admission::MainSignal);
-    assert_eq!(two_ov.show_batch_inner(&m), (Some((64, 2, false)), true));
-
-    let (mut five_in, mut five_pub) = (GroupsShown::default(), GroupsShown::default());
-    for g in 64..=68u32 {
-        assert_eq!(sw(&mut five_in, g, true), Admission::MainSignal);
-        assert_eq!(sw(&mut five_pub, g, true), Admission::MainSignal);
-    }
-    assert_eq!(five_in.show_batch_inner(&m), (Some((64, 5, true)), true));
-    assert_eq!(five_pub.show_batch(&m), (Some((64, 5)), true));
-
-    let (idx, w1, mut wb) = new_worker();
-    let s1 = [
+    let (midx, wm, mut wbm) = new_worker();
+    let dual = [
         window_only_store(64, 1, None, &TOKENS),
-        window_only_store(65, 2, None, &SECOND),
+        group_store(64, Some("sliding_window"), None, &[1]),
     ];
-    apply_events(&s1, w1, &idx, &mut wb);
-    apply_events(&m, w1, &idx, &mut wb);
-    assert_eq!(restart_view(&wb), (false, 2, 1));
-    apply_events(&[removal_in(64, 1), removal_in(65, 1)], w1, &idx, &mut wb);
-    assert_eq!(counts(&idx, &wb), (1, 2, 0));
-    apply_events(&[removal_in(1, 1)], w1, &idx, &mut wb);
-    assert_eq!(idx.current_size(), 0);
-
-    let (idx2, w2, mut wb2) = new_worker();
-    let s2 = [
-        window_only_store(0, 1, None, &TOKENS),
-        window_only_store(100, 2, None, &SECOND),
-    ];
-    apply_events(&s2, w2, &idx2, &mut wb2);
-    apply_events(&m, w2, &idx2, &mut wb2);
-    assert_eq!(restart_view(&wb2), (false, 2, 1));
-    assert!(wb2.shown.knows_group(0) && wb2.shown.knows_group(100));
+    apply_events(&dual, wm, &midx, &mut wbm);
+    apply_events(&[kindless_store(64, 2, &SECOND)], wm, &midx, &mut wbm);
+    assert_eq!(midx.current_size(), 2);
 }
 
 #[test]
-fn groups_shown_retains_overflow_main_removals_across_saturation_and_reclaim() {
+fn groups_shown_isolates_overflow_signals_below_and_past_cap() {
     let (idx, w, mut wb) = new_worker();
-    let two = [
-        window_only_store(64, 1, None, &TOKENS),
-        window_only_store(65, 2, None, &SECOND),
-    ];
-    apply_events(&two, w, &idx, &mut wb);
-    apply_events(&[main_store_in(66, 1, &TOKENS)], w, &idx, &mut wb);
-    apply_events(&[removal_in(64, 1), removal_in(65, 1)], w, &idx, &mut wb);
-    assert_eq!(counts(&idx, &wb), (1, 2, 0));
-    apply_events(&[removal_in(66, 1)], w, &idx, &mut wb);
-    assert_eq!(idx.current_size(), 0);
-
-    let (sidx, ws, mut wbs) = new_worker();
-    apply_events(&six_signals(), ws, &sidx, &mut wbs);
-    apply_events(&[main_store_in(200, 1, &TOKENS)], ws, &sidx, &mut wbs);
-    assert_eq!(restart_view(&wbs), (false, 6, 1));
-    let six_rem: Vec<_> = (64..=69u32).map(|g| removal_in(g, 1)).collect();
-    apply_events(&six_rem, ws, &sidx, &mut wbs);
-    assert_eq!(counts(&sidx, &wbs), (1, 6, 0));
-    apply_events(&[removal_in(200, 1)], ws, &sidx, &mut wbs);
-    assert_eq!(sidx.current_size(), 0);
-
-    apply_events(&[main_store_in(64, 1, &TOKENS)], ws, &sidx, &mut wbs);
-    assert!(!wbs.shown.knows_group(64) && wbs.shown.knows_group(65) && wbs.shown.knows_group(69));
-    apply_events(&[removal_in(64, 1)], ws, &sidx, &mut wbs);
-    assert_eq!(sidx.current_size(), 0);
-
-    let reclass = [
-        main_store_in(200, 2, &SECOND),
-        group_store(200, Some("mamba"), None, &[2]),
-    ];
-    apply_events(&reclass, ws, &sidx, &mut wbs);
-    assert!(wbs.shown.knows_group(200) && !wbs.shown.main_overflow.contains(200));
-    apply_events(&[removal_in(200, 2)], ws, &sidx, &mut wbs);
-    assert_eq!(sidx.current_size(), 1);
-
-    for groups in [vec![64u32, 65], vec![64, 65, 67, 68, 69]] {
-        let (pidx, wp, mut wbp) = new_worker();
-        let mut evs = vec![main_store_in(66, 1, &TOKENS)];
-        for g in groups {
-            evs.push(group_store(g, Some("mamba"), None, &[1]));
-        }
-        apply_events(&evs, wp, &pidx, &mut wbp);
-        assert!(!wbp.shown.knows_group(66) && wbp.shown.knows_group(64));
-        apply_events(&[removal_in(66, 1)], wp, &pidx, &mut wbp);
-        assert_eq!(pidx.current_size(), 0);
+    let mut mixed = signals_in(64..=69);
+    for g in 99..=103u32 {
+        mixed.push(group_store(g, Some("mamba"), None, &[1]));
+        mixed.push(removal_in(g, 1));
     }
-
-    let mut shown = GroupsShown::default();
-    for g in 64..=69u32 {
-        shown.show_group(g);
-    }
-    for g in 200..=203u32 {
-        assert_eq!(fa(&mut shown, g), Admission::Main);
-    }
-    for g in 200..=203u32 {
-        assert!(!shown.knows_group(g) && bare(&mut shown, g) == Admission::Main);
-    }
-    for g in [200u32, 202, 204] {
-        assert_eq!(fa(&mut shown, g), Admission::Main);
-    }
-    assert!(shown.knows_group(201));
-    assert!([200u32, 202, 203, 204]
-        .into_iter()
-        .all(|g| !shown.knows_group(g)));
-
-    let mk = |ids: &[u32]| {
-        let mut m = MainOverflow::default();
-        ids.iter().for_each(|&g| m.insert(g));
-        m
-    };
-    let mut lru = mk(&[200, 201, 202, 203]);
-    lru.remove(999);
-    assert_eq!(lru.len, 4);
-    for (drop, exp) in [
-        (200, &[201u32, 202, 203][..]),
-        (202, &[201, 203]),
-        (203, &[201]),
-    ] {
-        lru.remove(drop);
-        assert_eq!(lru, mk(exp));
-    }
-    lru.remove(201);
-    assert_eq!(lru, MainOverflow::default());
-}
-
-#[test]
-fn groups_shown_isolates_hashes_only_overflow_groups_before_main() {
-    let (idx, w, mut wb) = new_worker();
-    let two_mixed = [
-        window_only_store(64, 1, None, &TOKENS),
-        window_only_store(65, 2, None, &SECOND),
-        group_store(66, Some("mamba"), None, &[1]),
-        removal_in(66, 1),
-    ];
-    apply_events(&two_mixed, w, &idx, &mut wb);
-    assert_eq!(counts(&idx, &wb), (2, 1, 0));
-    assert!(wb.shown.is_group_store(&kstore(66)) && !wb.shown.is_group_store(&kstore(64)));
-
-    let (sidx, ws, mut wbs) = new_worker();
-    let mut mixed = six_signals();
-    mixed.push(group_store(99, Some("mamba"), None, &[1]));
-    mixed.push(removal_in(99, 1));
-    apply_events(&mixed, ws, &sidx, &mut wbs);
-    assert_eq!(counts(&sidx, &wbs), (6, 1, 0));
-    assert!(wbs.shown.is_group_store(&kstore(99)));
+    apply_events(&mixed, w, &idx, &mut wb);
+    assert_eq!(counts(&idx, &wb), (6, 5, 0));
     let sig_rem: Vec<_> = (64..=69u32)
         .enumerate()
         .map(|(i, g)| removal_in(g, (i + 1) as i64))
         .collect();
-    apply_events(&sig_rem, ws, &sidx, &mut wbs);
-    assert_eq!(counts(&sidx, &wbs), (0, 1, 6));
+    apply_events(&sig_rem, w, &idx, &mut wb);
+    assert_eq!(counts(&idx, &wb), (0, 5, 6));
 
     let (didx, wd, mut wbd) = new_worker();
-    apply_events(&six_signals(), wd, &didx, &mut wbd);
+    apply_events(&signals_in(64..=69), wd, &didx, &mut wbd);
     let g64 = [group_store(64, Some("sliding_window"), None, &[1])];
     apply_events(&g64, wd, &didx, &mut wbd);
     assert_eq!(bare(&mut wbd.shown, 64), Admission::MainAndGroup(64));
-    assert!(!wbd.shown.is_group_store(&kstore(64)));
     apply_events(&[removal_in(64, 1)], wd, &didx, &mut wbd);
     assert_eq!(counts(&didx, &wbd), (5, 1, 1));
 
     let g68 = [group_store(68, Some("sliding_window"), None, &[5])];
     apply_events(&g68, wd, &didx, &mut wbd);
-    assert_eq!(bare(&mut wbd.shown, 68), Admission::Group(68));
-    assert!(wbd.shown.is_group_store(&kstore(68)));
+    assert_eq!(bare(&mut wbd.shown, 68), Admission::MainAndGroup(68));
+    assert!(!wbd.shown.is_group_store(&kstore(68)));
     apply_events(&[removal_in(68, 5)], wd, &didx, &mut wbd);
-    assert_eq!(counts(&didx, &wbd), (5, 2, 1));
+    assert_eq!(counts(&didx, &wbd), (4, 2, 2));
+
+    let (pidx, wp, mut wbp) = new_worker();
+    let mut stress = signals_in(64..=88);
+    for g in 100..=124u32 {
+        stress.push(group_store(g, Some("mamba"), None, &[1]));
+    }
+    apply_events(&stress, wp, &pidx, &mut wbp);
+    assert_eq!((pidx.current_size(), wbp.counters.group_overflow), (16, 34));
+    assert!(wbp.groups.is_none());
+    let dropped_rem: Vec<_> = (100..=124u32)
+        .chain(80..=88u32)
+        .map(|g| removal_in(g, 1))
+        .collect();
+    apply_events(&dropped_rem, wp, &pidx, &mut wbp);
+    assert_eq!((pidx.current_size(), wbp.counters.group_overflow), (16, 68));
+    let tracked_rem: Vec<_> = (64..=79u32)
+        .enumerate()
+        .map(|(i, g)| removal_in(g, (i + 1) as i64))
+        .collect();
+    apply_events(&tracked_rem, wp, &pidx, &mut wbp);
+    assert_eq!(counts(&pidx, &wbp), (0, 0, 16));
 }
 
 #[test]
-fn overflow_groups_remove_and_union_preserve_canonical_state() {
-    let mk = |ids: &[u32]| {
-        let mut s = OverflowGroups::default();
-        ids.iter().for_each(|&g| s.insert(g));
-        s
-    };
-    let mut set = OverflowGroups::default();
-    set.remove(64);
-    assert_eq!(set, OverflowGroups::default());
-    set = mk(&[64, 65]);
-    set.remove(99);
-    assert_eq!(set.min_count(), 2);
-    set.remove(64);
-    assert_eq!(set, mk(&[65]));
-    assert!(set.contains_exact(65) && !set.contains_exact(64));
-    let mut two = mk(&[64, 65]);
-    two.remove(65);
-    assert_eq!(two, mk(&[64]));
-    let mut full = mk(&[64, 65, 66, 67]);
-    full.remove(64);
-    assert_eq!(full, mk(&[67, 65, 66]));
+fn groups_shown_pins_overflow_mains_and_refuses_past_cap() {
+    let (idx, w, mut wb) = new_worker();
+    apply_events(&signals_in(64..=78), w, &idx, &mut wb);
+    apply_events(&[main_store_in(200, 10, &TOKENS)], w, &idx, &mut wb);
+    assert_eq!(restart_view(&wb), (false, 15, 1));
+    apply_events(&[kindless_store(200, 8, &SECOND)], w, &idx, &mut wb);
+    assert_eq!(idx.current_size(), 2);
+    let extra: Vec<_> = (201..=220u32)
+        .map(|g| main_store_in(g, g as i64, &[g, 7, 8, 9]))
+        .collect();
+    apply_events(&extra, w, &idx, &mut wb);
+    assert_eq!((idx.current_size(), wb.counters.group_overflow), (2, 20));
+    apply_events(&[removal_in(200, 8), removal_in(200, 10)], w, &idx, &mut wb);
+    assert_eq!(idx.current_size(), 0);
 
-    let mut fit = mk(&[64, 65]);
-    fit.union_with(mk(&[65, 66]));
-    assert!(!fit.is_lower_bound() && fit.min_count() == 3);
-    let sat = mk(&[70, 71, 72, 73, 74]);
-    assert!(sat.is_lower_bound() && sat.min_count() == OVERFLOW_CAP + 1);
-    for (mut a, b) in [
-        (OverflowGroups::default(), sat),
-        (sat, OverflowGroups::default()),
-        (sat, sat),
-    ] {
-        a.union_with(b);
-        assert!(a.is_lower_bound() && a.min_count() == OVERFLOW_CAP + 1 && a.may_contain(999));
+    let reclass = [
+        main_store_in(200, 2, &SECOND),
+        group_store(200, Some("mamba"), None, &[2]),
+    ];
+    apply_events(&reclass, w, &idx, &mut wb);
+    assert!(wb.shown.knows_group(200));
+    apply_events(&[removal_in(200, 2)], w, &idx, &mut wb);
+    assert_eq!(idx.current_size(), 1);
+
+    let (fidx, wf, mut wbf) = new_worker();
+    apply_events(&signals_in(64..=79), wf, &fidx, &mut wbf);
+    apply_events(&[main_store_in(200, 10, &TOKENS)], wf, &fidx, &mut wbf);
+    assert!(!wbf.shown.main_shown && wbf.groups.is_none());
+    assert_eq!((fidx.current_size(), wbf.counters.group_overflow), (16, 1));
+    apply_events(&[main_store_in(0, 99, &THIRD)], wf, &fidx, &mut wbf);
+    assert_eq!(restart_view(&wbf), (false, 16, 1));
+    assert!((64..=79u32).all(|g| wbf.shown.knows_group(g)));
+    apply_events(&[removal_in(0, 99)], wf, &fidx, &mut wbf);
+    assert_eq!(fidx.current_size(), 0);
+}
+
+#[test]
+fn groups_shown_applies_same_batch_admit_in_order_and_reserves_kindless_slots() {
+    let h_tok = compute_request_content_hashes(&TOKENS, 4);
+    let h_sec = compute_request_content_hashes(&SECOND, 4);
+
+    let (idx, w, mut wb) = new_worker();
+    apply_events(&signals_in(64..=69), w, &idx, &mut wb);
+    let evs = [
+        kindless_store(200, 7, &TOKENS),
+        main_store_in(200, 8, &SECOND),
+        removal_in(200, 7),
+    ];
+    apply_events(&evs, w, &idx, &mut wb);
+    assert_eq!(idx.current_size(), 1);
+    assert!(routable(&idx, w, &h_sec) && !routable(&idx, w, &h_tok));
+
+    for g in [1u32, 64] {
+        let (ridx, wr, mut wbr) = new_worker();
+        let setup = [
+            main_store_in(0, 1, &THIRD),
+            group_store(g, Some("mamba"), None, &[1]),
+        ];
+        apply_events(&setup, wr, &ridx, &mut wbr);
+        let batch = [
+            kindless_store(g, 7, &TOKENS),
+            main_store_in(g, 8, &SECOND),
+            removal_in(g, 7),
+        ];
+        apply_events(&batch, wr, &ridx, &mut wbr);
+        assert_eq!(ridx.current_size(), 2);
+        assert!(routable(&ridx, wr, &h_sec) && !routable(&ridx, wr, &h_tok));
+        assert!(!wbr.shown.knows_group(g));
     }
+
+    let (vidx, wv, mut wbv) = new_worker();
+    apply_events(&[main_store_in(0, 9, &TOKENS)], wv, &vidx, &mut wbv);
+    let rev = [
+        group_store(1, Some("mamba"), None, &[9]),
+        removal_in(1, 9),
+        main_store_in(1, 8, &SECOND),
+    ];
+    apply_events(&rev, wv, &vidx, &mut wbv);
+    assert_eq!(vidx.current_size(), 2);
+    assert!(routable(&vidx, wv, &h_tok) && routable(&vidx, wv, &h_sec));
+    assert!(!wbv.shown.knows_group(1));
+
+    let (kidx, wk, mut wbk) = new_worker();
+    let pre = [removal_in(300, 99), kindless_store(200, 1, &TOKENS)];
+    apply_events(&pre, wk, &kidx, &mut wbk);
+    let mambas: Vec<_> = (64..=79u32)
+        .map(|g| group_store(g, Some("mamba"), None, &[1]))
+        .collect();
+    apply_events(&mambas, wk, &kidx, &mut wbk);
+    apply_events(&[kindless_store(201, 2, &SECOND)], wk, &kidx, &mut wbk);
+    assert_eq!((kidx.current_size(), wbk.counters.group_overflow), (1, 2));
+    assert_eq!(wbk.shown.overflow.flags(300), None);
+    apply_events(&[removal_in(200, 1)], wk, &kidx, &mut wbk);
+    assert_eq!(kidx.current_size(), 0);
+
+    let (cidx, wc, mut wbc) = new_worker();
+    let clr = [
+        main_store_in(0, 1, &TOKENS),
+        group_store(1, Some("sliding_window"), Some(5), &[1]),
+        cleared_event(Some("kvcr")),
+        cleared_event(None),
+    ];
+    apply_events(&clr, wc, &cidx, &mut wbc);
+    let view = wbc.groups.as_ref().expect("view created");
+    assert_eq!(
+        (
+            cidx.current_size(),
+            wbc.counters.foreign_owner,
+            wbc.counters.group_stores,
+            view.groups().len(),
+            view.pending_blocks(),
+            view.retained_blocks(),
+        ),
+        (0, 1, 1, 1, 0, 0)
+    );
+
+    let (fcidx, wfc, mut wbfc) = new_worker();
+    let fclr = [
+        group_store(1, Some("sliding_window"), Some(5), &[1]),
+        cleared_event(Some("kvcr")),
+        main_store_in(0, 1, &TOKENS),
+    ];
+    apply_events(&fclr, wfc, &fcidx, &mut wbfc);
+    let fview = wbfc.groups.as_ref().expect("view created");
+    assert_eq!(
+        (
+            fcidx.current_size(),
+            wbfc.counters.foreign_owner,
+            wbfc.counters.group_unplaced,
+            fview.retained_blocks()
+        ),
+        (1, 1, 0, 1)
+    );
 }

@@ -41,6 +41,7 @@ mod channel_sends;
 mod counts;
 mod documents;
 mod sessions;
+mod shared_drop;
 mod tells;
 mod vetoes;
 

@@ -131,16 +131,9 @@ pub fn apply_events<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch_inner(events);
-    if let Some((group, group_count, groups_lower_bound)) = restarted {
-        main_group_shown(
-            worker_id,
-            indexer,
-            worker_blocks,
-            group,
-            group_count,
-            groups_lower_bound,
-        );
+    let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
+    if let Some((group, group_count)) = restarted {
+        main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
     if hybrid && worker_blocks.groups.is_none() {
         let indexed = worker_blocks.blocks.len();
@@ -156,16 +149,37 @@ pub fn apply_events<I: BlockIndex>(
     }
     let mut deferred = Vec::new();
     for event in events {
-        if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-            if worker_blocks.shown.is_group_store(stored) {
-                deferred.push(event);
-                continue;
+        match &event.data {
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                match worker_blocks.admit(
+                    stored.kv_cache_spec_kind.as_deref(),
+                    stored.group_idx,
+                    tokenful(stored),
+                    stored.locality,
+                    stored.ownership.as_deref(),
+                ) {
+                    Placement::Main | Placement::MainAndGroup(_) => {
+                        apply_stored(stored, worker_id, indexer, worker_blocks);
+                    }
+                    Placement::Group(mask) => deferred.push((stored, mask)),
+                    Placement::Skip => {}
+                }
             }
+            Some(kv_cache_event::Data::Cleared(cleared)) => {
+                if worker_blocks.admit(None, None, false, None, cleared.ownership.as_deref())
+                    == Placement::Main
+                {
+                    for (stored, mask) in deferred.drain(..) {
+                        apply_group_stored(stored, mask, worker_id, indexer, worker_blocks);
+                    }
+                    apply_cleared(worker_id, indexer, worker_blocks);
+                }
+            }
+            _ => apply_event(event, worker_id, indexer, worker_blocks),
         }
-        apply_event(event, worker_id, indexer, worker_blocks);
     }
-    for event in deferred {
-        apply_event(event, worker_id, indexer, worker_blocks);
+    for (stored, mask) in deferred {
+        apply_group_stored(stored, mask, worker_id, indexer, worker_blocks);
     }
 }
 /// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
@@ -467,7 +481,6 @@ fn main_group_shown<I: BlockIndex>(
     worker_blocks: &mut WorkerIndexState<I::Held>,
     group: u32,
     group_count: usize,
-    groups_lower_bound: bool,
 ) {
     let signal = worker_blocks.blocks.hashes();
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
@@ -487,7 +500,6 @@ fn main_group_shown<I: BlockIndex>(
                     worker_id,
                     main_signal_dropped = signal.len(),
                     groups = group_count,
-                    groups_lower_bound,
                     "KV cache group view restarted over the blocks of more than one main-signal group, or of one the rule cannot read; its rule stays off until the worker's next clear"
                 );
             }
@@ -648,6 +660,7 @@ pub struct WorkerIndexCounters {
     pub group_unplaced: u64,
     pub group_removals: u64,
     pub group_nameless: u64,
+    group_overflow: u64,
     group_dropped: u64,
     pub group_unnamed: u64,
     pub group_view_late: u64,
@@ -717,112 +730,93 @@ fn shown_bit(group: u32) -> u64 {
     1u64.checked_shl(group).unwrap_or(0)
 }
 
-/// Exact overflow slots retained per `>= 64` set before falling back to bounded saturation.
-const OVERFLOW_CAP: usize = 4;
+const OVERFLOW_CAP: usize = 16;
+const _: () = assert!(OVERFLOW_CAP <= u16::BITS as usize);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct OverflowGroups {
     ids: [u32; OVERFLOW_CAP],
+    non_main: u16,
+    main_signal: u16,
     len: u8,
-    /// Set once a distinct index past `OVERFLOW_CAP` arrives: `may_contain` then matches every
-    /// index `>= 64`, while `contains_exact` still matches only `ids[..len]`.
-    overflowed: bool,
 }
 
 impl OverflowGroups {
     #[inline]
-    fn contains_exact(&self, group: u32) -> bool {
-        self.ids[..self.len as usize].contains(&group)
+    fn bit_of(&self, group: u32) -> u16 {
+        self.ids[..self.len as usize]
+            .iter()
+            .position(|&id| id == group)
+            .map_or(0, |pos| 1u16 << pos)
     }
 
     #[inline]
-    fn may_contain(&self, group: u32) -> bool {
-        self.overflowed || self.contains_exact(group)
-    }
-
-    #[inline]
-    fn insert(&mut self, group: u32) {
-        if self.contains_exact(group) {
-            return;
+    fn ensure_bit(&mut self, group: u32) -> u16 {
+        let bit = self.bit_of(group);
+        if bit != 0 {
+            return bit;
         }
         let len = self.len as usize;
-        if len < OVERFLOW_CAP {
-            self.ids[len] = group;
-            self.len += 1;
-        } else {
-            self.overflowed = true;
+        if len == OVERFLOW_CAP {
+            return 0;
         }
+        self.ids[len] = group;
+        self.len += 1;
+        1u16 << len
     }
 
     #[inline]
-    fn remove(&mut self, group: u32) {
-        let len = self.len as usize;
-        if let Some(pos) = self.ids[..len].iter().position(|&id| id == group) {
-            let last = len - 1;
-            self.ids[pos] = self.ids[last];
-            self.ids[last] = 0;
-            self.len = last as u8;
+    fn is_full(&self) -> bool {
+        self.len as usize == OVERFLOW_CAP
+    }
+
+    #[inline]
+    fn ensure_tracked(&mut self, group: u32) -> bool {
+        self.ensure_bit(group) != 0
+    }
+
+    #[inline]
+    fn flags(&self, group: u32) -> Option<(bool, bool)> {
+        let bit = self.bit_of(group);
+        (bit != 0).then_some((self.main_signal & bit != 0, self.non_main & bit != 0))
+    }
+
+    #[inline]
+    fn set_non_main(&mut self, group: u32) -> bool {
+        let bit = self.ensure_bit(group);
+        if bit == 0 {
+            return false;
         }
+        self.non_main |= bit;
+        true
     }
 
     #[inline]
-    fn union_with(&mut self, other: Self) {
-        for &group in &other.ids[..other.len as usize] {
-            self.insert(group);
+    fn clear_non_main(&mut self, group: u32) -> bool {
+        let bit = self.ensure_bit(group);
+        if bit == 0 {
+            return false;
         }
-        self.overflowed |= other.overflowed;
+        self.non_main &= !bit;
+        true
     }
 
     #[inline]
-    fn min_count(&self) -> usize {
-        self.len as usize + usize::from(self.overflowed)
-    }
-
-    #[inline]
-    fn is_lower_bound(&self) -> bool {
-        self.overflowed
-    }
-}
-
-/// Bounded LRU set of explicit main-attention groups `>= 64`; never over-approximates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct MainOverflow {
-    ids: [u32; OVERFLOW_CAP],
-    len: u8,
-}
-
-impl MainOverflow {
-    #[inline]
-    fn contains(&self, group: u32) -> bool {
-        self.ids[..self.len as usize].contains(&group)
-    }
-
-    #[inline]
-    fn insert(&mut self, group: u32) {
-        let len = self.len as usize;
-        if let Some(pos) = self.ids[..len].iter().position(|&id| id == group) {
-            self.ids.copy_within(pos + 1..len, pos);
-            self.ids[len - 1] = group;
-            return;
+    fn set_signal(&mut self, group: u32) -> bool {
+        let bit = self.ensure_bit(group);
+        if bit == 0 {
+            return false;
         }
-        if len < OVERFLOW_CAP {
-            self.ids[len] = group;
-            self.len += 1;
-        } else {
-            self.ids.copy_within(1.., 0);
-            self.ids[OVERFLOW_CAP - 1] = group;
-        }
+        self.main_signal |= bit;
+        true
     }
 
     #[inline]
-    fn remove(&mut self, group: u32) {
-        let len = self.len as usize;
-        if let Some(pos) = self.ids[..len].iter().position(|&id| id == group) {
-            self.ids.copy_within(pos + 1..len, pos);
-            let last = len - 1;
-            self.ids[last] = 0;
-            self.len = last as u8;
-        }
+    fn drain_signals_to_non_main(&mut self) -> usize {
+        let count = self.main_signal.count_ones() as usize;
+        self.non_main |= self.main_signal;
+        self.main_signal = 0;
+        count
     }
 }
 
@@ -830,26 +824,19 @@ impl MainOverflow {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupsShown {
     /// A removal never names its kind, so a kind-less event of a group here is the group's, never
-    /// the main group's. Bits cover `< 64`; `non_main_overflow` bounds `>= 64`.
+    /// the main group's. Bits cover `< 64`; `overflow` tracks up to 16 exact indices `>= 64`.
     non_main_groups: u64,
-    non_main_overflow: OverflowGroups,
-    /// Explicit main-attention groups `>= 64`, excluded from saturated `non_main_overflow` until
-    /// reclassified as non-main.
-    main_overflow: MainOverflow,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
-    /// Tokenful non-main groups shown before a main group (`< 64`); `main_signal_overflow` bounds
-    /// `>= 64`.
     main_signal_groups: u64,
     main_signal_first: Option<u32>,
-    main_signal_overflow: OverflowGroups,
+    overflow: OverflowGroups,
 }
 
 impl GroupsShown {
     /// Later events for a group may omit its kind; an unlearned group without a kind is the main
-    /// group, since an engine with one group names nothing. Once `non_main_overflow` saturates
-    /// (`> 4` groups `>= 64`), unlearned indices `>= 64` not recorded as main route to `Group`,
-    /// and `MainAndGroup` requires an exact `main_signal_overflow` match.
+    /// group, since an engine with one group names nothing. Once the 16-slot `>= 64` overflow
+    /// table is full, untracked indices `>= 64` return `GroupNameless` rather than misrouting.
     #[inline]
     pub fn admit(
         &mut self,
@@ -859,96 +846,127 @@ impl GroupsShown {
         locality: Option<i32>,
         ownership: Option<&str>,
     ) -> Admission {
+        self.admit_checked(kind, group_idx, tokenful, locality, ownership)
+            .unwrap_or(Admission::GroupNameless)
+    }
+
+    #[inline]
+    fn admit_checked(
+        &mut self,
+        kind: Option<&str>,
+        group_idx: Option<u32>,
+        tokenful: bool,
+        locality: Option<i32>,
+        ownership: Option<&str>,
+    ) -> Option<Admission> {
         if foreign_owner(ownership) {
-            return Admission::ForeignOwner;
+            return Some(Admission::ForeignOwner);
         }
         if remote(locality) {
-            return Admission::Remote;
+            return Some(Admission::Remote);
         }
         match (kind, group_idx) {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
-                self.main_shown = true;
                 if let Some(group) = group {
-                    self.unshow_group(group);
+                    if !self.unshow_group(group) {
+                        return None;
+                    }
                 }
-                Admission::Main
+                self.main_shown = true;
+                Some(Admission::Main)
             }
             (Some(_), Some(group)) if tokenful && !self.main_shown => {
-                self.main_signal(group);
-                Admission::MainSignal
+                self.main_signal(group).then_some(Admission::MainSignal)
             }
-            (Some(_), Some(group)) => {
-                self.show_group(group);
-                Admission::Group(group)
-            }
-            (Some(_), None) => Admission::GroupNameless,
-            (None, Some(group)) => {
-                match (
-                    self.is_confirmed_main_signal(group),
-                    self.knows_group(group),
-                ) {
-                    (true, true) => Admission::MainAndGroup(group),
-                    (false, true) => Admission::Group(group),
-                    _ => Admission::Main,
+            (Some(_), Some(group)) => self.show_group(group).then_some(Admission::Group(group)),
+            (Some(_), None) => Some(Admission::GroupNameless),
+            (None, Some(group)) => self.admit_kindless(group, tokenful),
+            (None, None) => Some(Admission::Main),
+        }
+    }
+
+    #[inline]
+    fn admit_kindless(&mut self, group: u32, tokenful: bool) -> Option<Admission> {
+        let (signal, non_main) = match shown_bit(group) {
+            0 => {
+                if let Some(flags) = self.overflow.flags(group) {
+                    flags
+                } else if tokenful {
+                    return self
+                        .overflow
+                        .ensure_tracked(group)
+                        .then_some(Admission::Main);
+                } else {
+                    return (!self.overflow.is_full()).then_some(Admission::Main);
                 }
             }
-            (None, None) => Admission::Main,
-        }
+            bit => (
+                self.main_signal_groups & bit != 0,
+                self.non_main_groups & bit != 0,
+            ),
+        };
+        Some(match (signal, non_main) {
+            (true, true) => Admission::MainAndGroup(group),
+            (false, true) => Admission::Group(group),
+            _ => Admission::Main,
+        })
     }
 
     #[inline]
     fn knows_group(&self, group: u32) -> bool {
         match shown_bit(group) {
-            0 => !self.main_overflow.contains(group) && self.non_main_overflow.may_contain(group),
+            0 => self
+                .overflow
+                .flags(group)
+                .is_some_and(|(_, non_main)| non_main),
             bit => self.non_main_groups & bit != 0,
         }
     }
 
     #[inline]
-    fn show_group(&mut self, group: u32) {
+    fn show_group(&mut self, group: u32) -> bool {
         match shown_bit(group) {
-            0 => {
-                self.main_overflow.remove(group);
-                self.non_main_overflow.insert(group);
+            0 => self.overflow.set_non_main(group),
+            bit => {
+                self.non_main_groups |= bit;
+                true
             }
-            bit => self.non_main_groups |= bit,
         }
     }
 
     #[inline]
-    fn unshow_group(&mut self, group: u32) {
+    fn unshow_group(&mut self, group: u32) -> bool {
         match shown_bit(group) {
-            0 => {
-                self.non_main_overflow.remove(group);
-                self.main_overflow.insert(group);
+            0 => self.overflow.clear_non_main(group),
+            bit => {
+                self.non_main_groups &= !bit;
+                true
             }
-            bit => self.non_main_groups &= !bit,
         }
     }
 
     #[inline]
     fn is_main_signal(&self, group: u32) -> bool {
         match shown_bit(group) {
-            0 => self.main_signal_overflow.may_contain(group),
+            0 => self.overflow.flags(group).is_some_and(|(signal, _)| signal),
             bit => self.main_signal_groups & bit != 0,
         }
     }
 
     #[inline]
-    fn is_confirmed_main_signal(&self, group: u32) -> bool {
+    fn main_signal(&mut self, group: u32) -> bool {
         match shown_bit(group) {
-            0 => self.main_signal_overflow.contains_exact(group),
-            bit => self.main_signal_groups & bit != 0,
-        }
-    }
-
-    #[inline]
-    fn main_signal(&mut self, group: u32) {
-        self.main_signal_first.get_or_insert(group);
-        match shown_bit(group) {
-            0 => self.main_signal_overflow.insert(group),
+            0 if !self.overflow.set_signal(group) => return false,
+            0 => {}
             bit => self.main_signal_groups |= bit,
         }
+        self.main_signal_first.get_or_insert(group);
+        true
+    }
+
+    #[inline]
+    fn ensure_tracked(&mut self, group: u32) -> bool {
+        shown_bit(group) != 0 || self.overflow.ensure_tracked(group)
     }
 
     /// Whether a store belongs to a cache group other than main attention
@@ -956,41 +974,36 @@ impl GroupsShown {
     #[inline]
     pub fn is_group_store(&self, stored: &KvBlocksStored) -> bool {
         match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
-            (Some(kind), Some(_)) => {
-                !MAIN_ATTENTION_KINDS.contains(&kind) && (self.main_shown || !tokenful(stored))
+            (Some(kind), Some(group)) => {
+                !MAIN_ATTENTION_KINDS.contains(&kind)
+                    && (self.main_shown || !tokenful(stored))
+                    && (shown_bit(group) != 0
+                        || self.overflow.flags(group).is_some()
+                        || !self.overflow.is_full())
             }
-            (None, Some(group)) => self.knows_group(group) && !self.is_confirmed_main_signal(group),
+            (None, Some(group)) => self.knows_group(group) && !self.is_main_signal(group),
             _ => false,
         }
     }
 
     /// Transfers pre-main signal groups to non-main on the first main group; returns
-    /// `(first, count, lower_bound)`.
-    fn main_group_shown(&mut self) -> Option<(u32, usize, bool)> {
+    /// `(first_group, exact_count)`.
+    fn main_group_shown(&mut self) -> Option<(u32, usize)> {
         if self.main_shown {
             return None;
         }
         self.main_shown = true;
-        let overflow = std::mem::take(&mut self.main_signal_overflow);
-        let count = self.main_signal_groups.count_ones() as usize + overflow.min_count();
-        let lower_bound = overflow.is_lower_bound();
-        let first = self.main_signal_first.take();
+        let count = self.main_signal_groups.count_ones() as usize
+            + self.overflow.drain_signals_to_non_main();
         self.non_main_groups |= self.main_signal_groups;
-        self.non_main_overflow.union_with(overflow);
         self.main_signal_groups = 0;
-        first.map(|group| (group, count, lower_bound))
+        self.main_signal_first.take().map(|group| (group, count))
     }
 
-    /// On restart, returns the first group and group count of the old main signal (a lower bound
-    /// when more than 4 groups `>= 64` contributed); the flag says whether the worker needs a view.
+    /// On restart, returns the first group and group count of the old main signal; the flag says
+    /// whether the worker needs a group view.
     #[inline]
     pub fn show_batch(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize)>, bool) {
-        let (restarted, hybrid) = self.show_batch_inner(events);
-        (restarted.map(|(group, count, _)| (group, count)), hybrid)
-    }
-
-    #[inline]
-    fn show_batch_inner(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize, bool)>, bool) {
         // The main group first, so a window group's store ahead of it in the batch reads as a
         // group's, not as the worker's main signal.
         let mut restarted = None;
@@ -1001,9 +1014,11 @@ impl GroupsShown {
                     continue;
                 }
                 let main = match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
-                    (Some(kind), _) => MAIN_ATTENTION_KINDS.contains(&kind),
+                    (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
+                        group.is_none_or(|group| self.ensure_tracked(group))
+                    }
                     (None, None) => true,
-                    (None, Some(_)) => false,
+                    _ => false,
                 };
                 if main && !self.main_shown {
                     if let Some(signal) = self.main_group_shown() {
@@ -1025,8 +1040,9 @@ impl GroupsShown {
                         continue;
                     }
                     if self.main_shown || !tokenful(stored) {
-                        self.show_group(group);
-                        hybrid = true;
+                        if self.show_group(group) {
+                            hybrid = true;
+                        }
                     } else {
                         self.main_signal(group);
                     }
@@ -1118,25 +1134,29 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     ) -> Placement {
         match self
             .shown
-            .admit(kind, group_idx, tokenful, locality, ownership)
+            .admit_checked(kind, group_idx, tokenful, locality, ownership)
         {
-            Admission::Main => Placement::Main,
-            Admission::MainSignal => {
+            Some(Admission::Main) => Placement::Main,
+            Some(Admission::MainSignal) => {
                 self.counters.window_only_stores += 1;
                 Placement::Main
             }
-            Admission::Group(group) => Placement::Group(group_mask(group)),
-            Admission::MainAndGroup(group) => Placement::MainAndGroup(group_mask(group)),
-            Admission::ForeignOwner => {
+            Some(Admission::Group(group)) => Placement::Group(group_mask(group)),
+            Some(Admission::MainAndGroup(group)) => Placement::MainAndGroup(group_mask(group)),
+            Some(Admission::ForeignOwner) => {
                 self.counters.foreign_owner += 1;
                 Placement::Skip
             }
-            Admission::Remote => {
+            Some(Admission::Remote) => {
                 self.counters.remote += 1;
                 Placement::Skip
             }
-            Admission::GroupNameless => {
+            Some(Admission::GroupNameless) => {
                 self.counters.group_nameless += 1;
+                Placement::Skip
+            }
+            None => {
+                self.counters.group_overflow += 1;
                 Placement::Skip
             }
         }
