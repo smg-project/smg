@@ -3,7 +3,7 @@ use std::{
     collections::BTreeSet,
     fmt,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{fence, AtomicU8, Ordering},
         Arc, OnceLock,
     },
 };
@@ -178,13 +178,11 @@ impl ChainBackend {
         macro_rules! sum { (s => [$($f:ident),+]) => { self.index.live().fold(
             ChainIndexStats::default(), |mut t, (_, i)| {
                 let ChainIndexStats { $($f,)+ max_partials } = i.stats();
-                $(t.$f += $f;)+ t.max_partials = t.max_partials.max(max_partials); t
-            }) }; }
+                $(t.$f += $f;)+ t.max_partials = t.max_partials.max(max_partials); t }) }; }
         sum!(s => [runs_allocated, runs_free, runs_live, blocks_live, arena_bytes, arena_free_bytes,
-            arena_chunk_bytes, header_bytes, slab_bytes, engine_conflicts, cap_refusals,
-            landing_mismatches, moved_hashes, splits_by_branch, splits_by_hole,
-            splits_by_mid_run_store, splits_by_prefix_holders, runs_died, partial_entries,
-            child_entries, child_tombstones])
+            arena_chunk_bytes, header_bytes, slab_bytes, engine_conflicts, cap_refusals, runs_died,
+            landing_mismatches, moved_hashes, splits_by_branch, splits_by_hole, partial_entries,
+            splits_by_mid_run_store, splits_by_prefix_holders, child_entries, child_tombstones])
     }
 
     fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
@@ -571,34 +569,36 @@ impl CacheIndex for KvIndex {
                 if chain.index.2.load(Ordering::Acquire) == 0 || cap == 0 || h.is_empty() {
                     return;
                 }
-                let (no_groups, mut meta) = (chain.groups.is_empty(), [(0u32, 0u32); SHARDS]);
+                let (mut no_groups, mut meta) = (chain.groups.is_empty(), [(0u32, 0u32); SHARDS]);
                 let mut pool = SHARD_DEEPEST.try_with(Cell::take).unwrap_or_default();
-                pool.clear();
-                for (s, idx) in chain.index.active() {
-                    let w = within.get(s * 2..).unwrap_or(&[]);
-                    let m = [*w.first().unwrap_or(&0), *w.get(1).unwrap_or(&0)];
-                    if (m[0] | m[1]) == 0 {
-                        continue;
+                for _ in 0..2 {
+                    pool.clear();
+                    for (s, idx) in chain.index.active() {
+                        let w = within.get(s * 2..).unwrap_or(&[]);
+                        let m = [*w.first().unwrap_or(&0), *w.get(1).unwrap_or(&0)];
+                        if (m[0] | m[1]) == 0 {
+                            continue;
+                        }
+                        let off = (s * SHARD_WORKERS) as u32;
+                        if no_groups {
+                            // `ChainIndex::deepest_into` calls `below` only on its cut score, first
+                            // with the exact tie count, so one walk yields both sample and weight.
+                            let mut count = 0u32;
+                            let mut spy = |n| (count = count.max(n), below(n)).1;
+                            idx.deepest_into(h, |x| *x, w, cap, &mut spy, kept);
+                            meta[s] = (kept.iter().map(|x| x.1).min().unwrap_or(0), count);
+                            pool.extend(kept.drain(..).map(|(l, d)| (off + l, d)));
+                        } else {
+                            let hit = |l: u32| m[(l >> 6) as usize] & (1 << (l & 63)) != 0;
+                            let f = |l, d| _ = hit(l).then(|| pool.push((off + l, d)));
+                            idx.score_into(h, |x| *x, false, f);
+                        }
                     }
-                    let off = (s * SHARD_WORKERS) as u32;
-                    if no_groups {
-                        // `ChainIndex::deepest_into` calls `below` only on its cut score, first
-                        // with the exact tie count, so one walk yields both sample and weight.
-                        let mut count = 0u32;
-                        let mut spy = |n| {
-                            count = count.max(n);
-                            below(n)
-                        };
-                        idx.deepest_into(h, |x| *x, w, cap, &mut spy, kept);
-                        meta[s] = (kept.iter().map(|x| x.1).min().unwrap_or(0), count);
-                        pool.extend(kept.drain(..).map(|(l, d)| (off + l, d)));
-                    } else {
-                        let f = |l: u32, d| {
-                            let hit = m[(l >> 6) as usize] & (1 << (l & 63)) != 0;
-                            hit.then(|| pool.push((off + l, d)));
-                        };
-                        idx.score_into(h, |x| *x, false, f);
+                    fence(Ordering::Acquire);
+                    if !no_groups || chain.groups.is_empty() {
+                        break;
                     }
+                    (no_groups, meta) = (false, [(0, 0); SHARDS]);
                 }
                 (!no_groups).then(|| self.cap_scores((h, bs), ContentHash, &mut pool, false));
                 if pool.len() > cap {

@@ -1122,3 +1122,105 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
     assert_eq!(sp_got, vec![(3, 3), (4, 4)]);
     assert!(sp_args.is_empty());
 }
+
+#[test]
+fn multi_shard_deepest_into_retries_when_group_view_appears_mid_walk() {
+    use kv_index::GroupKind;
+
+    let blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
+    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+    let pairs: Vec<_> = blocks
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+
+    let index = KvIndex::chain();
+    for at in 0..9usize {
+        index.intern_worker(&format!("grpc://mw-{at}")).unwrap();
+    }
+    let w8 = SHARD_WORKERS as u32;
+    let mut h8 = WorkerBlocks::default();
+    for w in [0u32, 1] {
+        index
+            .apply_stored(w, &blocks[..2], None, &mut WorkerBlocks::default())
+            .unwrap();
+    }
+    index.apply_stored(w8, &blocks[..1], None, &mut h8).unwrap();
+
+    let mut triggered = false;
+    let mut kept = Vec::with_capacity(1);
+    index.deepest_into(
+        &request,
+        4,
+        &naming(&[0, 1, w8]),
+        1,
+        &mut |n| {
+            if !triggered {
+                triggered = true;
+                assert_eq!(n, 2);
+                index.apply_cleared(w8, &mut h8);
+                let view = index.groups().get_or_create(w8);
+                view.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+                view.main_stored(None, &pairs);
+                view.group_stored(1, &[blocks[0].seq_hash]);
+                index.apply_stored(w8, &blocks, None, &mut h8).unwrap();
+            }
+            0
+        },
+        &mut kept,
+    );
+    assert!(triggered);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].1, 2);
+    assert!(kept[0].0 == 0 || kept[0].0 == 1);
+
+    let reset_idx = KvIndex::chain();
+    for at in 0..10usize {
+        reset_idx.intern_worker(&format!("grpc://mr-{at}")).unwrap();
+    }
+    let (w8, w9) = (SHARD_WORKERS as u32, SHARD_WORKERS as u32 + 1);
+    let mut h8 = WorkerBlocks::default();
+    for w in [0u32, 1, 2, w9] {
+        reset_idx
+            .apply_stored(w, &blocks[..2], None, &mut WorkerBlocks::default())
+            .unwrap();
+    }
+    reset_idx
+        .apply_stored(w8, &blocks[..1], None, &mut h8)
+        .unwrap();
+
+    let (mut injected, mut retry_args) = (false, Vec::new());
+    let mut kept2 = Vec::with_capacity(1);
+    reset_idx.deepest_into(
+        &request,
+        4,
+        &naming(&[0, 1, 2, w8, w9]),
+        1,
+        &mut |n| {
+            if injected {
+                retry_args.push(n);
+            } else {
+                injected = true;
+                assert_eq!(n, 3);
+                reset_idx.apply_cleared(w8, &mut h8);
+                let v8 = reset_idx.groups().get_or_create(w8);
+                v8.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+                v8.main_stored(None, &pairs);
+                v8.group_stored(1, &[blocks[0].seq_hash]);
+                reset_idx.apply_stored(w8, &blocks, None, &mut h8).unwrap();
+                let v0 = reset_idx.groups().get_or_create(0);
+                v0.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+                v0.main_stored(None, &pairs[..2]);
+                v0.group_stored(1, &[blocks[0].seq_hash]);
+                v0.group_removed(1, &[blocks[0].seq_hash]);
+            }
+            0
+        },
+        &mut kept2,
+    );
+    assert!(injected);
+    assert_eq!(retry_args, vec![3]);
+    assert_eq!(kept2.len(), 1);
+    assert_eq!(kept2[0].1, 2);
+    assert!(matches!(kept2[0].0, 1 | 2) || kept2[0].0 == w9);
+}
