@@ -21,6 +21,7 @@ use super::{
     port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
     roster::EngineRoster,
     stats::{kv_stream_error_slot, KvBatchDisposition, KvGapOutcome, KV_STREAM_ERRORS},
+    FLOW_CONTROL_LAG,
 };
 use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
@@ -315,9 +316,6 @@ async fn subscribe_with_deadline(
     }
 }
 
-/// Matches `grpc_client::channel::connection::STREAM_WINDOW` (256 KiB) plus one default
-/// 16 KiB HTTP/2 DATA frame that tonic can read past a decoded message.
-const FLOW_CONTROL_LAG: u64 = (256 + 16) * 1024;
 const FLOW_RING_STRIDE: u64 = 8 * 1024;
 const FLOW_RING_CAP: usize = 80;
 const GRPC_PREFIX_BYTES: u64 = 5;

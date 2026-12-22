@@ -12281,6 +12281,64 @@ mod native_loads_tests {
             "failed poll must not retain 35s-old rank 1 work using excluded rank 0 freshness"
         );
     }
+
+    #[tokio::test]
+    async fn buffered_decode_push_treats_changed_local_load_as_unknown_for_kv_mean() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let decode_worker = |url: &str| {
+            let w = reg_worker(&reg, url, |b| {
+                b.worker_type(WorkerType::Decode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .models(vec![ModelCard::new("long-model")])
+            });
+            w.enable_load_timeline();
+            w
+        };
+        let d0 = decode_worker("grpc://buf-decode-d0.invalid:50051");
+        let d1 = decode_worker("grpc://buf-decode-d1.invalid:50051");
+
+        d0.increment_load();
+        for _ in 0..4 {
+            d1.increment_load();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        let t_anchor = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..3 {
+            d0.increment_load();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        let t_fresh = Instant::now();
+
+        let make_record = |running: u32, active: f64| crate::common_proto::EngineLoad {
+            running_requests: running,
+            max_running_requests: 64,
+            dp_rank_count: Some(1),
+            max_total_num_tokens: Some(1_000_000),
+            token_usage: 0.9,
+            active_token_usage: Some(active),
+            ..Default::default()
+        };
+        let sent_by = t_anchor + PUSHED_ONE_WAY_MARGIN;
+        let received_at = t_fresh + PUSHED_ONE_WAY_MARGIN;
+        mon.apply_pushed_load_sent_by(&d0, 0, &make_record(1, 0.60), received_at, sent_by);
+        mon.apply_pushed_load_sent_by(&d1, 0, &make_record(4, 0.60), received_at, sent_by);
+        mon.flush_pushed();
+
+        let snap = mon.load_snapshot();
+        assert_eq!(
+            snap.decode_active_kv_mean("long-model"),
+            150_000,
+            "buffered decode push after 1 -> 4 local load growth must keep clean peer mean at 150k"
+        );
+        let (_, sampled_at, local_at_sample, fresh) = snap
+            .report_fresh_for_worker(&d0)
+            .expect("d0 published via monitor");
+        assert_eq!(sampled_at, t_anchor);
+        assert_eq!(local_at_sample, Some(1));
+        assert_eq!(fresh, Some([Some(t_fresh)].as_slice()));
+    }
 }
 
 #[cfg(test)]

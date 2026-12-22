@@ -231,6 +231,8 @@ pub(super) struct Reading {
     revision: u64,
     /// `None` when unknown or built from synthetic test fixtures without live workers.
     local_at_sample: Option<usize>,
+    /// Constant local load over `[sampled_at, rank_fresh_at]` for decode KV pricing.
+    decode_local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
     replayed: bool,
@@ -258,6 +260,7 @@ impl Reading {
             rank_fresh_at: None,
             revision: 0,
             local_at_sample: None,
+            decode_local_at_sample: None,
             state,
             busy: state == SampleState::Live && busy,
             replayed: false,
@@ -268,10 +271,30 @@ impl Reading {
         }
     }
 
-    fn decode_sampled_at(&self) -> Instant {
-        match self.load.loads.as_slice() {
+    fn decode_sample_window(&self) -> (Instant, Instant) {
+        let start = match self.load.loads.as_slice() {
             [rank] => rank.sampled_at.unwrap_or(self.sampled_at),
             _ => self.sampled_at,
+        };
+        let end = match (self.load.loads.as_slice(), self.rank_fresh_at.as_deref()) {
+            ([_], Some([Some(fresh)])) => (*fresh).max(start),
+            _ => start,
+        };
+        (start, end)
+    }
+
+    fn reconcile_baselines(&mut self, worker: &Arc<dyn Worker>) {
+        if worker.worker_type() == &WorkerType::Decode {
+            let (start, end) = self.decode_sample_window();
+            let baseline = reconcile_local_at_sample(worker, &self.load, start);
+            self.local_at_sample = baseline;
+            self.decode_local_at_sample = if end > start {
+                worker.load_at_window(start, end)
+            } else {
+                baseline
+            };
+        } else {
+            self.local_at_sample = reconcile_local_at_sample(worker, &self.load, self.sampled_at);
         }
     }
 
@@ -287,7 +310,7 @@ impl Reading {
                     let reported = u64::try_from(self.load.total_running_reqs().max(0))
                         .unwrap_or(0)
                         + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
-                    let (local, known_baseline) = match self.local_at_sample {
+                    let (local, known_baseline) = match self.decode_local_at_sample {
                         Some(local) => (local as u64, true),
                         None => (worker.load() as u64, false),
                     };
@@ -1161,7 +1184,9 @@ impl LoadSnapshot {
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 if let Some(worker) = source.upgrade() {
-                    sample.local_at_sample = Some(worker.load());
+                    let local = Some(worker.load());
+                    sample.local_at_sample = local;
+                    sample.decode_local_at_sample = local;
                     sample.measure_decode(worker.as_ref(), &mut counts);
                 } else {
                     sample.unmeasured_decode = true;
@@ -1279,12 +1304,7 @@ impl TestFeed {
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
                 if let Some(worker) = by_url.get(url.as_str()) {
-                    let baseline_at = if worker.worker_type() == &WorkerType::Decode {
-                        sample.decode_sampled_at()
-                    } else {
-                        sampled_at
-                    };
-                    sample.local_at_sample = reconcile_local_at_sample(worker, load, baseline_at);
+                    sample.reconcile_baselines(worker);
                     sample.measure_decode(worker.as_ref(), &mut counts);
                 } else {
                     sample.unmeasured_decode = true;
@@ -1420,13 +1440,7 @@ impl<G: Generation> LoadState<G> {
         for (worker, outcome) in outcomes {
             if let LoadOutcome::Report(report) = outcome {
                 worker.enable_load_timeline();
-                let baseline_at = if worker.worker_type() == &WorkerType::Decode {
-                    report.decode_sampled_at()
-                } else {
-                    report.sampled_at
-                };
-                report.local_at_sample =
-                    reconcile_local_at_sample(worker, &report.load, baseline_at);
+                report.reconcile_baselines(worker);
             }
         }
     }
@@ -3946,6 +3960,146 @@ mod tests {
             reading.retained_state(Some(now)),
             Some(SampleState::AdmissionOnly),
             "excluded rank must not keep stale contributing work eligible for scoring"
+        );
+    }
+
+    #[test]
+    fn buffered_push_decode_active_kv_mean_treats_changed_local_load_window_as_unknown() {
+        use crate::model_card::ModelCard;
+
+        let (registry, state) = setup();
+        let make_decode = |url: &str, model: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(vec![ModelCard::new(model)])
+                    .worker_type(WorkerType::Decode)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w.enable_load_timeline();
+            registry.register(Arc::clone(&w)).expect("registered");
+            w
+        };
+        let report_at = |running: i32, active: f64, at: Instant| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: false,
+                sampled_at: Some(at),
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: running,
+                    max_total_num_tokens: 1_000_000,
+                    token_usage: 0.9,
+                    active_token_usage: Some(active),
+                    sampled_at: Some(at),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let d0 = make_decode("grpc://buf-d0:50051", "long-model");
+        let d1 = make_decode("grpc://buf-d1:50051", "long-model");
+        d0.increment_load();
+        for _ in 0..4 {
+            d1.increment_load();
+        }
+        let t_anchor = tick();
+        let _ = tick();
+        // Local load grows 1 -> 4 during the stall before the buffered report arrives.
+        for _ in 0..3 {
+            d0.increment_load();
+        }
+        let t_fresh = tick();
+
+        state.publish(vec![
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(report_at(1, 0.60, t_anchor))
+                    .with_push(1, Some(Arc::from([Some(t_fresh)]))),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(report_at(4, 0.60, t_anchor))
+                    .with_push(2, Some(Arc::from([Some(t_fresh)]))),
+            ),
+        ]);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.decode_active_kv_mean("long-model"),
+            150_000,
+            "buffered decoder whose local load grew 1 -> 4 before rank_fresh_at must not enter the clean pool"
+        );
+        let d0_slot = snap
+            .decode_report(d0.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d0 decode slot");
+        let d1_slot = snap
+            .decode_report(d1.as_ref())
+            .and_then(|(_, _, slot)| slot)
+            .expect("d1 decode slot");
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([d0_slot, d1_slot]),
+            150_000,
+            "slot-scoped mean must prefer clean buffered peer d1 over changed-window d0"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean_for_slots([d0_slot]),
+            150_000,
+            "unclean fallback for d0 must divide 600k by effective 4, not reported 1"
+        );
+        let (_, sampled_at, local_at_sample, fresh) =
+            snap.report_fresh_for_worker(&d0).expect("d0 live report");
+        assert_eq!(sampled_at, t_anchor);
+        assert_eq!(
+            local_at_sample,
+            Some(1),
+            "conservative dispatch baseline must stay at anchor load 1"
+        );
+        assert_eq!(fresh, Some([Some(t_fresh)].as_slice()));
+
+        // A second push in the same burst keeps the same sampled_at anchor as an earlier clean push.
+        let d2 = make_decode("grpc://buf-d2:50051", "burst-model");
+        let d3 = make_decode("grpc://buf-d3:50051", "burst-model");
+        d2.increment_load();
+        for _ in 0..4 {
+            d3.increment_load();
+        }
+        let t_burst = tick();
+        state.publish(vec![
+            (
+                Arc::clone(&d2),
+                LoadOutcome::report(report_at(1, 0.15, t_burst)),
+            ),
+            (
+                Arc::clone(&d3),
+                LoadOutcome::report(report_at(4, 0.60, t_burst)),
+            ),
+        ]);
+        let _ = tick();
+        for _ in 0..3 {
+            d2.increment_load();
+        }
+        let t_burst_fresh = tick();
+        state.publish(vec![(
+            Arc::clone(&d2),
+            LoadOutcome::report(report_at(1, 0.60, t_burst))
+                .with_push(3, Some(Arc::from([Some(t_burst_fresh)]))),
+        )]);
+        let burst_snap = state.snapshot();
+        assert_eq!(
+            burst_snap.decode_active_kv_mean("burst-model"),
+            150_000,
+            "same-burst follow-up must not inherit earlier clean decode baseline"
+        );
+        assert_eq!(
+            burst_snap
+                .report_fresh_for_worker(&d2)
+                .expect("d2 live report")
+                .2,
+            Some(1),
+            "same-burst follow-up still preserves anchor dispatch baseline"
         );
     }
 }
