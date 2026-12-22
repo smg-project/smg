@@ -15,17 +15,23 @@ use std::{
 
 use axum::{routing::get, Json, Router};
 use smg_worker::{
-    identity::basic::Worker,
-    load::state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
+    identity::basic::{ConnectionMode, Worker},
+    load::{
+        monitor::poll_group_once_for_test,
+        state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
+    },
     test_support::{panicking_readiness, ready_worker, LoadReaders, WorkerMonitor, WorkerRegistry},
-    worker::{LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
+    worker::{
+        LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerGroupKey,
+        WorkerLoadResponse, WorkerType,
+    },
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
-    expiring_queued_rule, load_limit, on_join_runtime_state, worker_id, Admitted, CostTerm,
-    DecisionClock, IncrementalSink, LoadLimits, QueuedSample, Role, WorkerId, WorkerVerdict,
-    COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+    expiring_queued_rule, load_limit, on_join_runtime_state, queued_and_sent, worker_id, Admitted,
+    CostTerm, DecisionClock, Hold, IncrementalSink, LoadLimitRule, LoadLimits, QueuedSample, Role,
+    WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
 };
 
 /// A queue depth without `held`, so this worker sets no deadline in `Admitted::valid_through`.
@@ -468,8 +474,15 @@ async fn persistent_readiness_panic_does_not_block_unrelated_worker_publications
     }
 }
 
-#[tokio::test]
-async fn withdrawn_report_followed_by_readiness_panic_clears_veto_on_replay() {
+struct WithdrawnFixture {
+    worker: Arc<dyn Worker>,
+    panic_rs: Arc<AtomicBool>,
+    panic_st: Arc<AtomicBool>,
+    s0: Arc<LoadSnapshot>,
+    s1: Arc<LoadSnapshot>,
+}
+
+async fn withdrawn_worker_snapshots() -> WithdrawnFixture {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     let serve_empty = Arc::new(AtomicBool::new(false));
@@ -492,90 +505,103 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_on_replay() {
 
     let panic_rs = Arc::new(AtomicBool::new(false));
     let panic_st = Arc::new(AtomicBool::new(false));
-    let worker_a = panicking_readiness(
+    let worker = panicking_readiness(
         ready_worker(&url, MODEL),
         Some(Arc::clone(&panic_rs)),
         Some(Arc::clone(&panic_st)),
     );
     let registry = Arc::new(WorkerRegistry::new());
-    assert!(registry.register(Arc::clone(&worker_a)).is_some());
-    let monitor = Arc::new(
-        WorkerMonitor::new(
-            Arc::clone(&registry),
-            Arc::new(LoadReaders::Aware),
-            3600,
-            false,
-            false,
-        )
-        .with_interval(Duration::from_millis(10)),
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group = WorkerGroupKey {
+        model_id: MODEL.into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+    poll_group_once_for_test(&monitor, &group, interval, poll_at).await;
+    let s0 = monitor.load_snapshot();
+    assert!(
+        s0.report_for(&worker)
+            .is_some_and(|(r, _)| r.total_waiting_reqs() == 10),
+        "first explicit poll must publish the initial overloaded snapshot"
     );
-    let mut feed = monitor.subscribe();
-    monitor.start_event_loop();
 
-    let mut s0 = loop {
-        let snap = feed.borrow_and_update().clone();
-        if snap
-            .report_for(&worker_a)
-            .is_some_and(|(r, _)| r.total_waiting_reqs() == 10)
-        {
-            break snap;
-        }
-        feed.changed().await.expect("initial overloaded snapshot");
-    };
     serve_empty.store(true, SeqCst);
-    let s1 = loop {
-        let snap = feed.borrow_and_update().clone();
-        if matches!(snap.update_for(&worker_a), Some(LoadUpdate::Withdrawn(_))) {
-            break snap;
-        }
-        if snap
-            .report_for(&worker_a)
-            .is_some_and(|(r, _)| r.total_waiting_reqs() == 10)
-        {
-            s0 = snap;
-        }
-        feed.changed().await.expect("withdrawn snapshot");
-    };
-    monitor.stop().await;
+    poll_group_once_for_test(&monitor, &group, interval, poll_at + interval).await;
+    let s1 = monitor.load_snapshot();
+    assert!(
+        matches!(s1.update_for(&worker), Some(LoadUpdate::Withdrawn(_))),
+        "second explicit poll must publish the withdrawal snapshot"
+    );
     server.abort_all();
 
     let replayed: Vec<&str> = s1
         .changed_since(s0.cursor())
         .expect("withdrawal must stay in incremental replay window")
         .collect();
-    assert_eq!(replayed, vec![worker_a.url()]);
+    assert_eq!(replayed, vec![worker.url()]);
 
-    for panic_flag in [&panic_rs, &panic_st] {
+    WithdrawnFixture {
+        worker,
+        panic_rs,
+        panic_st,
+        s0,
+        s1,
+    }
+}
+
+#[tokio::test]
+async fn withdrawn_report_followed_by_readiness_panic_clears_veto_on_replay() {
+    let fixture = withdrawn_worker_snapshots().await;
+
+    for panic_flag in [&fixture.panic_rs, &fixture.panic_st] {
         let mut admitted = Admitted::new(1);
         let rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
         admitted.admit("report-only", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
         let lim_a = admitted.load_limits(0, MODEL).expect("admission");
-        let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
-        let id_a = worker_id(&*worker_a);
+        let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fixture.worker)]);
+        let id_a = worker_id(&*fixture.worker);
         let clock = DecisionClock::new();
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
         let t2 = t1 + Duration::from_secs(1);
         let t3 = t2 + Duration::from_secs(1);
 
-        admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), Some(&s0), &clock, t0);
-        admitted.reported(&s0, &clock, t0);
+        admitted.staffed(
+            &lim_a,
+            0,
+            (&list_a, &[id_a], None),
+            Some(&fixture.s0),
+            &clock,
+            t0,
+        );
+        admitted.reported(&fixture.s0, &clock, t0);
         assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
         assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
-        assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
+        assert_eq!(admitted.kept.lock().last_cursor, fixture.s0.cursor());
 
         panic_flag.store(true, SeqCst);
-        let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t1)));
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            admitted.reported(&fixture.s1, &clock, t1);
+        }));
         assert!(res.is_err(), "readiness panic after withdrawal must unwind");
-        assert_eq!(admitted.kept.lock().last_cursor, s0.cursor());
+        assert_eq!(admitted.kept.lock().last_cursor, fixture.s0.cursor());
         assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
         let veto_after_panic = overloaded(&admitted, &lim_a, id_a);
 
         panic_flag.store(false, SeqCst);
-        admitted.reported(&s1, &clock, t2);
+        admitted.reported(&fixture.s1, &clock, t2);
         assert_eq!(
             admitted.kept.lock().last_cursor,
-            s1.cursor(),
+            fixture.s1.cursor(),
             "replay must advance last_cursor"
         );
         assert_eq!(
@@ -590,13 +616,118 @@ async fn withdrawn_report_followed_by_readiness_panic_clears_veto_on_replay() {
         );
         assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
 
-        let s2 = queued_snapshot(&worker_a, 10, t3, false);
+        let s2 = queued_snapshot(&fixture.worker, 10, t3, false);
         admitted.reported(&s2, &clock, t3);
         assert_eq!(
             overloaded(&admitted, &lim_a, id_a),
             Some(true),
             "subsequent overloaded report must clear UNREPORTED and restore overload veto"
         );
+    }
+}
+
+#[tokio::test]
+async fn withdrawn_report_followed_by_readiness_panic_clears_veto_and_closes_queue() {
+    let fixture = withdrawn_worker_snapshots().await;
+
+    for panic_flag in [&fixture.panic_rs, &fixture.panic_st] {
+        let mut admitted = Admitted::new(1);
+        let veto = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+        let queue = LoadLimitRule {
+            index: 1,
+            ..queued_and_sent(20.0)
+        };
+        admitted.admit(
+            "veto-and-queue",
+            (i32::MIN, -1),
+            vec![veto, queue],
+            Hold {
+                enforce: true,
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        let lim_a = admitted.load_limits(0, MODEL).expect("admission");
+        let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fixture.worker)]);
+        let id_a = worker_id(&*fixture.worker);
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
+        let t3 = t2 + Duration::from_secs(1);
+        let t4 = t3 + Duration::from_secs(1);
+
+        admitted.staffed(
+            &lim_a,
+            0,
+            (&list_a, &[id_a], None),
+            Some(&fixture.s0),
+            &clock,
+            t0,
+        );
+        admitted.reported(&fixture.s0, &clock, t0);
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
+        assert!(lim_a.open(), "10 queued < 20 queue limit leaves gate open");
+        assert_eq!(lim_a.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(lim_a.counted[0].load(SeqCst), 1);
+        assert_eq!(lim_a.counted[1].load(SeqCst), 1);
+
+        panic_flag.store(true, SeqCst);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            admitted.reported(&fixture.s1, &clock, t1);
+        }));
+        assert!(res.is_err(), "readiness panic after withdrawal must unwind");
+        assert_eq!(admitted.kept.lock().last_cursor, fixture.s0.cursor());
+        assert_eq!(
+            overloaded(&admitted, &lim_a, id_a),
+            Some(false),
+            "withdrawal must clear report veto before readiness read panics"
+        );
+        assert!(
+            !lim_a.open(),
+            "withdrawal must close queue latch before readiness read panics"
+        );
+        assert_eq!(lim_a.pools[0].free[0].load(SeqCst), 0);
+        assert_eq!(lim_a.counted[0].load(SeqCst), 0);
+        assert_eq!(lim_a.counted[1].load(SeqCst), 0);
+
+        admitted.reported(&fixture.s1, &clock, t2);
+        assert_eq!(
+            admitted.kept.lock().last_cursor,
+            fixture.s1.cursor(),
+            "replay must advance last_cursor"
+        );
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(false));
+        assert!(
+            !lim_a.open(),
+            "replay after withdrawal and readiness panic must keep queue closed"
+        );
+        assert_eq!(lim_a.pools[0].free[0].load(SeqCst), 0);
+        assert_eq!(lim_a.counted[0].load(SeqCst), 0);
+        assert_eq!(lim_a.counted[1].load(SeqCst), 0);
+
+        panic_flag.store(false, SeqCst);
+        admitted.swept(&clock, t3);
+        assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(false));
+        assert!(!lim_a.open());
+        assert_eq!(lim_a.pools[0].free[0].load(SeqCst), 0);
+        assert_eq!(lim_a.counted[0].load(SeqCst), 0);
+        assert_eq!(lim_a.counted[1].load(SeqCst), 0);
+
+        let s2 = queued_snapshot(&fixture.worker, 10, t4, false);
+        admitted.reported(&s2, &clock, t4);
+        assert_eq!(
+            overloaded(&admitted, &lim_a, id_a),
+            Some(true),
+            "subsequent overloaded report must restore veto"
+        );
+        assert!(
+            lim_a.open(),
+            "subsequent report under queue limit must reopen queue"
+        );
+        assert_eq!(lim_a.pools[0].free[0].load(SeqCst), 1);
+        assert_eq!(lim_a.counted[0].load(SeqCst), 1);
+        assert_eq!(lim_a.counted[1].load(SeqCst), 1);
     }
 }
 

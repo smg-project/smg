@@ -858,6 +858,38 @@ impl Since {
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
+
+    /// Mark report-reading rules unreported and uncounted before readiness is read,
+    /// keeping pool capacity counts and the latch consistent if restate unwinds.
+    pub(super) fn report_forgotten(&self, parts: &mut [Option<(f64, f64, f64)>]) {
+        let load_limits = &*self.load_limits;
+        let mut marks = 0;
+        for (at, rule) in load_limits.rules.iter().enumerate() {
+            if rule.pool == self.pool && rule.reads_report() {
+                marks |= UNREPORTED;
+                if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
+                    marks |= uncounted_bit(at);
+                }
+            }
+        }
+        if marks == 0 {
+            return;
+        }
+        let was = self.load.over.fetch_or(marks, SeqCst);
+        let is = was | marks;
+        if is != was {
+            load_limits.moved(self.pool, was, is);
+            if (was ^ is) & load_limits.queue_rules != 0 {
+                load_limits.close(self.pool);
+            }
+        }
+        for ((rule, stated), part) in load_limits.readings(&self.load).zip(parts) {
+            if rule.pool == self.pool && rule.reads_report() {
+                stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                *part = None;
+            }
+        }
+    }
 }
 
 impl LoadLimitRule {
