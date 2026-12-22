@@ -1965,6 +1965,11 @@ fn breaker_ownership_change_blocks_new_summary_before_retirement() {
 
 #[test]
 fn from_workers_racing_breaker_ownership_change_does_not_return_valid_summary() {
+    use std::sync::mpsc;
+
+    const HOOK_BEFORE_SET_PENDING_FLAG: u8 = 14;
+    const HOOK_WAIT: Duration = Duration::from_secs(5);
+
     let make = |url: &str, failure_threshold: u32| {
         let w = Arc::new(
             BasicWorkerBuilder::new(url)
@@ -1986,42 +1991,39 @@ fn from_workers_racing_breaker_ownership_change_does_not_return_valid_summary() 
     old_peer.record_circuit_breaker_outcome(false);
     let diff_cfg = make("http://brk-race-b:8000", 2);
 
-    let lock_held = Arc::new(Signal::default());
-    let entered_deferred = Arc::new(Signal::default());
-    let replacement_done = Arc::new(Signal::default());
+    let rt = old_peer.runtime_state().expect("runtime");
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let release = Arc::new(Signal::default());
 
-    let lock_held_bg = Arc::clone(&lock_held);
-    let entered_bg = Arc::clone(&entered_deferred);
-    let done_bg = Arc::clone(&replacement_done);
-    let old_bg = Arc::clone(&old_peer);
-    let diff_bg = Arc::clone(&diff_cfg);
-    let handle = thread::spawn(move || {
-        let rt = old_bg.runtime_state().expect("runtime");
+    let raced = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release));
         let guard = rt.lock_routing_summaries_for_test();
-        lock_held_bg.fire();
-        entered_bg.wait();
+        let old_p = Arc::clone(&old_peer);
+        let overloaded_p = Arc::clone(&overloaded);
+        let release_p = Arc::clone(&release);
+        let mut fired = false;
+        let producer = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BEFORE_SET_PENDING_FLAG && !fired {
+                    fired = true;
+                    let _ = entered_tx.send(());
+                    release_p.wait();
+                }
+            });
+            PoolRoutingSummary::from_workers(&[
+                old_p as Arc<dyn Worker>,
+                overloaded_p as Arc<dyn Worker>,
+            ])
+        });
+
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("hook 14 must fire during deferred attach");
         drop(guard);
-        assert!(diff_bg.inherit_shared_state_from(old_bg.as_ref()));
-        done_bg.fire();
+        assert!(diff_cfg.inherit_shared_state_from(old_peer.as_ref()));
+        release.fire();
+        producer.join().expect("producer thread finished")
     });
-
-    lock_held.wait();
-    let entered_hook = Arc::clone(&entered_deferred);
-    let done_hook = Arc::clone(&replacement_done);
-    let fired = AtomicBool::new(false);
-    let _hook = set_hook(move |point| {
-        if point == 14 && !fired.swap(true, Ordering::AcqRel) {
-            entered_hook.fire();
-            done_hook.wait();
-        }
-    });
-
-    let raced = PoolRoutingSummary::from_workers(&[
-        Arc::clone(&old_peer) as Arc<dyn Worker>,
-        Arc::clone(&overloaded) as Arc<dyn Worker>,
-    ]);
-    drop(_hook);
-    handle.join().expect("replacement thread finished");
 
     assert!(
         raced.as_ref().and_then(|s| s.try_snapshot()).is_none(),

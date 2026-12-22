@@ -445,8 +445,8 @@ impl PoolRoutingSummary {
         summary
     }
 
-    /// Returns `None` for empty lists or lists containing any custom `Worker`; while a runtime's
-    /// summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
+    /// Returns `None` for empty lists or lists containing a custom or superseded `Worker`; while a
+    /// runtime's summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
         fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
             let object: &dyn Any = &**worker;
@@ -2527,6 +2527,8 @@ impl WorkerRuntime {
     }
 
     pub(crate) fn invalidate_routing_summaries(&self) {
+        // Pairs with the fence in `attach_routing_summary_deferred`: `touch_summaries` drains and
+        // invalidates a node pushed concurrently, or `from_workers` sees the caller's `superseded`.
         fence(Ordering::SeqCst);
         self.touch_summaries(0, true);
     }

@@ -1106,13 +1106,14 @@ fn concurrent_registration_during_breaker_replacement_does_not_suppress_overload
     });
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while before_summary.try_snapshot().is_some() {
+    while rt.live_routing_summary_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for replacement to invalidate existing summaries"
         );
         thread::yield_now();
     }
+    assert!(before_summary.try_snapshot().is_none());
 
     // Concurrent registration on the same model rebuilds its snapshot while `peer` is still indexed.
     let extra = make("http://127.0.0.1:19822", "m", 1);
