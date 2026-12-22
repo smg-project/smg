@@ -10,7 +10,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dashmap::{mapref::entry::Entry, DashMap, DashSet};
+use dashmap::{
+    mapref::{entry::Entry, one::RefMut},
+    DashMap, DashSet,
+};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, Semaphore},
@@ -98,97 +101,140 @@ fn is_in_flight(status: &JobStatus) -> bool {
     matches!(status.status.as_str(), "pending" | "processing")
 }
 
-#[derive(Clone, Copy, Default)]
-struct ClaimMeta {
-    dispatched: bool,
-    is_removal: bool,
-}
-
-impl ClaimMeta {
-    const fn claimed(is_removal: bool) -> Self {
-        Self {
-            dispatched: false,
-            is_removal,
-        }
-    }
-
-    const fn dispatched(is_removal: bool) -> Self {
-        Self {
-            dispatched: true,
-            is_removal,
-        }
-    }
-}
-
 #[derive(Default)]
 struct ClaimSlot {
     id: u64,
-    meta: ClaimMeta,
-    displaced: Vec<(u64, JobStatus, ClaimMeta)>,
+    displaced: Vec<(u64, JobStatus)>,
 }
 
-impl ClaimSlot {
-    fn latest_live_reg(&self, reg_type: &str) -> Option<usize> {
-        for (pos, (_, st, m)) in self.displaced.iter().enumerate().rev() {
-            if m.dispatched && m.is_removal {
-                return None;
-            }
-            if m.dispatched && st.job_type == reg_type {
-                return Some(pos);
-            }
-        }
-        None
-    }
-
-    fn has_live_reg(&self, reg_type: &str) -> bool {
-        !(self.meta.dispatched && self.meta.is_removal) && self.latest_live_reg(reg_type).is_some()
-    }
-
-    fn restore_live_reg(&mut self, reg_type: &str) -> Option<JobStatus> {
-        if self.meta.is_removal {
-            return None;
-        }
-        let pos = self.latest_live_reg(reg_type)?;
-        let (id, status, meta) = self.displaced.remove(pos);
-        self.displaced.truncate(pos);
-        (self.id, self.meta) = (id, meta);
-        Some(status)
-    }
-}
-
-/// Claim slots, legacy ids, and live removal keys, written only under the key's `status_map`
-/// entry lock (always acquired first). Each slot's displaced claims are sorted by id, oldest
-/// first, and all below its active id.
+/// Claim slots, legacy ids, live removals (`None` while waiting for a slot, `Some(id)` once
+/// dispatched), and live post-cleanup registrations, written only under the key's `status_map`
+/// entry lock (always acquired first). Displaced claims and live registrations are sorted by id,
+/// oldest first, with displaced claims below the slot's active id.
 #[derive(Default)]
 struct Claims {
     slots: DashMap<String, ClaimSlot>,
     legacy: DashMap<(String, &'static str), u64>,
-    live_removals: DashSet<String>,
+    live_removals: DashMap<String, Option<u64>>,
+    live_regs: DashMap<String, Vec<(u64, Option<JobStatus>)>>,
     next: AtomicU64,
 }
 
-type StatusPair<'a> = (&'a Arc<DashMap<String, JobStatus>>, &'a Arc<Claims>);
+impl Claims {
+    fn has_live_reg(&self, url: &str) -> bool {
+        self.live_regs.get(url).is_some_and(|v| !v.is_empty())
+    }
 
-struct LiveRemoval {
-    map: Arc<DashMap<String, JobStatus>>,
-    claims: Arc<Claims>,
-    url: String,
-}
+    fn retire_regs_through(&self, url: &str, rem_id: u64) {
+        if let Entry::Occupied(mut regs) = self.live_regs.entry(url.to_string()) {
+            regs.get_mut().retain(|(id, _)| *id > rem_id);
+            if regs.get().is_empty() {
+                regs.remove();
+            }
+        }
+    }
 
-impl LiveRemoval {
-    fn try_acquire_locked((map, claims): StatusPair<'_>, url: &str) -> Option<Self> {
-        claims.live_removals.insert(url.to_string()).then(|| Self {
-            map: Arc::clone(map),
-            claims: Arc::clone(claims),
-            url: url.to_string(),
+    fn supersede_older_regs(&self, url: &str, reg_id: u64) {
+        if let Some(mut regs) = self.live_regs.get_mut(url) {
+            for (id, st) in regs.iter_mut() {
+                if *id < reg_id {
+                    *st = None;
+                }
+            }
+        }
+    }
+
+    fn latest_restorable_reg(&self, url: &str) -> Option<(u64, JobStatus)> {
+        self.live_regs.get(url).and_then(|regs| {
+            regs.iter()
+                .rev()
+                .find_map(|(id, st)| st.as_ref().map(|s| (*id, s.clone())))
         })
     }
 }
 
-impl Drop for LiveRemoval {
+type StatusPair<'a> = (&'a Arc<DashMap<String, JobStatus>>, &'a Arc<Claims>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveKind {
+    Removal(Option<u64>),
+    Reg(u64),
+}
+
+struct LiveGuard {
+    map: Arc<DashMap<String, JobStatus>>,
+    claims: Arc<Claims>,
+    url: String,
+    kind: LiveKind,
+    active: bool,
+}
+
+impl LiveGuard {
+    fn new((map, claims): StatusPair<'_>, url: &str, kind: LiveKind) -> Self {
+        Self {
+            map: Arc::clone(map),
+            claims: Arc::clone(claims),
+            url: url.to_string(),
+            kind,
+            active: true,
+        }
+    }
+
+    fn insert_removal_locked(pair: StatusPair<'_>, url: &str, id: Option<u64>) -> Self {
+        pair.1.live_removals.insert(url.to_string(), id);
+        Self::new(pair, url, LiveKind::Removal(id))
+    }
+
+    fn acquire_reg_locked(pair: StatusPair<'_>, url: &str, id: u64, status: JobStatus) -> Self {
+        let mut regs = pair.1.live_regs.entry(url.to_string()).or_default();
+        match regs.binary_search_by_key(&id, |(p, _)| *p) {
+            Ok(pos) => regs[pos].1 = Some(status),
+            Err(pos) => regs.insert(pos, (id, Some(status))),
+        }
+        drop(regs);
+        Self::new(pair, url, LiveKind::Reg(id))
+    }
+
+    fn is_removal(&self) -> bool {
+        matches!(self.kind, LiveKind::Removal(_))
+    }
+
+    fn mark_dispatched_locked(&mut self, id: u64) {
+        self.kind = LiveKind::Removal(Some(id));
+        self.claims.live_removals.insert(self.url.clone(), Some(id));
+    }
+
+    fn remove_locked(claims: &Claims, url: &str, kind: LiveKind) {
+        match kind {
+            LiveKind::Removal(val) => {
+                claims.live_removals.remove_if(url, |_, v| *v == val);
+            }
+            LiveKind::Reg(id) => {
+                if let Entry::Occupied(mut regs) = claims.live_regs.entry(url.to_string()) {
+                    regs.get_mut().retain(|(p, _)| *p != id);
+                    if regs.get().is_empty() {
+                        regs.remove();
+                    }
+                }
+            }
+        }
+    }
+
+    fn release_locked(&mut self) {
+        if self.active {
+            self.active = false;
+            Self::remove_locked(&self.claims, &self.url, self.kind);
+        }
+    }
+}
+
+impl Drop for LiveGuard {
     fn drop(&mut self) {
-        let _guard = self.map.entry(self.url.clone());
-        self.claims.live_removals.remove(&self.url);
+        if self.active {
+            let _guard = self.map.entry(self.url.clone());
+            self.active = false;
+            Self::remove_locked(&self.claims, &self.url, self.kind);
+        }
     }
 }
 
@@ -211,7 +257,7 @@ struct Queued<J> {
     job: J,
     waiter: Option<u64>,
     claim_id: u64,
-    live_removal: Option<LiveRemoval>,
+    live: Option<LiveGuard>,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -331,8 +377,9 @@ mod slots {
 }
 
 /// Dropped before its slot is held, the claim gives the key back to the latest live claim it
-/// displaced; with none, it removes its status entry. A superseded claim drops its displaced
-/// record. Unless an in-flight owner remains or the submission was refused, it starts kept jobs.
+/// displaced (or live registration); with none, it removes its status entry. A superseded claim drops
+/// its displaced record. Unless an in-flight owner remains or the submission was refused, it starts
+/// kept jobs.
 #[must_use = "dropping StatusClaim releases the claim; pass it to submit_with_claim"]
 pub struct StatusClaim<H: JobHost> {
     host: Weak<H>,
@@ -344,7 +391,7 @@ pub struct StatusClaim<H: JobHost> {
     url: String,
     job_type: &'static str,
     claim_id: u64,
-    live_removal: Option<LiveRemoval>,
+    live: Option<LiveGuard>,
     held: bool,
     refused: bool,
 }
@@ -360,23 +407,37 @@ impl<H: JobHost> Drop for StatusClaim<H> {
         if self.held {
             return;
         }
-        drop(self.live_removal.take());
-        if let Entry::Occupied(mut entry) = self.status_map.entry(self.url.clone()) {
+        let entry = self.status_map.entry(self.url.clone());
+        if let Some(mut live) = self.live.take() {
+            live.release_locked();
+        }
+        if let Entry::Occupied(mut entry) = entry {
             if let Entry::Occupied(mut slot) = self.status_claims.slots.entry(self.url.clone()) {
                 if slot.get().id == self.claim_id && entry.get().job_type == self.job_type {
-                    if let Some((prev_id, prev, prev_meta)) = slot.get_mut().displaced.pop() {
-                        let s = slot.get_mut();
-                        s.id = prev_id;
-                        s.meta = prev_meta;
+                    if let Some((prev_id, prev)) = slot.get_mut().displaced.pop() {
+                        slot.get_mut().id = prev_id;
                         entry.insert(prev);
                         return;
                     }
                     slot.remove();
+                    if let Some((reg_id, reg_status)) =
+                        self.status_claims.latest_restorable_reg(&self.url)
+                    {
+                        self.status_claims.slots.insert(
+                            self.url.clone(),
+                            ClaimSlot {
+                                id: reg_id,
+                                displaced: Vec::new(),
+                            },
+                        );
+                        entry.insert(reg_status);
+                        return;
+                    }
                     entry.remove();
                 } else {
                     slot.get_mut()
                         .displaced
-                        .retain(|(id, _, _)| *id != self.claim_id);
+                        .retain(|(id, _)| *id != self.claim_id);
                     if is_in_flight(entry.get()) {
                         return;
                     }
@@ -561,48 +622,42 @@ impl<H: JobHost> JobQueue<H> {
             url,
             job_type,
             claim_id,
-            live_removal: None,
+            live: None,
             held: false,
             refused: false,
         }
     }
 
-    fn claim_if_free(&self, job: &H::Job) -> Option<StatusClaim<H>> {
-        let (c, url, jt, rem) = (
-            Some(&*self.status_claims),
-            job.key(),
-            job.job_type(),
-            job.is_removal(),
-        );
-        let live = rem.then_some((&self.status_map, &self.status_claims));
-        let meta = ClaimMeta::claimed(rem);
-        Self::claim_unless_in_flight(&self.status_map, c, url, jt, meta, live).map(|(id, guard)| {
-            let mut claim = self.make_claim(url.to_string(), jt, id);
-            claim.live_removal = guard;
-            claim
-        })
+    fn claim_if_free(&self, job: &H::Job, dispatched: bool) -> Option<StatusClaim<H>> {
+        let pair = (&self.status_map, &self.status_claims);
+        let (url, jt, rem) = (job.key(), job.job_type(), job.is_removal());
+        Self::claim_unless_in_flight(&self.status_map, Some(pair), url, jt, rem, dispatched).map(
+            |(id, guard)| {
+                let mut claim = self.make_claim(url.to_string(), jt, id);
+                claim.live = guard;
+                claim
+            },
+        )
     }
 
-    fn stamp(
-        entry: Entry<'_, String, JobStatus>,
+    fn stamp_locked<'a>(
+        entry: Entry<'a, String, JobStatus>,
         claims: Option<&Claims>,
         job_type: &'static str,
         legacy: bool,
-        meta: ClaimMeta,
-    ) -> u64 {
+    ) -> (u64, RefMut<'a, String, JobStatus>) {
         let url = entry.key().clone();
         let prev = match &entry {
             Entry::Occupied(e) if is_in_flight(e.get()) => Some(e.get().clone()),
             _ => None,
         };
-        let _guard = entry.insert(JobStatus::pending(job_type, &url));
+        let guard = entry.insert(JobStatus::pending(job_type, &url));
         let id = claims.map_or(0, |c| {
             let id = c.next.fetch_add(1, Ordering::Relaxed) + 1;
             let mut slot = c.slots.entry(url.clone()).or_default();
             let old = std::mem::replace(&mut slot.id, id);
-            let old_meta = std::mem::replace(&mut slot.meta, meta);
             match prev {
-                Some(p) if old != 0 => slot.displaced.push((old, p, old_meta)),
+                Some(p) if old != 0 => slot.displaced.push((old, p)),
                 _ => slot.displaced.clear(),
             }
             drop(slot);
@@ -611,7 +666,16 @@ impl<H: JobHost> JobQueue<H> {
             }
             id
         });
-        drop(_guard);
+        (id, guard)
+    }
+
+    fn stamp(
+        entry: Entry<'_, String, JobStatus>,
+        claims: Option<&Claims>,
+        job_type: &'static str,
+        legacy: bool,
+    ) -> u64 {
+        let (id, _guard) = Self::stamp_locked(entry, claims, job_type, legacy);
         id
     }
 
@@ -627,56 +691,39 @@ impl<H: JobHost> JobQueue<H> {
             Entry::Occupied(e) if e.get().job_type == job_type && is_in_flight(e.get()) => None,
             entry => {
                 let reg = H::Job::REGISTRATION_TYPE;
-                let busy = (job_type == reg
-                    && claims
-                        .is_some_and(|c| c.slots.get(url).is_some_and(|s| s.has_live_reg(reg))))
-                    || (is_removal && claims.is_some_and(|c| c.live_removals.contains(url)))
+                let busy = (job_type == reg && claims.is_some_and(|c| c.has_live_reg(url)))
+                    || (is_removal && claims.is_some_and(|c| c.live_removals.contains_key(url)))
                     || (legacy
                         && claims
                             .is_some_and(|c| c.legacy.contains_key(&(url.to_string(), job_type))));
-                (!busy).then(|| {
-                    Self::stamp(
-                        entry,
-                        claims,
-                        job_type,
-                        legacy,
-                        ClaimMeta::claimed(is_removal),
-                    )
-                })
+                (!busy).then(|| Self::stamp(entry, claims, job_type, legacy))
             }
         }
     }
 
     /// `Ok(false)` when a job of any type is in flight; the caller's next occasion submits again.
     pub async fn submit_unless_in_flight(&self, job: H::Job) -> Result<bool, String> {
-        let claim = self.claim_if_free(&job);
+        let claim = self.claim_if_free(&job, false);
         if claim.is_none() {
             return Ok(false);
         }
         self.submit_inner(job, claim, None).await.map(|_| true)
     }
 
-    /// `Ok(false)` when a registration holds the URL; any other entry (another type's, or an ended
-    /// job's) is taken.
+    /// `Ok(false)` when a registration holds the URL or is still executing behind another job; any
+    /// other entry (another type's, or an ended job's) is taken.
     pub async fn submit_unless_registering(&self, job: H::Job) -> Result<bool, String> {
         let (worker_url, job_type, reg) = (
             job.key().to_string(),
             job.job_type(),
             H::Job::REGISTRATION_TYPE,
         );
-        let meta = ClaimMeta::claimed(job.is_removal());
         let id = match self.status_map.entry(worker_url.clone()) {
-            Entry::Occupied(e)
-                if (e.get().job_type == reg && is_in_flight(e.get()))
-                    || self
-                        .status_claims
-                        .slots
-                        .get(&worker_url)
-                        .is_some_and(|s| s.has_live_reg(reg)) =>
-            {
+            Entry::Occupied(e) if e.get().job_type == reg && is_in_flight(e.get()) => {
                 return Ok(false);
             }
-            entry => Self::stamp(entry, Some(&self.status_claims), job_type, false, meta),
+            _ if self.status_claims.has_live_reg(&worker_url) => return Ok(false),
+            entry => Self::stamp(entry, Some(&self.status_claims), job_type, false),
         };
         let claim = Some(self.make_claim(worker_url, job_type, id));
         self.submit_inner(job, claim, None).await.map(|_| true)
@@ -686,7 +733,7 @@ impl<H: JobHost> JobQueue<H> {
     /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
-        let claim = self.claim_if_free(&job);
+        let claim = self.claim_if_free(&job, false);
         if claim.is_some() {
             return self.submit_inner(job, claim, None).await.map(|_| true);
         }
@@ -694,7 +741,7 @@ impl<H: JobHost> JobQueue<H> {
         Self::keep(&self.kept, &worker_url, job);
         let mut claim = None;
         let Some(next) = Self::take_next(&self.kept, &worker_url, |next| {
-            claim = self.claim_if_free(next);
+            claim = self.claim_if_free(next, false);
             claim.is_some()
         }) else {
             return Ok(false);
@@ -779,18 +826,20 @@ impl<H: JobHost> JobQueue<H> {
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
     ) {
-        let (c, mut id, mut live) = (Some(&**status_claims), 0, None);
+        let (pair, mut id, mut live) = ((status_map, status_claims), 0, None);
         while let Some(job) = Self::take_next(kept, worker_url, |n| {
-            let rem = n.is_removal();
-            let (m, g) = (
-                ClaimMeta::dispatched(rem),
-                rem.then_some((status_map, status_claims)),
+            let res = Self::claim_unless_in_flight(
+                status_map,
+                Some(pair),
+                worker_url,
+                n.job_type(),
+                n.is_removal(),
+                true,
             );
-            let res = Self::claim_unless_in_flight(status_map, c, worker_url, n.job_type(), m, g);
             (id, live) = res.unwrap_or((0, None));
             id != 0
         }) {
-            let live_removal = live.take();
+            let live_guard = live.take();
             let job_type = job.job_type();
             let claim = Some((&**status_claims, id));
             debug!(
@@ -805,6 +854,7 @@ impl<H: JobHost> JobQueue<H> {
                 job_type,
                 claim,
                 Some(JobStatus::processing(job_type, worker_url)),
+                None,
             );
             let own_id = host.mark_id(&job);
             let ended_by_delete = AtomicBool::new(false);
@@ -828,8 +878,9 @@ impl<H: JobHost> JobQueue<H> {
             if result.is_err() {
                 host.failed_with_id(&job, own_id.as_ref());
             }
-            drop(live_removal);
-            Self::record_job_completion(job_type, worker_url, &result, status_map, claim);
+            Self::record_job_completion(
+                job_type, worker_url, &result, status_map, claim, live_guard,
+            );
             if let Some(id) = own_id {
                 Self::end_mark(status_map, cancelled_before_start, &id);
             }
@@ -838,19 +889,38 @@ impl<H: JobHost> JobQueue<H> {
 
     fn claim_unless_in_flight(
         status_map: &DashMap<String, JobStatus>,
-        claims: Option<&Claims>,
+        pair: Option<StatusPair<'_>>,
         url: &str,
         job_type: &'static str,
-        meta: ClaimMeta,
-        live_removal: Option<StatusPair<'_>>,
-    ) -> Option<(u64, Option<LiveRemoval>)> {
-        let live;
+        is_removal: bool,
+        dispatched: bool,
+    ) -> Option<(u64, Option<LiveGuard>)> {
+        let claims = pair.map(|(_, c)| &**c);
         match status_map.entry(url.to_string()) {
             Entry::Occupied(e) if is_in_flight(e.get()) => None,
-            _ if claims.is_some_and(|c| c.live_removals.contains(url)) => None,
+            _ if claims
+                .is_some_and(|c| c.live_removals.contains_key(url) || c.has_live_reg(url)) =>
+            {
+                None
+            }
             entry => {
-                live = live_removal.and_then(|p| LiveRemoval::try_acquire_locked(p, url));
-                Some((Self::stamp(entry, claims, job_type, false, meta), live))
+                let (id, _guard) = Self::stamp_locked(entry, claims, job_type, false);
+                let live = if is_removal {
+                    if dispatched {
+                        if let Some(c) = claims {
+                            c.retire_regs_through(url, id);
+                        }
+                    }
+                    pair.map(|p| LiveGuard::insert_removal_locked(p, url, dispatched.then_some(id)))
+                } else if dispatched && job_type == H::Job::REGISTRATION_TYPE && id != 0 {
+                    pair.map(|p| {
+                        LiveGuard::acquire_reg_locked(p, url, id, JobStatus::pending(job_type, url))
+                    })
+                } else {
+                    None
+                };
+                drop(_guard);
+                Some((id, live))
             }
         }
     }
@@ -886,18 +956,22 @@ impl<H: JobHost> JobQueue<H> {
             return Err("Job queue closed: its dispatcher stopped".to_string());
         };
 
-        let (c, prior) = (
-            Some(&*self.status_claims),
-            claim.as_ref().map(|c| c.claim_id),
-        );
+        let pair = (&self.status_map, &self.status_claims);
+        let prior = claim.as_ref().map(|c| c.claim_id);
         let rem = job.is_removal();
-        let held_live = claim.as_mut().and_then(|c| c.live_removal.take());
-        let live = (rem && held_live.is_none()).then_some((&self.status_map, &self.status_claims));
+        let held_live = claim.as_mut().and_then(|c| c.live.take());
         let mut dispatched = true;
-        let handoff =
-            Self::write_pending(&self.status_map, c, &worker_url, job_type, prior, rem, live);
-        let (claim_id, live_removal) = match handoff {
-            Some((id, new_live)) => (id, held_live.or(new_live)),
+        let handoff = Self::write_pending(
+            &self.status_map,
+            Some(pair),
+            &worker_url,
+            job_type,
+            prior,
+            rem,
+            held_live,
+        );
+        let (claim_id, live) = match handoff {
+            Some(res) => res,
             None => {
                 drop(claim.take());
                 if waiter.is_some() {
@@ -906,7 +980,7 @@ impl<H: JobHost> JobQueue<H> {
                 let removal_asker = job.asker().cloned();
                 Self::keep(&self.kept, &worker_url, job);
                 let Some(next) = Self::take_next(&self.kept, &worker_url, |n| {
-                    claim = self.claim_if_free(n);
+                    claim = self.claim_if_free(n, true);
                     claim.is_some()
                 }) else {
                     return Ok(false);
@@ -916,7 +990,7 @@ impl<H: JobHost> JobQueue<H> {
                 let Some(c) = claim.as_mut() else {
                     return Ok(false);
                 };
-                (c.claim_id, c.live_removal.take())
+                (c.claim_id, c.live.take())
             }
         };
         let job_type = job.job_type();
@@ -931,7 +1005,7 @@ impl<H: JobHost> JobQueue<H> {
             job,
             waiter,
             claim_id,
-            live_removal,
+            live,
         });
 
         let (queue_depth, available_permits) = self.get_load_info();
@@ -1012,7 +1086,8 @@ impl<H: JobHost> JobQueue<H> {
     pub(super) fn has_job_in_flight(&self, url: &str) -> bool {
         let entry = self.status_map.entry(url.to_string());
         matches!(&entry, Entry::Occupied(e) if is_in_flight(e.get()))
-            || self.status_claims.live_removals.contains(url)
+            || self.status_claims.live_removals.contains_key(url)
+            || self.status_claims.has_live_reg(url)
     }
 
     /// Gets the host if it is still alive.
@@ -1056,7 +1131,7 @@ impl<H: JobHost> JobQueue<H> {
     ) {
         let (status_map, status_claims) = statuses;
         let claim = Some((&*status_claims, queued.claim_id));
-        let (job, waiter, live_removal) = (queued.job, queued.waiter, queued.live_removal);
+        let (job, waiter, live) = (queued.job, queued.waiter, queued.live);
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
 
@@ -1066,6 +1141,7 @@ impl<H: JobHost> JobQueue<H> {
             job_type,
             claim,
             Some(JobStatus::processing(job_type, &worker_url)),
+            None,
         );
 
         debug!(
@@ -1104,8 +1180,14 @@ impl<H: JobHost> JobQueue<H> {
                 if result.is_err() {
                     host.failed_with_id(&job, own_id.as_ref());
                 }
-                drop(live_removal);
-                Self::record_job_completion(job_type, &worker_url, &result, &status_map, claim);
+                Self::record_job_completion(
+                    job_type,
+                    &worker_url,
+                    &result,
+                    &status_map,
+                    claim,
+                    live,
+                );
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
@@ -1123,8 +1205,14 @@ impl<H: JobHost> JobQueue<H> {
             None => {
                 let error_msg = format!("{} dropped", H::NAME);
                 let failed = JobStatus::failed(job_type, &worker_url, error_msg.clone());
-                drop(live_removal);
-                Self::record_own_status(&status_map, &worker_url, job_type, claim, Some(failed));
+                Self::record_own_status(
+                    &status_map,
+                    &worker_url,
+                    job_type,
+                    claim,
+                    Some(failed),
+                    live,
+                );
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(
                     "{} dropped, cannot process job: type={}, worker={}",
@@ -1170,10 +1258,11 @@ impl<H: JobHost> JobQueue<H> {
         result: &Result<String, String>,
         status_map: &Arc<DashMap<String, JobStatus>>,
         claim: Option<(&Claims, u64)>,
+        live: Option<LiveGuard>,
     ) {
         match result {
             Ok(message) => {
-                Self::record_own_status(status_map, worker_url, job_type, claim, None);
+                Self::record_own_status(status_map, worker_url, job_type, claim, None, live);
                 debug!(
                     "Completed job: type={}, worker={}, result={}",
                     job_type,
@@ -1188,6 +1277,7 @@ impl<H: JobHost> JobQueue<H> {
                     job_type,
                     claim,
                     Some(JobStatus::failed(job_type, worker_url, error.clone())),
+                    live,
                 );
                 warn!(
                     "Failed job: type={}, worker={}, error={}",
@@ -1201,90 +1291,139 @@ impl<H: JobHost> JobQueue<H> {
 
     fn write_pending(
         status_map: &DashMap<String, JobStatus>,
-        claims: Option<&Claims>,
+        pair: Option<StatusPair<'_>>,
         url: &str,
         job_type: &'static str,
         claim_id: Option<u64>,
         is_removal: bool,
-        live_removal: Option<StatusPair<'_>>,
-    ) -> Option<(u64, Option<LiveRemoval>)> {
-        let live;
+        mut held_live: Option<LiveGuard>,
+    ) -> Option<(u64, Option<LiveGuard>)> {
+        let claims = pair.map(|(_, c)| &**c);
         let entry = status_map.entry(url.to_string());
-        live = match live_removal {
-            Some(pair) => Some(LiveRemoval::try_acquire_locked(pair, url)?),
-            None => None,
-        };
-        let meta = ClaimMeta::dispatched(is_removal);
-        let (id, mut e) = match (claim_id, entry) {
-            (Some(id), Entry::Occupied(e)) if is_in_flight(e.get()) => (id, e),
+        if is_removal
+            && held_live.is_none()
+            && claims.is_some_and(|c| c.live_removals.contains_key(url))
+        {
+            return None;
+        }
+        let active_rem = (!is_removal)
+            .then(|| claims.and_then(|c| c.live_removals.get(url).and_then(|r| *r)))
+            .flatten();
+        if let Some(id) = claim_id {
+            if id != 0 && active_rem.is_some_and(|rem_id| id < rem_id) {
+                drop(entry);
+                return Some((id, None));
+            }
+        }
+        let (id, _guard) = match (claim_id, entry) {
+            (Some(id), Entry::Occupied(mut e)) if is_in_flight(e.get()) => {
+                if let Some(c) = claims {
+                    if let Some(mut s) = c.slots.get_mut(url) {
+                        if s.id == id && e.get().job_type == job_type {
+                            e.insert(JobStatus::pending(job_type, url));
+                        } else if id > s.id {
+                            let old = std::mem::replace(&mut s.id, id);
+                            let prev = e.insert(JobStatus::pending(job_type, url));
+                            s.displaced.push((old, prev));
+                        } else if id != 0 && id < s.id {
+                            if let Err(pos) = s.displaced.binary_search_by_key(&id, |(p, _)| *p) {
+                                s.displaced
+                                    .insert(pos, (id, JobStatus::pending(job_type, url)));
+                            }
+                        }
+                    }
+                } else if e.get().job_type == job_type {
+                    e.insert(JobStatus::pending(job_type, url));
+                }
+                (id, e.into_ref())
+            }
             (Some(id), entry) if id != 0 => {
-                let _guard = entry.insert(JobStatus::pending(job_type, url));
+                let guard = entry.insert(JobStatus::pending(job_type, url));
                 if let Some(c) = claims {
                     let slot = ClaimSlot {
                         id,
-                        meta,
                         displaced: Vec::new(),
                     };
                     c.slots.insert(url.to_string(), slot);
                 }
-                drop(_guard);
-                return Some((id, live));
+                (id, guard)
             }
-            (_, entry) => return Some((Self::stamp(entry, claims, job_type, false, meta), live)),
+            (_, entry) => Self::stamp_locked(entry, claims, job_type, false),
         };
-        let Some(c) = claims else {
-            if e.get().job_type == job_type {
-                e.insert(JobStatus::pending(job_type, url));
+        let live = if is_removal {
+            if let Some(c) = claims {
+                c.retire_regs_through(url, id);
             }
-            return Some((id, live));
+            if let Some(mut live) = held_live.take() {
+                live.mark_dispatched_locked(id);
+                Some(live)
+            } else {
+                pair.map(|p| LiveGuard::insert_removal_locked(p, url, Some(id)))
+            }
+        } else if job_type == H::Job::REGISTRATION_TYPE && id != 0 {
+            pair.map(|p| {
+                LiveGuard::acquire_reg_locked(p, url, id, JobStatus::pending(job_type, url))
+            })
+        } else {
+            None
         };
-        if let Some(mut s) = c.slots.get_mut(url) {
-            if s.id == id && e.get().job_type == job_type {
-                s.meta = meta;
-                e.insert(JobStatus::pending(job_type, url));
-            } else if id > s.id {
-                let old = std::mem::replace(&mut s.id, id);
-                let old_meta = std::mem::replace(&mut s.meta, meta);
-                let prev = e.insert(JobStatus::pending(job_type, url));
-                s.displaced.push((old, prev, old_meta));
-            } else if id != 0 && id < s.id {
-                match s.displaced.binary_search_by_key(&id, |(p, _, _)| *p) {
-                    Ok(pos) => s.displaced[pos].2 = meta,
-                    Err(pos) => {
-                        s.displaced
-                            .insert(pos, (id, JobStatus::pending(job_type, url), meta));
-                    }
-                }
-            }
-        }
-        drop(e);
+        drop(_guard);
         Some((id, live))
     }
 
     /// Leaves the entry alone when it belongs to another claim or type, since the in-flight guards
-    /// read that entry; `None` removes it.
+    /// read that entry. On a non-removal owner's `None` completion, restores the latest live
+    /// un-superseded registration; otherwise `None` removes the entry and terminal statuses write it.
     fn record_own_status(
         status_map: &DashMap<String, JobStatus>,
         url: &str,
         job_type: &'static str,
         claim: Option<(&Claims, u64)>,
         status: Option<JobStatus>,
+        mut live: Option<LiveGuard>,
     ) {
-        match status_map.entry(url.to_string()) {
+        let entry = status_map.entry(url.to_string());
+        if let Some(st) = status.as_ref().filter(|st| is_in_flight(st)) {
+            if let Some((c, id)) = claim.filter(|_| job_type == H::Job::REGISTRATION_TYPE) {
+                if let Some(mut regs) = c.live_regs.get_mut(url) {
+                    if let Ok(pos) = regs.binary_search_by_key(&id, |(p, _)| *p) {
+                        if regs[pos].1.is_some() {
+                            regs[pos].1 = Some(st.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let is_removal = live.as_ref().is_some_and(LiveGuard::is_removal);
+        if let Some(mut g) = live.take() {
+            g.release_locked();
+            if let Some((c, id)) = claim {
+                if is_removal {
+                    c.retire_regs_through(url, id);
+                } else {
+                    c.supersede_older_regs(url, id);
+                }
+            }
+        }
+        match entry {
             Entry::Occupied(entry)
                 if entry.get().job_type != job_type
                     || claim.is_some_and(|(c, id)| c.slots.get(url).is_none_or(|s| s.id != id)) =>
             {
-                let slot = claim.and_then(|(c, id)| Some((id, c.slots.get_mut(url)?)));
-                if let Some((id, mut s)) = slot {
-                    if let Some(pos) = s.displaced.iter().position(|(p, _, _)| *p == id) {
+                if let Some((c, id)) = claim {
+                    if let Some(mut s) = c.slots.get_mut(url) {
                         match status {
-                            Some(st) if is_in_flight(&st) => s.displaced[pos].1 = st,
-                            _ if s.displaced[pos].2.is_removal => {
-                                s.displaced.drain(..=pos);
+                            Some(st) if is_in_flight(&st) => {
+                                if let Ok(pos) = s.displaced.binary_search_by_key(&id, |(p, _)| *p)
+                                {
+                                    s.displaced[pos].1 = st;
+                                }
+                            }
+                            _ if is_removal => {
+                                s.displaced.retain(|(p, _)| *p > id);
                             }
                             _ => {
-                                s.displaced.remove(pos);
+                                s.displaced.retain(|(p, _)| *p != id);
                             }
                         }
                     }
@@ -1300,27 +1439,33 @@ impl<H: JobHost> JobQueue<H> {
                 Some(status) if is_in_flight(&status) => {
                     entry.insert(status);
                 }
-                terminal => {
+                Some(terminal) => {
                     if let Some((c, _)) = claim {
-                        if let Entry::Occupied(mut slot) = c.slots.entry(url.to_string()) {
-                            if let Some(prev) =
-                                slot.get_mut().restore_live_reg(H::Job::REGISTRATION_TYPE)
-                            {
-                                entry.insert(prev);
-                                return;
-                            }
-                            if terminal.is_some() {
-                                slot.get_mut().displaced.clear();
-                            } else {
-                                slot.remove();
-                            }
+                        if let Some(mut slot) = c.slots.get_mut(url) {
+                            slot.displaced.clear();
                         }
                     }
-                    if let Some(status) = terminal {
-                        entry.insert(status);
-                    } else {
-                        entry.remove();
+                    entry.insert(terminal);
+                }
+                None => {
+                    let restored = claim
+                        .filter(|_| !is_removal)
+                        .and_then(|(c, _)| c.latest_restorable_reg(url));
+                    if let Some((c, _)) = claim {
+                        if let Some((reg_id, reg_status)) = restored {
+                            c.slots.insert(
+                                url.to_string(),
+                                ClaimSlot {
+                                    id: reg_id,
+                                    displaced: Vec::new(),
+                                },
+                            );
+                            entry.insert(reg_status);
+                            return;
+                        }
+                        c.slots.remove(url);
                     }
+                    entry.remove();
                 }
             },
             Entry::Vacant(entry) => {

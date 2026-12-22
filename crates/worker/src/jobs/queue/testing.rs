@@ -81,8 +81,8 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        let m = super::ClaimMeta::default();
-        JobQueue::<H>::claim_unless_in_flight(status_map, None, url, job_type, m, None).is_some()
+        JobQueue::<H>::claim_unless_in_flight(status_map, None, url, job_type, false, false)
+            .is_some()
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -127,7 +127,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         result: &Result<String, String>,
         status_map: &Arc<DashMap<String, JobStatus>>,
     ) {
-        JobQueue::<H>::record_job_completion(job_type, url, result, status_map, None);
+        JobQueue::<H>::record_job_completion(job_type, url, result, status_map, None, None);
     }
 
     pub fn write_pending(
@@ -146,7 +146,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         job_type: &'static str,
         status: Option<JobStatus>,
     ) {
-        JobQueue::<H>::record_own_status(status_map, url, job_type, None, status);
+        JobQueue::<H>::record_own_status(status_map, url, job_type, None, status, None);
     }
 
     pub fn status_expired(status: &JobStatus, now: u64, ttl: u64) -> bool {
