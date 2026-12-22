@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
     thread,
@@ -10,6 +10,7 @@ use std::{
 use smg_worker::{
     identity::basic::RequestCompletionSink,
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    test_support::{panicking_reads, PANIC_ROUTING_STATE, PANIC_URL},
     worker::NamedValue,
 };
 
@@ -1410,6 +1411,128 @@ async fn panic_in_restate_still_flushes_other_worker_reopen_wake() {
         () = tokio::task::yield_now() => {
             panic!("reopen wake was lost when another worker panicked during restate");
         }
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep_and_wakes_immediately(
+) {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 4,
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }],
+        }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
+    for panicker in [0_usize, 1] {
+        let other = 1 - panicker;
+        let engine = hosted(&holding(epd_stock(), 1, load_limits.clone(), 8));
+        let classes2 = PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..]]);
+        let classes1 = PartnerClasses::number(1, [&[0_u32][..]]);
+        let urls = ["http://rs-panic-p0:8000", "http://rs-panic-p1:8000"];
+        let d0_url = "http://rs-panic-d0:8000";
+        let e0_url = "http://rs-panic-e0:8000";
+        let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+        let prefills = [
+            panicking_reads(
+                make_worker(urls[0], WorkerType::Prefill),
+                Arc::clone(&masks[0]),
+            ),
+            panicking_reads(
+                make_worker(urls[1], WorkerType::Prefill),
+                Arc::clone(&masks[1]),
+            ),
+        ];
+        let d0 = make_worker(d0_url, WorkerType::Decode);
+        let e0 = make_worker(e0_url, WorkerType::Regular);
+
+        let snap = |p0_q: i32, p1_q: i32| {
+            LoadSnapshot::from_loads_for_test(vec![
+                (urls[0].to_owned(), one_rank_load_reqs_only(p0_q, 0.0, 0.0)),
+                (urls[1].to_owned(), one_rank_load_reqs_only(p1_q, 0.0, 0.0)),
+                (e0_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            ])
+        };
+        engine.admitted_loads(&snap(9, 9), Instant::now());
+
+        let p_list1 = PublishedList::new(Arc::from([
+            Arc::clone(&prefills[0]),
+            Arc::clone(&prefills[1]),
+        ]));
+        let d_list1 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
+        let e_list1 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
+        let _init = engine
+            .place(&request(
+                0,
+                0,
+                None,
+                WorkerLists::Encode(epd_lists(&p_list1, &d_list1, &e_list1, &classes2)),
+            ))
+            .expect("registers initial lists");
+        let Err(Unplaced::Held(ticket)) = engine.place(&request(
+            -100,
+            0,
+            None,
+            WorkerLists::Encode(epd_lists(&p_list1, &d_list1, &e_list1, &classes2)),
+        )) else {
+            panic!("ticket must wait while both prefill workers are overloaded");
+        };
+        let turn = engine.turn(ticket);
+        tokio::pin!(turn);
+        tokio::select! {
+            biased;
+            turn = &mut turn => panic!("ticket turned before overload cleared: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        let p_list2 = PublishedList::new(Arc::from([Arc::clone(&prefills[other])]));
+        let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
+        let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
+        let idle = if other == 0 { snap(0, 9) } else { snap(9, 0) };
+        let asks = EncodeAsks {
+            model: MODEL,
+            priority: 0,
+            prompt_tokens: 0,
+            lists: epd_lists(&p_list2, &d_list2, &e_list2, &classes1),
+            loads: Some(idle),
+        };
+        let now = Instant::now();
+        masks[panicker].store(PANIC_ROUTING_STATE, SeqCst);
+        let mut placed = EncodePlaced::new();
+        let (decided, later) = engine
+            .decide_encode_at(&asks, EncodeItems::default(), &mut placed, || now)
+            .expect("fresh EPD join isolates routing_state panic on other registered worker");
+        assert!(
+            matches!(decided.decision, Decision::Pick(_)),
+            "panicker={panicker}: fresh EPD join must pick: {:?}",
+            decided.decision
+        );
+        let guard = DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, now);
+        assert_eq!(
+            engine.upkeep_faults(),
+            1,
+            "panicker={panicker}: routing_state panic must count one upkeep fault"
+        );
+        assert_eq!(
+            engine.faults(),
+            0,
+            "panicker={panicker}: routing_state panic must record no decision fault"
+        );
+        assert!(pool_asked(engine, &p_list2, 0));
+        assert!(pool_asked(engine, &d_list2, 1));
+        assert!(pool_asked(engine, &e_list2, LoadLimits::ENCODERS));
+        tokio::select! {
+            biased;
+            turn = &mut turn => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!("panicker={panicker}: reopen wake was lost when another worker panicked in routing_state()");
+            }
+        }
+        drop(guard);
+        masks[panicker].store(0, SeqCst);
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+        drop((p_list1, d_list1, e_list1));
     }
 }
 
@@ -3056,5 +3179,154 @@ async fn replacing_published_worker_id_wakes_waiting_fifo_ticket_immediately() {
         }
         engine.give_up(ticket1, ReleaseReason::ClientGone);
         drop(g2);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_sweep() {
+    for has_older_latest in [false, true] {
+        let adm = || -> Admission {
+            serde_json::from_value(json!({
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 4,
+                        "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }],
+                    }],
+                    "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+                    "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                },
+            }))
+            .expect("admission")
+        };
+        let engine = hosted(&two_model_epd(adm(), adm()));
+        let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+        let pa_url = "http://url-retain-pa:8000";
+        let ea_url = "http://url-retain-ea:8000";
+        let pb_url = "http://url-retain-pb:8000";
+        let eb_url = "http://url-retain-eb:8000";
+        let pa_mask = Arc::new(AtomicU8::new(0));
+        let pa = panicking_reads(
+            make_worker(pa_url, WorkerType::Prefill),
+            Arc::clone(&pa_mask),
+        );
+        let da = make_worker("http://url-retain-da:8000", WorkerType::Decode);
+        let ea = make_worker(ea_url, WorkerType::Regular);
+        let pb = make_worker(pb_url, WorkerType::Prefill);
+        let db = make_worker("http://url-retain-db:8000", WorkerType::Decode);
+        let eb = make_worker(eb_url, WorkerType::Regular);
+
+        let snap = |pa_queued: i32| {
+            LoadSnapshot::from_loads_for_test(vec![
+                (
+                    pa_url.to_owned(),
+                    one_rank_load_reqs_only(pa_queued, 0.0, 0.0),
+                ),
+                (ea_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+                (pb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+                (eb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            ])
+        };
+        let busy = snap(9);
+        if has_older_latest {
+            engine.admitted_loads(&busy, Instant::now());
+        }
+
+        let pa_list = PublishedList::new(Arc::from([Arc::clone(&pa)]));
+        let da_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
+        let ea_list = PublishedList::new(Arc::from([Arc::clone(&ea)]));
+        let mut placed = EncodePlaced::new();
+        let asks_a = EncodeAsks {
+            model: MODEL,
+            priority: -100,
+            prompt_tokens: 0,
+            lists: epd_lists(&pa_list, &da_list, &ea_list, &classes),
+            loads: Some(busy),
+        };
+        let (dec_a, _) = engine
+            .decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, Instant::now)
+            .expect("model-a queues behind overloaded pa");
+        let Decision::Queue(queue_a) = dec_a.decision else {
+            panic!(
+                "ticket must wait while pa is overloaded (has_older_latest={has_older_latest}): {:?}",
+                dec_a.decision
+            );
+        };
+        let ticket_a = Ticket {
+            id: queue_a.ticket,
+            max_wait_micros: queue_a.max_wait_micros,
+        };
+        let turn_a = engine.turn(ticket_a);
+        tokio::pin!(turn_a);
+        tokio::select! {
+            biased;
+            turn = &mut turn_a => panic!("ticket woke before idle snapshot arrived: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        let idle = snap(0);
+        let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
+        let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
+        let eb_list = PublishedList::new(Arc::from([Arc::clone(&eb)]));
+        let asks_b = EncodeAsks {
+            model: "model-b",
+            priority: 0,
+            prompt_tokens: 0,
+            lists: epd_lists(&pb_list, &db_list, &eb_list, &classes),
+            loads: Some(idle),
+        };
+        let now_b = Instant::now();
+        pa_mask.store(PANIC_URL, SeqCst);
+        let (dec_b, later_b) = engine
+            .decide_encode_at(&asks_b, EncodeItems::default(), &mut placed, || now_b)
+            .expect("fresh pair join isolates pa url() panic");
+        assert!(
+            matches!(dec_b.decision, Decision::Pick(_)),
+            "fresh pair must pick (has_older_latest={has_older_latest}): {:?}",
+            dec_b.decision
+        );
+        drop(DecisionGuard::holding(
+            engine,
+            GatewayId::LOCAL,
+            dec_b,
+            later_b,
+            now_b,
+        ));
+        assert_eq!(engine.upkeep_faults(), 1, "one upkeep fault on join");
+        assert_eq!(engine.faults(), 0, "no decision fault on join");
+        assert!(pool_asked(engine, &pb_list, 0));
+        assert!(pool_asked(engine, &db_list, 1));
+        assert!(pool_asked(engine, &eb_list, LoadLimits::ENCODERS));
+
+        engine.sweep(Instant::now());
+        tokio::select! {
+            biased;
+            turn = &mut turn_a => panic!("ticket woke while pa.url() still panicked: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        pa_mask.store(0, SeqCst);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.faults(), 0);
+        tokio::select! {
+            biased;
+            turn = &mut turn_a => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!(
+                    "sweep lost retained idle request snapshot after transient url() panic \
+                     (has_older_latest={has_older_latest})"
+                );
+            }
+        }
+        assert_eq!(
+            engine.upkeep_faults(),
+            2,
+            "one fault on join and one on panicking sweep (has_older_latest={has_older_latest})"
+        );
+        engine.give_up(ticket_a, ReleaseReason::ClientGone);
     }
 }

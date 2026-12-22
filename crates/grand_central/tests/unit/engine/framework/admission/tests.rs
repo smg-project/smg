@@ -85,10 +85,11 @@ impl Admitted {
             }
         });
         let list = (listed.0, None, listed.1, listed.2, cut_id);
+        let loads = loads.map(|l| Arc::new(l.clone()));
         self.staffed_into_pools(
             load_limits,
             &[Some((pool, list))],
-            loads,
+            loads.as_ref(),
             (clock, now),
             deferred,
             (|_| true, |_| {}),
@@ -126,10 +127,11 @@ impl Admitted {
         now: Instant,
     ) -> bool {
         let mut deferred = super::DeferredDrops::default();
+        let loads = loads.map(|l| Arc::new(l.clone()));
         self.staffed_into_pools(
             load_limits,
             &[Some((pool, list))],
-            loads,
+            loads.as_ref(),
             (clock, now),
             &mut deferred,
             (|_| true, |_| {}),

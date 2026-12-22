@@ -151,7 +151,7 @@ fn admission_reads_each_change_at_the_last_push_instant_once() {
     for (step, (report, expected)) in poll_steps(pushed).enumerate() {
         let reports = report.into_iter().map(|row| (worker.url().to_owned(), row));
         let snapshot = LoadSnapshot::from_loads_for_test(reports.collect());
-        let new = held.read(None, Some(&snapshot), &clock, &[], &mut payloads);
+        let new = held.read([None, Some(&snapshot), None], &clock, &[], &mut payloads);
         assert_eq!(new, Some(expected.is_some()), "publication {step}");
     }
 }

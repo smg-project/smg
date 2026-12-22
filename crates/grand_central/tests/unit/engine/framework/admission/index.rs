@@ -26,12 +26,12 @@ use smg_worker::{
 };
 
 use super::{
-    load_limit, look, worker_id, Admitted, DecisionClock, DispatchCredit, IncrementalSink,
-    LoadLimits, Part, QueuedSample, Role, SentSettings, WorkerId, WorkerVerdict, COUNT_ONLY, MODEL,
-    QUEUED,
+    load_limit, look, worker_id, Admitted, DecisionClock, DispatchCredit, IncrementalSink, Key,
+    LoadLimits, Part, QueuedSample, Role, SentSettings, Target, WorkerId, WorkerVerdict,
+    COUNT_ONLY, FIRST, MODEL, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{over_bit, UNCOUNTED, UNREPORTED},
+    engine::framework::admission::{over_bit, DeferredDrops, UNCOUNTED, UNREPORTED},
     stages::cost_terms::CostTerm,
 };
 
@@ -1192,6 +1192,99 @@ fn standing_list_dedup_uses_arc_and_cut_identity() {
         );
     }
     drop(pub1);
+}
+
+#[test]
+fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+    let (clock, now) = (DecisionClock::new(), Instant::now());
+
+    let p_id = WorkerId(11);
+    let d_id = WorkerId(21);
+    let p_list: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://react-p0:8000", MODEL)]);
+    let d_list: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://react-d0:8000", MODEL)]);
+    let pub1 = Arc::new(());
+    admitted.staffed_published(
+        &limits,
+        0,
+        (&p_list, Some(&pub1), &[p_id], None, 0),
+        None,
+        &clock,
+        now,
+    );
+    let since = admitted.member_of(&limits, 0, (p_id, 0)).expect("member");
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+    };
+    let picked = Target {
+        id: p_id,
+        ..Target::default()
+    };
+    assert!(admitted.record(Key::Seed(1), &limits, part, FIRST, &picked));
+    assert_eq!(since.load.on.read().0, 1);
+
+    drop(pub1);
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(since.memberships((p_id, 0)), 0);
+
+    let pub2 = Arc::new(());
+    let d_pub = Arc::new(());
+    let admitted_hook = Arc::clone(&admitted);
+    let since_hook = Arc::clone(&since);
+    let hooked = Arc::new(AtomicBool::new(false));
+    let hooked_in = Arc::clone(&hooked);
+    let sent_ok = Arc::new(AtomicBool::new(false));
+    let sent_ok_in = Arc::clone(&sent_ok);
+    let memberships_before_send = Arc::new(AtomicUsize::new(0));
+    let memberships_in = Arc::clone(&memberships_before_send);
+    let on_after_send = Arc::new(AtomicUsize::new(0));
+    let on_in = Arc::clone(&on_after_send);
+    let sent_after_send = Arc::new(AtomicUsize::new(0));
+    let sent_in = Arc::clone(&sent_after_send);
+    on_between_pools(move |pool| {
+        assert_eq!(pool, 0);
+        memberships_in.store(since_hook.memberships((p_id, 0)), SeqCst);
+        let ok = admitted_hook.sent_booked((0, Key::Seed(1)), FIRST, (p_id, 0), (part, None));
+        sent_ok_in.store(ok, SeqCst);
+        on_in.store(since_hook.load.on.read().0.max(0) as usize, SeqCst);
+        sent_in.store(since_hook.load.sent.read().0.max(0) as usize, SeqCst);
+        hooked_in.store(true, SeqCst);
+    });
+
+    let mut deferred = DeferredDrops::default();
+    let pools = [
+        Some((0, (&p_list, Some(&pub2), &[p_id][..], None, 0))),
+        Some((1, (&d_list, Some(&d_pub), &[d_id][..], None, 0))),
+    ];
+    let _ = admitted.staffed_into_pools(
+        &limits,
+        &pools,
+        None,
+        (&clock, now + Duration::from_secs(2)),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    on_between_pools(|_| {});
+
+    assert!(hooked.load(SeqCst), "between-pools hook must run");
+    assert_eq!(
+        memberships_before_send.load(SeqCst),
+        1,
+        "reactivate() must restore memberships to 1 before sync_senders"
+    );
+    assert!(
+        sent_ok.load(SeqCst),
+        "Booking::sent must retain dispatched booking on reactivated Since before sync_senders"
+    );
+    assert_eq!(on_after_send.load(SeqCst), 1);
+    assert_eq!(sent_after_send.load(SeqCst), 1);
+    drop((pub2, d_pub));
 }
 
 #[test]

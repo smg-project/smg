@@ -1004,7 +1004,7 @@ pub(super) struct Since {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     worker: (WorkerId, u16, u16),
-    /// Updated before publishing the senders table. Zero retires this member permanently.
+    /// Updated before publishing the senders table. Zero while retired; reactivating restores 1.
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     unobservable: bool,
@@ -1745,18 +1745,17 @@ impl Held {
 
     fn read(
         &mut self,
-        given: Option<&LoadSnapshot>,
-        published: Option<&LoadSnapshot>,
+        snaps: [Option<&LoadSnapshot>; 3],
         clock: &DecisionClock,
         columns: &[SignalColumn],
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
-        if given.is_none() && published.is_none() {
+        if snaps.iter().all(Option::is_none) {
             return Some(false);
         }
         let newest = caught(
             || {
-                let snapshots = [given, published].into_iter().flatten();
+                let snapshots = snaps.into_iter().flatten();
                 let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
                 updates.max_by_key(|update| update.publication())
             },
@@ -1790,12 +1789,21 @@ impl Held {
     fn step_update(
         &mut self,
         key: Key,
-        snaps: (Option<&LoadSnapshot>, Option<&LoadSnapshot>),
+        (given, published, retained): (
+            Option<&Arc<LoadSnapshot>>,
+            Option<&LoadSnapshot>,
+            Option<&LoadSnapshot>,
+        ),
         (clock, now, columns): (&DecisionClock, u64, &[SignalColumn]),
         (force, check_ready, was_pending): (bool, bool, bool),
-        (retry, cleared, payloads): (&mut FxHashSet<Key>, &mut Vec<Key>, &mut DeferredPayloads),
+        (retry, cleared, payloads): (&mut RetryMap, &mut Vec<Key>, &mut DeferredPayloads),
     ) -> (u64, bool, bool) {
-        let read = self.read(snaps.0, snaps.1, clock, columns, payloads);
+        let read = self.read(
+            [given.map(Arc::as_ref), published, retained],
+            clock,
+            columns,
+            payloads,
+        );
         let read_ok = read.is_some();
         let step = (|| {
             let changed = read.unwrap_or(false)
@@ -1804,13 +1812,18 @@ impl Held {
             self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
         })();
         let Some((until, woke)) = step else {
-            retry.insert(key);
+            retain_retry(
+                retry,
+                key,
+                &self.filed,
+                (!read_ok).then_some(given).flatten(),
+            );
             return (park_due(self, now), false, false);
         };
         if was_pending && read_ok {
             cleared.push(key);
         } else if !read_ok {
-            retry.insert(key);
+            retain_retry(retry, key, &self.filed, given);
         }
         (until, woke, true)
     }
@@ -2301,6 +2314,28 @@ impl ParkedSince {
 }
 
 type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
+type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
+
+fn retain_retry(retry: &mut RetryMap, key: Key, filed: &str, given: Option<&Arc<LoadSnapshot>>) {
+    let slot = retry.entry(key).or_insert(None);
+    let Some(new) = given.filter(|loads| !loads.is_empty()) else {
+        return;
+    };
+    let replace = match slot.as_ref() {
+        None => true,
+        Some(old) if Arc::ptr_eq(old, new) => false,
+        Some(old) if old.changed_since(new.cursor()).is_some() => false,
+        Some(old) if new.changed_since(old.cursor()).is_some() => true,
+        Some(old) => match (old.report(filed), new.report(filed)) {
+            (Some((_, old_at)), Some((_, new_at))) => new_at >= old_at,
+            (Some(_), None) => false,
+            _ => true,
+        },
+    };
+    if replace {
+        *slot = Some(Arc::clone(new));
+    }
+}
 
 #[derive(Debug)]
 struct Known {
@@ -2328,10 +2363,10 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
-    /// Keys whose last report read or restate failed; publications and sweeps force them, never
-    /// `Update::Refresh`. A continuing key leaves only when a pass that reread and restated it
-    /// ends, so an unwind keeps it (rebind and retirement remove it directly).
-    retry: FxHashSet<Key>,
+    /// Keys whose last report read or restate failed, with any unread request snapshot;
+    /// publications and sweeps force them, never `Update::Refresh`. A continuing key leaves only
+    /// when a pass that reread and restated it ends, so an unwind keeps it (rebind/retire remove it).
+    retry: RetryMap,
     share_changed: bool,
 }
 
@@ -2580,7 +2615,7 @@ pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
 
 enum Update<'a> {
     Join(
-        Option<&'a LoadSnapshot>,
+        Option<&'a Arc<LoadSnapshot>>,
         &'a mut Option<Box<dyn Any + Send>>,
     ),
     Publication,
@@ -3089,7 +3124,7 @@ impl Admitted {
         &self,
         load_limits: &Arc<LoadLimits>,
         pools: &[Option<PoolJoin<'_>>],
-        loads: Option<&LoadSnapshot>,
+        loads: Option<&Arc<LoadSnapshot>>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
         (mut should_join, mut commit): (impl FnMut(usize) -> bool, impl FnMut(usize)),
@@ -3599,12 +3634,13 @@ impl Admitted {
                 parked.retain(|_, entry| entry.live());
             }
         }
-        let (given, published) = if self.hears_no_report.load(Relaxed) {
+        let no_report = self.hears_no_report.load(Relaxed);
+        let (given, published) = if no_report {
             (None, None)
         } else {
             (given, published)
         };
-        let latest_heard = latest.filter(|_| !self.hears_no_report.load(Relaxed));
+        let latest_heard = latest.filter(|_| !no_report);
         let mut reopened = false;
         let mut stale_gens: Vec<u64> = if whole
             && known
@@ -3627,18 +3663,25 @@ impl Admitted {
         let mut cleared = Vec::new();
         let through = if let Some(changed_urls) = incremental {
             let mut pending = if retry.is_empty() {
-                FxHashSet::default()
+                FxHashMap::default()
             } else {
                 retry.clone()
             };
-            let mut visit = |key: Key, pend: bool| {
+            let mut visit = |key: Key, pend: Option<Option<Arc<LoadSnapshot>>>| {
                 let Some(held) = workers.get_mut(&key) else {
                     return;
                 };
                 let old = held.valid_through;
+                let was_pending = pend.is_some();
+                let retained = pend.flatten().filter(|_| !no_report);
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
-                let (until, woke, _) =
-                    held.step_update(key, (None, published), ctx, (pend, false, pend), out);
+                let (until, woke, _) = held.step_update(
+                    key,
+                    (None, published, retained.as_deref()),
+                    ctx,
+                    (was_pending, false, was_pending),
+                    out,
+                );
                 update_expiry(expiries, key, old, until);
                 reopened |= woke;
             };
@@ -3649,8 +3692,8 @@ impl Admitted {
                     }
                 }
             }
-            for key in pending {
-                visit(key, true);
+            for (key, snap) in pending {
+                visit(key, Some(snap));
             }
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
@@ -3674,12 +3717,16 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                let pend = !refresh && retry.contains(&key);
+                let pend = !refresh && retry.contains_key(&key);
+                let retained = pend
+                    .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
+                    .flatten()
+                    .filter(|_| !no_report);
                 let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
                 let flags = (force_all || pend, is_sweep, pend);
                 let mut step = || {
                     let out = (&mut *retry, &mut cleared, &mut *payloads);
-                    held.step_update(key, (given, pub_snap), ctx, flags, out)
+                    held.step_update(key, (given, pub_snap, retained.as_deref()), ctx, flags, out)
                 };
                 let (until, woke, ok) = match first_panic.as_deref_mut() {
                     Some(slot) => match catch_unwind(AssertUnwindSafe(step)) {
@@ -3739,7 +3786,7 @@ impl Admitted {
         &self,
         workers: &mut FxHashMap<Key, Held>,
         expiries: &mut BTreeSet<(u64, Key)>,
-        retry: &mut FxHashSet<Key>,
+        retry: &mut RetryMap,
         now_micros: u64,
         payloads: &mut DeferredPayloads,
     ) -> bool {
@@ -3755,7 +3802,7 @@ impl Admitted {
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
                     park_due(held, now_micros);
-                    retry.insert(key);
+                    retry.entry(key).or_insert(None);
                     continue;
                 };
                 if until == 0 {
@@ -3837,7 +3884,7 @@ impl Admitted {
                     match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
-                            retry.insert(key);
+                            retry.entry(key).or_insert(None);
                         }
                     }
                 }

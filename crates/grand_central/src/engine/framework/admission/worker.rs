@@ -898,9 +898,10 @@ impl Since {
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        self.memberships.store(1, SeqCst);
     }
 
-    /// A booking can outlive the worker. A retired member never counts again.
+    /// A booking can outlive the worker. A retired member does not count unless reactivated.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
         let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);

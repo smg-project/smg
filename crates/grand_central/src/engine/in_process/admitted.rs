@@ -344,7 +344,7 @@ impl<'d> Loaded<'_, 'd> {
             admitted.staffed_into_pools(
                 &load_limits,
                 &joins,
-                loads.map(|l| &**l),
+                loads,
                 (&self.clock, now),
                 &mut wake.2,
                 (check, commit),
