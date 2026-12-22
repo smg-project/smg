@@ -907,8 +907,11 @@ impl EngineDial {
             }
             let dial = Self::for_key(worker.api_key().map(String::as_str))
                 .with_policy_guard(tls_policy_guard(worker));
-            dial.check_grpc(worker.url())?;
-            dial.check_grpc(worker.base_url())?;
+            let supports_tls = *worker.connection_mode() == ConnectionMode::Grpc
+                && worker
+                    .engine_connector()
+                    .is_some_and(|connector| connector.supports_tls());
+            dial.check_grpc_pair_with_tls(worker.url(), worker.base_url(), supports_tls)?;
             Ok(dial)
         };
         match basic {
