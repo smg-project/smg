@@ -784,3 +784,57 @@ fn the_lifecycle_reaches_the_plugin_once_per_engine_build() {
     drop(first);
     assert_eq!(dispatch(&later), 4, "and once the first is gone");
 }
+
+#[test]
+fn grpc_plugin_dispatched_only_does_not_size_prefill_sends() {
+    use smg_grand_central::{document::PolicySpec, stages::StageRegistry};
+
+    let served = TestPlugin::serve();
+    let runtime = runtime();
+    let mut sized = Needs::default();
+    sized.prompt_size = true;
+
+    let check = |name: &'static str, observes: EventSet, prefill: &str, decode: &str| {
+        let mut cfg = spec(&served, name);
+        cfg.needs = sized;
+        cfg.observes = observes;
+        let plugin = Plugin::load(&runtime, cfg).expect("the plugin loads");
+        let mut stages = StageRegistry::builtin();
+        stages.plugin(&plugin).expect("a free name");
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plugins":{{"{name}":{{}}}},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","{name}"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"score":["{name}"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        doc.validate_in(&stages, &[])
+            .expect("spec validates")
+            .sizes_prefill_sends()
+    };
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        for (label, event) in [
+            ("dispatched", EventKind::Dispatched),
+            ("completed", EventKind::Completed),
+            ("released", EventKind::Released),
+        ] {
+            assert!(
+                !check("non-sizing", EventSet::of([event]), prefill, decode),
+                "gRPC plugin subscribed only to {label} ({prefill}, {decode}) receives no prompt size"
+            );
+        }
+        assert!(
+            check("sizing", EventSet::of([EventKind::Issued]), prefill, decode),
+            "gRPC plugin subscribed to Issued ({prefill}, {decode}) receives prompt size"
+        );
+    }
+}

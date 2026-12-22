@@ -38,7 +38,7 @@ use crate::{
     },
     service::proto,
     stages::registry::StageKind,
-    tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
+    tracking::lease::{EventKind, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
 /// Past this an event is dropped and counted, never a wait on the thread that raised it.
@@ -964,6 +964,10 @@ impl BoundPlugin for PluginBinding {
 
     fn observes(&self) -> EventSet {
         self.plugin.observes()
+    }
+
+    fn sizes_leases(&self) -> bool {
+        self.needs().prompt_size && self.observes().contains(EventKind::Issued)
     }
 
     fn take_observer(&self) -> bool {

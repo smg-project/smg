@@ -35,10 +35,7 @@ use crate::{
             DEFAULT_THROUGHPUT,
         },
     },
-    tracking::{
-        dispatch_credit::{DispatchCredit, SentSettings},
-        lease::EventSet,
-    },
+    tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
 /// Each parameter is checked whether or not this build carries the stage, so a document is
@@ -541,7 +538,7 @@ fn no_cells_in_a_plugins_row(needs: Needs, path: impl FnOnce() -> String) -> Res
 
 enum Filtered<'a> {
     Typed(&'a FilterStage),
-    Built(Box<dyn Filter>, EventSet),
+    Built(Box<dyn Filter>),
 }
 
 fn filtered<'a>(
@@ -565,7 +562,7 @@ fn filtered<'a>(
         if answers != name {
             return Err(misnamed(path(), StageKind::Filter, name, answers));
         }
-        Ok(Filtered::Built(filter, EventSet::NONE))
+        Ok(Filtered::Built(filter))
     };
     match (from.catalog.find_filter(name), entry) {
         (Some(Found::Kept), _) => Err(kept_name(path(), StageKind::Filter, name)),
@@ -588,7 +585,7 @@ fn filtered<'a>(
                 "register it by filter_with to resolve one, or leave the need unset",
                 path,
             )?;
-            Ok(Filtered::Built(filter, EventSet::NONE))
+            Ok(Filtered::Built(filter))
         }
         (Some(Found::Built(_)), FilterSpec::Added { written, .. }) => Err(SpecError::BadField {
             path: path(),
@@ -610,7 +607,7 @@ fn filtered<'a>(
             (Some(plugin), FilterSpec::Name(_)) => {
                 let filter = plugin.hold.filter(plugin.failure);
                 no_cells_in_a_plugins_row(filter.needs(), path)?;
-                Ok(Filtered::Built(filter, plugin.hold.observes()))
+                Ok(Filtered::Built(filter))
             }
             (Some(_), FilterSpec::Added { written, .. }) => Err(SpecError::BadField {
                 path: path(),
@@ -939,9 +936,9 @@ pub(super) fn check_profile(
     for (index, entry) in p.filter.iter().enumerate() {
         sent.touched = false;
         let filter = match filtered(entry, name, &at, index, from, settings, &mut sent)? {
-            Filtered::Built(filter, observes) => {
-                sizes_sends |= (sent.touched || observes.intersects(EventSet::LEASE))
-                    && filter.needs().prompt_size;
+            Filtered::Built(filter) => {
+                sizes_sends |=
+                    filter.sizes_leases() || (sent.touched && filter.needs().prompt_size);
                 filter
             }
             Filtered::Typed(stage) => {
@@ -965,9 +962,8 @@ pub(super) fn check_profile(
         let stage = match scored(entry, name, &entry_at, from, settings, &mut sent)? {
             Scored::Typed(stage) => stage,
             Scored::Built(weighted) => {
-                sizes_sends |= (sent.touched
-                    || weighted.scorer.observes().intersects(EventSet::LEASE))
-                    && weighted.scorer.needs().prompt_size;
+                sizes_sends |= weighted.scorer.sizes_leases()
+                    || (sent.touched && weighted.scorer.needs().prompt_size);
                 depth.deepen(HashDepth::of(weighted.scorer.needs()), true);
                 scorers.push(weighted);
                 continue;
@@ -1016,8 +1012,7 @@ pub(super) fn check_profile(
             count,
             &stage_at,
         )?;
-        sizes_sends |= (sent.touched || scorer.observes().intersects(EventSet::LEASE))
-            && scorer.needs().prompt_size;
+        sizes_sends |= scorer.sizes_leases() || (sent.touched && scorer.needs().prompt_size);
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
         scorers.push(WeightedScorer {
@@ -1027,8 +1022,7 @@ pub(super) fn check_profile(
     }
     sent.touched = false;
     let picker = picker_of(&p.pick, name, &at, from, settings, &mut sent)?;
-    sizes_sends |= (sent.touched || picker.observes().intersects(EventSet::LEASE))
-        && picker.needs().prompt_size;
+    sizes_sends |= picker.sizes_leases() || (sent.touched && picker.needs().prompt_size);
     let sent_read = sent.asked.is_some() || sent_by_load_limit;
     if let Some(ms) = p.sent_ttl_ms.filter(|_| !sent_read) {
         return Err(at.bad(

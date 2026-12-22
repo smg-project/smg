@@ -141,6 +141,11 @@ pub trait Filter: Any + Send + Sync + Debug {
         Needs::default()
     }
 
+    /// Whether a shared plugin behind this filter reads prompt sizes from lease events.
+    fn sizes_leases(&self) -> bool {
+        false
+    }
+
     /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
         None
@@ -408,6 +413,11 @@ pub trait Scorer: Lifecycle + Debug {
     fn reads_session_pins(&self) -> bool {
         false
     }
+
+    /// Whether this scorer or a shared plugin behind it reads prompt sizes from lease events.
+    fn sizes_leases(&self) -> bool {
+        self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
+    }
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -587,6 +597,11 @@ pub trait Picker: Lifecycle + Debug {
     /// What the host must feed for this picker to mean anything.
     fn needs(&self) -> Needs {
         Needs::default()
+    }
+
+    /// Whether this picker or a shared plugin behind it reads prompt sizes from lease events.
+    fn sizes_leases(&self) -> bool {
+        self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
     }
 
     /// As [`Scorer::reads_request`], for a picker: whether it reads a fact of the request it picks

@@ -1307,8 +1307,9 @@ fn shared_plugin_sizes_prefill_sends_regardless_of_profile_order() {
     let second = PluginPicker::new(Arc::clone(&shared), None);
     assert_eq!(first.hears(), issued);
     assert_eq!(second.hears(), EventSet::NONE);
-    assert_eq!(first.observes(), issued);
-    assert_eq!(second.observes(), issued);
+    assert!(first.sizes_leases());
+    assert!(second.sizes_leases());
+    assert!(!PluginScorer::new(Told::listing(issued), None).sizes_leases());
 
     let via_plugin = |observes: EventSet, needs: Needs, json: &str| {
         let mut catalog = StageRegistry::builtin();
@@ -1414,19 +1415,23 @@ fn shared_plugin_sizes_prefill_sends_regardless_of_profile_order() {
         let shared = Told::listing_with(issued, sized);
         let mut catalog = StageRegistry::builtin();
         catalog
-            .scorer("told", {
+            .scorer_with("told", {
                 let shared = Arc::clone(&shared);
-                move || Box::new(PluginScorer::new(Arc::clone(&shared), None))
+                move |_| Ok(Box::new(PluginScorer::new(Arc::clone(&shared), None)))
             })
             .expect("a free name");
         let document: PolicySpec =
             serde_json::from_str(&direct_scorer_json).expect("valid policy spec");
+        let engine = document.validate_in(&catalog, &[]).expect("spec validates");
         assert!(
-            document
-                .validate_in(&catalog, &[])
-                .expect("spec validates")
-                .sizes_prefill_sends(),
+            engine.sizes_prefill_sends(),
             "direct shared PluginScorer ({prefill}, {decode}) must size prefill sends"
+        );
+        engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+        assert_eq!(
+            shared.told()[Told::at(EventKind::Issued)],
+            1,
+            "direct shared PluginScorer ({prefill}, {decode}) must keep one live Issued forwarder"
         );
 
         let direct_picker_json = format!(
@@ -1445,19 +1450,23 @@ fn shared_plugin_sizes_prefill_sends_regardless_of_profile_order() {
         let shared = Told::listing_with(issued, sized);
         let mut catalog = StageRegistry::builtin();
         catalog
-            .picker("told", {
+            .picker_with("told", {
                 let shared = Arc::clone(&shared);
-                move || Box::new(PluginPicker::new(Arc::clone(&shared), None))
+                move |_| Ok(Box::new(PluginPicker::new(Arc::clone(&shared), None)))
             })
             .expect("a free name");
         let document: PolicySpec =
             serde_json::from_str(&direct_picker_json).expect("valid policy spec");
+        let engine = document.validate_in(&catalog, &[]).expect("spec validates");
         assert!(
-            document
-                .validate_in(&catalog, &[])
-                .expect("spec validates")
-                .sizes_prefill_sends(),
+            engine.sizes_prefill_sends(),
             "direct shared PluginPicker ({prefill}, {decode}) must size prefill sends"
+        );
+        engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+        assert_eq!(
+            shared.told()[Told::at(EventKind::Issued)],
+            1,
+            "direct shared PluginPicker ({prefill}, {decode}) must keep one live Issued forwarder"
         );
     }
 
@@ -1476,4 +1485,129 @@ fn shared_plugin_sizes_prefill_sends_regardless_of_profile_order() {
         !via_plugin(issued, sized, decode_only_json),
         "decode-only plugin must not size prefill sends"
     );
+}
+
+#[test]
+fn unsized_plugin_with_prefix_affinity_fallback_does_not_size_prefill_sends() {
+    use crate::{
+        document::spec::PrefixAffinityParams,
+        policies::cache_aware::{Gates, PrefixAffinity},
+    };
+
+    let issued = EventSet::of([EventKind::Issued]);
+    let sized = Needs {
+        prompt_size: true,
+        ..Needs::default()
+    };
+
+    #[derive(Debug)]
+    struct SizedLeaseFallback;
+    impl Lifecycle for SizedLeaseFallback {
+        fn needs_lifecycle(&self) -> bool {
+            true
+        }
+    }
+    impl Scorer for SizedLeaseFallback {
+        fn name(&self) -> &'static str {
+            "sized-lease-fallback"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out[..kept.len()].fill(0.5);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                prompt_size: true,
+                ..Needs::default()
+            }
+        }
+    }
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy"],"score":["told"],"pick":"best"}},
+                    "{decode}":{{"filter":["healthy"],"score":["told"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+
+        let unsized_plugin = Told::listing_with(issued, Needs::default());
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .scorer_with("told", {
+                let shared = Arc::clone(&unsized_plugin);
+                move |_| {
+                    let fallback =
+                        PrefixAffinity::new(&PrefixAffinityParams::default(), Gates::default());
+                    Ok(Box::new(PluginScorer::new(
+                        Arc::clone(&shared),
+                        Some(Box::new(fallback)),
+                    )))
+                }
+            })
+            .expect("a free name");
+        let engine = document.validate_in(&catalog, &[]).expect("spec validates");
+        assert!(
+            !engine.sizes_prefill_sends(),
+            "unsized Issued plugin with PrefixAffinity fallback ({prefill}, {decode}) must not size prefill sends"
+        );
+        engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+        assert_eq!(unsized_plugin.told()[Told::at(EventKind::Issued)], 1);
+
+        let unsized_with_lease_fallback = Told::listing_with(issued, Needs::default());
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .scorer_with("told", {
+                let shared = Arc::clone(&unsized_with_lease_fallback);
+                move |_| {
+                    Ok(Box::new(PluginScorer::new(
+                        Arc::clone(&shared),
+                        Some(Box::new(SizedLeaseFallback)),
+                    )))
+                }
+            })
+            .expect("a free name");
+        let engine = document.validate_in(&catalog, &[]).expect("spec validates");
+        assert!(
+            engine.sizes_prefill_sends(),
+            "unsized plugin with sized lease-listening fallback ({prefill}, {decode}) must size prefill sends"
+        );
+
+        let sized_plugin = Told::listing_with(issued, sized);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .scorer_with("told", {
+                let shared = Arc::clone(&sized_plugin);
+                move |_| {
+                    let fallback =
+                        PrefixAffinity::new(&PrefixAffinityParams::default(), Gates::default());
+                    Ok(Box::new(PluginScorer::new(
+                        Arc::clone(&shared),
+                        Some(Box::new(fallback)),
+                    )))
+                }
+            })
+            .expect("a free name");
+        let engine = document.validate_in(&catalog, &[]).expect("spec validates");
+        assert!(
+            engine.sizes_prefill_sends(),
+            "sized Issued plugin with PrefixAffinity fallback ({prefill}, {decode}) must size prefill sends"
+        );
+    }
 }

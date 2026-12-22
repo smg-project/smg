@@ -47,6 +47,10 @@ pub trait BoundPlugin: DecisionScope + 'static {
     /// The kinds of lifecycle event the plugin's row lists: the adapter that forwards the lifecycle
     /// hands those and no other.
     fn observes(&self) -> EventSet;
+    /// Whether any lease event this plugin observes carries the lease's prompt size.
+    fn sizes_leases(&self) -> bool {
+        self.needs().prompt_size && self.observes().intersects(EventSet::LEASE)
+    }
     /// `true` for the first scorer or picker made through one binder, so an event reaches the
     /// plugin once at most through them.
     fn take_observer(&self) -> bool;
@@ -115,12 +119,12 @@ pub(crate) struct Shown {
 
 pub(crate) struct BuildHold<B>(
     pub(crate) Box<dyn Fn() -> Arc<B>>,
-    pub(crate) EventSet,
+    pub(crate) bool,
     pub(crate) Box<dyn Fn(StageKind) -> bool>,
 );
 
 impl<B: BoundPlugin> PluginHold for BuildHold<B> {
-    fn observes(&self) -> EventSet {
+    fn listens(&self) -> bool {
         self.1
     }
 
@@ -277,6 +281,14 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
         stage_needs(&*self.bound, self.fallback.as_ref().map(|f| f.needs()))
     }
 
+    fn sizes_leases(&self) -> bool {
+        self.bound.sizes_leases()
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.sizes_leases())
+    }
+
     fn retain(
         &self,
         facts: &RequestFacts<'_>,
@@ -355,6 +367,14 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
 
     fn needs(&self) -> Needs {
         stage_needs(&*self.bound, self.fallback.as_ref().map(|f| f.needs()))
+    }
+
+    fn sizes_leases(&self) -> bool {
+        self.bound.sizes_leases()
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.sizes_leases())
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -465,6 +485,14 @@ impl<B: BoundPlugin> Picker for PluginPicker<B> {
         stage_needs(&*self.bound, self.fallback.as_ref().map(|f| f.needs()))
     }
 
+    fn sizes_leases(&self) -> bool {
+        self.bound.sizes_leases()
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.sizes_leases())
+    }
+
     fn scope(&self) -> Option<&dyn DecisionScope> {
         Some(self.bound.as_ref())
     }
@@ -544,13 +572,6 @@ macro_rules! forward_lifecycle {
                 self.fallback
                     .as_ref()
                     .map_or(forwards, |fallback| forwards.union(fallback.hears()))
-            }
-
-            fn observes(&self) -> EventSet {
-                let own = self.bound.observes();
-                self.fallback
-                    .as_ref()
-                    .map_or(own, |fallback| own.union(fallback.observes()))
             }
 
             // The plugin outlives the stage, and a fallback does not.

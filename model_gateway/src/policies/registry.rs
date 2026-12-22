@@ -1407,8 +1407,7 @@ impl PolicyRegistry {
 
     fn refresh_text_needs(&self) {
         #[cfg(test)]
-        let _one_at_a_time = tests::lock_text_needs_refresh(&self.text_needs_refresh);
-        #[cfg(not(test))]
+        tests::before_refresh_lock(&self.text_needs_refresh);
         let _one_at_a_time = self.text_needs_refresh.lock();
         match self.engine() {
             Some(engine) => self.store_engine_text_needs(&engine.spec()),
@@ -4892,17 +4891,9 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn lock_text_needs_refresh(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
-        let notify = REFRESH_CONTENDED.with(|cell| cell.borrow_mut().take());
-        let Some(tx) = notify else {
-            return lock.lock();
-        };
-        if let Some(guard) = lock.try_lock() {
-            let _ = tx.send(false);
-            guard
-        } else {
-            let _ = tx.send(true);
-            lock.lock()
+    pub(super) fn before_refresh_lock(lock: &Mutex<()>) {
+        if let Some(tx) = REFRESH_CONTENDED.with(|cell| cell.borrow_mut().take()) {
+            let _ = tx.send(lock.try_lock().is_none());
         }
     }
 

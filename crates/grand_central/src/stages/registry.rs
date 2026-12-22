@@ -38,10 +38,7 @@ use crate::{
         filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
         pickers::{Best, CountFirst},
     },
-    tracking::{
-        dispatch_credit::{DispatchCredit, SentSettings},
-        lease::EventSet,
-    },
+    tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
 type Factory<T> = Box<dyn Fn() -> Box<T> + Send + Sync>;
@@ -57,7 +54,7 @@ pub(crate) type PickerFactory =
 type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
 
 pub(crate) trait PluginHold {
-    fn observes(&self) -> EventSet;
+    fn listens(&self) -> bool;
     fn serves(&self, kind: StageKind) -> bool;
     fn filter(&self, failure: PluginFailure) -> Box<dyn Filter>;
     fn scorer(&self) -> Box<dyn Scorer>;
@@ -787,7 +784,11 @@ impl StageRegistry {
         let hold = move || -> Box<dyn PluginHold> {
             let asked = Arc::clone(&plugin);
             let serves = Box::new(move |kind| asked.serves(kind));
-            Box::new(BuildHold(plugin.hold(), plugin.observes(), serves))
+            Box::new(BuildHold(
+                plugin.hold(),
+                !plugin.observes().is_empty(),
+                serves,
+            ))
         };
         self.plugins.push((name, Box::new(hold)));
         Ok(self.added())

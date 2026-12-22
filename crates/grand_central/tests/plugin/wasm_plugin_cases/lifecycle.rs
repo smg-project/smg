@@ -836,3 +836,63 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
         );
     }
 }
+
+#[test]
+fn wasm_plugin_dispatched_only_sizes_prefill_sends() {
+    use smg_grand_central::{
+        document::{Needs, PolicySpec},
+        stages::StageRegistry,
+    };
+
+    let runtime = runtime();
+    let mut sized = Needs::default();
+    sized.prompt_size = true;
+
+    let check = |name: &'static str, observes: EventSet, prefill: &str, decode: &str| {
+        let mut cfg = spec(name, guest::record_guest(), mode::LEAST_IN_FLIGHT);
+        cfg.needs = sized;
+        cfg.observes = observes;
+        let plugin = loaded(&runtime, cfg);
+        let mut stages = StageRegistry::builtin();
+        stages.plugin(&plugin).expect("a free name");
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plugins":{{"{name}":{{}}}},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","{name}"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"score":["{name}"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        doc.validate_in(&stages, &[])
+            .expect("spec validates")
+            .sizes_prefill_sends()
+    };
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        assert!(
+            check(
+                "wasm-dispatched",
+                EventSet::of([EventKind::Dispatched]),
+                prefill,
+                decode
+            ),
+            "Wasm plugin marshals sized lease on Dispatched ({prefill}, {decode})"
+        );
+        assert!(
+            !check(
+                "wasm-signal",
+                EventSet::of([EventKind::Signal]),
+                prefill,
+                decode
+            ),
+            "Wasm signal-only plugin must not size prefill sends ({prefill}, {decode})"
+        );
+    }
+}
