@@ -1,7 +1,7 @@
 //! Zero-`unsafe` Linux NUMA topology discovery, CPU pinning, `VmHWM`, and shard construction.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     process::Command,
     thread,
@@ -34,6 +34,7 @@ impl Placement {
 pub(super) struct CpuPlan {
     pub(super) shard_cpus: Vec<Option<usize>>,
     pub(super) lane_cpus: Vec<Option<usize>>,
+    pub(super) issuer_cpu: Option<usize>,
 }
 
 impl CpuPlan {
@@ -41,30 +42,39 @@ impl CpuPlan {
         Self {
             shard_cpus: vec![None; shards],
             lane_cpus: vec![None; lanes],
+            issuer_cpu: None,
         }
     }
 }
 
+pub(super) struct NumaNode {
+    pub(super) id: usize,
+    pub(super) cpus: Vec<usize>,
+    pub(super) mem_allowed: bool,
+}
+
 pub(super) struct NumaTopology {
-    pub(super) nodes: Vec<Vec<usize>>,
+    pub(super) nodes: Vec<NumaNode>,
     pub(super) ok: bool,
+    pub(super) mems_ok: bool,
     pub(super) quota: Option<usize>,
 }
 
-fn proc_status_field(prefix: &str) -> Option<String> {
-    let st = fs::read_to_string("/proc/self/status").ok()?;
-    st.lines()
+fn status_field(status: &str, prefix: &str) -> Option<String> {
+    status
+        .lines()
         .find_map(|l| l.strip_prefix(prefix))
         .map(|v| v.trim().to_owned())
 }
 
 pub(super) fn read_vm_hwm_mib() -> Option<f64> {
-    let raw = proc_status_field("VmHWM:")?;
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let raw = status_field(&status, "VmHWM:")?;
     let kib: f64 = raw.split_whitespace().next()?.parse().ok()?;
     kib.is_finite().then_some(kib / 1024.0)
 }
 
-fn parse_cpulist(list: &str) -> Option<Vec<usize>> {
+fn parse_id_list(list: &str) -> Option<Vec<usize>> {
     let trimmed = list.trim();
     if trimmed.is_empty() {
         return None;
@@ -82,6 +92,52 @@ fn parse_cpulist(list: &str) -> Option<Vec<usize>> {
     Some(out)
 }
 
+fn narrow_mems_by_policy(numa_maps: &str, allowed: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let line = numa_maps
+        .lines()
+        .find(|l| l.split_whitespace().any(|t| t == "stack"))
+        .or_else(|| {
+            numa_maps
+                .lines()
+                .find(|l| l.split_whitespace().any(|t| t == "heap"))
+        })
+        .or_else(|| numa_maps.lines().next());
+    let Some(rest) = line.and_then(|l| l.split_once(' ').map(|(_, r)| r.trim_start())) else {
+        return allowed.clone();
+    };
+    if rest.starts_with("default") || rest.starts_with("local") {
+        return allowed.clone();
+    }
+    let (is_interleave, tail) = if let Some(t) = rest.strip_prefix("weighted interleave") {
+        (true, t)
+    } else if let Some(t) = rest.strip_prefix("interleave") {
+        (true, t)
+    } else if let Some(t) = rest.strip_prefix("prefer (many)") {
+        (false, t)
+    } else if let Some(t) = rest
+        .strip_prefix("bind")
+        .or_else(|| rest.strip_prefix("prefer"))
+    {
+        (false, t)
+    } else {
+        return allowed.clone();
+    };
+    let token = tail.split_whitespace().next().unwrap_or("");
+    let Some((_, nodes_str)) = token.split_once(':') else {
+        return allowed.clone();
+    };
+    let Some(pol_nodes) = parse_id_list(nodes_str) else {
+        return BTreeSet::new();
+    };
+    let pol_set: BTreeSet<usize> = pol_nodes.into_iter().collect();
+    let eff: BTreeSet<usize> = allowed.intersection(&pol_set).copied().collect();
+    if is_interleave && eff.len() != 1 {
+        BTreeSet::new()
+    } else {
+        eff
+    }
+}
+
 fn read_cpu_to_node() -> Option<BTreeMap<usize, usize>> {
     let mut map = BTreeMap::new();
     for entry in fs::read_dir("/sys/devices/system/node").ok()? {
@@ -97,7 +153,7 @@ fn read_cpu_to_node() -> Option<BTreeMap<usize, usize>> {
         if text.trim().is_empty() {
             continue;
         }
-        for cpu in parse_cpulist(&text)? {
+        for cpu in parse_id_list(&text)? {
             map.insert(cpu, node);
         }
     }
@@ -106,18 +162,44 @@ fn read_cpu_to_node() -> Option<BTreeMap<usize, usize>> {
 
 pub(super) fn discover_numa_nodes() -> NumaTopology {
     let quota = thread::available_parallelism().ok().map(usize::from);
-    let Some(allowed) = proc_status_field("Cpus_allowed_list:").and_then(|s| parse_cpulist(&s))
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return NumaTopology {
+            nodes: Vec::new(),
+            ok: false,
+            mems_ok: false,
+            quota,
+        };
+    };
+    let Some(allowed) = status_field(&status, "Cpus_allowed_list:").and_then(|s| parse_id_list(&s))
     else {
         return NumaTopology {
             nodes: Vec::new(),
             ok: false,
+            mems_ok: false,
             quota,
         };
     };
+    let allowed_mems: Option<BTreeSet<usize>> = status_field(&status, "Mems_allowed_list:")
+        .and_then(|s| parse_id_list(&s))
+        .map(|mems| {
+            let mut set: BTreeSet<usize> = mems.into_iter().collect();
+            if let Ok(has_mem) = fs::read_to_string("/sys/devices/system/node/has_memory") {
+                if let Some(hm) = parse_id_list(&has_mem) {
+                    let hm_set: BTreeSet<usize> = hm.into_iter().collect();
+                    set = set.intersection(&hm_set).copied().collect();
+                }
+            }
+            if let Ok(maps) = fs::read_to_string("/proc/self/numa_maps") {
+                set = narrow_mems_by_policy(&maps, &set);
+            }
+            set
+        });
+    let mems_ok = allowed_mems.is_some();
     let Some(cpu_to_node) = read_cpu_to_node() else {
         return NumaTopology {
             nodes: Vec::new(),
             ok: false,
+            mems_ok,
             quota,
         };
     };
@@ -145,11 +227,19 @@ pub(super) fn discover_numa_nodes() -> NumaTopology {
             _ => ok = false,
         }
     }
-    let nodes: Vec<Vec<usize>> = nodes.into_values().collect();
+    let nodes: Vec<NumaNode> = nodes
+        .into_iter()
+        .map(|(id, cpus)| NumaNode {
+            id,
+            cpus,
+            mem_allowed: allowed_mems.as_ref().is_some_and(|m| m.contains(&id)),
+        })
+        .collect();
     let valid = ok && !nodes.is_empty();
     NumaTopology {
         nodes,
         ok: valid,
+        mems_ok,
         quota,
     }
 }
@@ -162,43 +252,93 @@ pub(super) fn pin(cpu: usize) -> bool {
     tid.is_some_and(|id| run(id).is_ok_and(|o| o.status.success()))
 }
 
-pub(super) fn max_local_lps(nodes: &[Vec<usize>], shards: usize, usable: usize) -> usize {
-    let upper = usable / shards;
+pub(super) fn max_local_lps(
+    nodes: &[NumaNode],
+    shards: usize,
+    usable: usize,
+    require_local_mem: bool,
+) -> usize {
+    let lane_budget = usable.saturating_sub(1);
+    let upper = lane_budget / shards;
     (1..=upper)
         .rev()
-        .find(|&lps| nodes.iter().map(|n| n.len() / lps).sum::<usize>() >= shards)
+        .find(|&lps| {
+            nodes
+                .iter()
+                .filter(|n| !require_local_mem || n.mem_allowed)
+                .map(|n| n.cpus.len() / lps)
+                .sum::<usize>()
+                >= shards
+        })
         .unwrap_or(0)
 }
 
-pub(super) fn plan_numa_cpus(nodes: &[Vec<usize>], shards: usize, lanes: usize) -> Result<CpuPlan> {
+pub(super) fn plan_numa_cpus(
+    nodes: &[NumaNode],
+    shards: usize,
+    lanes: usize,
+    require_local_mem: bool,
+) -> Result<CpuPlan> {
     ensure!(
-        !nodes.is_empty(),
-        "no NUMA nodes with physical cores available"
+        shards > 0 && lanes >= shards && lanes.is_multiple_of(shards),
+        "invalid lane/shard layout: lanes={lanes}, shards={shards}"
+    );
+    let eligible: Vec<usize> = (0..nodes.len())
+        .filter(|&k| !require_local_mem || nodes[k].mem_allowed)
+        .collect();
+    ensure!(
+        !eligible.is_empty(),
+        "no{} NUMA nodes with physical cores available",
+        if require_local_mem {
+            " memory-eligible"
+        } else {
+            ""
+        }
     );
     let lps = lanes / shards;
-    let ns = nodes.len();
-    let mut cur = vec![0usize; ns];
+    let ne = eligible.len();
+    let mut cur = vec![0usize; nodes.len()];
     let mut shard_cpus = Vec::with_capacity(shards);
     let mut lane_cpus = Vec::with_capacity(lanes);
     for s in 0..shards {
-        let node = (0..ns)
-            .map(|d| (s + d) % ns)
-            .find(|&k| nodes[k].len() - cur[k] >= lps)
+        let node_idx = (0..ne)
+            .map(|d| eligible[(s + d) % ne])
+            .find(|&k| nodes[k].cpus.len() - cur[k] >= lps)
             .ok_or_else(|| {
-                let caps: Vec<usize> = nodes.iter().map(Vec::len).collect();
+                let caps: Vec<(usize, usize)> = eligible
+                    .iter()
+                    .map(|&k| (nodes[k].id, nodes[k].cpus.len()))
+                    .collect();
                 anyhow!(
-                    "cannot place {shards} shard(s) x {lps} lane(s) on single NUMA nodes \
-                     (node physical-core capacities: {caps:?})"
+                    "cannot place {shards} shard(s) x {lps} lane(s) on single{} NUMA nodes \
+                     (eligible node (id, cores): {caps:?})",
+                    if require_local_mem {
+                        " memory-eligible"
+                    } else {
+                        ""
+                    }
                 )
             })?;
-        let slice = &nodes[node][cur[node]..cur[node] + lps];
-        cur[node] += lps;
+        let slice = &nodes[node_idx].cpus[cur[node_idx]..cur[node_idx] + lps];
+        cur[node_idx] += lps;
         shard_cpus.push(Some(slice[0]));
         lane_cpus.extend(slice.iter().copied().map(Some));
     }
+    let issuer_node = (0..nodes.len())
+        .filter(|&k| nodes[k].cpus.len() > cur[k])
+        .max_by_key(|&k| (nodes[k].cpus.len() - cur[k], k))
+        .ok_or_else(|| {
+            let total: usize = nodes.iter().map(|n| n.cpus.len()).sum();
+            anyhow!(
+                "cannot reserve a dedicated issuer physical core outside {lanes} lane(s) \
+                 (total physical cores: {total})"
+            )
+        })?;
+    let issuer_cpu = Some(nodes[issuer_node].cpus[cur[issuer_node]]);
     Ok(CpuPlan {
         shard_cpus,
         lane_cpus,
+        issuer_cpu,
     })
 }
 
@@ -261,56 +401,143 @@ pub(super) fn build_index(
 }
 
 pub(super) fn self_test_numa_plan() -> Result<()> {
-    let asym = vec![vec![0, 1, 2], vec![3]];
+    let mk = |id, cpus: Vec<usize>, mem_allowed| NumaNode {
+        id,
+        cpus,
+        mem_allowed,
+    };
+    let asym = vec![mk(0, vec![0, 1, 2], true), mk(1, vec![3], true)];
     ensure!(
-        plan_numa_cpus(&asym, 2, 4).is_err(),
+        plan_numa_cpus(&asym, 2, 4, false).is_err(),
         "asymmetric [3,1] must reject 2 shards x 2 lanes"
     );
-    let ok_asym = plan_numa_cpus(&asym, 2, 2)?;
+    let ok_asym = plan_numa_cpus(&asym, 2, 2, false)?;
     ensure!(
-        ok_asym.shard_cpus == vec![Some(0), Some(3)] && ok_asym.lane_cpus == vec![Some(0), Some(3)],
+        ok_asym.shard_cpus == vec![Some(0), Some(3)]
+            && ok_asym.lane_cpus == vec![Some(0), Some(3)]
+            && ok_asym.issuer_cpu.is_some()
+            && !ok_asym.lane_cpus.contains(&ok_asym.issuer_cpu),
         "unexpected asymmetric 2x1 plan"
     );
 
-    let sym3 = vec![vec![0, 1, 2], vec![3, 4, 5]];
+    let sym3 = vec![mk(0, vec![0, 1, 2], true), mk(1, vec![3, 4, 5], true)];
     ensure!(
-        plan_numa_cpus(&sym3, 3, 6).is_err(),
+        plan_numa_cpus(&sym3, 3, 6, false).is_err(),
         "symmetric [3,3] must reject 3 shards x 2 lanes"
     );
-    let ok_sym3 = plan_numa_cpus(&sym3, 3, 3)?;
+    let ok_sym3 = plan_numa_cpus(&sym3, 3, 3, false)?;
     ensure!(
-        ok_sym3.shard_cpus == vec![Some(0), Some(3), Some(1)],
+        ok_sym3.shard_cpus == vec![Some(0), Some(3), Some(1)]
+            && ok_sym3.issuer_cpu.is_some()
+            && !ok_sym3.lane_cpus.contains(&ok_sym3.issuer_cpu),
         "unexpected symmetric 3x1 plan"
     );
 
-    let partial = vec![(0..32).collect::<Vec<_>>(), (32..48).collect::<Vec<_>>()];
+    let partial = vec![
+        mk(0, (0..32).collect(), true),
+        mk(1, (32..48).collect(), true),
+    ];
     ensure!(
-        plan_numa_cpus(&partial, 2, 48).is_err(),
+        plan_numa_cpus(&partial, 2, 48, false).is_err(),
         "[32,16] must reject 2 shards x 24 lanes"
     );
     ensure!(
-        max_local_lps(&partial, 2, 48) == 16,
+        max_local_lps(&partial, 2, 48, false) == 16,
         "expected max_local_lps=16 on [32,16] with 2 shards"
     );
-    let ok_part = plan_numa_cpus(&partial, 2, 32)?;
+    let ok_part = plan_numa_cpus(&partial, 2, 32, false)?;
     ensure!(
         ok_part.lane_cpus[..16]
             .iter()
             .all(|c| c.is_some_and(|x| x < 32))
             && ok_part.lane_cpus[16..]
                 .iter()
-                .all(|c| c.is_some_and(|x| x >= 32)),
-        "expected each shard pinned to one NUMA node"
+                .all(|c| c.is_some_and(|x| x >= 32))
+            && ok_part.issuer_cpu.is_some()
+            && !ok_part.lane_cpus.contains(&ok_part.issuer_cpu),
+        "expected each shard pinned to one NUMA node with distinct issuer"
     );
 
-    let two_sock = vec![(0..32).collect::<Vec<_>>(), (32..64).collect::<Vec<_>>()];
+    let two_sock = vec![
+        mk(0, (0..32).collect(), true),
+        mk(1, (32..64).collect(), true),
+    ];
     ensure!(
-        max_local_lps(&two_sock, 1, 64) == 32,
-        "1 shard fits 32 local lanes"
+        max_local_lps(&two_sock, 1, 64, false) == 32,
+        "1 shard fits 32 local lanes plus issuer on node 1"
     );
     ensure!(
-        plan_numa_cpus(&two_sock, 1, 64).is_err(),
+        max_local_lps(&two_sock, 2, 64, false) == 31,
+        "2 shards on 64 cores must leave a core for issuer"
+    );
+    ensure!(
+        plan_numa_cpus(&two_sock, 1, 64, false).is_err(),
         "1 shard x 64 lanes must not span 2 NUMA nodes"
+    );
+    ensure!(
+        plan_numa_cpus(&two_sock, 2, 64, false).is_err(),
+        "2 shards x 32 lanes on 64 cores leaves no issuer core"
+    );
+    let ok_2x31 = plan_numa_cpus(&two_sock, 2, 62, false)?;
+    ensure!(
+        ok_2x31.issuer_cpu.is_some() && !ok_2x31.lane_cpus.contains(&ok_2x31.issuer_cpu),
+        "2x31 plan must reserve distinct issuer core"
+    );
+
+    let two_cores = vec![mk(0, vec![0, 1], true)];
+    ensure!(
+        max_local_lps(&two_cores, 1, 2, false) == 1
+            && plan_numa_cpus(&two_cores, 1, 2, false).is_err(),
+        "2 cores with 1 shard x 2 lanes leaves no issuer core"
+    );
+    let ok_1x1 = plan_numa_cpus(&two_cores, 1, 1, false)?;
+    ensure!(
+        ok_1x1.lane_cpus == vec![Some(0)] && ok_1x1.issuer_cpu == Some(1),
+        "1 shard x 1 lane on 2 cores must pin issuer to core 1"
+    );
+    let four_cores = vec![mk(0, vec![0, 1, 2, 3], true)];
+    ensure!(
+        max_local_lps(&four_cores, 1, 4, false) == 3
+            && plan_numa_cpus(&four_cores, 1, 4, false).is_err(),
+        "4 single-node cores must reserve 1 core for issuer"
+    );
+
+    // CPUs restricted to node 1 while memory is restricted to node 0.
+    let remote_mem = vec![mk(1, vec![32, 33, 34, 35], false)];
+    ensure!(
+        max_local_lps(&remote_mem, 1, 4, true) == 0
+            && plan_numa_cpus(&remote_mem, 1, 3, true).is_err(),
+        "numa-local-alloc must reject nodes without local memory eligibility"
+    );
+    ensure!(
+        plan_numa_cpus(&remote_mem, 1, 3, false).is_ok(),
+        "numa-local should still place on CPU-only-eligible node"
+    );
+    let mixed_mem = vec![mk(0, vec![0, 1], true), mk(1, vec![2, 3], false)];
+    ensure!(
+        plan_numa_cpus(&mixed_mem, 2, 4, true).is_err(),
+        "numa-local-alloc must exclude memory-ineligible node 1"
+    );
+    let ok_mixed = plan_numa_cpus(&mixed_mem, 1, 2, true)?;
+    ensure!(
+        ok_mixed.lane_cpus == vec![Some(0), Some(1)] && ok_mixed.issuer_cpu == Some(2),
+        "numa-local-alloc must place shard on memory-eligible node 0"
+    );
+
+    let both = BTreeSet::from([0usize, 1]);
+    ensure!(
+        narrow_mems_by_policy("7fff0000 default stack anon=1", &both) == both
+            && narrow_mems_by_policy("7fff0000 local stack anon=1", &both) == both
+            && narrow_mems_by_policy("7fff0000 bind:0 stack anon=1", &both) == BTreeSet::from([0])
+            && narrow_mems_by_policy("7fff0000 prefer:1 stack anon=1", &both)
+                == BTreeSet::from([1])
+            && narrow_mems_by_policy("7fff0000 prefer (many):0-1 stack anon=1", &both) == both
+            && narrow_mems_by_policy("7fff0000 interleave:0-1 stack anon=1", &both).is_empty()
+            && narrow_mems_by_policy("7fff0000 interleave:0 stack anon=1", &both)
+                == BTreeSet::from([0])
+            && narrow_mems_by_policy("7fff0000 weighted interleave:0-1 stack anon=1", &both)
+                .is_empty(),
+        "unexpected mempolicy filtering result"
     );
     Ok(())
 }

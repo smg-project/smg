@@ -281,9 +281,10 @@ fn load_smgmck01_reader<R: Read>(
     let _block_size = read_u32(r)?;
     let ref_ns = read_u64(r)?;
     ensure!(ref_ns > 0, "zero reference window in {source}");
-    for _ in 0..4 {
+    for _ in 0..3 {
         let _header_meta = read_u64(r)?;
     }
+    let logical_workers = read_u64(r)?;
     let want = Totals {
         requests: read_u64(r)?,
         stored_events: read_u64(r)?,
@@ -305,8 +306,7 @@ fn load_smgmck01_reader<R: Read>(
     let nops = usize::try_from(read_u64(r)?).context("corpus operation count overflow")?;
     let mut ops = Vec::with_capacity(nops.min(1 << 20));
     let mut got = Totals::default();
-    let mut prev_dl = 0u64;
-    let mut prev_was_event = false;
+    let mut prev_key: Option<(u64, bool, u64)> = None;
     for exp in 0..nops {
         let id = read_u32(r)?;
         let dl = read_u64(r)?;
@@ -320,22 +320,27 @@ fn load_smgmck01_reader<R: Read>(
             dl <= ref_ns,
             "operation {exp} deadline {dl} exceeds reference window {ref_ns} in {source}"
         );
-        if exp > 0 {
+        ensure!(
+            wid < logical_workers,
+            "operation {exp} worker id {wid} out of bounds (logical_workers={logical_workers}) in {source}"
+        );
+        let is_event = k != 0;
+        let key = (dl, is_event, wid);
+        if let Some((prev_dl, prev_is_event, prev_wid)) = prev_key {
             ensure!(
                 dl >= prev_dl,
                 "operations not deadline-sorted at op {exp} ({dl} < {prev_dl}) in {source}"
             );
             ensure!(
-                !(dl == prev_dl && prev_was_event && k == 0),
+                !(dl == prev_dl && prev_is_event && !is_event),
                 "query follows event at equal deadline {dl} (op {exp}) in {source}"
             );
+            ensure!(
+                key >= (prev_dl, prev_is_event, prev_wid),
+                "operations not worker-sorted at equal deadline {dl} (op {exp}: worker {wid} < {prev_wid}) in {source}"
+            );
         }
-        prev_was_event = if exp > 0 && dl == prev_dl {
-            prev_was_event || k != 0
-        } else {
-            k != 0
-        };
-        prev_dl = dl;
+        prev_key = Some(key);
         let (dp_rank, kind) = match k {
             0 => {
                 let (s, l) =
@@ -767,6 +772,22 @@ pub(super) fn self_test_loader() -> Result<()> {
         "expected zero reference window error, got: {zw_err:#}"
     );
 
+    let mut oob_wid = raw.clone();
+    // Op 0 (Stored) is 21 + 38 = 59 bytes; op 1 (Cleared) worker_id sits at +12 (id + deadline).
+    let op1_wid_off = nops_off + 8 + 59 + 12;
+    ensure!(
+        oob_wid[op1_wid_off..op1_wid_off + 8] == 7u64.to_le_bytes(),
+        "unexpected op 1 worker_id offset in fixture"
+    );
+    oob_wid[op1_wid_off..op1_wid_off + 8].copy_from_slice(&8u64.to_le_bytes());
+    let wid_err = load_smgmck01_reader(&mut Cursor::new(&oob_wid), "wid".into(), "wid".into())
+        .err()
+        .context("loader accepted worker id >= logical_workers")?;
+    ensure!(
+        format!("{wid_err:#}").contains("logical_workers"),
+        "expected logical_workers error, got: {wid_err:#}"
+    );
+
     let mut oob_dl = raw;
     // First op deadline starts at nops_off + 8 (nops) + 4 (id).
     let op0_dl_off = nops_off + 12;
@@ -817,6 +838,97 @@ pub(super) fn self_test_loader() -> Result<()> {
         load_smgmck01_reader(&mut Cursor::new(&bad_order_raw), "ord".into(), "ord".into()).is_err(),
         "loader accepted query after event at equal deadline"
     );
+
+    let w0 = WorkerKey {
+        worker: 0,
+        dp_rank: 0,
+    };
+    let w1 = WorkerKey {
+        worker: 1,
+        dp_rank: 0,
+    };
+    let w2 = WorkerKey {
+        worker: 2,
+        dp_rank: 0,
+    };
+    let rev_ev = Corpus::from_parts(
+        "rev-ev",
+        100,
+        Vec::new(),
+        vec![blk(seqs[0].0, c0.0)],
+        Vec::new(),
+        vec![
+            op(
+                0,
+                0,
+                w1,
+                OpKind::Stored {
+                    parent: None,
+                    start: 0,
+                    len: 1,
+                },
+            ),
+            op(
+                1,
+                0,
+                w0,
+                OpKind::Stored {
+                    parent: None,
+                    start: 0,
+                    len: 1,
+                },
+            ),
+        ],
+    )?;
+    let mut rev_ev_raw = Vec::new();
+    encode_smgmck01(&rev_ev, &mut rev_ev_raw)?;
+    let rev_ev_err = load_smgmck01_reader(&mut Cursor::new(&rev_ev_raw), "re".into(), "re".into())
+        .err()
+        .context("loader accepted decreasing worker_id in equal-deadline events")?;
+    ensure!(
+        format!("{rev_ev_err:#}").contains("worker-sorted"),
+        "expected worker-sorted error for events, got: {rev_ev_err:#}"
+    );
+    let rev_q = Corpus::from_parts(
+        "rev-q",
+        100,
+        vec![c0],
+        Vec::new(),
+        Vec::new(),
+        vec![
+            op(0, 0, w1, OpKind::Query { start: 0, len: 1 }),
+            op(1, 0, w0, OpKind::Query { start: 0, len: 1 }),
+        ],
+    )?;
+    let mut rev_q_raw = Vec::new();
+    encode_smgmck01(&rev_q, &mut rev_q_raw)?;
+    ensure!(
+        load_smgmck01_reader(&mut Cursor::new(&rev_q_raw), "rq".into(), "rq".into()).is_err(),
+        "loader accepted decreasing worker_id in equal-deadline queries"
+    );
+    let q_then_ev = Corpus::from_parts(
+        "q-ev",
+        100,
+        vec![c0],
+        vec![blk(seqs[0].0, c0.0)],
+        Vec::new(),
+        vec![
+            op(0, 0, w2, OpKind::Query { start: 0, len: 1 }),
+            op(
+                1,
+                0,
+                w0,
+                OpKind::Stored {
+                    parent: None,
+                    start: 0,
+                    len: 1,
+                },
+            ),
+        ],
+    )?;
+    let mut q_then_ev_raw = Vec::new();
+    encode_smgmck01(&q_then_ev, &mut q_then_ev_raw)?;
+    load_smgmck01_reader(&mut Cursor::new(&q_then_ev_raw), "qe".into(), "qe".into())?;
 
     let missing = Path::new("/nonexistent-smg-mooncake-corpus.smgmck01");
     let open_err = load_smgmck01(missing)

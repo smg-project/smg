@@ -856,6 +856,41 @@ fn issue_schedule(
     Some(elapsed_ns(start))
 }
 
+fn run_issuer(
+    cpu: Option<usize>,
+    strict_pin: bool,
+    steps: &[PublishStep],
+    updates: &[(u32, u32)],
+    queues: &[LaneQueue],
+    aborted: &AtomicBool,
+    gate: &Gate,
+) -> Result<Option<(u64, bool)>> {
+    let mut guard = AbortGuard {
+        gate,
+        aborted,
+        queues,
+        armed: true,
+    };
+    let pinned = match cpu {
+        Some(c) => {
+            let ok = pin(c);
+            ensure!(ok || !strict_pin, "failed to pin issuer to cpu {c}");
+            ok
+        }
+        None => {
+            ensure!(!strict_pin, "missing CPU assignment for issuer");
+            false
+        }
+    };
+    let Some(start) = gate.wait() else {
+        guard.armed = false;
+        return Ok(None);
+    };
+    let out = issue_schedule(start, steps, updates, queues, aborted).map(|span| (span, pinned));
+    guard.armed = false;
+    Ok(out)
+}
+
 fn execute_replay(
     corpus: &Corpus,
     cfg: &ReplayConfig<'_>,
@@ -883,7 +918,7 @@ fn execute_replay(
     )?;
     let queues: Box<[LaneQueue]> = (0..cfg.lanes).map(|_| LaneQueue::new()).collect();
     let aborted = AtomicBool::new(false);
-    let gate = Gate::new(cfg.lanes);
+    let gate = Gate::new(cfg.lanes + 1);
     let env = LaneEnv {
         indexes: &idxs,
         shards: cfg.shards,
@@ -942,22 +977,50 @@ fn execute_replay(
                 }
             }
         }
+        let issuer_cpu = cfg.plan.issuer_cpu;
+        let strict_pin = cfg.strict_pin;
+        let steps_ref = &steps;
+        let updates_ref = &updates;
+        let queues_ref: &[LaneQueue] = &queues;
+        let aborted_ref = &aborted;
+        let gate_ref = &gate;
+        let issuer_h = match thread::Builder::new().spawn_scoped(scope, move || {
+            run_issuer(
+                issuer_cpu,
+                strict_pin,
+                steps_ref,
+                updates_ref,
+                queues_ref,
+                aborted_ref,
+                gate_ref,
+            )
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                aborted.store(true, Ordering::SeqCst);
+                gate.abort();
+                for q in &queues {
+                    q.wake();
+                }
+                for h in hs {
+                    let _ = h.join();
+                }
+                return Err(e.into());
+            }
+        };
         let rel = gate.release();
         let mut issued = false;
-        if let Some(start) = rel {
-            let mut issuer_guard = AbortGuard {
-                gate: &gate,
-                aborted: &aborted,
-                queues: &queues,
-                armed: true,
-            };
-            if let Some(span) = issue_schedule(start, &steps, &updates, &queues, &aborted) {
+        let mut err = None;
+        match issuer_h.join() {
+            Ok(Ok(Some((span, issuer_pinned)))) => {
                 stats.issue_span_ns = span;
-                issuer_guard.armed = false;
+                stats.all_pinned &= issuer_pinned;
                 issued = true;
             }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => _ = err.get_or_insert(e),
+            Err(_) => _ = err.get_or_insert_with(|| anyhow!("issuer thread panicked")),
         }
-        let mut err = None;
         for h in hs {
             match h.join() {
                 Ok(Ok(Some(out))) => {
@@ -1036,12 +1099,11 @@ fn compute_paced_metrics(
     max_fin_ns: u64,
 ) -> PacedMetrics {
     let offered = block_ops as f64 * 1e9 / win_ns as f64;
-    let achieved = block_ops as f64 / (max_fin_ns.max(1) as f64 / 1e9);
-    let drain_ms = max_fin_ns.saturating_sub(win_ns) as f64 / 1e6;
+    let drain_ms = max_fin_ns.saturating_sub(issue_span_ns) as f64 / 1e6;
     let win = u128::from(win_ns);
     let generator_valid = u128::from(issue_span_ns) <= (win * 101) / 100;
     let kept_up = generator_valid && u128::from(max_fin_ns) <= (win * 110) / 100;
-    let sustained = generator_valid && achieved >= offered * 0.99;
+    let sustained = generator_valid && u128::from(max_fin_ns.max(1)) * 99 <= win * 100;
     PacedMetrics {
         offered,
         issue_span_ms: issue_span_ns as f64 / 1e6,
@@ -1491,8 +1553,11 @@ fn self_test_replay_semantics() -> Result<()> {
     // Paced verdict separation: 1.01x issue (generator_valid), 1.10x fin (kept_up), 99% sustained.
     let pm_ok = compute_paced_metrics(1_000_000, 100_000_000, 100_000_000, 105_000_000);
     ensure!(
-        pm_ok.generator_valid && pm_ok.kept_up && !pm_ok.sustained,
-        "100ms issue / 105ms fin must be kept_up && !sustained"
+        pm_ok.generator_valid
+            && pm_ok.kept_up
+            && !pm_ok.sustained
+            && (pm_ok.drain_ms - 5.0).abs() < 1e-9,
+        "100ms issue / 105ms fin must be kept_up && !sustained with 5ms drain"
     );
     let pm_sus = compute_paced_metrics(1_000_000, 100_000_000, 100_000_000, 100_500_000);
     ensure!(
@@ -1501,13 +1566,32 @@ fn self_test_replay_semantics() -> Result<()> {
     );
     let pm_gen = compute_paced_metrics(1_000_000, 100_000_000, 102_000_000, 102_500_000);
     ensure!(
-        !pm_gen.generator_valid && !pm_gen.kept_up && !pm_gen.sustained,
-        "102ms issue must fail generator_valid, kept_up, and sustained"
+        !pm_gen.generator_valid
+            && !pm_gen.kept_up
+            && !pm_gen.sustained
+            && (pm_gen.drain_ms - 0.5).abs() < 1e-9,
+        "102ms issue / 102.5ms fin must fail generator_valid with 0.5ms drain"
     );
     let pm_slow = compute_paced_metrics(1_000_000, 100_000_000, 100_000_000, 111_000_000);
     ensure!(
         pm_slow.generator_valid && !pm_slow.kept_up && !pm_slow.sustained,
         "111ms fin must fail kept_up"
+    );
+    let pm_early = compute_paced_metrics(1_000_000, 100_000_000, 80_000_000, 95_000_000);
+    ensure!(
+        (pm_early.drain_ms - 15.0).abs() < 1e-9,
+        "80ms issue / 95ms fin in 100ms window must report 15ms drain (got {})",
+        pm_early.drain_ms
+    );
+    let pm_eq = compute_paced_metrics(409, 99_000_000, 99_000_000, 100_000_000);
+    ensure!(
+        pm_eq.generator_valid && pm_eq.kept_up && pm_eq.sustained,
+        "exact 99% sustained boundary must pass"
+    );
+    let pm_below = compute_paced_metrics(409, 99_000_000, 99_000_000, 100_000_001);
+    ensure!(
+        pm_below.generator_valid && pm_below.kept_up && !pm_below.sustained,
+        "just below 99% sustained boundary must fail"
     );
 
     // Zero-work rejection and omitted empty-sample metrics.
@@ -1652,6 +1736,18 @@ fn self_test_replay_semantics() -> Result<()> {
             && msg.contains("parent block hash not found"),
         "unexpected rejected-event diagnostic: {msg}"
     );
+
+    let gate_err = Gate::new(1);
+    let aborted_err = AtomicBool::new(false);
+    let issuer_err = run_issuer(None, true, &[], &[], &[], &aborted_err, &gate_err)
+        .err()
+        .context("strict_pin accepted missing issuer CPU")?;
+    ensure!(
+        format!("{issuer_err:#}").contains("issuer")
+            && aborted_err.load(Ordering::Acquire)
+            && gate_err.wait().is_none(),
+        "strict_pin issuer failure did not abort gate: {issuer_err:#}"
+    );
     Ok(())
 }
 
@@ -1684,30 +1780,43 @@ fn run_bench() -> Result<()> {
     validate_timed_corpus(&corpus)?;
 
     let topo = discover_numa_nodes();
-    let node_caps: Vec<usize> = topo.nodes.iter().map(Vec::len).collect();
-    let phys: usize = node_caps.iter().sum();
+    let node_caps: Vec<(usize, usize, bool)> = topo
+        .nodes
+        .iter()
+        .map(|n| (n.id, n.cpus.len(), n.mem_allowed))
+        .collect();
+    let phys: usize = topo.nodes.iter().map(|n| n.cpus.len()).sum();
     let usable = phys.min(topo.quota.unwrap_or(usize::MAX));
     let is_local = args.placement != Placement::Unpinned;
+    let require_local_mem = args.placement == Placement::NumaLocalAlloc;
     if args.bench && is_local {
         ensure!(
             topo.ok,
             "cannot satisfy --placement {} under --bench: Linux NUMA/CPU topology unavailable",
             args.placement.as_str()
         );
+        if require_local_mem {
+            ensure!(
+                topo.mems_ok,
+                "cannot satisfy --placement {} under --bench: /proc/self/status Mems_allowed_list unavailable",
+                args.placement.as_str()
+            );
+        }
     }
     let def_l = if args.bench {
         if is_local {
-            max_local_lps(&topo.nodes, shards, usable).saturating_mul(shards)
+            max_local_lps(&topo.nodes, shards, usable, require_local_mem).saturating_mul(shards)
         } else {
             let cap = if topo.ok {
                 usable
             } else {
-                topo.quota.unwrap_or(shards)
+                topo.quota.unwrap_or(shards + 1)
             };
-            (cap.max(shards) / shards) * shards
+            (cap.saturating_sub(1) / shards) * shards
         }
-    } else if is_local && topo.ok {
-        let lps = max_local_lps(&topo.nodes, shards, usable.min(4.max(shards)));
+    } else if is_local && topo.ok && (!require_local_mem || topo.mems_ok) {
+        let cap = usable.min(4.max(shards).saturating_add(1));
+        let lps = max_local_lps(&topo.nodes, shards, cap, require_local_mem);
         if lps > 0 {
             lps * shards
         } else {
@@ -1720,7 +1829,9 @@ fn run_bench() -> Result<()> {
     if args.bench && is_local && args.lanes.is_none() {
         ensure!(
             def_l >= shards,
-            "cannot place {shards} shard(s) NUMA-locally under --bench (nodes={node_caps:?}, quota={:?})",
+            "cannot place {shards} shard(s) + 1 issuer NUMA-locally under --bench \
+             (placement={}, nodes(id,cores,mem)={node_caps:?}, quota={:?})",
+            args.placement.as_str(),
             topo.quota
         );
     }
@@ -1728,17 +1839,23 @@ fn run_bench() -> Result<()> {
     if args.bench {
         if let Some(q) = topo.quota {
             ensure!(
-                lanes <= q,
-                "requested {lanes} lane(s) exceeds available CPU parallelism {q}"
+                lanes < q,
+                "requested {lanes} lane(s) + 1 issuer exceeds available CPU parallelism {q}"
             );
         }
     }
     let (plan, pin_req) = if !is_local {
         (CpuPlan::unpinned(shards, lanes), false)
     } else if args.bench {
-        (plan_numa_cpus(&topo.nodes, shards, lanes)?, true)
-    } else if topo.ok && topo.quota.is_none_or(|q| lanes <= q) {
-        match plan_numa_cpus(&topo.nodes, shards, lanes) {
+        (
+            plan_numa_cpus(&topo.nodes, shards, lanes, require_local_mem)?,
+            true,
+        )
+    } else if topo.ok
+        && (!require_local_mem || topo.mems_ok)
+        && topo.quota.is_none_or(|q| lanes < q)
+    {
+        match plan_numa_cpus(&topo.nodes, shards, lanes, require_local_mem) {
             Ok(p) => (p, true),
             Err(_) => (CpuPlan::unpinned(shards, lanes), false),
         }
