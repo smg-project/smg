@@ -70,6 +70,7 @@ pub async fn connect_mcp_servers(
             }
             if backslash_hides_userinfo(server_url) {
                 warn!(
+                    label = %redact_urls_in_text(&input.label),
                     "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>"
                 );
                 continue;

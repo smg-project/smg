@@ -1224,12 +1224,13 @@ async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_l
         }
         let skip_msg =
             "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>";
-        if !lines
-            .iter()
-            .any(|line| line.contains("WARN") && line.contains(skip_msg))
-        {
+        if !lines.iter().any(|line| {
+            line.contains("WARN")
+                && line.contains(skip_msg)
+                && line.contains("label=domain-creds-streamable")
+        }) {
             return Err(format!(
-                "missing backslash-authority skip warning '{skip_msg}' in {lines:?}"
+                "missing backslash-authority skip warning '{skip_msg}' with label=domain-creds-streamable in {lines:?}"
             ));
         }
         Ok(())
@@ -1428,7 +1429,7 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             allowed_tools: None,
         },
         McpServerInput {
-            label: "domain-creds-live".to_string(),
+            label: "https://skipuser:skips3cr3t@mcp.example.com/mcp?api_key=skiptok".to_string(),
             url: Some(live_backslash_url),
             authorization: None,
             headers: HashMap::new(),
@@ -1478,6 +1479,9 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
             "domaincredsecret",
             "bob",
             "livecredsecret",
+            "skipuser",
+            "skips3cr3t",
+            "skiptok",
         ] {
             if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
                 return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
@@ -1543,14 +1547,25 @@ async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error()
         }
         let skip_msg =
             "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>";
-        let skip_count = lines
+        let skip_lines: Vec<&&str> = lines
             .iter()
             .filter(|line| line.contains("WARN") && line.contains(skip_msg))
-            .count();
-        if skip_count != 2 {
+            .collect();
+        if skip_lines.len() != 2 {
             return Err(format!(
-                "expected 2 backslash-authority skip warnings '{skip_msg}', found {skip_count} in {lines:?}"
+                "expected 2 backslash-authority skip warnings '{skip_msg}', found {} in {lines:?}",
+                skip_lines.len()
             ));
+        }
+        for expected_label in [
+            "label=domain-creds-sse",
+            "label=https://***@mcp.example.com/mcp",
+        ] {
+            if !skip_lines.iter().any(|line| line.contains(expected_label)) {
+                return Err(format!(
+                    "missing redacted label '{expected_label}' in skip warnings {skip_lines:?}"
+                ));
+            }
         }
         Ok(())
     });
