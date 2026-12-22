@@ -55,6 +55,10 @@ impl FirstPass {
         let next = if taken { Self::USED } else { 0 };
         let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
     }
+
+    pub(super) fn reserved_by(&self, number: u64) -> bool {
+        self.0.load(SeqCst) == number
+    }
 }
 
 impl LoadLimits {

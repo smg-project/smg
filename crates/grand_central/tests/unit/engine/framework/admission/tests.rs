@@ -108,6 +108,36 @@ impl Admitted {
     pub(crate) fn kept_locked(&self) -> bool {
         self.kept.is_locked()
     }
+
+    pub(crate) fn retained_rooms(&self) -> (usize, usize, usize) {
+        let kept = self.kept.lock();
+        let published = self.admissions.iter().map(|of| of.rooms.load().len()).sum();
+        (kept.known.len(), kept.known_by_number.len(), published)
+    }
+
+    pub(crate) fn published_room(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
+        self.admissions
+            .get(admission)?
+            .rooms
+            .load()
+            .get(model)
+            .cloned()
+    }
+}
+
+impl super::KnownRooms {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(..) => 1,
+            Self::Small(entries) => entries.len(),
+            Self::Map(map) => {
+                let mut count = 0;
+                map.for_each(&mut |_, _| count += 1);
+                count
+            }
+        }
+    }
 }
 
 fn load_limit(
@@ -4744,4 +4774,275 @@ fn concurrent_first_creation_returns_same_room_across_lookup_tiers() {
         assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
         assert_eq!(&*kept.known[idx].model, name.as_str());
     }
+}
+
+#[test]
+fn retiring_quiescent_rooms_demotes_tiers_and_preserves_active_bookings_and_readers() {
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    admitted.admit("churn", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let mut active = Vec::new();
+    for i in 0..12_usize {
+        let model = format!("tier-model-{i}");
+        let worker = ready_worker(&format!("http://tier-w-{i}:8000"), &model);
+        let id = worker_id(&*worker);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+        let lim = admitted.load_limits(0, &model).expect("room created");
+        admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+        active.push((model, list, id));
+    }
+    assert_eq!(admitted.retained_rooms(), (12, 12, 12));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Map(_)
+    ));
+
+    // Record an active booking on model 0, then drop its worker list: booking must pin the room.
+    let booked_id = active[0].2;
+    let booked_lim = admitted.published_room(0, "tier-model-0").expect("room 0");
+    let booked_number = booked_lim.number();
+    assert!(admitted.record(
+        Key::Seed(77),
+        &booked_lim,
+        Part::default(),
+        FIRST,
+        &Target {
+            id: booked_id,
+            ..Target::default()
+        },
+    ));
+    drop(booked_lim);
+    active.remove(0);
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (12, 12, 12),
+        "active booking must keep room pinned even after worker list drops"
+    );
+    assert_eq!(
+        admitted
+            .published_room(0, "tier-model-0")
+            .map(|r| r.number()),
+        Some(booked_number)
+    );
+
+    admitted.unbook(Key::Seed(77), FIRST);
+    // Drop 7 more models alongside unbooked model 0 so 4 remain (demoting Map -> Small).
+    active.drain(..7);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(admitted.retained_rooms(), (4, 4, 4));
+    assert!(
+        admitted.published_room(0, "tier-model-0").is_none(),
+        "unbooked room with no lists must retire"
+    );
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Small(_)
+    ));
+    {
+        let kept = admitted.kept.lock();
+        for (model, _, _) in &active {
+            let published = admitted.admissions[0].rooms.load();
+            let lim = published.get(model).expect("surviving room published");
+            let idx = kept.known_by_number[&lim.number()];
+            assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
+            assert_eq!(&*kept.known[idx].model, model.as_str());
+        }
+    }
+
+    // Hold a lock-free snapshot guard across sweep to simulate a racing reader before Arc::clone.
+    let guard = admitted.admissions[0].rooms.load();
+    let raced_name = active[0].0.clone();
+    let raced_worker = ready_worker("http://raced-rejoin:8000", &raced_name);
+    let raced_id = worker_id(&*raced_worker);
+    active.drain(..3);
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (4, 4, 4),
+        "concurrent KnownRooms guard must prevent retiring candidate rooms"
+    );
+    let raced = Arc::clone(guard.get(&raced_name).expect("room stays in old snapshot"));
+    drop(guard);
+    assert!(Arc::ptr_eq(
+        &raced,
+        &admitted.load_limits(0, &raced_name).expect("re-published")
+    ));
+    let rejoin_list: Arc<[Arc<dyn Worker>]> = Arc::from([raced_worker]);
+    admitted.staffed(
+        &raced,
+        0,
+        (&rejoin_list, &[raced_id], None),
+        None,
+        &clock,
+        now + Duration::from_secs(3),
+    );
+    assert!(
+        admitted.member_of(&raced, 0, (raced_id, 0)).is_some(),
+        "raced room must remain registered in kept.known_by_number"
+    );
+    drop((rejoin_list, raced));
+
+    // Once the guard and raced handle drop, all 3 drained rooms retire, demoting Small -> Single.
+    admitted.swept(&clock, now + Duration::from_secs(4));
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Single(..)
+    ));
+
+    // Dropping the last active list retires the final room, demoting Single -> Empty.
+    active.clear();
+    admitted.swept(&clock, now + Duration::from_secs(5));
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(matches!(
+        &**admitted.admissions[0].rooms.load(),
+        super::KnownRooms::Empty
+    ));
+}
+
+#[test]
+fn first_pass_reservation_prevents_room_retirement_until_finished() {
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let decode_rule = LoadLimitRule {
+        role: "decode",
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally))
+    };
+    let hold = Hold {
+        enforce: true,
+        share: Hold::FOLLOWS,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::NONE,
+    };
+    let first = super::FirstPass::default();
+    admitted.admit("auto", (i32::MIN, -1), vec![decode_rule], hold, [0]);
+    admitted.share_first(&first);
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = ready_worker("http://firstpass-w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let lim = admitted.load_limits(0, MODEL).expect("room created");
+    let number = lim.number();
+    admitted.staffed(&lim, 1, (&list, &[id], None), None, &clock, now);
+    // Booking pool FIRST against a DECODES-only limit reserves FirstPass without incrementing turns_out.
+    assert!(lim.book(Part::default(), FIRST));
+    drop((list, lim));
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "FirstPass reservation must prevent retirement"
+    );
+    assert_eq!(
+        admitted.published_room(0, MODEL).map(|r| r.number()),
+        Some(number)
+    );
+
+    first.finish(number, false);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (0, 0, 0),
+        "room must retire once FirstPass reservation finishes"
+    );
+}
+
+#[test]
+fn put_out_live_and_owed_entries_prevent_retirement_until_swept() {
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::framework::admission::{put_out::Carried, BandTerms},
+    };
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (100, i32::MAX),
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -1),
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = ready_worker("http://putout-w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let lim = admitted.load_limits(0, MODEL).expect("room created");
+    let number = lim.number();
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("preemptible entry listed");
+    drop((list, lim));
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "live put_out listing must prevent retirement"
+    );
+
+    let lim = admitted.published_room(0, MODEL).expect("room kept");
+    assert_eq!(lim.number(), number);
+    let put_out = lim.put_out_list().expect("put_out list");
+    assert!(!put_out.ended(&listed));
+    put_out.owe();
+    lim.waits(true);
+    drop(lim);
+
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "waiting ticket with owed put_out room must prevent retirement"
+    );
+
+    let lim = admitted.published_room(0, MODEL).expect("room kept");
+    lim.waits(false);
+    drop(lim);
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (0, 0, 0),
+        "sweep forgiving dead owed entry with no waiters must retire room"
+    );
 }

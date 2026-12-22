@@ -7,7 +7,10 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    engine::{framework::admission::BandTerms, FixedFacts, PublishedList, Unplaced},
+    engine::{
+        decision_engine::DecisionEngine, framework::admission::BandTerms, FixedFacts,
+        PublishedList, Unplaced,
+    },
     stages::StageRegistry,
     tracking::{Outcome, Side, TransportClass},
 };
@@ -119,10 +122,33 @@ fn admission_reloads_and_model_churn_prune_held_and_orders() {
         "draining ephemeral models without reload must prune held and orders"
     );
     assert!(engine.tickets.waiting().is_empty());
+    let admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert!(
+        admitted.retained_rooms().0 <= 1,
+        "ephemeral model churn must bound retained LoadLimits rooms: {:?}",
+        admitted.retained_rooms()
+    );
+    engine.sweep(Instant::now());
+    assert_eq!(
+        admitted.retained_rooms(),
+        (0, 0, 0),
+        "sweep after drain must retire every quiescent LoadLimits room"
+    );
     let rendered = render_admissions(engine);
     assert!(
         rendered.contains(r#"smg_policy_admission_held{admission="adm_50"} 0"#),
         "active admission metric must still render 0 when pruned:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("ephemeral_model_"),
+        "retired ephemeral rooms must not linger in scraped metrics:\n{rendered}"
     );
 
     engine.apply(plain_spec(100)).expect("plain reload applies");
@@ -730,4 +756,184 @@ async fn close_between_waited_attempts_returns_closed_and_removes_ticket() {
     );
     engine.give_up(probe, ReleaseReason::Abandoned);
     active.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+}
+
+#[test]
+fn active_list_booking_waiting_or_turned_ticket_pins_room_until_drained() {
+    let engine = leaked_engine(adm_spec(1, "active"));
+    let worker = ready_worker("http://w-pin:8000");
+    let admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+
+    // 1. Live worker list pins the room across sweep; dropping it lets sweep retire the room.
+    let list_a =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let req_a = PlaceRequest::of("m-list", WorkerLists::Single(list_a.lent()));
+    let mut p_a = engine.place(&req_a).expect("placed on m-list");
+    p_a.sent(Side::Single);
+    p_a.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p_a);
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    assert!(admitted.published_room(0, "m-list").is_some());
+    drop(list_a);
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(admitted.published_room(0, "m-list").is_none());
+
+    // 2. Active unsent booking pins the room; ending and dropping list lets sweep retire it.
+    let list_b =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let req_b = PlaceRequest::of("m-booked", WorkerLists::Single(list_b.lent()));
+    let p_b = engine.place(&req_b).expect("placed unsent on m-booked");
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    drop(p_b);
+    drop(list_b);
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+
+    // 3. Turned ticket (turns_out > 0) and waiting ticket (WAITS) pin the room even with no list.
+    let list_c =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let req_c = PlaceRequest::of("m-tickets", WorkerLists::Single(list_c.lent()));
+    let mut p_c = engine.place(&req_c).expect("fills limit on m-tickets");
+    p_c.sent(Side::Single);
+    let held = || match engine.place(&req_c) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on m-tickets, got {other:?}"),
+    };
+    let (t1, t2, t3) = (held(), held(), held());
+    let room_num = admitted
+        .published_room(0, "m-tickets")
+        .expect("m-tickets room")
+        .number();
+    // Ending p_c grants t1 a booked turn while t2 and t3 stay waiting.
+    p_c.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p_c);
+    drop(list_c);
+
+    // First sweep clears worker membership, wakes t2 via UNLISTED, leaving t1 turned and t3 waiting.
+    engine.sweep(Instant::now());
+    assert_eq!(
+        admitted.published_room(0, "m-tickets").map(|r| r.number()),
+        Some(room_num),
+        "room with turned and waiting tickets must survive list drop and sweep"
+    );
+
+    // Giving up t1 and t2 leaves only waiting ticket t3 (WAITS set, turns_out == 0, no list).
+    engine.give_up(t1, ReleaseReason::Abandoned);
+    engine.give_up(t2, ReleaseReason::Abandoned);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(
+        admitted.published_room(0, "m-tickets").map(|r| r.number()),
+        Some(room_num),
+        "waiting ticket alone must pin room across admitted_swept"
+    );
+
+    // Giving up t3 drains the room; the next sweep retires it completely.
+    engine.give_up(t3, ReleaseReason::Abandoned);
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(admitted.published_room(0, "m-tickets").is_none());
+}
+
+#[tokio::test]
+async fn retired_model_rearrival_creates_fresh_room_and_enforces_limits_without_aliasing() {
+    let engine = leaked_engine(adm_spec(1, "rearrive"));
+    let worker = ready_worker("http://w-rearrive:8000");
+    let admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+
+    // First lifecycle: fill limit, hold and abandon a ticket, drain, and retire the room.
+    let list1 =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let req1 = PlaceRequest::of("reborn", WorkerLists::Single(list1.lent()));
+    let mut p1 = engine.place(&req1).expect("first placement");
+    p1.sent(Side::Single);
+    let old_number = admitted
+        .published_room(0, "reborn")
+        .expect("initial room")
+        .number();
+    match engine.place(&req1) {
+        Err(Unplaced::Held(t1)) => engine.give_up(t1, ReleaseReason::Abandoned),
+        other => panic!("expected Held, got {other:?}"),
+    }
+    p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p1);
+    drop(list1);
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    assert!(admitted.published_room(0, "reborn").is_none());
+
+    // Re-arrival: must create a fresh room with a strictly newer number and enforce limits/tickets.
+    let list2 =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let req2 = PlaceRequest::of("reborn", WorkerLists::Single(list2.lent()));
+    let mut p2 = engine.place(&req2).expect("re-arrival placement");
+    p2.sent(Side::Single);
+    let new_number = admitted
+        .published_room(0, "reborn")
+        .expect("recreated room")
+        .number();
+    assert!(
+        new_number > old_number,
+        "recreated room number ({new_number}) must exceed retired room number ({old_number})"
+    );
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+
+    let t2 = match engine.place(&req2) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("recreated room must enforce limit and hold second arrival: {other:?}"),
+    };
+    p2.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p2);
+    assert_eq!(engine.turn(t2).await, Turn::Now);
+
+    // Drop list2 before t2 takes up its turn: booked turn must pin the new room until taken up.
+    drop(list2);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        admitted.published_room(0, "reborn").map(|r| r.number()),
+        Some(new_number),
+        "booked turn on recreated room must pin it across list replacement"
+    );
+
+    let list3 =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let mut req3 = PlaceRequest::of("reborn", WorkerLists::Single(list3.lent()));
+    req3.ticket = Some(t2);
+    let mut p3 = engine.place(&req3).expect("t2 takes up its turn");
+    p3.sent(Side::Single);
+    p3.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p3);
+    drop(list3);
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+
+    let rendered = render_admissions(engine);
+    assert!(
+        rendered.contains(
+            r#"smg_policy_admission_tickets_total{admission="rearrive",band="0",end="client"} 1"#
+        ),
+        "admission ticket counts must survive room retirement:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"smg_policy_admission_tickets_total{admission="rearrive",band="0",end="turn"} 1"#
+        ),
+        "recreated room ticket end must accumulate on shared admission counts:\n{rendered}"
+    );
 }

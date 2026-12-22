@@ -1036,6 +1036,18 @@ impl LoadLimits {
         counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
     }
 
+    fn is_quiescent(&self) -> bool {
+        self.latch.load(SeqCst) & WAITS == 0
+            && self
+                .pools
+                .iter()
+                .all(|room| room.turns_out.load(SeqCst) == 0)
+            && !self.unbooking_closed()
+            && !self.needs_unobservable_recheck()
+            && !self.first.reserved_by(self.number)
+            && self.outs.as_deref().is_none_or(put_out::List::is_quiescent)
+    }
+
     /// Preserve [`Self::members`] between lists. Set [`UNLISTED`] even on zero if no pool
     /// was asked, so a ticket requests a list. A never-asked pool beside one that was
     /// asked needs no list for this model.
@@ -2595,6 +2607,8 @@ type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
 type ListedSet = table::PersistentMap<WorkerId, ()>;
 
 const SMALL_ROOMS: usize = 8;
+const DEMOTE_ROOMS: usize = SMALL_ROOMS / 2;
+const KNOWN_SHRINK_CAP: usize = 64;
 
 #[derive(Debug, Default)]
 enum KnownRooms {
@@ -2647,6 +2661,55 @@ impl KnownRooms {
                 next.insert(model, load_limits);
                 Self::Map(next)
             }
+        }
+    }
+
+    fn without(&self, adm: usize, known: &[Known], batch: &[usize], remaining: usize) -> Self {
+        if remaining == 0 {
+            return Self::Empty;
+        }
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Single(name, lim) => {
+                debug_assert!(batch.is_empty());
+                Self::Single(Arc::clone(name), Arc::clone(lim))
+            }
+            Self::Small(entries) => {
+                let mut kept = Vec::with_capacity(remaining);
+                for (name, lim) in entries {
+                    if !batch.iter().any(|&idx| *known[idx].model == **name) {
+                        kept.push((Arc::clone(name), Arc::clone(lim)));
+                    }
+                }
+                Self::from_small(kept)
+            }
+            Self::Map(_) if remaining <= DEMOTE_ROOMS => {
+                let mut kept = Vec::with_capacity(remaining);
+                for (idx, entry) in known.iter().enumerate() {
+                    if entry.admission == adm && batch.binary_search(&idx).is_err() {
+                        kept.push((Arc::clone(&entry.model), Arc::clone(&entry.load_limits)));
+                    }
+                }
+                Self::from_small(kept)
+            }
+            Self::Map(map) => {
+                let mut next = map.clone();
+                for &idx in batch {
+                    next.remove(&known[idx].model);
+                }
+                Self::Map(next)
+            }
+        }
+    }
+
+    fn from_small(mut entries: Vec<(Arc<str>, Arc<LoadLimits>)>) -> Self {
+        match entries.len() {
+            0 => Self::Empty,
+            1 => match entries.pop() {
+                Some((name, lim)) => Self::Single(name, lim),
+                None => Self::Empty,
+            },
+            _ => Self::Small(entries.into_boxed_slice()),
         }
     }
 }
@@ -3293,9 +3356,6 @@ impl Admitted {
             let mut defer = LoadDefer::enter(p);
             let mut kept = self.kept.lock();
             let _ = self.restated(&mut kept, Update::Sweep, Some(w), defer.sink(), clock, now);
-            for known in &kept.known {
-                known.load_limits.sweep_put_out();
-            }
         }
         let faults = deferred.1.faults;
         let now_micros = clock.micros(now);
@@ -3624,12 +3684,107 @@ impl Admitted {
                 reopened = true;
             }
         }
+        if is_sweep {
+            for entry in &*known {
+                entry.load_limits.sweep_put_out();
+            }
+        }
+        if whole {
+            self.retire_quiescent(known, known_by_number);
+        }
         self.latched(known);
         self.valid_through.store(through, Release);
         for key in cleared {
             retry.remove(&key);
         }
         reopened | self.takes_owed()
+    }
+
+    /// Unpublish candidates from `Admission::rooms` before re-checking `Arc::strong_count == 1`
+    /// and quiescence so a racing lock-free reader cannot obtain a retired room; restore any
+    /// room whose refcount or state moved before releasing `Admitted::kept`.
+    fn retire_quiescent(
+        &self,
+        known: &mut Vec<Known>,
+        known_by_number: &mut FxHashMap<u64, usize>,
+    ) {
+        let mut candidates = Vec::new();
+        for (idx, entry) in known.iter().enumerate() {
+            if entry.lists.iter().all(Vec::is_empty)
+                && Arc::strong_count(&entry.load_limits) == 2
+                && entry.load_limits.is_quiescent()
+            {
+                candidates.push(idx);
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_unstable_by_key(|&idx| (known[idx].admission, idx));
+        let mut retired = Vec::new();
+        let mut start = 0;
+        while start < candidates.len() {
+            let adm = known[candidates[start]].admission;
+            let mut end = start + 1;
+            while end < candidates.len() && known[candidates[end]].admission == adm {
+                end += 1;
+            }
+            let batch = &candidates[start..end];
+            start = end;
+            let Some(of) = self.admissions.get(adm) else {
+                continue;
+            };
+            let total = if self.admissions.len() == 1 {
+                known.len()
+            } else {
+                known.iter().filter(|entry| entry.admission == adm).count()
+            };
+            let next = {
+                let current = of.rooms.load();
+                current.without(adm, known, batch, total.saturating_sub(batch.len()))
+            };
+            of.rooms.store(Arc::new(next));
+            let mut failed = Vec::new();
+            for &idx in batch {
+                let limits = &known[idx].load_limits;
+                if Arc::strong_count(limits) == 1 && limits.is_quiescent() {
+                    retired.push(idx);
+                } else {
+                    failed.push(idx);
+                }
+            }
+            if let Some((&first, rest)) = failed.split_first() {
+                let k = &known[first];
+                let mut restored = of
+                    .rooms
+                    .load()
+                    .with(Arc::clone(&k.model), Arc::clone(&k.load_limits));
+                for &idx in rest {
+                    let k = &known[idx];
+                    restored = restored.with(Arc::clone(&k.model), Arc::clone(&k.load_limits));
+                }
+                of.rooms.store(Arc::new(restored));
+            }
+        }
+        if retired.is_empty() {
+            return;
+        }
+        retired.sort_unstable();
+        for idx in retired.into_iter().rev() {
+            let removed = known.swap_remove(idx);
+            known_by_number.remove(&removed.load_limits.number());
+            if let Some(moved) = known.get(idx) {
+                known_by_number.insert(moved.load_limits.number(), idx);
+            }
+        }
+        if known.capacity() > KNOWN_SHRINK_CAP && known.len() * 4 < known.capacity() {
+            known.shrink_to_fit();
+        }
+        if known_by_number.capacity() > KNOWN_SHRINK_CAP
+            && known_by_number.len() * 4 < known_by_number.capacity()
+        {
+            known_by_number.shrink_to_fit();
+        }
     }
 
     fn restate_expired(
