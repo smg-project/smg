@@ -6280,6 +6280,116 @@ fn release_reservation_if_id_drops_only_matching_unused_id() {
     assert!(registry.is_current_handle(&live));
 }
 
+#[test]
+fn release_reservation_removes_idle_mutation_lock_and_preserves_held_or_live_locks() {
+    let registry = WorkerRegistry::new();
+
+    let url_a = "http://seeded-release:8080";
+    let id_a = registry.reserve_id_for_url(url_a);
+    registry
+        .worker_mutation_locks
+        .insert(id_a.clone(), Arc::new(parking_lot::Mutex::new(())));
+    registry.release_reservation(url_a);
+    assert!(
+        registry.get_id_by_url_or_reservation(url_a).is_none(),
+        "release_reservation drops the unused reservation"
+    );
+    assert!(
+        registry.worker_mutation_locks.get(&id_a).is_none(),
+        "release_reservation removes the idle mutation lock entry"
+    );
+
+    let url_b = "http://seeded-release-if-id:8080";
+    let id_b = registry.reserve_id_for_url(url_b);
+    registry
+        .worker_mutation_locks
+        .insert(id_b.clone(), Arc::new(parking_lot::Mutex::new(())));
+    let other_id = WorkerId::new();
+    registry.release_reservation_if_id(url_b, &other_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url_b),
+        Some(id_b.clone()),
+        "a mismatched id leaves the reservation untouched"
+    );
+    assert!(
+        registry.worker_mutation_locks.get(&id_b).is_some(),
+        "a mismatched id leaves the mutation lock untouched"
+    );
+    registry.release_reservation_if_id(url_b, &id_b);
+    assert!(
+        registry.get_id_by_url_or_reservation(url_b).is_none(),
+        "a matching id drops the unused reservation"
+    );
+    assert!(
+        registry.worker_mutation_locks.get(&id_b).is_none(),
+        "a matching id removes the idle mutation lock entry"
+    );
+
+    let url_c = "http://held-lock-release:8080";
+    let id_c = registry.reserve_id_for_url(url_c);
+    let held_ptr = {
+        let lock = Arc::new(parking_lot::Mutex::new(()));
+        let ptr = Arc::as_ptr(&lock);
+        registry.worker_mutation_locks.insert(id_c.clone(), lock);
+        ptr
+    };
+    let transition = registry.with_another_write_before_the_lock(
+        |reg| reg.transition_status_if_revision(&id_c, 0, WorkerStatus::NotReady),
+        |reg| {
+            assert_eq!(
+                reg.mutation_lock_strong_count(&id_c),
+                2,
+                "the paused transition holds a second Arc reference to the lock"
+            );
+            reg.release_reservation(url_c);
+            assert!(
+                reg.get_id_by_url_or_reservation(url_c).is_none(),
+                "release_reservation still drops the unused URL reservation"
+            );
+            let current = reg
+                .worker_mutation_locks
+                .get(&id_c)
+                .expect("release_reservation keeps a mutation lock while another caller holds it");
+            assert_eq!(
+                Arc::as_ptr(current.value()),
+                held_ptr,
+                "the concurrent caller's lock instance stays in the map"
+            );
+        },
+    );
+    assert_eq!(transition, None);
+    assert!(
+        registry.worker_mutation_locks.get(&id_c).is_none(),
+        "the departing caller reaps the mutation lock once it finishes"
+    );
+
+    let url_d = "http://live-worker-release:8080";
+    let live: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url_d)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let live_id = registry
+        .register(Arc::clone(&live))
+        .expect("live worker registers");
+    let live_ptr = Arc::as_ptr(
+        registry
+            .worker_mutation_locks
+            .get(&live_id)
+            .expect("live worker holds a mutation lock")
+            .value(),
+    );
+    registry.release_reservation(url_d);
+    registry.release_reservation_if_id(url_d, &live_id);
+    assert_eq!(registry.get_id_by_url(url_d), Some(live_id.clone()));
+    let standing = registry
+        .worker_mutation_locks
+        .get(&live_id)
+        .expect("live worker keeps its mutation lock across release_reservation");
+    assert_eq!(Arc::as_ptr(standing.value()), live_ptr);
+}
+
 impl<G: Generation> super::WorkerRegistry<G> {
     pub(crate) fn arm_after_model_index_write_pause(
         &self,
@@ -6323,6 +6433,16 @@ impl<G: Generation> super::WorkerRegistry<G> {
         let (reached_tx, reached_rx) = test_mpsc::channel();
         let (resume_tx, resume_rx) = test_mpsc::channel();
         self.transition_test_hooks.lock().after_worker_insert = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    #[cfg(feature = "workflow")]
+    pub(crate) fn arm_after_removal_publish_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_removal_publish = Some((reached_tx, resume_rx));
         (reached_rx, resume_tx)
     }
 

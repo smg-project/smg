@@ -4365,7 +4365,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         shed.clone(),
         saturated.clone(),
     ] {
-        let verdict = miss_failure(miss.clone(), &[], MODEL, true);
+        let verdict = miss_failure(miss.clone(), &[], None, MODEL, true);
         assert!(matches!(verdict, NoCandidates), "{miss:?}: {verdict:?}");
     }
     for (status, flagged, shedding, classic_sheds, policy_sheds) in [
@@ -4379,7 +4379,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         let worker = &pool[0];
         worker.set_status(status);
         registry.set_worker_overloaded(worker, flagged);
-        let judge = |miss| miss_failure(miss, pool, MODEL, shedding);
+        let judge = |miss| miss_failure(miss, pool, None, MODEL, shedding);
         let refusal = match judge(unbound()) {
             NoPlanBound(refusal) => refusal,
             other => panic!("{other:?}"),
@@ -6814,7 +6814,7 @@ fn a_request_names_its_profile_by_its_header() {
     for name in ["nobody", "Turns", "turns .", long.as_str()] {
         let miss = placed(&allowed, &naming(name)).expect_err(name);
         assert_eq!(miss, SingleMiss::unnamed(Unnamed::Profile), "{name}");
-        let answer = match miss_failure(miss, pool.as_slice(), MODEL, false) {
+        let answer = match miss_failure(miss, pool.as_slice(), pool.summary(), MODEL, false) {
             PlacementFailure::Refused(answer) => answer,
             other => panic!("{name}: {other:?}"),
         };
