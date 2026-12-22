@@ -145,11 +145,9 @@ use std::{
 use tracing::{info, warn};
 
 use crate::{
-    identity::basic::{
-        BasicWorker, LivenessAccess, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC,
-    },
+    identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
-    runtime::WorkerRuntime,
+    runtime::{EngineActivity, WorkerRuntime},
     worker::WorkerStatus,
 };
 
@@ -571,8 +569,22 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
 /// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
+    match worker.runtime_state() {
+        Some(rt) => {
+            with_live_worker(&rt, worker, true, |target| {
+                on_contact_on(target, Some(&rt));
+            });
+        }
+        None => on_contact_on(worker, None),
+    }
+}
+
+pub(crate) fn on_primary_transport_connected(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
+    on_contact_on(worker, state.as_deref());
+}
+
+fn on_contact_on(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
     if let Some(state) = state {
         state.note_contact();
     }
@@ -615,24 +627,19 @@ fn with_live_worker(
     worker: &Arc<dyn Worker>,
     need_target: bool,
     f: impl FnOnce(&Arc<dyn Worker>),
-) -> LivenessAccess {
+) -> bool {
     match worker.as_any().downcast_ref::<BasicWorker>() {
         Some(basic) => basic.with_liveness_target(runtime, worker, need_target, f),
         None => {
             f(worker);
-            LivenessAccess::Live
+            true
         }
     }
 }
 
 /// Confirm primary-transport contact for a decoded reply, honoring any active liveness guard.
 pub fn on_decoded_contact(worker: &Arc<dyn Worker>) {
-    match worker.runtime_state() {
-        Some(rt) => {
-            with_live_worker(&rt, worker, true, on_contact);
-        }
-        None => on_contact(worker),
-    }
+    on_contact(worker);
 }
 
 pub(crate) fn contact_failure_seq(worker: &Arc<dyn Worker>) -> Option<u64> {
@@ -652,12 +659,12 @@ pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
     on_probe_passed_if_seq(worker, None);
 }
 
-pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected_failure_seq: Option<u64>) {
+pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<(u64, u64)>) {
     let state = worker.runtime_state();
     let state = state.as_deref();
     if let Some(state) = state {
-        let recorded = match expected_failure_seq {
-            Some(seq) => state.note_contact_if_failure_seq(seq),
+        let recorded = match expected {
+            Some((seq, contact_ms)) => state.note_contact_if_failure_seq(seq, contact_ms),
             None => {
                 state.note_contact();
                 true
@@ -684,9 +691,28 @@ pub fn on_contact_failed(worker: &Arc<dyn Worker>, what: &'static str) {
     on_contact_failed_with(worker, what, thresholds().0);
 }
 
-fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: Duration) {
+pub(crate) fn on_primary_transport_failed(worker: &Arc<dyn Worker>, what: &'static str) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
+    on_contact_failed_on(worker, state.as_deref(), what, thresholds().0);
+}
+
+fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: Duration) {
+    match worker.runtime_state() {
+        Some(rt) => {
+            with_live_worker(&rt, worker, true, |target| {
+                on_contact_failed_on(target, Some(&rt), what, stall);
+            });
+        }
+        None => on_contact_failed_on(worker, None, what, stall),
+    }
+}
+
+fn on_contact_failed_on(
+    worker: &Arc<dyn Worker>,
+    state: Option<&WorkerRuntime>,
+    what: &'static str,
+    stall: Duration,
+) {
     if let Some(state) = state {
         let observed = state.queue_contact_failure();
         let _liveness = state.liveness_lock();
@@ -746,6 +772,8 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
         }
         Some(StallReason::Wedged) => {
             if silent_after_failure {
+                #[cfg(test)]
+                tests::fire_liveness_hook(tests::LivenessHook::SweepSelectedUnreachable);
                 set(
                     worker,
                     state,
@@ -806,8 +834,11 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
 pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
     let state = worker.runtime_state();
     let state = state.as_deref();
+    if let Some(activity) = worker.engine_activity() {
+        activity.note_engine_progress_at(now_ms);
+    }
     if let Some(state) = state {
-        state.note_token_progress_at(now_ms);
+        state.note_token_contact_at(now_ms);
     }
     if worker.stall_reason().is_some() {
         let _liveness = state.map(WorkerRuntime::liveness_lock);
@@ -818,29 +849,26 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
 /// Note token progress on the `runtime` a stream captured from `worker` at its start, and clear a
 /// stall veto through `worker` when one stands.
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
-    match with_live_worker(runtime, worker, false, |_| {
-        runtime.note_token_progress_at(now_ms);
+    if let Some(activity) = worker.engine_activity() {
+        activity.note_engine_progress_at(now_ms);
+    }
+    on_token_contact_on(runtime, worker, now_ms);
+}
+
+/// Record primary-transport contact and stall recovery for a stream whose own [`EngineActivity`]
+/// was already stamped at `now_ms`.
+pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
+    if !with_live_worker(runtime, worker, false, |_| {
+        runtime.note_token_contact_at(now_ms);
     }) {
-        LivenessAccess::Live => {}
-        LivenessAccess::SameEngineUnadopted => {
-            if let Some(activity) = worker.engine_activity() {
-                activity.note_engine_progress_at(now_ms);
-            }
-            return;
-        }
-        LivenessAccess::Rejected => {
-            if let Some(activity) = worker.engine_activity() {
-                if !Arc::ptr_eq(&activity, &runtime.engine_activity()) {
-                    activity.note_engine_progress_at(now_ms);
-                }
-            }
-            return;
-        }
+        return;
     }
     if runtime.stall_reason().is_none() {
         return;
     }
     with_live_worker(runtime, worker, true, |target| {
+        #[cfg(test)]
+        tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
         let liveness = runtime.liveness_lock();
         match runtime.stall_reason() {
             Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
@@ -941,6 +969,16 @@ fn on_load_report_on(
     if is_superseded(worker) {
         return;
     }
+    let activity = worker.engine_activity();
+    if let (Some(state), Some(activity)) = (state, activity.as_ref()) {
+        if !Arc::ptr_eq(activity, &state.engine_activity()) {
+            return;
+        }
+    }
+    let tracked_load = activity.as_deref().map_or(0, EngineActivity::tracked_load);
+    let token_age = activity
+        .as_deref()
+        .map_or(Duration::ZERO, EngineActivity::token_progress_age);
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
     // The cold-shape grace arms no veto and lifts none: a worker vetoed before the longer prompt
     // reached it is judged as before until it produces.
@@ -974,15 +1012,9 @@ fn on_load_report_on(
         Some(StallReason::Wedged) => {
             // A clock that restarted with this gateway's first dispatch is not progress while the
             // engine still reports silence.
-            if !engine_stalled
-                && state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < wedge
-            {
+            if !engine_stalled && token_age < wedge {
                 set(worker, state, None, "progress");
-            } else if pushed
-                && !engine_stalled
-                && (state.map_or(0, WorkerRuntime::tracked_load) == 0
-                    || state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < bound)
-            {
+            } else if pushed && !engine_stalled && (tracked_load == 0 || token_age < bound) {
                 set(worker, state, None, "engine output resumed");
             }
         }
@@ -996,13 +1028,7 @@ fn on_load_report_on(
                     "the engine reports no output for its in-flight requests",
                 );
             } else if !wedge.is_zero()
-                && wedged_by_queue(
-                    state.map_or(0, WorkerRuntime::tracked_load),
-                    waiting,
-                    previous,
-                    state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age),
-                    bound,
-                )
+                && wedged_by_queue(tracked_load, waiting, previous, token_age, bound)
             {
                 set(
                     worker,
@@ -1153,6 +1179,31 @@ mod tests {
         registry::event::{WorkerConnected, WorkerSignal},
         test_support::{no_health_check, BasicWorkerBuilder},
     };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum LivenessHook {
+        SweepSelectedUnreachable,
+        TokenBeforeLivenessLock,
+    }
+
+    type LivenessHookFn = Box<dyn FnMut(LivenessHook)>;
+
+    std::thread_local! {
+        static LIVENESS_HOOK: std::cell::RefCell<Option<LivenessHookFn>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn fire_liveness_hook(point: LivenessHook) {
+        let hook = LIVENESS_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut f) = hook {
+            f(point);
+            LIVENESS_HOOK.with(|slot| {
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(f);
+                }
+            });
+        }
+    }
 
     fn worker() -> Arc<dyn Worker> {
         Arc::new(BasicWorkerBuilder::new("http://w1:8000").build())
@@ -2934,6 +2985,8 @@ mod tests {
 
     #[test]
     fn recovery_token_recovers_unreachable_after_concurrent_sweep_flips_wedged() {
+        use std::sync::mpsc as std_mpsc;
+
         use crate::health::circuit_breaker::CircuitState;
 
         let stall = Duration::from_secs(1);
@@ -2960,7 +3013,7 @@ mod tests {
             }
         };
 
-        // Sweep observes Wedged + silent_after_failure; token records contact before sweep flips stall.
+        // Sweep selects Unreachable under liveness_lock before token records contact and blocks on lock.
         w.set_status(WorkerStatus::NotReady);
         w.record_circuit_breaker_outcome(false);
         assert_eq!(w.circuit_breaker_state(), CircuitState::Open);
@@ -2969,27 +3022,46 @@ mod tests {
         rt.set_last_contact_for_test(1);
         while rx.try_recv().is_ok() {}
 
-        let stall_lock = rt.lock_stall_for_test();
+        let (selected_tx, selected_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
         let w_sweep = Arc::clone(&w);
         let sweep_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::SweepSelectedUnreachable {
+                        selected_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    }
+                }));
+            });
             sweep_with(&w_sweep, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
         });
-        wait_until(
-            &|| rt.liveness_locked_for_test(),
-            "sweep holding liveness_lock before flipping Wedged -> Unreachable",
-        );
+        selected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sweep selected Unreachable before flipping Wedged");
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
 
+        let (token_at_lock_tx, token_at_lock_rx) = std_mpsc::channel();
         let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
         let token_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::TokenBeforeLivenessLock {
+                        token_at_lock_tx.send(()).unwrap();
+                    }
+                }));
+            });
             on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
         });
-        wait_until(
-            &|| !rt.transport_failure_pending(),
-            "token recording contact while stall is still Wedged",
-        );
-        thread::sleep(Duration::from_millis(5));
-        drop(stall_lock);
+        token_at_lock_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("token recorded contact and reached liveness_lock while still Wedged");
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+
+        resume_tx.send(()).unwrap();
         sweep_thread.join().unwrap();
         token_thread.join().unwrap();
 
@@ -3022,24 +3094,43 @@ mod tests {
         rt.note_transport_failure();
         rt.set_last_contact_for_test(1);
 
-        let stall_lock = rt.lock_stall_for_test();
+        let (selected_tx, selected_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
         let w_sweep = Arc::clone(&w);
         let sweep_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::SweepSelectedUnreachable {
+                        selected_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    }
+                }));
+            });
             sweep_with(&w_sweep, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
         });
-        wait_until(
-            &|| rt.liveness_locked_for_test(),
-            "sweep holding liveness_lock on second flip",
-        );
+        selected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sweep selected Unreachable on second flip");
+
+        let (token_at_lock_tx, token_at_lock_rx) = std_mpsc::channel();
         let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
         let token_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::TokenBeforeLivenessLock {
+                        token_at_lock_tx.send(()).unwrap();
+                    }
+                }));
+            });
             on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
         });
-        wait_until(
-            &|| !rt.transport_failure_pending(),
-            "token clearing earlier failure before newer disconnect queues",
-        );
-        thread::sleep(Duration::from_millis(5));
+        token_at_lock_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("token recorded contact and reached liveness_lock before newer disconnect");
+        assert!(!rt.transport_failure_pending());
+
         let w_fail = Arc::clone(&w);
         let fail_thread = thread::spawn(move || {
             on_contact_failed_with(&w_fail, "primary transport", stall);
@@ -3048,7 +3139,8 @@ mod tests {
             &|| rt.failure_queued_for_test(),
             "newer disconnect queued after token contact",
         );
-        drop(stall_lock);
+
+        resume_tx.send(()).unwrap();
         sweep_thread.join().unwrap();
         token_thread.join().unwrap();
         fail_thread.join().unwrap();
@@ -4756,6 +4848,213 @@ mod tests {
             inner.stall_reason(),
             Some(StallReason::Wedged),
             "next empty-pile sweep must keep the still-silent engine vetoed"
+        );
+    }
+
+    #[test]
+    fn removed_worker_draining_stream_tokens_keep_output_silence_fresh() {
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let initial: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-removed-drain:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-removed-drain:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(worker.inherit_shared_state_from(initial.as_ref()));
+        initial.abort_background_tasks();
+        worker.abort_background_tasks();
+
+        let rt = worker.runtime_state().unwrap();
+        let activity = worker.engine_activity().unwrap();
+        activity.note_output_started();
+        rt.set_progress_stamps_for_test(1);
+        rt.set_last_contact_for_test(1);
+
+        let partner_bound = decode_side_bound_with(&worker, 0, wedge).unwrap();
+        assert!(worker.output_silence().unwrap() >= partner_bound);
+
+        let progressed_at = now_ms();
+        on_token_progress_on(&rt, &worker, progressed_at);
+
+        let silence = worker.output_silence().unwrap();
+        assert!(
+            silence < partner_bound && noted_since(progressed_at, silence),
+            "draining streams on a removed worker must keep stamping output_silence ({silence:?} vs {partner_bound:?})"
+        );
+        assert!(
+            rt.contact_age() >= partner_bound,
+            "removed worker tokens must still not refresh transport contact_age"
+        );
+        activity.note_output_ended();
+    }
+
+    #[test]
+    fn disconnect_after_probe_epoch_advance_respects_stall_grace_period() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::runtime::tests::PROBE_EPOCH_HOOK;
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-probe-epoch-grace:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        rt.set_last_contact_for_test(1);
+        let seq = rt.contact_failure_seq();
+        let contact_ms = now_ms();
+
+        let (after_cas_tx, after_cas_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let w_probe = Arc::clone(&w);
+        let probe_thread = thread::spawn(move || {
+            PROBE_EPOCH_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    after_cas_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }));
+            });
+            on_probe_passed_if_seq(&w_probe, Some((seq, contact_ms)));
+        });
+
+        after_cas_rx.recv().unwrap();
+        on_contact_failed_with(&w, "primary transport", stall);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "disconnect immediately after probe epoch advance must observe updated contact stamp and honor stall grace period"
+        );
+        assert!(rt.transport_failure_pending());
+
+        resume_tx.send(()).unwrap();
+        probe_thread.join().unwrap();
+    }
+
+    #[test]
+    fn token_racing_incompatible_replacement_stamps_own_activity_only() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{
+            identity::basic::tests::LIVENESS_GUARD_HOOK,
+            worker::{ConnectionMode, RuntimeType, WorkerSpec},
+        };
+
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let build = |engine: &str| {
+            let mut spec = WorkerSpec::new("grpc://w-token-race-replace:8000");
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        let old_addr = build("grpc://eng-a:8000");
+        let moved = build("grpc://eng-b:8000");
+        let rt = old_addr.runtime_state().unwrap();
+        let old_activity = old_addr.engine_activity().unwrap();
+        old_activity.note_output_started();
+        rt.set_progress_stamps_for_test(1);
+
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let (rt_tok, old_tok) = (Arc::clone(&rt), Arc::clone(&old_addr));
+        let token_ms = now_ms();
+        let token_thread = thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }));
+            });
+            on_token_progress_on(&rt_tok, &old_tok, token_ms);
+        });
+
+        entered_rx.recv().unwrap();
+        assert!(moved.inherit_shared_state_from(old_addr.as_ref()));
+        rt.set_progress_stamps_for_test(1);
+        resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+
+        let old_silence = old_addr.output_silence().unwrap();
+        assert!(
+            noted_since(token_ms, old_silence),
+            "old stream token racing incompatible replacement must still stamp its own activity ({old_silence:?})"
+        );
+        assert!(
+            rt.token_progress_age() >= wedge,
+            "old stream token racing incompatible replacement must not stamp replacement's activity ({:?})",
+            rt.token_progress_age()
+        );
+        old_activity.note_output_ended();
+    }
+
+    #[test]
+    fn different_engine_replacement_before_handle_swap_cannot_clear_predecessor_wedged() {
+        use crate::worker::{ConnectionMode, RuntimeType, WorkerSpec};
+
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let build = |url: &str, engine: &str| {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        // Pile-wedged predecessor: poll before abort_background_tasks must not read replacement's fresh clock.
+        let old_pile = build("grpc://w-wedged-poll-race:8000", "grpc://eng-a:8000");
+        tracked_pile(&old_pile, 4);
+        let rt_pile = old_pile.runtime_state().unwrap();
+        rt_pile.set_progress_stamps_for_test(1);
+        sweep_with(&old_pile, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(old_pile.stall_reason(), Some(StallReason::Wedged));
+
+        let moved_pile = build("grpc://w-wedged-poll-race:8000", "grpc://eng-b:8000");
+        assert!(moved_pile.inherit_shared_state_from(old_pile.as_ref()));
+        on_load_poll_with(&old_pile, 0, wedge);
+        assert_eq!(
+            old_pile.stall_reason(),
+            Some(StallReason::Wedged),
+            "concurrent poll on still-current predecessor must not clear Wedged using replacement's fresh clock"
+        );
+
+        // Engine-stalled predecessor: poll before abort_background_tasks must not clear Wedged either.
+        let old_push = build("grpc://w-wedged-push-race:8000", "grpc://eng-a:8000");
+        on_load_report_with(&old_push, 0, Some(wedge), true, None, wedge);
+        assert_eq!(old_push.stall_reason(), Some(StallReason::Wedged));
+
+        let moved_push = build("grpc://w-wedged-push-race:8000", "grpc://eng-b:8000");
+        assert!(moved_push.inherit_shared_state_from(old_push.as_ref()));
+        on_load_poll_with(&old_push, 0, wedge);
+        assert_eq!(
+            old_push.stall_reason(),
+            Some(StallReason::Wedged),
+            "concurrent poll on engine-stalled predecessor must not clear Wedged before deindexing"
         );
     }
 }

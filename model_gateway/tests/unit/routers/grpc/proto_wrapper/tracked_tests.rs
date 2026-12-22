@@ -899,3 +899,95 @@ async fn tracked_stream_tickets_follow_engine_identity_across_replacement() {
     assert_eq!(rt_key.tracked_load(), 0);
     assert!(rotated.output_silence().is_none());
 }
+
+#[tokio::test]
+async fn tracked_stream_stamps_captured_activity_across_removal_and_replacement() {
+    use std::time::Duration;
+
+    use smg_worker::worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerSpec};
+
+    let build = |url: &str, engine: &str| {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.dp_base_url = Some(engine.to_string());
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+
+    let two_chunks_tracked = |worker: &Arc<dyn Worker>| {
+        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e2:30000").build());
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                let chunk = ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
+                    response: Some(vllm::generate_response::Response::Chunk(
+                        vllm::GenerateStreamChunk::default(),
+                    )),
+                }));
+                let mut child = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(
+                    Arc::clone(&engine),
+                    0,
+                    false,
+                );
+                if let ProtoStream::Tracked(tracked) = &mut child {
+                    tracked.replay = Some(Some(Ok(chunk)));
+                }
+                child
+            })
+            .collect();
+        ProtoStream::Fanout(FanoutStream::new(children)).tracked(Arc::clone(worker), 0, true)
+    };
+
+    // Removed guard owner: draining TrackedStream keeps its captured activity's output_silence fresh.
+    let initial = build("grpc://w-tracked-removed:30000", "grpc://eng-a:30000");
+    let worker = build("grpc://w-tracked-removed:30000", "grpc://eng-a:30000");
+    assert!(worker.inherit_shared_state_from(initial.as_ref()));
+    initial.abort_background_tasks();
+    let mut stream = two_chunks_tracked(&worker);
+    assert!(stream.next().await.is_some_and(|item| item.is_ok()));
+    worker.abort_background_tasks();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let before = worker.output_silence().unwrap();
+    assert!(before >= Duration::from_millis(50));
+    assert!(stream.next().await.is_some_and(|item| item.is_ok()));
+    let after = worker.output_silence().unwrap();
+    assert!(
+        after < before,
+        "draining TrackedStream on removed worker must stamp captured activity ({after:?} vs {before:?})"
+    );
+    drop(stream);
+
+    // Incompatible replacement: old TrackedStream stamps only its captured activity, never replacement's.
+    let old = build("grpc://w-tracked-incompat:30000", "grpc://eng-a:30000");
+    let mut old_stream = two_chunks_tracked(&old);
+    assert!(old_stream.next().await.is_some_and(|item| item.is_ok()));
+
+    let moved = build("grpc://w-tracked-incompat:30000", "grpc://eng-b:30000");
+    assert!(moved.inherit_shared_state_from(old.as_ref()));
+    old.abort_background_tasks();
+    let rt_moved = moved.runtime_state().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let moved_before = rt_moved.progress_reference_ms();
+    let old_before = old.output_silence().unwrap();
+    assert!(old_before >= Duration::from_millis(50));
+
+    assert!(old_stream.next().await.is_some_and(|item| item.is_ok()));
+    let old_after = old.output_silence().unwrap();
+    assert!(
+        old_after < old_before,
+        "old TrackedStream must keep stamping its own captured activity ({old_after:?} vs {old_before:?})"
+    );
+    assert_eq!(
+        rt_moved.progress_reference_ms(),
+        moved_before,
+        "old TrackedStream must never stamp replacement's activity"
+    );
+    drop(old_stream);
+}

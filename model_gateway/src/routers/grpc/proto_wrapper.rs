@@ -1034,7 +1034,10 @@ impl TrackedStream {
                 let now_ms = liveness::now_ms();
                 match &self.runtime {
                     Some(runtime) => {
-                        liveness::on_token_progress_on(runtime, &self.worker, now_ms);
+                        if let Some(activity) = &self.activity {
+                            activity.note_engine_progress_at(now_ms);
+                        }
+                        liveness::on_token_contact_on(runtime, &self.worker, now_ms);
                     }
                     None => liveness::on_token_progress_at(&self.worker, now_ms),
                 }

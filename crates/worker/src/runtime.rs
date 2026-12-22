@@ -758,9 +758,23 @@ impl EngineActivity {
     }
 
     pub fn note_engine_progress_at(&self, now: u64) {
-        if self.last_token_ms.load(Ordering::Relaxed) != now {
-            self.last_token_ms.store(now, Ordering::Relaxed);
+        if self.last_token_ms.load(Ordering::Relaxed) < now {
+            self.last_token_ms.fetch_max(now, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn tracked_load(&self) -> usize {
+        self.tracked_in_flight.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn progress_reference_ms(&self) -> u64 {
+        self.last_token_ms
+            .load(Ordering::Relaxed)
+            .max(self.busy_since_ms.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn token_progress_age(&self) -> Duration {
+        WorkerRuntime::age_of(self.progress_reference_ms())
     }
 
     pub(crate) fn note_request_started(&self) {
@@ -1496,12 +1510,18 @@ impl WorkerRuntime {
 
     pub fn note_contact(&self) {
         self.last_contact_ms
-            .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+            .fetch_max(super::health::liveness::now_ms(), Ordering::Release);
         self.advance_contact_epoch();
         self.contact_wake.notify_one();
     }
 
-    pub(crate) fn note_contact_if_failure_seq(&self, expected_failure_seq: u64) -> bool {
+    pub(crate) fn note_contact_if_failure_seq(
+        &self,
+        expected_failure_seq: u64,
+        contact_ms: u64,
+    ) -> bool {
+        self.last_contact_ms
+            .fetch_max(contact_ms, Ordering::Release);
         let expected = expected_failure_seq & FAILURE_SEQ_MASK;
         if self
             .contact_state
@@ -1513,8 +1533,8 @@ impl WorkerRuntime {
             return false;
         }
         fence(Ordering::SeqCst);
-        self.last_contact_ms
-            .fetch_max(super::health::liveness::now_ms(), Ordering::Relaxed);
+        #[cfg(test)]
+        tests::fire_probe_epoch_hook();
         self.contact_wake.notify_one();
         true
     }
@@ -1525,18 +1545,20 @@ impl WorkerRuntime {
 
     /// [`Self::note_token_progress`] at `now` on the gateway clock.
     pub fn note_token_progress_at(&self, now: u64) {
-        let activity = self.activity.load();
-        // A token in the stamped millisecond with no failure flags returns after loads alone;
-        // otherwise stores and the notifier bounce cache lines. Unadopted same-engine streams move
-        // only `last_token_ms`, so `last_contact_ms` and `contact_state` are read too.
-        if activity.last_token_ms.load(Ordering::Relaxed) == now
-            && self.last_contact_ms.load(Ordering::Relaxed) == now
+        self.activity.load().note_engine_progress_at(now);
+        self.note_token_contact_at(now);
+    }
+
+    /// Record primary-transport contact at `now` on the gateway clock without touching engine
+    /// activity; returns after loads alone within the stamped millisecond when no failure flags are
+    /// set.
+    pub(crate) fn note_token_contact_at(&self, now: u64) {
+        if self.last_contact_ms.load(Ordering::Relaxed) >= now
             && self.contact_state.load(Ordering::Acquire) & FAILURE_BITS == 0
         {
             return;
         }
-        activity.last_token_ms.store(now, Ordering::Relaxed);
-        self.last_contact_ms.store(now, Ordering::Relaxed);
+        self.last_contact_ms.fetch_max(now, Ordering::Release);
         self.advance_contact_epoch();
         self.contact_wake.notify_one();
     }
@@ -1552,7 +1574,7 @@ impl WorkerRuntime {
     }
 
     pub fn contact_age(&self) -> Duration {
-        Self::age_of(self.last_contact_ms.load(Ordering::Relaxed))
+        Self::age_of(self.last_contact_ms.load(Ordering::Acquire))
     }
 
     pub fn note_sibling_contact(&self) {
@@ -1561,7 +1583,7 @@ impl WorkerRuntime {
     }
 
     pub fn latest_contact_age(&self) -> Duration {
-        let primary = self.last_contact_ms.load(Ordering::Relaxed);
+        let primary = self.last_contact_ms.load(Ordering::Acquire);
         let sibling = self.last_sibling_contact_ms.load(Ordering::Relaxed);
         Self::age_of(primary.max(sibling))
     }
@@ -1639,11 +1661,7 @@ impl WorkerRuntime {
 
     /// The stamp [`Self::token_progress_age`] counts from.
     pub fn progress_reference_ms(&self) -> u64 {
-        let activity = self.activity.load();
-        activity
-            .last_token_ms
-            .load(Ordering::Relaxed)
-            .max(activity.busy_since_ms.load(Ordering::Relaxed))
+        self.activity.load().progress_reference_ms()
     }
 
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
@@ -1981,10 +1999,7 @@ impl WorkerRuntime {
         self.activity.load().note_tracked_ended();
     }
     pub fn tracked_load(&self) -> usize {
-        self.activity
-            .load()
-            .tracked_in_flight
-            .load(Ordering::Relaxed)
+        self.activity.load().tracked_load()
     }
     /// A stream from this worker produced its first token or completion.
     pub fn note_output_started(&self) {
@@ -2162,13 +2177,24 @@ impl WorkerRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::thread;
 
     use tokio::time;
 
     use super::*;
     use crate::health::liveness::now_ms;
+
+    std::thread_local! {
+        pub(crate) static PROBE_EPOCH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn fire_probe_epoch_hook() {
+        if let Some(hook) = PROBE_EPOCH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
 
     impl WorkerRuntime {
         pub(crate) fn unreachable_age(&self) -> Option<Duration> {
@@ -2196,10 +2222,6 @@ mod tests {
 
         pub(crate) fn failure_queued_for_test(&self) -> bool {
             self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
-        }
-
-        pub(crate) fn liveness_locked_for_test(&self) -> bool {
-            self.liveness_lock.try_lock().is_none()
         }
     }
 

@@ -996,21 +996,11 @@ fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
         .then_some(first)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LivenessAccess {
-    Live,
-    SameEngineUnadopted,
-    Rejected,
-}
-
 #[derive(Debug)]
 pub(crate) struct LivenessGuard {
     retired: Arc<AtomicBool>,
     slot: ConnectionSlot,
     breaker: Arc<CircuitBreaker>,
-    connection_mode: ConnectionMode,
-    runtime_type: RuntimeType,
-    base_url: Box<str>,
 }
 
 pub struct BasicWorker {
@@ -1310,9 +1300,6 @@ impl BasicWorker {
             retired: Arc::clone(&self.liveness_retired),
             slot: self.engine_connection.slot_weak(),
             breaker: self.circuit_breaker.load_full(),
-            connection_mode: self.metadata.spec.connection_mode,
-            runtime_type: self.metadata.spec.runtime_type,
-            base_url: self.metadata.base_url().into(),
         }));
         let slot = &self.runtime.load().liveness_guard;
         if replace {
@@ -1337,19 +1324,11 @@ impl BasicWorker {
         worker: &Arc<dyn Worker>,
         need_target: bool,
         f: impl FnOnce(&Arc<dyn Worker>),
-    ) -> LivenessAccess {
+    ) -> bool {
         let guard = rt.liveness_guard.load();
         if let Some(g) = guard.as_deref() {
-            if g.retired.load(Ordering::Acquire) {
-                return LivenessAccess::Rejected;
-            }
-            if !self.engine_connection.slot_ptr_eq(&g.slot) {
-                return if self.same_engine_identity(g.connection_mode, g.runtime_type, &g.base_url)
-                {
-                    LivenessAccess::SameEngineUnadopted
-                } else {
-                    LivenessAccess::Rejected
-                };
+            if g.retired.load(Ordering::Acquire) || !self.engine_connection.slot_ptr_eq(&g.slot) {
+                return false;
             }
             if need_target
                 && (self.superseded.load(Ordering::Acquire)
@@ -1357,12 +1336,18 @@ impl BasicWorker {
             {
                 let view = self.liveness_view();
                 view.circuit_breaker.store(Arc::clone(&g.breaker));
+                #[cfg(test)]
+                tests::fire_liveness_guard_hook();
                 f(&(Arc::new(view) as Arc<dyn Worker>));
-                return LivenessAccess::Live;
+                return true;
             }
+        } else if self.liveness_retired.load(Ordering::Acquire) {
+            return false;
         }
+        #[cfg(test)]
+        tests::fire_liveness_guard_hook();
         f(worker);
-        LivenessAccess::Live
+        true
     }
 
     fn primary_transport_hook(&self) -> TransportStateHook {
@@ -1382,8 +1367,10 @@ impl BasicWorker {
             }
             let target = Arc::clone(&worker) as Arc<dyn Worker>;
             match state {
-                TransportState::Connected => liveness::on_contact(&target),
-                TransportState::Failed => liveness::on_contact_failed(&target, "primary transport"),
+                TransportState::Connected => liveness::on_primary_transport_connected(&target),
+                TransportState::Failed => {
+                    liveness::on_primary_transport_failed(&target, "primary transport");
+                }
             }
         })
     }
@@ -1404,9 +1391,6 @@ impl BasicWorker {
         if same_engine {
             self.engine_activity
                 .store(other.engine_activity.load_full());
-        } else {
-            shared_runtime.forget_load_records();
-            shared_runtime.note_engine_stall(false);
         }
         self.runtime.store(Arc::clone(&shared_runtime));
 
@@ -1420,6 +1404,9 @@ impl BasicWorker {
         self.adopt_backend_client_from(other);
         self.attach_liveness_guard(true);
         if !same_engine {
+            let _liveness = shared_runtime.liveness_lock();
+            shared_runtime.forget_load_records();
+            shared_runtime.note_engine_stall(false);
             shared_runtime.replace_activity(self.engine_activity.load_full());
         }
     }
@@ -2350,4 +2337,4 @@ pub fn worker_to_info(worker: &Arc<dyn Worker>) -> WorkerInfo {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
