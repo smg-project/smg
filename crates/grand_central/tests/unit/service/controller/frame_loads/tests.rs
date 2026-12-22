@@ -3454,3 +3454,76 @@ async fn keeps_loads_retry_finishes_delivering_unaffected_workers_before_yieldin
         Some(MembershipChange::Removed { id: failing })
     );
 }
+
+#[tokio::test]
+async fn keeps_loads_delivers_equal_sent_by_buffered_burst_via_revision() {
+    use smg_worker::load::monitor::WorkerMonitor;
+
+    use crate::service::controller::decision_slots::tests::holder;
+
+    let inbox = Arc::new(KeeperInbox::default());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(keeper_spec(1, Arc::clone(&inbox), false, false))
+        .expect("apply gen 1");
+
+    let id = register_worker(&store, &objects, "http://burst:8000", Role::Single, 0, 1, 1);
+    let w = objects.object_of(id).expect("worker");
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let gens = store.generations();
+    let mut told = ToldLoads::default();
+    let t0 = Instant::now();
+
+    monitor.apply_pushed_load_sent_by(
+        &w,
+        0,
+        &WaitingSample(10),
+        t0 + Duration::from_millis(20),
+        t0,
+    );
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    assert!(told.tell_keepers((&store, &objects, &gens), &snap1, Vec::new(), false));
+    let first = inbox.take();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].worker, id);
+    assert_eq!(first[0].row.waiting_uncached_tokens, 10);
+
+    monitor.apply_pushed_load_sent_by(
+        &w,
+        0,
+        &WaitingSample(25),
+        t0 + Duration::from_millis(80),
+        t0,
+    );
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    let (_, at1, _) = snap1
+        .report_or_kept_fresh_for_worker(&w)
+        .expect("first report");
+    let (_, at2, _) = snap2
+        .report_or_kept_fresh_for_worker(&w)
+        .expect("second report");
+    let (_, rev1, _) = snap1.update_with_revision_for(&w).expect("first revision");
+    let (_, rev2, _) = snap2.update_with_revision_for(&w).expect("second revision");
+    assert_eq!(at1, at2, "equal sent_by must anchor sampled_at");
+    assert_ne!(rev1, rev2, "distinct burst push must advance revision");
+    assert!(snap2.changed_since(told.cursor).is_some());
+
+    assert!(told.tell_keepers((&store, &objects, &gens), &snap2, Vec::new(), false));
+    let second = inbox.take();
+    assert_eq!(
+        second.len(),
+        1,
+        "equal-sent_by buffered burst update must not be deduplicated"
+    );
+    assert_eq!(second[0].worker, id);
+    assert_eq!(second[0].row.waiting_uncached_tokens, 25);
+}
