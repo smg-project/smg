@@ -1058,6 +1058,125 @@ fn a_framing_table_streams_post_eot_text_when_past_the_end() {
 }
 
 #[test]
+fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback() {
+    use llm_tokenizer::{Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTokens};
+
+    struct VocabOnlyTokenizer {
+        chunks: Vec<String>,
+        eos: Vec<u32>,
+        special: SpecialTokens,
+    }
+    impl Encoder for VocabOnlyTokenizer {
+        fn encode(&self, _: &str, _: bool) -> anyhow::Result<Encoding> {
+            Ok(Encoding::Plain(Vec::new()))
+        }
+        fn encode_batch(&self, texts: &[&str], _: bool) -> anyhow::Result<Vec<Encoding>> {
+            Ok(vec![Encoding::Plain(Vec::new()); texts.len()])
+        }
+    }
+    impl Decoder for VocabOnlyTokenizer {
+        fn decode(&self, ids: &[u32], _: bool) -> anyhow::Result<String> {
+            Ok(ids
+                .iter()
+                .filter_map(|id| {
+                    id.checked_sub(100)
+                        .and_then(|i| self.chunks.get(i as usize))
+                })
+                .cloned()
+                .collect())
+        }
+    }
+    impl Tokenizer for VocabOnlyTokenizer {
+        fn vocab_size(&self) -> usize {
+            100 + self.chunks.len()
+        }
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            &self.special
+        }
+        fn token_to_id(&self, token: &str) -> Option<u32> {
+            self.chunks
+                .iter()
+                .position(|c| c == token)
+                .map(|i| 100 + i as u32)
+        }
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            id.checked_sub(100)
+                .and_then(|i| self.chunks.get(i as usize))
+                .cloned()
+        }
+        fn eos_token_ids(&self) -> &[u32] {
+            &self.eos
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let scripted: Arc<dyn Tokenizer> = Arc::new(VocabOnlyTokenizer {
+        chunks: vec![
+            "<|channel|>final<|message|>OK<|end|>".to_string(),
+            "<|return|>".to_string(),
+            "tail".to_string(),
+            "<|call|>".to_string(),
+        ],
+        eos: vec![103],
+        special: SpecialTokens::default(),
+    });
+    let assignment = Assignment {
+        format: Table::GptOss.shared(),
+        prompt: "<|start|>assistant".to_string(),
+        past_the_end: true,
+        ..Assignment::plain()
+    };
+    let mut events = Events::new();
+    let mut reader = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(scripted.as_ref(), false);
+    let mut decoder = StopSequenceDecoder::new(scripted.clone(), Default::default(), false);
+    let mut delta = Delta::default();
+    let mut read_events = Events::new();
+    reader
+        .read(&mut decoder, &[100, 101, 102], &mut delta, &mut read_events)
+        .expect("read");
+    reader
+        .end(EngineFinish::Length, who(), &mut read_events)
+        .expect("end");
+    let text: String = read_events
+        .as_slice()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Content(t) => Some(t.text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "OKtail");
+
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("[UNK]".into(), serde_json::json!(0));
+    vocab.insert("hello".into(), serde_json::json!(1));
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": { "type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab },
+    });
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), serde_json::to_vec(&definition).unwrap()).unwrap();
+    let word_level: Arc<dyn Tokenizer> =
+        Arc::new(HuggingFaceTokenizer::from_file(file.path().to_str().unwrap()).unwrap());
+    let mut events = Events::new();
+    let unverified = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(word_level.as_ref(), false);
+    assert!(unverified.stop_atoms.is_empty(), "must not bind [UNK]");
+    let mut events = Events::new();
+    let verified = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(word_level.as_ref(), true);
+    let ids: Vec<u32> = verified.stop_atoms.iter().map(|(id, _)| *id).collect();
+    assert!(ids.contains(&200_002) && ids.contains(&200_012), "{ids:?}");
+}
+
+#[test]
 fn a_known_model_is_assigned_its_table_and_the_prompts_replay() {
     let assignment = assign(&ModelNames::default(), &request(json!({})), None, PROMPT);
     assert_eq!(assignment.format.name(), "qwen3");

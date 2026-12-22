@@ -891,4 +891,102 @@ mod tests {
             assert_eq!(content(&events), expected, "split at {split}");
         }
     }
+
+    #[test]
+    fn past_the_end_tokenized_json_skips_quoted_eot_id_across_splits() {
+        use crate::{
+            event::Events,
+            input::{Input, TokenSpan},
+            parser::Parser,
+        };
+
+        const EOT: u32 = 200;
+        let tokens: &[(u32, &str)] = &[
+            (1, " to=user"),
+            (2, "<|message|>"),
+            (3, "{\"x\":\""),
+            (EOT, "<|eot|>"),
+            (4, "\"}"),
+            (5, "<|eom|>"),
+            (EOT, "<|eot|>"),
+        ];
+        for split in 0..=tokens.len() {
+            for trailing in [false, true] {
+                let mut engine = Engine::new(muse_spark(), declared())
+                    .reads_json_answer()
+                    .past_the_end()
+                    .with_stop_token_ids([EOT]);
+                let mut out = Events::new();
+                engine
+                    .feed(
+                        Input::Prompt {
+                            token_ids: &[],
+                            text: PROMPT,
+                        },
+                        &mut out,
+                    )
+                    .expect("prompt");
+
+                let feed =
+                    |engine: &mut Engine, slice: &[(u32, &str)], out: &mut Events<'static>| {
+                        if slice.is_empty() {
+                            return;
+                        }
+                        let mut text = String::new();
+                        let mut spans = Vec::with_capacity(slice.len());
+                        let mut ids = Vec::with_capacity(slice.len());
+                        for &(id, piece) in slice {
+                            let start = text.len();
+                            text.push_str(piece);
+                            spans.push(TokenSpan {
+                                token_id: id,
+                                start,
+                                end: text.len(),
+                                continued: false,
+                            });
+                            ids.push(id);
+                        }
+                        let mut local = Events::new();
+                        engine
+                            .feed(
+                                Input::Delta {
+                                    token_ids: &ids,
+                                    text: &text,
+                                    spans: &spans,
+                                },
+                                &mut local,
+                            )
+                            .expect("delta");
+                        for event in local.consume() {
+                            out.push(event.into_owned());
+                        }
+                    };
+
+                feed(&mut engine, &tokens[..split], &mut out);
+                feed(&mut engine, &tokens[split..], &mut out);
+                if trailing {
+                    feed(&mut engine, &[(6, "tail")], &mut out);
+                }
+                let mut end = Events::new();
+                engine
+                    .feed(
+                        Input::End {
+                            finish: EngineFinish::Length,
+                        },
+                        &mut end,
+                    )
+                    .expect("end");
+                for event in end.consume() {
+                    out.push(event.into_owned());
+                }
+                let events = out.into_owned().drain();
+                let want = if trailing {
+                    "{\"x\":\"<|eot|>\"}tail"
+                } else {
+                    "{\"x\":\"<|eot|>\"}"
+                };
+                assert_eq!(content(&events), want, "split={split}, trailing={trailing}");
+            }
+        }
+    }
 }

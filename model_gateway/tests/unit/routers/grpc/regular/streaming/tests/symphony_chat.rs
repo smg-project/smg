@@ -87,13 +87,14 @@ async fn stream_events_by(
 ) -> (Result<(), utils::StreamFailure>, Vec<Value>) {
     let (stream, server) = scripted_stream(responses, "0").await;
     let (tx, rx) = sse_channel();
+    let stop = spec.stop.clone();
     let ignore_eos = spec.ignore_eos;
     let result = processor
         .process_streaming_chunks(
             stream,
             dispatch(),
             tokenizer,
-            (None, None, false, false, ignore_eos),
+            (stop, None, false, false, ignore_eos),
             spec,
             &tx,
             None,
@@ -3447,4 +3448,61 @@ async fn symphony_streams_post_eot_text_under_ignore_eos_on_framing_tables() {
     assert!(gpt_result.is_ok(), "{gpt_result:?}");
     assert_eq!(chat_text(&gpt_events, 0, "reasoning_content"), "<|return|>");
     assert_eq!(chat_text(&gpt_events, 0, "content"), "OKtail");
+
+    let mut held_gpt_spec = assigned(
+        chat_spec(true),
+        (*Table::GptOss.shared()).clone(),
+        "<|start|>assistant",
+    );
+    held_gpt_spec.ignore_eos = true;
+    held_gpt_spec.symphony.past_the_end = true;
+    held_gpt_spec.stop = Some(openai_protocol::common::StringOrArray::String(
+        "<|return|>X".to_string(),
+    ));
+    let held_gpt_tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::RETURN]));
+    let held_gpt_responses = vec![
+        chunk_of_ids(
+            0,
+            StopTokenTokenizer::ids_for("<|channel|>final<|message|>OK<|end|>"),
+        ),
+        chunk_of_ids(0, vec![StopTokenTokenizer::RETURN]),
+        chunk_of_ids(0, StopTokenTokenizer::ids_for("tail")),
+        complete(0, "length"),
+    ];
+    let (held_res, held_events) =
+        stream_events_through(held_gpt_tokenizer, held_gpt_responses, held_gpt_spec).await;
+    assert!(held_res.is_ok(), "{held_res:?}");
+    assert_eq!(chat_text(&held_events, 0, "content"), "OKtail");
+
+    let mut held_muse_spec = assigned(
+        chat_spec(true),
+        (*Table::MuseSpark.shared()).clone(),
+        "<|start|>assistant",
+    );
+    held_muse_spec.ignore_eos = true;
+    held_muse_spec.symphony.past_the_end = true;
+    held_muse_spec.stop = Some(openai_protocol::common::StringOrArray::String(
+        "<|eot|>STOP".to_string(),
+    ));
+    let held_muse_tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::EOT]));
+    let held_muse_responses = vec![
+        chunk_of_ids(
+            0,
+            StopTokenTokenizer::ids_for(concat!(
+                " to=get_weather<|message|><atem:function_calls>\n",
+                "<atem:invoke name=\"get_weather\">\n",
+                "<atem:parameter name=\"city\">Paris</atem:parameter>\n",
+                "</atem:invoke>\n</atem:function_calls>"
+            )),
+        ),
+        chunk_of_ids(0, vec![StopTokenTokenizer::EOT]),
+        chunk_of_ids(0, StopTokenTokenizer::ids_for("tail")),
+        complete(0, "length"),
+    ];
+    let (held_muse_res, held_muse_events) =
+        stream_events_through(held_muse_tokenizer, held_muse_responses, held_muse_spec).await;
+    assert!(held_muse_res.is_ok(), "{held_muse_res:?}");
+    assert_eq!(chat_text(&held_muse_events, 0, "content"), "tail");
 }
