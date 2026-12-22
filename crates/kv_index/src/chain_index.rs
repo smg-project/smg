@@ -1702,6 +1702,8 @@ impl ChainIndex {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
+            let full = self.slab.allocated() == RUN_DIR * RUN_CHUNK && self.slab.free.is_empty();
+            (!full).then_some(()).ok_or(AtCap)?;
             let (block, engine) = self
                 .arena
                 .alloc_pair(
@@ -1752,6 +1754,8 @@ impl ChainIndex {
         Ok(None)
     }
 
+    /// Callers hold `meta` with no version step open (even version); `hot_lock` closes any step it
+    /// opens or adopts on failure.
     fn append(&self, id: u32, worker: u32, blocks: &[StoredBlock]) -> Result<(), AtCap> {
         let (run, writer) = self.slab.run_and_writer(id);
         let block = run.block.load(Ordering::Relaxed);

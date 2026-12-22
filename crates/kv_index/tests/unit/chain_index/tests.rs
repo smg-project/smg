@@ -7275,20 +7275,26 @@ fn hot_run_promotion_migrates_worker_64_joined_while_waiting_for_meta() {
     }
     assert!(hot_slot(index.slab.run(run_id).version.load(Ordering::Relaxed)).is_none());
 
-    let entered = AtomicBool::new(false);
-    let meta = index.slab.writer(run_id).meta.lock();
+    let ready = Arc::new(AtomicBool::new(false));
     let mut w64 = 0;
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            entered.store(true, Ordering::Release);
-            drop(index.lock_slow(run_id, exp));
+        let meta = index.slab.writer(run_id).meta.lock();
+        let ready_child = Arc::clone(&ready);
+        let idx = &index;
+        scope.spawn(move || {
+            with_lock_slow_hook(run_id, ready_child, || {
+                drop(idx.lock_slow(run_id, exp));
+            });
         });
-        while !entered.load(Ordering::Acquire) {
+        let mut observed = false;
+        for _ in 0..2_000_000 {
+            if ready.load(Ordering::Acquire) {
+                observed = true;
+                break;
+            }
             std::thread::yield_now();
         }
-        for _ in 0..256 {
-            std::thread::yield_now();
-        }
+        assert!(observed, "lock_slow did not reach meta.lock()");
         for i in 1..=64 {
             w64 = index.intern_worker(&format!("pw{i}")).expect("pw");
         }
@@ -7315,4 +7321,103 @@ fn hot_run_promotion_migrates_worker_64_joined_while_waiting_for_meta() {
     assert!(index.has_cov(run_id, w64));
     assert_eq!(index.slab.coverage(run_id).word(1), 1);
     assert_eq!(scores(&index, &chain), vec![(w0, 4), (w64, 4)]);
+}
+
+#[test]
+fn hot_run_copy_hot_derives_word_bound_from_interned_not_live_words() {
+    let index = ChainIndex::with_max_workers(128);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let mut w64 = 0;
+    for i in 1..=64 {
+        w64 = index.intern_worker(&format!("cw{i}")).expect("cw");
+    }
+    assert_eq!(w64, 64);
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(5330, p)).collect();
+    let blocks = blocks_of(&chain);
+    let mut m0 = ChainBlockMap::default();
+    let mut m64 = ChainBlockMap::default();
+    index.apply_stored(w0, &blocks, None, &mut m0).expect("s0");
+    let run_id = m0.get(blocks[0].seq_hash).expect("run").run;
+    promote(&index, run_id);
+    index.switch_hot(run_id, true);
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+
+    index.slab.live_words.store(1, Ordering::Relaxed);
+    index
+        .apply_stored(w64, &blocks, None, &mut m64)
+        .expect("w64 combined join");
+    index.slab.live_words.store(2, Ordering::Release);
+
+    assert!(index.has_cov(run_id, w64));
+    assert_eq!(index.slab.coverage(run_id).word(1), 1);
+    assert_eq!(scores(&index, &chain), vec![(w0, 4), (w64, 4)]);
+}
+
+#[test]
+fn promoted_leaf_grows_at_slab_cap_with_exact_replacement_arena_words() {
+    let index = ChainIndex::with_max_workers(16);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let mut m0 = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..9).map(|p| content(5340, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(w0, &blocks[..6], None, &mut m0)
+        .expect("s6");
+    let run_id = m0.get(blocks[0].seq_hash).expect("run").run;
+    promote(&index, run_id);
+
+    for list in &index.arena.free_arrays {
+        while list.pop().is_some() {}
+    }
+    for list in &index.arena.free_tables {
+        while list.pop().is_some() {}
+    }
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    while index.slab.free.pop().is_some() {}
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 25) as u64, Ordering::Relaxed);
+
+    index
+        .apply_stored(w0, &blocks[6..9], Some(blocks[5].seq_hash), &mut m0)
+        .expect("exclusive promoted leaf should grow using the exact 25 remaining arena words");
+    assert_eq!(index.slab.run(run_id).len(), 9);
+    assert_eq!(
+        index.slab.run(run_id).children.load(Ordering::Relaxed),
+        NONE
+    );
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 0);
+    assert_eq!(scores(&index, &chain), vec![(w0, 9)]);
+
+    let idx2 = ChainIndex::with_max_workers(16);
+    let a0 = idx2.intern_worker("a0").expect("a0");
+    let mut ma0 = ChainBlockMap::default();
+    let c_dead: Vec<ContentHash> = (0..4).map(|p| content(5341, p)).collect();
+    let b_dead = blocks_of(&c_dead);
+    idx2.apply_stored(a0, &b_dead, None, &mut ma0)
+        .expect("dead_seed");
+    let c2: Vec<ContentHash> = (0..9).map(|p| content(5342, p)).collect();
+    let b2 = blocks_of(&c2);
+    idx2.apply_stored(a0, &b2[..6], None, &mut ma0)
+        .expect("c2_6");
+    let r2 = ma0.get(b2[0].seq_hash).expect("r2").run;
+    promote(&idx2, r2);
+    let dead_seq: Vec<SequenceHash> = b_dead.iter().map(|b| b.seq_hash).collect();
+    idx2.apply_removed(a0, &dead_seq, &mut ma0);
+    assert!(!idx2.slab.free.is_empty());
+    idx2.slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    idx2.apply_stored(a0, &b2[6..9], Some(b2[5].seq_hash), &mut ma0)
+        .expect("recycled slab id should still allow child creation at slab.next cap");
+    let child_id = ma0.get(b2[6].seq_hash).expect("child").run;
+    assert_ne!(child_id, r2);
+    assert_eq!(scores(&idx2, &c2), vec![(a0, 9)]);
 }

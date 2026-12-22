@@ -59,11 +59,13 @@ pub(super) struct HotPool(pub(super) [OnceLock<Box<HotCoverage>>; 64], AtomicU64
 
 impl ChainIndex {
     pub(super) fn copy_hot(&self, h: &HotCoverage, to: Coverage<'_>) {
-        let (mut v, n) = ([0u64; MAX_WORDS], self.coverage_words());
-        h.read_words(&mut v[..n], self.interned.load(Acquire));
+        // Derive both bounds from one `SeqCst` load after the round fence so a pass ordered
+        // after a newly interned worker's stripe never masks its word behind a stale `live_words`.
+        let (mut v, k) = ([0u64; MAX_WORDS], self.interned.load(SeqCst));
+        let _ = (h.read_words(&mut v[..k.div_ceil(64)], k), fence(Acquire));
         let cell = |i, w| (w != 0).then(|| to.cell_or_make(i)).or_else(|| to.cell(i));
         let put = |i, w| cell(i, w).map(|c| (c.load(Relaxed) != w).then(|| c.store(w, Release)));
-        let _ = (fence(Acquire), (0..n).for_each(|i| _ = put(i, v[i])));
+        (0..k.div_ceil(64)).for_each(|i| _ = put(i, v[i]));
     }
 
     /// Updates the worker's stripe bit and, in combined mode, flat-combines into `cov`.
@@ -98,6 +100,8 @@ impl ChainIndex {
     #[cold]
     pub(super) fn lock_slow(&self, id: u32, exp: u32) -> parking_lot::MutexGuard<'_, RunMeta> {
         let (run, w, c) = self.slab.run_writer_and_coverage(id);
+        #[cfg(test)]
+        notify_lock_slow(id);
         let (meta, v) = (w.meta.lock(), run.version.load(Relaxed));
         if !meta.dead && !is_root(id) && v & HOT_MASK == 0 && (v >> 32) as u32 == exp {
             let m = &self.hot_misses[id as usize & 63];
@@ -111,12 +115,10 @@ impl ChainIndex {
             if let Some((p, Ok(prev))) = p.map(|p| (p, p.1.try_update(AcqRel, Relaxed, take))) {
                 let (slot, o) = (prev.trailing_zeros() as usize, (v >> 32 << 32) + id as u64);
                 let (h, ()) = (p.0[slot].get_or_init(Default::default), run.begin_update());
+                let s = h.s.as_flattened();
                 for i in 0..self.coverage_words() {
-                    let mut val = c.cell(i).map_or(0, |x| x.swap(0, Relaxed));
-                    while val != 0 {
-                        h.s.as_flattened()[val.trailing_zeros() as usize].fetch_or(1 << i, Relaxed);
-                        val &= val - 1;
-                    }
+                    let (b, m) = (c.cell(i).map_or(0, |x| x.swap(0, Relaxed)), 1 << i);
+                    (0..64).for_each(|j| _ = (b >> j & 1 != 0).then(|| s[j].fetch_or(m, Relaxed)));
                 }
                 h.witness.1.store(o, Relaxed);
                 h.witness.0.store(h.any_holder(), Relaxed);
@@ -215,6 +217,8 @@ impl ChainIndex {
         s.map_or(Changed, |()| self.link_child(i, r, u, o, h, c).map_or(l, f))
     }
 
+    /// Hot runs only: opens a step if `open`, drains, then checks `w` is the sole holder; on
+    /// failure closes the open step, whoever opened it. A cold run returns `Some` untouched.
     pub(super) fn hot_lock(&self, id: u32, w: u32, r: RunAt<'_>, open: bool) -> Option<()> {
         let f = || (open.then(|| r.begin_update()), self.drain_hot(id, HOT_MASK));
         let g = |h: &HotCoverage| ((f(), h.only(w)).1 || (r.end_update(), false).1).then_some(());
@@ -275,6 +279,37 @@ pub(super) fn with_drain_busy_hook<T>(id: u32, hits: Arc<AtomicUsize>, f: impl F
         }
     }
     DRAIN_BUSY.with(|slot| *slot.borrow_mut() = Some((id, hits)));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+
+#[cfg(test)]
+thread_local! {
+    static LOCK_SLOW_AT_META: std::cell::RefCell<Option<(u32, Arc<AtomicBool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn notify_lock_slow(id: u32) {
+    LOCK_SLOW_AT_META.with(|slot| {
+        if let Some((_, ready)) = slot.borrow().as_ref().filter(|(target, _)| *target == id) {
+            ready.store(true, Release);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn with_lock_slow_hook<T>(id: u32, ready: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCK_SLOW_AT_META.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    LOCK_SLOW_AT_META.with(|slot| *slot.borrow_mut() = Some((id, ready)));
     let _reset = Reset;
     f()
 }
