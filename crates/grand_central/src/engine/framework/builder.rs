@@ -5,7 +5,6 @@ use std::sync::Arc;
 use super::{Binding, Engine, Profile};
 use crate::{
     document::spec::Needs,
-    stages::lifecycle::lease_plugins,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
         lease::EventSet,
@@ -29,9 +28,8 @@ impl SentOf {
     }
 
     const fn sizes_sends(self) -> bool {
-        match self {
-            Self::None(sizes) | Self::Credit(_, sizes) => sizes,
-        }
+        let (Self::None(sizes) | Self::Credit(_, sizes)) = self;
+        sizes
     }
 }
 
@@ -120,22 +118,17 @@ impl Engine {
         }
         if engine.stages_hear.intersects(EventSet::LEASE) {
             let mut forwarded = Vec::new();
-            let mut push = |id, _, sized| {
-                if sized {
-                    forwarded.push(id);
-                }
-            };
-            for profile in &engine.profiles {
-                for weighted in &profile.scorers {
-                    lease_plugins(&*weighted.scorer, &mut push);
-                }
-                lease_plugins(&*profile.picker, &mut push);
+            for p in &engine.profiles {
+                p.lease_plugins(&mut |_, id, _, sized| {
+                    if sized {
+                        forwarded.push(id);
+                    }
+                });
             }
             if !forwarded.is_empty() {
                 let has = |id: usize| forwarded.contains(&id);
                 for (p, named) in engine.profiles.iter().zip(&mut engine.named_by) {
-                    named.sizes_sends =
-                        named.sizes_sends || p.filters.iter().any(|f| f.sizes_leases_when(&has));
+                    named.sizes_sends |= p.filters.iter().any(|f| f.sizes_leases_when(&has));
                 }
             }
         }

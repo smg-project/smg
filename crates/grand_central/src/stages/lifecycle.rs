@@ -64,17 +64,25 @@ pub trait Lifecycle: Send + Sync {
         None
     }
 
-    /// Visits each inner stage this stage forwards current-build lifecycle events to.
-    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle)) {
+    /// Visits each inner stage this stage forwards current-build lifecycle events to and the
+    /// events passed through. The default visits the lasting part with [`EventSet::ALL`]: a host
+    /// wrapping a plugin's scorer or picker must visit that stage here with its forwarded events,
+    /// or the engine misses fallback sizing and narrower forwarding on reload.
+    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
         if let Some(part) = self.lasting_part() {
-            visit(part);
+            visit(part, EventSet::ALL);
         }
     }
 
     #[doc(hidden)]
     fn lease_plugins(&self, mask: EventSet, depth: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
         if let Some(next) = depth.checked_sub(1) {
-            self.forwards_to(&mut |part| part.lease_plugins(mask, next, f));
+            self.forwards_to(&mut |part, events| {
+                let forwarded = mask.intersection(events);
+                if !forwarded.is_empty() {
+                    part.lease_plugins(forwarded, next, f);
+                }
+            });
         }
     }
 }
@@ -133,7 +141,7 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
         (**self).lasting_part()
     }
 
-    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle)) {
+    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
         (**self).forwards_to(visit);
     }
 

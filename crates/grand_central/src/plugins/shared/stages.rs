@@ -302,10 +302,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
 
     fn sizes_leases_when(&self, has: &dyn Fn(usize) -> bool) -> bool {
         (self.bound.sizes_leases() && has(self.bound.plugin_id()))
-            || self
-                .fallback
-                .as_deref()
-                .is_some_and(|f| f.sizes_leases_when(has))
+            || matches!(&self.fallback, Some(f) if f.sizes_leases_when(has))
     }
 
     fn retain(
@@ -591,10 +588,17 @@ macro_rules! forward_lifecycle {
                 (!self.forwards.observes.is_empty()).then_some(part)
             }
 
-            fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle)) {
-                visit(&self.forwards);
+            fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+                visit(&self.forwards, EventSet::ALL);
                 if let Some(fallback) = &self.fallback {
-                    visit(fallback);
+                    visit(fallback, EventSet::ALL);
+                }
+            }
+
+            fn lease_plugins(&self, m: EventSet, d: u8, f: &mut dyn FnMut(usize, EventSet, bool)) {
+                self.forwards.lease_plugins(m, d, f);
+                if let Some(fallback) = &self.fallback {
+                    fallback.lease_plugins(m, d, f);
                 }
             }
         }
