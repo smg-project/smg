@@ -1545,3 +1545,40 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
         ]
     );
 }
+
+#[test]
+fn calls_expectation_checks_method_counts_per_worker() {
+    let seen = Seen {
+        calls: BTreeMap::from([(
+            "idle".to_string(),
+            BTreeMap::from([
+                ("get_tokenizer".to_string(), 1),
+                ("get_model_info".to_string(), 2),
+            ]),
+        )]),
+        ..Seen::default()
+    };
+    let held = findings_of(
+        &seen,
+        "
+  - calls: { method: get_tokenizer, worker: { idle: 1 } }
+  - calls: { method: get_model_info, worker: { idle: { min: 1 } } }
+",
+    );
+    assert_eq!(held, Vec::<String>::new());
+
+    let wrong = findings_among(
+        "[{ name: idle }, { name: absent }]",
+        &seen,
+        "
+  - calls: { method: get_tokenizer, worker: { idle: 0, absent: 0 } }
+",
+    );
+    assert_eq!(
+        wrong,
+        [
+            "`absent` gave no `get_tokenizer` call count",
+            "`idle` counted 1 `get_tokenizer` call(s), where the cell expects 0",
+        ]
+    );
+}
