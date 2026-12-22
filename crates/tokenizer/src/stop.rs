@@ -2726,7 +2726,7 @@ mod tests {
         let zw_long_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::HuggingFaceTokenizer::from_file(zw_long_file.path().to_str().unwrap()).unwrap(),
         );
-        let (probes_before, bytes_before) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
         let mut dec =
             StopSequenceDecoder::new(zw_long_tok.clone(), StopSequenceConfig::default(), false);
         let mut out = String::new();
@@ -2734,7 +2734,7 @@ mod tests {
             .unwrap();
         dec.process_token_into_tracking(260, &mut out, false, None)
             .unwrap();
-        let (probes_after, bytes_after) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(out.len(), 3 + 2000 * 3);
         assert_eq!(
             dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
@@ -2745,7 +2745,7 @@ mod tests {
             0,
             "same-owner insertions must skip regex boundary probes"
         );
-        assert_eq!(bytes_after - bytes_before, 0);
+        assert_eq!(renders_after - renders_before, 0);
 
         let mut split_ids = vec![257u32];
         for _ in 0..500 {
@@ -2753,7 +2753,7 @@ mod tests {
             split_ids.push(2);
         }
         let split_expected = format!("\u{FFFD}{}", "a+d".repeat(500));
-        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
         let split_owners = zw_long_tok
             .decode_window_owners(&crate::traits::WindowOwnersQuery {
                 ids: &split_ids,
@@ -2765,14 +2765,17 @@ mod tests {
                 query_boundaries: None,
             })
             .expect("split owners");
-        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(split_owners.byte_owners.len(), split_expected.len());
         assert_eq!(probes_after - probes_before, 500);
-        assert_eq!(
-            scans_after - scans_before,
-            0,
-            "lookahead probe must not fall back to full-prefix scan"
-        );
+        assert_eq!(renders_after - renders_before, 500);
+        for k in 0..500 {
+            assert_eq!(
+                split_owners.byte_owners[4 + 3 * k],
+                split_owners.byte_owners[5 + 3 * k],
+                "the `+` before each `d` renders only with that `d`, so it belongs to it"
+            );
+        }
 
         let mixed_lb_def = serde_json::json!({
             "version": "1.0",
@@ -2796,7 +2799,7 @@ mod tests {
         let mixed_lb_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::HuggingFaceTokenizer::from_file(mixed_lb_file.path().to_str().unwrap()).unwrap(),
         );
-        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
         let mixed_owners = mixed_lb_tok
             .decode_window_owners(&crate::traits::WindowOwnersQuery {
                 ids: &split_ids,
@@ -2808,14 +2811,10 @@ mod tests {
                 query_boundaries: None,
             })
             .expect("mixed lookbehind split owners");
-        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(mixed_owners.byte_owners, split_owners.byte_owners);
         assert_eq!(probes_after - probes_before, 500);
-        assert_eq!(
-            scans_after - scans_before,
-            0,
-            "mixed lookbehind probe must stay end-anchored without full-prefix scan"
-        );
+        assert_eq!(renders_after - renders_before, 500);
 
         let keep_out_split_def = serde_json::json!({
             "version": "1.0",
@@ -2840,7 +2839,7 @@ mod tests {
             crate::HuggingFaceTokenizer::from_file(keep_out_split_file.path().to_str().unwrap())
                 .unwrap(),
         );
-        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
         let keep_out_split_owners = keep_out_split_tok
             .decode_window_owners(&crate::traits::WindowOwnersQuery {
                 ids: &split_ids,
@@ -2852,7 +2851,7 @@ mod tests {
                 query_boundaries: Some(&[0, 1]),
             })
             .expect("keep_out split owners");
-        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(
             keep_out_split_owners.byte_owners.len(),
             split_expected.len()
@@ -2862,7 +2861,7 @@ mod tests {
             0,
             "query_boundaries must skip keep-out probes on non-query split boundaries"
         );
-        assert_eq!(scans_after - scans_before, 0);
+        assert_eq!(renders_after - renders_before, 0);
         let keep_out_full_owners = keep_out_split_tok
             .decode_window_owners(&crate::traits::WindowOwnersQuery {
                 ids: &split_ids,
@@ -2891,7 +2890,8 @@ mod tests {
             assert_eq!(end_filtered, end_full);
         }
 
-        // Standalone word boundary `\b` stays on the O(1) end-anchored path even when every cut is queried.
+        // Standalone word boundary `\b` with every cut queried: one probe per cross-token insertion,
+        // each resolved against a single left-side render of its boundary.
         let wb_def = serde_json::json!({
             "version": "1.0",
             "added_tokens": [],
@@ -2917,7 +2917,7 @@ mod tests {
         wb_ids.push(2);
         let wb_cuts: Vec<usize> = (0..=wb_ids.len()).collect();
         let wb_expected = format!("{}-", "-\u{FFFD}a\u{FFFD}".repeat(500));
-        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
         let wb_owners = wb_tok
             .decode_window_owners(&crate::traits::WindowOwnersQuery {
                 ids: &wb_ids,
@@ -2929,14 +2929,10 @@ mod tests {
                 query_boundaries: Some(&wb_cuts),
             })
             .expect("word boundary owners");
-        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(wb_owners.byte_owners.len(), wb_expected.len());
         assert_eq!(probes_after - probes_before, 500);
-        assert_eq!(
-            scans_after - scans_before,
-            0,
-            "standalone word-boundary probe must not fall back to full-prefix scan"
-        );
+        assert_eq!(renders_after - renders_before, 500);
         assert_eq!(wb_owners.byte_owners[0..8], [(0, 1); 8]);
         assert_eq!(wb_owners.byte_owners[8..16], [(1, 2); 8]);
 
@@ -3227,7 +3223,7 @@ mod tests {
         let lb_only_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::HuggingFaceTokenizer::from_file(lb_only_file.path().to_str().unwrap()).unwrap(),
         );
-        let (probes_before, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
         let lb_only_owners = lb_only_tok
             .decode_window_owners(&crate::traits::WindowOwnersQuery {
                 ids: &[257, 260],
@@ -3239,9 +3235,9 @@ mod tests {
                 query_boundaries: None,
             })
             .expect("lb_only owners");
-        let (probes_after, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
         assert_eq!(probes_after - probes_before, 1);
-        assert_eq!(scans_after - scans_before, 0);
+        assert_eq!(renders_after - renders_before, 1);
         assert_eq!(lb_only_owners.byte_owners[0..4], [(0, 1); 4]);
         assert_eq!(lb_only_owners.byte_owners[4..6], [(1, 2); 2]);
 
@@ -3542,8 +3538,8 @@ mod tests {
             vec![4..5]
         );
 
-        // 33. Nonrecursive text-only replay keeps 4 chained Replace(/(?=a)|$/, "\u{FFFD}") stages
-        // over 512 marked `a` tokens bounded (thousands of stage replays, never exponential).
+        // 33. Four chained Replace(/(?=a)|$/, "\u{FFFD}") stages over 512 held, marked `a` tokens
+        // resolve in one tagged run plus at most one left-side render per boundary (no reruns).
         let deep_chain_def = serde_json::json!({
             "version": "1.0",
             "added_tokens": [],
@@ -3573,8 +3569,8 @@ mod tests {
             crate::HuggingFaceTokenizer::from_file(deep_chain_file.path().to_str().unwrap())
                 .unwrap(),
         );
-        let replays_before = crate::tracked_decode::zero_width_replay_stages();
-        let (_, scans_before) = crate::tracked_decode::zero_width_probe_stats();
+        let reruns_before = crate::tracked_decode::zero_width_reruns();
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
         let mut dec =
             StopSequenceDecoder::new(deep_chain_tok, StopSequenceConfig::default(), false);
         let mut out = String::new();
@@ -3583,21 +3579,274 @@ mod tests {
                 .unwrap();
         }
         dec.finish_into(&mut out).unwrap();
-        let replays_after = crate::tracked_decode::zero_width_replay_stages();
-        let (_, scans_after) = crate::tracked_decode::zero_width_probe_stats();
+        let reruns_after = crate::tracked_decode::zero_width_reruns();
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
         let ranges: Vec<_> = dec.drain_resolved_stop_ranges().collect();
         assert_eq!(ranges.len(), 512);
         assert_eq!(ranges[0], 0..25);
+        assert_eq!(ranges[1], 25..38);
         assert_eq!(ranges[511].end, out.len());
+        assert_eq!(reruns_after - reruns_before, 0);
         assert!(
-            replays_after - replays_before <= 512 * 10,
-            "chained replay stages exploded: got {}",
-            replays_after - replays_before
+            probes_after - probes_before <= 512 * 4,
+            "expected at most one probe per stage and boundary, got {}",
+            probes_after - probes_before
         );
+        assert!(
+            renders_after - renders_before <= 512,
+            "expected at most one left-side render per boundary, got {}",
+            renders_after - renders_before
+        );
+
+        // 34. A character spanning EOS and the next token (`é`, owned by both) leaves an insertion
+        //     only the continuation triggers to the continuation: `[0 (EOS), 3]` -> `é+h`, stop 0..2.
+        let span_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "BPE",
+                "vocab": {"\u{00C3}": 0, "\u{00A9}h": 3},
+                "merges": []
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"String": "z"}, "content": "q"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=h)"}, "content": "+"}
+                ]
+            }
+        });
+        let span_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(span_file.path(), serde_json::to_vec(&span_def).unwrap()).unwrap();
+        let span_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(span_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(span_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [0u32, 3].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "é+h");
         assert_eq!(
-            scans_after - scans_before,
-            0,
-            "pure zero-width chained replacements must stay on O(1) end-anchored probes"
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..2]
+        );
+
+        let mid_tail_vocab = serde_json::json!({
+            "##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7
+        });
+        let mid_tail_tok = |decoders: serde_json::Value| -> Arc<dyn crate::traits::Tokenizer> {
+            let def = serde_json::json!({
+                "version": "1.0",
+                "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+                "model": {
+                    "type": "WordPiece",
+                    "unk_token": "[UNK]",
+                    "continuing_subword_prefix": "##",
+                    "max_input_chars_per_word": 100,
+                    "vocab": mid_tail_vocab.clone()
+                },
+                "decoder": {"type": "Sequence", "decoders": decoders}
+            });
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), serde_json::to_vec(&def).unwrap()).unwrap();
+            Arc::new(crate::HuggingFaceTokenizer::from_file(file.path().to_str().unwrap()).unwrap())
+        };
+
+        // 35. A later stage that normalizes earlier text (`Mid` -> `mid`) still credits EOS with the
+        //     insertion it renders alone (`mid\u{FFFD}`): stop 0..6.
+        let normalize_tok = mid_tail_tok(serde_json::json!([
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "mid$"}, "content": "Mid"},
+            {"type": "Replace", "pattern": {"Regex": "(?<=id)"}, "content": "\u{FFFD}"},
+            {"type": "Replace", "pattern": {"String": "M"}, "content": "m"}
+        ]));
+        let mut dec = StopSequenceDecoder::new(normalize_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 6].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 0, None)
+                .unwrap();
+        }
+        assert_eq!(out, "mid\u{FFFD}tail");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..6]
+        );
+
+        // 36. CTC drops EOS's duplicate `aX`, so EOS alone renders nothing new: the `+` before `b`
+        //     belongs to the continuation, and only EOS's `a` is in its stop (3..4).
+        let ctc_dup_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "aX": 1, "<0x61>": 2, "<0x62>": 3}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Replace", "pattern": {"Regex": "a$"}, "content": "aX"},
+                    {"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": false},
+                    {"type": "Replace", "pattern": {"Regex": "(?=[Xb])"}, "content": "+"}
+                ]
+            }
+        });
+        let ctc_dup_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            ctc_dup_file.path(),
+            serde_json::to_vec(&ctc_dup_def).unwrap(),
+        )
+        .unwrap();
+        let ctc_dup_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(ctc_dup_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(ctc_dup_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 2, 3].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "a+Xa+b");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![3..4]
+        );
+
+        // 37. Pieces that merge only on release (`b</w>` becomes `<0x62>` and joins a byte run)
+        //     still credit EOS with the `b\K` insertion it renders alone (`ab\u{FFFD}`): stop 1..5.
+        let bpe_merge_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "<0x61>": 1, "b</w>": 2, "<0x63>": 3}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "BPEDecoder", "suffix": "</w>"},
+                    {"type": "Replace", "pattern": {"String": "b "}, "content": "<0x62>"},
+                    {"type": "ByteFallback"},
+                    {"type": "Replace", "pattern": {"Regex": "b\\K"}, "content": "\u{FFFD}"}
+                ]
+            }
+        });
+        let bpe_merge_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            bpe_merge_file.path(),
+            serde_json::to_vec(&bpe_merge_def).unwrap(),
+        )
+        .unwrap();
+        let bpe_merge_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(bpe_merge_file.path().to_str().unwrap())
+                .unwrap(),
+        );
+        let mut dec = StopSequenceDecoder::new(bpe_merge_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        for (idx, &id) in [1u32, 2, 3].iter().enumerate() {
+            dec.process_token_into_tracking(id, &mut out, idx == 1, None)
+                .unwrap();
+        }
+        assert_eq!(out, "ab\u{FFFD}c");
+        assert_eq!(
+            dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![1..5]
+        );
+
+        // 38. Sparse queries stay linear behind a trailing literal Replace: only the two insertions
+        //     at the queried EOS boundary are probed, sharing one left-side render.
+        let sparse_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1, "b": 2}
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=a)|$"}, "content": "\u{FFFD}"},
+                    {"type": "Replace", "pattern": {"Regex": "(?=a)|$"}, "content": "\u{FFFD}"},
+                    {"type": "Replace", "pattern": {"String": "z"}, "content": "q"}
+                ]
+            }
+        });
+        let sparse_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(sparse_file.path(), serde_json::to_vec(&sparse_def).unwrap()).unwrap();
+        let sparse_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(sparse_file.path().to_str().unwrap()).unwrap(),
+        );
+        let mut sparse_ids = vec![2u32];
+        sparse_ids.extend(std::iter::repeat_n(1u32, 511));
+        let sparse_expected = format!("b{}\u{FFFD}\u{FFFD}", "\u{FFFD}\u{FFFD}a".repeat(511));
+        let (probes_before, renders_before) = crate::tracked_decode::zero_width_probe_stats();
+        let sparse_owners = sparse_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &sparse_ids,
+                prefix_index: 0,
+                prefix: "",
+                emitted: &sparse_expected,
+                skip_special_tokens: false,
+                finish: Some(true),
+                query_boundaries: Some(&[0, 1]),
+            })
+            .expect("sparse owners");
+        let (probes_after, renders_after) = crate::tracked_decode::zero_width_probe_stats();
+        assert_eq!(probes_after - probes_before, 2);
+        assert_eq!(renders_after - renders_before, 1);
+        assert_eq!(sparse_owners.byte_owners[0..7], [(0, 1); 7]);
+        assert_eq!(sparse_owners.byte_owners[7], (1, 2));
+
+        // 39. A later consuming Replace that merges an insertion with a neighbor (`+t` -> `T`,
+        //     `d+` -> `D`) is decided by rerunning the chain, still against the left-side render.
+        let reruns_before = crate::tracked_decode::zero_width_reruns();
+        let merge_right_tok = mid_tail_tok(serde_json::json!([
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "(?=t)"}, "content": "+"},
+            {"type": "Replace", "pattern": {"String": "+t"}, "content": "T"}
+        ]));
+        let merge_right = merge_right_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &[1, 6],
+                prefix_index: 0,
+                prefix: "",
+                emitted: "midTail",
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
+            .expect("merge_right owners");
+        assert_eq!(merge_right.byte_owners[0..3], [(0, 1); 3]);
+        assert_eq!(merge_right.byte_owners[3], (1, 2));
+        let merge_left_tok = mid_tail_tok(serde_json::json!([
+            {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"Regex": "mid\\K"}, "content": "+"},
+            {"type": "Replace", "pattern": {"String": "d+"}, "content": "D"}
+        ]));
+        let merge_left = merge_left_tok
+            .decode_window_owners(&crate::traits::WindowOwnersQuery {
+                ids: &[1, 6],
+                prefix_index: 0,
+                prefix: "",
+                emitted: "miDtail",
+                skip_special_tokens: false,
+                finish: None,
+                query_boundaries: None,
+            })
+            .expect("merge_left owners");
+        assert_eq!(merge_left.byte_owners[0..3], [(0, 1); 3]);
+        assert_eq!(merge_left.byte_owners[3], (1, 2));
+        assert_eq!(
+            crate::tracked_decode::zero_width_reruns() - reruns_before,
+            2
         );
     }
 }

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tokenizers::{
     decoders::DecoderWrapper, pattern::Pattern, pre_tokenizers::metaspace::PrependScheme,
     utils::SysRegex, Decoder as _,
@@ -11,8 +13,8 @@ use crate::{
 #[cfg(test)]
 thread_local! {
     static ZERO_WIDTH_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ZERO_WIDTH_FULL_SCAN_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ZERO_WIDTH_REPLAY_STAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ZERO_WIDTH_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ZERO_WIDTH_RERUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -21,26 +23,27 @@ fn count_zero_width_probe() {
 }
 
 #[cfg(test)]
-fn count_zero_width_full_scan(bytes: usize) {
-    ZERO_WIDTH_FULL_SCAN_BYTES.with(|c| c.set(c.get() + bytes as u64));
+fn count_zero_width_render() {
+    ZERO_WIDTH_RENDERS.with(|c| c.set(c.get() + 1));
 }
 
 #[cfg(test)]
-fn count_zero_width_replay_stage() {
-    ZERO_WIDTH_REPLAY_STAGES.with(|c| c.set(c.get() + 1));
+fn count_zero_width_rerun() {
+    ZERO_WIDTH_RERUNS.with(|c| c.set(c.get() + 1));
 }
 
+/// Insertions checked against a left-side render, and the left-side renders decoded.
 #[cfg(test)]
 pub(crate) fn zero_width_probe_stats() -> (u64, u64) {
     (
         ZERO_WIDTH_PROBES.with(std::cell::Cell::get),
-        ZERO_WIDTH_FULL_SCAN_BYTES.with(std::cell::Cell::get),
+        ZERO_WIDTH_RENDERS.with(std::cell::Cell::get),
     )
 }
 
 #[cfg(test)]
-pub(crate) fn zero_width_replay_stages() -> u64 {
-    ZERO_WIDTH_REPLAY_STAGES.with(std::cell::Cell::get)
+pub(crate) fn zero_width_reruns() -> u64 {
+    ZERO_WIDTH_RERUNS.with(std::cell::Cell::get)
 }
 
 /// A piece of decoded text with one `(start_tok, end_tok)` half-open input-token range per byte
@@ -149,263 +152,214 @@ pub(crate) fn decode_lossy_utf8_tracked(
     (text, owners)
 }
 
-fn flatten_stages<'a>(decoder: &'a DecoderWrapper, out: &mut Vec<&'a DecoderWrapper>) {
-    match decoder {
-        DecoderWrapper::Sequence(seq) => {
-            for sub in seq.get_decoders() {
-                flatten_stages(sub, out);
-            }
-        }
-        other => out.push(other),
-    }
+const ZW_TAG: u32 = 1 << 31;
+
+type Owner = (u32, u32);
+
+fn zw_tag(ordinal: usize) -> Option<Owner> {
+    let id = u32::try_from(ordinal).ok().filter(|&id| id < ZW_TAG)?;
+    Some((ZW_TAG | id, ZW_TAG | id))
 }
 
-fn stage_always_rewrites_prefix(stage: &DecoderWrapper) -> bool {
-    match stage {
-        DecoderWrapper::Replace(_)
-        | DecoderWrapper::Strip(_)
-        | DecoderWrapper::BPE(_)
-        | DecoderWrapper::CTC(_) => true,
-        DecoderWrapper::WordPiece(wp) => wp.cleanup,
-        DecoderWrapper::Sequence(_)
-        | DecoderWrapper::Fuse(_)
-        | DecoderWrapper::ByteFallback(_)
-        | DecoderWrapper::ByteLevel(_)
-        | DecoderWrapper::Metaspace(_) => false,
-    }
+fn zw_tag_ordinal(owner: Owner) -> Option<usize> {
+    (owner.0 >= ZW_TAG && owner.0 == owner.1).then_some((owner.0 ^ ZW_TAG) as usize)
 }
 
-#[derive(Clone)]
-struct TextPiece {
+/// How a run assigns an interior zero-width insertion between two different owners: a tag
+/// resolved after the run, or its left owner for the listed (ascending) ordinals.
+enum ZeroWidthMode<'a> {
+    Tag,
+    Decide(&'a [usize]),
+}
+
+/// Every interior zero-width insertion of a run in decode order, as its `(left, right)` owners.
+struct ZeroWidthCtx<'a> {
+    mode: ZeroWidthMode<'a>,
+    events: Vec<(Owner, Owner)>,
+}
+
+struct TrackedRun {
     text: String,
-    source: (u32, u32),
+    owners: Vec<Owner>,
+    events: Vec<(Owner, Owner)>,
 }
 
-enum ReplayedPrefix {
-    NotNeeded,
-    Removed,
-    Text(String),
-}
-
-fn union_text_sources(pieces: &[TextPiece]) -> (u32, u32) {
-    let mut start = u32::MAX;
-    let mut end = 0u32;
-    for p in pieces {
-        start = start.min(p.source.0);
-        end = end.max(p.source.1);
-    }
-    if start == u32::MAX {
-        (0, 0)
-    } else {
-        (start, end)
-    }
-}
-
-fn close_text_byte_run(
-    bytes: &mut Vec<u8>,
-    sources: &mut Vec<(u32, u32)>,
-    out: &mut Vec<TextPiece>,
-) {
-    if bytes.is_empty() {
-        return;
-    }
-    if let Ok(valid) = std::str::from_utf8(bytes) {
-        out.push(TextPiece {
-            text: valid.to_string(),
-            source: union_owners(sources),
-        });
-    } else {
-        for &source in sources.iter() {
-            out.push(TextPiece {
-                text: "\u{FFFD}".to_string(),
-                source,
-            });
-        }
-    }
-    bytes.clear();
-    sources.clear();
-}
-
-fn replay_stage_text(stage: &DecoderWrapper, pieces: Vec<TextPiece>) -> Option<Vec<TextPiece>> {
-    #[cfg(test)]
-    count_zero_width_replay_stage();
-    if pieces.is_empty() {
-        return Some(pieces);
-    }
-    match stage {
-        DecoderWrapper::Sequence(seq) => {
-            let mut cur = pieces;
-            for sub in seq.get_decoders() {
-                cur = replay_stage_text(sub, cur)?;
-            }
-            Some(cur)
-        }
-        DecoderWrapper::Fuse(_) | DecoderWrapper::ByteLevel(_) => {
-            let source = union_text_sources(&pieces);
-            let texts: Vec<String> = pieces.into_iter().map(|p| p.text).collect();
-            let out = stage.decode_chain(texts).ok()?;
-            Some(
-                out.into_iter()
-                    .map(|text| TextPiece { text, source })
-                    .collect(),
-            )
-        }
-        DecoderWrapper::Replace(_)
-        | DecoderWrapper::Strip(_)
-        | DecoderWrapper::Metaspace(_)
-        | DecoderWrapper::WordPiece(_)
-        | DecoderWrapper::BPE(_) => {
-            let (texts, sources): (Vec<String>, Vec<(u32, u32)>) =
-                pieces.into_iter().map(|p| (p.text, p.source)).unzip();
-            let out = stage.decode_chain(texts).ok()?;
-            if out.len() != sources.len() {
-                return None;
-            }
-            Some(
-                out.into_iter()
-                    .zip(sources)
-                    .map(|(text, source)| TextPiece { text, source })
-                    .collect(),
-            )
-        }
-        DecoderWrapper::ByteFallback(_) => {
-            let mut out = Vec::with_capacity(pieces.len());
-            let mut run_bytes = Vec::new();
-            let mut run_sources = Vec::new();
-            for piece in pieces {
-                if let Some(byte) = byte_token(&piece.text) {
-                    run_bytes.push(byte);
-                    run_sources.push(piece.source);
-                } else {
-                    close_text_byte_run(&mut run_bytes, &mut run_sources, &mut out);
-                    out.push(piece);
-                }
-            }
-            close_text_byte_run(&mut run_bytes, &mut run_sources, &mut out);
-            Some(out)
-        }
-        DecoderWrapper::CTC(ctc) => {
-            let mut deduped: Vec<TextPiece> = Vec::with_capacity(pieces.len());
-            for piece in pieces {
-                if let Some(prev) = deduped.last_mut().filter(|p| p.text == piece.text) {
-                    prev.source = (
-                        prev.source.0.min(piece.source.0),
-                        prev.source.1.max(piece.source.1),
-                    );
-                } else {
-                    deduped.push(piece);
-                }
-            }
-            let mut out = Vec::with_capacity(deduped.len());
-            for mut piece in deduped {
-                piece.text = piece.text.replace(&ctc.pad_token, "");
-                if ctc.cleanup {
-                    for (pat, repl) in CLEANUP_RULES {
-                        piece.text = piece.text.replace(pat, repl);
-                    }
-                    piece.text = piece.text.replace(&ctc.word_delimiter_token, " ");
-                }
-                if !piece.text.is_empty() {
-                    out.push(piece);
-                }
-            }
-            Some(out)
-        }
-    }
-}
-
-struct PrefixReplay<'a> {
-    preceding: &'a [&'a DecoderWrapper],
-    initial: &'a [TextPiece],
-    always_replay: bool,
-    has_byte_fallback: bool,
-}
-
-impl<'a> PrefixReplay<'a> {
-    fn replay_for(&self, left_end: usize, piece_source: (u32, u32)) -> Option<ReplayedPrefix> {
-        let needs_replay = self.always_replay
-            || (self.has_byte_fallback
-                && left_end > 0
-                && left_end < self.initial.len()
-                && byte_token(&self.initial[left_end - 1].text).is_some()
-                && byte_token(&self.initial[left_end].text).is_some());
-        if !needs_replay {
-            return Some(ReplayedPrefix::NotNeeded);
-        }
-        let end = left_end.min(self.initial.len());
-        let mut cur = self.initial[..end].to_vec();
-        for &stage in self.preceding {
-            cur = replay_stage_text(stage, cur)?;
-        }
-        match cur.into_iter().rev().find(|p| p.source.1 > piece_source.0) {
-            Some(matched) => Some(ReplayedPrefix::Text(matched.text)),
-            None => Some(ReplayedPrefix::Removed),
-        }
-    }
-}
-
-fn run_stages(
-    stages: &[&DecoderWrapper],
+fn run_tracked(
+    decoder: &DecoderWrapper,
     pieces: Vec<TrackedPiece>,
     finish: bool,
-    cuts: Option<&[u32]>,
-) -> Option<Vec<TrackedPiece>> {
-    let has_adjacent_byte_tokens = pieces
-        .windows(2)
-        .any(|w| byte_token(&w[0].text).is_some() && byte_token(&w[1].text).is_some());
-    let mut seen_rewrite = false;
-    let mut seen_byte_fallback = false;
-    let mut needs_snapshot = false;
-    for &stage in stages {
-        if matches!(stage, DecoderWrapper::Replace(_))
-            && (seen_rewrite || (seen_byte_fallback && has_adjacent_byte_tokens))
-        {
-            needs_snapshot = true;
-            break;
-        }
-        seen_rewrite |= stage_always_rewrites_prefix(stage);
-        seen_byte_fallback |= matches!(stage, DecoderWrapper::ByteFallback(_));
+    mode: ZeroWidthMode<'_>,
+) -> Option<TrackedRun> {
+    let mut ctx = ZeroWidthCtx {
+        mode,
+        events: Vec::new(),
+    };
+    let final_pieces = apply_stage(decoder, pieces, finish, &mut ctx)?;
+    let total: usize = final_pieces.iter().map(|p| p.text.len()).sum();
+    let mut text = String::with_capacity(total);
+    let mut owners = Vec::with_capacity(total);
+    for piece in final_pieces {
+        text.push_str(&piece.text);
+        owners.extend_from_slice(&piece.owners);
     }
-    let initial: Option<Vec<TextPiece>> = needs_snapshot.then(|| {
-        pieces
-            .iter()
-            .map(|p| TextPiece {
-                text: p.text.clone(),
-                source: p.source,
-            })
-            .collect()
-    });
-    let mut has_later_replace = vec![false; stages.len()];
-    let mut seen_later_replace = false;
-    for idx in (0..stages.len()).rev() {
-        has_later_replace[idx] = seen_later_replace;
-        seen_later_replace |= matches!(stages[idx], DecoderWrapper::Replace(_));
+    Some(TrackedRun {
+        text,
+        owners,
+        events: ctx.events,
+    })
+}
+
+fn may_insert_zero_width(decoder: &DecoderWrapper) -> bool {
+    match decoder {
+        DecoderWrapper::Sequence(seq) => seq.get_decoders().iter().any(may_insert_zero_width),
+        DecoderWrapper::Replace(rule) => {
+            !rule.content.is_empty()
+                && serde_json::to_value(rule).is_ok_and(|v| {
+                    v["pattern"]["Regex"].is_string() || v["pattern"]["String"] == ""
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Common prefix length of `text` and the real decoder's render of the pieces wholly before
+/// dense token `boundary`.
+fn left_render_prefix(
+    decoder: &DecoderWrapper,
+    initial: &[TrackedPiece],
+    boundary: u32,
+    text: &str,
+) -> usize {
+    let left: Vec<String> = initial
+        .iter()
+        .take_while(|p| p.source.1 <= boundary)
+        .map(|p| p.text.clone())
+        .collect();
+    if left.is_empty() {
+        return 0;
+    }
+    #[cfg(test)]
+    count_zero_width_render();
+    decoder.decode(left).map_or(0, |render| {
+        render
+            .bytes()
+            .zip(text.bytes())
+            .take_while(|(a, b)| a == b)
+            .count()
+    })
+}
+
+struct InsertionJudge<'a> {
+    decoder: &'a DecoderWrapper,
+    initial: &'a [TrackedPiece],
+    cuts: Option<&'a [u32]>,
+    rendered: HashMap<u32, usize>,
+}
+
+impl InsertionJudge<'_> {
+    fn relevant(&self, left: Owner, right: Owner) -> bool {
+        left != right
+            && self
+                .cuts
+                .is_none_or(|c| owners_separated_by_cuts(left, right, c))
     }
 
-    let mut cur = pieces;
-    let mut always_replay = false;
-    let mut has_byte_fallback = false;
-    for (idx, &stage) in stages.iter().enumerate() {
-        let replay = initial.as_deref().and_then(|init| {
-            (always_replay || (has_byte_fallback && has_adjacent_byte_tokens)).then_some(
-                PrefixReplay {
-                    preceding: &stages[..idx],
-                    initial: init,
-                    always_replay,
-                    has_byte_fallback,
-                },
-            )
-        });
-        let stage_cuts = (!has_later_replace[idx]).then_some(cuts).flatten();
-        cur = apply_single_stage(stage, cur, finish, stage_cuts, replay.as_ref())?;
-        always_replay |= stage_always_rewrites_prefix(stage);
-        has_byte_fallback |= matches!(stage, DecoderWrapper::ByteFallback(_));
+    /// Whether the pieces before dense token `boundary` alone render `text` through `last`, the
+    /// insertion's last surviving byte.
+    fn covers(&mut self, boundary: u32, last: Option<usize>, text: &str) -> bool {
+        let Some(last) = last else {
+            return false;
+        };
+        #[cfg(test)]
+        count_zero_width_probe();
+        let (decoder, initial) = (self.decoder, self.initial);
+        *self
+            .rendered
+            .entry(boundary)
+            .or_insert_with(|| left_render_prefix(decoder, initial, boundary, text))
+            > last
     }
-    Some(cur)
+}
+
+/// Resolves a tagged run's insertions in order, or `None` when a stage merged a tagged byte
+/// with other bytes, so that its owner depends on an undecided insertion.
+fn resolve_tags(run: &TrackedRun, judge: &mut InsertionJudge<'_>) -> Option<Vec<Owner>> {
+    let merged = |o: &Owner| o.1 >= ZW_TAG && zw_tag_ordinal(*o).is_none();
+    let events = run.events.iter().flat_map(|(left, right)| [left, right]);
+    if run.owners.iter().chain(events).any(merged) {
+        return None;
+    }
+    let mut last = vec![None; run.events.len()];
+    for (pos, &owner) in run.owners.iter().enumerate() {
+        if let Some(ordinal) = zw_tag_ordinal(owner) {
+            *last.get_mut(ordinal)? = Some(pos);
+        }
+    }
+    let resolve = |owner: Owner, resolved: &[Owner]| match zw_tag_ordinal(owner) {
+        Some(ordinal) => resolved.get(ordinal).copied(),
+        None => Some(owner),
+    };
+    let mut resolved: Vec<Owner> = Vec::with_capacity(run.events.len());
+    for (ordinal, &(left, right)) in run.events.iter().enumerate() {
+        let (left, right) = (resolve(left, &resolved)?, resolve(right, &resolved)?);
+        let take_left =
+            judge.relevant(left, right) && judge.covers(right.0, last[ordinal], &run.text);
+        resolved.push(if take_left { left } else { right });
+    }
+    run.owners
+        .iter()
+        .map(|&owner| resolve(owner, &resolved))
+        .collect()
+}
+
+/// Decides each insertion in order by rerunning the chain with it on its left owner, which
+/// stays exact when a stage merges an inserted byte with others.
+fn decide_by_reruns(
+    decoder: &DecoderWrapper,
+    initial: &[TrackedPiece],
+    finish: bool,
+    judge: &mut InsertionJudge<'_>,
+) -> Option<(String, Vec<Owner>)> {
+    let mut lefts = Vec::new();
+    let mut run = run_tracked(
+        decoder,
+        initial.to_vec(),
+        finish,
+        ZeroWidthMode::Decide(&lefts),
+    )?;
+    let mut ordinal = 0;
+    while ordinal < run.events.len() {
+        let (left, right) = run.events[ordinal];
+        if judge.relevant(left, right) {
+            #[cfg(test)]
+            count_zero_width_rerun();
+            lefts.push(ordinal);
+            let trial = run_tracked(
+                decoder,
+                initial.to_vec(),
+                finish,
+                ZeroWidthMode::Decide(&lefts),
+            )?;
+            let last = run
+                .owners
+                .iter()
+                .zip(&trial.owners)
+                .rposition(|(a, b)| a != b);
+            if judge.covers(right.0, last, &run.text) {
+                run = trial;
+            } else {
+                lefts.pop();
+            }
+        }
+        ordinal += 1;
+    }
+    Some((run.text, run.owners))
 }
 
 /// Runs `pieces` through `decoder` (or space-joins them when `None`), returning the final text
-/// and per-byte `(start_tok, end_tok)` ownership ranges.
+/// and per-byte `(start_tok, end_tok)` ownership ranges. A zero-width regex insertion between
+/// two owners goes left only when the real decoder renders it from the pieces before the right
+/// owner alone; only insertions that `cuts` tells apart are checked.
 pub(crate) fn decode_chain_tracked(
     decoder: Option<&DecoderWrapper>,
     pieces: Vec<TrackedPiece>,
@@ -426,33 +380,37 @@ pub(crate) fn decode_chain_tracked(
         }
         return Some((text, owners));
     };
-    let mut stages = Vec::new();
-    flatten_stages(decoder, &mut stages);
-    let final_pieces = run_stages(&stages, pieces, finish, cuts)?;
-    let total: usize = final_pieces.iter().map(|p| p.text.len()).sum();
-    let mut text = String::with_capacity(total);
-    let mut owners = Vec::with_capacity(total);
-    for piece in final_pieces {
-        text.push_str(&piece.text);
-        owners.extend_from_slice(&piece.owners);
+    if !may_insert_zero_width(decoder) {
+        let run = run_tracked(decoder, pieces, finish, ZeroWidthMode::Decide(&[]))?;
+        return Some((run.text, run.owners));
     }
-    Some((text, owners))
+    let initial = pieces.clone();
+    let mut judge = InsertionJudge {
+        decoder,
+        initial: &initial,
+        cuts,
+        rendered: HashMap::new(),
+    };
+    let tagged = run_tracked(decoder, pieces, finish, ZeroWidthMode::Tag)?;
+    if let Some(owners) = resolve_tags(&tagged, &mut judge) {
+        return Some((tagged.text, owners));
+    }
+    decide_by_reruns(decoder, &initial, finish, &mut judge)
 }
 
-fn apply_single_stage(
+fn apply_stage(
     decoder: &DecoderWrapper,
     pieces: Vec<TrackedPiece>,
     finish: bool,
-    cuts: Option<&[u32]>,
-    replay: Option<&PrefixReplay<'_>>,
+    ctx: &mut ZeroWidthCtx<'_>,
 ) -> Option<Vec<TrackedPiece>> {
     match decoder {
         DecoderWrapper::Sequence(seq) => {
-            let mut sub_stages = Vec::new();
+            let mut cur = pieces;
             for sub in seq.get_decoders() {
-                flatten_stages(sub, &mut sub_stages);
+                cur = apply_stage(sub, cur, finish, ctx)?;
             }
-            run_stages(&sub_stages, pieces, finish, cuts)
+            Some(cur)
         }
         DecoderWrapper::Fuse(_) => {
             let source = union_sources(&pieces);
@@ -477,7 +435,7 @@ fn apply_single_stage(
         ),
         DecoderWrapper::ByteFallback(_) => Some(apply_byte_fallback(pieces)),
         DecoderWrapper::ByteLevel(_) => Some(vec![apply_byte_level(pieces, finish)]),
-        DecoderWrapper::Replace(rule) => apply_replace(pieces, rule, cuts, replay),
+        DecoderWrapper::Replace(rule) => apply_replace(pieces, rule, ctx),
         DecoderWrapper::Metaspace(ms) => {
             let marker = ms.get_replacement();
             let drop_first = ms.get_prepend_scheme() != PrependScheme::Never;
@@ -617,108 +575,6 @@ fn apply_byte_level(pieces: Vec<TrackedPiece>, finish: bool) -> TrackedPiece {
     }
 }
 
-struct RegexProbes<'a> {
-    regex: &'a SysRegex,
-    zero_width_at_end: Option<SysRegex>,
-    needs_verify_on_hit: bool,
-}
-
-fn compile_wrapped_regex(prefix: &str, expr: &str, suffix: &str) -> Option<SysRegex> {
-    SysRegex::new(&format!("{prefix}{expr}{suffix}"))
-        .ok()
-        .or_else(|| SysRegex::new(&format!("{prefix}{expr}\n{suffix}")).ok())
-}
-
-fn has_unescaped_esc(expr: &str, target: u8) -> bool {
-    let bytes = expr.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let mut slashes = 0usize;
-            while i < bytes.len() && bytes[i] == b'\\' {
-                slashes += 1;
-                i += 1;
-            }
-            if slashes & 1 == 1 && i < bytes.len() && bytes[i] == target {
-                return true;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-fn has_unescaped_char(expr: &str, target: u8) -> bool {
-    let bytes = expr.as_bytes();
-    let mut slashes = 0usize;
-    for &b in bytes {
-        if b == b'\\' {
-            slashes += 1;
-        } else {
-            if b == target && slashes & 1 == 0 {
-                return true;
-            }
-            slashes = 0;
-        }
-    }
-    false
-}
-
-fn is_pure_zero_width(expr: &str) -> bool {
-    let bytes = expr.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'^' | b'$' | b'|' => i += 1,
-            b'\\' => {
-                if i + 1 >= bytes.len() {
-                    return false;
-                }
-                if !matches!(bytes[i + 1], b'b' | b'B' | b'A' | b'z' | b'Z') {
-                    return false;
-                }
-                i += 2;
-            }
-            b'(' => {
-                let start = if bytes[i..].starts_with(b"(?=") || bytes[i..].starts_with(b"(?!") {
-                    i + 3
-                } else if bytes[i..].starts_with(b"(?<=") || bytes[i..].starts_with(b"(?<!") {
-                    i + 4
-                } else {
-                    return false;
-                };
-                let mut depth = 1usize;
-                let mut j = start;
-                while j < bytes.len() && depth > 0 {
-                    match bytes[j] {
-                        b'\\' => {
-                            j += 2;
-                            continue;
-                        }
-                        b'[' | b'#' => return false,
-                        b'(' => {
-                            if bytes[j..].starts_with(b"(?#") {
-                                return false;
-                            }
-                            depth += 1;
-                        }
-                        b')' => depth -= 1,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                if depth != 0 {
-                    return false;
-                }
-                i = j;
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
 // Owners on the same side of every cut, by `c <= start` and by `c < end`, answer each
 // `partition_point` in `sequence::resolve_window_marks` alike, so either may own an insertion.
 fn owners_separated_by_cuts(left: (u32, u32), right: (u32, u32), cuts: &[u32]) -> bool {
@@ -727,117 +583,26 @@ fn owners_separated_by_cuts(left: (u32, u32), right: (u32, u32), cuts: &[u32]) -
     start_bucket(left.0) != start_bucket(right.0) || end_bucket(left.1) != end_bucket(right.1)
 }
 
-impl<'a> RegexProbes<'a> {
-    fn new(regex: &'a SysRegex, expr: &str) -> Self {
-        let needs_full_prefix = has_unescaped_esc(expr, b'K')
-            || has_unescaped_esc(expr, b'G')
-            || expr.contains("\\g<0>")
-            || expr.contains("\\g'0'")
-            || expr.contains("(?R)")
-            || expr.contains("(?0)");
-        let pure_zero_width = !needs_full_prefix && is_pure_zero_width(expr);
-        let needs_verify_on_hit = !pure_zero_width
-            && (has_unescaped_char(expr, b'$')
-                || has_unescaped_esc(expr, b'z')
-                || has_unescaped_esc(expr, b'Z')
-                || has_unescaped_esc(expr, b'b')
-                || has_unescaped_esc(expr, b'B')
-                || expr.contains("(?=")
-                || expr.contains("(?!")
-                || expr.contains("(?~"));
-        // `\z(?=(?:expr)\z)\z` has fixed match length 0 with a trailing `\z`, so Oniguruma
-        // jumps directly to `end` in O(1) while preserving the full prefix for lookbehinds/anchors.
-        let zero_width_at_end = if needs_full_prefix {
-            None
-        } else {
-            compile_wrapped_regex("\\z(?=(?:", expr, ")\\z)\\z")
-        };
-        Self {
-            regex,
-            zero_width_at_end,
-            needs_verify_on_hit,
-        }
-    }
-
-    fn left_matches_at(&self, prefix: &str) -> bool {
-        let end = prefix.len();
-        #[cfg(test)]
-        count_zero_width_probe();
-        if let Some(re) = &self.zero_width_at_end {
-            if re.find_iter(prefix).next() != Some((end, end)) {
-                return false;
-            }
-            if !self.needs_verify_on_hit {
-                return true;
-            }
-        }
-        #[cfg(test)]
-        count_zero_width_full_scan(end);
-        self.regex
-            .find_iter(prefix)
-            .any(|(s, e)| s == end && e == end)
-    }
-
-    fn left_matches_replayed(
-        &self,
-        replayed_text: &str,
-        expected_before: &str,
-        content: &str,
-    ) -> bool {
-        #[cfg(test)]
-        count_zero_width_probe();
-        #[cfg(test)]
-        count_zero_width_full_scan(replayed_text.len());
-        let Ok(matches) = self.regex.find_matches(replayed_text) else {
-            return false;
-        };
-        let mut out_pos = 0usize;
-        for ((s, e), is_match) in matches {
-            if !is_match {
-                let seg = &replayed_text[s..e];
-                if !expected_before[out_pos..].starts_with(seg) {
-                    return false;
-                }
-                out_pos += seg.len();
-            } else if out_pos == expected_before.len() {
-                return true;
-            } else if !expected_before[out_pos..].starts_with(content) {
-                return false;
-            } else {
-                out_pos += content.len();
-            }
-        }
-        false
-    }
-}
-
 fn apply_replace(
     mut pieces: Vec<TrackedPiece>,
     rule: &tokenizers::normalizers::Replace,
-    cuts: Option<&[u32]>,
-    replay: Option<&PrefixReplay<'_>>,
+    ctx: &mut ZeroWidthCtx<'_>,
 ) -> Option<Vec<TrackedPiece>> {
     let serialized = serde_json::to_value(rule).ok()?;
     let pattern = &serialized["pattern"];
-    if let Some(literal) = pattern["String"].as_str() {
-        if !literal.is_empty() {
+    let expr = match pattern["String"].as_str() {
+        Some(literal) if !literal.is_empty() => {
             for piece in &mut pieces {
                 replace_literal(piece, literal, &rule.content);
             }
             return Some(pieces);
         }
-        let regex = SysRegex::new("").ok()?;
-        let probes = RegexProbes::new(&regex, "");
-        for piece in &mut pieces {
-            replace_regex(piece, &probes, &rule.content, cuts, replay)?;
-        }
-        return Some(pieces);
-    }
-    let expr = pattern["Regex"].as_str()?;
+        Some(_) => "",
+        None => pattern["Regex"].as_str()?,
+    };
     let regex = SysRegex::new(expr).ok()?;
-    let probes = RegexProbes::new(&regex, expr);
     for piece in &mut pieces {
-        replace_regex(piece, &probes, &rule.content, cuts, replay)?;
+        replace_regex(piece, &regex, &rule.content, ctx)?;
     }
     Some(pieces)
 }
@@ -935,12 +700,11 @@ fn replace_literal(piece: &mut TrackedPiece, pattern: &str, content: &str) {
 
 fn replace_regex(
     piece: &mut TrackedPiece,
-    probes: &RegexProbes<'_>,
+    regex: &SysRegex,
     content: &str,
-    cuts: Option<&[u32]>,
-    replay: Option<&PrefixReplay<'_>>,
+    ctx: &mut ZeroWidthCtx<'_>,
 ) -> Option<()> {
-    let matches = probes.regex.find_matches(&piece.text).ok()?;
+    let matches = regex.find_matches(&piece.text).ok()?;
     let mut new_text = String::with_capacity(piece.text.len());
     let mut new_owners = Vec::with_capacity(piece.owners.len());
     for ((start, stop), is_match) in matches {
@@ -960,33 +724,20 @@ fn replace_regex(
                 piece.owners.first().copied().unwrap_or(piece.source)
             } else if start == piece.text.len() {
                 piece.owners.last().copied().unwrap_or(piece.source)
-            } else if piece.owners[start - 1] == piece.owners[start]
-                || cuts.is_some_and(|c| {
-                    !owners_separated_by_cuts(piece.owners[start - 1], piece.owners[start], c)
-                })
-            {
-                piece.owners[start]
             } else {
-                let left_owner = piece.owners[start - 1];
-                let raw_prefix = &piece.text[..start];
-                let replayed = match replay {
-                    Some(r) => r.replay_for(left_owner.1 as usize, piece.source)?,
-                    None => ReplayedPrefix::NotNeeded,
-                };
-                let left_owns = match replayed {
-                    ReplayedPrefix::Removed => false,
-                    ReplayedPrefix::NotNeeded => probes.left_matches_at(raw_prefix),
-                    ReplayedPrefix::Text(text) if text == raw_prefix => {
-                        probes.left_matches_at(raw_prefix)
-                    }
-                    ReplayedPrefix::Text(text) => {
-                        probes.left_matches_replayed(&text, &new_text, content)
-                    }
-                };
-                if left_owns {
-                    left_owner
+                let (left, right) = (piece.owners[start - 1], piece.owners[start]);
+                let ordinal = ctx.events.len();
+                ctx.events.push((left, right));
+                if left == right {
+                    right
                 } else {
-                    piece.owners[start]
+                    match ctx.mode {
+                        ZeroWidthMode::Tag => zw_tag(ordinal)?,
+                        ZeroWidthMode::Decide(lefts) if lefts.binary_search(&ordinal).is_ok() => {
+                            left
+                        }
+                        ZeroWidthMode::Decide(_) => right,
+                    }
                 }
             };
             new_text.push_str(content);
