@@ -4803,8 +4803,19 @@ async fn session_cancelled_provisional_decode_after_ended_prefill_frees_controll
             ..Completed::default()
         }));
 
-        // Redial while live_pending is still live and unaccepted.
+        // Redial while live_pending is still live and unaccepted, read only the intermediate
+        // Hello (leaving the whole-pair release unread), then redial again so hand_back must keep
+        // the release across a second disconnect.
         let _old = peer.redial_speaking(8, PAGED_FROM);
+        let mid_frame = within(peer.reports.next())
+            .await
+            .expect("intermediate redial hello");
+        let Some(gateway_frame::Frame::Hello(ref mid_hello)) = mid_frame.frame else {
+            panic!("expected intermediate Hello, got {mid_frame:?}");
+        };
+        assert!(!mid_hello.resume, "ticket 500 keeps Hello.resume false");
+        assert_eq!(mid_hello.lease_count, 0, "pruned pair is not listed");
+        let _mid = peer.redial_speaking(8, PAGED_FROM);
         let (second_tx, second_rx) = mpsc::channel(16);
         let mut second_in = client
             .session(stating(ReceiverStream::new(second_rx)))
@@ -5130,6 +5141,301 @@ fn retiring_decode_mark_waker_drops_outside_state_lock() {
                 dropped4.load(Ordering::SeqCst),
                 "State::listed must drop lapsed Mark waker outside Shared::state"
             );
+        },
+    );
+}
+
+#[test]
+fn dropping_report_stream_closes_receiver_under_state_lock() {
+    block_paused_in_thread(
+        "dropping_report_stream_closes_receiver_under_state_lock",
+        || async {
+            let mut peer = Peer::patient(8);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+
+            for (req_id, lease_id) in [(1u8, 201u64), (2, 202), (3, 203)] {
+                let pending = link
+                    .shared
+                    .begin_kept(request(req_id), None, 0)
+                    .expect("single queued");
+                let _ = within(peer.requests.next()).await.expect("single sent");
+                link.shared.read_decide(
+                    session,
+                    DecideAnswer {
+                        request_id: vec![req_id],
+                        term: WELCOME_TERM,
+                        answer: Some(picked_single(lease_id, 70)),
+                        encode: None,
+                    },
+                );
+                let _ = within(pending.wait()).await.expect("single delivered");
+            }
+
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let mark = link.waits_put_out(201).expect("lease 201 wait mark");
+            let (_, waker) = drop_waker({
+                let link = link.clone();
+                let hook_ran = Arc::clone(&hook_ran);
+                move || {
+                    hook_ran.store(true, Ordering::SeqCst);
+                    link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                        lease_id: 202,
+                        side: Side::Single.into(),
+                        ..Completed::default()
+                    }));
+                }
+            });
+            let mut cx = Context::from_waker(&waker);
+            assert!(mark.poll_put_out(&mut cx).is_pending());
+            drop(waker);
+            mark.ended();
+            drop(mark);
+
+            {
+                let mut state = link.shared.state();
+                state.line.push_back((
+                    Instant::now(),
+                    gateway_frame::Frame::Completed(Completed {
+                        lease_id: 201,
+                        side: Side::Single.into(),
+                        ..Completed::default()
+                    }),
+                    true,
+                ));
+                for idx in 1..LINE {
+                    state.line.push_back((
+                        Instant::now(),
+                        gateway_frame::Frame::Completed(Completed {
+                            lease_id: 10_000 + idx as u64,
+                            side: Side::Single.into(),
+                            ..Completed::default()
+                        }),
+                        true,
+                    ));
+                }
+            }
+
+            // Queue one unread frame so Unread::drop -> hand_back evicts lease 201's Mark into
+            // retired; its DropWaker sends Completed(202) after Shared::state unlocks.
+            link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                lease_id: 203,
+                side: Side::Single.into(),
+                ..Completed::default()
+            }));
+            assert!(!hook_ran.load(Ordering::SeqCst));
+
+            peer.reports = Box::pin(tokio_stream::empty());
+
+            assert!(
+                hook_ran.load(Ordering::SeqCst),
+                "retired mark drop must run concurrent completion after unlocking Shared::state"
+            );
+            assert!(
+                link.shared.state().leases.contains_key(&202),
+                "concurrent completion must not remove lease 202 into a detached report receiver"
+            );
+            assert!(
+                link.shared.state().line.iter().any(|(_, frame, _)| matches!(
+                    frame,
+                    gateway_frame::Frame::Completed(done) if done.lease_id == 202
+                )),
+                "concurrent completion must wait in state.line once Unread::drop closes the receiver"
+            );
+
+            let _old = peer.redial(8);
+            let first = within(peer.reports.next()).await.expect("redial hello");
+            let Some(gateway_frame::Frame::Hello(ref said_hello)) = first.frame else {
+                panic!("expected Hello, got {first:?}");
+            };
+            if said_hello.lease_count > 0 {
+                let _ = within(peer.reports.next()).await.expect("hello page");
+            }
+            let replayed = within(async {
+                let mut frames = Vec::with_capacity(LINE);
+                for _ in 0..LINE {
+                    frames.push(peer.reports.next().await.expect("replayed report").frame);
+                }
+                frames
+            })
+            .await;
+            assert!(
+                replayed.iter().any(|frame| matches!(
+                    frame,
+                    Some(gateway_frame::Frame::Completed(done)) if done.lease_id == 202
+                )),
+                "replayed stream must still deliver lease 202's completion"
+            );
+            assert!(poll(pin!(peer.reports.next())).is_pending());
+            assert!(link.shared.state().leases.is_empty());
+        },
+    );
+}
+
+#[test]
+fn redial_with_two_panicking_retired_marks_contains_second_panic() {
+    block_in_thread(
+        "redial_with_two_panicking_retired_marks_contains_second_panic",
+        || async {
+            let mut peer = Peer::speaking(8, PAGED_FROM);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+
+            let ran1 = Arc::new(AtomicBool::new(false));
+            let ran2 = Arc::new(AtomicBool::new(false));
+            let mut live_pendings = Vec::new();
+
+            for (lease_id, pair_req, decode_req, ran, msg) in [
+                (301u64, 1u8, 2u8, Arc::clone(&ran1), "redial-mark-1"),
+                (302u64, 3u8, 4u8, Arc::clone(&ran2), "redial-mark-2"),
+            ] {
+                let pair = link
+                    .shared
+                    .begin_kept(request(pair_req), None, 0)
+                    .expect("pair queued");
+                let _ = within(peer.requests.next()).await.expect("pair sent");
+                link.shared.read_decide(
+                    session,
+                    DecideAnswer {
+                        request_id: vec![pair_req],
+                        term: WELCOME_TERM,
+                        answer: Some(picked_prefill_with_chosen_decode(lease_id, 70, 80)),
+                        encode: None,
+                    },
+                );
+                let _ = within(pair.wait()).await.expect("pair delivered");
+                let mark = link.waits_put_out(lease_id).expect("pair wait mark");
+                let (_, waker) = drop_waker(move || {
+                    ran.store(true, Ordering::SeqCst);
+                    panic_any(msg);
+                });
+                let mut cx = Context::from_waker(&waker);
+                assert!(mark.poll_put_out(&mut cx).is_pending());
+                drop(waker);
+                mark.ended();
+                drop(mark);
+
+                let live_pending = link
+                    .shared
+                    .begin_kept(
+                        DecideRequest {
+                            decode_of: Some(lease_id),
+                            ..request(decode_req)
+                        },
+                        None,
+                        0,
+                    )
+                    .expect("decode_of queued");
+                let _ = within(peer.requests.next()).await.expect("decode_of sent");
+                link.shared.read_decide(
+                    session,
+                    DecideAnswer {
+                        request_id: vec![decode_req],
+                        term: WELCOME_TERM,
+                        answer: Some(picked_decode_call(lease_id, 70, 82)),
+                        encode: None,
+                    },
+                );
+                link.queue_frame(gateway_frame::Frame::Completed(Completed {
+                    lease_id,
+                    side: Side::Prefill.into(),
+                    ..Completed::default()
+                }));
+                live_pendings.push(live_pending);
+            }
+
+            assert!(!ran1.load(Ordering::SeqCst));
+            assert!(!ran2.load(Ordering::SeqCst));
+
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _ = peer.redial_speaking(8, PAGED_FROM);
+            }));
+            let payload = panicked.expect_err("first panicking retired mark must resume");
+            assert!(matches!(
+                panic_str(payload.as_ref()),
+                Some("redial-mark-1" | "redial-mark-2")
+            ));
+            assert!(
+                ran1.load(Ordering::SeqCst) && ran2.load(Ordering::SeqCst),
+                "both retired mark waker destructors must run without double-panic abort"
+            );
+            assert!(!link.stands());
+            assert!(link.shared.state().seated.is_none());
+            for pending in live_pendings {
+                assert!(matches!(
+                    within(pending.wait()).await,
+                    Err(DecisionUnavailable::Ended)
+                ));
+            }
+            let _recovered = peer.redial_speaking(8, PAGED_FROM);
+            assert!(link.stands());
+        },
+    );
+}
+
+#[test]
+fn hello_with_two_panicking_retired_marks_contains_second_panic() {
+    block_paused_in_thread(
+        "hello_with_two_panicking_retired_marks_contains_second_panic",
+        || async {
+            let mut peer = Peer::speaking(8, PAGED_FROM);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+
+            let ran1 = Arc::new(AtomicBool::new(false));
+            let ran2 = Arc::new(AtomicBool::new(false));
+
+            for (lease_id, req_id, ran, msg) in [
+                (303u64, 1u8, Arc::clone(&ran1), "hello-mark-1"),
+                (304u64, 2u8, Arc::clone(&ran2), "hello-mark-2"),
+            ] {
+                let single = link
+                    .shared
+                    .begin_kept(request(req_id), None, 0)
+                    .expect("single queued");
+                let _ = within(peer.requests.next()).await.expect("single sent");
+                link.shared.read_decide(
+                    session,
+                    DecideAnswer {
+                        request_id: vec![req_id],
+                        term: WELCOME_TERM,
+                        answer: Some(picked_single(lease_id, 70)),
+                        encode: None,
+                    },
+                );
+                let _ = within(single.wait()).await.expect("single delivered");
+                let mark = link.waits_put_out(lease_id).expect("single wait mark");
+                let (_, waker) = drop_waker(move || {
+                    ran.store(true, Ordering::SeqCst);
+                    panic_any(msg);
+                });
+                let mut cx = Context::from_waker(&waker);
+                assert!(mark.poll_put_out(&mut cx).is_pending());
+                drop(waker);
+                mark.ended();
+                drop(mark);
+            }
+
+            advance(REMEMBERED_FOR + Duration::from_secs(30)).await;
+            assert!(!ran1.load(Ordering::SeqCst));
+            assert!(!ran2.load(Ordering::SeqCst));
+
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _ = link.shared.hello(GATEWAY, WELCOME_TERM, PAGED_FROM);
+            }));
+            let payload = panicked.expect_err("first panicking retired mark must resume");
+            assert!(matches!(
+                panic_str(payload.as_ref()),
+                Some("hello-mark-1" | "hello-mark-2")
+            ));
+            assert!(
+                ran1.load(Ordering::SeqCst) && ran2.load(Ordering::SeqCst),
+                "both lapsed mark waker destructors must run without double-panic abort"
+            );
+            assert!(link.shared.state().leases.is_empty());
         },
     );
 }

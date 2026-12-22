@@ -137,7 +137,12 @@ impl Drop for Unread {
             .and_then(|open| open.unread.take());
         state.hand_back(unread.as_mut(), &mut retired);
         drop(state);
-        drop(retired);
+        let mut first = None;
+        retired.drop_into(&mut first);
+        catching(&mut first, move || drop(unread));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
     }
 }
 
@@ -417,7 +422,13 @@ impl Shared {
             shared: self,
             session,
         };
-        drop(before);
+        let mut first = None;
+        for open in before.0.into_iter().chain(before.1) {
+            catching(&mut first, move || open.drop_contained());
+        }
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
         (seat, floor)
     }
 

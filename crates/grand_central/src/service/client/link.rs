@@ -648,12 +648,25 @@ impl Marks {
         }
     }
 
-    pub(super) fn drop_into(mut self, first: &mut Option<Box<dyn Any + Send>>) {
+    pub(super) fn drop_into(&mut self, first: &mut Option<Box<dyn Any + Send>>) {
         if let Some(one) = self.one.take() {
             catching(first, move || drop(one));
         }
         for mark in self.many.drain(..) {
             catching(first, move || drop(mark));
+        }
+    }
+}
+
+impl Drop for Marks {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.one.is_some() {
+            let mut first = None;
+            self.drop_into(&mut first);
+            if let Some(panic) = first {
+                resume_unwind(panic);
+            }
         }
     }
 }
@@ -816,6 +829,7 @@ impl State {
         let Some(unread) = unread else {
             return;
         };
+        unread.close();
         while let Ok((frame, made)) = unread.try_recv() {
             if let Some(made) = made {
                 self.make_room(retired);
@@ -890,6 +904,8 @@ impl State {
                 reason: released::Reason::LateDecision.into(),
                 side: Side::Unspecified.into(),
             });
+            // Kept across `hand_back`, unlike other pair ends: no hello lists this pair again, so
+            // this frame alone frees its prefill and issued decode.
             self.wait(frame, true, retired);
         }
     }
@@ -1080,7 +1096,7 @@ impl Open {
             credit: _,
             pending,
             _stop: stop,
-            retired,
+            mut retired,
         } = self;
         let mut first = None;
         catching(&mut first, move || drop(stub));
