@@ -64,7 +64,7 @@ mod worker;
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
 use sizing::Sizing;
-pub(crate) use worker::Verdicts;
+pub(crate) use worker::WorkerVerdicts;
 
 /// Highest level (full mark). Queues with `limit_percent < 100` use their own bit in [`crossed_for`].
 const CROSSED: u64 = 1;
@@ -125,6 +125,7 @@ pub(crate) const POOLS: usize = 3;
 pub(crate) struct Part {
     pub(crate) tokens: u32,
     pub(crate) uncached: u32,
+    pub(crate) output: u32,
 }
 
 impl Part {
@@ -132,6 +133,7 @@ impl Part {
         Self {
             tokens: facts.prompt_size(),
             uncached: 0,
+            output: facts.max_output_tokens,
         }
     }
 }
@@ -198,6 +200,19 @@ fn running_window(worker: &dyn Worker, report: Option<&(StatedReport, u64)>) -> 
         .or_else(|| worker.metadata().running_window.map(u32::from))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RequestTerms {
+    pub(crate) prompt: f64,
+    pub(crate) output: f64,
+}
+
+impl RequestTerms {
+    #[inline(always)]
+    pub(crate) fn load_of(self, prompt: u32, output: u32) -> f64 {
+        f64::from(prompt) * self.prompt + f64::from(output) * self.output
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LoadLimitRule {
     pub(crate) role: &'static str,
@@ -214,6 +229,7 @@ pub(crate) struct LoadLimitRule {
     pub(crate) left: Option<Arc<DispatchCredit>>,
     pub(crate) signals: Box<[SignalTerm]>,
     pub(crate) capacity: Option<OwnLimit>,
+    pub(crate) request_terms: RequestTerms,
 }
 
 impl LoadLimitRule {
@@ -369,6 +385,16 @@ impl LoadLimitRule {
     }
 
     #[inline(always)]
+    pub(crate) fn reads_request(&self) -> bool {
+        self.request_terms.prompt != 0.0 || self.request_terms.output != 0.0
+    }
+
+    #[inline(always)]
+    fn room_for(&self, level: usize, stated: &Stated, asked: (u32, u32)) -> bool {
+        self.request_terms.load_of(asked.0, asked.1) < stated.room(level)
+    }
+
+    #[inline(always)]
     fn added(&self, (requests, tokens, left): (i64, i64, i64)) -> f64 {
         self.weighed_units([requests as f64, tokens as f64, left as f64, requests as f64])
     }
@@ -462,6 +488,17 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
     ) -> LiveReading {
+        self.live_reading_with(load, turn, held, stated, None)
+    }
+
+    fn live_reading_with(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+        deferred: Option<&mut worker::DeferredPanics>,
+    ) -> LiveReading {
         let cx0 = if self.reads_dispatch_credits() {
             load.convert_exited.read()
         } else {
@@ -472,7 +509,8 @@ impl LoadLimitRule {
             let in_f = if self.terms.in_flight == 0.0 {
                 0.0
             } else {
-                live_count(load.read_in_flight(ReadMode::Admit))
+                let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
+                live_count(load.read_in_flight(mode))
             };
             let added = self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
             let certain = self.certain_on(on, dup, in_f, held.1);
@@ -485,7 +523,8 @@ impl LoadLimitRule {
         let in_f = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            live_count(load.in_flight())
+            let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
+            live_count(load.read_in_flight(mode))
         };
         let added = self.weighed_units([
             cred[0] + unsent[0],
@@ -528,13 +567,29 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
     ) -> ((f64, f64), f64) {
+        self.live_with(load, turn, held, stated, None)
+    }
+
+    fn live_with(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+        deferred: Option<&mut worker::DeferredPanics>,
+    ) -> ((f64, f64), f64) {
         let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            return (held, self.added_on(load));
+            let added = match deferred {
+                Some(deferred) => self.added_live(load, ReadMode::AdmitDeferred(deferred)),
+                None => self.added_on(load),
+            };
+            return (held, added);
         };
         let in_f = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            live_count(load.in_flight())
+            let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
+            live_count(load.read_in_flight(mode))
         };
         (
             (stated.reported(), 0.0),
@@ -730,6 +785,7 @@ struct Stated {
     cap: AtomicU64,
     /// Per-rank `RankCredit` write sequence sampled atomically with `[sent, left, untold]`.
     credit_seq: ReadSeq,
+    room: Option<Box<[AtomicU64]>>,
     before_end: Option<Box<put_out::Restated>>,
 }
 
@@ -838,6 +894,7 @@ pub(crate) struct LoadLimits {
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
+    request_pools: u8,
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
@@ -886,10 +943,13 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let mut report_rules = 0;
+        let (mut request_pools, mut report_rules) = (0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
+            if rule.reads_request() {
+                request_pools |= pool;
+            }
             if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
@@ -924,6 +984,7 @@ impl LoadLimits {
             filtered_pools,
             local_pools,
             queue_pools,
+            request_pools,
             queue_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
@@ -1037,6 +1098,11 @@ impl LoadLimits {
 
     pub(crate) const fn scheduled(&self) -> bool {
         self.bands.0 <= self.bands.1
+    }
+
+    #[inline(always)]
+    pub(crate) const fn reads_request(&self) -> bool {
+        self.request_pools != 0
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -1218,12 +1284,17 @@ impl LoadLimits {
     }
 
     fn unstated(&self, ranks: u16) -> Box<[Stated]> {
+        let levels = self.hold.entries.levels();
+        let inf = || AtomicU64::new(f64::INFINITY.to_bits());
         let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
             reported: AtomicU64::new(0.0_f64.to_bits()),
-            cap: AtomicU64::new(f64::INFINITY.to_bits()),
+            cap: inf(),
             credit_seq: ReadSeq::new(ranks),
+            room: rule
+                .reads_request()
+                .then(|| (0..levels).map(|_| inf()).collect()),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
         self.rules.iter().map(unstated).collect()
@@ -1343,6 +1414,7 @@ struct WorkerLoad {
     /// Start epoch of the latest finished restate that stated every dispatch-credit rule of this
     /// pool: its stated sends hold any send whose credits were written before that start.
     restate_published: AtomicU64,
+    room_lock: Option<Box<Mutex<()>>>,
 }
 
 impl WorkerLoad {
@@ -1492,9 +1564,9 @@ const USAGE_WARNED: u8 = 1;
 const USAGE_FAILED: u8 = 2;
 const USAGE_READ: u8 = 4;
 
-#[derive(Clone, Copy)]
 enum ReadMode<'a> {
     Admit,
+    AdmitDeferred(&'a mut worker::DeferredPanics),
     Restate,
     Usage(&'a AtomicU8),
 }
@@ -1504,6 +1576,7 @@ fn read_live_load(
     worker: &dyn Worker,
     panicked: &AtomicBool,
     usage_state: Option<&AtomicU8>,
+    deferred: Option<&mut worker::DeferredPanics>,
 ) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
@@ -1514,7 +1587,7 @@ fn read_live_load(
         Err(panic) => {
             match usage_state {
                 Some(state) => worker::usage_unread(worker, state, panic),
-                None => worker::unread(worker, panicked, panic),
+                None => worker::unread(worker, panicked, panic, deferred),
             }
             None
         }
@@ -1548,9 +1621,10 @@ impl WorkerLoad {
             return self.unsent_in_flight.load(SeqCst);
         };
         let retry = matches!(mode, ReadMode::Restate);
-        let usage_state = match mode {
-            ReadMode::Usage(state) => Some(state),
-            ReadMode::Admit | ReadMode::Restate => None,
+        let (usage_state, mut deferred) = match mode {
+            ReadMode::Usage(state) => (Some(state), None),
+            ReadMode::AdmitDeferred(deferred) => (None, Some(deferred)),
+            ReadMode::Admit | ReadMode::Restate => (None, None),
         };
         let mut spins = 0_u32;
         loop {
@@ -1560,8 +1634,12 @@ impl WorkerLoad {
             }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_state)
-                else {
+                let Some(guards) = read_live_load(
+                    &*worker,
+                    &self.load_panicked,
+                    usage_state,
+                    deferred.as_deref_mut(),
+                ) else {
                     return i64::MAX;
                 };
                 #[cfg(test)]
@@ -1627,7 +1705,11 @@ pub(crate) fn at_the_in_flight_read(step: impl FnOnce() + 'static) {
 
 #[cfg(test)]
 fn run_the_in_flight_step() {
-    if let Some(step) = IN_FLIGHT_STEP.with(|slot| slot.borrow_mut().take()) {
+    if let Some(step) = IN_FLIGHT_STEP
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
         step();
     }
 }
@@ -2232,6 +2314,7 @@ impl Held {
             load.near.state(near);
             load.restate_read.store(restate_epoch, SeqCst);
             let mut freed_sized_room = false;
+            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
                 let Some((used, cap, sends)) = *part else {
@@ -2266,7 +2349,8 @@ impl Held {
                 };
                 let added = rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_f]);
                 let certain = rule.certain_on(on, dup, in_f, sends);
-                if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
+                let sized_rule = rule.reads_sends() || rule.reads_request();
+                if ready && sized_pool && sized_rule && at < prev_parts.len() {
                     let new_total = used + added;
                     let more_room = match prev_parts[at] {
                         None => new_total.is_finite(),
@@ -2294,6 +2378,10 @@ impl Held {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let held = (used, sends);
+                    let track = rule.reads_request() && !load_limits.counts_nothing(rule);
+                    if track && at < rooms.len() {
+                        rooms[at][level] = load_limits.room_of(over, held, added);
+                    }
                     let latched = was & bit != 0 && prov & bit == 0;
                     let overloaded = if latched {
                         !load_limits.is_back((over, back), held, added, 0.0)
@@ -2312,6 +2400,14 @@ impl Held {
                     } else if prov & bit != 0 {
                         provisional_drop |= bit;
                     }
+                }
+            }
+            if let Some(lock) = load.room_lock.as_deref() {
+                let _guard = lock.lock();
+                if load.rejudge.load(SeqCst) {
+                    since.invalidate_rooms();
+                } else {
+                    since.store_rooms(&rooms);
                 }
             }
             if !ready {
@@ -2426,6 +2522,7 @@ impl Held {
                 restate_drained: AtomicU64::new(0),
                 restate_read: AtomicU64::new(0),
                 restate_published: AtomicU64::new(0),
+                room_lock: load_limits.reads_request().then(Box::default),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
@@ -2798,7 +2895,7 @@ impl Admission {
             || self
                 .rules
                 .iter()
-                .any(|rule| rule.terms.sizes_sends() || rule.left.is_some())
+                .any(|r| r.terms.sizes_sends() || r.left.is_some() || r.request_terms.prompt != 0.0)
     }
 }
 
@@ -3116,6 +3213,10 @@ impl Admitted {
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
+        let ends = |r: &LoadLimitRule| r.reads_dispatch_credits() && r.counts_take_ends();
+        if rules.iter().any(|r| r.reads_request() && ends(r)) {
+            self.owes.1.fetch_add(1, SeqCst);
+        }
         self.keeps |= bands.0 <= bands.1 && hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
@@ -3465,6 +3566,8 @@ impl Admitted {
         if stands(stated()) {
             return;
         }
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let _turning = self.turning.lock();
         let hosts = stated();
         if stands(hosts) {
@@ -3491,6 +3594,11 @@ impl Admitted {
                 let made = kept.known.iter().filter(|known| known.admission == at);
                 for known in made {
                     known.load_limits.share_among(among);
+                }
+            }
+            for m in kept.workers.values().flat_map(|w| &w.of) {
+                if m.load_limits.reads_request() && m.load_limits.hold.follows() {
+                    m.since.publish_request_room();
                 }
             }
         }
@@ -4123,7 +4231,13 @@ impl Admitted {
             {
                 since.rejudged();
                 since.recheck_owner();
-            } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                continue;
+            }
+            if since.load_limits.reads_request() {
+                since.publish_request_room();
+                since.recheck_owner();
+            }
+            if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                 since.mark_sizing_dirty();
                 since.load_limits.resized(since.pool);
             }
@@ -4618,9 +4732,9 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_after_credit_write, at_the_before_credit, at_the_credit, at_the_sent_add,
-    clear_set_step, load_panics::on_worker_load, on_set_step, run_the_after_credit_write_step,
-    run_the_before_credit_step, run_the_credit_step,
+    at_the_after_credit_write, at_the_before_credit, at_the_credit, at_the_room_step,
+    at_the_sent_add, clear_set_step, load_panics::on_worker_load, on_set_step,
+    run_the_after_credit_write_step, run_the_before_credit_step, run_the_credit_step,
 };
 
 #[cfg(test)]

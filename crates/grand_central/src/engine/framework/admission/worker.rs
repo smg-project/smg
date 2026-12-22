@@ -2,10 +2,11 @@
 
 use std::{
     any::Any,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
-            Ordering::{Acquire, Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc,
     },
@@ -19,9 +20,9 @@ use tracing::warn;
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, CreditWindow, DeferredPayloads, Held, Key,
-    LoadDefer, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
-    USAGE_WARNED,
+    LiveReading, LoadDefer, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated,
+    Tally, Update, NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -41,10 +42,37 @@ pub(crate) struct Verdicts<'a> {
     shut: bool,
 }
 
-impl Verdicts<'_> {
+#[derive(Debug)]
+pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32);
+
+type Rooms = [[f64; BandEntries::LEVELS]; super::put_out::RULES];
+
+#[derive(Debug)]
+pub(crate) enum WorkerVerdicts<'a> {
+    Plain(Verdicts<'a>),
+    Sized(RequestVerdicts<'a>),
+}
+
+impl WorkerVerdicts<'_> {
+    #[inline(always)]
+    pub(crate) fn as_dyn(&self) -> &dyn WorkerVerdict {
+        match self {
+            Self::Plain(v) => v,
+            Self::Sized(v) => v,
+        }
+    }
+}
+
+impl<'a> Verdicts<'a> {
     pub(crate) const fn shut(mut self, shut: bool) -> Self {
         self.shut = shut;
         self
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) const fn for_request(self, prompt: u32, output: u32) -> RequestVerdicts<'a> {
+        RequestVerdicts(self, prompt, output)
     }
 }
 
@@ -124,8 +152,9 @@ impl Held {
     }
 }
 
-impl WorkerVerdict for Verdicts<'_> {
-    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
+impl Verdicts<'_> {
+    #[inline(always)]
+    fn standing(&self, role: Role, key: (WorkerId, u16)) -> Option<Result<(&Since, usize), ()>> {
         let pool = match role {
             Role::Single | Role::Prefill => 0,
             Role::Decode => 1,
@@ -139,13 +168,40 @@ impl WorkerVerdict for Verdicts<'_> {
             return None;
         }
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
-            return Some(true);
+            return Some(Err(()));
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
-        Some(!has_room(word, self.level))
+        Some(
+            has_room(word, self.level)
+                .then_some((&**member, pool))
+                .ok_or(()),
+        )
+    }
+}
+
+impl WorkerVerdict for Verdicts<'_> {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
+        self.standing(role, key).map(|s| s.is_err())
+    }
+}
+
+impl WorkerVerdict for RequestVerdicts<'_> {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
+        let Ok((member, pool)) = self.0.standing(role, key)? else {
+            return Some(true);
+        };
+        let lim = self.0.limits;
+        Some(
+            lim.request_pools & (1 << pool) != 0
+                && lim.readings(&member.load).any(|(rule, st)| {
+                    rule.pool == pool
+                        && !lim.counts_nothing(rule)
+                        && !rule.room_for(self.0.level, st, (self.1, self.2))
+                }),
+        )
     }
 }
 
@@ -224,6 +280,12 @@ impl Stated {
     pub(super) fn reported(&self) -> f64 {
         f64::from_bits(self.reported.load(SeqCst))
     }
+
+    #[inline(always)]
+    pub(super) fn room(&self, level: usize) -> f64 {
+        let slot = self.room.as_deref().and_then(|r| r.get(level));
+        slot.map_or(f64::INFINITY, |r| f64::from_bits(r.load(Acquire)))
+    }
 }
 
 impl LoadLimits {
@@ -276,11 +338,24 @@ impl LoadLimits {
     }
 
     #[inline(always)]
-    fn own_sides(&self, mark: f64, held: (f64, f64), added: f64) -> (f64, f64, f64) {
+    pub(super) fn own_sides(&self, mark: f64, held: (f64, f64), added: f64) -> (f64, f64, f64) {
         if mark.is_infinite() || (added == 0.0 && held.1 == 0.0) {
             (held.0, mark, 0.0)
         } else {
             self.sides(mark, held, added)
+        }
+    }
+
+    pub(super) fn room_of(&self, mark: f64, held: (f64, f64), added: f64) -> f64 {
+        if mark.is_infinite() {
+            return f64::INFINITY;
+        }
+        let (load, bound, _) = self.own_sides(mark, held, added);
+        let w = self.report_weight(held, added);
+        if w > 0.0 {
+            (bound * UNDER_SLACK - load) / w
+        } else {
+            (if reaches(load, bound, 0.0) { -1.0 } else { 1.0 }) * f64::INFINITY
         }
     }
 
@@ -818,6 +893,11 @@ impl Since {
                 self.mark_sizing_dirty();
                 done();
             }
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
         }
     }
 
@@ -864,6 +944,21 @@ impl Since {
             self.recheck_owner();
         } else {
             self.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refreshed_room(&self) {
+        if self.load.over.load(SeqCst) & OVER_MASK != 0 {
+            self.rejudged();
+        } else {
+            let _ = self.publish_request_room();
         }
     }
 
@@ -946,6 +1041,11 @@ impl Since {
     /// owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
+        self.judged_with(true)
+    }
+
+    #[inline(always)]
+    fn judged_with(&self, publish: bool) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             let has_prov = self.load.provisional.load(SeqCst) != 0;
@@ -954,8 +1054,77 @@ impl Since {
                 return self.stabilize(false, true);
             }
         }
+        if publish && self.load.room_lock.is_some() {
+            return self.publish_request_room();
+        }
         self.mark_sizing_dirty();
         false
+    }
+
+    pub(super) fn store_rooms(&self, rooms: &Rooms) -> bool {
+        let mut up = false;
+        for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
+            if let (true, Some(dst)) = (rule.pool == self.pool, st.room.as_deref()) {
+                dst.iter().zip(src).for_each(|(s, &v)| {
+                    up |= v > f64::from_bits(s.load(Relaxed));
+                    s.store(v.to_bits(), Release);
+                });
+            }
+        }
+        up
+    }
+
+    pub(super) fn invalidate_rooms(&self) {
+        self.store_rooms(&[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES]);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn publish_request_room(&self) -> bool {
+        let Some(lock) = self.load.room_lock.as_deref() else {
+            return false;
+        };
+        let mut deferred = DeferredPanics::default();
+        let _guard = lock.lock();
+        let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
+        loop {
+            let turn = self.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.load.leave_to_restate(turn) {
+                    self.invalidate_rooms();
+                    self.mark_sizing_dirty();
+                    return false;
+                }
+                continue;
+            }
+            let over = self.load.over.load(SeqCst);
+            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            for (at, ((rule, stated), row)) in
+                limits.readings(&self.load).zip(&mut rooms).enumerate()
+            {
+                let (held, cap) = stated.read();
+                let skip = rule.pool != self.pool
+                    || stated.room.is_none()
+                    || cap.is_infinite()
+                    || over & uncounted_bit(at) != 0;
+                if skip || limits.counts_nothing(rule) {
+                    continue;
+                }
+                let live = if rule.reads_sends() {
+                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred))
+                } else {
+                    (held, 0.0)
+                };
+                for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
+                    *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
+                }
+            }
+            if self.load.restating.load(SeqCst) == turn {
+                let raised = self.store_rooms(&rooms);
+                self.mark_sizing_dirty();
+                return raised && over & (NOT_READY | RETIRED) == 0 && limits.resized(self.pool);
+            }
+        }
     }
 
     pub(super) fn has_sends(&self) -> bool {
@@ -1085,6 +1254,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool, allow_new_marks: bool) -> bool {
+        let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
@@ -1092,7 +1262,7 @@ impl Since {
             || self.has_sends()
             || self.load.provisional.load(SeqCst) != 0;
         loop {
-            let step = self.rejudged_step(notify, allow_new_marks, &mut pending);
+            let step = self.rejudged_step(notify, allow_new_marks, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
                 break;
@@ -1130,15 +1300,21 @@ impl Since {
         notify_resized: bool,
         allow_new_marks: bool,
         pending: &mut PendingFree<'_>,
+        deferred: &mut DeferredPanics,
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
-        let mut was = self.load.over.load(SeqCst);
         loop {
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
+                    if room_guard.is_some() {
+                        self.invalidate_rooms();
+                    }
                     self.mark_sizing_dirty();
                     return RecheckStep {
                         cleared: 0,
@@ -1146,30 +1322,57 @@ impl Since {
                         deferred: true,
                     };
                 }
-                was = self.load.over.load(SeqCst);
+                drop(room_guard);
                 continue;
             }
+            let was = self.load.over.load(SeqCst);
             let was_panicked = self.load.load_panicked.load(SeqCst);
             let prov = self.load.provisional.load(SeqCst);
             let mut next = was;
             let mut add_prov = 0_u64;
             let mut confirm_prov = 0_u64;
+            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let rules = load_limits
                 .readings(&self.load)
+                .zip(&mut rooms)
                 .enumerate()
                 .take_while(|_| {
-                    allow_new_marks || was & OVER_MASK != 0 || self.load.load_panicked.load(SeqCst)
+                    allow_new_marks
+                        || room_guard.is_some()
+                        || was & OVER_MASK != 0
+                        || self.load.load_panicked.load(SeqCst)
                 });
-            for (at, (rule, stated)) in rules {
+            for (at, ((rule, stated), row)) in rules {
                 let counts = was & uncounted_bit(at) == 0;
-                if rule.pool != self.pool || !rule.reads_sends() || !counts {
+                let track = stated.room.is_some() && !load_limits.counts_nothing(rule);
+                if rule.pool != self.pool || !counts || (!rule.reads_sends() && !track) {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let reading = rule.live_reading(&self.load, turn, held, stated);
+                let reading = if rule.reads_sends() {
+                    rule.live_reading_with(
+                        &self.load,
+                        turn,
+                        held,
+                        stated,
+                        room_guard.is_some().then_some(&mut *deferred),
+                    )
+                } else {
+                    LiveReading {
+                        held,
+                        added: 0.0,
+                        certain: 0.0,
+                    }
+                };
                 let mark_new = allow_new_marks || reading.added.is_infinite();
-                for level in 0..entries.levels() {
+                for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
+                    if track && !cap.is_infinite() {
+                        *slot = load_limits.room_of(over, reading.held, reading.added);
+                    }
+                    if !rule.reads_sends() {
+                        continue;
+                    }
                     let bit = over_bit(at, level);
                     let latched = was & bit != 0 && prov & bit == 0;
                     let overloaded = if latched {
@@ -1200,14 +1403,19 @@ impl Since {
             }
             if self.load.restating.load(SeqCst) != turn {
                 // A restate began inside the reads: judge again.
-                was = self.load.over.load(SeqCst);
+                drop(room_guard);
                 continue;
+            }
+            if let Some(_guard) = room_guard {
+                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
+                    self.mark_sizing_dirty();
+                    let _ = load_limits.resized(self.pool);
+                }
             }
             if next == was {
                 if confirm_prov != 0 {
                     let now = self.load.over.load(SeqCst);
                     if now != was {
-                        was = now;
                         continue;
                     }
                     self.load.provisional.fetch_and(!confirm_prov, SeqCst);
@@ -1215,7 +1423,6 @@ impl Since {
                 if self.load.load_panicked.load(SeqCst) {
                     let now = self.load.over.load(SeqCst);
                     if !was_panicked || now != was {
-                        was = now;
                         continue;
                     }
                 }
@@ -1262,7 +1469,7 @@ impl Since {
                         deferred: false,
                     };
                 }
-                Err(now) => was = now,
+                Err(_) => continue,
             }
         }
     }
@@ -1291,7 +1498,7 @@ impl Since {
                         self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
-                            self.judged();
+                            self.judged_with(false);
                         }
                     }
                     if was != read {
@@ -1342,20 +1549,50 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// Holds [`unread`]'s panic payloads until the enclosing scope releases `room_lock`: a payload's
+/// destructor can re-enter the engine (for example via `swept()`) and reacquire `room_lock`.
+#[derive(Default)]
+pub(super) struct DeferredPanics(Vec<Box<dyn Any + Send>>);
+
+impl Drop for DeferredPanics {
+    fn drop(&mut self) {
+        while let Some(panic) = self.0.pop() {
+            defer_or_release(panic);
+        }
+    }
+}
+
 /// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
-/// failure episode), releases the payload, and warns once with the worker's masked address.
+/// failure episode), releases the payload (or queues it in `deferred` while `room_lock` is held),
+/// and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]
-pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
+pub(super) fn unread(
+    worker: &dyn Worker,
+    panicked: &AtomicBool,
+    panic: Box<dyn Any + Send>,
+    mut deferred: Option<&mut DeferredPanics>,
+) {
     let first = !panicked.swap(true, SeqCst);
-    defer_or_release(panic);
+    if let Some(deferred) = deferred.as_deref_mut() {
+        deferred.0.push(panic);
+    } else {
+        defer_or_release(panic);
+    }
     if first {
-        defer_contained(|| {
+        let log = || {
             warn!(
                 worker = %worker.redacted_url(),
                 "a worker's load read panicked: it reads as full"
             );
-        });
+        };
+        if let Some(deferred) = deferred {
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(log)) {
+                deferred.0.push(panic);
+            }
+        } else {
+            defer_contained(log);
+        }
     }
 }
 

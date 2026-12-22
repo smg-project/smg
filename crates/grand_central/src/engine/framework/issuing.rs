@@ -308,6 +308,7 @@ impl Engine {
         let part = super::admission::Part {
             tokens: lease.prompt_size(),
             uncached: 0,
+            output: 0,
         };
         let whole = side == Side::Decode;
         let held = held.filter(|_| admitted.sized());
@@ -543,6 +544,7 @@ impl Engine {
         let part = super::admission::Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let held = held.filter(|_| admitted.sized());
         admitted.sent_credited(worker, rank, part, held, window);

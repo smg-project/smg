@@ -49,6 +49,7 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         restate_drained: AtomicU64::new(0),
         restate_read: AtomicU64::new(0),
         restate_published: AtomicU64::new(0),
+        room_lock: None,
     })
 }
 
