@@ -208,8 +208,12 @@ impl InProcess {
         if let Some(live) = live {
             members.live = Arc::clone(live);
         }
-        if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
-            records.set_summary(summary);
+        if let Some(records) = members.records.get_mut() {
+            if let Some(summary) = lent.cell.summary() {
+                records.set_summary(summary);
+            } else if let Some(decode_members) = lent.cell.standalone_members() {
+                records.set_decode_members(decode_members);
+            }
         }
         members
     }
