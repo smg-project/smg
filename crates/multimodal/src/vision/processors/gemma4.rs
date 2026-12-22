@@ -713,7 +713,8 @@ fn encode_wire<W: StripWriter>(
 ) -> Result<usize, TransformError> {
     let (source_w, source_h) = GenericImageView::dimensions(image);
     let (source_w, source_h) = (source_w as usize, source_h as usize);
-    if (layout.height, layout.width) != (source_h, source_w)
+    if cfg!(target_arch = "x86_64")
+        && (layout.height, layout.width) != (source_h, source_w)
         && pixels.filter == FilterType::CatmullRom
     {
         let resized = PooledFrame(
@@ -745,7 +746,8 @@ fn preflight_layouts<F: RgbSource>(
     params: Params,
     pixels: &Pixels,
 ) -> Result<Vec<Layout>, TransformError> {
-    let mut layouts = Vec::with_capacity(frames.len());
+    let mut layouts = Vec::new();
+    layouts.try_reserve_exact(frames.len()).map_err(refused)?;
     for frame in frames {
         let (src_w, src_h) = frame.dimensions();
         layouts.push(Layout::new(src_w as usize, src_h as usize, params, pixels)?);
@@ -952,6 +954,7 @@ impl Gemma4Processor {
         let wire_len = band_bytes
             .checked_mul(images.len())
             .ok_or_else(|| TransformError::ReserveRefused("Gemma 4 wire size overflow".into()))?;
+        // `ReserveRefused` outranks `ShapeError` for a length no allocation can hold.
         if wire_len > isize::MAX as usize {
             let mut probe = Vec::<u8>::new();
             probe.try_reserve_exact(wire_len).map_err(refused)?;
