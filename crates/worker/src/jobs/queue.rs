@@ -34,12 +34,14 @@ fn can_write(
     cur: Option<(u64, bool, &JobStatus)>,
     max_ok: u64,
     seq: u64,
-    is_removal: bool,
+    allow_older_removal: bool,
 ) -> bool {
     match cur {
         Some((owner, _, _)) if owner == seq => true,
         Some((owner, owner_is_removal, st)) => {
-            !is_active(st) && seq > max_ok && (owner < seq || (is_removal && !owner_is_removal))
+            !is_active(st)
+                && seq > max_ok
+                && (owner < seq || (allow_older_removal && !owner_is_removal))
         }
         None => seq > max_ok,
     }
@@ -50,18 +52,18 @@ fn can_clear(
     owner_is_removal: bool,
     entry: &JobStatus,
     job_type: &str,
-    is_removal: bool,
+    advances_removal: bool,
     seq: u64,
     retire_only: bool,
 ) -> bool {
     match owner {
         Some((o, t)) if t == entry.job_type => {
             (!retire_only && o == seq)
-                || (!is_active(entry) && o < seq && (!owner_is_removal || is_removal))
+                || (!is_active(entry) && o < seq && (!owner_is_removal || advances_removal))
         }
         _ => {
             (!retire_only && entry.job_type == job_type)
-                || (!is_active(entry) && (!owner_is_removal || is_removal))
+                || (!is_active(entry) && (!owner_is_removal || advances_removal))
         }
     }
 }
@@ -436,18 +438,8 @@ mod slots {
             true
         }
 
-        fn clear_or_restore(
-            entry: Entry<'_, String, JobStatus>,
-            meta: &mut UrlMeta,
-            restore: bool,
-        ) -> bool {
-            let restored = if restore {
-                meta.take_deferred_removal()
-            } else {
-                meta.deferred_removal_err = None;
-                None
-            };
-            if let Some((r_seq, r_type, r_status)) = restored {
+        fn clear_or_restore(entry: Entry<'_, String, JobStatus>, meta: &mut UrlMeta) -> bool {
+            if let Some((r_seq, r_type, r_status)) = meta.take_deferred_removal() {
                 let _status = entry.insert(r_status);
                 meta.set_owner(r_seq, r_type, false, true);
                 false
@@ -475,7 +467,7 @@ mod slots {
                 Entry::Vacant(_) => seq != 0 && meta.get().owner_seq() == Some(seq),
             };
             if owned {
-                Self::clear_or_restore(entry, meta.get_mut(), true);
+                Self::clear_or_restore(entry, meta.get_mut());
             }
             if seq != 0 {
                 if meta.get().owner_seq() == Some(seq) {
@@ -530,7 +522,7 @@ mod slots {
                         Entry::Vacant(_) => meta.owner_seq() == Some(claim_seq),
                     };
                     if owned {
-                        Self::clear_or_restore(entry, &mut meta, true);
+                        Self::clear_or_restore(entry, &mut meta);
                     }
                     if meta.owner_seq() == Some(claim_seq) {
                         meta.clear_owner();
@@ -659,12 +651,7 @@ mod slots {
                 )),
                 Entry::Vacant(_) => None,
             };
-            if can_write(
-                cur,
-                meta.max_ok_for(slot.is_removal),
-                slot.seq,
-                slot.is_removal,
-            ) {
+            if can_write(cur, meta.max_ok_for(slot.is_removal), slot.seq, false) {
                 meta.remove_unowned(slot.seq);
                 let _status = entry.insert(JobStatus::processing(job_type, url));
                 meta.set_owner(slot.seq, job_type, true, slot.is_removal);
@@ -688,12 +675,13 @@ mod slots {
             retire_only: bool,
         ) {
             let (seq, is_removal) = (slot.seq, slot.is_removal);
+            let advances_removal = is_removal || (job_type == reg_type && !retire_only);
             let entry = self.status.entry(key.to_string());
             let mut meta = self.urls.entry(key.to_string()).or_default();
             let status_absent = match result {
                 Some(Ok(_)) => {
                     meta.max_ok = meta.max_ok.max(seq);
-                    if is_removal {
+                    if advances_removal {
                         meta.removal_max_ok = meta.removal_max_ok.max(seq);
                         if meta
                             .deferred_removal_err
@@ -709,18 +697,14 @@ mod slots {
                             meta.owner_is_removal,
                             e.get(),
                             job_type,
-                            is_removal,
+                            advances_removal,
                             seq,
                             retire_only,
                         ),
                         Entry::Vacant(_) => !retire_only && meta.owner_seq() == Some(seq),
                     };
                     if clear {
-                        Self::clear_or_restore(
-                            entry,
-                            &mut meta,
-                            retire_only || job_type != reg_type,
-                        )
+                        Self::clear_or_restore(entry, &mut meta)
                     } else {
                         matches!(entry, Entry::Vacant(_))
                     }

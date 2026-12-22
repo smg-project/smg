@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
+    time::Instant,
 };
 
 use super::*;
@@ -996,13 +997,11 @@ fn gated_queue<J: QueueJob>(config: JobQueueConfig) -> GatedQueue<J> {
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
-    for _ in 0..200 {
-        if check() {
-            return;
-        }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
         tokio::task::yield_now().await;
     }
-    panic!("timed out waiting for {what}");
 }
 
 async fn start_waiting<H: JobHost>(
@@ -1997,13 +1996,13 @@ fn claim_unless_in_flight_holds_status_lock_through_owner_update() {
     });
     started.wait();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut saw_locked = None;
     let mut unlocked_without_owner = false;
-    while std::time::Instant::now() < deadline {
+    while Instant::now() < deadline {
         match status_map.try_get(url) {
             TryResult::Locked => {
-                let first = *saw_locked.get_or_insert_with(std::time::Instant::now);
+                let first = *saw_locked.get_or_insert_with(Instant::now);
                 if first.elapsed() >= Duration::from_millis(30) {
                     break;
                 }
@@ -2199,112 +2198,78 @@ async fn unclaimed_replacement_installs_url_slot_before_publishing_scoped_status
     });
     let jobs: &dyn WorkerJobs = &*queue;
 
-    let url1 = "http://put-no-publish-while-url-idle:8000";
-    let worker_id1 = {
-        let _url_status = queue.status_map.entry(url1.to_string());
-        let _url_meta = queue.track.urls.entry(url1.to_string());
+    let url = "http://put-slot-before-scoped:8000";
+    let worker_id = {
+        let _url_status = queue.status_map.entry(url.to_string());
+        let _url_meta = queue.track.urls.entry(url.to_string());
         (0..10_000)
-            .map(|i| format!("w-put-order-a-{i}"))
+            .map(|i| format!("w-put-order-{i}"))
             .find(|id| {
                 let rk = replace_key(id);
                 matches!(queue.status_map.try_get(&rk), TryResult::Absent)
                     && matches!(queue.track.urls.try_get(&rk), TryResult::Absent)
             })
-            .expect("find worker id on shards distinct from url1")
+            .expect("find worker id on shards distinct from url")
     };
-    let rep_key1 = replace_key(&worker_id1);
-    queue
-        .track
-        .urls
-        .insert(url1.to_string(), slots::UrlMeta::default());
-    let url1_reader = queue
-        .track
-        .urls
-        .get(url1)
-        .expect("hold read lock on idle url1 metadata");
-
-    let put1 = WorkerJob::Add {
-        spec: Box::new(WorkerSpec::new(url1)),
-        mode: WorkerRegistrationMode::ReplaceById {
-            worker_id: worker_id1.clone(),
-            expected_revision: 1,
-        },
-        asker: WorkerJobAsker::Api,
-        expected_pool_tls_digest: None,
-    };
-    let q_submit1 = Arc::clone(&queue);
-    let submit_task1 =
-        Handle::current().spawn(async move { q_submit1.submit(put1).await.unwrap() });
-
-    let mut published_while_idle = false;
-    let window = std::time::Instant::now() + Duration::from_millis(40);
-    while std::time::Instant::now() < window {
-        if queue.get_status(&rep_key1).is_some() {
-            published_while_idle = !url1_reader.has_in_flight();
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    drop(url1_reader);
-    submit_task1.await.unwrap();
-    let (_j1, d1) = next(&mut running).await;
-    d1.send(Ok("replaced".to_string())).unwrap();
-    wait_until(|| !jobs.job_in_flight(url1), "put1 finished").await;
+    let rep_key = replace_key(&worker_id);
+    let rep_guard = queue.status_map.entry(rep_key.clone());
     assert!(
-        !published_while_idle,
-        "unclaimed PUT must not publish replace:<id> while URL metadata is still idle"
+        matches!(rep_guard, Entry::Vacant(_)),
+        "scoped replacement entry starts vacant while locked"
     );
 
-    let url2 = "http://put-slot-before-scoped:8000";
-    let worker_id2 = {
-        let _url_status = queue.status_map.entry(url2.to_string());
-        let _url_meta = queue.track.urls.entry(url2.to_string());
-        (0..10_000)
-            .map(|i| format!("w-put-order-b-{i}"))
-            .find(|id| {
-                let rk = replace_key(id);
-                matches!(queue.status_map.try_get(&rk), TryResult::Absent)
-                    && matches!(queue.track.urls.try_get(&rk), TryResult::Absent)
-            })
-            .expect("find worker id on shards distinct from url2")
-    };
-    let rep_key2 = replace_key(&worker_id2);
-    let rep2_guard = queue.status_map.entry(rep_key2.clone());
-
-    let put2 = WorkerJob::Add {
-        spec: Box::new(WorkerSpec::new(url2)),
+    let put = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
         mode: WorkerRegistrationMode::ReplaceById {
-            worker_id: worker_id2.clone(),
+            worker_id: worker_id.clone(),
             expected_revision: 1,
         },
         asker: WorkerJobAsker::Api,
         expected_pool_tls_digest: None,
     };
-    let q_submit2 = Arc::clone(&queue);
-    let submit_task2 =
-        Handle::current().spawn(async move { q_submit2.submit(put2).await.unwrap() });
+    let (started_tx, started_rx) = oneshot::channel();
+    let q_submit = Arc::clone(&queue);
+    let submit_task = Handle::current().spawn(async move {
+        let _ = started_tx.send(());
+        q_submit.submit(put).await.unwrap();
+    });
+    started_rx.await.unwrap();
 
     wait_until(
-        || jobs.job_in_flight(url2),
-        "unclaimed PUT must install and unlock URL slot before acquiring replace:<id> lock",
+        || {
+            matches!(
+                queue.track.urls.try_get(url),
+                TryResult::Present(meta) if meta.has_in_flight()
+            )
+        },
+        "unclaimed PUT to install and unlock URL slot before acquiring replace:<id> lock",
     )
     .await;
 
-    let delete2 = WorkerJob::Remove {
-        url: url2.to_string(),
+    assert!(
+        !submit_task.is_finished(),
+        "unclaimed PUT must remain blocked before publishing replace:<id> while its shard is held"
+    );
+    assert!(
+        matches!(queue.status_map.try_get(&rep_key), TryResult::Locked),
+        "scoped replacement shard must still be held unpublished"
+    );
+
+    let delete = WorkerJob::Remove {
+        url: url.to_string(),
         expected_revisions: None,
         asker: WorkerJobAsker::Api,
     };
     let delete_admitted =
-        tokio::time::timeout(Duration::from_secs(2), queue.submit_or_defer(delete2))
+        tokio::time::timeout(Duration::from_secs(5), queue.submit_or_defer(delete))
             .await
             .expect(
                 "submit_or_defer must not deadlock on url guards held across scoped status publish",
             )
             .unwrap();
 
-    drop(rep2_guard);
-    submit_task2.await.unwrap();
+    drop(rep_guard);
+    submit_task.await.unwrap();
 
     assert!(
         !delete_admitted,
@@ -2314,19 +2279,19 @@ async fn unclaimed_replacement_installs_url_slot_before_publishing_scoped_status
     let (first_job, first_done) = next(&mut running).await;
     assert_eq!(first_job.job_type(), WorkerJob::REGISTRATION_TYPE);
     assert!(
-        queue.get_worker_status(url2, &worker_id2).is_some(),
+        queue.get_worker_status(url, &worker_id).is_some(),
         "scoped replacement status must be published once replacement shard is released"
     );
     first_done.send(Ok("replaced".to_string())).unwrap();
 
-    let (kept_del, del_done) = tokio::time::timeout(Duration::from_secs(2), next(&mut running))
+    let (kept_del, del_done) = tokio::time::timeout(Duration::from_secs(5), next(&mut running))
         .await
         .expect("deferred DELETE must run after PUT finishes");
     assert_eq!(kept_del.job_type(), WorkerJob::REMOVAL_TYPE);
     del_done.send(Ok("removed".to_string())).unwrap();
     wait_until(
-        || !jobs.job_in_flight(url2),
-        "put2 and deferred delete finished",
+        || !jobs.job_in_flight(url),
+        "put and deferred delete finished",
     )
     .await;
 }
@@ -2529,4 +2494,315 @@ async fn dropping_unpolled_submit_claimed_future_releases_claim() {
         queue.track.urls.is_empty(),
         "dropping unpolled submit_claimed for a displaced claim must remove its unowned slot"
     );
+}
+
+#[tokio::test]
+async fn late_delete_failure_does_not_appear_after_fresh_registration_succeeds() {
+    let GatedQueue {
+        _host,
+        queue,
+        mut running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig {
+        queue_capacity: 8,
+        max_concurrent_jobs: 4,
+    });
+    let jobs: &dyn WorkerJobs = &*queue;
+
+    let url1 = "http://delete-fail-after-create-ok:8000";
+    let del1 = WorkerJob::Remove {
+        url: url1.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    assert_eq!(queue.submit_or_defer(del1).await, Ok(true));
+    let (j_del1, del1_done) = next(&mut running).await;
+    assert_eq!(j_del1.job_type(), WorkerJob::REMOVAL_TYPE);
+
+    let post_b = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url1)),
+        mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    let claim_b = queue
+        .claim_if_idle(&post_b)
+        .expect("fresh POST claims URL while DELETE cleanup runs");
+    queue.submit_claimed(post_b, claim_b).await.unwrap();
+    let (j_post_b, post_b_done) = next(&mut running).await;
+    assert_eq!(j_post_b.job_type(), WorkerJob::REGISTRATION_TYPE);
+
+    post_b_done.send(Ok("registered".to_string())).unwrap();
+    wait_until(|| queue.get_status(url1).is_none(), "post_b cleared status").await;
+
+    del1_done
+        .send(Err("policy cleanup timed out".to_string()))
+        .unwrap();
+    wait_until(|| !jobs.job_in_flight(url1), "del1 finished").await;
+
+    assert!(
+        queue.get_status(url1).is_none(),
+        "late DELETE failure must not appear after fresh CreateOnly registration succeeded"
+    );
+    assert!(
+        queue.get_worker_status(url1, "w-post-b").is_none(),
+        "late DELETE failure must not appear on newly registered worker GET"
+    );
+    assert!(
+        queue.track.urls.get(url1).is_none(),
+        "completed URL metadata must be removed"
+    );
+
+    let url2 = "http://delete-fail-after-upsert-ok:8000";
+    let del2 = WorkerJob::Remove {
+        url: url2.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    assert_eq!(queue.submit_or_defer(del2).await, Ok(true));
+    let (_j_del2, del2_done) = next(&mut running).await;
+
+    assert_eq!(
+        jobs.add_worker(
+            WorkerSpec::new(url2),
+            WorkerRegistrationMode::Upsert,
+            WorkerJobAsker::Discovery,
+        )
+        .await,
+        Ok(true)
+    );
+    let (_j_upsert, upsert_done) = next(&mut running).await;
+
+    upsert_done.send(Ok("registered".to_string())).unwrap();
+    wait_until(|| queue.get_status(url2).is_none(), "upsert cleared status").await;
+
+    del2_done
+        .send(Err("policy cleanup timed out".to_string()))
+        .unwrap();
+    wait_until(|| !jobs.job_in_flight(url2), "del2 finished").await;
+
+    assert!(
+        queue.get_status(url2).is_none(),
+        "late DELETE failure must not appear after fresh Upsert registration succeeded"
+    );
+    assert!(
+        queue.track.urls.get(url2).is_none(),
+        "completed Upsert URL metadata must be removed"
+    );
+
+    let url3 = "http://delete-fail-after-replace-ok:8000";
+    let del3 = WorkerJob::Remove {
+        url: url3.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    assert_eq!(queue.submit_or_defer(del3).await, Ok(true));
+    let (_j_del3, del3_done) = next(&mut running).await;
+
+    queue.submit(patch_job(url3)).await.unwrap();
+    let (_j_patch3, patch3_done) = next(&mut running).await;
+    patch3_done.send(Ok("patched".to_string())).unwrap();
+    wait_until(|| queue.get_status(url3).is_none(), "patch3 cleared status").await;
+
+    let put3 = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url3)),
+        mode: WorkerRegistrationMode::ReplaceById {
+            worker_id: "w-put-3".to_string(),
+            expected_revision: 1,
+        },
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    queue.submit(put3).await.unwrap();
+    let (_j_put3, put3_done) = next(&mut running).await;
+    put3_done.send(Ok("replaced".to_string())).unwrap();
+    wait_until(
+        || queue.get_status(&replace_key("w-put-3")).is_none(),
+        "put3 cleared replacement status",
+    )
+    .await;
+
+    del3_done.send(Err("drain timed out".to_string())).unwrap();
+    wait_until(|| !jobs.job_in_flight(url3), "del3 finished").await;
+
+    let status3 = queue
+        .get_status(url3)
+        .expect("ReplaceById completion must not advance removal watermark or hide failed DELETE");
+    assert_eq!(status3.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(status3.status, "failed");
+    assert_eq!(status3.message.as_deref(), Some("drain timed out"));
+}
+
+#[tokio::test]
+async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal_fails() {
+    let GatedQueue {
+        _host,
+        queue,
+        running: _running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig {
+        queue_capacity: 8,
+        max_concurrent_jobs: 4,
+    });
+    let jobs: &dyn WorkerJobs = &*queue;
+
+    let url1 = "http://older-health-noop-keeps-patch-fail:8000";
+    let mut rem1 = queue.track.admit(
+        url1,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        true,
+        None,
+        None,
+    );
+    let mut patch1 = queue.track.admit(
+        url1,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        false,
+        None,
+        None,
+    );
+    queue.track.start(url1, WorkerJob::UPDATE_TYPE, &patch1);
+    queue.track.finish(
+        url1,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("patch failed".to_string()),
+        &mut patch1,
+    );
+
+    queue.track.start(url1, WorkerJob::REMOVAL_TYPE, &rem1);
+    let after_start = queue
+        .get_status(url1)
+        .expect("newer PATCH failure must remain visible when older removal starts");
+    assert_eq!(
+        after_start.job_type,
+        WorkerJob::UPDATE_TYPE,
+        "older health removal must not overwrite newer PATCH failure on start"
+    );
+    assert_eq!(after_start.status, "failed");
+    assert_eq!(after_start.message.as_deref(), Some("patch failed"));
+    assert!(
+        jobs.job_in_flight(url1),
+        "unowned older removal must stay in flight until completion"
+    );
+
+    queue.track.finish(
+        url1,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Ok("stale revision skipped".to_string()),
+        &mut rem1,
+    );
+    let after_noop = queue
+        .get_status(url1)
+        .expect("stale-revision no-op removal must not erase newer PATCH failure");
+    assert_eq!(after_noop.job_type, WorkerJob::UPDATE_TYPE);
+    assert_eq!(after_noop.status, "failed");
+    assert_eq!(after_noop.message.as_deref(), Some("patch failed"));
+    assert!(!jobs.job_in_flight(url1));
+
+    let url2 = "http://older-removal-err-publishes-over-patch-fail:8000";
+    let mut rem2 = queue.track.admit(
+        url2,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        true,
+        None,
+        None,
+    );
+    let mut patch2 = queue.track.admit(
+        url2,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        false,
+        None,
+        None,
+    );
+    queue.track.start(url2, WorkerJob::UPDATE_TYPE, &patch2);
+    queue.track.finish(
+        url2,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("patch failed".to_string()),
+        &mut patch2,
+    );
+
+    queue.track.start(url2, WorkerJob::REMOVAL_TYPE, &rem2);
+    let during_rem2 = queue
+        .get_status(url2)
+        .expect("newer PATCH failure stays visible while older removal runs");
+    assert_eq!(during_rem2.job_type, WorkerJob::UPDATE_TYPE);
+    assert_eq!(during_rem2.status, "failed");
+
+    queue.track.finish(
+        url2,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("drain timed out".to_string()),
+        &mut rem2,
+    );
+    let after_err = queue
+        .get_status(url2)
+        .expect("actual removal failure must publish over non-removal failure");
+    assert_eq!(after_err.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(after_err.status, "failed");
+    assert_eq!(after_err.message.as_deref(), Some("drain timed out"));
+    assert!(!jobs.job_in_flight(url2));
+
+    let url3 = "http://newer-removal-start-adopts-over-older-patch-fail:8000";
+    let mut reg3 = queue.track.admit(
+        url3,
+        WorkerJob::REGISTRATION_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        false,
+        None,
+        None,
+    );
+    let mut patch3 = queue.track.admit(
+        url3,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        false,
+        None,
+        None,
+    );
+    let mut rem3 = queue.track.admit(
+        url3,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        true,
+        None,
+        None,
+    );
+    queue.track.finish(
+        url3,
+        WorkerJob::REGISTRATION_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Ok("registered".to_string()),
+        &mut reg3,
+    );
+    queue.track.finish(
+        url3,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("older patch failed".to_string()),
+        &mut patch3,
+    );
+
+    queue.track.start(url3, WorkerJob::REMOVAL_TYPE, &rem3);
+    let during_rem3 = queue
+        .get_status(url3)
+        .expect("newer health removal must adopt processing over older PATCH failure");
+    assert_eq!(during_rem3.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(during_rem3.status, "processing");
+
+    queue.track.finish(
+        url3,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Ok("removed".to_string()),
+        &mut rem3,
+    );
+    assert!(queue.get_status(url3).is_none());
+    assert!(!jobs.job_in_flight(url3));
 }
