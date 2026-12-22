@@ -1896,11 +1896,10 @@ mod avx2 {
         scratch: &mut BandScratch,
     ) {
         if split.whole {
-            if C != 1 && split.pairs / 2 > super::SPLIT_FOURS_MAX_GROUPS {
-                return h_whole_band_long::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
-            }
-            if C != 1 && split.pairs / 2 == 1 {
-                return h_whole_band_g1::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
+            if C != 1 && (split.pairs / 2 == 1 || split.pairs / 2 > super::SPLIT_FOURS_MAX_GROUPS) {
+                return h_whole_band_special::<C>(
+                    src, kernel, split, in_w, out_w, y0, band, scratch,
+                );
             }
             return h_whole_band::<C, false>(src, kernel, split, in_w, out_w, y0, band, scratch);
         }
@@ -2464,7 +2463,7 @@ mod avx2 {
         clippy::too_many_arguments,
         reason = "the pass's scratch rides along so every band of a pass reuses it"
     )]
-    fn h_whole_band_g1<const C: usize>(
+    fn h_whole_band_special<const C: usize>(
         src: &[u8],
         kernel: &FixedKernel,
         split: &SplitTaps,
@@ -2474,7 +2473,11 @@ mod avx2 {
         band: &mut [u8],
         scratch: &mut BandScratch,
     ) {
-        h_whole_band::<C, true>(src, kernel, split, in_w, out_w, y0, band, scratch);
+        if split.pairs / 2 == 1 {
+            h_whole_band::<C, true>(src, kernel, split, in_w, out_w, y0, band, scratch);
+        } else {
+            h_whole_band_long::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
+        }
     }
 
     #[target_feature(enable = "avx2")]
