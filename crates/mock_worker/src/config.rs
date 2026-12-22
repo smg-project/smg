@@ -409,6 +409,9 @@ impl Config {
                 "--prefill-first" => {
                     cfg.engine.prefill_first = parse(value(&mut args, &flag)?, &flag)?;
                 }
+                "--prefill-plan-ahead" => {
+                    cfg.engine.prefill_plan_ahead = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--reserve-full-isl" => {
                     cfg.engine.reserve_full_isl = parse(value(&mut args, &flag)?, &flag)?;
                 }
@@ -541,6 +544,13 @@ impl Config {
         cfg.check_worker_overrides()?;
         cfg.check_load_values()?;
         cfg.check_global_l3()?;
+        if cfg.engine.prefill_plan_ahead && !cfg.engine.prefill_first {
+            return Err(
+                "--prefill-plan-ahead true fixes the next pass when a prefill-only pass runs or \
+                 prefill work waits: it needs --prefill-first true"
+                    .to_string(),
+            );
+        }
         if cfg.kv_events_wire == Wire::Sglang && cfg.engine.kv_cache_groups.len() > 1 {
             return Err(
                 "--kv-cache-groups names several groups, but the SGLang wire (--kv-events-wire \
@@ -1132,6 +1142,10 @@ pub fn usage() -> String {
        --block-size <n>         cache block/page size in tokens (default 16)\n\
        --prefix-cache <bool>    enable prefix caching + KV events (default true)\n\
        --prefill-first <bool>   SGLang-style: a pass with prefill runs prefill only (default false)\n\
+       --prefill-plan-ahead <bool>  with --prefill-first true: fix the next pass when a\n\
+                                prefill-only pass is put together or prefill work is left waiting,\n\
+                                so arrivals during that pass wait until the pass after (default\n\
+                                false; needs --prefill-first true)\n\
        --reserve-full-isl <bool>  admit a prompt only with KV room for all of it beyond its cached\n\
                                 blocks, head-of-line (vLLM's scheduler_reserve_full_isl; default true)\n\
        --context-length <n>     advertised context length (default 32768)\n\
@@ -2451,5 +2465,29 @@ mod tests {
         let ok = parse(&["--http-count", "1", "--context-length", "0"])
             .expect("HTTP keeps zero --context-length accepted");
         assert_eq!(ok.context_length, 0);
+    }
+
+    #[test]
+    fn prefill_plan_ahead_defaults_off_and_needs_prefill_first() {
+        let with = |flags: &[&str]| parse(&[&["--http-count", "1"][..], flags].concat());
+        assert!(!with(&[]).expect("defaults").engine.prefill_plan_ahead);
+        assert!(
+            !with(&["--prefill-plan-ahead", "false"])
+                .expect("explicit false")
+                .engine
+                .prefill_plan_ahead
+        );
+        let on = with(&["--prefill-first", "true", "--prefill-plan-ahead", "true"]).expect("on");
+        assert!(on.engine.prefill_first && on.engine.prefill_plan_ahead);
+        for flags in [
+            &["--prefill-plan-ahead", "true"][..],
+            &["--prefill-first", "false", "--prefill-plan-ahead", "true"][..],
+        ] {
+            let err = with(flags).expect_err("needs --prefill-first true");
+            assert!(
+                err.contains("--prefill-plan-ahead") && err.contains("--prefill-first"),
+                "{err}"
+            );
+        }
     }
 }

@@ -336,7 +336,16 @@ experiments against it transfer to engines:
   FCFS while budget and KV room remain. A queued request whose client has gone
   (its stream closed with no abort) leaves the queue at the next pass, without
   a prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
-  that contains prefill runs prefill only.
+  that contains prefill runs prefill only. Adding `--prefill-plan-ahead true`
+  (requires `--prefill-first true`) models an engine that plans its next pass
+  while the current one runs: it fixes the next pass whenever a prefill-only
+  pass is put together or prefill work (prompts still waiting or a running
+  chunked prefill) remains when a pass is put together. Prompts already waiting
+  then remain eligible for the following pass (or it runs as a decode pass if
+  none is waiting), so prompts arriving during that pass are admitted at
+  earliest on the pass after it unless the following pass would be empty; when
+  only decode passes run and nothing waits, or while idle, arrivals are
+  admitted as before.
 - **block-level KV pool** — `--kv-blocks`/`--kv-tokens` physical blocks of
   `--block-size` tokens, keyed by content hash with reference counts; idle
   cached blocks sit in an LRU and are evicted head-first when an allocation
@@ -429,6 +438,7 @@ experiments against it transfer to engines:
 | `--prefix-cache` | true | prefix caching + KV events |
 | `--grpc-kv-events` | true | serve the gRPC subscription to KV-cache events; `false` refuses it as an engine without the call does, so a gateway hears no KV event from the process over gRPC, while the engines keep their prefix cache and the load records stay served (the ZMQ publishers are not touched) |
 | `--prefill-first` | false | SGLang-style prefill-only passes |
+| `--prefill-plan-ahead` | false | with `--prefill-first true`, fix the next pass whenever a prefill-only pass is put together or prefill work remains waiting when a pass is put together, so arrivals during that pass wait until the pass after (unless the following pass would be empty); requires `--prefill-first true` |
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
 | `--media-tokens-per-item` | 0 | prompt tokens each image, audio or video part in the content of a message of an HTTP chat or Messages request adds where the part stands among the words, in the prefill and the usage of a simulated or scripted answer (a canned answer keeps its one prompt token); set, the generate routes also take a body past 2 MiB; 0 reads the prompt by its text alone |
