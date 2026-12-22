@@ -661,3 +661,81 @@ impl Serialize for SystemOneUsage {
         map.end()
     }
 }
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use super::{SystemOneContent as C, *};
+    use crate::decisions::fast_json::{mark, Cursor, FastJson};
+
+    fn content(cur: &mut Cursor<'_>, rem: usize) -> Option<C> {
+        if cur.0.starts_with('"') {
+            return cur.str_owned().map(C::Text);
+        }
+        match cur.value(rem)? {
+            Value::Object(m) => Some(C::Object(m)),
+            Value::Array(a) => Some(C::Array(a)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn plain_question(cur: &mut Cursor<'_>) -> Option<SystemOneQuestion> {
+        let (mut seen, mut instructions, mut criteria) = (0u8, None, None);
+        let mut more = cur.open(b'{', b'}')?;
+        while more {
+            match cur.key()?.as_ref() {
+                "type" => mark(&mut seen, 1).filter(|()| cur.str_slice() == Some("noul"))?,
+                "instructions" => instructions = Some(cur.opt(&mut seen, 2, |c| content(c, 124))?),
+                "criteria" => criteria = Some(cur.opt(&mut seen, 4, |c| c.resume(124))?),
+                _ => return None,
+            }
+            more = cur.more(b'}')?;
+        }
+        ((seen & 1) == 1).then(|| SystemOneQuestion::Noul {
+            instructions,
+            criteria,
+            other: Map::new(),
+        })
+    }
+
+    impl FastJson for SystemOneRequest {
+        fn wire_default() -> Self {
+            Self {
+                model: String::new(),
+                state: C::Text(String::new()),
+                questions: IndexMap::new(),
+                other: Map::new(),
+            }
+        }
+
+        #[inline(never)]
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<()> {
+            let (mut cur, mut seen) = (Cursor(text), 0u8);
+            let mut more = cur.open(b'{', b'}')?.then_some(true)?;
+            while more {
+                let key = cur.key()?;
+                match key.as_ref() {
+                    "model" => req.model = cur.seen_str(&mut seen, 1)?,
+                    "state" => {
+                        mark(&mut seen, 2)?;
+                        req.state = content(&mut cur, 126)?;
+                    }
+                    "questions" => {
+                        mark(&mut seen, 4)?;
+                        let mut qm = cur.open(b'{', b'}')?;
+                        while qm {
+                            let k = cur.key()?.into_owned();
+                            let q = cur.tagged::<QFields>(plain_question)?;
+                            req.questions.insert(k, q);
+                            qm = cur.more(b'}')?;
+                        }
+                    }
+                    _ => drop(req.other.insert(key.into_owned(), cur.value(126)?)),
+                }
+                more = cur.more(b'}')?;
+            }
+            cur.ws();
+            (cur.0.is_empty() && (seen & 7) == 7).then_some(())
+        }
+    }
+}

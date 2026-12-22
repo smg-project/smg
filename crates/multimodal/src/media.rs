@@ -6894,6 +6894,16 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
     blend_over_white_by_table(pixels, out);
 }
 
+/// Composite an image carrying an alpha channel over opaque white using
+/// Pillow's integer paste blend, matching `mistral_common._convert_to_rgb`.
+pub(crate) fn composite_over_white_rgb(image: &image::DynamicImage) -> image::RgbImage {
+    match image {
+        image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
+        image::DynamicImage::ImageLumaA8(la) => composite_luma_a_over_white(la),
+        other => composite_over_white(&other.to_rgba8()),
+    }
+}
+
 /// Composite straight-alpha RGBA over opaque white with the reference's
 /// integer blend ([`blend_over_white`]). A full alpha blends to the value it
 /// is given, so the leading blocks in which every pixel is opaque keep their
