@@ -236,6 +236,9 @@ macro_rules! completion_request_fields {
     (@read plain, $map:expr) => { $map.next_value() };
     (@read null_false, $map:expr) => { $map.next_value_seed(NullBoolSeed(false)) };
     (@read null_true, $map:expr) => { $map.next_value_seed(NullBoolSeed(true)) };
+    (@fast plain, $b:expr, $s:expr) => { fast_json::read_plain_field($b, $s) };
+    (@fast null_false, $b:expr, $s:expr) => { fast_json::read_bool_field($b, $s, false) };
+    (@fast null_true, $b:expr, $s:expr) => { fast_json::read_bool_field($b, $s, true) };
     (@init plain) => { None };
     (@init null_false) => { false };
     (@init null_true) => { default_true() };
@@ -297,6 +300,15 @@ macro_rules! completion_request_fields {
             req.max_tokens = max_tokens;
             req.temperature = temperature;
             req
+        }
+
+        #[cfg(feature = "axum")] #[inline(never)]
+        fn fast_read_optional<'a>(f: CompletionRequestField, s: &'a str, r: &mut CompletionRequest) -> Option<&'a str> {
+            match f {
+                CompletionRequestField::Model => fast_json::read_plain_field(s, &mut r.model),
+                CompletionRequestField::Prompt => fast_json::read_plain_field(s, &mut r.prompt),
+                $( CompletionRequestField::$variant => completion_request_fields!(@fast $kind, s, &mut r.$field), )*
+            }
         }
 
         #[cold]
@@ -695,6 +707,419 @@ impl<'de> Deserialize<'de> for CompletionRequest {
         } else {
             Ok(empty_completion_request_fallback())
         }
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) use fast_json::typed_poll_completion;
+
+#[cfg(feature = "axum")]
+mod fast_json {
+    use std::task::Poll;
+
+    use super::{CompletionRequestField as F, *};
+    use crate::{
+        rerank::fast_json::{read_str, read_str_body},
+        validated::{check, poll_stock_ready, ValidatedJson},
+    };
+
+    pub(crate) type CompletionSlot =
+        Poll<Result<ValidatedJson<CompletionRequest>, axum::response::Response>>;
+    const REQ: u64 = (1 << F::Model as u8) | (1 << F::Prompt as u8);
+
+    #[inline(always)]
+    fn mark(seen: &mut u64, f: F) -> Option<()> {
+        let bit = 1 << f as u8;
+        ((*seen & bit) == 0).then_some(())?;
+        *seen |= bit;
+        Some(())
+    }
+
+    #[inline(always)]
+    fn skip_ws(s: &str) -> &str {
+        if s.as_bytes().first().is_some_and(|&c| c <= b' ') {
+            skip_ws_slow(s)
+        } else {
+            s
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_ws_slow(s: &str) -> &str {
+        s.trim_start_matches([' ', '\t', '\n', '\r'])
+    }
+
+    #[inline(always)]
+    fn scan_quoted(input: &str) -> Option<(&str, &str)> {
+        read_str_body(input.strip_prefix('"')?)
+    }
+
+    #[inline(always)]
+    fn unescape_key<'a, 'b>(input: &'a str, buf: &'b mut [u8; 32]) -> Option<(&'b str, &'a str)> {
+        let rest = input.strip_prefix('"')?;
+        let (b, mut seg, mut i, mut n, mut enc) =
+            (rest.as_bytes(), 0usize, 0usize, 0usize, [0u8; 4]);
+        let mut push = |t: &str| {
+            buf.get_mut(n..n + t.len())?.copy_from_slice(t.as_bytes());
+            n += t.len();
+            Some(())
+        };
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    push(rest.get(seg..i)?)?;
+                    return Some((std::str::from_utf8(buf.get(..n)?).ok()?, rest.get(i + 1..)?));
+                }
+                0..0x20 => return None,
+                b'\\' => {
+                    push(rest.get(seg..i)?)?;
+                    let ch = match *b.get(i + 1)? {
+                        b'u' => {
+                            let h = rest
+                                .get(i + 2..i + 6)
+                                .filter(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))?;
+                            i += 4;
+                            char::from_u32(u32::from(u16::from_str_radix(h, 16).ok()?))?
+                        }
+                        c => b"\"\\/\x08\x0c\n\r\t"[b"\"\\/bfnrt".iter().position(|&x| x == c)?]
+                            .into(),
+                    };
+                    i += 2;
+                    push(ch.encode_utf8(&mut enc))?;
+                    seg = i;
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn read_s(input: &str) -> Option<(String, &str)> {
+        let mut o = String::new();
+        read_str(input, &mut o).map(|r| (o, r))
+    }
+
+    #[inline(always)]
+    fn read_opt_num(text: &str, frac_ok: bool) -> Option<(Option<(u64, u8)>, &str)> {
+        let (bytes, first) = (text.as_bytes(), *text.as_bytes().first()?);
+        if first == b'n' {
+            return Some((None, text.strip_prefix("null")?));
+        }
+        let d = first.checked_sub(b'0')?;
+        (d < 10 && (d != 0 || !bytes.get(1).is_some_and(u8::is_ascii_digit))).then_some(())?;
+        let (mut m, mut digs, mut frac, mut dot, mut i) = (u64::from(d), 1u8, 0u8, false, 1);
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b'0'..=b'9' => {
+                    (!(frac_ok && (digs == 9 || (dot && frac == 7)))).then_some(())?;
+                    m = m.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+                    digs = digs.saturating_add(1);
+                    frac += u8::from(dot);
+                }
+                b'.' if frac_ok && !dot => dot = true,
+                b'.' | b'e' | b'E' => return None,
+                _ => break,
+            }
+            i += 1;
+        }
+        (!dot || frac != 0).then_some((Some((m, frac)), text.get(i..)?))
+    }
+
+    #[inline(always)]
+    fn read_opt_int<N: TryFrom<u64>>(text: &str) -> Option<(Option<N>, &str)> {
+        let (v, r) = read_opt_num(text, false)?;
+        Some((v.map(|(m, _)| N::try_from(m)).transpose().ok()?, r))
+    }
+
+    #[inline(always)]
+    fn read_opt_f32(text: &str) -> Option<(Option<f32>, &str)> {
+        const P10: [f64; 8] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
+        let Some((v, r)) = read_opt_num(text, true) else {
+            return resume_value(text);
+        };
+        // Equals serde_json in both builds: the gateway's `float_roundtrip` rounds once to f32,
+        // and this f64 -> f32 double rounding differs only on an f32 midpoint, which needs
+        // 10^frac >= 2^29; the `frac == 7` cap above is what holds that, not f64 exactness.
+        Some((v.map(|(m, k)| (m as f64 / P10[k as usize]) as f32), r))
+    }
+
+    #[inline(always)]
+    fn read_opt_bool(s: &str) -> Option<(Option<bool>, &str)> {
+        match s.as_bytes() {
+            [b't', b'r', b'u', b'e', ..] => Some((Some(true), s.get(4..)?)),
+            [b'f', b'a', b'l', b's', b'e', ..] => Some((Some(false), s.get(5..)?)),
+            [b'n', b'u', b'l', b'l', ..] => Some((None, s.get(4..)?)),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn read_bool_field<'a>(s: &'a str, slot: &mut bool, def: bool) -> Option<&'a str> {
+        let (val, rest) = read_opt_bool(s)?;
+        *slot = val.unwrap_or(def);
+        Some(rest)
+    }
+
+    #[inline(always)]
+    fn obj<'a, G: FnMut(String, &'a str, u8) -> Option<&'a str>>(
+        s: &'a str,
+        d: u8,
+        mut g: G,
+    ) -> Option<&'a str> {
+        let (d, mut r) = (d.checked_sub(1)?, skip_ws(s.strip_prefix('{')?));
+        if let Some(a) = r.strip_prefix('}') {
+            return Some(a);
+        }
+        loop {
+            let (k, a) = read_s(r).filter(|(k, _)| !k.starts_with("$serde_json::"))?;
+            r = g(k, skip_ws(skip_ws(a).strip_prefix(':')?), d)?;
+            if !next_item(&mut r)? {
+                return Some(r);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn parse_value(s: &str, rem: u8) -> Option<(Value, &str)> {
+        match *s.as_bytes().first()? {
+            b'"' => read_s(s).map(|(v, r)| (Value::String(v), r)),
+            b't' => s.strip_prefix("true").map(|r| (Value::Bool(true), r)),
+            b'f' => s.strip_prefix("false").map(|r| (Value::Bool(false), r)),
+            b'n' => s.strip_prefix("null").map(|r| (Value::Null, r)),
+            b'0'..=b'9' => match read_opt_num(s, false) {
+                Some((Some((m, _)), r)) => Some((Value::Number(m.into()), r)),
+                _ => resume_value(s),
+            },
+            b'[' => {
+                let (d, mut r, mut v) = (rem.checked_sub(1)?, skip_ws(s.get(1..)?), Vec::new());
+                if let Some(a) = r.strip_prefix(']') {
+                    return Some((Value::Array(v), a));
+                }
+                loop {
+                    let (x, a) = parse_value(r, d)?;
+                    v.push(x);
+                    let t = skip_ws(a);
+                    let Some(n) = t.strip_prefix(',') else {
+                        return Some((Value::Array(v), t.strip_prefix(']')?));
+                    };
+                    r = skip_ws(n);
+                }
+            }
+            b'{' => {
+                let mut m = Map::new();
+                obj(s, rem, |k, rest, d| {
+                    let (x, a) = parse_value(rest, d)?;
+                    m.insert(k, x);
+                    Some(a)
+                })
+                .map(|r| (Value::Object(m), r))
+            }
+            _ => resume_value(s),
+        }
+    }
+
+    #[inline(never)]
+    fn read_stream_options(text: &str) -> Option<(Option<StreamOptions>, &str)> {
+        if let Some(r) = text.strip_prefix("null") {
+            return Some((None, r));
+        }
+        let (mut opt, mut seen) = (StreamOptions::default(), 0u8);
+        obj(text, 126, |k, rest, d| {
+            let (bit, slot) = match k.as_str() {
+                "include_usage" => (1u8, &mut opt.include_usage),
+                "continuous_usage_stats" => (2, &mut opt.continuous_usage_stats),
+                "include_obfuscation" => (4, &mut opt.include_obfuscation),
+                _ => {
+                    let (v, a) = parse_value(rest, d)?;
+                    opt.other.insert(k, v);
+                    return Some(a);
+                }
+            };
+            (seen & bit == 0).then_some(())?;
+            seen |= bit;
+            let (v, a) = read_opt_bool(rest)?;
+            *slot = v;
+            Some(a)
+        })
+        .map(|r| (Some(opt), r))
+    }
+
+    #[inline(never)]
+    fn read_session_params(text: &str) -> Option<(Option<HashMap<String, Value>>, &str)> {
+        if let Some(r) = text.strip_prefix("null") {
+            return Some((None, r));
+        }
+        let mut m = HashMap::new();
+        obj(text, 126, |k, rest, d| {
+            let (v, a) = parse_value(rest, d)?;
+            m.insert(k, v);
+            Some(a)
+        })
+        .map(|r| (Some(m), r))
+    }
+
+    #[inline(always)]
+    pub(super) fn read_plain_field<'a, T: Deserialize<'a> + 'static>(
+        text: &'a str,
+        slot: &mut T,
+    ) -> Option<&'a str> {
+        let any: &mut dyn std::any::Any = slot;
+        macro_rules! dispatch {
+            ($($t:ty => $e:expr;)*) => {
+                $(if let Some(s) = any.downcast_mut::<$t>() { let (v, r) = $e; write_fresh_field(s, v); return Some(r); })*
+            };
+        }
+        dispatch! {
+            Option<u32> => read_opt_int(text)?;
+            Option<u64> => read_opt_int(text)?;
+            Option<f32> => read_opt_f32(text)?;
+            Option<i32> => if text.starts_with('-') { resume_value(text)? } else { read_opt_int(text)? };
+            Option<i64> => if text.starts_with('-') { resume_value(text)? } else { read_opt_int(text)? };
+            String => read_s(text)?;
+            CompletionPrompt => if text.starts_with('"') { let (v, r) = read_s(text)?; (CompletionPrompt::Text(v), r) } else { resume_value(text)? };
+            Option<String> => text.strip_prefix("null").map_or_else(|| read_s(text).map(|(v, r)| (Some(v), r)), |r| Some((None, r)))?;
+            Option<StreamOptions> => read_stream_options(text)?;
+            Option<HashMap<String, Value>> => read_session_params(text)?;
+            T => resume_value(text)?;
+        }
+        None
+    }
+
+    #[inline(never)]
+    pub(super) fn resume_value<'de, T: Deserialize<'de>>(text: &'de str) -> Option<(T, &'de str)> {
+        let mut stream = serde_json::Deserializer::from_str(text).into_iter::<T>();
+        let val = stream.next()?.ok()?;
+        Some((val, text.get(stream.byte_offset()..)?))
+    }
+
+    #[inline(always)]
+    fn next_item(s: &mut &str) -> Option<bool> {
+        let t = skip_ws(s);
+        if let Some(a) = t.strip_prefix(',') {
+            *s = skip_ws(a);
+            return Some(true);
+        }
+        *s = t.strip_prefix('}')?;
+        Some(false)
+    }
+
+    #[inline(always)]
+    fn init_slot<'s>(
+        slot: &'s mut CompletionSlot,
+        [m, p]: [Option<&str>; 2],
+        (max, temp): (Option<u32>, Option<f32>),
+    ) -> Option<&'s mut CompletionRequest> {
+        let p = CompletionPrompt::Text(p.unwrap_or_default().to_owned());
+        let req = completion_request_with(m.unwrap_or_default().to_owned(), p, max, temp);
+        write_fresh_field(slot, Poll::Ready(Ok(ValidatedJson(req))));
+        let Poll::Ready(Ok(ValidatedJson(r))) = slot else {
+            return None;
+        };
+        Some(r)
+    }
+
+    #[inline(never)]
+    fn finish_cold(
+        mut s: &str,
+        slot: &mut CompletionSlot,
+        mut seen: u64,
+        raw: [Option<&str>; 2],
+        nums: (Option<u32>, Option<f32>),
+    ) -> Option<bool> {
+        let req = init_slot(slot, raw, nums)?;
+        let mut key_buf = [0u8; 32];
+        loop {
+            let owned;
+            let (key, after_key) = if let Some(pair) = scan_quoted(s) {
+                pair
+            } else if let Some(pair) = unescape_key(s, &mut key_buf) {
+                pair
+            } else {
+                owned = read_s(s)?;
+                (owned.0.as_str(), owned.1)
+            };
+            let rest = skip_ws(skip_ws(after_key).strip_prefix(':')?);
+            s = if let Some(field) = F::from_str(key) {
+                mark(&mut seen, field)?;
+                fast_read_optional(field, rest, req)?
+            } else {
+                let (val, after) = parse_value(rest, 126)?;
+                req.other.insert(key.to_owned(), val);
+                after
+            };
+            if !next_item(&mut s)? {
+                break;
+            }
+        }
+        (skip_ws(s).is_empty() && (seen & REQ) == REQ).then_some(true)
+    }
+
+    #[inline(always)]
+    fn match_quoted<'a>(t: &'a str, p: &str) -> Option<(&'a str, &'a str)> {
+        scan_quoted(skip_ws(t.strip_prefix(p)?))
+    }
+
+    /// Direct JSON parser for [`CompletionRequest`]. Writes directly into
+    /// `slot` and returns `Some(needs_full_check)` on success, or `None` to
+    /// fall back to `serde_json` (`finish_cold` may partially fill `slot`, so
+    /// the caller discards it on `None`).
+    #[inline(never)]
+    fn try_fill_slot(text: &str, slot: &mut CompletionSlot) -> Option<bool> {
+        let t = if text.starts_with('{') && text.ends_with('}') {
+            text
+        } else {
+            text.trim_matches([' ', '\t', '\n', '\r'])
+        };
+        let mut s = skip_ws(t.ends_with('}').then_some(t.strip_prefix('{')?)?);
+        let (mut seen, mut raw, mut nums) = (0u64, [None; 2], (None, None));
+        loop {
+            if let Some((r, a)) = match_quoted(s, r#""model":"#) {
+                mark(&mut seen, F::Model)?;
+                (raw[0], s) = (Some(r), a);
+            } else if let Some((r, a)) = match_quoted(s, r#""prompt":"#) {
+                mark(&mut seen, F::Prompt)?;
+                (raw[1], s) = (Some(r), a);
+            } else if let Some(rest) = s.strip_prefix(r#""max_tokens":"#) {
+                mark(&mut seen, F::MaxTokens)?;
+                (nums.0, s) = read_opt_int(skip_ws(rest))?;
+            } else if let Some(rest) = s.strip_prefix(r#""temperature":"#) {
+                mark(&mut seen, F::Temperature)?;
+                (nums.1, s) = read_opt_f32(skip_ws(rest))?;
+            } else {
+                return finish_cold(s, slot, seen, raw, nums);
+            }
+            if !next_item(&mut s)? {
+                break;
+            }
+        }
+        (skip_ws(s).is_empty() && (seen & REQ) == REQ).then_some(())?;
+        init_slot(slot, raw, nums)?;
+        Some(nums.1.is_some_and(|v| !(0.0..=2.0).contains(&v)))
+    }
+
+    /// Direct `Poll::Ready` fill path for [`CompletionRequest`], falling back
+    /// to stock `serde_json` on syntax, UTF-8, or recursion-depth rejections.
+    #[inline(always)]
+    pub(crate) fn typed_poll_completion(bytes: axum::body::Bytes) -> CompletionSlot {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return poll_stock_ready(bytes);
+        };
+        let mut slot = Poll::Pending;
+        if let Some(full) = try_fill_slot(text, &mut slot) {
+            drop(bytes);
+            if let Poll::Ready(Ok(ValidatedJson(req))) = &mut slot {
+                if !full {
+                    debug_assert!(req.validate().is_ok());
+                } else if let Err(err) = check(req) {
+                    slot = Poll::Ready(Err(err));
+                }
+            }
+            return slot;
+        }
+        drop(slot);
+        poll_stock_ready(bytes)
     }
 }
 

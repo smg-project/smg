@@ -403,6 +403,414 @@ impl_input_request_deserialize!(
     ],
 );
 
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+    use crate::classify::ClassifyRequest;
+
+    const K_MODEL: u8 = 0;
+    const K_INPUT: u8 = 1;
+    const K_ENC: u8 = 2;
+    type Key<'a> = Cow<'a, str>;
+
+    fn mark(seen: &mut u8, bit: u8) -> Option<()> {
+        (*seen & bit == 0).then(|| *seen |= bit)
+    }
+
+    #[inline]
+    fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
+        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
+        Some((stream.next()?.ok()?, stream.byte_offset()))
+    }
+
+    struct DepthValue(usize);
+
+    impl<'de> DeserializeSeed<'de> for DepthValue {
+        type Value = Value;
+
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+            de.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for DepthValue {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any valid JSON value")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+            Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            if self.0 <= 1 {
+                return Err(de::Error::custom("recursion limit exceeded"));
+            }
+            let mut vec = Vec::new();
+            while let Some(elem) = seq.next_element_seed(DepthValue(self.0 - 1))? {
+                vec.push(elem);
+            }
+            Ok(Value::Array(vec))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            if self.0 <= 1 {
+                return Err(de::Error::custom("recursion limit exceeded"));
+            }
+            let mut out = serde_json::Map::new();
+            while let Some(k) = map.next_key::<String>()? {
+                if k.as_bytes().first() == Some(&b'$') && k.starts_with("$serde_json::private::") {
+                    return Err(de::Error::custom("private sentinel"));
+                }
+                let v = map.next_value_seed(DepthValue(self.0 - 1))?;
+                out.insert(k, v);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+
+    struct BoundedValue<const LIMIT: usize>(Value);
+
+    impl<'de, const LIMIT: usize> Deserialize<'de> for BoundedValue<LIMIT> {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            DepthValue(LIMIT).deserialize(de).map(Self)
+        }
+    }
+
+    #[inline(always)]
+    fn skip_ws(s: &str) -> &str {
+        if s.as_bytes().first().is_some_and(|&b| b <= b' ') {
+            s.trim_start_matches([' ', '\t', '\n', '\r'])
+        } else {
+            s
+        }
+    }
+
+    #[inline(always)]
+    fn next_or_end(s: &str, close: u8) -> Option<Result<&str, &str>> {
+        let s = skip_ws(s);
+        s.strip_prefix(',')
+            .map(|r| Ok(skip_ws(r)))
+            .or_else(|| s.strip_prefix(close as char).map(Err))
+    }
+
+    #[inline(always)]
+    fn read_str_body(rest: &str) -> Option<(&str, &str)> {
+        for (i, &b) in rest.as_bytes().iter().take(8).enumerate() {
+            if b == b'"' {
+                let (val, after) = rest.split_at_checked(i)?;
+                return Some((val, after.strip_prefix('"')?));
+            }
+            if b == b'\\' || b < 0x20 {
+                return None;
+            }
+        }
+        (rest.len() > 8).then(|| read_str_long(rest, 8))?
+    }
+
+    #[inline(never)]
+    fn read_str_long(rest: &str, mut off: usize) -> Option<(&str, &str)> {
+        let bytes = rest.as_bytes();
+        #[cfg(target_endian = "little")]
+        for &chunk in bytes.get(off..)?.as_chunks::<8>().0 {
+            let w = u64::from_le_bytes(chunk);
+            let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+            let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+            let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+            if mask != 0 {
+                off += (mask.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            off += 8;
+        }
+        for &b in bytes.get(off..)? {
+            if b == b'"' {
+                let (val, after) = rest.split_at_checked(off)?;
+                return Some((val, after.strip_prefix('"')?));
+            }
+            if b == b'\\' || b < 0x20 {
+                return None;
+            }
+            off += 1;
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_key_slow(s: &str) -> Option<(Key<'_>, &str)> {
+        let (k, after) = read_str_body(s.strip_prefix('"')?).map_or_else(
+            || resume_scalar::<String>(s).map(|(v, r)| (Cow::Owned(v), r)),
+            |(v, r)| Some((Cow::Borrowed(v), r)),
+        )?;
+        Some((k, skip_ws(skip_ws(after).strip_prefix(':')?)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resume_scalar<T: DeserializeOwned>(start: &str) -> Option<(T, &str)> {
+        let (val, offset) = stream_one::<T>(start)?;
+        Some((val, start.get(offset..)?))
+    }
+
+    #[inline(never)]
+    fn resume_value<const LIMIT: usize>(start: &str) -> Option<(Value, &str)> {
+        let (BoundedValue(val), offset) = stream_one::<BoundedValue<LIMIT>>(start)?;
+        Some((val, start.get(offset..)?))
+    }
+
+    #[inline(never)]
+    fn read_input_non_string(start: &str) -> Option<(Value, &str)> {
+        if let Some(after) = start.strip_prefix('[') {
+            let mut s = skip_ws(after);
+            if s.as_bytes().first() == Some(&b'"') {
+                let mut elems = Vec::new();
+                loop {
+                    let (val, rest) = match s.strip_prefix('"') {
+                        Some(body) => read_str_body(body)
+                            .map(|(v, r)| (Value::String(v.to_owned()), r))
+                            .or_else(|| {
+                                resume_scalar::<String>(s).map(|(v, r)| (Value::String(v), r))
+                            })?,
+                        None if s.starts_with(']') => return None,
+                        None => resume_value::<126>(s)?,
+                    };
+                    elems.push(val);
+                    match next_or_end(rest, b']')? {
+                        Ok(next) => s = next,
+                        Err(after_arr) => return Some((Value::Array(elems), after_arr)),
+                    }
+                }
+            }
+        }
+        resume_value::<127>(start)
+    }
+
+    pub(crate) trait FastReq: Sized {
+        const HAS_ENC: bool;
+        fn wire_default() -> Self;
+        fn write_core_str(&mut self, field: u8, s: String);
+        fn input_mut(&mut self) -> &mut Value;
+        fn read_extra<'a>(&mut self, s: &'a str, k: Key<'_>, seen: u8) -> Option<(&'a str, u8)>;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_common_extra<'a>(
+        s: &'a str,
+        key: Key<'_>,
+        mut seen: u8,
+        user: &mut Option<String>,
+        rid: &mut Option<String>,
+        other: &mut serde_json::Map<String, Value>,
+    ) -> Option<(&'a str, u8)> {
+        let (bit, slot) = match &*key {
+            "user" => (1 << 3, user),
+            "rid" => (1 << 4, rid),
+            _ => {
+                let (v, r) = resume_value::<127>(s)?;
+                other.insert(key.into_owned(), v);
+                return Some((r, seen));
+            }
+        };
+        mark(&mut seen, bit)?;
+        let (v, r) = resume_scalar(s)?;
+        write_fresh_field(slot, v);
+        Some((r, seen))
+    }
+
+    impl FastReq for EmbeddingRequest {
+        const HAS_ENC: bool = true;
+        #[inline(always)]
+        fn wire_default() -> Self {
+            let other = serde_json::Map::new();
+            Self {
+                model: String::new(),
+                input: Value::Null,
+                encoding_format: None,
+                user: None,
+                dimensions: None,
+                rid: None,
+                other,
+            }
+        }
+        #[inline(always)]
+        fn write_core_str(&mut self, field: u8, s: String) {
+            match field {
+                K_MODEL => write_fresh_field(&mut self.model, s),
+                K_INPUT => write_fresh_field(&mut self.input, Value::String(s)),
+                _ => write_fresh_field(&mut self.encoding_format, Some(s)),
+            }
+        }
+        fn input_mut(&mut self) -> &mut Value {
+            &mut self.input
+        }
+        #[cold]
+        #[inline(never)]
+        fn read_extra<'a>(&mut self, s: &'a str, k: Key<'_>, mut m: u8) -> Option<(&'a str, u8)> {
+            if &*k == "dimensions" {
+                mark(&mut m, 1 << 5)?;
+                let (v, r) = resume_scalar(s)?;
+                self.dimensions = v;
+                return Some((r, m));
+            }
+            read_common_extra(s, k, m, &mut self.user, &mut self.rid, &mut self.other)
+        }
+    }
+
+    impl FastReq for ClassifyRequest {
+        const HAS_ENC: bool = false;
+        #[inline(always)]
+        fn wire_default() -> Self {
+            let other = serde_json::Map::new();
+            Self {
+                model: String::new(),
+                input: Value::Null,
+                user: None,
+                rid: None,
+                priority: None,
+                other,
+            }
+        }
+        #[inline(always)]
+        fn write_core_str(&mut self, field: u8, s: String) {
+            match field {
+                K_MODEL => write_fresh_field(&mut self.model, s),
+                _ => write_fresh_field(&mut self.input, Value::String(s)),
+            }
+        }
+        fn input_mut(&mut self) -> &mut Value {
+            &mut self.input
+        }
+        #[cold]
+        #[inline(never)]
+        fn read_extra<'a>(&mut self, s: &'a str, k: Key<'_>, mut m: u8) -> Option<(&'a str, u8)> {
+            if &*k == "priority" {
+                mark(&mut m, 1 << 5)?;
+                let (v, r) = resume_scalar(s)?;
+                self.priority = v;
+                return Some((r, m));
+            }
+            read_common_extra(s, k, m, &mut self.user, &mut self.rid, &mut self.other)
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize<R: FastReq>(text: &str, req: &mut R) -> Option<()> {
+        if text.as_bytes().last() != Some(&b'}')
+            && !text
+                .trim_end_matches([' ', '\t', '\n', '\r'])
+                .ends_with('}')
+        {
+            return None;
+        }
+        let mut s = skip_ws(skip_ws(text).strip_prefix('{')?);
+        let (mut seen, mut model_s, mut input_s, mut enc_s) = (0u8, None, None, None);
+        loop {
+            let field = if let Some(a) = s.strip_prefix(r#""model":"#) {
+                s = skip_ws(a);
+                Some(K_MODEL)
+            } else if let Some(a) = s.strip_prefix(r#""input":"#) {
+                s = skip_ws(a);
+                Some(K_INPUT)
+            } else if let Some(a) = R::HAS_ENC
+                .then(|| s.strip_prefix(r#""encoding_format":"#))
+                .flatten()
+            {
+                s = skip_ws(a);
+                Some(K_ENC)
+            } else {
+                let (k, after) = read_key_slow(s)?;
+                s = after;
+                match &*k {
+                    "model" => Some(K_MODEL),
+                    "input" => Some(K_INPUT),
+                    "encoding_format" if R::HAS_ENC => Some(K_ENC),
+                    _ => {
+                        (s, seen) = req.read_extra(s, k, seen)?;
+                        None
+                    }
+                }
+            };
+            if let Some(field) = field {
+                mark(&mut seen, 1 << field)?;
+                if let Some(body) = s.strip_prefix('"') {
+                    if let Some((val, rest)) = read_str_body(body) {
+                        s = rest;
+                        match field {
+                            K_MODEL => model_s = Some(val),
+                            K_INPUT => input_s = Some(val),
+                            _ => enc_s = Some(val),
+                        }
+                    } else {
+                        let (owned, rest) = resume_scalar::<String>(s)?;
+                        s = rest;
+                        req.write_core_str(field, owned);
+                    }
+                } else if field == K_INPUT {
+                    let (val, rest) = read_input_non_string(s)?;
+                    s = rest;
+                    write_fresh_field(req.input_mut(), val);
+                } else if R::HAS_ENC && field == K_ENC {
+                    s = s.strip_prefix("null")?;
+                } else {
+                    return None;
+                }
+            }
+            match next_or_end(s, b'}')? {
+                Ok(next) => s = next,
+                Err(tail) => {
+                    s = tail;
+                    break;
+                }
+            }
+        }
+        (skip_ws(s).is_empty() && (seen & 0b11) == 0b11).then_some(())?;
+        if let Some(m) = model_s {
+            req.write_core_str(K_MODEL, m.to_owned());
+        }
+        if let Some(i) = input_s {
+            req.write_core_str(K_INPUT, i.to_owned());
+        }
+        if let Some(e) = enc_s.filter(|_| R::HAS_ENC) {
+            req.write_core_str(K_ENC, e.to_owned());
+        }
+        Some(())
+    }
+}
+
 impl Validate for EmbeddingRequest {
     #[inline]
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
