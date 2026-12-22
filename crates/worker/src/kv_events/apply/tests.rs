@@ -1552,7 +1552,9 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
 }
 
 #[test]
-fn groups_shown_is_bounded_for_many_distinct_group_indices() {
+fn groups_shown_uses_bounded_storage_across_many_group_indices() {
+    assert!(size_of::<GroupsShown>() <= 64);
+
     let mut non_main = GroupsShown::default();
     assert_eq!(
         non_main.admit(Some("full_attention"), Some(0), true, None, None),
@@ -1564,13 +1566,22 @@ fn groups_shown_is_bounded_for_many_distinct_group_indices() {
             Admission::Group(group)
         );
     }
-    let known: Vec<u32> = (1..256u32)
-        .filter(|&group| non_main.knows_group(group))
-        .collect();
-    assert_eq!(known.len(), 63, "only indices below 64 are retained");
-    assert_eq!(known.first().copied(), Some(1));
-    assert_eq!(known.last().copied(), Some(63));
-    assert!(!non_main.knows_group(64));
+    assert_eq!(
+        non_main.admit(Some("sliding_window"), Some(1), false, None, None),
+        Admission::Group(1)
+    );
+    assert_eq!(non_main.non_main_groups, u64::MAX ^ 1);
+    assert_eq!(non_main.non_main_overflow, OverflowGroups::Many);
+    assert!(!non_main.knows_group(0));
+    assert!((1..256u32).all(|group| non_main.knows_group(group)));
+    assert_eq!(
+        non_main.admit(None, Some(64), false, None, None),
+        Admission::Group(64)
+    );
+    assert_eq!(
+        non_main.admit(None, Some(0), false, None, None),
+        Admission::Main
+    );
 
     let mut signals = GroupsShown::default();
     for group in 0..256u32 {
@@ -1579,29 +1590,30 @@ fn groups_shown_is_bounded_for_many_distinct_group_indices() {
             Admission::MainSignal
         );
     }
-    let tracked_signals = (0..256u32)
-        .filter(|&group| signals.is_main_signal(group))
-        .count();
     assert_eq!(
-        tracked_signals, 64,
-        "main-signal tracking is bounded at 64 indices"
+        signals.admit(Some("sliding_window"), Some(0), true, None, None),
+        Admission::MainSignal
     );
+    assert_eq!(signals.main_signal_groups, u64::MAX);
+    assert_eq!(signals.main_signal_overflow, OverflowGroups::Many);
+    assert!((0..256u32).all(|group| signals.is_main_signal(group)));
 
     let mut main = stored_event(1, &TOKENS);
     main.group_idx = Some(0);
     main.kv_cache_spec_kind = Some("full_attention".to_string());
-    let (restarted, hybrid) = signals.show_batch(&[store_event(main)]);
-    assert!(hybrid);
-    assert_eq!(restarted, Some((0, 65)));
     assert_eq!(
-        (0..256u32).filter(|&g| signals.is_main_signal(g)).count(),
-        0
+        signals.show_batch_inner(&[store_event(main.clone())]),
+        (Some((0, 66, true)), true)
     );
-    assert_eq!((0..256u32).filter(|&g| signals.knows_group(g)).count(), 64);
+    assert!((0..256u32).all(|group| !signals.is_main_signal(group)));
+    assert!((0..256u32).all(|group| signals.knows_group(group)));
+
+    let mut plain = GroupsShown::default();
+    assert_eq!(plain.show_batch(&[store_event(main)]), (None, false));
 }
 
 #[test]
-fn groups_shown_preserves_in_range_groups_clear_and_main_reclaim() {
+fn groups_shown_preserves_in_range_and_out_of_range_non_main_groups_and_reclaim() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
     let mut wb = WorkerIndexState::default();
@@ -1610,7 +1622,7 @@ fn groups_shown_preserves_in_range_groups_clear_and_main_reclaim() {
     main.group_idx = Some(0);
     main.kv_cache_spec_kind = Some("full_attention".to_string());
     let boundary_groups = [1u32, 15, 16, 17, 63];
-    let mut batch = vec![store_event(main)];
+    let mut batch = vec![store_event(main.clone())];
     for &group in &boundary_groups {
         batch.push(group_store(group, Some("mamba"), None, &[1]));
     }
@@ -1632,10 +1644,7 @@ fn groups_shown_preserves_in_range_groups_clear_and_main_reclaim() {
     apply_cleared(w1, &indexer, &mut wb);
     assert!(wb.shown.main_shown);
     for &group in &boundary_groups {
-        assert!(
-            wb.shown.knows_group(group),
-            "learned groups survive a clear"
-        );
+        assert!(wb.shown.knows_group(group));
     }
 
     let mut reclaimed = stored_event(2, &SECOND);
@@ -1648,10 +1657,185 @@ fn groups_shown_preserves_in_range_groups_clear_and_main_reclaim() {
         wb.shown.admit(None, Some(63), false, None, None),
         Admission::Main
     );
+
+    for group in [64u32, u32::MAX - 1] {
+        let out_indexer = KvIndex::chain();
+        let worker = out_indexer.intern_worker("http://out:8000").unwrap();
+        let mut state = WorkerIndexState::default();
+        apply_events(
+            &[
+                store_event(main.clone()),
+                group_store(group, Some("mamba"), None, &[1]),
+            ],
+            worker,
+            &out_indexer,
+            &mut state,
+        );
+        apply_event(&removal_in(group, 1), worker, &out_indexer, &mut state);
+        assert_eq!(out_indexer.current_size(), 1);
+        assert_eq!(state.counters.group_removals, 1);
+    }
+
+    let mut shown = GroupsShown::default();
+    assert_eq!(
+        shown.admit(Some("full_attention"), Some(0), true, None, None),
+        Admission::Main
+    );
+    shown.show_group(64);
+    assert!(shown.knows_group(64));
+    assert!(!shown.knows_group(65));
+    assert_eq!(
+        shown.admit(Some("full_attention"), Some(65), true, None, None),
+        Admission::Main
+    );
+    assert!(shown.knows_group(64));
+    assert_eq!(
+        shown.admit(Some("full_attention"), Some(64), true, None, None),
+        Admission::Main
+    );
+    assert_eq!(shown.non_main_overflow, OverflowGroups::None);
+    assert!(!shown.knows_group(64));
+    assert_eq!(
+        shown.admit(None, Some(64), false, None, None),
+        Admission::Main
+    );
+
+    shown.show_group(64);
+    shown.show_group(65);
+    assert_eq!(shown.non_main_overflow, OverflowGroups::Many);
+    assert_eq!(
+        shown.admit(Some("full_attention"), Some(64), true, None, None),
+        Admission::Main
+    );
+    assert_eq!(shown.non_main_overflow, OverflowGroups::Many);
+    assert!(shown.knows_group(65));
+    assert!(!shown.knows_group(0));
 }
 
 #[test]
-fn groups_shown_restarts_correctly_for_in_range_and_out_of_range_signals() {
+fn groups_shown_handles_overflow_window_only_signals_main_and_group_and_restart() {
+    let indexer = KvIndex::chain();
+    let w_pre = indexer.intern_worker("http://wpre:8000").unwrap();
+    let mut wb_pre = WorkerIndexState::default();
+    apply_events(
+        &[window_only_store(100, 1, None, &TOKENS)],
+        w_pre,
+        &indexer,
+        &mut wb_pre,
+    );
+    assert!(wb_pre.shown.is_main_signal(100));
+    assert!(!wb_pre.shown.is_main_signal(101));
+    apply_events(&[removal_in(100, 1)], w_pre, &indexer, &mut wb_pre);
+    assert_eq!(indexer.current_size(), 0);
+    assert_eq!(wb_pre.counters.window_only_removals, 1);
+
+    let mut main = stored_event(1, &TOKENS);
+    main.group_idx = Some(1);
+    main.kv_cache_spec_kind = Some("full_attention".to_string());
+
+    let mut same_overflow = GroupsShown::default();
+    assert_eq!(
+        same_overflow.admit(Some("sliding_window"), Some(100), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        same_overflow.admit(Some("sliding_window"), Some(100), false, None, None),
+        Admission::Group(100)
+    );
+    assert_eq!(
+        same_overflow.admit(None, Some(100), false, None, None),
+        Admission::MainAndGroup(100)
+    );
+    let kindless_100 = KvBlocksStored {
+        group_idx: Some(100),
+        ..Default::default()
+    };
+    assert!(!same_overflow.is_group_store(&kindless_100));
+    assert_eq!(
+        same_overflow.show_batch_inner(&[store_event(main.clone())]),
+        (Some((100, 1, false)), true)
+    );
+    assert_eq!(same_overflow.non_main_overflow, OverflowGroups::One(100));
+    assert!(same_overflow.knows_group(100));
+    assert!(!same_overflow.knows_group(101));
+    assert!(same_overflow.is_group_store(&kindless_100));
+
+    let mut distinct_overflow = GroupsShown::default();
+    assert_eq!(
+        distinct_overflow.admit(Some("sliding_window"), Some(64), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        distinct_overflow.admit(Some("sliding_window"), Some(65), false, None, None),
+        Admission::Group(65)
+    );
+    assert_eq!(
+        distinct_overflow.admit(None, Some(65), false, None, None),
+        Admission::Group(65)
+    );
+    assert_eq!(
+        distinct_overflow.show_batch_inner(&[store_event(main.clone())]),
+        (Some((64, 1, false)), true)
+    );
+    assert_eq!(distinct_overflow.non_main_overflow, OverflowGroups::Many);
+    assert!(distinct_overflow.knows_group(64));
+    assert!(distinct_overflow.knows_group(65));
+
+    let mut non_main_only_overflow = GroupsShown::default();
+    assert_eq!(
+        non_main_only_overflow.admit(Some("sliding_window"), Some(0), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        non_main_only_overflow.admit(Some("sliding_window"), Some(64), false, None, None),
+        Admission::Group(64)
+    );
+    assert_eq!(
+        non_main_only_overflow.show_batch_inner(&[store_event(main.clone())]),
+        (Some((0, 1, false)), true)
+    );
+    assert_eq!(
+        non_main_only_overflow.non_main_overflow,
+        OverflowGroups::One(64)
+    );
+    assert!(non_main_only_overflow.knows_group(64));
+    assert!(!non_main_only_overflow.knows_group(65));
+    assert!(non_main_only_overflow.knows_group(0));
+
+    let restart_indexer = KvIndex::chain();
+    let w1 = restart_indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[window_only_store(100, 1, None, &TOKENS)],
+        w1,
+        &restart_indexer,
+        &mut wb,
+    );
+    assert_eq!(restart_indexer.current_size(), 1);
+    apply_events(&[store_event(main)], w1, &restart_indexer, &mut wb);
+    let view = wb.groups.clone().expect("restart creates the view");
+    assert!(!view.is_complete());
+    assert_eq!(wb.counters.main_signal_dropped, 1);
+    assert_eq!(wb.counters.group_view_late, 1);
+    assert_eq!(restart_indexer.current_size(), 1);
+    assert_eq!(wb.shown.non_main_overflow, OverflowGroups::One(100));
+    assert!(!wb.shown.knows_group(101));
+
+    apply_events(&[removal_in(100, 1)], w1, &restart_indexer, &mut wb);
+    assert_eq!(restart_indexer.current_size(), 1);
+    assert_eq!(wb.counters.group_removals, 1);
+    assert_eq!(wb.counters.window_only_removals, 0);
+
+    apply_events(&[removal_in(1, 1)], w1, &restart_indexer, &mut wb);
+    assert_eq!(restart_indexer.current_size(), 0);
+}
+
+#[test]
+fn groups_shown_restart_counts_exact_and_lower_bound_signals() {
+    let mut main = stored_event(1, &TOKENS);
+    main.group_idx = Some(1);
+    main.kv_cache_spec_kind = Some("full_attention".to_string());
+
     let mut reverse = GroupsShown::default();
     assert_eq!(
         reverse.admit(Some("sliding_window"), Some(2), true, None, None),
@@ -1674,34 +1858,114 @@ fn groups_shown_restarts_correctly_for_in_range_and_out_of_range_signals() {
         ..Default::default()
     };
     assert!(!reverse.is_group_store(&kindless_two));
-
-    let mut main = stored_event(1, &TOKENS);
-    main.group_idx = Some(1);
-    main.kv_cache_spec_kind = Some("full_attention".to_string());
-    let (restarted, hybrid) = reverse.show_batch(&[store_event(main.clone())]);
-    assert_eq!(restarted, Some((2, 2)));
-    assert!(hybrid);
+    assert_eq!(
+        reverse.show_batch(&[store_event(main.clone())]),
+        (Some((2, 2)), true)
+    );
     assert_eq!(
         reverse.admit(None, Some(2), false, None, None),
         Admission::Group(2)
     );
     assert!(reverse.is_group_store(&kindless_two));
 
+    let mut already_main = GroupsShown::default();
+    assert_eq!(
+        already_main.admit(Some("sliding_window"), Some(100), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        already_main.admit(Some("full_attention"), Some(1), true, None, None),
+        Admission::Main
+    );
+    assert_eq!(already_main.main_group_shown(), None);
+
+    let mut repeated_overflow = GroupsShown::default();
+    assert_eq!(
+        repeated_overflow.admit(Some("sliding_window"), Some(64), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        repeated_overflow.admit(Some("sliding_window"), Some(64), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        repeated_overflow.show_batch_inner(&[store_event(main.clone())]),
+        (Some((64, 1, false)), true)
+    );
+
+    let mut in_and_overflow = GroupsShown::default();
+    assert_eq!(
+        in_and_overflow.admit(Some("sliding_window"), Some(0), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        in_and_overflow.admit(Some("sliding_window"), Some(100), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        in_and_overflow.show_batch_inner(&[store_event(main.clone())]),
+        (Some((0, 2, false)), true)
+    );
+
+    let mut two_overflow_inner = GroupsShown::default();
+    assert_eq!(
+        two_overflow_inner.admit(Some("sliding_window"), Some(64), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        two_overflow_inner.admit(Some("sliding_window"), Some(65), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        two_overflow_inner.show_batch_inner(&[store_event(main.clone())]),
+        (Some((64, 2, true)), true)
+    );
+
+    let mut two_overflow_pub = GroupsShown::default();
+    assert_eq!(
+        two_overflow_pub.admit(Some("sliding_window"), Some(64), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        two_overflow_pub.admit(Some("sliding_window"), Some(65), true, None, None),
+        Admission::MainSignal
+    );
+    assert_eq!(
+        two_overflow_pub.show_batch(&[store_event(main.clone())]),
+        (Some((64, 2)), true)
+    );
+
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
     let mut wb = WorkerIndexState::default();
     apply_events(
-        &[window_only_store(100, 1, None, &TOKENS)],
+        &[
+            window_only_store(64, 1, None, &TOKENS),
+            window_only_store(65, 2, None, &SECOND),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    apply_events(&[store_event(main.clone())], w1, &indexer, &mut wb);
+    let view = wb.groups.clone().expect("restart creates the view");
+    assert!(!view.is_complete());
+    assert_eq!(wb.counters.main_signal_dropped, 2);
+    assert_eq!(wb.counters.group_view_late, 1);
+    assert_eq!(indexer.current_size(), 1);
+
+    apply_events(
+        &[removal_in(64, 1), removal_in(65, 1), removal_in(200, 1)],
         w1,
         &indexer,
         &mut wb,
     );
     assert_eq!(indexer.current_size(), 1);
-    apply_events(&[store_event(main.clone())], w1, &indexer, &mut wb);
-    let view = wb.groups.clone().expect("restart creates the view");
-    assert!(!view.is_complete());
-    assert_eq!(wb.counters.main_signal_dropped, 1);
-    assert_eq!(wb.counters.group_view_late, 1);
+    assert_eq!(wb.counters.group_removals, 3);
+    assert_eq!(wb.counters.window_only_removals, 0);
+
+    apply_events(&[removal_in(1, 1)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
 
     let w2 = indexer.intern_worker("http://w2:8000").unwrap();
     let mut wb2 = WorkerIndexState::default();
@@ -1716,11 +1980,9 @@ fn groups_shown_restarts_correctly_for_in_range_and_out_of_range_signals() {
     );
     apply_events(&[store_event(main)], w2, &indexer, &mut wb2);
     let view2 = wb2.groups.clone().expect("restart creates the view");
-    assert!(
-        !view2.is_complete(),
-        "out-of-range signal alongside group 0 must not attribute all blocks to group 0"
-    );
+    assert!(!view2.is_complete());
     assert_eq!(wb2.counters.main_signal_dropped, 2);
     assert_eq!(wb2.counters.group_view_late, 1);
     assert!(wb2.shown.knows_group(0));
+    assert!(wb2.shown.knows_group(100));
 }

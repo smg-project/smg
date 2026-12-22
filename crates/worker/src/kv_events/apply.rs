@@ -131,9 +131,16 @@ pub fn apply_events<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
-    if let Some((group, group_count)) = restarted {
-        main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
+    let (restarted, hybrid) = worker_blocks.shown.show_batch_inner(events);
+    if let Some((group, group_count, groups_lower_bound)) = restarted {
+        main_group_shown(
+            worker_id,
+            indexer,
+            worker_blocks,
+            group,
+            group_count,
+            groups_lower_bound,
+        );
     }
     if hybrid && worker_blocks.groups.is_none() {
         let indexed = worker_blocks.blocks.len();
@@ -460,6 +467,7 @@ fn main_group_shown<I: BlockIndex>(
     worker_blocks: &mut WorkerIndexState<I::Held>,
     group: u32,
     group_count: usize,
+    groups_lower_bound: bool,
 ) {
     let signal = worker_blocks.blocks.hashes();
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
@@ -479,6 +487,7 @@ fn main_group_shown<I: BlockIndex>(
                     worker_id,
                     main_signal_dropped = signal.len(),
                     groups = group_count,
+                    groups_lower_bound,
                     "KV cache group view restarted over the blocks of more than one main-signal group, or of one the rule cannot read; its rule stays off until the worker's next clear"
                 );
             }
@@ -708,18 +717,79 @@ fn shown_bit(group: u32) -> u64 {
     1u64.checked_shl(group).unwrap_or(0)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OverflowGroups {
+    #[default]
+    None,
+    One(u32),
+    Many,
+}
+
+impl OverflowGroups {
+    #[inline]
+    fn contains(self, group: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(only) => only == group,
+            Self::Many => true,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, group: u32) {
+        *self = match *self {
+            Self::None => Self::One(group),
+            Self::One(only) if only == group => Self::One(only),
+            Self::One(_) | Self::Many => Self::Many,
+        };
+    }
+
+    #[inline]
+    fn remove(&mut self, group: u32) {
+        if *self == Self::One(group) {
+            *self = Self::None;
+        }
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: Self) {
+        match (*self, other) {
+            (_, Self::None) => {}
+            (Self::None, other) => *self = other,
+            (Self::One(a), Self::One(b)) if a == b => {}
+            _ => *self = Self::Many,
+        }
+    }
+
+    #[inline]
+    fn min_count(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::One(_) => 1,
+            Self::Many => 2,
+        }
+    }
+
+    #[inline]
+    fn is_lower_bound(self) -> bool {
+        matches!(self, Self::Many)
+    }
+}
+
 /// What a worker's stream has shown about its cache groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupsShown {
-    /// Non-main cache groups shown so far, one bit per index `< 64` (matching the wire
-    /// `group_mask` width and covering `kv_index::MAX_GROUPS`).
+    /// A removal never names its kind, so a kind-less event of a group here is the group's, never
+    /// the main group's. Bits cover `< 64`; `non_main_overflow` bounds `>= 64`.
     non_main_groups: u64,
+    non_main_overflow: OverflowGroups,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
-    /// Tokenful non-main groups shown before a main group, one bit per index `< 64`.
+    /// Tokenful non-main groups shown before a main group (`< 64`); `main_signal_overflow` bounds
+    /// `>= 64`.
     main_signal_groups: u64,
     main_signal_first: Option<u32>,
-    main_signal_overflow: bool,
+    main_signal_overflow: OverflowGroups,
 }
 
 impl GroupsShown {
@@ -744,7 +814,7 @@ impl GroupsShown {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
                 self.main_shown = true;
                 if let Some(group) = group {
-                    self.non_main_groups &= !shown_bit(group);
+                    self.unshow_group(group);
                 }
                 Admission::Main
             }
@@ -768,27 +838,42 @@ impl GroupsShown {
 
     #[inline]
     fn knows_group(&self, group: u32) -> bool {
-        self.non_main_groups & shown_bit(group) != 0
+        match shown_bit(group) {
+            0 => self.non_main_overflow.contains(group),
+            bit => self.non_main_groups & bit != 0,
+        }
     }
 
     #[inline]
     fn show_group(&mut self, group: u32) {
-        self.non_main_groups |= shown_bit(group);
+        match shown_bit(group) {
+            0 => self.non_main_overflow.insert(group),
+            bit => self.non_main_groups |= bit,
+        }
+    }
+
+    #[inline]
+    fn unshow_group(&mut self, group: u32) {
+        match shown_bit(group) {
+            0 => self.non_main_overflow.remove(group),
+            bit => self.non_main_groups &= !bit,
+        }
     }
 
     #[inline]
     fn is_main_signal(&self, group: u32) -> bool {
-        self.main_signal_groups & shown_bit(group) != 0
+        match shown_bit(group) {
+            0 => self.main_signal_overflow.contains(group),
+            bit => self.main_signal_groups & bit != 0,
+        }
     }
 
     #[inline]
     fn main_signal(&mut self, group: u32) {
         self.main_signal_first.get_or_insert(group);
-        let bit = shown_bit(group);
-        if bit != 0 {
-            self.main_signal_groups |= bit;
-        } else {
-            self.main_signal_overflow = true;
+        match shown_bit(group) {
+            0 => self.main_signal_overflow.insert(group),
+            bit => self.main_signal_groups |= bit,
         }
     }
 
@@ -805,24 +890,33 @@ impl GroupsShown {
         }
     }
 
-    fn main_group_shown(&mut self) -> Option<(u32, usize)> {
+    /// Transfers pre-main signal groups to non-main on the first main group; returns
+    /// `(first, count, lower_bound)`.
+    fn main_group_shown(&mut self) -> Option<(u32, usize, bool)> {
         if self.main_shown {
             return None;
         }
         self.main_shown = true;
-        let count =
-            self.main_signal_groups.count_ones() as usize + usize::from(self.main_signal_overflow);
+        let overflow = std::mem::take(&mut self.main_signal_overflow);
+        let count = self.main_signal_groups.count_ones() as usize + overflow.min_count();
+        let lower_bound = overflow.is_lower_bound();
         let first = self.main_signal_first.take();
         self.non_main_groups |= self.main_signal_groups;
+        self.non_main_overflow.union_with(overflow);
         self.main_signal_groups = 0;
-        self.main_signal_overflow = false;
-        first.map(|group| (group, count))
+        first.map(|group| (group, count, lower_bound))
     }
 
-    /// On restart, returns the first group and group count of the old main signal; the flag says
-    /// whether the worker needs a group view.
+    /// On restart, returns the first group and group count of the old main signal (a lower bound
+    /// when two or more groups `>= 64` contributed); the flag says whether the worker needs a view.
     #[inline]
     pub fn show_batch(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize)>, bool) {
+        let (restarted, hybrid) = self.show_batch_inner(events);
+        (restarted.map(|(group, count, _)| (group, count)), hybrid)
+    }
+
+    #[inline]
+    fn show_batch_inner(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize, bool)>, bool) {
         // The main group first, so a window group's store ahead of it in the batch reads as a
         // group's, not as the worker's main signal.
         let mut restarted = None;

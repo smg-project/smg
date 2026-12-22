@@ -248,12 +248,19 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Enable bounded load-transition recording on this worker for sample-time baseline
     /// reconciliation.
-    fn enable_load_timeline(&self) {}
+    fn enable_load_timeline(&self) {
+        if let Some(runtime) = self.runtime_state() {
+            runtime.enable_load_timeline();
+        }
+    }
 
     /// `None` when unknown: timeline inactive, `start` predates retained history, or local load
     /// changed across `(start, end]`.
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
-        (start == end).then(|| self.load())
+        match self.runtime_state() {
+            Some(runtime) => runtime.load_at_window(start, end),
+            None => (start == end).then(|| self.load()),
+        }
     }
 
     fn increment_load(&self);
