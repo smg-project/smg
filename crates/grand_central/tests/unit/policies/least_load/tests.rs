@@ -1,3 +1,6 @@
+#[cfg(feature = "controller")]
+mod ended;
+
 use super::*;
 use crate::{
     engine::{
@@ -2781,40 +2784,37 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         "walk repricing must match wait_of(owed_row) to the bit"
     );
 
-    // Concurrent dispatch arriving after the first credit read must never be re-read or leave the
-    // 35k waiter at its provisional floor price (36,024 < 40,000).
-    use crate::tracking::rank_credit::RankCredit;
+    // A second lookup would lose both sends and price three unaccounted requests instead of one.
+    use crate::tracking::rank_credit::SendSize;
     struct RacingSends {
         calls: [Cell<u32>; 3],
+        credit: RankCredit,
     }
     impl ReportedSends for RacingSends {
         fn reported(&self, row: &Candidate) -> SentCredit {
-            let slot = &self.calls[row.position as usize];
-            let seen = slot.get() + 1;
-            slot.set(seen);
-            if row.position == 1 && seen > 1 {
-                SentCredit {
-                    requests: 1,
-                    tokens: 10_000,
-                    unsized_requests: 0,
-                }
-            } else {
-                SentCredit::default()
-            }
+            self.entry(row)
+                .map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
         }
 
-        fn entry(&self, _row: &Candidate) -> Option<(&RankCredit, u64)> {
-            None
+        fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
+            let slot = &self.calls[row.position as usize];
+            slot.set(slot.get() + 1);
+            (row.position == 1 && slot.get() == 1).then_some((&self.credit, 0))
         }
     }
     let racing = RacingSends {
         calls: [Cell::new(0), Cell::new(0), Cell::new(0)],
+        credit: RankCredit::default(),
     };
+    racing.credit.record(1, SendSize::stated(5_000));
+    racing.credit.record(2, SendSize::stated(0));
+    let mut credited = candidates;
+    credited[1].in_flight = 4;
     let mut raced_waits = [0.0f32; 3];
     let mut raced_walked = Walked::default();
     ll.walk::<true, true>(
         &facts,
-        &candidates,
+        &credited,
         &[0, 1, 2],
         &mut raced_waits,
         |c| c.load.as_ref(),
@@ -2826,13 +2826,16 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         [1, 1, 1],
         "each candidate's dispatch credits must be observed once per walk"
     );
+    let credit = SentCredit {
+        requests: 2,
+        tokens: 5_000,
+        unsized_requests: 1,
+    };
+    let owed = ll.owed_row(r1, 4, credit, 1024.0, Some((35_000, 10_000)));
+    assert_eq!(owed, 51_024.0);
     assert_eq!(
         raced_waits[1].to_bits(),
-        expected_wait.to_bits(),
-        "concurrent credit arrival must not leave provisional floor price on the 35k waiter"
-    );
-    assert!(
-        raced_waits[0] < raced_waits[1] && raced_waits[1] < raced_waits[2],
-        "d0 (40k) must still beat d1 (45k) under concurrent dispatch: {raced_waits:?}"
+        ll.wait_of(r1, owed, ll.default_throughput).to_bits(),
+        "scoped pricing must include both sized and unsized sends exactly once"
     );
 }

@@ -203,11 +203,8 @@ impl InProcess {
         if let Some(records) = members.records.get_mut() {
             if let Some(summary) = lent.cell.summary() {
                 records.set_summary(summary);
-            } else {
-                let decode_members = lent.cell.decode_members();
-                if decode_members.count() > 0 {
-                    records.set_decode_members(decode_members);
-                }
+            } else if let Some(decode_members) = lent.cell.standalone_members() {
+                records.set_decode_members(decode_members);
             }
         }
         members

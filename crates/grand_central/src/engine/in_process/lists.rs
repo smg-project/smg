@@ -14,20 +14,19 @@ use tracing::warn;
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
 
-#[derive(Debug)]
-struct ListMeta {
-    summary: Option<Arc<PoolRoutingSummary>>,
-    decode_members: DecodeMembers,
+enum ListMeta {
+    Summary(Arc<PoolRoutingSummary>),
+    Members(Box<DecodeMembers>),
 }
 
-/// After [`InProcess::apply`], a host must publish each worker list again with a fresh cell;
-/// otherwise each apply appends a value that stays allocated and walked past.
+/// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
+/// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 maps worker addresses.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
-    Option<Box<ListMeta>>,
+    Option<ListMeta>,
     #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
 
@@ -56,41 +55,33 @@ impl Drop for ListCell {
 }
 
 impl ListCell {
-    /// The engine reads `summary` in place of asking each worker of the list, so it must be the
-    /// summary of that list's workers. A cell built from `None` carries no decode membership.
+    /// `summary` must cover every worker of the list and no other; with `None`, nonempty lists never stand.
     #[must_use]
     pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
-        let decode_members = summary
-            .as_deref()
-            .map_or_default(PoolRoutingSummary::decode_members);
-        Self::with_members(summary, decode_members)
+        Self::with_members(summary, DecodeMembers::default())
     }
 
-    /// The engine reads `summary` in place of asking each worker of the list, so it must be the
-    /// summary of `workers`.
-    #[must_use]
-    pub(crate) fn for_published(
+    /// Lists without a summary publish their membership before the first decision.
+    fn for_published(
         workers: &[Arc<dyn Worker>],
         summary: Option<Arc<PoolRoutingSummary>>,
     ) -> Self {
-        let decode_members = summary.as_ref().map_or_else(
-            || DecodeMembers::from_workers(workers),
-            |s| s.decode_members(),
-        );
-        Self::with_members(summary, decode_members)
+        match summary {
+            Some(summary) => Self::with_summary(Some(summary)),
+            None => Self::with_members(None, DecodeMembers::from_workers(workers)),
+        }
     }
 
-    #[must_use]
+    /// A summary already owns the membership of the whole list.
     pub(crate) fn with_members(
         summary: Option<Arc<PoolRoutingSummary>>,
         decode_members: DecodeMembers,
     ) -> Self {
-        let meta = (summary.is_some() || decode_members.count() > 0).then(|| {
-            Box::new(ListMeta {
-                summary,
-                decode_members,
-            })
-        });
+        let meta = match summary {
+            Some(summary) => Some(ListMeta::Summary(summary)),
+            None if decode_members.count() > 0 => Some(ListMeta::Members(Box::new(decode_members))),
+            None => None,
+        };
         Self(
             OnceLock::new(),
             meta,
@@ -103,12 +94,19 @@ impl ListCell {
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
-        self.1.as_deref().and_then(|meta| meta.summary.as_ref())
+        match &self.1 {
+            Some(ListMeta::Summary(summary)) => Some(summary),
+            _ => None,
+        }
     }
 
+    /// Membership published independently of a routing summary.
     #[inline]
-    pub(super) fn decode_members(&self) -> DecodeMembers {
-        self.1.as_deref().map_or_default(|meta| meta.decode_members)
+    pub(super) fn standalone_members(&self) -> Option<DecodeMembers> {
+        match &self.1 {
+            Some(ListMeta::Members(members)) => Some(**members),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -316,14 +314,13 @@ pub struct PublishedList {
 }
 
 impl PublishedList {
-    /// `workers` published with nothing stated of them: each states the default.
+    /// Default facts and no summary; nonempty lists without a summary never stand.
     #[must_use]
     pub fn new(workers: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::with_summary(workers, None)
     }
 
-    /// The engine reads `summary` in place of asking each worker, so it must be the summary of
-    /// these workers; with `None` it asks the workers.
+    /// `summary` must cover exactly `workers` ([`PoolRoutingSummary::from_workers`]); with `None`, nonempty lists never stand.
     #[must_use]
     pub fn with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -343,8 +340,7 @@ impl PublishedList {
         }
     }
 
-    /// `workers` published with what `facts_of` states of each: asked once a worker, in the list's
-    /// order.
+    /// Facts from `facts_of` and no summary; nonempty lists without a summary never stand.
     #[must_use]
     pub fn with_facts(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -354,14 +350,13 @@ impl PublishedList {
         Self::stating(workers, facts)
     }
 
-    /// `workers` published with `facts`, one per worker in the list's order; panics if the counts
-    /// differ.
+    /// Workers with `facts` and no summary (nonempty lists never stand); panics if counts differ.
     #[must_use]
     pub fn stating(workers: Arc<[Arc<dyn Worker>]>, facts: Box<[FixedFacts]>) -> Self {
         Self::stating_with_summary(workers, facts, None)
     }
 
-    /// [`Self::stating`] with `summary`, which must be the pre-built routing summary of `workers`.
+    /// [`Self::stating`] with `summary`, which must cover exactly `workers`.
     #[must_use]
     pub fn stating_with_summary(
         workers: Arc<[Arc<dyn Worker>]>,

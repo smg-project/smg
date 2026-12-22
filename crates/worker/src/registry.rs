@@ -40,6 +40,7 @@ use crate::{
     metrics_labels,
     model_card::ModelCard,
     registry::event::{WorkerEvent, WorkerSignal},
+    runtime::WorkerRuntime,
     settings::RetryConfig,
     worker::{ProviderType, WorkerGroupKey, WorkerStatus},
     UNKNOWN_MODEL_ID,
@@ -774,6 +775,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.is_overloaded() == overloaded {
             return false;
         }
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let empty = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
@@ -1335,6 +1337,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut cb_open_count = 0;
         let mut cb_half_open_count = 0;
 
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         for entry in self.workers.iter() {
             let worker = entry.value();
             if worker.is_healthy() {
@@ -1622,6 +1625,7 @@ impl<G: Generation> WorkerRegistry<G> {
         import: Option<ImportRecord>,
         status_policy: ReplacementStatus,
     ) -> bool {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -1920,6 +1924,7 @@ impl<G: Generation> WorkerRegistry<G> {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -1972,6 +1977,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
 
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let _guard = lock.lock();
 
         let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
@@ -2295,6 +2301,7 @@ impl<G: Generation> WorkerRegistry<G> {
         condition: Option<RemovalCondition<'_>>,
         keep_reservation: bool,
     ) -> Option<Arc<dyn Worker>> {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -2535,6 +2542,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Acquire the per-worker mutation lock BEFORE making the worker visible in `workers`;
         // concurrent registrations for the same URL serialize here.
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -2546,6 +2554,10 @@ impl<G: Generation> WorkerRegistry<G> {
         // falls between the fleet's read of them and the index's.
         let (model_ids, alias_claims) = registration_models(&worker);
         let self_hosted = is_self_hosted(worker.as_ref());
+        let mut edge = worker
+            .runtime_state()
+            .is_some_and(|r| r.is_overloaded())
+            .then(|| self.hold_overload_edge());
         let mut update = self.global_routing_update.lock();
 
         // A removal between the id read and these locks gave the URL up; a worker laid under that
@@ -2556,7 +2568,9 @@ impl<G: Generation> WorkerRegistry<G> {
             .is_none_or(|bound| *bound != worker_id)
         {
             drop(update);
+            drop(edge);
             drop(_guard);
+            drop(_defer);
             self.forget_lock_of_missing(&worker_id, lock);
             return self.register_inner(worker, origin, use_reservation);
         }
@@ -2569,6 +2583,10 @@ impl<G: Generation> WorkerRegistry<G> {
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_worker_insert);
 
+        let empty = edge.as_mut().map(|edge| {
+            self.overload_edges.fetch_add(1, Ordering::Relaxed);
+            self.update_overload_counts(edge, &worker, true)
+        });
         // Before the worker becomes visible: with no origin it would read as mesh-imported, and a
         // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
@@ -2577,6 +2595,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        drop(edge);
+        self.forget_emptied_overload_counts(empty);
         if let Some(old) = &left {
             if !Arc::ptr_eq(old, &worker) {
                 self.forget_registered_models(old);
@@ -3631,7 +3651,7 @@ pub struct WorkerRegistryStats {
 /// A worker leaves `workers` only in [`WorkerRegistry::leave_with_flag_lowered`],
 /// under the hold of the overload edge lock that lowered its flag.
 mod overload_edge {
-    use std::sync::Arc;
+    use std::sync::{atomic::Ordering, Arc};
 
     use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -3693,13 +3713,34 @@ mod overload_edge {
         ) {
             let mut edge = self.hold_overload_edge();
             let veto = |w: &Arc<dyn Worker>| w.runtime_state().filter(|r| r.is_overloaded());
-            let pair = leaving.and_then(veto).zip(entering.as_ref().and_then(veto));
-            let independent = pair.is_some_and(|(a, b)| !Arc::ptr_eq(&a, &b));
-            let empty = match &entering {
-                Some(w) if independent => Some(self.update_overload_counts(&mut edge, w, true)),
+            let leaving_veto = leaving.and_then(veto);
+            let entering_veto = entering.as_ref().and_then(veto);
+            let same = leaving_veto
+                .as_ref()
+                .zip(entering_veto.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+            let (leaving_veto, entering_veto) =
+                (leaving_veto.is_some(), entering_veto.is_some() && !same);
+            let mut empty = match (&entering, leaving_veto, entering_veto) {
+                (Some(w), true, true) => Some(self.update_overload_counts(&mut edge, w, true)),
+                (_, _, true) => None,
                 _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
             };
             prepare();
+            // After `prepare` swaps in the predecessor's clear runtime; `Worker::set_overloaded`
+            // publishes the flag on it so its `available` code is not trusted.
+            if let Some(w) = entering.as_ref().filter(|_| !leaving_veto && entering_veto) {
+                w.set_overloaded(true);
+                self.overload_edges.fetch_add(1, Ordering::Relaxed);
+                empty = Some(self.update_overload_counts(&mut edge, w, true));
+            } else if empty.is_none() {
+                empty = match entering.as_ref().filter(|w| veto(w).is_some()) {
+                    Some(w) => Some(self.update_overload_counts(&mut edge, w, true)),
+                    None => leaving
+                        .filter(|w| edge.counted.contains_key(w.url()))
+                        .map(|w| self.update_overload_counts(&mut edge, w, false)),
+                };
+            }
             let (left, update) = self.write_worker_entry(&edge, worker_id, entering);
             drop(edge);
             self.forget_emptied_overload_counts(empty);

@@ -18,7 +18,7 @@ use crate::{
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
         lease::{EventKind, EventSet, Lease, Membership, Side},
-        rank_credit::SentCredit,
+        rank_credit::{RankCredit, SentCredit},
     },
 };
 
@@ -132,6 +132,8 @@ impl LeastLoad {
         default_throughput: f32,
         sent: Arc<DispatchCredit>,
     ) -> Self {
+        #[cfg(feature = "in-process")]
+        sent.count_ended();
         Self {
             kv_pressure_weight,
             mean_prefill_tokens: mean_prefill_tokens.max(1),
@@ -176,6 +178,14 @@ impl LeastLoad {
         queued + f64::from(r.running) * mean
     }
 
+    /// Work independent of the compared pool's mean, including sends after the sample.
+    #[inline(always)]
+    fn decode_fixed_work(&self, base_reported: f64, active: u32, sent: SentCredit) -> f64 {
+        base_reported.max(f64::from(active))
+            + sent.tokens as f64
+            + f64::from(sent.unsized_requests) * f64::from(self.mean_prefill_tokens)
+    }
+
     #[inline(always)]
     fn decode_unaccounted_work(
         &self,
@@ -215,9 +225,8 @@ impl LeastLoad {
         // A waiting transfer can already occupy KV. Round only after adding
         // credit so a large estimate cannot reverse the order of small queues.
         if let Some((active, pool_mean)) = active {
-            let mean = f64::from(self.mean_prefill_tokens);
             let base_reported = self.decode_base_reported(r);
-            let work = base_reported.max(f64::from(active));
+            let work = self.decode_fixed_work(base_reported, active, sent);
             let unaccounted_work = self.decode_unaccounted_work(
                 base_reported,
                 active,
@@ -225,10 +234,7 @@ impl LeastLoad {
                 unaccounted,
                 pool_mean,
             );
-            return (work
-                + sent.tokens as f64
-                + u64::from(sent.unsized_requests) as f64 * mean
-                + unaccounted_work) as f32;
+            return (work + unaccounted_work) as f32;
         }
         let mean_reqs = unaccounted + u64::from(sent.unsized_requests);
         let (mean_reqs, exact_tokens) = if r.waiting_uncached_tokens > 0 {
@@ -350,6 +356,64 @@ impl LeastLoad {
         }
     }
 
+    /// A measured decoder keeps its KV price. Only count-based prices can deduct ended requests.
+    #[inline(always)]
+    fn owed_for(
+        &self,
+        facts: &RequestFacts<'_>,
+        (c, r): (&Candidate, &LoadRow),
+        entry: Option<(&RankCredit, u64)>,
+        mean: f32,
+        active: Option<(u32, u32)>,
+    ) -> Result<f32, f32> {
+        let sent = if active.is_some() {
+            entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
+        } else if let Some((since, at)) = entry {
+            if since.reaches(at) {
+                if let Some(owed) = self.reached(facts, (c, r), since, at) {
+                    return Err(owed);
+                }
+            }
+            since.sent_now()
+        } else {
+            SentCredit::default()
+        };
+        Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reached(
+        &self,
+        facts: &RequestFacts<'_>,
+        (c, r): (&Candidate, &LoadRow),
+        since: &RankCredit,
+        at: u64,
+    ) -> Option<f32> {
+        let ended = since.release_counting(at, c.load_publication, self.sent.report_delay_micros);
+        if ended == 0 || !Self::uses_default_rate(c.role) {
+            return None;
+        }
+        let (in_flight, sent) = (facts.in_flight(c), since.sent_now());
+        // Deducting past the report's and sends' excess over `in_flight` would move a running
+        // request (priced at its share) into `owed_row`'s unaccounted floor (priced whole).
+        let cap = (u64::from(r.running) + u64::from(r.queued) + u64::from(sent.requests))
+            .saturating_sub(u64::from(in_flight));
+        let (drop_run, drop_q) = if c.role == Role::Decode && r.waiting_uncached_tokens == 0 {
+            let e = u64::from(ended).min(cap) as u32;
+            (e.saturating_sub(r.queued), e.min(r.queued))
+        } else {
+            (u64::from(ended.saturating_sub(r.queued)).min(cap) as u32, 0)
+        };
+        let less = LoadRow {
+            running: r.running.saturating_sub(drop_run),
+            queued: r.queued - drop_q,
+            ..*r
+        };
+        let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        Some(self.owed_row(&less, in_flight, sent, mean, None))
+    }
+
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -382,59 +446,69 @@ impl LeastLoad {
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
-                Some(report) => {
+                Some(report) => 'row: {
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
                         prefill_mean
                     };
-                    let in_flight = facts.in_flight(c);
-                    let sent = sends.reported(c);
+                    let entry = sends.entry(c);
                     let price =
-                        |active| self.owed_row(report, in_flight, sent, running_mean, active);
-                    let active = if KV {
-                        kv.filter(|_| c.role == Role::Decode).and_then(|view| {
-                            let decode_slot = c.decode_slot?;
-                            #[cfg(feature = "in-process")]
-                            if scoped_mean {
-                                let cell = view.slot(decode_slot)?;
-                                let tokens = cell.active_tokens();
-                                accum.record_slot(cell);
-                                let reported = u64::from(report.running) + u64::from(report.queued);
-                                let unaccounted = u64::from(in_flight)
-                                    .saturating_sub(reported + u64::from(sent.requests));
-                                if unaccounted > 0 {
-                                    let mean = f64::from(self.mean_prefill_tokens);
-                                    let base_reported = self.decode_base_reported(report);
-                                    let fixed_work = base_reported.max(f64::from(tokens))
-                                        + sent.tokens as f64
-                                        + u64::from(sent.unsized_requests) as f64 * mean;
-                                    let list = pending_unaccounted
-                                        .get_or_insert_with(|| UNACCOUNTED_ROWS.take());
-                                    list.push(UnaccountedRow {
-                                        at: at as u32,
-                                        active: tokens,
-                                        reported,
-                                        unaccounted,
-                                        base_reported,
-                                        fixed_work,
-                                        kv_term: self.kv_term(report),
-                                    });
-                                }
-                                return Some((tokens, 0));
+                        |active| self.owed_for(facts, (c, report), entry, running_mean, active);
+                    let active = kv.filter(|_| c.role == Role::Decode).and_then(|view| {
+                        let slot = c.decode_slot?;
+                        #[cfg(feature = "in-process")]
+                        if scoped_mean {
+                            let cell = view.slot(slot)?;
+                            accum.record_slot(cell);
+                            return Some((cell.active_tokens(), 0));
+                        }
+                        Some((view.slot_tokens(slot)?, view.mean_active_tokens))
+                    });
+                    let owed = match active {
+                        #[cfg(feature = "in-process")]
+                        Some((tokens, _)) if scoped_mean => {
+                            let sent = entry.map_or_else(SentCredit::default, |(since, at)| {
+                                since.sent_through(at)
+                            });
+                            let in_flight = facts.in_flight(c);
+                            let reported = u64::from(report.running) + u64::from(report.queued);
+                            let unaccounted = u64::from(in_flight)
+                                .saturating_sub(reported + u64::from(sent.requests));
+                            let base_reported = self.decode_base_reported(report);
+                            let fixed_work = self.decode_fixed_work(base_reported, tokens, sent);
+                            if unaccounted > 0 {
+                                let list = pending_unaccounted
+                                    .get_or_insert_with(|| UNACCOUNTED_ROWS.take());
+                                list.push(UnaccountedRow {
+                                    at: at as u32,
+                                    active: tokens,
+                                    reported,
+                                    unaccounted,
+                                    base_reported,
+                                    fixed_work,
+                                    kv_term: self.kv_term(report),
+                                });
                             }
-                            Some((view.slot_tokens(decode_slot)?, view.mean_active_tokens))
-                        })
-                    } else {
-                        None
+                            (fixed_work + unaccounted as f64 * f64::from(self.mean_prefill_tokens))
+                                as f32
+                        }
+                        _ => match price(active) {
+                            Ok(owed) => owed,
+                            Err(owed) => {
+                                if mixed && c.role == Role::Decode && c.decode_slot.is_none() {
+                                    kv = None;
+                                }
+                                break 'row self.wait_of(report, owed, self.default_throughput);
+                            }
+                        },
                     };
-                    let owed = price(active);
                     if mixed && kv.is_some() && c.role == Role::Decode {
                         let waits = fallback.get_or_insert_with(|| COUNT_WAITS.take());
                         if c.decode_slot.is_none() {
                             kv = None;
                         } else {
-                            let base = price(None);
+                            let base = price(None).unwrap_or_else(|owed| owed);
                             if base != owed {
                                 let wait = self.wait_of(report, base, self.default_throughput);
                                 waits.push((at as u32, wait));
@@ -546,15 +620,10 @@ impl LeastLoad {
         (o0, o1): (&mut f32, &mut f32),
     ) -> TieBand {
         let decode_slot = |c: &Candidate| c.decode_slot.filter(|_| c.role == Role::Decode);
-        let kv = if c0.decode_comparable() && c1.decode_comparable() {
+        let comparable = c0.decode_comparable() && c1.decode_comparable();
+        let kv = match comparable.then_some(view) {
             #[cfg(feature = "in-process")]
-            if view.pool_rows == 2 {
-                (
-                    decode_slot(c0).and_then(|slot| view.slot_tokens(slot)),
-                    decode_slot(c1).and_then(|slot| view.slot_tokens(slot)),
-                    view.mean_active_tokens,
-                )
-            } else {
+            Some(view) if view.pool_rows != 2 => {
                 let s0 = decode_slot(c0).and_then(|slot| view.slot(slot));
                 let s1 = decode_slot(c1).and_then(|slot| view.slot(slot));
                 let mut accum = DecodeActiveKvMean::default();
@@ -570,14 +639,12 @@ impl LeastLoad {
                     accum.mean_active_tokens(),
                 )
             }
-            #[cfg(not(feature = "in-process"))]
-            (
+            Some(view) => (
                 decode_slot(c0).and_then(|slot| view.slot_tokens(slot)),
                 decode_slot(c1).and_then(|slot| view.slot_tokens(slot)),
                 view.mean_active_tokens,
-            )
-        } else {
-            (None, None, 0)
+            ),
+            None => (None, None, 0),
         };
         self.reported_pair_with(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
     }
@@ -606,13 +673,14 @@ impl LeastLoad {
         };
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-            self.owed_row(
-                r,
-                facts.in_flight(c),
-                sends.reported(c),
+            self.owed_for(
+                facts,
+                (c, r),
+                sends.entry(c),
                 running_mean,
                 active_tokens.map(|tokens| (tokens, pool_mean)),
             )
+            .unwrap_or_else(|owed| owed)
         };
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0, a0), drain(c0, s0, s1)),

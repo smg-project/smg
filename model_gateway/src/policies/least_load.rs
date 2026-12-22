@@ -1878,7 +1878,7 @@ mod tests {
         assert_eq!(score_at(0.040), 45_000.0 / 2000.0);
         assert_eq!(score_at(0.060), 61_024.0 / 2000.0);
 
-        // Named request with mixed primary model IDs (B-only + A+B) must stay isolated from model C.
+        // Only the compared decoders (B-only and A+B) contribute to the mean, excluding model C.
         let make_models_decode = |url: &str, models: &[&str]| -> Arc<dyn Worker> {
             use smg_worker::{model_card::ModelCard, test_support::no_health_check};
 
