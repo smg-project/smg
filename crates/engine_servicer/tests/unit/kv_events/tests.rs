@@ -1997,7 +1997,6 @@ async fn start_rank_lab(ranks: i32, history_batches: usize) -> RankLab {
 }
 
 fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
-    let sequence = batch.sequence_number;
     let index = relay
         .config
         .sources
@@ -2005,16 +2004,7 @@ fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
         .position(|source| Some(source.rank) == batch.dp_rank)
         .unwrap_or(0);
     let mut record = relay.shared.rank(index);
-    record.history.push(sequence, EncodedBatch::new(batch));
-    if record.started_at.is_none() {
-        record.started_at = Some(sequence);
-    }
-    record.cursor = Some(sequence);
-    if clears_rank(batch) {
-        record.cleared = true;
-    }
-    record.state.apply(batch);
-    record.counts.relayed += 1;
+    KvEventRelay::preload_into(&mut record, batch);
     record.live.send_batch(batch.clone());
 }
 
@@ -2876,8 +2866,10 @@ async fn a_snapshot_nobody_waits_for_any_more_is_dropped() {
     drop(lab.subscribe(0).expect("a snapshot"));
     let mut released = false;
     for _ in 0..250 {
-        released = lab.relay.shared.copies_in_flight() == 0
-            && lab.relay.shared.global().snapshot_build.strong_count() == 0;
+        released = lab.relay.shared.copies_in_flight() == 0 && {
+            let global = lab.relay.shared.global();
+            global.snapshot_build.strong_count() == 0 && global.counts.snapshots_abandoned == 1
+        };
         if released {
             break;
         }
@@ -3035,7 +3027,6 @@ async fn a_rank_whose_unknown_count_settled_since_the_cut_starts_a_new_snapshot(
     {
         let mut record = lab.relay.shared.rank(0);
         record.unknown_before = 7;
-        record.cleared = false;
     }
     let _fresh = lab.subscribe(0).expect("a snapshot of its own");
     assert_eq!(lab.relay.counts().snapshots_built, 2);
@@ -5200,6 +5191,448 @@ async fn replay_page_bounds_wait_by_paused_clock_deadline() {
     drop(listener);
 }
 
+#[tokio::test]
+async fn a_lost_mid_stream_gap_marks_later_snapshots_partial_until_clear_or_restart() {
+    let mut lab = start_lab(3, true).await;
+    // Sequence 0 (BATCH1) carries AllBlocksCleared; it must not hide a later gap.
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    lab.publish(4, &batch2).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.publisher_gaps,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.unknown_before_start,
+        ),
+        (1, 0, 2, 0),
+        "{counts:?}"
+    );
+
+    let mut after_gap = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_gap).await;
+    assert_eq!(chunk.sequence_number, 4);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "mid-stream gap lost two batches"
+    );
+    drop(after_gap);
+
+    for seq in 5..=7 {
+        lab.publish(seq, &batch2).await;
+    }
+    wait_relayed(&lab.relay, 6).await;
+    let mut after_eviction = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_eviction).await;
+    assert_eq!(chunk.sequence_number, 7);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "evicting the holes from history does not heal the partial live state"
+    );
+    drop(after_eviction);
+
+    lab.publish(8, &cleared_payload()).await;
+    wait_relayed(&lab.relay, 7).await;
+    let mut after_clear = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_clear).await;
+    assert_eq!(chunk.sequence_number, 8);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "nothing lost before sequence 8's clear can remain live"
+    );
+    drop(after_clear);
+
+    lab.publish(11, &batch2).await;
+    lab.answer_replay(9, &[]).await;
+    wait_relayed(&lab.relay, 8).await;
+    let mut after_second_gap = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_second_gap).await;
+    assert_eq!(chunk.sequence_number, 11);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "the earlier clear must not mask a later lost gap"
+    );
+    drop(after_second_gap);
+
+    lab.publish(0, &batch2).await;
+    for seq in 1..=4 {
+        lab.publish(seq, &batch2).await;
+    }
+    wait_relayed(&lab.relay, 13).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+    let mut after_restart = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_restart).await;
+    assert_eq!(chunk.sequence_number, 4);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "a restarted publisher's complete incarnation is whole"
+    );
+}
+
+#[tokio::test]
+async fn a_recovered_mid_stream_gap_keeps_later_snapshots_whole() {
+    let mut lab = start_lab(3, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    lab.publish(4, &batch2).await;
+    lab.answer_replay(2, &[(2, batch2.clone()), (3, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 5).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.publisher_gaps,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+        ),
+        (1, 2, 0),
+        "{counts:?}"
+    );
+
+    let mut fresh = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 4);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "every sequence in the gap was replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_mid_stream_replay_with_a_clear_only_counts_losses_after_the_clear() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+
+    lab.publish(5, &batch2).await;
+    lab.answer_replay(1, &[(3, cleared_payload()), (4, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 4).await;
+    let mut after_healed_gap = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_healed_gap).await;
+    assert_eq!(chunk.sequence_number, 5);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "sequence 3 cleared the cache after 1..=2 were lost"
+    );
+    drop(after_healed_gap);
+
+    lab.publish(10, &batch2).await;
+    lab.answer_replay(6, &[(6, cleared_payload()), (7, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 7).await;
+    let mut after_post_clear_loss = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_post_clear_loss).await;
+    assert_eq!(chunk.sequence_number, 10);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "sequences 8..=9 were lost after sequence 6's clear"
+    );
+}
+
+#[tokio::test]
+async fn a_mid_stream_loss_on_one_rank_marks_only_that_ranks_snapshot_chunks_partial() {
+    let mut lab = start_rank_lab(2, 10).await;
+    lab.prime().await;
+    for seq in 1..=10 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[seq as i64 * 10], None))
+            .await;
+        lab.publish(
+            1,
+            seq,
+            &store_payload(seq as f64, &[100 + seq as i64 * 10], None),
+        )
+        .await;
+    }
+    wait_relayed(&lab.relay, 22).await;
+
+    let held = lab.subscribe(0).expect("a snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+
+    lab.publish(0, 11, &store_payload(11.0, &[110], None)).await;
+    lab.publish(1, 13, &store_payload(13.0, &[230], None)).await;
+    wait_relayed(&lab.relay, 24).await;
+
+    let mut fresh = lab.subscribe(0).expect("a fresh snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let mut by_rank = BTreeMap::new();
+    loop {
+        let chunk = read(&mut fresh).await;
+        let marker = chunk.snapshot.expect("a snapshot chunk");
+        by_rank.insert(chunk.dp_rank, marker.unknown_before);
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    assert_eq!(by_rank, BTreeMap::from([(Some(0), 0), (Some(1), 2)]));
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_held_snapshot_is_not_rejoined_across_a_lost_gap_with_the_same_unknown_count() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+
+    let request = lab.publish_until_replay_requested(2, &batch2, 0).await;
+    lab.send_replay(&request, &[]).await;
+    wait_relayed(&lab.relay, 1).await;
+
+    let mut held_partial = lab.subscribe(0).expect("a late-join snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    let held_chunk = read(&mut held_partial).await;
+    assert_eq!(held_chunk.sequence_number, 2);
+    assert_eq!(
+        held_chunk
+            .snapshot
+            .as_ref()
+            .map(|chunk| chunk.unknown_before),
+        Some(2)
+    );
+    assert!(
+        lab.relay.shared.global().snapshot_build.strong_count() > 0,
+        "held_partial still keeps the snapshot build alive"
+    );
+
+    lab.publish(3, &cleared_payload()).await;
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(6, &batch2).await;
+    lab.answer_replay(4, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut fresh = lab.subscribe(0).expect("a fresh snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 6);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2)
+    );
+    drop(held_partial);
+    drop(fresh);
+
+    lab.publish(7, &cleared_payload()).await;
+    wait_relayed(&lab.relay, 4).await;
+    let mut held_whole = lab.subscribe(0).expect("a whole snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 3);
+    let whole_chunk = read(&mut held_whole).await;
+    assert_eq!(whole_chunk.sequence_number, 7);
+    assert_eq!(
+        whole_chunk
+            .snapshot
+            .as_ref()
+            .map(|chunk| chunk.unknown_before),
+        Some(0)
+    );
+
+    lab.publish(10, &cleared_payload()).await;
+    lab.answer_replay(8, &[]).await;
+    wait_relayed(&lab.relay, 5).await;
+
+    let mut after_healed_gap = lab.subscribe(0).expect("a fresh whole snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 4);
+    let chunk = read(&mut after_healed_gap).await;
+    assert_eq!(chunk.sequence_number, 10);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0)
+    );
+    drop(held_whole);
+}
+
+#[tokio::test]
+async fn a_start_replay_with_an_interior_hole_marks_later_snapshots_partial() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+
+    // Page 1 stops before the in-burst skip to 4 and retries from 2, where 2..=3 are missing.
+    let first_request = lab.publish_until_replay_requested(5, &batch2, 0).await;
+    lab.send_replay(
+        &first_request,
+        &[
+            (0, batch2.clone()),
+            (1, batch2.clone()),
+            (4, batch2.clone()),
+        ],
+    )
+    .await;
+    let retry_request = lab.replay_requested(2).await;
+    lab.send_replay(&retry_request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 4).await;
+
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.unknown_before_start,
+            counts.publisher_gaps,
+        ),
+        (3, 2, 0, 0),
+        "{counts:?}"
+    );
+
+    let mut fresh = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 5);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "interior start-replay gap lost sequences 2..=3"
+    );
+}
+
+#[tokio::test]
+async fn a_large_lost_gap_clears_pre_gap_blocks_in_fresh_snapshot_while_keeping_threshold_losses() {
+    let empty =
+        |ts: f64| rmp_serde::to_vec_named(&serde_json::json!([ts, [], 0])).expect("encodes");
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, true).await;
+
+    // Late join makes complete_from_start() false; clear at 5 makes the cut at 10 whole.
+    let start_req = lab.publish_until_replay_requested(2, &empty(2.0), 0).await;
+    lab.send_replay(&start_req, &[]).await;
+    wait_relayed(&lab.relay, 1).await;
+    for seq in 3..=4 {
+        lab.publish(seq, &empty(seq as f64)).await;
+    }
+    lab.publish(5, &cleared_payload()).await;
+    for seq in 6..=9 {
+        lab.publish(seq, &empty(seq as f64)).await;
+    }
+    lab.publish(10, &store_payload(10.0, &[42], None)).await;
+    wait_relayed(&lab.relay, 9).await;
+
+    let mut held = lab.subscribe(0).expect("held whole snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    let held_chunk = read(&mut held).await;
+    assert_eq!(held_chunk.sequence_number, 10);
+    assert_eq!(
+        held_chunk
+            .snapshot
+            .as_ref()
+            .map(|c| (c.blocks, c.unknown_before)),
+        Some((1, 0))
+    );
+    assert_eq!(stored_hashes(&held_chunk), vec![(None, vec![42])]);
+
+    lab.publish(1_036, &empty(1_036.0)).await;
+    lab.answer_replay(11, &[]).await;
+    wait_relayed(&lab.relay, 10).await;
+
+    let mut fresh = lab.subscribe(0).expect("fresh degraded snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 1_036);
+    assert_eq!(
+        chunk
+            .snapshot
+            .as_ref()
+            .map(|c| (c.blocks, c.unknown_before)),
+        Some((0, 1_025)),
+        "pre-gap block 42 must be cleared after 1,025 lost batches (> 1,024)"
+    );
+    assert!(stored_hashes(&chunk).is_empty());
+    drop(fresh);
+    drop(held);
+
+    lab.publish(1_037, &store_payload(1_037.0, &[99], None))
+        .await;
+    wait_relayed(&lab.relay, 11).await;
+
+    lab.publish(2_063, &empty(2_063.0)).await;
+    lab.answer_replay(1_038, &[(2_062, empty(2_062.0))]).await;
+    wait_relayed(&lab.relay, 13).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.gap_batches_recovered, counts.gap_batches_lost),
+        (1, 2 + 1_025 + 1_024)
+    );
+
+    let mut kept = lab.subscribe(0).expect("snapshot after threshold loss");
+    let chunk = read(&mut kept).await;
+    assert_eq!(chunk.sequence_number, 2_063);
+    assert_eq!(
+        chunk
+            .snapshot
+            .as_ref()
+            .map(|c| (c.blocks, c.unknown_before)),
+        Some((1, 2_049)),
+        "unrecovered loss of 1,024 batches keeps block 99 while adding 1,024 to unknown_before"
+    );
+    assert_eq!(stored_hashes(&chunk), vec![(None, vec![99])]);
+}
+
+#[tokio::test]
+async fn a_large_lost_gap_on_one_rank_clears_only_that_rank_and_emits_a_degraded_chunk() {
+    let empty =
+        |ts: f64| rmp_serde::to_vec_named(&serde_json::json!([ts, [], 0])).expect("encodes");
+    let mut lab = start_rank_lab(2, 2_000).await;
+    lab.prime().await;
+
+    // Hole at seq 1 on rank 1 makes complete_from_start() false; clear at 2 makes seq 10 whole.
+    lab.publish(0, 1, &empty(1.0)).await;
+    lab.publish(0, 2, &cleared_payload()).await;
+    lab.publish(1, 2, &cleared_payload()).await;
+    for seq in 3..=9 {
+        lab.publish(0, seq, &empty(seq as f64)).await;
+        lab.publish(1, seq, &empty(seq as f64)).await;
+    }
+    lab.publish(0, 10, &store_payload(10.0, &[100], None)).await;
+    lab.publish(1, 10, &store_payload(10.0, &[200], None)).await;
+    wait_relayed(&lab.relay, 21).await;
+
+    let held = lab.subscribe(0).expect("held multi-rank snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+
+    lab.publish(0, 11, &store_payload(11.0, &[110], None)).await;
+    lab.publish(1, 1_036, &empty(1_036.0)).await;
+    wait_relayed(&lab.relay, 23).await;
+
+    let mut fresh = lab.subscribe(0).expect("fresh multi-rank snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let mut by_rank = BTreeMap::new();
+    loop {
+        let chunk = read(&mut fresh).await;
+        let marker = chunk.snapshot.expect("a snapshot chunk");
+        by_rank.insert(
+            chunk.dp_rank,
+            (
+                chunk.sequence_number,
+                marker.unknown_before,
+                stored_hashes(&chunk),
+            ),
+        );
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    assert_eq!(
+        by_rank,
+        BTreeMap::from([
+            (Some(0), (11, 0, vec![(None, vec![100]), (None, vec![110])])),
+            (Some(1), (1_036, 1_025, Vec::new())),
+        ])
+    );
+    drop(held);
+}
+
 #[test]
 fn reserve_event_ids_batches_chunks_without_overlap() {
     let core = RelayCore::new(2, 16, 1 << 20, 16);
@@ -5228,6 +5661,7 @@ fn reserve_event_ids_batches_chunks_without_overlap() {
     let big = core.reserve_event_ids(&mut r1, oversize);
     assert_eq!(big, 3 * EVENT_ID_CHUNK);
     assert_eq!(r1.0, r1.1);
+    assert!(core.reserve_event_ids(&mut r1, 1) >= big + oversize);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5456,6 +5890,25 @@ fn relay_counts_and_wire_counts_aggregate_global_and_all_ranks() {
     assert_eq!(core.wire_counts().forwarded_stored, 600);
 }
 
+#[test]
+fn all_ranks_unknown_before_sums_across_ranks_and_inverted_lose_range_is_noop() {
+    let core = RelayCore::new(3, 16, 1 << 20, 16);
+    assert_eq!(core.lock_all().unknown_before(), 0);
+    core.rank(0).unknown_before = 1;
+    core.rank(1).unknown_before = 1;
+    assert_eq!(core.lock_all().unknown_before(), 2);
+
+    {
+        let mut global = core.global();
+        let mut record = core.rank(2);
+        global.lose_range(&mut record, Some(2), 5, 3);
+        assert_eq!(record.cursor, None);
+        assert_eq!(record.unknown_before, 0);
+        assert_eq!(record.counts.gap_batches_lost, 0);
+    }
+    assert_eq!(core.lock_all().unknown_before(), 2);
+}
+
 fn synthetic_batch_for_rank(rank: i32, seq: u64, blocks: i64) -> common::KvEventBatch {
     common::KvEventBatch {
         dp_rank: Some(rank),
@@ -5488,6 +5941,18 @@ async fn multi_rank_drop_and_restart_close_subscribers_cleanly() {
 
 #[tokio::test]
 async fn multi_rank_lag_resubscribes_all_ranks_without_duplicate_lag_or_gaps() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
+    let budget_lab = start_rank_lab(2, 16).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+    let mut budget_sub = budget_lab.subscribe(0).expect("budget_sub");
+    for seq in 0..3 {
+        emit_batch(&budget_lab.relay, &synthetic_batch_for_rank(0, seq, 1));
+    }
+    for seq in 0..3 {
+        assert_eq!(read(&mut budget_sub).await.sequence_number, seq);
+    }
+    assert_eq!(budget_lab.relay.counts().subscribers_lagged, 1);
+
     LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
     let lab = start_rank_lab(4, 64).await;
     LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
@@ -5526,6 +5991,50 @@ async fn multi_rank_lag_resubscribes_all_ranks_without_duplicate_lag_or_gaps() {
 }
 
 #[tokio::test]
+async fn lagged_subscriber_drains_history_refill_before_eof_after_relay_drop() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let lab = start_rank_lab(1, 8).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    let mut stream = lab.subscribe(0).expect("sub");
+    for seq in 0..=3 {
+        emit_batch(&lab.relay, &synthetic_batch_for_rank(0, seq, 1));
+    }
+    drop(lab.relay);
+
+    let mut seqs = Vec::new();
+    while let Some(batch) = stream.next().await {
+        seqs.push(batch.expect("recovered batch").sequence_number);
+    }
+    assert_eq!(seqs, vec![0, 1, 2, 3]);
+
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let multi = start_rank_lab(2, 8).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    let mut multi_stream = multi.subscribe(0).expect("multi sub");
+    for seq in 0..=3 {
+        for r in 0..2 {
+            emit_batch(&multi.relay, &synthetic_batch_for_rank(r, seq, 1));
+        }
+    }
+    drop(multi.relay);
+
+    let mut by_rank: BTreeMap<i32, Vec<u64>> = BTreeMap::new();
+    while let Some(batch) = multi_stream.next().await {
+        let batch = batch.expect("recovered multi-rank batch");
+        by_rank
+            .entry(batch.dp_rank.expect("dp_rank"))
+            .or_default()
+            .push(batch.sequence_number);
+    }
+    assert_eq!(
+        by_rank,
+        BTreeMap::from([(0, vec![0, 1, 2, 3]), (1, vec![0, 1, 2, 3])])
+    );
+}
+
+#[tokio::test]
 async fn live_receivers_drop_deregisters_wakers_on_all_ranks() {
     let lab = start_rank_lab(4, 32).await;
     assert_eq!(lab.relay.shared.waker_counts(), vec![0, 0, 0, 0]);
@@ -5537,18 +6046,63 @@ async fn live_receivers_drop_deregisters_wakers_on_all_ranks() {
     drop(s1);
     assert_eq!(lab.relay.shared.waker_counts(), vec![1, 1, 1, 1]);
 
-    for r in 0..4 {
+    let mut parked = s2.next();
+    assert!(futures::poll!(&mut parked).is_pending());
+    emit_batch(&lab.relay, &synthetic_batch_for_rank(3, 0, 1));
+    let first = timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("s2 must wake via its surviving waker")
+        .expect("stream open")
+        .expect("batch");
+    assert_eq!(first.dp_rank, Some(3));
+
+    for r in 0..3 {
+        let mut next = s2.next();
+        assert!(futures::poll!(&mut next).is_pending());
         emit_batch(&lab.relay, &synthetic_batch_for_rank(r, 0, 1));
+        let batch = timeout(Duration::from_secs(5), next)
+            .await
+            .expect("s2 must wake for each rank")
+            .expect("stream open")
+            .expect("batch");
+        assert_eq!(batch.dp_rank, Some(r));
     }
-    let mut ranks = BTreeSet::new();
-    for _ in 0..4 {
-        let batch = read(&mut s2).await;
-        ranks.insert(batch.dp_rank.expect("dp_rank"));
-    }
-    assert_eq!(ranks, BTreeSet::from([0, 1, 2, 3]));
 
     drop(s2);
     assert_eq!(lab.relay.shared.waker_counts(), vec![0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn multi_rank_recv_wait_after_is_cancel_safe() {
+    let lab = start_rank_lab(4, 32).await;
+    let mut rx = {
+        let mut all = lab.relay.shared.lock_all();
+        LiveReceivers::subscribe(&lab.relay.shared, &mut all)
+    };
+
+    {
+        let mut parked = std::pin::pin!(rx.recv());
+        assert!(futures::poll!(parked.as_mut()).is_pending());
+        emit_batch(&lab.relay, &synthetic_batch_for_rank(2, 0, 1));
+    }
+
+    let Ok(Live::Batch(live)) = rx.recv().await else {
+        panic!("expected live batch after cancelled recv");
+    };
+    let first = live.claim().expect("batch");
+    assert_eq!((first.dp_rank, first.sequence_number), (Some(2), 0));
+
+    let mut parked_again = std::pin::pin!(rx.recv());
+    assert!(futures::poll!(parked_again.as_mut()).is_pending());
+    emit_batch(&lab.relay, &synthetic_batch_for_rank(1, 0, 1));
+    let Ok(Live::Batch(live)) = timeout(Duration::from_secs(5), parked_again)
+        .await
+        .expect("subsequent parked recv must still wake")
+    else {
+        panic!("expected live batch after subsequent wake");
+    };
+    let second = live.claim().expect("batch");
+    assert_eq!((second.dp_rank, second.sequence_number), (Some(1), 0));
 }
 
 #[tokio::test]
@@ -5628,22 +6182,29 @@ async fn all_ranks_state_counts_and_partial_rank_snapshot_merge_sorted() {
     }
 
     let mut stream = lab.subscribe(0).expect("snapshot");
-    let mut chunk_ranks = Vec::new();
+    let mut populated_ranks = Vec::new();
+    let mut empty_ranks = Vec::new();
     loop {
         let batch = read(&mut stream).await;
         let marker = batch.snapshot.expect("snapshot chunk");
-        chunk_ranks.push(batch.dp_rank.expect("dp_rank"));
+        let rank = batch.dp_rank.expect("dp_rank");
+        if batch.events.is_empty() {
+            empty_ranks.push(rank);
+        } else {
+            populated_ranks.push(rank);
+        }
         if marker.index + 1 == marker.count {
             break;
         }
     }
     assert!(
-        chunk_ranks.windows(2).all(|w| w[0] <= w[1]),
-        "{chunk_ranks:?}"
+        populated_ranks.windows(2).all(|w| w[0] <= w[1]),
+        "{populated_ranks:?}"
     );
     assert_eq!(
-        chunk_ranks.iter().copied().collect::<BTreeSet<_>>(),
+        populated_ranks.iter().copied().collect::<BTreeSet<_>>(),
         BTreeSet::from([0, 2])
     );
+    assert_eq!(empty_ranks, vec![1]);
     assert_eq!(lab.relay.shared.copies_in_flight(), 0);
 }
