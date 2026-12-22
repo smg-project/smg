@@ -4876,9 +4876,9 @@ async fn non_carrier_loads_to_none_fences_in_flight_push_after_roster_lookup() {
         .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads))
         .await;
     engine.send_load(
-        1,
+        0,
         EngineLoad {
-            running_requests: 4,
+            running_requests: 9,
             load_only: true,
             ..Default::default()
         },
@@ -4886,7 +4886,46 @@ async fn non_carrier_loads_to_none_fences_in_flight_push_after_roster_lookup() {
     let _ = release2_tx.send(());
 
     wait_until(
-        "post-rejoin clean batch delivered after stale pre-retirement push dropped",
+        "rank 0 sentinel confirms paused pre-retirement rank 1 push finished",
+        || {
+            monitor.flush_pushed_for_test();
+            monitor
+                .load_snapshot()
+                .get(rank0.url())
+                .is_some_and(|l| l.total_running_reqs() == 9)
+        },
+    )
+    .await;
+    monitor.flush_pushed_for_test();
+
+    assert!(
+        !monitor.has_receipt(rank1.url(), 1),
+        "stale pre-retirement push must not create a receipt after rank 1 rejoined"
+    );
+    assert!(
+        monitor.load_snapshot().get(rank1.url()).is_none(),
+        "stale pre-retirement push must not create a load report after rank 1 rejoined"
+    );
+    assert!(
+        !rt1.pushes_load_records(),
+        "stale pre-retirement push must not stamp pushes_load_records after rank 1 rejoined"
+    );
+    assert!(
+        !rt1.engine_stalled(),
+        "stale pre-retirement push must stay fenced even if rank 1 re-joins before it resumes"
+    );
+    assert_eq!(rank1.stall_reason(), None);
+
+    engine.send_load(
+        1,
+        EngineLoad {
+            running_requests: 4,
+            load_only: true,
+            ..Default::default()
+        },
+    );
+    wait_until(
+        "post-rejoin fresh clean batch reaches rank 1 on its new gate",
         || {
             monitor.flush_pushed_for_test();
             monitor
@@ -4896,10 +4935,7 @@ async fn non_carrier_loads_to_none_fences_in_flight_push_after_roster_lookup() {
         },
     )
     .await;
-    assert!(
-        !rt1.engine_stalled(),
-        "stale pre-retirement push must stay fenced even if rank 1 re-joins before it resumes"
-    );
+    assert!(!rt1.engine_stalled());
     assert_eq!(rank1.stall_reason(), None);
 
     collector.stop().await;
@@ -5242,4 +5278,387 @@ async fn stop_during_shared_loads_to_events_upgrade_retires_unconnected_stalls_o
         poll_and_sweep(&rank0, &rt0);
         assert_eq!(rank0.stall_reason(), None);
     }
+}
+
+#[tokio::test]
+async fn cancelled_stop_followed_by_drop_or_second_stop_retires_upgrading_rank_stall() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    use crate::{health::liveness, load::monitor::WorkerMonitor, test_support::LoadReaders};
+
+    let stalled_load = EngineLoad {
+        running_requests: 1,
+        load_only: true,
+        engine_silence_ms: Some(120_000),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+
+    let poll_and_sweep = |worker: &Arc<dyn Worker>, rt: &Arc<WorkerRuntime>| {
+        liveness::on_load_poll(worker, Some(rt), 0);
+        liveness::sweep_with(
+            worker,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+    };
+
+    for (idx, follow_with_drop) in [true, false].into_iter().enumerate() {
+        let fed = FedEngine::default();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::new(RecordingHost::default()));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let base = format!("grpc://127.0.0.1:{}", 87 + idx);
+        let rank0 = fed.rank(&base, 0);
+        let rank1 = fed.rank(&base, 1);
+        for w in [&rank0, &rank1] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads))
+            .await;
+        wait_until("connected Loads subscribed", || fed.calls() >= 1).await;
+        fed.send_load(1, stalled_load.clone());
+        let rt1 = rank1.runtime_state().expect("runtime 1");
+        wait_until("connected Loads pushed fresh stall to rank 1", || {
+            monitor.flush_pushed_for_test();
+            rt1.engine_stalled()
+        })
+        .await;
+        assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
+
+        monitor.apply_pushed_load(&rank0, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt0 = rank0.runtime_state().expect("runtime 0");
+        assert!(rt0.engine_stalled());
+        assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *collector.before_lift_turn.lock() = Some((entered_tx, release_rx));
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("old Loads task paused before lift_turn")
+            .expect("entered channel open");
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first_stop = Box::pin(collector.stop());
+        assert!(
+            first_stop.as_mut().poll(&mut cx).is_pending(),
+            "first stop() drains membership and parks on Removing reservation"
+        );
+        drop(first_stop);
+
+        if follow_with_drop {
+            drop(collector);
+            let _ = release_tx.send(());
+        } else {
+            let mut second_stop = Box::pin(collector.stop());
+            assert!(
+                second_stop.as_mut().poll(&mut cx).is_pending(),
+                "second stop() must preserve saved drained_members while awaiting Removing"
+            );
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), second_stop)
+                .await
+                .expect("second stop() finishes once old Loads task exits");
+        }
+
+        assert!(
+            !rt0.engine_stalled(),
+            "cancelled stop() followed by {} must still retire rank 0's inherited engine_stalled",
+            if follow_with_drop {
+                "Drop"
+            } else {
+                "second stop()"
+            }
+        );
+        poll_and_sweep(&rank0, &rt0);
+        assert_eq!(rank0.stall_reason(), None);
+        assert!(
+            rt1.engine_stalled(),
+            "connected Loads rank 1's fresh stall must survive cancelled stop()"
+        );
+        poll_and_sweep(&rank1, &rt1);
+        assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
+    }
+}
+
+#[test]
+fn events_resync_retains_newcomer_through_sink_purge_without_old_stream_delivery() {
+    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    type RemoveGate = (oneshot::Sender<()>, sync_mpsc::Receiver<()>);
+    struct ResyncPurgeSink {
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+        recorder: Arc<WorkerSeriesRecorder<PrometheusRecorder>>,
+        newcomer_url: String,
+    }
+    impl KvEventSink for ResyncPurgeSink {
+        type Batch = KvEventBatch;
+        type Id = ();
+        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+            BatchOutcome::Skipped
+        }
+        fn reconnected(&self, (): ()) {}
+        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+            None
+        }
+        fn removed(&self, (): ()) {}
+        fn removed_count(&self, (): ()) -> usize {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            metrics::with_local_recorder(&*self.recorder, || {
+                metrics::gauge!("smg_kv_index_blocks", "worker" => self.newcomer_url.clone())
+                    .set(0.0);
+                metrics::gauge!(
+                    "smg_kv_event_degraded_ranks",
+                    "worker" => self.newcomer_url.clone()
+                )
+                .set(0.0);
+            });
+            2
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+    struct ResyncPurgeHost {
+        sink: Arc<ResyncPurgeSink>,
+        newcomer_url: String,
+    }
+    impl KvEventHost for ResyncPurgeHost {
+        type Sink = ResyncPurgeSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn enroll_member_checked(
+            &self,
+            _: &str,
+            worker: &Arc<dyn Worker>,
+            _: &str,
+        ) -> MemberEnroll {
+            if worker.url() == self.newcomer_url {
+                MemberEnroll::Resync
+            } else {
+                MemberEnroll::Attached
+            }
+        }
+        fn open(
+            &self,
+            (): (),
+            _: &Arc<dyn Worker>,
+            _: &str,
+        ) -> Option<KvEventFeed<ResyncPurgeSink>> {
+            Some((Arc::clone(&self.sink), ()))
+        }
+        fn model_left(&self, _: &str) {}
+    }
+
+    const URL_BASE: &str = "grpc://resync-purge-retain:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = Arc::new(WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&*recorder, || {
+        runtime.block_on(async {
+            let engine = ScriptedEngine::new(Script::Open);
+            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
+            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank1_url = rank1.url().to_string();
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = sync_mpsc::channel();
+            let host = Arc::new(ResyncPurgeHost {
+                sink: Arc::new(ResyncPurgeSink {
+                    gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+                    recorder: Arc::clone(&recorder),
+                    newcomer_url: rank1_url.clone(),
+                }),
+                newcomer_url: rank1_url.clone(),
+            });
+            let collector = KvEventCollector::new(host);
+            let registry = Arc::new(WorkerRegistry::new());
+            collector.set_worker_registry(&registry);
+            registry.register(Arc::clone(&rank0)).expect("register r0");
+            registry.register(Arc::clone(&rank1)).expect("register r1");
+
+            let listed = || {
+                let mut rendered = String::new();
+                series.render_into(&mut rendered);
+                rendered
+                    .lines()
+                    .any(|line| line.contains(&format!("worker=\"{rank1_url}\"")))
+            };
+
+            collector
+                .on_worker_added(&rank0, SubscriptionKind::Events)
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+                .await
+                .expect("carrier subscribes");
+
+            collector
+                .on_worker_added(&rank1, SubscriptionKind::Events)
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("resync removal reached removed_count gate")
+                .expect("gate sender alive");
+
+            {
+                let handles = collector.worker_handles.lock().await;
+                let Some(Slot::Removing(res)) = handles.get(URL_BASE) else {
+                    panic!("expected Removing reservation during Events resync");
+                };
+                let old_roster = res._retained.as_ref().expect("old Events roster retained");
+                assert!(
+                    old_roster.all().iter().all(|w| w.url() != rank1_url),
+                    "resync must not expose newcomer to old-stream deliveries"
+                );
+            }
+
+            let witness1 = Arc::downgrade(&rank1);
+            registry.remove_by_url(&rank1_url);
+            drop(rank1);
+
+            series.run_upkeep();
+            assert!(
+                witness1.strong_count() > 0 && series.is_retired(&rank1_url),
+                "Events resync reservation must strongly retain newcomer through sink purge"
+            );
+
+            release_tx.send(()).expect("release removed_count gate");
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+                .await
+                .expect("carrier respawns after resync purge");
+            assert!(
+                !listed(),
+                "resync removed_count purge must not recreate metric series for removed newcomer"
+            );
+            wait_until("newcomer handle released after resync lift", || {
+                witness1.strong_count() == 0
+            })
+            .await;
+            series.run_upkeep();
+            assert!(!series.is_retired(&rank1_url));
+            collector.stop().await;
+        });
+    });
+}
+
+#[test]
+fn events_member_join_initializes_degraded_gauge_before_enrollment() {
+    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    struct DegradingEnrollHost {
+        recorder: Arc<WorkerSeriesRecorder<PrometheusRecorder>>,
+        target_url: String,
+    }
+    impl KvEventHost for DegradingEnrollHost {
+        type Sink = NullSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn enroll_member_checked(
+            &self,
+            _: &str,
+            worker: &Arc<dyn Worker>,
+            _: &str,
+        ) -> MemberEnroll {
+            if worker.url() == self.target_url {
+                metrics::with_local_recorder(&*self.recorder, || {
+                    Metrics::set_kv_event_degraded_ranks(worker.url(), 1);
+                });
+            }
+            MemberEnroll::Attached
+        }
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<NullSink>> {
+            Some((Arc::new(NullSink), ()))
+        }
+        fn model_left(&self, _: &str) {}
+    }
+
+    const URL_BASE: &str = "grpc://degraded-before-enroll:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = Arc::new(WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&*recorder, || {
+        runtime.block_on(async {
+            let engine = ScriptedEngine::new(Script::Open);
+            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
+            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank1_url = rank1.url().to_string();
+            let host = Arc::new(DegradingEnrollHost {
+                recorder: Arc::clone(&recorder),
+                target_url: rank1_url.clone(),
+            });
+            let collector = KvEventCollector::new(host);
+            let registry = Arc::new(WorkerRegistry::new());
+            collector.set_worker_registry(&registry);
+            registry.register(Arc::clone(&rank0)).expect("register r0");
+            registry.register(Arc::clone(&rank1)).expect("register r1");
+
+            collector
+                .on_worker_added(&rank0, SubscriptionKind::Events)
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+                .await
+                .expect("carrier subscribes");
+
+            collector
+                .on_worker_added(&rank1, SubscriptionKind::Events)
+                .await;
+
+            let mut rendered = String::new();
+            series.render_into(&mut rendered);
+            let expected = format!("smg_kv_event_degraded_ranks{{worker=\"{rank1_url}\"}} 1");
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "degraded gauge set right after enrollment must not be reset to 0; got:\n{}",
+                rendered
+                    .lines()
+                    .filter(
+                        |l| l.starts_with("smg_kv_event_degraded_ranks") && l.contains(&rank1_url)
+                    )
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            collector.stop().await;
+        });
+    });
 }
