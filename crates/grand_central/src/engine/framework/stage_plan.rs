@@ -185,7 +185,10 @@ impl RetiredRows<'_> {
                 buf.is_empty().then_some(stage)
             }
             Self::Bits(stage, mask) => {
-                buf.keep_rows(mask.eligible().iter().copied());
+                if mask.is_all_retired() {
+                    return buf.is_empty().then_some(stage);
+                }
+                mask.extend_eligible(len, &mut buf.kept);
                 buf.is_empty().then_some(stage)
             }
             Self::None | Self::Scan(_) => None,
@@ -211,7 +214,13 @@ impl RetiredRows<'_> {
                 buf.is_empty().then_some(stage)
             }
             Self::Bits(stage, mask) => {
-                buf.retain(|row| !mask.contains(row));
+                if mask.is_all_retired() {
+                    buf.keep_none();
+                    return Some(stage);
+                }
+                mask.with_test(buf.kept.len(), |test| {
+                    buf.retain(|row| !test.contains(row));
+                });
                 buf.is_empty().then_some(stage)
             }
             Self::Scan(fences) => fences.prune_scan(rows, buf),

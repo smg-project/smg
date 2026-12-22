@@ -6,7 +6,7 @@ thread_local! {
     static FENCE_PROBES: Cell<usize> = const { Cell::new(0) };
     static WINDOW_BUILDS: Cell<usize> = const { Cell::new(0) };
     static BIT_CHECKS: Cell<usize> = const { Cell::new(0) };
-    static ELIGIBLE_READS: Cell<usize> = const { Cell::new(0) };
+    static TIME_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) fn record_probe() {
@@ -33,12 +33,12 @@ pub(crate) fn take_bit_checks() -> usize {
     BIT_CHECKS.replace(0)
 }
 
-pub(crate) fn record_eligible_read() {
-    ELIGIBLE_READS.set(ELIGIBLE_READS.get() + 1);
+pub(crate) fn record_time_read() {
+    TIME_READS.set(TIME_READS.get() + 1);
 }
 
-pub(crate) fn take_eligible_reads() -> usize {
-    ELIGIBLE_READS.replace(0)
+pub(crate) fn take_time_reads() -> usize {
+    TIME_READS.replace(0)
 }
 
 pub(crate) fn snap_gen(fence: &RetiredFence) -> (u64, usize) {
@@ -72,19 +72,21 @@ fn bits_mask_skips_times_allocation_for_simultaneous_retirements() {
     let snap = fence.snap.load_full().expect("active snapshot");
     match snap.masks.get(&places.id) {
         Some(PoolMask::Bits {
-            words,
-            eligible,
+            base,
             mixed,
             oldest,
             newest,
         }) => {
             assert!(
                 mixed.is_none(),
-                "simultaneous retirements must not allocate mixed-age windows"
+                "simultaneous retirements must not allocate mixed-age state"
             );
             assert_eq!((*oldest, *newest), (t0, t0));
-            assert_eq!(words[0], (1u64 << 12) - 1);
-            assert_eq!(&**eligible, &[12, 13, 14, 15]);
+            assert_eq!(base.words.len(), 1);
+            assert_eq!(base.words[0], (1u64 << 12) - 1);
+            assert_eq!(base.eligible_count, 4);
+            assert_eq!(base.valid_from, None);
+            assert_eq!(base.next_expiry, t0.checked_add(RETIRED_WORKER_TTL));
         }
         other => panic!("expected PoolMask::Bits, got {other:?}"),
     }
@@ -95,29 +97,24 @@ fn bits_mask_skips_times_allocation_for_simultaneous_retirements() {
             w.retire(WorkerId(u64::from(i) + 1), t1);
         }
     });
-    assert_eq!(take_window_builds(), 2);
+    assert_eq!(take_window_builds(), 1);
     let snap = fence.snap.load_full().expect("active snapshot");
     match snap.masks.get(&places.id) {
         Some(PoolMask::Bits {
-            words,
-            eligible,
+            base,
             mixed,
             oldest,
             newest,
         }) => {
             let mixed = mixed
                 .as_deref()
-                .expect("mixed-age retirements must precompute expiry windows");
+                .expect("mixed-age retirements must allocate expiry state");
             assert_eq!((*oldest, *newest), (t0, t1));
-            assert_eq!(words[0], (1u64 << 12) - 1);
-            assert_eq!(&**eligible, &[12, 13, 14, 15]);
-            assert!(mixed.boundaries.is_empty());
-            assert_eq!(mixed.windows.len(), 1);
-            assert_eq!(
-                mixed.windows[0].words[0],
-                ((1u64 << 12) - 1) ^ ((1u64 << 6) - 1)
-            );
-            assert_eq!(&*mixed.windows[0].rows, &[0, 1, 2, 3, 4, 5, 12, 13, 14, 15]);
+            assert_eq!(base.words[0], (1u64 << 12) - 1);
+            assert_eq!(base.eligible_count, 4);
+            assert!(Arc::ptr_eq(&mixed.active.load_full(), base));
+            assert!(mixed.prev.load().is_none());
+            assert_eq!(mixed.expiry.lock().by_time.len(), 6);
         }
         other => panic!("expected PoolMask::Bits, got {other:?}"),
     }
@@ -128,35 +125,150 @@ fn bits_mask_skips_times_allocation_for_simultaneous_retirements() {
             w.retire(WorkerId(u64::from(i) + 1), t2);
         }
     });
-    assert_eq!(take_window_builds(), 3);
+    assert_eq!(take_window_builds(), 1);
     let snap = fence.snap.load_full().expect("active snapshot");
     match snap.masks.get(&places.id) {
         Some(PoolMask::Bits {
+            base,
             mixed,
             oldest,
             newest,
-            ..
         }) => {
             let mixed = mixed
                 .as_deref()
-                .expect("three-wave retirements must precompute two expiry windows");
+                .expect("three-wave retirements must keep single active mask");
             assert_eq!((*oldest, *newest), (t0, t2));
-            assert_eq!(&*mixed.boundaries, &[t1]);
-            assert_eq!(mixed.windows.len(), 2);
-            assert_eq!(
-                mixed.windows[0].words[0],
-                ((1u64 << 12) - 1) ^ ((1u64 << 6) - 1)
-            );
-            assert_eq!(&*mixed.windows[0].rows, &[0, 1, 2, 3, 4, 5, 12, 13, 14, 15]);
-            assert_eq!(
-                mixed.windows[1].words[0],
-                ((1u64 << 12) - 1) ^ ((1u64 << 9) - 1)
-            );
-            assert_eq!(
-                &*mixed.windows[1].rows,
-                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15]
-            );
+            assert!(Arc::ptr_eq(&mixed.active.load_full(), base));
+            assert_eq!(mixed.expiry.lock().by_time.len(), 9);
         }
         other => panic!("expected PoolMask::Bits, got {other:?}"),
     }
+}
+
+#[test]
+fn staggered_512_retirements_build_single_active_mask_without_quadratic_windows() {
+    let t0 = Instant::now();
+    let rows: Vec<Candidate> = (0..512u32)
+        .map(|i| Candidate::ready(i, WorkerId(u64::from(i) + 1), Default::default()))
+        .collect();
+    let places = PoolPlaces::of_candidates(&rows);
+    let fence = RetiredFence::default();
+    fence.register_pool(&places);
+
+    let _ = take_window_builds();
+    fence.edit(true, |w| {
+        for i in 0..512u32 {
+            w.retire(
+                WorkerId(u64::from(i) + 1),
+                t0 + Duration::from_millis(u64::from(i)),
+            );
+        }
+    });
+    assert_eq!(
+        take_window_builds(),
+        1,
+        "512 individually staggered retirements must build one active mask, not 512 windows"
+    );
+
+    let snap = fence.snap.load_full().expect("active snapshot");
+    match snap.masks.get(&places.id) {
+        Some(PoolMask::Bits { base, mixed, .. }) => {
+            let mixed = mixed.as_deref().expect("mixed-age state");
+            assert_eq!(base.words.len(), 512 / 64, "active mask bitmap is O(len/8)");
+            assert_eq!(base.eligible_count, 0);
+            assert!(Arc::ptr_eq(&mixed.active.load_full(), base));
+            assert!(mixed.prev.load().is_none());
+            assert_eq!(mixed.expiry.lock().by_time.len(), 511);
+        }
+        other => panic!("expected PoolMask::Bits, got {other:?}"),
+    }
+
+    // Lazy pool registration after 512 staggered retirements also builds only one active mask.
+    let lazy_places = PoolPlaces::of_candidates(&rows);
+    let _ = take_window_builds();
+    fence.register_pool(&lazy_places);
+    assert_eq!(
+        take_window_builds(),
+        1,
+        "lazy pool registration with 512 staggered retirements must build one active mask"
+    );
+
+    // Bounded single-worker lookup right at partial expiry is O(1) with zero rebuilds.
+    let mid = t0 + Duration::from_millis(255) + RETIRED_WORKER_TTL;
+    let live = fence.load_live_with(|| {}, || mid).expect("live");
+    let mut hits = [0u32; INDEX_CAP];
+    let mut count = 0usize;
+    let _ = (take_probes(), take_window_builds(), take_bit_checks());
+    let ResolveOutcome::Bits(mask) = live.resolve_into(&places, &rows, &mut hits, &mut count)
+    else {
+        panic!("expected ResolveOutcome::Bits");
+    };
+    assert!(!mask.contains(255), "0..256 expired at +255ms + TTL");
+    assert!(mask.contains(256), "256..512 still live at +255ms + TTL");
+    assert_eq!(take_probes(), 0);
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(take_bit_checks(), 2);
+
+    // Full pass advances active mask once at +255ms, then reuses it with zero rebuilds/time reads.
+    let mut out = Vec::new();
+    let _ = (take_window_builds(), take_time_reads());
+    mask.extend_eligible(512, &mut out);
+    assert_eq!(out, (0..256u32).collect::<Vec<_>>());
+    assert_eq!(take_window_builds(), 1);
+    assert_eq!(take_time_reads(), 0);
+
+    out.clear();
+    let _ = (take_window_builds(), take_time_reads());
+    mask.extend_eligible(512, &mut out);
+    assert_eq!(out, (0..256u32).collect::<Vec<_>>());
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(take_time_reads(), 0);
+
+    // Advance to +399ms (retaining +255ms in prev), then verify delayed reads at +255ms (1 wave
+    // behind, hits prev) and +99ms (>=2 waves behind, direct fallback) both perform zero rebuilds.
+    let late = t0 + Duration::from_millis(399) + RETIRED_WORKER_TTL;
+    let late_live = fence.load_live_with(|| {}, || late).expect("live");
+    let ResolveOutcome::Bits(late_mask) =
+        late_live.resolve_into(&places, &rows, &mut hits, &mut count)
+    else {
+        panic!("expected ResolveOutcome::Bits");
+    };
+    out.clear();
+    let _ = (take_window_builds(), take_time_reads());
+    late_mask.extend_eligible(512, &mut out);
+    assert_eq!(out, (0..400u32).collect::<Vec<_>>());
+    assert_eq!(take_window_builds(), 1);
+    assert_eq!(take_time_reads(), 0);
+
+    // Delayed 1 wave behind (+255ms): served from retained `prev` with 0 rebuilds and 0 time reads.
+    for _ in 0..2 {
+        out.clear();
+        let _ = (take_window_builds(), take_time_reads());
+        mask.extend_eligible(512, &mut out);
+        assert_eq!(out, (0..256u32).collect::<Vec<_>>());
+        assert_eq!(take_window_builds(), 0);
+        assert_eq!(take_time_reads(), 0);
+    }
+
+    // Delayed >= 2 waves behind (+99ms): served without lock/rebuild, leaving active/prev intact.
+    let older = t0 + Duration::from_millis(99) + RETIRED_WORKER_TTL;
+    let older_live = fence.load_live_with(|| {}, || older).expect("live");
+    let ResolveOutcome::Bits(older_mask) =
+        older_live.resolve_into(&places, &rows, &mut hits, &mut count)
+    else {
+        panic!("expected ResolveOutcome::Bits");
+    };
+    for _ in 0..2 {
+        out.clear();
+        let _ = take_window_builds();
+        older_mask.extend_eligible(512, &mut out);
+        assert_eq!(out, (0..100u32).collect::<Vec<_>>());
+        assert_eq!(take_window_builds(), 0);
+    }
+    out.clear();
+    let _ = (take_window_builds(), take_time_reads());
+    late_mask.extend_eligible(512, &mut out);
+    assert_eq!(out, (0..400u32).collect::<Vec<_>>());
+    assert_eq!(take_window_builds(), 0);
+    assert_eq!(take_time_reads(), 0);
 }

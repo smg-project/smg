@@ -3024,7 +3024,7 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
     use crate::{
         engine::{framework::PairPools, view::Role},
         stages::retired_workers::{
-            tests::{take_probes, take_window_builds},
+            tests::{take_probes, take_time_reads, take_window_builds},
             PoolPlaces, ResolveOutcome,
         },
     };
@@ -3172,8 +3172,7 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
             seed,
             ..RequestFacts::default()
         };
-        let _ = take_probes();
-        let _ = take_window_builds();
+        let _ = (take_probes(), take_window_builds(), take_time_reads());
         let decision = engine.decide(
             &req,
             &pool12,
@@ -3187,9 +3186,14 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
             "mixed-age Bits seed_plain must make zero fenced.get probes"
         );
         assert_eq!(
-            take_window_builds(),
+            take_time_reads(),
             0,
-            "mixed-age Bits seed_plain must reuse precomputed expiry windows with zero rebuilds even on the first decision"
+            "mixed-age Bits seed_plain must not scan per-row timestamps"
+        );
+        assert_eq!(
+            take_window_builds(),
+            usize::from(seed == 1),
+            "mixed-age Bits seed_plain publishes one active mask at expiry then reuses it"
         );
         let pick = decision
             .pick()
@@ -3214,12 +3218,17 @@ fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
             places: Some(&only),
             ..Constraints::default()
         };
-        let _ = take_probes();
+        let _ = (take_probes(), take_window_builds());
         let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
         assert_eq!(
             take_probes(),
             0,
             "mixed-age Bits prune on row {i} must make zero fenced.get probes"
+        );
+        assert_eq!(
+            take_window_builds(),
+            0,
+            "single-worker bounded Bits prune on row {i} must not rebuild active mask"
         );
         if (6..12).contains(&i) {
             assert!(
