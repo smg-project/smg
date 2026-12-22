@@ -1252,16 +1252,20 @@ impl BasicWorker {
         rt.notify_or_defer_readiness(usize::from(notify));
     }
 
-    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
+    pub(crate) fn publish_state_locked(
+        &self,
+        rt: &Arc<WorkerRuntime>,
+        forget_previous: bool,
+    ) -> bool {
         self.publish_state_locked_with(rt, forget_previous, || {})
     }
 
     #[inline(always)]
     fn publish_state_locked_with(
         &self,
-        rt: &WorkerRuntime,
+        rt: &Arc<WorkerRuntime>,
         forget_previous: bool,
-        mut on_snapshot: impl FnMut(),
+        on_snapshot: impl FnMut(),
     ) -> bool {
         if self.superseded.load(Ordering::Acquire) {
             return rt
@@ -1271,11 +1275,41 @@ impl BasicWorker {
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
+        let breaker = self.circuit_breaker.load();
+        if let Some(notify) =
+            Self::publish_snapshot_locked_with(rt, self.url(), &breaker, on_snapshot)
+        {
+            return notify;
+        }
+        let stale_marked = rt
+            .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+            .1;
+        if rt.arm_publish_retry(self.url(), Arc::clone(&breaker)) {
+            return stale_marked | rt.retry_pending_publish_locked();
+        }
+        stale_marked | rt.arm_readiness_retry()
+    }
+
+    pub(crate) fn publish_snapshot_locked(
+        rt: &WorkerRuntime,
+        url: &str,
+        breaker: &CircuitBreaker,
+    ) -> Option<bool> {
+        Self::publish_snapshot_locked_with(rt, url, breaker, || {})
+    }
+
+    #[inline(always)]
+    fn publish_snapshot_locked_with(
+        rt: &WorkerRuntime,
+        url: &str,
+        breaker: &CircuitBreaker,
+        mut on_snapshot: impl FnMut(),
+    ) -> Option<bool> {
         let mut snapshot = None;
         for _ in 0..4 {
             let seq = rt.routing_seq();
             let status = rt.status();
-            let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
+            let circuit_open = breaker.peek_state() == CircuitState::Open;
             on_snapshot();
             let (overloaded, stall) = rt.veto_snapshot();
             if rt.routing_seq_stable(seq) {
@@ -1284,12 +1318,7 @@ impl BasicWorker {
             }
             std::hint::spin_loop();
         }
-        let Some((status, circuit_open, overloaded, stall)) = snapshot else {
-            let stale_marked = rt
-                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
-                .1;
-            return stale_marked | rt.arm_readiness_retry();
-        };
+        let (status, circuit_open, overloaded, stall) = snapshot?;
         let index = routing_state_series(status, overloaded, stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
@@ -1298,15 +1327,15 @@ impl BasicWorker {
             rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
         let previous = prev & SERIES_MASK;
         if previous == series {
-            return notify;
+            return Some(notify);
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
-        Metrics::set_worker_state(self.url(), state, reason, true);
+        Metrics::set_worker_state(url, state, reason, true);
         if let Some(left) = (previous as usize).checked_sub(1) {
             let (state, reason) = ROUTING_STATE_SERIES[left];
-            Metrics::set_worker_state(self.url(), state, reason, false);
+            Metrics::set_worker_state(url, state, reason, false);
         }
-        notify
+        Some(notify)
     }
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {

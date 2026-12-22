@@ -2997,3 +2997,37 @@ fn publish_state_locked_rejects_torn_available_snapshot() {
     assert!(w.routing_state().eligible());
     assert_eq!(rt.published_state(), AVAILABLE_CODE);
 }
+
+#[test]
+fn contended_demotion_updates_worker_state_gauge_after_last_writer_exits() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let worker = BasicWorkerBuilder::new("http://worker:8000")
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        let rt = worker.runtime.load_full();
+        assert_eq!(rt.published_state(), AVAILABLE_CODE);
+        assert_eq!(current_state(&handle.render()), "available/none");
+
+        // Hold routing_seq across all four snapshot attempts with no readiness observers
+        // registered, as when `set_status(NotReady)` overlaps `note_transport_failure`.
+        let active = rt.begin_routing_write();
+        worker.set_status(WorkerStatus::NotReady);
+        assert_ne!(rt.published_state() & STALE_BIT, 0);
+        assert_eq!(current_state(&handle.render()), "available/none");
+
+        drop(active);
+        assert_eq!(
+            rt.published_state() & STALE_BIT,
+            0,
+            "last routing writer exit must clear STALE_BIT without a routing read"
+        );
+        assert_eq!(
+            current_state(&handle.render()),
+            "excluded/not_ready",
+            "smg_worker_state must update after last routing writer exits without observers or routing reads"
+        );
+    });
+}

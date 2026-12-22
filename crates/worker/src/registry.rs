@@ -1734,7 +1734,13 @@ impl<G: Generation> WorkerRegistry<G> {
             // records cannot undo the retirement; `write_worker_entry` supersedes the others.
             if retire_engine {
                 if !Arc::ptr_eq(&old_worker, &new_worker) {
-                    old_worker.abort_background_tasks();
+                    if let Some(rt) = new_worker.runtime_state() {
+                        let _publish = rt.publish_lock();
+                        old_worker.abort_background_tasks();
+                        rt.clear_pending_publish();
+                    } else {
+                        old_worker.abort_background_tasks();
+                    }
                 }
                 retire_engine_wedge = liveness::retire_engine_load_records(&new_worker);
             }
@@ -3625,7 +3631,7 @@ mod overload_edge {
     use super::{
         worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId, WorkerRegistry,
     };
-    use crate::runtime::WorkerRuntime;
+    use crate::{identity::basic::BasicWorker, runtime::WorkerRuntime};
 
     pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
 
@@ -3711,16 +3717,38 @@ mod overload_edge {
                         .map(|w| self.update_overload_counts(&mut edge, w, false)),
                 };
             }
-            let (left, update) = self.write_worker_entry(&edge, worker_id, entering);
+            let (left, update) = self.write_worker_entry(&edge, worker_id, leaving, entering);
             drop(edge);
             self.forget_emptied_overload_counts(empty);
             (left, update)
+        }
+
+        fn retire_predecessor_for_swap(
+            old: &Arc<dyn Worker>,
+            new_worker: &Arc<dyn Worker>,
+            runtime: Option<&Arc<WorkerRuntime>>,
+        ) {
+            if let Some(rt) = runtime {
+                let notify = {
+                    let _publish = rt.publish_lock();
+                    old.abort_background_tasks();
+                    rt.clear_pending_publish();
+                    new_worker
+                        .as_any()
+                        .downcast_ref::<BasicWorker>()
+                        .is_some_and(|b| b.publish_state_locked(rt, false))
+                };
+                rt.notify_or_defer_readiness(usize::from(notify));
+            } else {
+                old.abort_background_tasks();
+            }
         }
 
         fn write_worker_entry(
             &self,
             _edge: &EdgeHeld<'_>,
             worker_id: &WorkerId,
+            leaving: Option<&Arc<dyn Worker>>,
             entering: Option<Arc<dyn Worker>>,
         ) -> (
             Option<Arc<dyn Worker>>,
@@ -3729,15 +3757,20 @@ mod overload_edge {
             let update = self.global_routing_update.lock();
             let left = match &entering {
                 Some(worker) => {
-                    // Supersede replacements that retain engine state under `liveness_lock`
-                    // across the swap so a late push cannot re-wedge the shared runtime.
+                    // Retire the predecessor under `liveness_lock` and `publish_lock` before
+                    // exposing the successor so late pushes or stale repairs cannot overwrite it.
                     let runtime = worker.runtime_state();
                     let _liveness = runtime.as_deref().map(WorkerRuntime::liveness_lock);
+                    if let Some(old) = leaving.filter(|old| !Arc::ptr_eq(old, worker)) {
+                        Self::retire_predecessor_for_swap(old, worker, runtime.as_ref());
+                    }
                     let left = self.workers.insert(worker_id.clone(), Arc::clone(worker));
                     #[cfg(test)]
                     self.pause_at_hook(|h| &mut h.after_replace_worker_insert);
-                    if let Some(old) = left.as_ref().filter(|old| !Arc::ptr_eq(old, worker)) {
-                        old.abort_background_tasks();
+                    if let Some(old) = left.as_ref().filter(|old| {
+                        !Arc::ptr_eq(old, worker) && !leaving.is_some_and(|l| Arc::ptr_eq(l, old))
+                    }) {
+                        Self::retire_predecessor_for_swap(old, worker, runtime.as_ref());
                     }
                     left
                 }

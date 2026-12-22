@@ -504,7 +504,14 @@ fn engine_changing_replacement_keeps_wedged_predecessor_unavailable_until_swap()
             .expect("paused at before_model_deindex");
         assert!(registry.is_current_handle(&next));
         liveness::note_load_record(&next, &old_rt);
-        old_rt.note_engine_stall(true);
+        liveness::on_load_report(
+            &next,
+            Some(&old_rt),
+            0,
+            Some(Duration::from_secs(600)),
+            true,
+            None,
+        );
         let _ = deindex_resume_tx.send(());
         task.join().expect("replace thread finished")
     });
@@ -512,4 +519,82 @@ fn engine_changing_replacement_keeps_wedged_predecessor_unavailable_until_swap()
     assert!(old_rt.pushes_load_records());
     assert!(old_rt.engine_stalled());
     assert_eq!(next.stall_reason(), Some(StallReason::Wedged));
+}
+
+#[test]
+fn predecessor_cannot_repair_stale_state_with_closed_breaker_over_open_successor() {
+    use std::time::Duration;
+
+    use crate::{
+        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        identity::basic::{ConnectionMode, RuntimeType},
+        test_support::no_health_check,
+    };
+
+    let registry = WorkerRegistry::new();
+    let url = "grpc://127.0.0.1:9744";
+    let make_grpc = |failure_threshold| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let old = make_grpc(10);
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+    let old_rt = old.runtime_state().expect("old runtime");
+    assert!(old.published_available());
+
+    let next = make_grpc(1);
+    let replaced = thread::scope(|scope| {
+        let (inserted_rx, insert_resume_tx) = registry.arm_after_replace_worker_insert_pause();
+        let task = scope.spawn(|| registry.replace(&id, Arc::clone(&next)));
+        inserted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at after_replace_worker_insert");
+
+        let exposed = registry.get_by_url(url).expect("successor exposed");
+        assert!(Arc::ptr_eq(&exposed, &next));
+
+        // Successor trips its own breaker while a routing writer holds routing_seq,
+        // marking published_state stale; predecessor then records a below-threshold failure.
+        let writer = old_rt.begin_routing_write();
+        exposed.record_circuit_breaker_outcome(false);
+        assert_eq!(exposed.circuit_breaker_state(), CircuitState::Open);
+        drop(writer);
+        old.record_circuit_breaker_outcome(false);
+
+        // Even if published_state is marked stale again while still paused after insert,
+        // the predecessor must already be retired so it cannot repair stale with its closed breaker.
+        old_rt.with_publish_lock(|| old_rt.mark_published_stale());
+        old.record_circuit_breaker_outcome(false);
+
+        let _ = insert_resume_tx.send(());
+        task.join().expect("replace thread finished")
+    });
+
+    assert!(replaced);
+    assert!(Arc::ptr_eq(
+        &old_rt,
+        &next.runtime_state().expect("next runtime")
+    ));
+    assert_eq!(next.circuit_breaker_state(), CircuitState::Open);
+    assert!(
+        !next.published_available(),
+        "predecessor's closed breaker must not leave AVAILABLE_CODE published over open successor"
+    );
+    assert!(
+        !next.routing_state().can_execute,
+        "routing_state must not trust stale AVAILABLE_CODE when successor breaker is open"
+    );
 }

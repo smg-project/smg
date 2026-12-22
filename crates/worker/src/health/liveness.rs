@@ -928,11 +928,12 @@ pub(crate) fn retire_engine_load_records(worker: &Arc<dyn Worker>) -> bool {
     let Some(state) = worker.runtime_state() else {
         return false;
     };
-    let _liveness = state.liveness_lock();
+    let liveness = state.liveness_lock();
     if is_superseded(worker) {
         return false;
     }
     state.forget_load_records();
+    state.set_engine_stall_reported(false, &liveness);
     state.engine_stalled()
 }
 
@@ -940,8 +941,8 @@ pub(crate) fn clear_retired_engine_stall(worker: &Arc<dyn Worker>, cause: &'stat
     let Some(state) = worker.runtime_state() else {
         return;
     };
-    let _liveness = state.liveness_lock();
-    if is_superseded(worker) || state.pushes_load_records() {
+    let liveness = state.liveness_lock();
+    if is_superseded(worker) || state.engine_stall_reported(&liveness) {
         return;
     }
     clear_engine_stall_locked(worker, &state, cause);
@@ -951,11 +952,12 @@ pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str)
     let Some(state) = worker.runtime_state() else {
         return;
     };
-    let _liveness = state.liveness_lock();
+    let liveness = state.liveness_lock();
     if is_superseded(worker) {
         return;
     }
     state.forget_load_records();
+    state.set_engine_stall_reported(false, &liveness);
     clear_engine_stall_locked(worker, &state, cause);
 }
 
@@ -1026,7 +1028,7 @@ fn on_load_report_on(
     engine_prefill_pending: Option<u64>,
     wedge: Duration,
 ) {
-    let _liveness = state.map(WorkerRuntime::liveness_lock);
+    let liveness = state.map(WorkerRuntime::liveness_lock);
     if is_superseded(worker) {
         return;
     }
@@ -1054,10 +1056,12 @@ fn on_load_report_on(
         ),
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
-    if let Some(state) =
-        state.filter(|_| pushed && stall_reason_of(worker, state) != Some(StallReason::Unreachable))
+    if let Some((state, liveness)) = state
+        .zip(liveness.as_ref())
+        .filter(|_| pushed && stall_reason_of(worker, state) != Some(StallReason::Unreachable))
     {
         state.note_engine_stall(engine_stalled);
+        state.set_engine_stall_reported(true, liveness);
     }
     match stall_reason_of(worker, state) {
         Some(StallReason::Wedged) => {

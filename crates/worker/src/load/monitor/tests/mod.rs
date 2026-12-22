@@ -6311,3 +6311,72 @@ async fn same_backend_grpc_replacement_blocks_old_push_from_rewedging_exposed_su
         "late predecessor push must stay blocked on liveness_lock until supersession completes"
     );
 }
+
+#[tokio::test]
+async fn discarded_rank_64_load_record_does_not_preserve_predecessor_engine_stall() {
+    use crate::identity::basic::RuntimeType;
+
+    let (registry, monitor) = build_monitor();
+    let url = "grpc://w-rank64-replace-stall:8000";
+    let make = |rt_type: RuntimeType| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(rt_type)
+                .health_config(crate::test_support::no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let old = make(RuntimeType::Sglang);
+    let old_id = registry.register(Arc::clone(&old)).unwrap();
+    let old_rt = old.runtime_state().expect("old runtime");
+
+    let mut wedged = pushed(1);
+    wedged.engine_silence = Some(Duration::from_millis(5_000));
+    wedged.reports_every_step = true;
+    monitor.apply_pushed_load(&old, 0, &wedged, Instant::now());
+    assert_eq!(old.stall_reason(), Some(StallReason::Wedged));
+    assert!(old_rt.engine_stalled());
+
+    let next = make(RuntimeType::Vllm);
+    let (deindex_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_replace = Arc::clone(&registry);
+    let old_id_bg = old_id.clone();
+    let next_bg = Arc::clone(&next);
+    let replace_handle = std::thread::spawn(move || reg_replace.replace(&old_id_bg, next_bg));
+
+    deindex_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("paused at before_model_deindex");
+    assert!(registry.is_current_handle(&next));
+
+    // Rank 64 on an unpinned worker marks pushed_loads live before value_bounds rejects it,
+    // so it never reaches liveness::on_load_report.
+    let healthy = pushed(0);
+    monitor.apply_pushed_load(&next, 64, &healthy, Instant::now());
+    assert!(old_rt.pushes_load_records());
+
+    let _ = deindex_resume_tx.send(());
+    assert!(
+        replace_handle
+            .join()
+            .expect("engine-changing replacement completes"),
+        "engine-changing replacement must succeed"
+    );
+
+    let next_rt = next.runtime_state().expect("next runtime");
+    assert!(Arc::ptr_eq(&old_rt, &next_rt));
+    assert!(
+        !next_rt.engine_stalled(),
+        "discarded rank-64 load record must not preserve predecessor's engine_stalled bit"
+    );
+    assert_eq!(
+        next.stall_reason(),
+        None,
+        "discarded rank-64 load record must not leave replacement wedged"
+    );
+    assert!(next.published_available());
+}

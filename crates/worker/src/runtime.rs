@@ -44,15 +44,14 @@ impl Drop for LoadObserverGuard {
 
 type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 
-/// Called synchronously and sequentially (never nested) on the publishing thread, outside any
-/// `WorkerRuntime` or `WorkerRegistry` mutex, after published readiness changes.
-///
-/// May run inside routing reads (`routing_state`, `circuit_breaker_state`, `is_available`) that
-/// republish a breaker timeout or stale state, so callbacks must stay fast and non-blocking.
+/// Called synchronously and non-nested per thread, outside any `WorkerRuntime` or `WorkerRegistry`
+/// mutex; different threads dispatch concurrently, so hold the observer's lock across
+/// `routing_state()` and recording. Fires on published readiness changes, with no published change
+/// (exhausted `routing_state` reads or the last `RoutingWriteGuard` drop on a writing thread), or
+/// inside routing reads; keep callbacks fast, non-blocking, and re-read `routing_state()`.
 pub trait WorkerReadinessObserver: Send + Sync + fmt::Debug {
-    /// Called after published state changes whether the worker is routable ignoring overload, or
-    /// marks published state stale; re-read live readiness via the current handle's
-    /// `routing_state()` so a stale state is republished and cleared.
+    /// Called on a published readiness edge, stale mark, or corrective retry; always re-read live
+    /// readiness via the current handle's `routing_state()`.
     fn on_readiness_changed(&self);
 }
 
@@ -146,6 +145,7 @@ pub(crate) struct LivenessGuard<'a> {
 }
 
 use crate::{
+    health::circuit_breaker::CircuitBreaker,
     identity::basic::{BasicWorker, Worker, WorkerRoutingKeyLoad},
     kv_events::{
         port::ResyncReason,
@@ -261,8 +261,9 @@ const _: () = {
     ));
 };
 
-/// Set by a retired instance when a fact it still writes moves; a stale code answers no routing
-/// read from the fast path, and the next publish by a registered instance clears it.
+/// Set by a retired instance when a fact it still writes moves, or by a current instance whose
+/// publish found no stable `routing_seq` snapshot; a stale code skips the fast path until the
+/// next stable publish clears it.
 pub(super) const STALE_BIT: u8 = 0x80;
 pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT);
 const _: () = assert!(
@@ -768,6 +769,14 @@ const MAX_FAILED_MS: u64 = u64::MAX >> FAILED_MS_SHIFT;
 const KEEP_FLAGS: u64 = OVERLOADED_BIT | ENGINE_STALLED_BIT | CONTACT_EPOCH_MASK;
 const ACTIVE_MASK: u64 = (1 << 20) - 1;
 const VER_STEP: u64 = 1 << 20;
+const READINESS_RETRY_BIT: u8 = 1 << 0;
+const PUBLISH_RETRY_BIT: u8 = 1 << 1;
+
+#[derive(Debug)]
+struct PendingPublish {
+    url: Box<str>,
+    breaker: Arc<CircuitBreaker>,
+}
 
 const fn stall_of(word: u64) -> Option<StallReason> {
     StallReason::from_u8((word & STALL_MASK) as u8)
@@ -777,9 +786,10 @@ pub(crate) struct RoutingWriteGuard<'a>(&'a WorkerRuntime);
 
 impl Drop for RoutingWriteGuard<'_> {
     fn drop(&mut self) {
+        // `SeqCst` decrement-then-load pairs with `arm_retry_bits`'s store-then-load (Dekker).
         let prev = self.0.routing_seq.fetch_add(VER_STEP - 1, Ordering::SeqCst);
-        if (prev & ACTIVE_MASK) == 1 && self.0.readiness_retry.load(Ordering::SeqCst) {
-            self.0.flush_readiness_retry();
+        if (prev & ACTIVE_MASK) == 1 && self.0.retry_flags.load(Ordering::SeqCst) != 0 {
+            self.0.flush_routing_retries();
         }
     }
 }
@@ -823,13 +833,14 @@ pub struct WorkerRuntime {
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
-    /// and `STALE_BIT` when a retired instance marked it.
+    /// and `STALE_BIT` when a retired instance marked it or a publish found no stable snapshot.
     published_state: AtomicU8,
-    readiness_retry: AtomicBool,
+    retry_flags: AtomicU8,
     routing_seq: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
+    pending_publish: ArcSwapOption<PendingPublish>,
     /// Fast-path flag paired with `pending_summaries` so uncontended unlocks skip `ArcSwap::load`.
     has_pending_summaries: AtomicBool,
     routing_summaries: Mutex<RoutingSummaries>,
@@ -839,6 +850,7 @@ pub struct WorkerRuntime {
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     pushed_loads: AtomicBool,
+    engine_stall_reported: AtomicBool,
     last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -1187,9 +1199,10 @@ impl WorkerRuntime {
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
-            readiness_retry: AtomicBool::new(false),
+            retry_flags: AtomicU8::new(0),
             routing_seq: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
+            pending_publish: ArcSwapOption::empty(),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
                 published_ready: Some(initial_status == WorkerStatus::Ready),
@@ -1200,6 +1213,7 @@ impl WorkerRuntime {
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
             pushed_loads: AtomicBool::new(false),
+            engine_stall_reported: AtomicBool::new(false),
             last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1453,27 +1467,97 @@ impl WorkerRuntime {
         RoutingWriteGuard(self)
     }
 
+    fn ensure_self_weak(self: &Arc<Self>) {
+        if self.self_weak.get().is_none() {
+            let _ = self.self_weak.set(Arc::downgrade(self));
+        }
+    }
+
+    fn arm_retry_bits(&self, bits: u8) -> u8 {
+        self.retry_flags.fetch_or(bits, Ordering::SeqCst);
+        if (self.routing_seq.load(Ordering::SeqCst) & ACTIVE_MASK) == 0 {
+            self.retry_flags.fetch_and(!bits, Ordering::AcqRel) & bits
+        } else {
+            0
+        }
+    }
+
+    /// `SeqCst` pairs with `RoutingWriteGuard::drop`'s decrement-then-load: either this load sees
+    /// a writer active and the last writer's drop takes the flag, or this call takes it itself.
     pub(crate) fn arm_readiness_retry(&self) -> bool {
         if !self.has_readiness_observers.load(Ordering::Acquire) {
             return false;
         }
-        self.readiness_retry.store(true, Ordering::SeqCst);
-        (self.routing_seq.load(Ordering::SeqCst) & ACTIVE_MASK) == 0
-            && self.readiness_retry.swap(false, Ordering::AcqRel)
+        self.arm_retry_bits(READINESS_RETRY_BIT) != 0
+    }
+
+    pub(crate) fn arm_publish_retry(
+        self: &Arc<Self>,
+        url: &str,
+        breaker: Arc<CircuitBreaker>,
+    ) -> bool {
+        self.ensure_self_weak();
+        self.pending_publish.store(Some(Arc::new(PendingPublish {
+            url: Box::from(url),
+            breaker,
+        })));
+        self.arm_retry_bits(PUBLISH_RETRY_BIT) != 0
+    }
+
+    pub(crate) fn clear_pending_publish(&self) {
+        if self.pending_publish.load().is_some() {
+            self.pending_publish.store(None);
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn flush_readiness_retry(&self) {
-        if self.readiness_retry.swap(false, Ordering::SeqCst) {
-            if (self.routing_seq.load(Ordering::SeqCst) & ACTIVE_MASK) != 0
-                && !self.arm_readiness_retry()
+    pub(crate) fn retry_pending_publish_locked(self: &Arc<Self>) -> bool {
+        if self.published_state.load(Ordering::Relaxed) & STALE_BIT == 0 {
+            self.clear_pending_publish();
+            return false;
+        }
+        let Some(pending) = self.pending_publish.swap(None) else {
+            return false;
+        };
+        loop {
+            if let Some(notify) =
+                BasicWorker::publish_snapshot_locked(self, &pending.url, &pending.breaker)
             {
+                return notify;
+            }
+            self.pending_publish.store(Some(Arc::clone(&pending)));
+            if self.arm_retry_bits(PUBLISH_RETRY_BIT) == 0 {
+                return self.arm_readiness_retry();
+            }
+            self.pending_publish.store(None);
+            std::hint::spin_loop();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_routing_retries(&self) {
+        let mut flags = self.retry_flags.swap(0, Ordering::SeqCst);
+        if flags == 0 {
+            return;
+        }
+        if (self.routing_seq.load(Ordering::SeqCst) & ACTIVE_MASK) != 0 {
+            flags = self.arm_retry_bits(flags);
+            if flags == 0 {
                 return;
             }
-            if let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) {
-                rt.notify_or_defer_readiness(1);
-            }
+        }
+        let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let mut notify = flags & READINESS_RETRY_BIT != 0;
+        if flags & PUBLISH_RETRY_BIT != 0 {
+            let _publish = rt.publish_lock();
+            notify |= rt.retry_pending_publish_locked();
+        }
+        if notify {
+            rt.notify_or_defer_readiness(1);
         }
     }
 
@@ -1859,6 +1943,15 @@ impl WorkerRuntime {
 
     pub fn pushes_load_records(&self) -> bool {
         self.pushed_loads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_engine_stall_reported(&self, reported: bool, _lock: &LivenessGuard<'_>) {
+        self.engine_stall_reported
+            .store(reported, Ordering::Relaxed);
+    }
+
+    pub(crate) fn engine_stall_reported(&self, _lock: &LivenessGuard<'_>) -> bool {
+        self.engine_stall_reported.load(Ordering::Relaxed)
     }
 
     fn kv_stats(&self) -> &KvEventStats {
@@ -2271,9 +2364,7 @@ impl WorkerRuntime {
             .swap(Some(Arc::new(next.into_boxed_slice())));
         self.next_readiness_observer_id
             .store(id.wrapping_add(1), Ordering::Release);
-        if self.self_weak.get().is_none() {
-            let _ = self.self_weak.set(Arc::downgrade(self));
-        }
+        self.ensure_self_weak();
         self.has_readiness_observers.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         // Drop the old snapshot before unlocking so a racing unregister cannot drop its Arc here.
