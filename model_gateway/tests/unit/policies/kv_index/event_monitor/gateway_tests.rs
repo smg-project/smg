@@ -108,6 +108,225 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
     assert_eq!(learned(&sizes), Some(128));
 }
 
+#[test]
+fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
+    use smg_worker::kv_events::{batch_facts, port::BatchOutcome};
+
+    let main_flat = |seq: u64, hash: i64| KvEventBatch {
+        sequence_number: seq,
+        events: vec![common::KvCacheEvent {
+            event_id: seq,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![hash],
+                content_hashes: vec![0x1111_2222_3333_4444],
+                block_size: 16,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(0),
+                kv_cache_spec_kind: Some("full_attention".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let mamba_flat = |seq: u64, hash: i64| KvEventBatch {
+        sequence_number: seq,
+        events: vec![common::KvCacheEvent {
+            event_id: seq,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![hash],
+                block_size: 64,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                kv_cache_spec_kind: Some("mamba".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let mamba_tokenful = KvEventBatch {
+        sequence_number: 3,
+        events: vec![common::KvCacheEvent {
+            event_id: 3,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![2],
+                content_hashes: vec![0x5555_6666_7777_8888],
+                block_size: 64,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                kv_cache_spec_kind: Some("mamba".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let kindless_grouped = KvEventBatch {
+        sequence_number: 4,
+        events: vec![common::KvCacheEvent {
+            event_id: 4,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![3],
+                content_hashes: vec![0x9999_aaaa_bbbb_cccc],
+                block_size: 64,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let sizes: DashMap<String, KvBlockSize> = DashMap::new();
+    KvEventMonitor::learn_block_size(&sizes, "m", &main_flat(1, 1));
+    KvEventMonitor::learn_block_size(&sizes, "m", &mamba_flat(2, 1));
+    KvEventMonitor::learn_block_size(&sizes, "m", &mamba_tokenful);
+    KvEventMonitor::learn_block_size(&sizes, "m", &kindless_grouped);
+    assert_eq!(learned(&sizes), Some(16));
+
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (feed, row_id) = sink
+        .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
+        .expect("worker opens")
+        .into_feed();
+    for batch in [main_flat(1, 1), mamba_flat(2, 1), mamba_tokenful.clone()] {
+        assert_eq!(
+            feed.admit(row_id, 0, batch_facts(&batch), &batch),
+            BatchOutcome::Applied
+        );
+    }
+    assert_eq!(sink.block_size("m"), Some(16));
+    let worker_id = index.worker_id("grpc://w1:9000").expect("worker interned");
+    let view = index.groups().get(worker_id).expect("group view");
+    assert_eq!(view.groups()[0].width, 64);
+
+    let other_rank_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (other_feed, other_row) = other_rank_sink
+        .open(Arc::clone(&index), "m", "grpc://w2:9000", Some(1), None)
+        .expect("rank-1 worker opens")
+        .into_feed();
+    for mut batch in [
+        main_flat(1, 1),
+        mamba_flat(2, 1),
+        mamba_tokenful,
+        kindless_grouped,
+    ] {
+        batch.dp_rank = Some(0);
+        assert_eq!(
+            other_feed.admit(other_row, 0, batch_facts(&batch), &batch),
+            BatchOutcome::Applied
+        );
+    }
+    assert_eq!(other_rank_sink.block_size("m"), Some(16));
+
+    let window_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (window_feed, window_row) = window_sink
+        .open(Arc::clone(&index), "m", "grpc://w3:9000", Some(0), None)
+        .expect("window-only worker opens")
+        .into_feed();
+    let window_only = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![common::KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![10],
+                content_hashes: vec![0xdead_beef_cafe_babe],
+                block_size: 32,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(0),
+                kv_cache_spec_kind: Some("sliding_window".to_string()),
+                kv_cache_spec_sliding_window: Some(64),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        window_feed.admit(window_row, 0, batch_facts(&window_only), &window_only),
+        BatchOutcome::Applied
+    );
+    assert_eq!(window_sink.block_size("m"), Some(32));
+}
+
+#[test]
+fn in_batch_clear_still_learns_pre_clear_admitted_main_width() {
+    use smg_worker::kv_events::{batch_facts, port::BatchOutcome};
+
+    let store_ev = |id: u64, h: i64, c: &[u64], sz: u32, g: Option<u32>, kind: Option<&str>| {
+        common::KvCacheEvent {
+            event_id: id,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![h],
+                content_hashes: c.to_vec(),
+                block_size: sz,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: g,
+                kv_cache_spec_kind: kind.map(str::to_string),
+                ..Default::default()
+            })),
+        }
+    };
+    let clear_ev = |id: u64| common::KvCacheEvent {
+        event_id: id,
+        data: Some(kv_cache_event::Data::Cleared(common::KvCacheCleared {
+            ownership: None,
+        })),
+    };
+    let mk = |seq: u64, events: Vec<common::KvCacheEvent>| KvEventBatch {
+        sequence_number: seq,
+        events,
+        ..Default::default()
+    };
+
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink.set_block_size("m", 64);
+    let (feed, row_id) = sink
+        .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
+        .expect("worker opens")
+        .into_feed();
+    let b1 = mk(
+        1,
+        vec![
+            store_ev(1, 1, &[0x11], 16, Some(0), Some("full_attention")),
+            clear_ev(2),
+            store_ev(3, 2, &[0x22], 0, Some(0), Some("full_attention")),
+        ],
+    );
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&b1), &b1),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(16));
+
+    let b2 = mk(
+        2,
+        vec![
+            store_ev(4, 3, &[0x33], 64, Some(1), Some("mamba")),
+            clear_ev(5),
+        ],
+    );
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&b2), &b2),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(16));
+
+    let b3 = mk(
+        3,
+        vec![
+            store_ev(6, 4, &[0x44], 32, Some(0), Some("full_attention")),
+            clear_ev(7),
+            store_ev(8, 5, &[0x55], 16, Some(0), Some("full_attention")),
+        ],
+    );
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&b3), &b3),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(32));
+}
+
 enum Subscribe {
     Hang,
     Unimplemented,

@@ -637,3 +637,92 @@ fn clear_and_restarted_handle_pending_extra_copies_consistently() {
     view.group_removed(1, &[engine(4)]);
     assert_eq!(view.retained_blocks(), 0);
 }
+
+#[test]
+fn restarted_preserves_per_engine_copy_ownership_at_shared_prefix() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+
+    view.main_stored(None, &[(engine(3), ContentHash(103))]);
+    view.group_stored(1, &[engine(3)]);
+    view.group_stored(1, &[engine(4)]);
+    view.group_stored(1, &[engine(4)]);
+    assert_eq!(view.main_stored(None, &[(engine(4), ContentHash(103))]), 1);
+    view.restarted();
+    assert_eq!(view.pending_blocks(), 2);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.pending_blocks(), 0);
+
+    view.main_stored(None, &[(engine(5), ContentHash(105))]);
+    view.group_stored(1, &[engine(5)]);
+    view.group_stored(1, &[engine(6)]);
+    view.group_stored(1, &[engine(6)]);
+    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(105))]), 1);
+    view.restarted();
+    assert_eq!(view.main_stored(None, &[(engine(5), ContentHash(105))]), 1);
+    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(105))]), 1);
+    view.group_removed(1, &[engine(6)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(6)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(5)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn reparenting_moves_and_merges_copy_counts_without_stranding_old_prefix() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(GroupKind::State), 0);
+
+    view.group_stored(1, &[engine(1)]);
+    view.group_stored(1, &[engine(1)]);
+    assert_eq!(
+        view.main_stored(
+            None,
+            &[(engine(0), ContentHash(100)), (engine(1), ContentHash(101))],
+        ),
+        1
+    );
+    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+
+    let root_path = request_prefix_hashes(&[ContentHash(101)]);
+    let old_path = request_prefix_hashes(&[ContentHash(100), ContentHash(101)]);
+    assert_eq!(view.cap(&root_path, 1, 16).depth, 1);
+    assert_eq!(view.cap(&old_path, 2, 16).depth, 0);
+
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.cap(&root_path, 1, 16).depth, 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(Some(engine(0)), &[(engine(2), ContentHash(101))]);
+    view.group_stored(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(3), ContentHash(102))]);
+    view.group_stored(1, &[engine(3)]);
+    view.group_stored(1, &[engine(4)]);
+    view.group_stored(1, &[engine(4)]);
+    assert_eq!(
+        view.main_stored(Some(engine(0)), &[(engine(4), ContentHash(102))]),
+        1
+    );
+    view.main_stored(None, &[(engine(4), ContentHash(102))]);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.retained_blocks(), 0);
+}

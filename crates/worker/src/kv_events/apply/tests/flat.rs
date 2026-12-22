@@ -939,9 +939,40 @@ fn block_of_record_preserves_in_batch_clear_width_and_post_promotion_rejection()
         assert_eq!(promo.state.block_of_record(), Some(16));
         promo.apply_events(&[bad_g1, g0_16]);
         assert_eq!(promo.state.block_of_record(), Some(16));
-        promo.apply_events(&[g1_64]);
-        assert_eq!(promo.state.block_of_record(), Some(16));
-        assert_eq!(promo.state.counters.group_stores, 1);
+        if include_window {
+            promo.apply_events(&[g1_64]);
+            assert_eq!(promo.state.block_of_record(), Some(16));
+            assert_eq!(promo.state.counters.group_stores, 1);
+        } else {
+            let query_g1 = compute_request_content_hashes(&[1; 16], 16);
+            assert!(promo.routable(&query_g1));
+            promo.apply_events(&[removal_in(1, 1)]);
+            assert!(!promo.routable(&query_g1));
+            promo.apply_events(&[g1_64]);
+            assert_eq!(promo.state.block_of_record(), Some(64));
+            assert_eq!(promo.state.counters.group_stores, 0);
+        }
+    }
+}
+
+#[test]
+fn inferred_main_group_keeps_its_removals_after_the_first_main_store() {
+    let query = compute_request_content_hashes(&TOKENS, 4);
+    let inferred_g1 = flat_group_event(&[1], &[content_hash(&TOKENS)], 4, 1, None);
+    let main_g0 = flat_group_event(&[2], &[content_hash(&SECOND)], 4, 0, Some("full_attention"));
+    let malformed_g1 = flat_group_event(&[3, 4], &[99], 4, 1, Some("sliding_window"));
+    let hash_only_g1 = flat_group_event(&[5], &[], 4, 1, None);
+    for hint in [malformed_g1, hash_only_g1] {
+        for single_event in [false, true] {
+            let mut harness = WorkerHarness::new();
+            for event in [&inferred_g1, &main_g0, &hint, &removal_in(1, 1)] {
+                harness.apply_one_or_batch(single_event, event);
+            }
+            assert!(
+                !harness.routable(&query),
+                "group 1's evicted block is still routable"
+            );
+        }
     }
 }
 
@@ -1007,7 +1038,55 @@ fn rejected_sub_block_or_untracked_kindless_store_does_not_promote_rejected_grou
             assert!(harness.state.shown.is_main_signal(1));
             assert!(harness.state.shown.rejected.is_empty());
         }
+
+        let trace_with_recovery = [
+            win_g0.clone(),
+            bad_mamba_g1.clone(),
+            rejected_g1.clone(),
+            removal_in(1, 1),
+            valid_g1.clone(),
+        ];
+        for mode in 0..3 {
+            let mut harness = WorkerHarness::new();
+            match mode {
+                0 => harness.apply_events(&trace_with_recovery),
+                1 => {
+                    for event in &trace_with_recovery {
+                        harness.apply_events(std::slice::from_ref(event));
+                    }
+                }
+                _ => {
+                    for event in &trace_with_recovery {
+                        harness.apply_event(event);
+                    }
+                }
+            }
+            assert!(harness.routable(&query));
+            assert!(harness.routable(&query_g1));
+            assert_eq!(harness.index.current_size(), 2);
+            assert!(harness.state.shown.is_main_signal(0));
+            assert!(harness.state.shown.is_main_signal(1));
+            assert!(harness.state.shown.rejected.is_empty());
+            assert_eq!(harness.state.counters.group_removals, 1);
+            assert_eq!(harness.state.counters.window_only_removals, 0);
+        }
     }
+
+    let group2_hash_only = flat_group_event(&[99], &[], 16, 2, None);
+    let mut with_deferred = WorkerHarness::new();
+    with_deferred.apply_events(&[
+        win_g0,
+        bad_mamba_g1,
+        group2_hash_only,
+        removal_in(1, 1),
+        valid_g1,
+    ]);
+    assert!(with_deferred.routable(&query));
+    assert!(with_deferred.routable(&query_g1));
+    assert_eq!(with_deferred.index.current_size(), 2);
+    assert!(with_deferred.state.shown.is_main_signal(1));
+    assert_eq!(with_deferred.state.counters.group_removals, 1);
+    assert_eq!(with_deferred.state.counters.window_only_removals, 0);
 }
 
 #[test]
