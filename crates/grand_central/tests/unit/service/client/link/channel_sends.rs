@@ -1,5 +1,4 @@
 use std::{
-    any::Any,
     panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -11,66 +10,13 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::{runtime::Builder, sync::Notify};
+use tokio::runtime::Builder;
 
 use super::*;
 use crate::{
     service::proto::{Dispatched, LeaseKind, Pair, Pick},
     tracking::lease::LeaseId,
 };
-
-struct FnWaker<F: Fn() + Send + Sync> {
-    ran: AtomicBool,
-    done: Notify,
-    f: F,
-}
-
-impl<F: Fn() + Send + Sync + 'static> Wake for FnWaker<F> {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.ran.store(true, Ordering::SeqCst);
-        (self.f)();
-        self.done.notify_one();
-    }
-}
-
-fn fn_waker<F: Fn() + Send + Sync + 'static>(f: F) -> (Arc<FnWaker<F>>, Waker) {
-    let state = Arc::new(FnWaker {
-        ran: AtomicBool::new(false),
-        done: Notify::new(),
-        f,
-    });
-    let waker = Waker::from(Arc::clone(&state));
-    (state, waker)
-}
-
-struct PanicWaker {
-    msg: &'static str,
-    ran: AtomicBool,
-}
-
-impl Wake for PanicWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.ran.store(true, Ordering::SeqCst);
-        panic_any(self.msg);
-    }
-}
-
-fn panic_waker(msg: &'static str) -> (Arc<PanicWaker>, Waker) {
-    let state = Arc::new(PanicWaker {
-        msg,
-        ran: AtomicBool::new(false),
-    });
-    let waker = Waker::from(Arc::clone(&state));
-    (state, waker)
-}
 
 struct DropWaker<F: Fn() + Send + Sync> {
     dropped: Arc<AtomicBool>,
@@ -303,13 +249,6 @@ fn spec_push(generation: u64, body: &[u8]) -> controller_frame::Frame {
         format: "yaml".to_owned(),
         ..SpecPush::default()
     })
-}
-
-fn panic_str(payload: &(dyn Any + Send)) -> Option<&str> {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 #[test]
@@ -3545,6 +3484,14 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
                 .poll(&mut Context::from_waker(&w_count))
                 .is_pending());
 
+            let (p_ask, w_ask) = panic_waker("not-leader ask panic");
+            let mut asked = pin!(link.ask(request(1), WAIT));
+            assert!(asked
+                .as_mut()
+                .poll(&mut Context::from_waker(&w_ask))
+                .is_pending());
+            let _ = within(peer.requests.next()).await.expect("ask sent");
+
             peer.counting(
                 WELCOME_TERM,
                 7,
@@ -3556,7 +3503,12 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
             within(link.closed()).await;
 
             assert!(p_count.ran.load(Ordering::SeqCst));
+            assert!(p_ask.ran.load(Ordering::SeqCst));
             assert_eq!(*link.gateways().borrow(), 7);
+            assert!(matches!(
+                within(asked).await,
+                Err(DecisionUnavailable::Ended)
+            ));
             assert!(matches!(
                 link.ended().as_deref(),
                 Some(Error::NotLeader(addr)) if addr == "leader-2"
