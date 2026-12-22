@@ -5,8 +5,8 @@ use tokio::sync::mpsc;
 
 use super::{
     basic::{
-        BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
-        WorkerType, ZmqRankDiscovery,
+        next_breaker_id, next_worker_handle_id, BasicWorker, CardIndex, ConnectionMode,
+        RuntimeType, WorkerMetadata, WorkerRuntime, WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, WorkerKeyCheck},
@@ -410,7 +410,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     }
 
     pub fn build(mut self) -> BasicWorker {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
 
         use tokio::sync::OnceCell;
 
@@ -490,6 +490,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
 
         BasicWorker {
+            handle_id: next_worker_handle_id(),
+            breaker_id: AtomicU64::new(next_breaker_id()),
             grpc_dial: Default::default(),
             key_check: self.key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,

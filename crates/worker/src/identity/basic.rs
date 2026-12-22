@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{fence, AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -990,7 +990,20 @@ fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
         .then_some(first)
 }
 
+static NEXT_WORKER_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BREAKER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_worker_handle_id() -> u64 {
+    NEXT_WORKER_HANDLE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn next_breaker_id() -> u64 {
+    NEXT_BREAKER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct BasicWorker {
+    pub(crate) handle_id: u64,
+    pub(crate) breaker_id: AtomicU64,
     pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
     pub(crate) key_check: WorkerKeyCheck,
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
@@ -1037,6 +1050,8 @@ pub struct BasicWorker {
 impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
+            handle_id: next_worker_handle_id(),
+            breaker_id: AtomicU64::new(self.breaker_id.load(Ordering::Acquire)),
             grpc_dial: self.grpc_dial.clone(),
             key_check: self.key_check.clone(),
             metadata: self.metadata.clone(),
@@ -1260,6 +1275,17 @@ impl BasicWorker {
         self.publish_state_locked_with(rt, forget_previous, || {})
     }
 
+    #[inline]
+    pub(crate) fn breaker_id(&self) -> u64 {
+        self.breaker_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn owns_published_breaker(&self, rt: &WorkerRuntime) -> bool {
+        let owner = rt.published_breaker();
+        owner == 0 || owner == self.breaker_id()
+    }
+
     #[inline(always)]
     fn publish_state_locked_with(
         &self,
@@ -1269,22 +1295,31 @@ impl BasicWorker {
     ) -> bool {
         if self.superseded.load(Ordering::Acquire) {
             return rt
-                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+                .update_published_state_raw(
+                    |p| (p & STALE_BIT == 0).then_some(p | STALE_BIT),
+                    None,
+                    None,
+                )
                 .1;
         }
         if forget_previous {
-            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
+            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None, None);
         }
         let breaker = self.circuit_breaker.load();
+        let breaker_id = self.breaker_id();
         if let Some(notify) =
-            Self::publish_snapshot_locked_with(rt, self.url(), &breaker, on_snapshot)
+            Self::publish_snapshot_locked_with(rt, self.url(), &breaker, breaker_id, on_snapshot)
         {
             return notify;
         }
         let stale_marked = rt
-            .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+            .update_published_state_raw(
+                |p| (p & STALE_BIT == 0).then_some(p | STALE_BIT),
+                None,
+                None,
+            )
             .1;
-        if rt.arm_publish_retry(self.url(), Arc::clone(&breaker)) {
+        if rt.arm_publish_retry(self.url(), Arc::clone(&breaker), breaker_id) {
             return stale_marked | rt.retry_pending_publish_locked();
         }
         stale_marked | rt.arm_readiness_retry()
@@ -1294,8 +1329,9 @@ impl BasicWorker {
         rt: &WorkerRuntime,
         url: &str,
         breaker: &CircuitBreaker,
+        breaker_id: u64,
     ) -> Option<bool> {
-        Self::publish_snapshot_locked_with(rt, url, breaker, || {})
+        Self::publish_snapshot_locked_with(rt, url, breaker, breaker_id, || {})
     }
 
     #[inline(always)]
@@ -1303,6 +1339,7 @@ impl BasicWorker {
         rt: &WorkerRuntime,
         url: &str,
         breaker: &CircuitBreaker,
+        breaker_id: u64,
         mut on_snapshot: impl FnMut(),
     ) -> Option<bool> {
         let mut snapshot = None;
@@ -1311,6 +1348,8 @@ impl BasicWorker {
             let status = rt.status();
             let circuit_open = breaker.peek_state() == CircuitState::Open;
             on_snapshot();
+            #[cfg(test)]
+            rt.run_publish_snapshot_hook();
             let (overloaded, stall) = rt.veto_snapshot();
             if rt.routing_seq_stable(seq) {
                 snapshot = Some((status, circuit_open, overloaded, stall));
@@ -1323,8 +1362,11 @@ impl BasicWorker {
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
-        let (prev, notify) =
-            rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        let (prev, notify) = rt.update_published_state_raw(
+            |p| (p != code).then_some(code),
+            Some(ready),
+            Some(breaker_id),
+        );
         if prev & STALE_BIT != 0 {
             rt.clear_pending_publish();
         }
@@ -1341,18 +1383,31 @@ impl BasicWorker {
         Some(notify)
     }
 
-    fn install_shared_state_from_basic(&self, other: &BasicWorker) {
+    pub(crate) fn inherit_shared_state_for_registry_swap(&self, other: &BasicWorker) {
+        self.install_shared_state_from_basic(other, false);
+    }
+
+    fn install_shared_state_from_basic(
+        &self,
+        other: &BasicWorker,
+        publish_on_different_breaker: bool,
+    ) {
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
-        self.runtime.store(shared_runtime);
+        let prev_runtime = self.runtime.swap(Arc::clone(&shared_runtime));
+        if !Arc::ptr_eq(&prev_runtime, &shared_runtime) {
+            prev_runtime.invalidate_handle_summaries(self.handle_id, false);
+        }
 
         let existing_cb = self.circuit_breaker.load();
         let other_cb = other.circuit_breaker.load_full();
         let same_breaker = other_cb.config() == existing_cb.config();
         if same_breaker {
             self.circuit_breaker.store(other_cb);
+            self.breaker_id.store(other.breaker_id(), Ordering::Release);
         }
-        if same_breaker || other.superseded.load(Ordering::Acquire) {
+        if same_breaker || publish_on_different_breaker || other.superseded.load(Ordering::Acquire)
+        {
             self.publish_state();
         }
 
@@ -1785,7 +1840,7 @@ impl Worker for BasicWorker {
         let Some(other) = other.as_any().downcast_ref::<BasicWorker>() else {
             return false;
         };
-        self.install_shared_state_from_basic(other);
+        self.install_shared_state_from_basic(other, true);
         true
     }
 
@@ -2042,12 +2097,13 @@ impl Worker for BasicWorker {
 
     fn is_available(&self) -> bool {
         let rt = self.runtime.load();
-        let code = rt.published_state();
+        let (code, owner) = rt.published_state_and_breaker();
         let superseded = self.superseded.load(Ordering::Acquire);
-        if code == AVAILABLE_CODE && !superseded {
+        let owns_code = owner == 0 || owner == self.breaker_id();
+        if code == AVAILABLE_CODE && !superseded && owns_code {
             return true;
         }
-        if code & STALE_BIT != 0 && !superseded {
+        if !superseded && (code & STALE_BIT != 0 || !owns_code) {
             self.publish_state_under(&rt, false);
         }
         !rt.is_overloaded() && self.routing_state_slow(&rt).eligible()
@@ -2075,10 +2131,11 @@ impl Worker for BasicWorker {
     fn routing_state(&self) -> RoutingState {
         let rt = self.runtime.load();
         // Every writer of a veto publishes, so an `available` code answers without the breaker's
-        // guard; a stale code is published again from the facts first.
-        let code = rt.published_state();
+        // guard; a stale or foreign-breaker code is published again from the facts first.
+        let (code, owner) = rt.published_state_and_breaker();
         let superseded = self.superseded.load(Ordering::Acquire);
-        if code == AVAILABLE_CODE && !superseded {
+        let owns_code = owner == 0 || owner == self.breaker_id();
+        if code == AVAILABLE_CODE && !superseded && owns_code {
             return RoutingState {
                 healthy: true,
                 can_execute: true,
@@ -2088,15 +2145,17 @@ impl Worker for BasicWorker {
                 stalled: false,
             };
         }
-        if code & STALE_BIT != 0 && !superseded {
+        if !superseded && (code & STALE_BIT != 0 || !owns_code) {
             self.publish_state_under(&rt, false);
         }
         self.routing_state_slow(&rt)
     }
 
     fn published_available(&self) -> bool {
-        self.runtime.load().published_state() == AVAILABLE_CODE
+        let (code, owner) = self.runtime.load().published_state_and_breaker();
+        code == AVAILABLE_CODE
             && !self.superseded.load(Ordering::Acquire)
+            && (owner == 0 || owner == self.breaker_id())
     }
 
     fn record_circuit_breaker_outcome(&self, success: bool) {
@@ -2353,7 +2412,11 @@ impl Worker for BasicWorker {
     }
 
     fn abort_background_tasks(&self) {
-        self.superseded.store(true, Ordering::Release);
+        if !self.superseded.swap(true, Ordering::SeqCst) {
+            self.runtime
+                .load()
+                .invalidate_handle_summaries(self.handle_id, true);
+        }
         if let Some(handle) = self.zmq_connect_abort.swap(None) {
             handle.abort();
             // The bound sockets are released with the cancelled future; reset

@@ -97,6 +97,7 @@ thread_local! {
     static PUBLISH_OWNER_TAG: u8 = const { 0 };
     static PENDING_PUBLISH_RETRY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PENDING_PUBLISH_RETRIES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static IN_POST_UNLOCK_REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn current_thread_tag() -> usize {
@@ -155,7 +156,7 @@ impl Drop for PublishFlushGuard<'_> {
     fn drop(&mut self) {
         self.0.flush_pending_batch(self.0.take_pending_readiness());
         if WorkerRuntime::take_pending_publish_retry(self.0.readiness_scope_id) {
-            self.0.flush_routing_retries();
+            self.0.flush_routing_retries_post_unlock();
         }
     }
 }
@@ -165,7 +166,7 @@ struct StallRetryFlush<'a>(&'a WorkerRuntime);
 impl Drop for StallRetryFlush<'_> {
     fn drop(&mut self) {
         if WorkerRuntime::take_pending_publish_retry(self.0.readiness_scope_id) {
-            self.0.flush_routing_retries();
+            self.0.flush_routing_retries_post_unlock();
         }
     }
 }
@@ -386,10 +387,13 @@ impl PoolRoutingSnapshot {
     }
 }
 
-/// Low 20 bits of `seq` count in-flight writers; high 44 bits hold the epoch.
+/// Low 20 bits of `seq` count in-flight writers; bit 20 marks invalidation; high 43 bits hold the
+/// epoch.
 const IN_FLIGHT_BITS: u32 = 20;
 const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
-const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
+const INVALIDATED_BIT: u64 = 1u64 << IN_FLIGHT_BITS;
+const UNREADABLE_MASK: u64 = IN_FLIGHT_MASK | INVALIDATED_BIT;
+const EPOCH_STEP: u64 = 1u64 << (IN_FLIGHT_BITS + 1);
 
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
@@ -428,13 +432,21 @@ impl PoolRoutingSummary {
         self.complete_init_step();
     }
 
+    fn invalidate(&self) {
+        self.seq.fetch_or(INVALIDATED_BIT, Ordering::AcqRel);
+    }
+
+    fn is_invalidated(&self) -> bool {
+        self.seq.load(Ordering::Acquire) & INVALIDATED_BIT != 0
+    }
+
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
         let summary = Self::new_empty(runtimes.len());
         let mut initial = [0usize; 4];
         for rt in runtimes {
-            if let Some(state) = rt.attach_routing_summary(&summary) {
+            if let Some(state) = rt.attach_routing_summary(&summary, 0, 0) {
                 initial[state as usize] += 1;
             }
         }
@@ -442,22 +454,42 @@ impl PoolRoutingSummary {
         summary
     }
 
-    /// Returns `None` for empty lists or lists containing any custom `Worker`; while a runtime's
-    /// summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
+    /// Returns `None` for empty lists, custom `Worker`s, superseded handles, or handles whose
+    /// breaker does not own the runtime's published code; while a summaries lock is held,
+    /// `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
         fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
             let object: &dyn Any = &**worker;
             object.downcast_ref::<BasicWorker>()
         }
-        if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
+        if workers.is_empty()
+            || !workers.iter().all(|w| {
+                basic_of(w).is_some_and(|b| {
+                    !b.superseded.load(Ordering::Acquire)
+                        && b.owns_published_breaker(&b.runtime.load())
+                })
+            })
+        {
             return None;
         }
         let summary = Self::new_empty(workers.len());
         let mut initial = [0usize; 4];
         for worker in workers {
-            let runtime = basic_of(worker)?.runtime.load();
-            if let Some(state) = runtime.attach_routing_summary(&summary) {
+            let basic = basic_of(worker)?;
+            let runtime = basic.runtime.load();
+            let breaker_id = basic.breaker_id();
+            if let Some(state) =
+                runtime.attach_routing_summary(&summary, basic.handle_id, breaker_id)
+            {
                 initial[state as usize] += 1;
+            }
+            // `SeqCst` load pairs with `abort_background_tasks` + `invalidate_handle_summaries`.
+            if basic.superseded.load(Ordering::SeqCst)
+                || !basic.owns_published_breaker(&runtime)
+                || summary.is_invalidated()
+            {
+                summary.invalidate();
+                return None;
             }
         }
         summary.finish_initial(initial);
@@ -506,7 +538,7 @@ impl PoolRoutingSummary {
         let mut snaps = [PoolRoutingSnapshot::default(); N];
         for i in 0..N {
             let seq = pools[i].seq.load(Ordering::Acquire);
-            if seq & IN_FLIGHT_MASK != 0 {
+            if seq & UNREADABLE_MASK != 0 {
                 return None;
             }
             seqs[i] = seq;
@@ -558,34 +590,58 @@ impl PoolRoutingSummary {
     }
 }
 
+#[derive(Debug)]
+struct SummarySlot {
+    summary: Weak<PoolRoutingSummary>,
+    weight: usize,
+    handle_id: u64,
+    breaker_id: u64,
+}
+
 #[derive(Debug, Default)]
 struct RoutingSummaries {
-    inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
-    overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
+    inline: [Option<SummarySlot>; 4],
+    overflow: Vec<SummarySlot>,
     published_ready: Option<bool>,
 }
 
 impl RoutingSummaries {
-    fn push(&mut self, summary: &Arc<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
+    fn push(
+        &mut self,
+        summary: &Arc<PoolRoutingSummary>,
+        handle_id: u64,
+        breaker_id: u64,
+    ) -> Option<Weak<PoolRoutingSummary>> {
         let ptr = Arc::as_ptr(summary);
         let mut free = None;
         for (i, slot) in self.inline.iter_mut().enumerate() {
             match slot {
-                Some((w, wt)) if std::ptr::eq(w.as_ptr(), ptr) => {
-                    *wt += 1;
+                Some(entry)
+                    if std::ptr::eq(entry.summary.as_ptr(), ptr)
+                        && entry.handle_id == handle_id
+                        && entry.breaker_id == breaker_id =>
+                {
+                    entry.weight += 1;
                     return None;
                 }
-                Some((w, _)) if free.is_none() && w.strong_count() == 0 => free = Some(i),
+                Some(entry) if free.is_none() && entry.summary.strong_count() == 0 => {
+                    free = Some(i);
+                }
                 None if free.is_none() => free = Some(i),
                 _ => {}
             }
         }
         if !self.overflow.is_empty() {
-            return self.push_with_overflow(summary, free);
+            return self.push_with_overflow(summary, handle_id, breaker_id, free);
         }
-        let entry = (Arc::downgrade(summary), 1);
+        let entry = SummarySlot {
+            summary: Arc::downgrade(summary),
+            weight: 1,
+            handle_id,
+            breaker_id,
+        };
         if let Some(i) = free {
-            return self.inline[i].replace(entry).map(|(old, _)| old);
+            return self.inline[i].replace(entry).map(|old| old.summary);
         }
         self.overflow.push(entry);
         None
@@ -596,34 +652,79 @@ impl RoutingSummaries {
     fn push_with_overflow(
         &mut self,
         summary: &Arc<PoolRoutingSummary>,
+        handle_id: u64,
+        breaker_id: u64,
         free: Option<usize>,
     ) -> Option<Weak<PoolRoutingSummary>> {
         let ptr = Arc::as_ptr(summary);
-        let replaced = if let Some((_, wt)) = self
-            .overflow
-            .iter_mut()
-            .find(|(w, _)| std::ptr::eq(w.as_ptr(), ptr))
-        {
-            *wt += 1;
+        let replaced = if let Some(entry) = self.overflow.iter_mut().find(|entry| {
+            std::ptr::eq(entry.summary.as_ptr(), ptr)
+                && entry.handle_id == handle_id
+                && entry.breaker_id == breaker_id
+        }) {
+            entry.weight += 1;
             None
         } else if let Some(i) = free {
             self.inline[i]
-                .replace((Arc::downgrade(summary), 1))
-                .map(|(old, _)| old)
+                .replace(SummarySlot {
+                    summary: Arc::downgrade(summary),
+                    weight: 1,
+                    handle_id,
+                    breaker_id,
+                })
+                .map(|old| old.summary)
         } else {
-            self.overflow.retain(|(w, _)| w.strong_count() > 0);
-            self.overflow.push((Arc::downgrade(summary), 1));
+            self.overflow
+                .retain(|entry| entry.summary.strong_count() > 0);
+            self.overflow.push(SummarySlot {
+                summary: Arc::downgrade(summary),
+                weight: 1,
+                handle_id,
+                breaker_id,
+            });
             return None;
         };
         if free.is_some() {
-            self.overflow.retain(|(w, _)| w.strong_count() > 0);
+            self.overflow
+                .retain(|entry| entry.summary.strong_count() > 0);
             for slot in &mut self.inline {
-                if slot.as_ref().is_none_or(|(w, _)| w.strong_count() == 0) {
+                if slot
+                    .as_ref()
+                    .is_none_or(|entry| entry.summary.strong_count() == 0)
+                {
                     *slot = self.overflow.pop();
                 }
             }
         }
         replaced
+    }
+
+    fn invalidate_where(&mut self, mut pred: impl FnMut(&SummarySlot) -> bool) -> bool {
+        let mut invalidated = false;
+        for slot in &mut self.inline {
+            if let Some(entry) = slot.as_ref() {
+                if pred(entry) {
+                    if let Some(summary) = entry.summary.upgrade() {
+                        summary.invalidate();
+                        invalidated = true;
+                    }
+                    *slot = None;
+                }
+            }
+        }
+        let mut i = 0;
+        while i < self.overflow.len() {
+            if pred(&self.overflow[i]) {
+                if let Some(summary) = self.overflow[i].summary.upgrade() {
+                    summary.invalidate();
+                    invalidated = true;
+                }
+                self.overflow.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        invalidated
     }
 
     fn notify(
@@ -635,9 +736,9 @@ impl RoutingSummaries {
         let mut inline = [const { None }; 4];
         let mut n = 0;
         for slot in &mut self.inline {
-            if let Some((w, wt)) = slot.as_ref() {
-                if let Some(s) = w.upgrade() {
-                    inline[n] = Some((s, *wt));
+            if let Some(entry) = slot.as_ref() {
+                if let Some(s) = entry.summary.upgrade().filter(|s| !s.is_invalidated()) {
+                    inline[n] = Some((s, entry.weight));
                     n += 1;
                 } else {
                     *slot = None;
@@ -648,11 +749,15 @@ impl RoutingSummaries {
         if !self.overflow.is_empty() {
             let mut i = 0;
             while i < self.overflow.len() {
-                let Some(s) = self.overflow[i].0.upgrade() else {
+                let Some(s) = self.overflow[i]
+                    .summary
+                    .upgrade()
+                    .filter(|s| !s.is_invalidated())
+                else {
                     self.overflow.swap_remove(i);
                     continue;
                 };
-                let wt = self.overflow[i].1;
+                let wt = self.overflow[i].weight;
                 if n < 4 {
                     if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
                         *slot = Some(self.overflow.swap_remove(i));
@@ -691,6 +796,8 @@ impl RoutingSummaries {
 #[derive(Debug)]
 struct PendingSummary {
     observer: Weak<PoolRoutingSummary>,
+    handle_id: u64,
+    breaker_id: u64,
     next: Option<Arc<PendingSummary>>,
 }
 
@@ -721,6 +828,10 @@ fn summary_hook(_point: u8) {
 std::thread_local! {
     static OBSERVER_UNLOCK_HOOK: std::cell::Cell<Option<fn()>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static PUBLISH_SNAPSHOT_HOOK: std::cell::Cell<Option<fn(&WorkerRuntime)>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static FAIL_DEFERRED_PUBLISH_THREAD_SPAWN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[inline(always)]
@@ -729,6 +840,16 @@ fn unlock_observer_write<T>(guard: MutexGuard<'_, T>) {
     #[cfg(test)]
     if let Some(f) = OBSERVER_UNLOCK_HOOK.get() {
         f();
+    }
+}
+
+#[cfg(test)]
+impl WorkerRuntime {
+    #[inline(always)]
+    pub(crate) fn run_publish_snapshot_hook(&self) {
+        if let Some(f) = PUBLISH_SNAPSHOT_HOOK.get() {
+            f(self);
+        }
     }
 }
 
@@ -824,22 +945,50 @@ const VER_STEP: u64 = 1 << 20;
 const READINESS_RETRY_BIT: u8 = 1 << 0;
 const PUBLISH_RETRY_BIT: u8 = 1 << 1;
 const MAX_SYNC_PUBLISH_RETRIES: usize = 2;
+const PUBLISHED_CODE_MASK: u64 = 0xFF;
+const PUBLISHED_BREAKER_SHIFT: u32 = 8;
+
+#[inline]
+const fn pack_published_state(code: u8, breaker_id: u64) -> u64 {
+    (breaker_id << PUBLISHED_BREAKER_SHIFT) | (code as u64)
+}
+
+#[inline]
+const fn published_code_of(word: u64) -> u8 {
+    (word & PUBLISHED_CODE_MASK) as u8
+}
+
+#[inline]
+const fn published_breaker_of(word: u64) -> u64 {
+    word >> PUBLISHED_BREAKER_SHIFT
+}
 
 #[derive(Debug)]
 struct PendingPublish {
     url: Box<str>,
     breaker: Arc<CircuitBreaker>,
+    breaker_id: u64,
 }
 
-struct DeferredPublishReset(Weak<WorkerRuntime>, bool);
+struct DeferredPublishReset {
+    rt: Weak<WorkerRuntime>,
+    completed: bool,
+}
+
+impl DeferredPublishReset {
+    fn new(rt: Weak<WorkerRuntime>) -> Self {
+        Self {
+            rt,
+            completed: false,
+        }
+    }
+}
 
 impl Drop for DeferredPublishReset {
     fn drop(&mut self) {
-        if !self.1 {
-            if let Some(rt) = self.0.upgrade() {
-                rt.deferred_publish_scheduled
-                    .store(false, Ordering::Release);
-                rt.retry_flags.fetch_or(PUBLISH_RETRY_BIT, Ordering::SeqCst);
+        if !self.completed {
+            if let Some(rt) = self.rt.upgrade() {
+                rt.on_deferred_publish_aborted();
             }
         }
     }
@@ -899,9 +1048,10 @@ pub struct WorkerRuntime {
     /// and the registry's `workers` map.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
-    /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
-    /// and `STALE_BIT` when a retired instance marked it or a publish found no stable snapshot.
-    published_state: AtomicU8,
+    /// Low byte: series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the
+    /// breaker is open and `STALE_BIT` on retired/contended marks. High 56 bits: publishing
+    /// breaker id (0 = raw/unowned).
+    published_state: AtomicU64,
     retry_flags: AtomicU8,
     routing_seq: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
@@ -912,6 +1062,7 @@ pub struct WorkerRuntime {
     publish_lock_owner: AtomicUsize,
     publish_unlock_retry: AtomicBool,
     deferred_publish_scheduled: AtomicBool,
+    deferred_readiness_retry: AtomicBool,
     pending_publish: ArcSwapOption<PendingPublish>,
     /// Fast-path flag paired with `pending_summaries` so uncontended unlocks skip `ArcSwap::load`.
     has_pending_summaries: AtomicBool,
@@ -1270,13 +1421,14 @@ impl WorkerRuntime {
             queued_request_failures: AtomicUsize::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
-            published_state: AtomicU8::new(0),
+            published_state: AtomicU64::new(0),
             retry_flags: AtomicU8::new(0),
             routing_seq: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
             publish_lock_owner: AtomicUsize::new(0),
             publish_unlock_retry: AtomicBool::new(false),
             deferred_publish_scheduled: AtomicBool::new(false),
+            deferred_readiness_retry: AtomicBool::new(false),
             pending_publish: ArcSwapOption::empty(),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
@@ -1522,7 +1674,18 @@ impl WorkerRuntime {
     /// The code of the `smg_worker_state` series published last (0 when none was), with `STALE_BIT`
     /// and `BREAKER_OPEN_BIT` set as they apply.
     pub fn published_state(&self) -> u8 {
-        self.published_state.load(Ordering::Acquire)
+        published_code_of(self.published_state.load(Ordering::Acquire))
+    }
+
+    #[inline(always)]
+    pub(crate) fn published_state_and_breaker(&self) -> (u8, u64) {
+        let word = self.published_state.load(Ordering::Acquire);
+        (published_code_of(word), published_breaker_of(word))
+    }
+
+    #[inline(always)]
+    pub(crate) fn published_breaker(&self) -> u64 {
+        published_breaker_of(self.published_state.load(Ordering::Acquire))
     }
 
     #[inline(always)]
@@ -1559,9 +1722,20 @@ impl WorkerRuntime {
 
     /// `SeqCst` pairs with `RoutingWriteGuard::drop`'s decrement-then-load: either this load sees
     /// a writer active and the last writer's drop takes the flag, or this call takes it itself.
+    /// While a deferred repair is scheduled, callbacks coalesce behind it via `SeqCst` on
+    /// `deferred_readiness_retry` / `deferred_publish_scheduled`.
     pub(crate) fn arm_readiness_retry(&self) -> bool {
         if !self.has_readiness_observers.load(Ordering::Acquire) {
             return false;
+        }
+        if self.deferred_publish_scheduled.load(Ordering::SeqCst) {
+            self.deferred_readiness_retry.store(true, Ordering::SeqCst);
+            if self.deferred_publish_scheduled.load(Ordering::SeqCst) {
+                return false;
+            }
+            if !self.deferred_readiness_retry.swap(false, Ordering::AcqRel) {
+                return false;
+            }
         }
         self.arm_retry_bits(READINESS_RETRY_BIT) != 0
     }
@@ -1570,11 +1744,13 @@ impl WorkerRuntime {
         self: &Arc<Self>,
         url: &str,
         breaker: Arc<CircuitBreaker>,
+        breaker_id: u64,
     ) -> bool {
         self.ensure_self_weak();
         self.pending_publish.store(Some(Arc::new(PendingPublish {
             url: Box::from(url),
             breaker,
+            breaker_id,
         })));
         self.arm_retry_bits(PUBLISH_RETRY_BIT) != 0
     }
@@ -1619,6 +1795,12 @@ impl WorkerRuntime {
             .unwrap_or(false)
     }
 
+    fn in_post_unlock_repair() -> bool {
+        IN_POST_UNLOCK_REPAIR
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
+    }
+
     #[cfg(test)]
     pub(crate) fn deferred_publish_scheduled(&self) -> bool {
         self.deferred_publish_scheduled.load(Ordering::Acquire)
@@ -1634,7 +1816,7 @@ impl WorkerRuntime {
         self: &Arc<Self>,
         mut on_snapshot: impl FnMut(),
     ) -> bool {
-        if self.published_state.load(Ordering::Relaxed) & STALE_BIT == 0 {
+        if published_code_of(self.published_state.load(Ordering::Relaxed)) & STALE_BIT == 0 {
             self.clear_pending_publish();
             return false;
         }
@@ -1646,6 +1828,7 @@ impl WorkerRuntime {
                 self,
                 &pending.url,
                 &pending.breaker,
+                pending.breaker_id,
                 &mut on_snapshot,
             ) {
                 return notify;
@@ -1659,34 +1842,64 @@ impl WorkerRuntime {
                 std::hint::spin_loop();
             }
         }
-        self.schedule_deferred_publish_repair();
-        self.arm_readiness_retry()
+        if self.schedule_deferred_publish_repair() {
+            let _ = self.arm_readiness_retry();
+        }
+        false
     }
 
-    fn schedule_deferred_publish_repair(self: &Arc<Self>) {
+    fn schedule_deferred_publish_repair(self: &Arc<Self>) -> bool {
         // Serialized under `publish_lock`, matching the clears in `run_deferred_publish_step`.
         if self.deferred_publish_scheduled.swap(true, Ordering::AcqRel) {
-            return;
+            return true;
         }
         let weak = Arc::downgrade(self);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(Self::run_deferred_publish_async(weak));
-            return;
+            // Built before spawning so a task dropped unpolled still resets the flag and recovers.
+            let guard = DeferredPublishReset::new(weak.clone());
+            handle.spawn(Self::run_deferred_publish_async(weak.clone(), guard));
+            // `publish_lock` is held, so `run_deferred_publish_step` cannot clear the flag yet;
+            // `false` here means Tokio dropped the task synchronously during shutdown.
+            if self.deferred_publish_scheduled.load(Ordering::Acquire) {
+                return true;
+            }
+            tracing::warn!(
+                "deferred worker-state publish repair task was cancelled before polling; \
+                 falling back to thread"
+            );
+            if self.deferred_publish_scheduled.swap(true, Ordering::AcqRel) {
+                return true;
+            }
         }
-        if std::thread::Builder::new()
+        let guard = DeferredPublishReset::new(weak.clone());
+        #[cfg(test)]
+        let spawn_result = if FAIL_DEFERRED_PUBLISH_THREAD_SPAWN.with(std::cell::Cell::get) {
+            drop(guard);
+            Err(std::io::Error::other(
+                "injected deferred publish thread spawn failure",
+            ))
+        } else {
+            std::thread::Builder::new()
+                .name("smg-publish-repair".to_string())
+                .spawn(move || Self::run_deferred_publish_blocking(weak, guard))
+        };
+        #[cfg(not(test))]
+        let spawn_result = std::thread::Builder::new()
             .name("smg-publish-repair".to_string())
-            .spawn(move || Self::run_deferred_publish_blocking(weak))
-            .is_err()
-        {
-            self.deferred_publish_scheduled
-                .store(false, Ordering::Release);
-            self.retry_flags
-                .fetch_or(PUBLISH_RETRY_BIT, Ordering::SeqCst);
+            .spawn(move || Self::run_deferred_publish_blocking(weak, guard));
+        match spawn_result {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to spawn deferred worker-state publish repair thread"
+                );
+                false
+            }
         }
     }
 
-    async fn run_deferred_publish_async(weak: Weak<Self>) {
-        let mut guard = DeferredPublishReset(weak.clone(), false);
+    async fn run_deferred_publish_async(weak: Weak<Self>, mut guard: DeferredPublishReset) {
         let mut rounds = 0u32;
         loop {
             if rounds < 4 {
@@ -1696,17 +1909,16 @@ impl WorkerRuntime {
             }
             rounds = rounds.saturating_add(1);
             let Some(rt) = weak.upgrade() else {
-                guard.1 = true;
+                guard.completed = true;
                 return;
             };
-            if rt.run_deferred_publish_step(&mut guard.1) {
+            if rt.run_deferred_publish_step(&mut guard.completed) {
                 return;
             }
         }
     }
 
-    fn run_deferred_publish_blocking(weak: Weak<Self>) {
-        let mut guard = DeferredPublishReset(weak.clone(), false);
+    fn run_deferred_publish_blocking(weak: Weak<Self>, mut guard: DeferredPublishReset) {
         let mut rounds = 0u32;
         loop {
             if rounds < 4 {
@@ -1716,48 +1928,97 @@ impl WorkerRuntime {
             }
             rounds = rounds.saturating_add(1);
             let Some(rt) = weak.upgrade() else {
-                guard.1 = true;
+                guard.completed = true;
                 return;
             };
-            if rt.run_deferred_publish_step(&mut guard.1) {
+            if rt.run_deferred_publish_step(&mut guard.completed) {
                 return;
             }
         }
     }
 
     fn run_deferred_publish_step(self: &Arc<Self>, cleared: &mut bool) -> bool {
+        enum Step {
+            Done(bool),
+            HandedToWriter,
+            Continue,
+        }
         let (done, notify) = {
             let _publish = self.publish_lock();
-            let outcome = if self.published_state.load(Ordering::Relaxed) & STALE_BIT == 0 {
-                self.clear_pending_publish();
-                (true, false)
-            } else if let Some(pending) = self.pending_publish.swap(None) {
-                if let Some(notify) =
-                    BasicWorker::publish_snapshot_locked(self, &pending.url, &pending.breaker)
+            let step =
+                if published_code_of(self.published_state.load(Ordering::Relaxed)) & STALE_BIT == 0
                 {
-                    (true, notify)
-                } else {
-                    self.pending_publish.store(Some(Arc::clone(&pending)));
-                    if self.arm_retry_bits(PUBLISH_RETRY_BIT) == 0 {
-                        (true, self.arm_readiness_retry())
+                    self.clear_pending_publish();
+                    Step::Done(false)
+                } else if let Some(pending) = self.pending_publish.swap(None) {
+                    if let Some(notify) = BasicWorker::publish_snapshot_locked(
+                        self,
+                        &pending.url,
+                        &pending.breaker,
+                        pending.breaker_id,
+                    ) {
+                        Step::Done(notify)
                     } else {
-                        (false, false)
+                        self.pending_publish.store(Some(Arc::clone(&pending)));
+                        if self.arm_retry_bits(PUBLISH_RETRY_BIT) == 0 {
+                            Step::HandedToWriter
+                        } else {
+                            Step::Continue
+                        }
                     }
+                } else {
+                    Step::Done(false)
+                };
+            match step {
+                Step::Continue => (false, false),
+                Step::Done(notify) => {
+                    // `SeqCst` clear-then-take pairs with `arm_readiness_retry` (Dekker).
+                    self.deferred_publish_scheduled
+                        .store(false, Ordering::SeqCst);
+                    *cleared = true;
+                    let coalesced = self.deferred_readiness_retry.swap(false, Ordering::SeqCst);
+                    (true, notify || coalesced)
                 }
-            } else {
-                (true, false)
-            };
-            if outcome.0 {
-                self.deferred_publish_scheduled
-                    .store(false, Ordering::Release);
-                *cleared = true;
+                Step::HandedToWriter => {
+                    // Clear first so `arm_readiness_retry` arms `READINESS_RETRY_BIT` for the
+                    // active writer instead of coalescing back behind this finishing task.
+                    self.deferred_publish_scheduled
+                        .store(false, Ordering::SeqCst);
+                    *cleared = true;
+                    let _ = self.deferred_readiness_retry.swap(false, Ordering::SeqCst);
+                    (true, self.arm_readiness_retry())
+                }
             }
-            outcome
         };
         if notify {
             self.notify_or_defer_readiness(1);
         }
         done
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_deferred_publish_aborted(self: &Arc<Self>) {
+        // `SeqCst` clear-then-take pairs with `arm_readiness_retry` (Dekker).
+        self.deferred_publish_scheduled
+            .store(false, Ordering::SeqCst);
+        let mut bits = PUBLISH_RETRY_BIT;
+        if self.deferred_readiness_retry.swap(false, Ordering::SeqCst) {
+            bits |= READINESS_RETRY_BIT;
+        }
+        if self.is_publish_lock_held_by_current_thread() {
+            self.retry_flags.fetch_or(bits, Ordering::SeqCst);
+            if (self.routing_seq.load(Ordering::SeqCst) & ACTIVE_MASK) == 0
+                && !Self::in_post_unlock_repair()
+            {
+                self.publish_unlock_retry.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        let claimed = self.arm_retry_bits(bits);
+        if claimed != 0 {
+            self.flush_claimed_retries(claimed);
+        }
     }
 
     #[cold]
@@ -1780,14 +2041,39 @@ impl WorkerRuntime {
         let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
             return;
         };
-        let mut notify = flags & READINESS_RETRY_BIT != 0;
+        rt.flush_claimed_retries(flags);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_claimed_retries(self: &Arc<Self>, flags: u8) {
+        let mut notify = false;
         if flags & PUBLISH_RETRY_BIT != 0 {
-            let _publish = rt.publish_lock();
-            notify |= rt.retry_pending_publish_locked();
+            let _publish = self.publish_lock();
+            notify |= self.retry_pending_publish_locked();
+        }
+        if !notify && flags & READINESS_RETRY_BIT != 0 {
+            notify = self.arm_readiness_retry();
         }
         if notify {
-            rt.notify_or_defer_readiness(1);
+            self.notify_or_defer_readiness(1);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_routing_retries_post_unlock(&self) {
+        struct PostUnlockGuard(bool);
+        impl Drop for PostUnlockGuard {
+            fn drop(&mut self) {
+                let _ = IN_POST_UNLOCK_REPAIR.try_with(|c| c.set(self.0));
+            }
+        }
+        let prev = IN_POST_UNLOCK_REPAIR
+            .try_with(|c| c.replace(true))
+            .unwrap_or(false);
+        let _guard = PostUnlockGuard(prev);
+        self.flush_routing_retries();
     }
 
     /// Classify the last published routing state for O(1) pool-level checks.
@@ -1806,7 +2092,7 @@ impl WorkerRuntime {
             .iter()
             .flatten()
             .chain(&summaries.overflow)
-            .filter(|(w, _)| w.strong_count() > 0)
+            .filter(|entry| entry.summary.strong_count() > 0)
             .count();
         self.unlock_and_drain(summaries);
         count
@@ -1820,7 +2106,7 @@ impl WorkerRuntime {
         let count = summaries
             .overflow
             .iter()
-            .filter(|(w, _)| w.strong_count() > 0)
+            .filter(|entry| entry.summary.strong_count() > 0)
             .count();
         self.unlock_and_drain(summaries);
         count
@@ -1857,11 +2143,19 @@ impl WorkerRuntime {
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
-        let state = classify_published_state(self.published_state.load(Ordering::Relaxed));
+        let word = self.published_state.load(Ordering::Relaxed);
+        let state = classify_published_state(published_code_of(word));
+        let owner = published_breaker_of(word);
         loop {
             if let Some(summary) = node.observer.upgrade() {
-                let _ = summaries.push(&summary);
-                summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
+                if summary.is_invalidated()
+                    || (node.breaker_id != 0 && owner != 0 && node.breaker_id != owner)
+                {
+                    summary.invalidate();
+                } else {
+                    let _ = summaries.push(&summary, node.handle_id, node.breaker_id);
+                    summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
+                }
                 summary.complete_init_step();
             }
             let Some(next) = node.next.as_ref().cloned() else {
@@ -1891,26 +2185,41 @@ impl WorkerRuntime {
     fn attach_routing_summary(
         &self,
         summary: &Arc<PoolRoutingSummary>,
+        handle_id: u64,
+        breaker_id: u64,
     ) -> Option<PublishedRouting> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
-            let replaced = guard.push(summary);
-            let code = self.published_state.load(Ordering::Relaxed);
+            let word = self.published_state.load(Ordering::Relaxed);
+            let owner = published_breaker_of(word);
+            if breaker_id != 0 && owner != 0 && breaker_id != owner {
+                summary.invalidate();
+                self.unlock_and_drain(guard);
+                return None;
+            }
+            let replaced = guard.push(summary, handle_id, breaker_id);
             self.unlock_and_drain(guard);
             drop(replaced);
-            return Some(classify_published_state(code));
+            return Some(classify_published_state(published_code_of(word)));
         }
-        self.attach_routing_summary_deferred(summary);
+        self.attach_routing_summary_deferred(summary, handle_id, breaker_id);
         None
     }
 
     #[cold]
     #[inline(never)]
-    fn attach_routing_summary_deferred(&self, summary: &Arc<PoolRoutingSummary>) {
+    fn attach_routing_summary_deferred(
+        &self,
+        summary: &Arc<PoolRoutingSummary>,
+        handle_id: u64,
+        breaker_id: u64,
+    ) {
         summary.pending_init.fetch_add(1, Ordering::Relaxed);
         let observer = Arc::downgrade(summary);
         self.pending_summaries.rcu(|head| {
             Some(Arc::new(PendingSummary {
                 observer: observer.clone(),
+                handle_id,
+                breaker_id,
                 next: head.as_ref().cloned(),
             }))
         });
@@ -1923,30 +2232,54 @@ impl WorkerRuntime {
         }
     }
 
+    pub(crate) fn invalidate_handle_summaries(&self, handle_id: u64, advance_word: bool) {
+        let mut summaries = self.routing_summaries.lock();
+        // `SeqCst` fence pairs with `from_workers` deferred-attach + `superseded` check.
+        fence(Ordering::SeqCst);
+        self.drain_pending(&mut summaries);
+        let invalidated = summaries.invalidate_where(|slot| slot.handle_id == handle_id);
+        if advance_word || invalidated {
+            PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
+        }
+        self.unlock_and_drain(summaries);
+    }
+
     pub(super) fn update_published_state_raw(
         &self,
         next: impl FnOnce(u8) -> Option<u8>,
         next_ready: Option<bool>,
+        breaker_id: Option<u64>,
     ) -> (u8, bool) {
         let mut summaries = self.routing_summaries.lock();
-        let previous = self.published_state.load(Ordering::Relaxed);
+        let prev_word = self.published_state.load(Ordering::Relaxed);
+        let previous = published_code_of(prev_word);
+        let prev_owner = published_breaker_of(prev_word);
+        let owner = breaker_id.unwrap_or(prev_owner);
+        let owner_changed = owner != prev_owner;
         let readiness_changed = next_ready.is_some_and(|ready| {
             let changed = summaries.published_ready != Some(ready);
             summaries.published_ready = Some(ready);
             changed
         });
-        let Some(code) = next(previous) else {
+        let next_code = next(previous);
+        if next_code.is_none() && !owner_changed {
             self.unlock_and_drain(summaries);
             return (previous, readiness_changed);
-        };
+        }
+        let code = next_code.unwrap_or(previous);
         if next_ready.is_none() && code & STALE_BIT != 0 {
             summaries.published_ready = None;
+        }
+        if owner_changed && owner != 0 {
+            self.drain_pending(&mut summaries);
+            summaries.invalidate_where(|slot| slot.breaker_id != 0 && slot.breaker_id != owner);
         }
         let (before, after) = (
             classify_published_state(previous),
             classify_published_state(code),
         );
-        let store = || self.published_state.store(code, Ordering::Release);
+        let next_word = pack_published_state(code, owner);
+        let store = || self.published_state.store(next_word, Ordering::Release);
         if before == after {
             store();
         } else {
@@ -2053,8 +2386,11 @@ impl WorkerRuntime {
 
     /// Called under [`Self::publish_lock`]; dropping the guard dispatches readiness notifications.
     pub fn mark_published_stale(&self) {
-        let (_, notify) = self
-            .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None);
+        let (_, notify) = self.update_published_state_raw(
+            |p| (p & STALE_BIT == 0).then_some(p | STALE_BIT),
+            None,
+            None,
+        );
         self.record_pending_readiness(notify);
     }
 
@@ -2065,7 +2401,7 @@ impl WorkerRuntime {
             matches!(code, AVAILABLE_CODE | OVERLOADED_CODE) && self.stall_reason().is_none()
         });
         let (prev, notify) =
-            self.update_published_state_raw(|p| (p != code).then_some(code), ready);
+            self.update_published_state_raw(|p| (p != code).then_some(code), ready, None);
         self.record_pending_readiness(notify);
         prev
     }

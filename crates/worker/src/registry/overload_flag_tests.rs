@@ -789,3 +789,121 @@ fn removed_worker_deferred_publish_cannot_overwrite_re_registered_worker_gauge()
         assert!(registry.remove(&fresh_id).is_some());
     });
 }
+
+#[test]
+fn supersession_advances_published_word_and_invalidates_outgoing_handle_summaries() {
+    use std::time::Duration;
+
+    use crate::{
+        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        identity::basic::{ConnectionMode, RuntimeType},
+        runtime::{published_word, PoolRoutingSummary},
+        test_support::no_health_check,
+    };
+
+    let make_grpc = |url: &str, failure_threshold| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    // Case 1: direct Ready-to-Ready handoff with identical breaker config keeps `AVAILABLE_CODE`
+    // unchanged, yet superseding `old` flips `old.published_available()` to `false`, so it must
+    // advance `published_word()` and invalidate `from_workers` summaries attached to `old`.
+    let old = make_grpc("grpc://127.0.0.1:9751", 5);
+    let next = make_grpc("grpc://127.0.0.1:9751", 5);
+    let old_rt = old.runtime_state().expect("old runtime");
+    let old_summary =
+        PoolRoutingSummary::from_workers(&[Arc::clone(&old)]).expect("handle summary");
+    let rt_summary = PoolRoutingSummary::from_runtimes(&[Arc::clone(&old_rt)]);
+    assert!(old.published_available());
+    assert!(old_summary.all_available());
+    assert!(rt_summary.all_available());
+
+    assert!(next.inherit_shared_state_from(&*old));
+    let word_before = published_word();
+    old.abort_background_tasks();
+    let word_after_first = published_word();
+    assert!(
+        word_after_first > word_before,
+        "first supersession must advance published_word() when published_available() flips false"
+    );
+    assert!(!old.published_available());
+    assert!(next.published_available());
+    assert!(
+        old_summary.try_snapshot().is_none(),
+        "summaries attached to the outgoing handle must be invalidated on supersession"
+    );
+    assert!(!old_summary.all_available());
+    assert!(
+        PoolRoutingSummary::from_workers(&[Arc::clone(&old)]).is_none(),
+        "a superseded handle must not build a standing PoolRoutingSummary"
+    );
+    assert!(
+        rt_summary.all_available(),
+        "from_runtimes summary follows the shared runtime and stays live"
+    );
+    old.abort_background_tasks();
+    assert!(!old.published_available());
+    assert!(next.published_available());
+    assert!(rt_summary.all_available());
+
+    // Case 2: registry Ready-to-Ready swap paused before model deindex; the outgoing handle's
+    // summary and cached `published_word()` must already be invalidated while `old` is indexed.
+    let registry = WorkerRegistry::new();
+    let reg_old = make_grpc("grpc://127.0.0.1:9752", 1);
+    let reg_id = registry.register(Arc::clone(&reg_old)).expect("registers");
+    let reg_next = make_grpc("grpc://127.0.0.1:9752", 10);
+    let reg_old_summary =
+        PoolRoutingSummary::from_workers(&[Arc::clone(&reg_old)]).expect("outgoing summary");
+    assert!(reg_old_summary.all_available());
+
+    let replaced = thread::scope(|scope| {
+        let (prep_rx, prep_resume_tx) = registry.arm_after_leave_prepare_pause();
+        let (deindex_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+        let task = scope.spawn(|| registry.replace(&reg_id, Arc::clone(&reg_next)));
+
+        prep_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at after_leave_prepare");
+        reg_old.record_circuit_breaker_outcome(false);
+        assert_eq!(reg_old.circuit_breaker_state(), CircuitState::Open);
+        assert!(!reg_old_summary.all_available());
+
+        let word_before_swap = published_word();
+        let _ = prep_resume_tx.send(());
+        deindex_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at before_model_deindex");
+
+        assert!(
+            published_word() > word_before_swap,
+            "swap supersession must advance published_word() before model deindex"
+        );
+        assert!(
+            reg_old_summary.try_snapshot().is_none(),
+            "outgoing handle's PoolRoutingSummary must not flip back to Available via successor's closed breaker"
+        );
+        assert!(!reg_old_summary.all_available());
+        assert!(!reg_old.published_available());
+        assert!(reg_next.published_available());
+
+        let _ = deindex_resume_tx.send(());
+        task.join().expect("replace thread finished")
+    });
+    assert!(replaced);
+    let reg_next_summary =
+        PoolRoutingSummary::from_workers(&[Arc::clone(&reg_next)]).expect("successor summary");
+    assert!(reg_next_summary.all_available());
+}

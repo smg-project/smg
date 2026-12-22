@@ -3151,7 +3151,11 @@ async fn stale_publish_retry_is_bounded_and_repairs_via_coalesced_deferred_task(
     {
         let _publish = rt.publish_lock();
         rt.mark_published_stale();
-        assert!(rt.arm_publish_retry(worker.url(), worker.circuit_breaker.load_full()));
+        assert!(rt.arm_publish_retry(
+            worker.url(),
+            worker.circuit_breaker.load_full(),
+            worker.breaker_id()
+        ));
         let _ = rt.retry_pending_publish_locked_with(|| {
             snapshot_calls += 1;
             // Break every snapshot attempt with a brief writer that exits before `arm_retry_bits`,
@@ -3187,15 +3191,25 @@ async fn stale_publish_retry_is_bounded_and_repairs_via_coalesced_deferred_task(
         );
         assert!(rt.deferred_publish_scheduled());
         assert_ne!(rt.published_state() & STALE_BIT, 0);
+        assert_eq!(
+            spy.calls.load(Ordering::SeqCst),
+            0,
+            "mark_published_stale callback stays deferred until publish_lock releases"
+        );
     }
 
-    // Once `publish_lock` releases and churn stops, the coalesced deferred repair clears
-    // `STALE_BIT`, publishes `NotReady`, and notifies readiness observers.
+    // Once `publish_lock` releases and churn stops, `mark_published_stale()` fires callback #1
+    // and the coalesced deferred repair clears `STALE_BIT`, publishes `NotReady`, and fires
+    // callback #2 (waiting within the deadline since the scheduled flag clears before notify).
     let deadline = time::Instant::now() + Duration::from_secs(2);
-    while rt.published_state() & STALE_BIT != 0 || rt.deferred_publish_scheduled() {
+    while rt.published_state() & STALE_BIT != 0
+        || rt.deferred_publish_scheduled()
+        || spy.calls.load(Ordering::SeqCst) < 2
+    {
         assert!(
             time::Instant::now() < deadline,
-            "coalesced deferred publish repair did not clear STALE_BIT"
+            "coalesced deferred publish repair did not clear STALE_BIT and notify observer (calls={})",
+            spy.calls.load(Ordering::SeqCst)
         );
         time::sleep(Duration::from_millis(5)).await;
     }
@@ -3203,8 +3217,8 @@ async fn stale_publish_retry_is_bounded_and_repairs_via_coalesced_deferred_task(
     assert!(!worker.published_available());
     assert!(!worker.routing_state().healthy);
     assert!(
-        spy.calls.load(Ordering::SeqCst) >= 1,
-        "readiness observer must be notified by the deferred repair"
+        spy.calls.load(Ordering::SeqCst) >= 2,
+        "deferred repair must fire a notification beyond mark_published_stale's initial callback"
     );
 
     // Also verify the non-Tokio fallback thread clears `STALE_BIT` outside any Tokio runtime.
@@ -3217,12 +3231,13 @@ async fn stale_publish_retry_is_bounded_and_repairs_via_coalesced_deferred_task(
     let sync_rt_bg = Arc::clone(&sync_rt);
     let sync_url = sync_worker.url().to_string();
     let sync_cb = sync_worker.circuit_breaker.load_full();
+    let sync_breaker_id = sync_worker.breaker_id();
     thread::spawn(move || {
         let mut calls = 0usize;
         {
             let _publish = sync_rt_bg.publish_lock();
             sync_rt_bg.mark_published_stale();
-            assert!(sync_rt_bg.arm_publish_retry(&sync_url, sync_cb));
+            assert!(sync_rt_bg.arm_publish_retry(&sync_url, sync_cb, sync_breaker_id));
             let _ = sync_rt_bg.retry_pending_publish_locked_with(|| {
                 calls += 1;
                 if calls <= 32 {
@@ -3247,4 +3262,364 @@ async fn stale_publish_retry_is_bounded_and_repairs_via_coalesced_deferred_task(
     .expect("non-Tokio deferred publish repair thread succeeded");
     assert!(!sync_worker.published_available());
     assert!(!sync_worker.routing_state().healthy);
+}
+
+#[test]
+fn direct_handoff_replacement_with_open_breaker_does_not_inherit_available_code() {
+    use crate::runtime::PoolRoutingSummary;
+
+    let retired = BasicWorkerBuilder::new("http://worker-direct-handoff:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    retired.set_status(WorkerStatus::Ready);
+    assert_eq!(retired.runtime.load().published_state(), AVAILABLE_CODE);
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-direct-handoff:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    replacement.record_circuit_breaker_outcome(false);
+    replacement.record_circuit_breaker_outcome(false);
+    assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(replacement.inherit_shared_state_from(&retired));
+    retired.abort_background_tasks();
+
+    assert!(
+        !replacement.routing_state().can_execute,
+        "replacement with an open breaker must not bypass its breaker through predecessor's AVAILABLE_CODE"
+    );
+    assert!(
+        !replacement.is_available(),
+        "replacement with an open breaker must not report available after direct handoff"
+    );
+    assert!(
+        !replacement.published_available(),
+        "replacement with an open breaker must not report published_available after direct handoff"
+    );
+    assert_eq!(
+        replacement
+            .runtime_state()
+            .expect("replacement runtime")
+            .published_state(),
+        CIRCUIT_OPEN_CODE
+    );
+    let summary = PoolRoutingSummary::from_workers(&[Arc::clone(&replacement)]).expect("summary");
+    assert!(!summary.all_available());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn readiness_observer_rereading_stale_routing_state_does_not_starve_deferred_repair_on_current_thread(
+) {
+    use std::{cell::Cell, sync::atomic::AtomicUsize};
+
+    use crate::runtime::{WorkerReadinessObserver, PUBLISH_SNAPSHOT_HOOK};
+
+    std::thread_local! {
+        static CHURN_BUDGET: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn brief_writer_hook(rt: &WorkerRuntime) {
+        let left = CHURN_BUDGET.with(|b| {
+            let cur = b.get();
+            if cur > 0 {
+                b.set(cur - 1);
+            }
+            cur
+        });
+        if left > 0 {
+            let _writer = rt.begin_routing_write();
+        }
+    }
+
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            PUBLISH_SNAPSHOT_HOOK.set(None);
+            CHURN_BUDGET.with(|b| b.set(0));
+        }
+    }
+
+    #[derive(Debug)]
+    struct RereadObserver {
+        worker: Arc<BasicWorker>,
+        calls: AtomicUsize,
+        last_healthy: AtomicBool,
+    }
+    impl WorkerReadinessObserver for RereadObserver {
+        fn on_readiness_changed(&self) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let state = self.worker.routing_state();
+            self.last_healthy.store(state.healthy, Ordering::SeqCst);
+        }
+    }
+
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://worker-current-thread-observer:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let rt = worker.runtime.load_full();
+    assert_eq!(rt.published_state(), AVAILABLE_CODE);
+
+    let spy = Arc::new(RereadObserver {
+        worker: Arc::clone(&worker),
+        calls: AtomicUsize::new(0),
+        last_healthy: AtomicBool::new(true),
+    });
+    let _obs = rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+    let _reset = HookReset;
+    // Enough brief writers to fail the initial publish, its bounded sync retries, and the
+    // observer's re-read — plus headroom so an unbounded synchronous callback loop visibly
+    // drains churn before `set_status` ever yields to the current-thread runtime.
+    CHURN_BUDGET.with(|b| b.set(96));
+    PUBLISH_SNAPSHOT_HOOK.set(Some(brief_writer_hook));
+
+    worker.set_status(WorkerStatus::NotReady);
+
+    let sync_calls = spy.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        sync_calls, 1,
+        "observer rereading stale routing_state must coalesce behind deferred repair instead of looping synchronously (got {sync_calls} synchronous callbacks)"
+    );
+    assert!(
+        rt.deferred_publish_scheduled(),
+        "deferred repair task must still be pending on the current-thread runtime"
+    );
+    assert_ne!(rt.published_state() & STALE_BIT, 0);
+
+    // Stop brief-writer churn and yield to the current-thread runtime so the deferred task runs.
+    CHURN_BUDGET.with(|b| b.set(0));
+    PUBLISH_SNAPSHOT_HOOK.set(None);
+
+    let deadline = time::Instant::now() + Duration::from_secs(2);
+    while rt.published_state() & STALE_BIT != 0
+        || rt.deferred_publish_scheduled()
+        || spy.calls.load(Ordering::SeqCst) < 2
+    {
+        assert!(
+            time::Instant::now() < deadline,
+            "deferred repair did not run and notify observer on current-thread runtime (calls={})",
+            spy.calls.load(Ordering::SeqCst)
+        );
+        time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rt.published_state() & STALE_BIT, 0);
+    assert!(!worker.published_available());
+    assert!(!spy.last_healthy.load(Ordering::SeqCst));
+}
+
+#[test]
+fn unpolled_deferred_publish_task_drop_resets_flag_and_repairs_when_no_writer_remains() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::runtime::WorkerReadinessObserver;
+
+    #[derive(Debug)]
+    struct Spy(AtomicUsize);
+    impl WorkerReadinessObserver for Spy {
+        fn on_readiness_changed(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let worker = BasicWorkerBuilder::new("http://worker-unpolled-drop:8000")
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    let rt = worker.runtime.load_full();
+    let spy = Arc::new(Spy(AtomicUsize::new(0)));
+    let _obs = rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("current-thread runtime");
+
+    rt.set_status(WorkerStatus::NotReady);
+    {
+        let _entered = tokio_rt.enter();
+        let _publish = rt.publish_lock();
+        rt.mark_published_stale();
+        assert!(rt.arm_publish_retry(
+            worker.url(),
+            worker.circuit_breaker.load_full(),
+            worker.breaker_id()
+        ));
+        let mut calls = 0usize;
+        let _ = rt.retry_pending_publish_locked_with(|| {
+            calls += 1;
+            if calls <= 32 {
+                let _brief_writer = rt.begin_routing_write();
+            }
+        });
+        assert!(rt.deferred_publish_scheduled());
+        assert_ne!(rt.published_state() & STALE_BIT, 0);
+    }
+    assert_eq!(spy.0.load(Ordering::SeqCst), 1);
+
+    // Drop the runtime before the spawned repair task is ever polled, with no active writer.
+    drop(tokio_rt);
+
+    assert!(
+        !rt.deferred_publish_scheduled(),
+        "dropping an unpolled deferred repair task must clear deferred_publish_scheduled"
+    );
+    assert_eq!(
+        rt.published_state() & STALE_BIT,
+        0,
+        "cancelling deferred repair with no active writer must repair the stranded publication"
+    );
+    assert!(!worker.published_available());
+    assert!(!worker.routing_state().healthy);
+    assert!(
+        spy.0.load(Ordering::SeqCst) >= 2,
+        "observer must be notified after post-cancellation repair"
+    );
+}
+
+#[test]
+fn failed_deferred_publish_thread_spawn_repairs_post_unlock_without_writer() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::runtime::{WorkerReadinessObserver, FAIL_DEFERRED_PUBLISH_THREAD_SPAWN};
+
+    #[derive(Debug)]
+    struct Spy(AtomicUsize);
+    impl WorkerReadinessObserver for Spy {
+        fn on_readiness_changed(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct FailSpawnReset;
+    impl Drop for FailSpawnReset {
+        fn drop(&mut self) {
+            FAIL_DEFERRED_PUBLISH_THREAD_SPAWN.set(false);
+        }
+    }
+
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://worker-spawn-fail:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let rt = worker.runtime.load_full();
+    let spy = Arc::new(Spy(AtomicUsize::new(0)));
+    let _obs = rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+    let worker_bg = Arc::clone(&worker);
+    let rt_bg = Arc::clone(&rt);
+    let spy_bg = Arc::clone(&spy);
+    thread::spawn(move || {
+        let _reset = FailSpawnReset;
+        FAIL_DEFERRED_PUBLISH_THREAD_SPAWN.set(true);
+        rt_bg.set_status(WorkerStatus::NotReady);
+        {
+            let _publish = rt_bg.publish_lock();
+            rt_bg.mark_published_stale();
+            assert!(rt_bg.arm_publish_retry(
+                worker_bg.url(),
+                worker_bg.circuit_breaker.load_full(),
+                worker_bg.breaker_id()
+            ));
+            let mut calls = 0usize;
+            let _ = rt_bg.retry_pending_publish_locked_with(|| {
+                calls += 1;
+                if calls <= 32 {
+                    let _brief_writer = rt_bg.begin_routing_write();
+                }
+            });
+            assert!(
+                !rt_bg.deferred_publish_scheduled(),
+                "failed thread spawn must leave deferred_publish_scheduled false"
+            );
+            assert_ne!(
+                rt_bg.published_state() & STALE_BIT,
+                0,
+                "state stays stale until publish_lock unlocks"
+            );
+        }
+        assert_eq!(
+            rt_bg.published_state() & STALE_BIT,
+            0,
+            "failed thread spawn with no active writer must repair post-unlock"
+        );
+        assert!(
+            spy_bg.0.load(Ordering::SeqCst) >= 2,
+            "post-unlock repair after spawn failure must notify readiness observers"
+        );
+
+        // Even when churn persists across unlock while spawn still fails, post-unlock repair
+        // must stay bounded and return cleanly instead of recursing infinitely.
+        use std::cell::Cell;
+
+        use crate::runtime::PUBLISH_SNAPSHOT_HOOK;
+        std::thread_local! {
+            static POST_UNLOCK_CHURN: Cell<usize> = const { Cell::new(0) };
+        }
+        fn always_churn(rt: &WorkerRuntime) {
+            let left = POST_UNLOCK_CHURN.with(|b| {
+                let cur = b.get();
+                if cur > 0 {
+                    b.set(cur - 1);
+                }
+                cur
+            });
+            if left > 0 {
+                let _g = rt.begin_routing_write();
+            }
+        }
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                PUBLISH_SNAPSHOT_HOOK.set(None);
+                POST_UNLOCK_CHURN.with(|b| b.set(0));
+            }
+        }
+        let _hook = HookGuard;
+        POST_UNLOCK_CHURN.with(|b| b.set(64));
+        PUBLISH_SNAPSHOT_HOOK.set(Some(always_churn));
+        rt_bg.set_status(WorkerStatus::Ready);
+        {
+            let _publish = rt_bg.publish_lock();
+            rt_bg.mark_published_stale();
+            assert!(rt_bg.arm_publish_retry(
+                worker_bg.url(),
+                worker_bg.circuit_breaker.load_full(),
+                worker_bg.breaker_id()
+            ));
+            let _ = rt_bg.retry_pending_publish_locked();
+        }
+        let remaining = POST_UNLOCK_CHURN.with(Cell::get);
+        assert!(
+            remaining > 0,
+            "bounded post-unlock repair must not drain churn via unbounded recursion"
+        );
+        POST_UNLOCK_CHURN.with(|b| b.set(0));
+        PUBLISH_SNAPSHOT_HOOK.set(None);
+        // Next routing write's drop still flushes the armed retry bit cleanly.
+        {
+            let _writer = rt_bg.begin_routing_write();
+        }
+        assert_eq!(rt_bg.published_state() & STALE_BIT, 0);
+        assert!(worker_bg.published_available());
+    })
+    .join()
+    .expect("spawn-failure test thread succeeded");
+
+    assert!(worker.published_available());
+    assert!(worker.routing_state().healthy);
 }

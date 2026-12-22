@@ -1677,7 +1677,19 @@ impl<G: Generation> WorkerRegistry<G> {
             || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
             || new_worker.metadata().base_url() != old_worker.metadata().base_url();
         let prepare = || {
-            if !new_worker.inherit_shared_state_from(&*old_worker) {
+            use crate::identity::basic::BasicWorker;
+
+            let inherited = match (
+                new_worker.as_any().downcast_ref::<BasicWorker>(),
+                old_worker.as_any().downcast_ref::<BasicWorker>(),
+            ) {
+                (Some(next), Some(old)) => {
+                    next.inherit_shared_state_for_registry_swap(old);
+                    true
+                }
+                _ => new_worker.inherit_shared_state_from(&*old_worker),
+            };
+            if !inherited {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
