@@ -29,7 +29,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    release, slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
+    release, release_all, slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -55,11 +55,13 @@ mod bands;
 pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
+pub(crate) mod sizing;
 mod table;
 mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
+use sizing::Sizing;
 pub(crate) use worker::Verdicts;
 
 /// Highest level (full mark). Queues with `limit_percent < 100` use their own bit in [`crossed_for`].
@@ -462,8 +464,7 @@ struct PoolRoom {
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
-    /// Only sized ticket orders consult the members. Weak links let a pool
-    /// and its workers go together when their document leaves.
+    /// Only sized ticket orders consult the members; `Since::gone` or `Member::drop` unregisters.
     sizing: Option<Box<Sizing>>,
 }
 
@@ -587,6 +588,7 @@ pub(crate) struct LoadLimits {
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
+    sized_ends: bool,
     /// Pool state: 0 before first use, 1 listed empty, 2 staffed; [`UNLISTED`] bit when dropped.
     members: [AtomicU32; POOLS],
     floor: u32,
@@ -639,11 +641,19 @@ impl LoadLimits {
             queue_pools |= pool;
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
-                pools[rule.pool].sizing.get_or_insert_with(Box::default);
+                let slot = &mut pools[rule.pool].sizing;
+                slot.get_or_insert_with(Sizing::new);
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
         let floor = left.map_or(0, |count| count.floor());
+        let takes_ends = rules
+            .iter()
+            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
+        let sized_ends = takes_ends && pools.iter().any(|p| p.sizing.is_some());
+        if sized_ends {
+            owes.1.fetch_add(1, SeqCst);
+        }
         Self {
             latch: AtomicU64::new(every | banded | waiting),
             first: first.clone(),
@@ -657,9 +667,8 @@ impl LoadLimits {
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
-            takes_ends: rules
-                .iter()
-                .any(|r| r.reads_dispatch_credits() && r.counts_take_ends()),
+            takes_ends,
+            sized_ends,
             members: Default::default(),
             floor,
             hold,
@@ -925,19 +934,8 @@ impl LoadLimits {
         self.rules.iter().zip(&*load.stated)
     }
 
-    fn size_on(&self, pool: usize, key: Key, load: Option<&Arc<WorkerLoad>>) {
-        let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
-            return;
-        };
-        let mut members = sizing.lock();
-        match load {
-            Some(load) => {
-                members.insert(key, Arc::downgrade(load));
-            }
-            None => {
-                members.remove(&key);
-            }
-        }
+    fn sizing(&self, pool: usize) -> Option<&Sizing> {
+        self.pools.get(pool).and_then(|room| room.sizing.as_deref())
     }
 
     fn sized_pool(&self, pool: usize) -> bool {
@@ -991,6 +989,14 @@ impl LoadLimits {
     }
 }
 
+impl Drop for LoadLimits {
+    fn drop(&mut self) {
+        if self.sized_ends {
+            self.owes.1.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
 /// A member, its sender tables and its bookings can all keep writing the same state.
 /// Departure waits for none of them.
 #[derive(Debug)]
@@ -1003,6 +1009,7 @@ pub(super) struct Since {
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     unobservable: bool,
+    sizing_slot: AtomicU32,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
@@ -1043,65 +1050,11 @@ struct WorkerLoad {
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
 
-type Panics = Vec<Box<dyn Any + Send>>;
-
 thread_local! {
     static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
     static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     static IN_FLIGHT_DECREMENT_SUPPRESSED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    /// `(depth << 1) | has_deferred` for panic payloads caught while `Admitted::kept` is locked.
-    static PANIC_DEFER: Cell<u32> = const { Cell::new(0) };
-    static DEFERRED_PANICS: RefCell<Panics> = const { RefCell::new(Vec::new()) };
-}
-
-pub(super) struct PanicDeferGuard<'a>(Option<&'a mut Panics>);
-
-impl Drop for PanicDeferGuard<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        let state = PANIC_DEFER.with(|s| {
-            let next = s.get().saturating_sub(2);
-            s.set(if next < 2 { 0 } else { next });
-            next
-        });
-        if state == 1 {
-            drain_deferred_panics(self.0.as_deref_mut());
-        }
-    }
-}
-
-#[inline(always)]
-pub(super) fn defer_panics(sink: Option<&mut Panics>) -> PanicDeferGuard<'_> {
-    PANIC_DEFER.with(|s| s.set(s.get().saturating_add(2)));
-    PanicDeferGuard(sink)
-}
-
-#[cold]
-#[inline(never)]
-fn drain_deferred_panics(sink: Option<&mut Panics>) {
-    let pending = DEFERRED_PANICS.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    match sink {
-        Some(sink) => sink.extend(pending),
-        None => pending.into_iter().for_each(release),
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn release_or_defer(payload: Box<dyn Any + Send>) {
-    if PANIC_DEFER.with(|s| s.get() >= 2) {
-        PANIC_DEFER.with(|s| s.set(s.get() | 1));
-        DEFERRED_PANICS.with(|q| q.borrow_mut().push(payload));
-    } else {
-        release(payload);
-    }
-}
-
-pub(super) fn contained_or_defer(f: impl FnOnce()) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-        release_or_defer(payload);
-    }
 }
 
 pub(crate) struct DecrementObserverGuard(usize);
@@ -1199,6 +1152,7 @@ fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremen
         return;
     }
     if wake.is_some_and(|w| in_flight_decrement_suppressed(w.id)) {
+        since.mark_sizing_dirty();
         return;
     }
     let _ = since.rejudged();
@@ -1560,6 +1514,9 @@ impl WorkerLoadObserver for InFlightMemberObserver {
             .as_ref()
             .is_some_and(|w| in_flight_decrement_suppressed(w.id))
         {
+            if let Some(since) = self.since.upgrade() {
+                since.mark_sizing_dirty();
+            }
             return;
         }
         if observer_deferred() {
@@ -1579,11 +1536,27 @@ struct Member {
     last_in_flight: i64,
     warned: u8,
     unobservable: bool,
+    retired: bool,
     _observer: Option<LoadObserverGuard>,
+}
+
+impl Member {
+    fn retire(&mut self) {
+        self.since.gone();
+        self.retired = true;
+    }
 }
 
 impl Drop for Member {
     fn drop(&mut self) {
+        if !self.retired {
+            let slot = self.since.sizing_slot.swap(sizing::NO_SLOT, SeqCst);
+            if slot != sizing::NO_SLOT {
+                if let Some(sizing) = self.load_limits.sizing(self.pool) {
+                    sizing.unregister(slot, &self.since.load);
+                }
+            }
+        }
         if self.unobservable {
             self.load_limits.unobservable_left();
         }
@@ -1591,7 +1564,142 @@ impl Drop for Member {
 }
 
 type Key = (WorkerId, u16);
-type Sizing = Mutex<FxHashMap<Key, Weak<WorkerLoad>>>;
+
+/// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
+#[derive(Default)]
+pub(super) struct DeferredPayloads {
+    pub(super) payloads: Vec<Box<dyn Any + Send>>,
+    pub(super) faults: u64,
+}
+
+impl Drop for DeferredPayloads {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.payloads.is_empty() {
+            release_all(self.payloads.drain(..));
+        }
+    }
+}
+
+thread_local! {
+    static LOAD_DEFER: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static LOAD_PAYS: RefCell<Vec<Box<dyn Any + Send>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Defers `Worker::load` panic payloads caught under `kept`; declare before `kept.lock()`.
+pub(super) struct LoadDefer<'a> {
+    active: bool,
+    sink: &'a mut DeferredPayloads,
+}
+
+impl<'a> LoadDefer<'a> {
+    pub(super) fn enter(sink: &'a mut DeferredPayloads) -> Self {
+        let active = LOAD_DEFER
+            .try_with(|s| {
+                let (d, l) = s.get();
+                s.set((d + 1, l));
+                true
+            })
+            .unwrap_or(false);
+        Self { active, sink }
+    }
+
+    pub(super) fn sink(&mut self) -> &mut DeferredPayloads {
+        self.sink
+    }
+}
+
+impl Drop for LoadDefer<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let _ = LOAD_DEFER.try_with(|s| {
+            let (d, l) = s.get();
+            let next_d = d.saturating_sub(1);
+            if next_d == 0 && l > 0 {
+                let _ = LOAD_PAYS.try_with(|v| {
+                    let mut v = v.borrow_mut();
+                    self.sink.payloads.extend(v.drain(..));
+                    *v = Vec::new();
+                });
+                s.set((0, 0));
+            } else {
+                s.set((next_d, l));
+            }
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn defer_or_release(payload: Box<dyn Any + Send>) {
+    let mut slot = Some(payload);
+    let mut release_now = false;
+    let _ = LOAD_DEFER.try_with(|s| {
+        let (d, l) = s.get();
+        if d == 0 {
+            release_now = true;
+            return;
+        }
+        let _ = LOAD_PAYS.try_with(|v| {
+            if let Some(p) = slot.take() {
+                v.borrow_mut().push(p);
+                s.set((d, l + 1));
+            }
+        });
+    });
+    if let Some(p) = slot {
+        if release_now {
+            release(p);
+        } else {
+            std::mem::forget(p);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn defer_contained(f: impl FnOnce()) {
+    if let Err(p) = catch_unwind(AssertUnwindSafe(f)) {
+        defer_or_release(p);
+    }
+}
+
+fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(read))
+        .map_err(|p| {
+            payloads.payloads.push(p);
+            payloads.faults += 1;
+        })
+        .ok()
+}
+
+fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
+    caught(
+        || object_stated(worker).0.routable_ignoring_overload(),
+        payloads,
+    )
+}
+
+fn park_due(held: &mut Held, now_micros: u64) -> u64 {
+    if held.valid_through == 0 || now_micros > held.valid_through {
+        held.valid_through = u64::MAX;
+    }
+    held.valid_through
+}
+
+fn keep_stale(stale_gens: &mut [u64], known: &[Known], held: &Held) {
+    for (k, g) in known.iter().zip(stale_gens).filter(|(_, g)| **g != 0) {
+        if held
+            .of
+            .iter()
+            .any(|m| Arc::ptr_eq(&m.load_limits, &k.load_limits))
+        {
+            *g = 0;
+        }
+    }
+}
 
 fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
@@ -1649,7 +1757,6 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
-        self.valid_through = 0;
     }
 
     fn read(
@@ -1658,24 +1765,30 @@ impl Held {
         published: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         columns: &[SignalColumn],
-    ) -> bool {
-        if self.rebind_failed {
-            return false;
+        payloads: &mut DeferredPayloads,
+    ) -> Option<bool> {
+        if self.rebind_failed || (given.is_none() && published.is_none()) {
+            return Some(false);
         }
-        let snapshots = [given, published].into_iter().flatten();
-        let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
-        let newest = updates.max_by_key(|update| update.publication());
+        let newest = caught(
+            || {
+                let snapshots = [given, published].into_iter().flatten();
+                let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
+                updates.max_by_key(|update| update.publication())
+            },
+            payloads,
+        )?;
         let Some(update) = newest.filter(|u| u.publication() > self.publication) else {
-            return false;
+            return Some(false);
         };
         self.publication = update.publication();
         let Some(sample) = update.sample() else {
             self.forget_report();
-            return true;
+            return Some(true);
         };
         let (report, sampled_at) = (sample.load, sample.sampled_at);
         if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
-            return false;
+            return Some(false);
         }
         let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
         if sample.starting {
@@ -1687,7 +1800,38 @@ impl Held {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
         }
-        true
+        Some(true)
+    }
+
+    fn step_update(
+        &mut self,
+        key: Key,
+        snaps: (Option<&LoadSnapshot>, Option<&LoadSnapshot>),
+        (clock, now, columns): (&DecisionClock, u64, &[SignalColumn]),
+        (force, check_ready, was_pending): (bool, bool, bool),
+        (retry, cleared, payloads): (&mut FxHashSet<Key>, &mut Vec<Key>, &mut DeferredPayloads),
+    ) -> (u64, bool, bool) {
+        if self.rebind_failed {
+            return (self.valid_through, false, true);
+        }
+        let read = self.read(snaps.0, snaps.1, clock, columns, payloads);
+        let read_ok = read.is_some();
+        let step = (|| {
+            let changed = read.unwrap_or(false)
+                || force
+                || (check_ready && self.readiness_changed(payloads)?);
+            self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
+        })();
+        let Some((until, woke)) = step else {
+            retry.insert(key);
+            return (park_due(self, now), false, false);
+        };
+        if was_pending && read_ok {
+            cleared.push(key);
+        } else if !read_ok {
+            retry.insert(key);
+        }
+        (until, woke, true)
     }
 
     /// Read the old marks before removing sends from the tally. Then read and publish the
@@ -1695,13 +1839,38 @@ impl Held {
     /// and the part read can count twice until the next restate, but cannot slip between them.
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
-    fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
+    fn restate(
+        &mut self,
+        (id, first): Key,
+        now_micros: u64,
+        (wake_sized, mut url_faulted): (bool, bool),
+        payloads: &mut DeferredPayloads,
+    ) -> Option<bool> {
         if self.rebind_failed {
-            return false;
+            return Some(false);
         }
         let worker = &self.worker;
-        let ready = object_stated(&**worker).0.routable_ignoring_overload();
+        let ready = worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
+        let needs_window = self.of.iter().any(|m| {
+            m.load_limits.limits().any(|(r, _)| {
+                r.pool == m.pool
+                    && matches!(r.capacity, Some(OwnLimit::RunningWindow))
+                    && (!r.loads || report.is_some())
+            })
+        });
+        let window = if needs_window {
+            let Some(window) = caught(|| running_window(&**worker, report.as_ref()), payloads)
+            else {
+                if !ready {
+                    self.mark_not_ready();
+                }
+                return None;
+            };
+            window
+        } else {
+            None
+        };
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
         for member in &mut self.of {
@@ -1710,14 +1879,6 @@ impl Held {
             let entries = &load_limits.hold.entries;
             let load = &since.load;
             let sized_pool = load_limits.sized_pool(pool);
-            let needs_window = load_limits.limits().any(|(rule, _)| {
-                rule.pool == pool
-                    && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
-                    && (!rule.loads || report.is_some())
-            });
-            let window = needs_window
-                .then(|| running_window(&**worker, report.as_ref()))
-                .flatten();
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
             let at = report
@@ -1871,30 +2032,55 @@ impl Held {
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
+                let panicked = load.load_panicked.load(SeqCst);
                 cleared |= since.rejudged();
+                if !panicked && load.load_panicked.load(SeqCst) {
+                    // Rejudge once so rules read before the latched panic see the worker as full.
+                    cleared |= since.rejudged();
+                }
+            }
+            if let Some(sizing) = load_limits.sizing(pool) {
+                sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
             }
-            if to_warn != 0 {
+            if to_warn != 0 && !url_faulted {
+                let Some(url) = caught(|| worker.url(), payloads) else {
+                    url_faulted = true;
+                    continue;
+                };
                 for (at, (rule, _)) in load_limits.limits().enumerate() {
                     if to_warn & (1 << at) != 0 {
                         member.warned |= 1 << at;
-                        worker::warn_of_no_window(load_limits.name(), rule, worker.url());
+                        worker::warn_of_no_window(load_limits.name(), rule, url);
                     }
                 }
             }
         }
-        reopened_for_waiters
+        Some(reopened_for_waiters)
     }
 
-    fn readiness_changed(&self) -> bool {
-        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
-        self.of
-            .iter()
-            .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
+    #[cold]
+    fn mark_not_ready(&mut self) {
+        for m in &mut self.of {
+            m.parts.fill(None);
+            let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
+            if was & NOT_READY == 0 {
+                m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+            }
+        }
+    }
+
+    fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        let ready = worker_ready(&*self.worker, payloads)?;
+        Some(
+            self.of
+                .iter()
+                .any(|m| (m.since.load.over.load(Relaxed) & NOT_READY == 0) != ready),
+        )
     }
 
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -1920,9 +2106,9 @@ impl Held {
         wake: Option<&InFlightWake>,
         parked: &mut Parked,
     ) -> Arc<dyn Worker> {
-        let old = std::mem::replace(self, new);
-        for member in &old.of {
-            member.since.gone();
+        let mut old = std::mem::replace(self, new);
+        for member in &mut old.of {
+            member.retire();
             park_member(parked, &old.worker, key, member);
         }
         for m in old.of {
@@ -1951,7 +2137,8 @@ impl Held {
             None => self.resolve_runtime(reads_if),
         };
         let unobservable = reads_if && runtime.is_none();
-        let since = if let Some(since) = take_parked(parked, (load_limits, pool, (id, first)), self)
+        let since = if let Some(since) =
+            take_parked(parked, (load_limits, pool, (id, first)), self, unobservable)
         {
             since
         } else {
@@ -1973,7 +2160,8 @@ impl Held {
                 load_panicked: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
+            let sizing = load_limits.sizing(pool);
+            let sizing_slot = sizing.map_or(sizing::NO_SLOT, |s| s.register(&load, unobservable));
             Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
                 pool,
@@ -1981,6 +2169,7 @@ impl Held {
                 memberships: AtomicUsize::new(1),
                 load,
                 unobservable,
+                sizing_slot: AtomicU32::new(sizing_slot),
                 last_unobservable_in_flight: AtomicI64::new(0),
             })
         };
@@ -2002,6 +2191,7 @@ impl Held {
             last_in_flight: 0,
             warned: 0,
             unobservable,
+            retired: false,
             _observer: observer,
         });
         true
@@ -2066,7 +2256,7 @@ impl Held {
             if member.unobservable {
                 unindex_unobservable(unobservable, member.load_limits.number(), key);
             }
-            member.since.gone();
+            member.retire();
             member.parts.fill(None);
             member._observer = None;
         }
@@ -2119,6 +2309,7 @@ fn take_parked(
     parked: &Parked,
     (limits, pool, key): (&Arc<LoadLimits>, usize, Key),
     held: &Held,
+    unobservable: bool,
 ) -> Option<Arc<Since>> {
     let park = (limits.number(), pool, key, object(&held.worker).addr());
     let (worker, since) = (!parked.is_empty()).then(|| parked.get(&park))??;
@@ -2129,7 +2320,13 @@ fn take_parked(
         && since.is_retired();
     same.then(|| {
         since.revive();
-        limits.size_on(pool, key, Some(&since.load));
+        if let Some(sizing) = limits.sizing(pool) {
+            let slot = sizing.register(&since.load, unobservable);
+            since.sizing_slot.store(slot, SeqCst);
+            if slot != sizing::NO_SLOT {
+                sizing.mark_dirty(slot);
+            }
+        }
         since
     })
 }
@@ -2151,6 +2348,10 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: Parked,
+    /// Keys whose last report read or restate failed; publications and sweeps force them, never
+    /// `Update::Refresh`. A continuing key leaves only when a pass that reread and restated it
+    /// ends, so an unwind keeps it (rebind and retirement remove it directly).
+    retry: FxHashSet<Key>,
     share_changed: bool,
 }
 
@@ -2223,15 +2424,18 @@ fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
     }
 }
 
-/// Registrations a whole pass replaced or retired, and caught panic payloads whose disposal waits
-/// until registration locks release. Declare before `kept` and drop after ticket wakes.
+/// Registrations a whole pass replaced or retired, plus caught panic payloads. Declare it before
+/// the `kept` guard and drop it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
-pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>, Panics);
+pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>, DeferredPayloads);
 
 impl DeferredDrops {
     #[cold]
     #[inline(never)]
     fn drain_drop(&mut self) {
+        if !self.1.payloads.is_empty() {
+            release_all(self.1.payloads.drain(..));
+        }
         let mut first = None;
         for w in self.0.drain(..) {
             if thread::panicking() || first.is_some() {
@@ -2240,7 +2444,6 @@ impl DeferredDrops {
                 first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
             }
         }
-        self.1.drain(..).for_each(release);
         if let Some(panic) = first {
             resume_unwind(panic);
         }
@@ -2250,7 +2453,7 @@ impl DeferredDrops {
 impl Drop for DeferredDrops {
     #[inline]
     fn drop(&mut self) {
-        if !self.0.is_empty() || !self.1.is_empty() {
+        if !self.0.is_empty() {
             self.drain_drop();
         }
     }
@@ -2786,6 +2989,7 @@ impl Admitted {
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
+            held.valid_through = 0;
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
@@ -2869,8 +3073,9 @@ impl Admitted {
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
-    ) -> bool {
-        let _panics = defer_panics(Some(&mut deferred.1));
+    ) -> (bool, u64) {
+        let (w, p) = (&mut deferred.0, &mut deferred.1);
+        let mut defer = LoadDefer::enter(p);
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2881,10 +3086,11 @@ impl Admitted {
             unobservable,
             expiries,
             parked,
+            retry,
             ..
         } = &mut *kept;
         let Some(&known_idx) = known_by_number.get(&load_limits.number()) else {
-            return false;
+            return (false, 0);
         };
         let ranks = workers
             .iter()
@@ -2905,8 +3111,9 @@ impl Admitted {
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
                         let old = rebind_held(held, worker, key, wake, by_url, expiries, parked);
+                        retry.remove(&key);
                         sync_unobservable(unobservable, key, held);
-                        deferred.0.push(old);
+                        w.push(old);
                     }
                     held
                 }
@@ -2935,13 +3142,16 @@ impl Admitted {
         if !keys.is_empty() || !standing.iter().any(same) {
             standing.push((listed, keys, live));
         }
-        self.restated(
+        let before = defer.sink().faults;
+        let ok = self.restated(
             &mut kept,
             Update::Join(loads),
-            Some(&mut deferred.0),
+            Some(w),
+            defer.sink(),
             clock,
             now,
-        )
+        );
+        (ok, defer.sink().faults - before)
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
@@ -2949,7 +3159,8 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
-        let _panics = defer_panics(None);
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
@@ -2972,26 +3183,45 @@ impl Admitted {
         reopened
     }
 
-    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
-        let _panics = defer_panics(None);
+    pub(crate) fn reported(
+        &self,
+        loads: &Arc<LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> u64 {
+        let mut p = DeferredPayloads::default();
+        let mut defer = LoadDefer::enter(&mut p);
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
-        let _ = self.restated(&mut kept, Update::Publication, None, clock, now);
+        let _ = self.restated(
+            &mut kept,
+            Update::Publication,
+            None,
+            defer.sink(),
+            clock,
+            now,
+        );
+        let faults = defer.sink().faults;
+        drop(kept);
+        drop(defer);
+        faults
     }
 
     /// Once a second, refresh health and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
-            let _panics = defer_panics(Some(&mut deferred.1));
+            let (w, p) = (&mut deferred.0, &mut deferred.1);
+            let mut defer = LoadDefer::enter(p);
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep, Some(&mut deferred.0), clock, now);
+            let _ = self.restated(&mut kept, Update::Sweep, Some(w), defer.sink(), clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
         }
+        let faults = deferred.1.faults;
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -2999,7 +3229,7 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
-        deferred
+        (deferred, faults)
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -3097,6 +3327,7 @@ impl Admitted {
         kept: &mut Kept,
         update: Update<'_>,
         deferred: Option<&mut Vec<Arc<dyn Worker>>>,
+        payloads: &mut DeferredPayloads,
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
@@ -3113,6 +3344,7 @@ impl Admitted {
             unobservable,
             expiries,
             parked,
+            retry,
             share_changed,
         } = kept;
         let latest = latest.as_deref();
@@ -3174,11 +3406,11 @@ impl Admitted {
                         && at_of(&member.load_limits)
                             .is_some_and(|at| token_expired.contains(&(at, member.pool, *key)))
                 };
-                for member in leave {
+                for mut member in leave {
                     if member.unobservable {
                         unindex_unobservable(unobservable, member.load_limits.number(), *key);
                     }
-                    member.since.gone();
+                    member.retire();
                     if expired(&member) {
                         park_member(parked, &held.worker, *key, &member);
                     }
@@ -3204,6 +3436,7 @@ impl Admitted {
                         });
                         let Ok(old) = catch_unwind(run).map_err(|p| {
                             let first = held.suspend(*key, unobservable, expiries);
+                            retry.remove(key);
                             if first {
                                 mark_dirty(dirty, *key, held.ranks);
                             }
@@ -3212,6 +3445,7 @@ impl Admitted {
                             continue;
                         };
                         mark_dirty(dirty, *key, old_ranks);
+                        retry.remove(key);
                         deferred.push(old);
                         sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
@@ -3223,6 +3457,7 @@ impl Admitted {
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
+                retry.remove(&key);
                 deferred.push(held.worker);
             }
             if is_sweep {
@@ -3245,8 +3480,9 @@ impl Admitted {
         } else {
             (given, published)
         };
+        let latest_heard = latest.filter(|_| !self.hears_no_report.load(Relaxed));
         let mut reopened = false;
-        let stale_gens: Vec<u64> = if whole
+        let mut stale_gens: Vec<u64> = if whole
             && known
                 .iter()
                 .any(|k| k.load_limits.unobservable_stale_gen() != 0)
@@ -3263,28 +3499,42 @@ impl Admitted {
         } else {
             published.and_then(|loads| loads.changed_since(*last_cursor))
         };
+        let ctx = (clock, now_micros, &*self.columns);
+        let mut cleared = Vec::new();
         let through = if let Some(changed_urls) = incremental {
+            let mut pending = if retry.is_empty() {
+                FxHashSet::default()
+            } else {
+                retry.clone()
+            };
+            let mut visit = |key: Key, pend: bool| {
+                let Some(held) = workers.get_mut(&key) else {
+                    return;
+                };
+                let old = held.valid_through;
+                let out = (&mut *retry, &mut cleared, &mut *payloads);
+                let (until, woke, _) =
+                    held.step_update(key, (None, published), ctx, (pend, false, pend), out);
+                update_expiry(expiries, key, old, until);
+                reopened |= woke;
+            };
             for url in changed_urls {
                 if let Some(keys) = by_url.get(url) {
                     for &key in keys {
-                        if let Some(held) = workers.get_mut(&key) {
-                            let old = held.valid_through;
-                            let new = held.read(None, published, clock, &self.columns);
-                            let (until, woke) =
-                                held.refresh_until(key, now_micros, &self.columns, new);
-                            update_expiry(expiries, key, old, until);
-                            reopened |= woke;
-                        }
+                        visit(key, pending.remove(&key));
                     }
                 }
+            }
+            for key in pending {
+                visit(key, true);
             }
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
             }
-            reopened |= self.restate_expired(workers, expiries, now_micros);
+            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
-            reopened |= self.restate_expired(workers, expiries, now_micros);
+            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
             next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
@@ -3299,10 +3549,15 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                let new = held.read(given, published, clock, &self.columns);
-                let changed = new || force_all || (is_sweep && held.readiness_changed());
-                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
-                if whole || published.is_some() {
+                let pend = !refresh && retry.contains(&key);
+                let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
+                let flags = (force_all || pend, is_sweep, pend);
+                let out = (&mut *retry, &mut cleared, &mut *payloads);
+                let (until, woke, ok) = held.step_update(key, (given, pub_snap), ctx, flags, out);
+                if !ok {
+                    keep_stale(&mut stale_gens, known, held);
+                }
+                if whole || published.is_some() || !ok {
                     update_expiry(expiries, key, old, until);
                     if is_sweep && old == until && until != u64::MAX {
                         expiries.insert((until, key));
@@ -3325,6 +3580,9 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
+        for key in cleared {
+            retry.remove(&key);
+        }
         reopened | self.takes_owed()
     }
 
@@ -3332,7 +3590,9 @@ impl Admitted {
         &self,
         workers: &mut FxHashMap<Key, Held>,
         expiries: &mut BTreeSet<(u64, Key)>,
+        retry: &mut FxHashSet<Key>,
         now_micros: u64,
+        payloads: &mut DeferredPayloads,
     ) -> bool {
         let mut reopened = false;
         let mut reinsert_zero = Vec::new();
@@ -3342,7 +3602,13 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, false);
+                let Some((until, woke)) =
+                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
+                else {
+                    park_due(held, now_micros);
+                    retry.insert(key);
+                    continue;
+                };
                 if until == 0 {
                     reinsert_zero.push(key);
                 } else if until != u64::MAX {
@@ -3376,7 +3642,7 @@ impl Admitted {
         went: &crate::engine::Target,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         self.restated_of_with(went, clock, now, true)
     }
 
@@ -3387,7 +3653,7 @@ impl Admitted {
         went: &crate::engine::Target,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         self.restated_of_with(went, clock, now, false)
     }
 
@@ -3397,12 +3663,18 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
         wake_sized: bool,
-    ) -> bool {
+    ) -> (bool, u64) {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
-        let _panics = defer_panics(None);
+        let mut payloads = DeferredPayloads::default();
+        let mut defer = LoadDefer::enter(&mut payloads);
         let mut kept = self.kept.lock();
-        let Kept { known, workers, .. } = &mut *kept;
+        let Kept {
+            known,
+            workers,
+            retry,
+            ..
+        } = &mut *kept;
         let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
@@ -3413,13 +3685,20 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    reopened_for_waiters |= held.restate(key, now_micros, wake_sized);
+                    match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
+                        Some(reopened) => reopened_for_waiters |= reopened,
+                        None => {
+                            retry.insert(key);
+                        }
+                    }
                 }
             }
         }
         self.latched(known);
+        let faults = defer.sink().faults;
         drop(kept);
-        reopened_for_waiters | self.takes_owed()
+        drop(defer);
+        (reopened_for_waiters | self.takes_owed(), faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
@@ -3523,6 +3802,7 @@ impl Admitted {
                 {
                     since.rejudged();
                 } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                    since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
                 }
             }
@@ -3743,7 +4023,8 @@ impl Admitted {
     }
 
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
-        let _panics = defer_panics(None);
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let kept = self.kept.lock();
         // A pass that unwound out of the host's `each` skipped the reset at the end: drop its
         // per-pass bits (`> USAGE_WARNED`, since `USAGE_WARNED` is bit 0) before starting.

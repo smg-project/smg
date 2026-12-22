@@ -1305,6 +1305,19 @@ impl<'de> de::DeserializeSeed<'de> for ChatMessageListSeed {
     }
 }
 
+#[cfg(feature = "axum")]
+struct ChatPollMessageListSeed;
+
+#[cfg(feature = "axum")]
+impl<'de> de::DeserializeSeed<'de> for ChatPollMessageListSeed {
+    type Value = Vec<ChatMessage>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        crate::kind_read::list(deserializer)
+    }
+}
+
 struct NullAsFalseSeed;
 
 impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
@@ -1413,6 +1426,14 @@ macro_rules! chat_request_optional_fields {
                     _ => None,
                 }
             }
+
+            #[inline]
+            fn from_optional_str(key: &str) -> Option<Self> {
+                match key {
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
         }
 
         const _: () = assert!(ChatRequestField::COUNT <= u64::BITS as usize);
@@ -1458,7 +1479,7 @@ macro_rules! chat_request_optional_fields {
                 }
                 loop {
                     let Some(next) =
-                        map.next_key_seed(ChatRequestKeySeed::<false>(&mut unknown_key))?
+                        map.next_key_seed(ChatRequestKeySeed::<false, 0>(&mut unknown_key))?
                     else {
                         return Ok(seen);
                     };
@@ -1562,7 +1583,7 @@ fn lookup_optional_or_unknown_chat_key(
     slot: &mut Option<String>,
     key: &str,
 ) -> Option<ChatRequestField> {
-    if let Some(field) = ChatRequestField::from_str(key) {
+    if let Some(field) = ChatRequestField::from_optional_str(key) {
         return Some(field);
     }
     store_unknown_chat_key(slot, key);
@@ -1582,9 +1603,11 @@ fn lookup_optional_or_store_owned_chat_key(
     None
 }
 
-struct ChatRequestKeySeed<'a, const FAST: bool>(&'a mut Option<String>);
+struct ChatRequestKeySeed<'a, const FAST: bool, const TAG: u8 = 0>(&'a mut Option<String>);
 
-impl<'de, const FAST: bool> de::DeserializeSeed<'de> for ChatRequestKeySeed<'_, FAST> {
+impl<'de, const FAST: bool, const TAG: u8> de::DeserializeSeed<'de>
+    for ChatRequestKeySeed<'_, FAST, TAG>
+{
     type Value = Option<ChatRequestField>;
 
     #[inline(always)]
@@ -1593,7 +1616,7 @@ impl<'de, const FAST: bool> de::DeserializeSeed<'de> for ChatRequestKeySeed<'_, 
     }
 }
 
-impl<'de, const FAST: bool> de::Visitor<'de> for ChatRequestKeySeed<'_, FAST> {
+impl<'de, const FAST: bool, const TAG: u8> de::Visitor<'de> for ChatRequestKeySeed<'_, FAST, TAG> {
     type Value = Option<ChatRequestField>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -1670,18 +1693,19 @@ fn missing_required_chat_field<E: de::Error>(seen: u64) -> E {
     }
 }
 
-/// Every slot must stay heap-free: `write_fresh_field` forgets the default it replaces.
 #[expect(
     deprecated,
     reason = "initializing deprecated wire fields of ChatCompletionRequest with wire defaults"
 )]
 #[inline(always)]
-fn wire_default_chat_request() -> ChatCompletionRequest {
-    // Built before the literal so LLVM does not stage `None` temps across `RandomState::new()`.
-    let other = Map::new();
+fn wire_default_chat_request_with(
+    messages: Vec<ChatMessage>,
+    model: String,
+    other: Map<String, Value>,
+) -> ChatCompletionRequest {
     ChatCompletionRequest {
-        messages: Vec::new(),
-        model: String::new(),
+        messages,
+        model,
         frequency_penalty: None,
         function_call: None,
         functions: None,
@@ -1736,6 +1760,14 @@ fn wire_default_chat_request() -> ChatCompletionRequest {
     }
 }
 
+/// Every slot must stay heap-free: `write_fresh_field` forgets the default it replaces.
+#[inline(always)]
+fn wire_default_chat_request() -> ChatCompletionRequest {
+    // Built before the literal so LLVM does not stage `None` temps across `RandomState::new()`.
+    let other = Map::new();
+    wire_default_chat_request_with(Vec::new(), String::new(), other)
+}
+
 struct ChatCompletionRequestVisitor<'a>(&'a mut ChatCompletionRequest);
 
 impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
@@ -1753,7 +1785,9 @@ impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
         let req = self.0;
         let mut seen: u64 = 0;
         let mut unknown_key: Option<String> = None;
-        while let Some(field) = map.next_key_seed(ChatRequestKeySeed::<true>(&mut unknown_key))? {
+        while let Some(field) =
+            map.next_key_seed(ChatRequestKeySeed::<true, 0>(&mut unknown_key))?
+        {
             match field {
                 Some(known) => {
                     let bit = known.bit();
@@ -1792,12 +1826,6 @@ impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
 }
 
 impl ChatCompletionRequest {
-    #[cfg(feature = "axum")]
-    #[inline(always)]
-    pub(crate) fn wire_default() -> Self {
-        wire_default_chat_request()
-    }
-
     #[inline(always)]
     pub(crate) fn deserialize_into<'de, D: Deserializer<'de>>(
         &mut self,
@@ -1805,6 +1833,224 @@ impl ChatCompletionRequest {
     ) -> Result<(), D::Error> {
         deserializer.deserialize_map(ChatCompletionRequestVisitor(self))
     }
+}
+
+#[cfg(feature = "axum")]
+type ChatPoll = std::task::Poll<
+    Result<crate::validated::ValidatedJson<ChatCompletionRequest>, axum::response::Response>,
+>;
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn finish_chat_after_unknown<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    req: &mut ChatCompletionRequest,
+    unknown_key: &mut Option<String>,
+    seen: u64,
+) -> Result<u64, A::Error> {
+    insert_unknown_chat_field(&mut req.other, unknown_key, map)?;
+    while let Some(next) = map.next_key_seed(ChatRequestKeySeed::<false, 1>(unknown_key))? {
+        let Some(known) = next else {
+            insert_unknown_chat_field(&mut req.other, unknown_key, map)?;
+            continue;
+        };
+        if seen & known.bit() != 0 {
+            return Err(de::Error::duplicate_field(known.name()));
+        }
+        return finish_chat_request_with_optional_fields(known, map, req, seen | known.bit());
+    }
+    Ok(seen)
+}
+
+#[cfg(feature = "axum")]
+enum ChatColdFirst {
+    Known(ChatRequestField),
+    Unknown,
+}
+
+#[cfg(feature = "axum")]
+struct ChatPollSlot {
+    messages: Vec<ChatMessage>,
+    model: String,
+    cold: ChatPoll,
+}
+
+#[cfg(feature = "axum")]
+struct ChatPollVisitor<'a>(&'a mut ChatPollSlot);
+
+#[cfg(feature = "axum")]
+impl<'de> de::Visitor<'de> for ChatPollVisitor<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("struct ChatCompletionRequest")
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        const MESSAGES_BIT: u64 = ChatRequestField::Messages.bit();
+        const MODEL_BIT: u64 = ChatRequestField::Model.bit();
+        const REQUIRED_MASK: u64 = MESSAGES_BIT | MODEL_BIT;
+
+        let slot = self.0;
+        let mut seen: u64 = 0;
+        let mut unknown_key: Option<String> = None;
+        let mut cold_first: Option<ChatColdFirst> = None;
+        while let Some(field) =
+            map.next_key_seed(ChatRequestKeySeed::<true, 1>(&mut unknown_key))?
+        {
+            match field {
+                Some(ChatRequestField::Messages) => {
+                    if seen & MESSAGES_BIT != 0 {
+                        return Err(de::Error::duplicate_field("messages"));
+                    }
+                    seen |= MESSAGES_BIT;
+                    write_fresh_field(
+                        &mut slot.messages,
+                        map.next_value_seed(ChatPollMessageListSeed)?,
+                    );
+                }
+                Some(ChatRequestField::Model) => {
+                    if seen & MODEL_BIT != 0 {
+                        return Err(de::Error::duplicate_field("model"));
+                    }
+                    seen |= MODEL_BIT;
+                    write_fresh_field(&mut slot.model, map.next_value()?);
+                }
+                Some(optional) => {
+                    cold_first = Some(ChatColdFirst::Known(optional));
+                    break;
+                }
+                None => {
+                    cold_first = Some(ChatColdFirst::Unknown);
+                    break;
+                }
+            }
+        }
+        if let Some(first) = cold_first {
+            let messages = std::mem::take(&mut slot.messages);
+            let model = std::mem::take(&mut slot.model);
+            let other = Map::new();
+            slot.cold = std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+                wire_default_chat_request_with(messages, model, other),
+            )));
+            if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) = &mut slot.cold
+            {
+                seen = match first {
+                    ChatColdFirst::Known(optional) => finish_chat_request_with_optional_fields(
+                        optional,
+                        &mut map,
+                        req,
+                        seen | optional.bit(),
+                    )?,
+                    ChatColdFirst::Unknown => {
+                        finish_chat_after_unknown(&mut map, req, &mut unknown_key, seen)?
+                    }
+                };
+            }
+            if seen & REQUIRED_MASK != REQUIRED_MASK {
+                return Err(missing_required_chat_field(seen));
+            }
+            return Ok(false);
+        }
+        if seen != REQUIRED_MASK {
+            return Err(missing_required_chat_field(seen));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn finish_chat_with_provider(
+    messages: Vec<ChatMessage>,
+    model: String,
+    provider: ProviderProfile,
+) -> ChatPoll {
+    let other = Map::new();
+    let mut req = wire_default_chat_request_with(messages, model, other);
+    match req.normalize_and_validate_with(provider) {
+        Ok(()) => std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))),
+        Err(err) => std::task::Poll::Ready(Err(crate::validated::validation_rejection(&err))),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
+    let bytes = bytes.into();
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut slot = ChatPollSlot {
+            messages: Vec::new(),
+            model: String::new(),
+            cold: std::task::Poll::Pending,
+        };
+        let mut de = serde_json::Deserializer::from_str(text);
+        let guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
+        let parsed = de.deserialize_map(ChatPollVisitor(&mut slot));
+        drop(guard);
+        if let Ok(is_hot) = parsed {
+            if de.end().is_ok() {
+                drop(de);
+                drop(bytes);
+                if !is_hot {
+                    if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) =
+                        &mut slot.cold
+                    {
+                        if let Err(err) = crate::validated::check(req) {
+                            slot.cold = std::task::Poll::Ready(Err(err));
+                        }
+                    }
+                    return slot.cold;
+                }
+                let ChatPollSlot {
+                    mut messages,
+                    model,
+                    ..
+                } = slot;
+                let provider = ProviderProfile::for_model(&model);
+                let fast_ok = match provider {
+                    ProviderProfile::Generic => {
+                        let has_root = crate::profile::normalize_generic_chat_and_check_root_parts(
+                            &model,
+                            &mut messages,
+                        );
+                        !has_root && !messages.is_empty()
+                    }
+                    ProviderProfile::OpenAi => {
+                        crate::profile::strip_foreign_chat_extensions_parts(
+                            &model,
+                            &mut messages,
+                            ProviderProfile::OpenAi,
+                        );
+                        !messages.is_empty()
+                            && !messages.iter().any(|m| {
+                                matches!(
+                                    m,
+                                    ChatMessage::Root { .. }
+                                        | ChatMessage::Tool { .. }
+                                        | ChatMessage::Assistant {
+                                            tool_calls: Some(_),
+                                            ..
+                                        }
+                                )
+                            })
+                    }
+                    _ => false,
+                };
+                if !fast_ok {
+                    return finish_chat_with_provider(messages, model, provider);
+                }
+                let other = Map::new();
+                return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
+                    wire_default_chat_request_with(messages, model, other),
+                )));
+            }
+        }
+    }
+    crate::validated::poll_stock_ready(bytes)
 }
 
 /// Hand-written `Deserialize` for [`ChatCompletionRequest`]: initializes one
@@ -2783,6 +3029,16 @@ impl ChatCompletionRequest {
     #[inline]
     pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
         let provider = ProviderProfile::for_model(&self.model);
+        self.normalize_and_validate_with(provider)
+    }
+
+    // Keep in sync with `typed_poll_chat`, which mirrors this method's two-field Generic/OpenAi subset.
+    #[cfg(feature = "axum")]
+    #[inline]
+    fn normalize_and_validate_with(
+        &mut self,
+        provider: ProviderProfile,
+    ) -> Result<(), ValidationErrors> {
         #[expect(
             deprecated,
             reason = "checking deprecated functions and function_call fields"

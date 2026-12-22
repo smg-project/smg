@@ -225,7 +225,9 @@ impl PoolMembers {
         let cut = (labels != 0).then(|| records.carrying(labels));
         let live = Some(Arc::downgrade(self.live.get_or_init(Arc::default)));
         let list = (&self.workers, live, records.ids(), cut);
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        let (woke, faults) =
+            admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        own.note_upkeep(faults);
         (Some((load_limits, every && catches)), woke)
     }
 
@@ -368,7 +370,9 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        if admitted.refresh(&self.clock, now) {
+        let (reopened, faults) = admitted.refresh(&self.clock, now);
+        self.note_upkeep(faults);
+        if reopened {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
@@ -985,7 +989,7 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.reported(loads, &self.clock, now);
+            self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
         }
     }
@@ -994,7 +998,9 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            return admitted.swept(&self.clock, now);
+            let (deferred, faults) = admitted.swept(&self.clock, now);
+            self.note_upkeep(faults);
+            return deferred;
         }
         admission::DeferredDrops::default()
     }
