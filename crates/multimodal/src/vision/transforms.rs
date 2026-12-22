@@ -4374,6 +4374,289 @@ mod avx2 {
         // SAFETY: the array is exactly 32 bytes.
         unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), bytes) }
     }
+
+    #[cfg(test)]
+    mod paired_g1_tests {
+        use super::{
+            super::{
+                BandScratch, FixedKernel, KernelQuantization, PilResizeFilter, SplitTaps, WidthPass,
+            },
+            NEAR_STEPS, PAIRED_G1_CALLS,
+        };
+
+        fn make_pixels<const C: usize>(w: usize, h: usize, seed: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(w * h * C);
+            for y in 0..h {
+                for x in 0..w {
+                    for ch in 0..C {
+                        let v = (x.wrapping_mul(29)
+                            ^ y.wrapping_mul(97)
+                            ^ ch.wrapping_mul(53)
+                            ^ seed.wrapping_mul(17)) as u8;
+                        out.push(v);
+                    }
+                }
+            }
+            out
+        }
+
+        fn near_and_fours<const C: usize>(
+            in_w: usize,
+            out_w: usize,
+            kernel: &FixedKernel,
+            split: &SplitTaps,
+        ) -> (usize, usize) {
+            let row_in = in_w * C;
+            let reach = 4 * C * (split.pairs / 2 - 1) + 16;
+            let safe = kernel
+                .bounds
+                .iter()
+                .position(|&(x0, _)| x0 * C + reach > row_in)
+                .unwrap_or(out_w);
+            let fours = safe - safe % 4;
+            let near = 4 * split
+                .fours
+                .iter()
+                .take(fours / 4)
+                .take_while(|four| four.base as usize + NEAR_STEPS + reach <= row_in)
+                .count();
+            (near, fours)
+        }
+
+        fn check_with_kernel<const C: usize>(
+            in_w: usize,
+            out_w: usize,
+            total_h: usize,
+            y0: usize,
+            rows: usize,
+            kernel: &FixedKernel,
+            seed: usize,
+        ) -> (usize, usize, usize, usize) {
+            let split = SplitTaps::of_width::<C>(kernel);
+            let groups = split.pairs / 2;
+            let (near, fours) = if split.whole {
+                near_and_fours::<C>(in_w, out_w, kernel, &split)
+            } else {
+                (0, 0)
+            };
+            let src = make_pixels::<C>(in_w, total_h, seed);
+
+            let mut want = vec![0x5a_u8; rows * out_w * C];
+            let mut sc_ref = BandScratch::default();
+            WidthPass::Portable.rows::<C>(&src, kernel, in_w, out_w, y0, &mut want, &mut sc_ref);
+
+            let avx = WidthPass::Avx2(split);
+            PAIRED_G1_CALLS.with(|c| c.set(0));
+            let mut got = vec![0xa5_u8; rows * out_w * C];
+            let mut sc_avx = BandScratch::default();
+            avx.rows::<C>(&src, kernel, in_w, out_w, y0, &mut got, &mut sc_avx);
+            let paired_calls = PAIRED_G1_CALLS.with(std::cell::Cell::get);
+
+            assert_eq!(
+                got, want,
+                "C={C} in_w={in_w} out_w={out_w} y0={y0} rows={rows}"
+            );
+
+            // Cross-check against single-row AVX2 (`rows == 1` takes `rest` -> `h_whole_fours`).
+            if rows >= 2 {
+                let row_out = out_w * C;
+                let mut sc_single = BandScratch::default();
+                for r in 0..rows {
+                    let mut single = vec![0xa5_u8; row_out];
+                    avx.rows::<C>(
+                        &src,
+                        kernel,
+                        in_w,
+                        out_w,
+                        y0 + r,
+                        &mut single,
+                        &mut sc_single,
+                    );
+                    assert_eq!(
+                        &got[r * row_out..(r + 1) * row_out],
+                        &single[..],
+                        "single-row AVX2 mismatch C={C} row={r} in_w={in_w} out_w={out_w}"
+                    );
+                }
+            }
+            (groups, paired_calls, near, fours)
+        }
+
+        fn check_case<const C: usize>(
+            (in_w, out_w): (usize, usize),
+            (total_h, y0, rows): (usize, usize, usize),
+            filter: PilResizeFilter,
+            quant: KernelQuantization,
+            seed: usize,
+        ) -> (usize, usize, usize, usize) {
+            let kernel = FixedKernel::new(in_w, out_w, filter, quant);
+            check_with_kernel::<C>(in_w, out_w, total_h, y0, rows, &kernel, seed)
+        }
+
+        #[test]
+        fn paired_g1_matches_portable_across_channels_widths_near_and_odd_rows() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut saw_paired_c3 = 0usize;
+            let mut saw_paired_c4 = 0usize;
+            let mut saw_near_zero = false;
+            let mut saw_near_mid = false;
+            // Source widths 1..5, near-identity 1.0001x, 8x upscale, and 0..9 outputs past a four.
+            let dims: &[(usize, usize)] = &[
+                (1, 1),
+                (1, 8),
+                (2, 7),
+                (3, 12),
+                (4, 15),
+                (5, 19),
+                (8, 8),
+                (16, 17),
+                (16, 25),
+                (16, 128),
+                (33, 33),
+                (64, 64),
+                (64, 65),
+                (64, 73),
+                (64, 128),
+                (64, 512),
+                (129, 130),
+                (129, 137),
+                (320, 321),
+                (320, 329),
+                (640, 640),
+            ];
+            for (i, &(in_w, out_w)) in dims.iter().enumerate() {
+                for rows in [1, 2, 3, 5] {
+                    for filter in [PilResizeFilter::Bicubic, PilResizeFilter::Bilinear] {
+                        for quant in [KernelQuantization::Pillow, KernelQuantization::TorchUint8] {
+                            let (g3, c3, n3, f3) = check_case::<3>(
+                                (in_w, out_w),
+                                (rows + 1, usize::from(rows > 1), rows),
+                                filter,
+                                quant,
+                                i + 1,
+                            );
+                            let (g4, c4, _, _) = check_case::<4>(
+                                (in_w, out_w),
+                                (rows + 1, usize::from(rows > 1), rows),
+                                filter,
+                                quant,
+                                i + 9,
+                            );
+                            if rows == 1 {
+                                assert_eq!(c3, 0, "height=1 must use remainder single-row walk");
+                                assert_eq!(c4, 0, "height=1 must use remainder single-row walk");
+                            }
+                            if g3 == 1 && rows >= 2 && f3 > 0 {
+                                saw_paired_c3 += c3;
+                                if n3 == 0 {
+                                    saw_near_zero = true;
+                                } else if n3 < f3 {
+                                    saw_near_mid = true;
+                                }
+                            }
+                            if g4 == 1 && rows >= 2 {
+                                saw_paired_c4 += c4;
+                            }
+                        }
+                    }
+                }
+            }
+            // Near-identity 1.0001x upscale on C=3 and C=4 with an odd trailing row.
+            let (g3_ni, c3_ni, _, _) = check_case::<3>(
+                (10_000, 10_001),
+                (3, 0, 3),
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                77,
+            );
+            let (g4_ni, c4_ni, _, _) = check_case::<4>(
+                (10_000, 10_001),
+                (3, 0, 3),
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                79,
+            );
+            assert_eq!((g3_ni, g4_ni), (1, 1));
+            assert!(c3_ni > 0 && c4_ni > 0);
+            // Cover `near == fours` by reading a narrow prefix from a wide row where every four fits `NEAR_STEPS`.
+            let k_full = FixedKernel::new(
+                16,
+                16,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            let (g_full3, c_full3, n_full3, f_full3) =
+                check_with_kernel::<3>(200, 16, 3, 0, 3, &k_full, 111);
+            let (g_full4, c_full4, n_full4, f_full4) =
+                check_with_kernel::<4>(200, 16, 3, 0, 3, &k_full, 113);
+            assert_eq!((g_full3, g_full4), (1, 1));
+            assert!(c_full3 > 0 && c_full4 > 0);
+            assert_eq!((n_full3, n_full4), (f_full3, f_full4));
+            assert!(f_full3 >= 16 && f_full4 >= 16);
+
+            assert!(saw_paired_c3 > 0, "C=3 paired G==1 walk never ran");
+            assert!(saw_paired_c4 > 0, "C=4 paired G==1 walk never ran");
+            assert!(saw_near_zero, "never covered near == 0");
+            assert!(saw_near_mid, "never covered 0 < near < fours");
+        }
+
+        #[test]
+        fn paired_g1_gate_stops_at_second_group_threshold() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            for filter in [PilResizeFilter::Bicubic, PilResizeFilter::Bilinear] {
+                let mut prev_g = None;
+                let mut found_exact_edge = false;
+                for out_w in (40..=200).rev() {
+                    let k = FixedKernel::new(200, out_w, filter, KernelQuantization::TorchUint8);
+                    let s = SplitTaps::of_width::<3>(&k);
+                    if !s.whole {
+                        continue;
+                    }
+                    let g = s.pairs / 2;
+                    if prev_g == Some(1) && g == 2 {
+                        // Test exact G==1 width and the adjacent G==2 width one pixel smaller.
+                        for (w, want_g) in [(out_w + 1, 1usize), (out_w, 2usize)] {
+                            let (g3, c3, _, _) = check_case::<3>(
+                                (200, w),
+                                (4, 0, 4),
+                                filter,
+                                KernelQuantization::TorchUint8,
+                                w,
+                            );
+                            let (g4, c4, _, _) = check_case::<4>(
+                                (200, w),
+                                (4, 0, 4),
+                                filter,
+                                KernelQuantization::TorchUint8,
+                                w + 3,
+                            );
+                            assert_eq!((g3, g4), (want_g, want_g));
+                            if want_g == 1 {
+                                assert!(c3 > 0 && c4 > 0, "G==1 at out_w={w} must run paired");
+                            } else {
+                                assert_eq!(
+                                    (c3, c4),
+                                    (0, 0),
+                                    "G==2 at out_w={w} must stay on single-row walk"
+                                );
+                            }
+                        }
+                        found_exact_edge = true;
+                        break;
+                    }
+                    prev_g = Some(g);
+                }
+                assert!(
+                    found_exact_edge,
+                    "filter={filter:?} did not cross G==1 -> G==2 boundary"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
