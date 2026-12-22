@@ -2814,7 +2814,7 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
 }
 
 #[test]
-fn should_submit_ready_recovery_preserves_no_source() {
+fn should_submit_ready_recovery_replaces_sibling_no_source() {
     let failures = TokenizerLoadFailures::new();
     let registry = TokenizerRegistry::new();
     let workers = WorkerRegistry::new();
@@ -2829,13 +2829,14 @@ fn should_submit_ready_recovery_preserves_no_source() {
     assert!(failures.record("m", TokenizerLoadFailure::NoSource));
     assert!(failures.blocks_no_source_reconcile("m"));
     assert!(
-        !failures.should_submit_ready_recovery("m", rec.clone()),
-        "Ready recovery must not override terminal NoSource"
+        failures.should_submit_ready_recovery("m", rec.clone()),
+        "a sourced worker going Ready must replace a sibling's NoSource"
     );
-    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
 
     failures.load_started_job("m", "j-1", ("/src/m".to_owned(), None));
     assert!(failures.blocks_no_source_reconcile("m"));
+    assert!(failures.blocks_reconcile("m", "/src/m", None));
+    assert!(!failures.blocks_reconcile("m", "/src/other", None));
     assert!(
         !failures.should_submit_reconcile("m", "/src/m", None, Some(rec.clone())),
         "reconcile must not submit a duplicate while the same candidate is in flight"
@@ -2850,5 +2851,93 @@ fn should_submit_ready_recovery_preserves_no_source() {
     assert_eq!(cand, ("/src/m".to_owned(), None));
 
     note_tokenizer_removed(&failures, &workers, "m");
+    assert!(failures.blocks_reconcile("m", "/src/m", None));
     assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec)));
+}
+
+#[tokio::test]
+async fn should_submit_reconcile_caps_lag_rearming_at_one_per_worker_per_failure_chain() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (w1, worker1) = register_ready_grpc_worker(&workers, "grpc://lag-cap-1:30000", "m");
+    let (w2, worker2) = register_ready_grpc_worker(&workers, "grpc://lag-cap-2:30000", "m");
+    let cand = ("/src/m".to_owned(), None);
+    let rec1 = PendingReadyRecovery {
+        worker_id: w1,
+        worker: Arc::downgrade(&worker1),
+        candidate: cand.clone(),
+    };
+    let rec2 = PendingReadyRecovery {
+        worker_id: w2,
+        worker: Arc::downgrade(&worker2),
+        candidate: cand.clone(),
+    };
+
+    failures.load_started_job("m", "j-1", cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec1.clone())));
+    let (h1, h1_cand) = failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-1"), "fail-1", |_| true)
+        .expect("first lag during initial load must arm one retry");
+    assert_eq!(h1_cand, cand);
+
+    failures.load_started_job("m", &h1, cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec1.clone())));
+    assert!(
+        failures
+            .finish_failed_load(&registry, &workers, "m", Some(&h1), "fail-2", |_| true)
+            .is_none(),
+        "second lag during handoff retry must not arm a third attempt for the same worker"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("fail-2".to_owned()))
+    );
+
+    failures.load_started_job("m", "j-2", cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec1.clone())));
+    let (h2, _) = failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-2"), "fail-3", |_| true)
+        .expect("new failure chain after clear_flight must allow w1 to arm once again");
+    failures.load_started_job("m", &h2, cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec1.clone())));
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec2.clone())));
+    let (h3, _) = failures
+        .finish_failed_load(&registry, &workers, "m", Some(&h2), "fail-4", |_| true)
+        .expect("unconsumed sibling w2 must still get its one lag retry");
+    failures.load_started_job("m", &h3, cand.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec1.clone())));
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec2)));
+    assert!(
+        failures
+            .finish_failed_load(&registry, &workers, "m", Some(&h3), "fail-5", |_| true)
+            .is_none(),
+        "once both workers are consumed in the failure chain, a third lag must not arm another retry"
+    );
+
+    let cand_b = ("/src/b".to_owned(), None);
+    let rec1_b = PendingReadyRecovery {
+        candidate: cand_b.clone(),
+        ..rec1.clone()
+    };
+    failures.load_started_job("m", "j-ok", cand.clone());
+    failures.load_started_job("m", "j-sib", cand_b.clone());
+    assert!(!failures.should_submit_reconcile("m", "/src/m", None, Some(rec1)));
+    registry
+        .load("j-ok", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-ok"));
+    assert!(registry.remove_by_id("j-ok").is_some());
+    assert!(!failures.should_submit_reconcile("m", "/src/b", None, Some(rec1_b)));
+    assert!(
+        failures
+            .finish_failed_load(&registry, &workers, "m", Some("j-sib"), "fail-sib", |_| {
+                true
+            })
+            .is_some(),
+        "successful load must clear consumed reconcile workers even with a sibling job in flight"
+    );
 }

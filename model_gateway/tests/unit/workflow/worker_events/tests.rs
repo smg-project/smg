@@ -85,7 +85,7 @@ type TokenizerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 struct AttemptGate {
     fail_up_to: usize,
-    pause_on: usize,
+    pause_on: &'static [usize],
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -183,7 +183,7 @@ impl TokenSpeedScheduler for TokenizerStubEngine {
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(gate) = &self.gate {
-            if call == gate.pause_on {
+            if gate.pause_on.contains(&call) {
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
@@ -1303,7 +1303,7 @@ async fn status_changed_to_ready_while_load_in_flight_retries_once_on_final_fail
         bundle,
         AttemptGate {
             fail_up_to: 3,
-            pause_on: 3,
+            pause_on: &[3],
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
         },
@@ -1736,7 +1736,7 @@ async fn controller_pending_grpc_worker_retries_failed_get_tokenizer_on_pending_
         Arc::clone(&healthy),
         Some(AttemptGate {
             fail_up_to: 3,
-            pause_on: 4,
+            pause_on: &[4],
             entered: Arc::clone(&retry_entered),
             release: Arc::clone(&retry_release),
         }),
@@ -1828,8 +1828,8 @@ async fn controller_pending_grpc_worker_retries_failed_get_tokenizer_on_pending_
 }
 
 #[tokio::test]
-async fn status_changed_to_ready_preserves_no_source_and_removed_and_ignores_non_ready_transitions()
-{
+async fn status_changed_to_ready_replaces_sibling_no_source_keeps_sourceless_and_removed_and_ignores_non_ready(
+) {
     use tracing::Level;
 
     let warns = LinesAtWarnOrAbove::default();
@@ -1850,7 +1850,7 @@ async fn status_changed_to_ready_preserves_no_source_and_removed_and_ignores_non
         Arc::new(AtomicBool::new(false)),
         Some(AttemptGate {
             fail_up_to: 10,
-            pause_on: 99,
+            pause_on: &[],
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
         }),
@@ -1890,29 +1890,41 @@ async fn status_changed_to_ready_preserves_no_source_and_removed_and_ignores_non
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::Ready);
         wait_for_event_fence(&app, "no-source-pending-ready").await;
+        tokio::time::timeout(WAIT, async {
+            while app.tokenizer_load_failures.in_flight_count(&model_id) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Pending -> Ready reload settled");
         assert!(
-            !app.tokenizer_registry.contains(&model_id),
-            "Pending -> Ready must not reload a model recorded as NoSource"
+            app.tokenizer_registry.contains(&model_id),
+            "sourced worker Pending -> Ready must replace a sibling's NoSource"
         );
-        assert_eq!(
-            app.tokenizer_load_failures.get(&model_id),
-            Some(TokenizerLoadFailure::NoSource)
-        );
+        assert_eq!(app.tokenizer_load_failures.get(&model_id), None);
 
+        assert!(app.tokenizer_registry.remove(&model_id).is_some());
+        assert!(app
+            .tokenizer_load_failures
+            .record(&model_id, TokenizerLoadFailure::NoSource));
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::NotReady);
         wait_for_event_fence(&app, "no-source-not-ready").await;
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::Ready);
         wait_for_event_fence(&app, "no-source-not-ready-to-ready").await;
+        tokio::time::timeout(WAIT, async {
+            while app.tokenizer_load_failures.in_flight_count(&model_id) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("NotReady -> Ready reload settled");
         assert!(
-            !app.tokenizer_registry.contains(&model_id),
-            "NotReady -> Ready must not reload a model recorded as NoSource"
+            app.tokenizer_registry.contains(&model_id),
+            "sourced worker NotReady -> Ready must replace a sibling's NoSource"
         );
-        assert_eq!(
-            app.tokenizer_load_failures.get(&model_id),
-            Some(TokenizerLoadFailure::NoSource)
-        );
+        assert_eq!(app.tokenizer_load_failures.get(&model_id), None);
 
         let wildcard = Arc::new(
             BasicWorkerBuilder::new("grpc://wildcard-guard:30001")
@@ -1962,6 +1974,7 @@ async fn status_changed_to_ready_preserves_no_source_and_removed_and_ignores_non
             Some(TokenizerLoadFailure::NoSource)
         );
 
+        assert!(app.tokenizer_registry.remove(&model_id).is_some());
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::Pending);
         wait_for_event_fence(&app, "removed-prep").await;
@@ -2076,7 +2089,7 @@ async fn broadcast_lag_during_in_flight_pending_load_retries_once_for_standing_r
         bundle,
         AttemptGate {
             fail_up_to: 3,
-            pause_on: 3,
+            pause_on: &[3],
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
         },
@@ -2161,6 +2174,129 @@ async fn broadcast_lag_during_in_flight_pending_load_retries_once_for_standing_r
         assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 0);
         assert_eq!(app.tokenizer_load_failures.get(MODEL), None);
         wait_for_readiness_ok(&app, &state).await;
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    engine_handle.abort();
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn broadcast_lag_during_handoff_retry_does_not_arm_third_attempt() {
+    const MODEL: &str = "/engine-only/double-lag-capped";
+    let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir = chat_tokenizer_dir();
+    let bundle = bundle_from_dir(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (engine_addr, engine_handle) = spawn_gated_tokenizer_engine(
+        Arc::clone(&calls),
+        bundle,
+        AttemptGate {
+            fail_up_to: 12,
+            pause_on: &[3, 6],
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+    )
+    .await;
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _) = start_followed_gateway(gateway_addr, None).await;
+        wait_for_event_fence(&app, "double-lag-start").await;
+
+        let churn = Arc::new(
+            BasicWorkerBuilder::new("http://double-lag-churn:8000")
+                .model(ModelCard::new("double-lag-churn-model"))
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let churn_id = app
+            .worker_registry
+            .register(churn)
+            .expect("register churn worker");
+
+        let worker = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{engine_addr}"))
+                .model(ModelCard::new(MODEL))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Pending)
+                .build(),
+        );
+        let worker_id = app
+            .worker_registry
+            .register(worker)
+            .expect("register pending worker");
+
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .expect("final attempt of initial load entered");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
+
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::Ready);
+        for step in 0..1100 {
+            let next = if step % 2 == 0 {
+                WorkerStatus::NotReady
+            } else {
+                WorkerStatus::Ready
+            };
+            app.worker_registry.transition_status(&churn_id, next);
+        }
+        wait_for_event_fence(&app, "double-lag-1-done").await;
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        release.notify_one();
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .expect("final attempt of handoff retry entered");
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
+
+        for step in 0..1100 {
+            let next = if step % 2 == 0 {
+                WorkerStatus::NotReady
+            } else {
+                WorkerStatus::Ready
+            };
+            app.worker_registry.transition_status(&churn_id, next);
+        }
+        wait_for_event_fence(&app, "double-lag-2-done").await;
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        release.notify_one();
+        tokio::time::timeout(WAIT, async {
+            while app.tokenizer_load_failures.get(MODEL).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("handoff retry settled to terminal failure");
+        wait_for_event_fence(&app, "double-lag-settled").await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            6,
+            "second lag during handoff retry must not arm a third attempt"
+        );
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 0);
+        assert!(!app.tokenizer_registry.contains(MODEL));
+        assert!(matches!(
+            app.tokenizer_load_failures.get(MODEL),
+            Some(TokenizerLoadFailure::Failed(_))
+        ));
         stop.send(()).expect("stop controller");
     };
     let (served, ()) = tokio::join!(serve, run);

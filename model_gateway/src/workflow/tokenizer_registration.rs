@@ -168,6 +168,7 @@ struct ModelLoadState {
     deferred_error: Option<String>,
     active_candidates: HashMap<String, TokenizerCandidate>,
     pending_recoveries: VecDeque<PendingReadyRecovery>,
+    reconcile_armed_workers: HashSet<WorkerId>,
 }
 
 impl ModelLoadState {
@@ -195,6 +196,7 @@ impl ModelLoadState {
         self.deferred_error = None;
         self.active_candidates.clear();
         self.pending_recoveries.clear();
+        self.reconcile_armed_workers.clear();
     }
 
     fn retire_job(&mut self, job_id: Option<&str>) {
@@ -233,6 +235,7 @@ impl ModelLoadState {
     ) -> Option<(String, TokenizerCandidate)> {
         while let Some(r) = self.pending_recoveries.pop_front() {
             if is_ready(&r) {
+                self.reconcile_armed_workers.insert(r.worker_id);
                 self.pending_recoveries
                     .retain(|x| x.candidate != r.candidate);
                 let handoff_id = TokenizerRegistry::generate_id();
@@ -453,6 +456,7 @@ impl TokenizerLoadFailures {
     pub(crate) fn record_removed(&self, model: &str) -> bool {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.pending_recoveries.clear();
+        state.reconcile_armed_workers.clear();
         if state.has_active() {
             state.removed_during_flight = true;
             state.pending_failure = None;
@@ -504,6 +508,7 @@ impl TokenizerLoadFailures {
         state.pending_failure = None;
         state.failure = None;
         state.pending_recoveries.clear();
+        state.reconcile_armed_workers.clear();
         false
     }
 
@@ -532,15 +537,11 @@ impl TokenizerLoadFailures {
     /// Skip reconciliation for `model` only if removed or the same `(source, tpl)` is in flight.
     #[cfg(test)]
     pub(crate) fn blocks_reconcile(&self, model: &str, source: &str, tpl: Option<&str>) -> bool {
-        self.by_model.get(model).is_some_and(|s| {
-            s.is_removed()
-                || (s.in_flight > 0
-                    && s.active_candidates
-                        .values()
-                        .any(|(src, t)| src == source && t.as_deref() == tpl))
-        })
+        !self.should_submit_reconcile(model, source, tpl, None)
     }
 
+    /// Return `true` to submit immediately; while the same `(source, tpl)` is in flight, arm at
+    /// most one `ready_recovery` per worker per failure chain and return `false`.
     pub(crate) fn should_submit_reconcile(
         &self,
         model: &str,
@@ -560,15 +561,17 @@ impl TokenizerLoadFailures {
                 .any(|(src, t)| src == source && t.as_deref() == tpl);
         if same_in_flight {
             if let Some(recovery) = ready_recovery {
-                s.remember_ready_recovery(recovery);
+                if s.reconcile_armed_workers.insert(recovery.worker_id.clone()) {
+                    s.remember_ready_recovery(recovery);
+                }
             }
             return false;
         }
         true
     }
 
-    /// Return `true` to submit immediately; skip `Removed` and `NoSource`, and remember `recovery`
-    /// under lock while a load or restore is active.
+    /// Return `true` to submit immediately; if a load or restore is active, remember `recovery`
+    /// under lock.
     pub(crate) fn should_submit_ready_recovery(
         &self,
         model: &str,
@@ -577,7 +580,7 @@ impl TokenizerLoadFailures {
         let Some(mut s) = self.by_model.get_mut(model) else {
             return true;
         };
-        if s.is_removed() || matches!(s.failure, Some(TokenizerLoadFailure::NoSource)) {
+        if s.is_removed() {
             return false;
         }
         if !s.has_active() {
@@ -637,11 +640,13 @@ impl TokenizerLoadFailures {
             s.removed_during_flight = false;
             s.pending_failure = None;
             s.pending_recoveries.clear();
+            s.reconcile_armed_workers.clear();
             if !s.has_active() {
                 s.clear_flight();
             }
         } else if removed {
             s.pending_recoveries.clear();
+            s.reconcile_armed_workers.clear();
             if s.has_active() {
                 s.removed_during_flight = true;
             } else {
