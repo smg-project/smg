@@ -34,9 +34,12 @@ const ADDED: [&str; 7] = [
     "<｜latest_reminder｜>",
 ];
 
-/// A byte-level BPE over the 256 byte characters (no merges) with the
-/// control tokens above, served by the V4.1 renderer.
-fn v41_like(added: &[&str]) -> HuggingFaceTokenizer {
+fn v41_like_with(
+    added: impl IntoIterator<Item = AddedToken>,
+    lowercase: bool,
+) -> HuggingFaceTokenizer {
+    use tokenizers::normalizers::Lowercase;
+
     let mut alphabet: Vec<char> = ByteLevelPreTokenizer::alphabet().into_iter().collect();
     alphabet.sort_unstable();
     let mut vocab = Vocab::default();
@@ -48,6 +51,11 @@ fn v41_like(added: &[&str]) -> HuggingFaceTokenizer {
         .build()
         .expect("a byte-level model");
     let mut tokenizer = HfTokenizer::new(model);
+    if lowercase {
+        tokenizer
+            .with_normalizer(Some(Lowercase))
+            .expect("lowercase");
+    }
     tokenizer.with_pre_tokenizer(Some(
         ByteLevelPreTokenizer::default().add_prefix_space(false),
     ));
@@ -55,17 +63,22 @@ fn v41_like(added: &[&str]) -> HuggingFaceTokenizer {
     tokenizer
         .add_special_tokens(SPECIAL.map(|token| AddedToken::from(token, true)))
         .expect("special tokens");
-    tokenizer
-        .add_tokens(
-            added
-                .iter()
-                .map(|token| AddedToken::from(*token, false).normalized(true)),
-        )
-        .expect("added tokens");
+    tokenizer.add_tokens(added).expect("added tokens");
     let mut wrapped = HuggingFaceTokenizer::from_tokenizer(tokenizer);
     wrapped.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
     wrapped.profile = wrapped.renderer.profile();
     wrapped
+}
+
+/// A byte-level BPE over the 256 byte characters (no merges) with the
+/// control tokens above, served by the V4.1 renderer.
+fn v41_like(added: &[&str]) -> HuggingFaceTokenizer {
+    v41_like_with(
+        added
+            .iter()
+            .map(|token| AddedToken::from(*token, false).normalized(true)),
+        false,
+    )
 }
 
 /// The same vocabulary served by the V4 renderer.
@@ -1416,6 +1429,116 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
             .expect("plain encode");
         assert_eq!(&ids[2..ids.len() - 2], plain.get_ids(), "{typed}");
         assert_eq!(tok.decode(&ids, false).expect("decode"), text, "{typed}");
+    }
+}
+
+#[test]
+fn flagged_and_normalized_controls_bypass_ranges_equal_fast_road() {
+    #[derive(Clone, Copy)]
+    enum Flag {
+        None,
+        Lstrip,
+        Rstrip,
+        SingleWord,
+    }
+
+    let make = |renderer: Renderer, flag: Flag, lowercase: bool| {
+        let mut tok = v41_like_with(
+            ADDED.iter().map(|&t| {
+                let entry = AddedToken::from(t, false).normalized(true);
+                match (flag, t) {
+                    (Flag::Lstrip, "<｜Assistant｜>") => entry.lstrip(true),
+                    (Flag::Rstrip, "<｜User｜>") => entry.rstrip(true),
+                    (Flag::SingleWord, "<｜User｜>") => entry.single_word(true),
+                    _ => entry,
+                }
+            }),
+            lowercase,
+        );
+        tok.renderer = renderer;
+        tok.profile = tok.renderer.profile();
+        tok
+    };
+
+    let cases = [
+        ("lstrip", Flag::Lstrip, false, "hello ", None),
+        ("rstrip", Flag::Rstrip, false, " hello", None),
+        (
+            "single_word",
+            Flag::SingleWord,
+            false,
+            "hello",
+            Some("word"),
+        ),
+        ("lowercase_norm", Flag::None, true, "a</THINK>b", None),
+    ];
+
+    for (renderer_name, renderer) in [
+        ("v32", Renderer::DeepseekV32),
+        ("v4", Renderer::DeepseekV4),
+        (
+            "v41",
+            Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled),
+        ),
+    ] {
+        let plain = make(renderer, Flag::None, false);
+        let fast0 = ControlMatcher::ranges_equal_fast_calls();
+        let ok_plain = plain
+            .apply_chat_template_with_encoding(
+                &[json!({"role": "user", "content": "hello"})],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{renderer_name}/plain: {e}"));
+        assert!(
+            matches!(ok_plain.encoding, PromptEncoding::FromText),
+            "{renderer_name}/plain must take FromText"
+        );
+        assert_eq!(
+            ControlMatcher::ranges_equal_fast_calls(),
+            fast0 + 1,
+            "{renderer_name}/plain must take ranges_equal fast road"
+        );
+
+        for (name, flag, lowercase, content, prefix) in cases {
+            let tok = make(renderer, flag, lowercase);
+            let fast_before = ControlMatcher::ranges_equal_fast_calls();
+            let out = tok
+                .apply_chat_template_with_encoding(
+                    &[json!({"role": "user", "content": content})],
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        ..Default::default()
+                    },
+                    prefix,
+                )
+                .unwrap_or_else(|e| panic!("{renderer_name}/{name}: {e}"));
+            assert!(
+                matches!(out.encoding, PromptEncoding::Deferred(_)),
+                "{renderer_name}/{name}: flagged/normalized control must defer"
+            );
+            assert_eq!(
+                ControlMatcher::ranges_equal_fast_calls(),
+                fast_before,
+                "{renderer_name}/{name}: flagged/normalized control must not enter ranges_equal fast road"
+            );
+            let ids = ids_of(&tok, out);
+            assert!(
+                !ids.is_empty(),
+                "{renderer_name}/{name}: deferred encode must produce ids"
+            );
+            if lowercase {
+                let expected_close = usize::from(matches!(renderer, Renderer::DeepseekV32));
+                assert_eq!(
+                    count(&ids, id(&tok, "</think>")),
+                    expected_close,
+                    "{renderer_name}/{name}: client </THINK> must not emit </think> control id"
+                );
+            }
+        }
     }
 }
 

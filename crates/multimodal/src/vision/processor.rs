@@ -182,7 +182,8 @@ pub trait VisionPreProcessor: Send + Sync {
     }
 
     /// `None` when the processor cannot write `dtype` in one pass, leaving the caller `preprocess`;
-    /// a `Wire` carries the bytes `preprocess` followed by a write in `dtype` would produce.
+    /// a `Wire` carries the bytes `preprocess` followed by a write in `dtype` would produce, except
+    /// in `float32` for a processor whose own documentation names its rounding gap from the wire.
     fn preprocess_wire(
         &self,
         _images: &[&DynamicImage],

@@ -46,7 +46,7 @@ use crate::{
         RefusedPlaces,
     },
     stages::Lifecycle,
-    tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
+    tracking::lease::{Lease, LeaseId, LeaseKind, ReleaseReason, Side, DISPATCH_TTL},
 };
 
 mod partners;
@@ -1537,6 +1537,19 @@ fn first_decode(held: &Target) -> Option<(WorkerId, u16)> {
     held.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank))
 }
 
+fn credit_decode(
+    (counts, issued): (&Engine, &Lease),
+    decision: &Decision,
+    booked: Option<lease_events::BookingKey>,
+) {
+    if let Some(target) = lease_events::decode_target(decision) {
+        match booked {
+            Some(key) => counts.decode_issued_booked(issued, &target, || true, key),
+            None => counts.decode_issued(issued, &target, || true),
+        }
+    }
+}
+
 pub(super) fn issue_decode(
     counts: &Engine,
     engine: impl Issuing,
@@ -1551,12 +1564,7 @@ pub(super) fn issue_decode(
             issued_micros: now_micros,
             ..decode
         };
-        if let Some(target) = lease_events::decode_target(decision) {
-            match booked {
-                Some(key) => counts.decode_issued_booked(&issued, &target, || true, (key, true)),
-                None => counts.decode_issued(&issued, &target, || true),
-            }
-        }
+        credit_decode((counts, &issued), decision, booked);
         engine.decision_issued(&issued, decision);
     }
     Some(decode)
@@ -1585,8 +1593,21 @@ fn issue_decode_caught(
     told.unwrap_or_else(|| decode_side(facts, decision, prefill.0))
 }
 
-/// Notify only the issuing generation's stages. Use this path for all decode
-/// issues if an admission keeps bookings. In the lease's own document, end the decode
+fn decode_held(own: Loaded<'_, '_>, first: &Decision, lease: &Lease, current: bool, heard: bool) {
+    let (doc, engine) = (own.document, own.document.spec.engine());
+    if current && doc.settles {
+        hold::decode_taken_charged(own, first, lease, !heard);
+    } else if heard {
+        if current || !engine.admitted().is_some_and(|a| a.reads_sends()) {
+            hold::decode_taken(own, first, lease);
+        }
+    } else {
+        hold::decode_kept(own, first, lease);
+    }
+}
+
+/// Notify only the issuing generation's stages on direct (`DEFER = false`) decode
+/// calls; deferred calls use [`commit_decode`]. In the lease's own document, end the decode
 /// booking if send counts take it at issue. A side hidden from its profile by
 /// a session rule stays booked until send. With token limits, also record the
 /// current generation's issue for settlement.
@@ -1610,19 +1631,88 @@ fn issue_decode_apart(
         issue_decode_caught(own, stood, facts, decision, (lease, booked))
     };
     if issued.is_some() {
-        if current && document.settles {
-            let kept = !lease_events::stages_hear(decision, Side::Decode);
-            hold::decode_taken_charged(own, first, lease, kept);
-        } else if lease_events::stages_hear(decision, Side::Decode) {
-            if current || !engine.admitted().is_some_and(|a| a.reads_sends()) {
-                hold::decode_taken(own, first, lease);
-            }
-        } else {
-            hold::decode_kept(own, first, lease);
-        }
-        own.wake_owed(document);
+        let heard = lease_events::stages_hear(decision, Side::Decode);
+        decode_held(own, first, lease, current, heard);
+        own.word_caught(|| own.wake_owed(document));
     }
     issued
+}
+
+#[cold]
+#[inline(never)]
+fn issue_decode_stages(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    decision: &Decision,
+    prefill: &Lease,
+) -> Option<Lease> {
+    let decode = decode_side(facts, decision, prefill)?;
+    if lease_events::stages_hear(decision, Side::Decode) {
+        let issued = Lease {
+            issued_micros: facts.now_micros,
+            ..decode
+        };
+        let doc = own.document;
+        own.word_caught(|| {
+            if prefill.generation == doc.spec.generation() {
+                doc.spec.engine().decision_issued(&issued, decision);
+            } else {
+                doc.stood_at(prefill.generation)
+                    .decision_issued(&issued, decision);
+            }
+        });
+    }
+    Some(decode)
+}
+
+/// Completes a decode call decided under `DEFER` once its walk accepts; a rejected walk calls
+/// [`release_decode`] instead, under the same document.
+#[cold]
+#[inline(never)]
+pub(super) fn commit_decode(
+    own: Loaded<'_, '_>,
+    answer: &DecideOutcome,
+    (first, lease): (&Decision, &Lease),
+    now_micros: u64,
+) {
+    let Some(leased) = answer.lease else { return };
+    let (doc, engine, decision) = (own.document, own.document.spec.engine(), &answer.decision);
+    let in_line = lease.generation == doc.tells_in_line();
+    let heard = lease_events::stages_hear(decision, Side::Decode);
+    if heard {
+        let issued = Lease {
+            issued_micros: now_micros,
+            ..leased.lease
+        };
+        let booked = (!in_line)
+            .then(|| lease_events::booked(first, lease).map(|key| (lease.generation, key)))
+            .flatten();
+        own.word_caught(|| credit_decode((engine, &issued), decision, booked));
+    }
+    if !in_line {
+        let current = lease.generation == doc.spec.generation();
+        own.word_caught(|| decode_held(own, first, lease, current, heard));
+    }
+    own.word_caught(|| own.decode_listed(answer));
+    if !in_line {
+        own.word_caught(|| own.wake_owed(doc));
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn release_decode(own: Loaded<'_, '_>, unsent: &HeldDecision<'_>) {
+    let Some(decode) = lease_events::decode_lent(unsent) else {
+        return;
+    };
+    let (doc, reason) = (own.document, ReleaseReason::CommitFailed);
+    own.word_caught(|| match unsent.lease.generation == doc.spec.generation() {
+        true if doc.hears_leases() => doc.spec.engine().released(&decode, reason),
+        true => {}
+        false => doc
+            .stood_at(unsent.lease.generation)
+            .released(&decode, reason),
+    });
 }
 
 #[inline]
@@ -1837,7 +1927,7 @@ pub(super) fn decided<'p, 'h>(
         }
     };
     let flags = late.map_or(AskFlags::NONE, Made::flags);
-    decided_beside(
+    decided_beside::<false>(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
         flags, shadowed, answer,
     );
@@ -1897,7 +1987,7 @@ fn judged_first<'m>(
     clippy::too_many_arguments,
     reason = "a pair's decode call as its host takes it, its maker's three words and its trace's word"
 )]
-pub(super) fn decided_again<'p, 'h>(
+pub(super) fn decided_again<'p, 'h, const DEFER: bool>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
@@ -1915,7 +2005,7 @@ pub(super) fn decided_again<'p, 'h>(
     let mut answer = unanswered();
     let (held, into) = (Some(held), &mut answer);
     let flags = AskFlags::NONE;
-    decided_beside(
+    decided_beside::<DEFER>(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, lends, unread,
         flags, shadowed, into,
     );
@@ -1927,7 +2017,7 @@ pub(super) fn decided_again<'p, 'h>(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its controller's word, its shadows' word and its answer's room"
 )]
-fn decided_beside<'p, 'h>(
+fn decided_beside<'p, 'h, const DEFER: bool>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
@@ -1959,7 +2049,7 @@ fn decided_beside<'p, 'h>(
     }
     let keyed = !request.facts.session_key.is_none();
     let owed = request.constraints.decode_later || own.document.hears_leases_of_pair(keyed);
-    issued(own, request, answer, held, now, owed);
+    issued(own, request, answer, held.map(|h| (h, DEFER)), now, owed);
 }
 
 #[cold]
@@ -2175,7 +2265,7 @@ pub(super) fn issued(
     own: Loaded<'_, '_>,
     request: &Request<'_>,
     outcome: &mut DecideOutcome,
-    held: Option<&HeldDecision<'_>>,
+    held: Option<(&HeldDecision<'_>, bool)>,
     now: Instant,
     owed: bool,
 ) {
@@ -2187,7 +2277,9 @@ pub(super) fn issued(
             let id = LeaseId(own.leases.0.fetch_add(1, Ordering::Relaxed) + 1);
             issue_caught(own, facts, decision, id, later)
         }),
-        Some(held) => {
+        Some((held, true)) => issue_decode_stages(own, facts, decision, held.lease)
+            .map(|decode| (decode, decode.session)),
+        Some((held, false)) => {
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
                 let engine = document.spec.engine();
@@ -2203,11 +2295,11 @@ pub(super) fn issued(
         due: now + DISPATCH_TTL,
     });
     outcome.decode_session = issued.map_or(Session::NONE, |(_, session)| session);
-    let first = held.and_then(|held| held.decision.pick());
+    let first = held.and_then(|(held, _)| held.decision.pick());
     if let (Decision::Pick(pick), Some(first)) = (&mut outcome.decision, first) {
         pick.targets.placed_as(&first.targets);
     }
-    if let Some(held) = held {
+    if let Some((held, _)) = held {
         let (key, at) = (outcome.decode_session, facts.now_micros);
         date_decode_claim(
             own,
