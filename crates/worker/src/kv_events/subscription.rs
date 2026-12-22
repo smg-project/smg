@@ -261,19 +261,13 @@ impl<S: KvEventSink> Role<'_, S> {
         }
     }
 
-    /// Rank 0's last applied sequence and publisher incarnation as the sink holds them (the
-    /// servicers replay rank 0's publisher); `(0, 0)` where the sink has no cursor or feeds no sink.
-    fn resume_cursor(self) -> (u64, u64) {
-        match self {
-            Self::Index { sink, id } => sink.cursor(id, 0).map_or((0, 0), |cursor| {
-                (cursor.applied, cursor.publisher_incarnation)
-            }),
-            Self::Loads => (0, 0),
-        }
-    }
-
+    /// Rank 0's last applied sequence as the sink holds it (the servicers replay rank 0's
+    /// publisher); 0 where the sink has no cursor or the stream feeds no sink.
     fn resume_sequence(self) -> u64 {
-        self.resume_cursor().0
+        match self {
+            Self::Index { sink, id } => sink.cursor(id, 0).map_or(0, |cursor| cursor.applied),
+            Self::Loads => 0,
+        }
     }
 }
 
@@ -286,6 +280,22 @@ struct WorkerSubscription<'a, S: KvEventSink> {
     load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
     wake: Option<&'a Arc<tokio::sync::Notify>>,
     avail: &'a parking_lot::Mutex<()>,
+    incarnation: AtomicU64,
+}
+
+impl<S: KvEventSink> WorkerSubscription<'_, S> {
+    fn resume_cursor(&self) -> (u64, u64) {
+        match self.role {
+            Role::Index { sink, id } => match sink.cursor(id, 0) {
+                Some(c) if c.publisher_incarnation != 0 => (c.applied, c.publisher_incarnation),
+                c => (
+                    c.map_or(0, |c| c.applied),
+                    self.incarnation.load(Ordering::Relaxed),
+                ),
+            },
+            Role::Loads => (0, 0),
+        }
+    }
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -421,6 +431,7 @@ impl Rounds {
             load_sink: load_sink.as_ref(),
             wake: wake.as_ref(),
             avail,
+            incarnation: AtomicU64::new(0),
         };
 
         // A panic inside a round is held until the sink has heard that the worker left, so its
@@ -471,6 +482,7 @@ impl Rounds {
                 load_sink: load_sink.as_ref(),
                 wake: wake.as_ref(),
                 avail,
+                incarnation: AtomicU64::new(0),
             };
             if retry_loads {
                 backoff.reset();
@@ -638,7 +650,7 @@ impl Rounds {
             }
         };
 
-        let (start_seq, publisher_incarnation) = sub.role.resume_cursor();
+        let (start_seq, publisher_incarnation) = sub.resume_cursor();
         // Enable the load timeline on every member before opening the stream, so even the first
         // pushed record reconciles against retained history.
         if sub.load_sink.and_then(Weak::upgrade).is_some() {
@@ -700,6 +712,7 @@ impl Rounds {
                     );
                     if let Role::Index { sink, id } = sub.role {
                         sink.resync(id, None, ResyncReason::OutOfRange);
+                        sub.incarnation.store(0, Ordering::Relaxed);
                         if let Some(state) = sub.worker.runtime_state() {
                             state.record_kv_event_resync(ResyncReason::OutOfRange);
                         }
@@ -773,6 +786,7 @@ impl Rounds {
                     );
                     if let Role::Index { sink, id } = sub.role {
                         sink.resync(id, None, ResyncReason::DataLoss);
+                        sub.incarnation.store(0, Ordering::Relaxed);
                         if let Some(state) = sub.worker.runtime_state() {
                             state.record_kv_event_resync(ResyncReason::DataLoss);
                         }
@@ -862,8 +876,12 @@ impl Rounds {
             |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
         let result = match sub.role {
             Role::Index { sink, id } => {
-                let on_batch = |rank: u16| {
+                let on_batch = |rank: u16, batch: &KvEventBatch| {
                     applied = true;
+                    let inc = batch.publisher_incarnation;
+                    if inc != 0 || batch.snapshot.as_ref().is_some_and(|c| c.index == 0) {
+                        sub.incarnation.store(inc, Ordering::Relaxed);
+                    }
                     let roster = sub.roster.load();
                     if !roster.for_rank(i32::from(rank), liveness::on_contact) {
                         liveness::on_contact(sub.worker);
@@ -934,7 +952,7 @@ impl Rounds {
         sink: &S,
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
-        mut on_batch: impl FnMut(u16),
+        mut on_batch: impl FnMut(u16, &KvEventBatch),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
     ) -> StreamResult {
         use futures::StreamExt;
@@ -991,7 +1009,7 @@ impl Rounds {
             }
             match admit_batch(sink, id, rank, &batch) {
                 BatchOutcome::Applied => {
-                    on_batch(rank);
+                    on_batch(rank, &batch);
                     if let Some(state) = runtime {
                         let disposition = if batch.snapshot.is_some() {
                             KvBatchDisposition::Snapshot
@@ -1445,6 +1463,7 @@ mod tests {
                 load_sink: None,
                 wake: wake.as_ref(),
                 avail: &parking_lot::Mutex::new(()),
+                incarnation: AtomicU64::new(0),
             };
             let mut snapshot = None;
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1557,6 +1576,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: wake.as_ref(),
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
         let mut snapshot = None;
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1647,6 +1667,7 @@ mod tests {
                 load_sink: None,
                 wake: None,
                 avail: &parking_lot::Mutex::new(()),
+                incarnation: AtomicU64::new(0),
             };
             let (_keep, mut shutdown_rx) = oneshot::channel();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
@@ -1819,6 +1840,7 @@ mod tests {
             load_sink: None,
             wake: None,
             avail,
+            incarnation: AtomicU64::new(0),
         }
     }
 
@@ -2361,7 +2383,8 @@ mod tests {
             reason = "the case awaits the task to its end"
         )]
         let drain = tokio::spawn(async move {
-            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_, _| {}, |_, _| {})
+                .await
         });
         assert!(
             matches!(drain.await, Ok(StreamResult::Ended)),
@@ -2537,7 +2560,8 @@ mod tests {
         let stream = event_stream(&client).await;
         let sink = Said::default();
         let ended =
-            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await;
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_, _| {}, |_, _| {})
+                .await;
         assert!(matches!(ended, StreamResult::Ended), "the stream ends");
         assert_eq!(sink.calls(), ["admit 7 rank 0 seq 1"]);
     }
@@ -2701,7 +2725,7 @@ mod tests {
                             &sink,
                             7,
                             &mut snapshot,
-                            |_| taken.set(taken.get() + 1),
+                            |_, _| taken.set(taken.get() + 1),
                             |_, _| {},
                         );
                         most_in_a_poll(drain, &taken).await
@@ -2862,6 +2886,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
         let mut backoff = Backoff::new();
         let (_leave, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2905,6 +2930,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
         let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         monitor.flush_pushed_for_test();
@@ -2985,6 +3011,7 @@ mod tests {
             load_sink: Some(&weak_sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -3014,6 +3041,7 @@ mod tests {
             load_sink: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -3066,6 +3094,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
 
         for rank in 0..4_i32 {
@@ -3139,6 +3168,7 @@ mod tests {
             load_sink: Some(&shared_weak),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
         let load = EngineLoad {
             running_requests: 3,
@@ -3192,6 +3222,7 @@ mod tests {
             load_sink: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
 
         let drain_one = |batch: KvEventBatch| async {
@@ -3621,6 +3652,7 @@ mod tests {
             load_sink: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
         };
         let mut backoff = Backoff::with_seed(1);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -3656,5 +3688,137 @@ mod tests {
             .map(|f| f.publisher_incarnation)
             .collect();
         assert_eq!(seen_incarnations, vec![77, 99]);
+    }
+
+    #[tokio::test]
+    async fn shared_dp_stream_retains_incarnation_when_rank_zero_is_silent() {
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct RankCursorSink {
+            ranks: Mutex<HashMap<u16, KvCursor>>,
+            resyncs: Mutex<Vec<ResyncReason>>,
+        }
+
+        impl KvEventSink for RankCursorSink {
+            type Batch = KvEventBatch;
+            type Id = u8;
+
+            fn admit(&self, _: u8, rank: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                self.ranks.lock().unwrap().insert(
+                    rank,
+                    KvCursor {
+                        applied: facts.sequence,
+                        publisher_incarnation: facts.publisher_incarnation,
+                        replay_pending: false,
+                        degraded: false,
+                    },
+                );
+                BatchOutcome::Applied
+            }
+
+            fn reconnected(&self, _: u8) {}
+
+            fn resync(&self, _: u8, _: Option<u16>, reason: ResyncReason) {
+                self.resyncs.lock().unwrap().push(reason);
+                let mut ranks = self.ranks.lock().unwrap();
+                if reason == ResyncReason::SnapshotAbandoned {
+                    for cursor in ranks.values_mut() {
+                        cursor.applied = 0;
+                    }
+                } else {
+                    ranks.clear();
+                }
+            }
+
+            fn cursor(&self, _: u8, rank: u16) -> Option<KvCursor> {
+                self.ranks.lock().unwrap().get(&rank).copied()
+            }
+
+            fn removed(&self, _: u8) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let rank1_live = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(1),
+            publisher_incarnation: 77,
+            ..stored_batch(&[(1, 16)])
+        };
+        let rank1_partial_snapshot = KvEventBatch {
+            sequence_number: 9,
+            dp_rank: Some(1),
+            publisher_incarnation: 88,
+            snapshot: Some(KvSnapshotChunk {
+                index: 0,
+                count: 2,
+                ..Default::default()
+            }),
+            ..stored_batch(&[(2, 16)])
+        };
+        let rank1_new_life = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(1),
+            publisher_incarnation: 99,
+            ..stored_batch(&[(3, 16)])
+        };
+        let script = Script::Sequence(vec![
+            Script::Stream(vec![Ok(rank1_live)]),
+            Script::Refuse(Status::out_of_range("restarted after rank-1 batch")),
+            Script::Stream(vec![Ok(rank1_partial_snapshot)]),
+            Script::Refuse(Status::out_of_range("restarted after abandoned snapshot")),
+            Script::Stream(vec![Ok(rank1_new_life)]),
+        ]);
+        let (worker, engine) = connected(script);
+        let sink = Arc::new(RankCursorSink::default());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index {
+                sink: sink.as_ref(),
+                id: 1,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
+        };
+        let mut backoff = Backoff::with_seed(1);
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+
+        for expected in [
+            Round::Backoff,
+            Round::Again,
+            Round::Backoff,
+            Round::Again,
+            Round::Backoff,
+        ] {
+            let got = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+            assert_eq!(
+                std::mem::discriminant(&got),
+                std::mem::discriminant(&expected)
+            );
+        }
+
+        let calls: Vec<(u64, u64)> = engine
+            .calls()
+            .into_iter()
+            .map(|(req, _)| (req.start_sequence_number, req.publisher_incarnation))
+            .collect();
+        assert_eq!(calls, vec![(0, 0), (0, 77), (0, 0), (0, 88), (0, 0)]);
+        assert_eq!(
+            *sink.resyncs.lock().unwrap(),
+            vec![
+                ResyncReason::OutOfRange,
+                ResyncReason::Snapshot,
+                ResyncReason::SnapshotAbandoned,
+                ResyncReason::OutOfRange,
+            ]
+        );
     }
 }

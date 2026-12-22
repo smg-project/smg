@@ -112,7 +112,7 @@ impl WorkerStreamState {
 
     pub(super) fn abandon_snapshot(&mut self) -> bool {
         for cursor in self.ranks.values_mut() {
-            cursor.reset();
+            cursor.reset_sequence();
         }
         let progress = self.snapshot.take();
         if let Some(progress) = progress {

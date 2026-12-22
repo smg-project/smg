@@ -37,28 +37,29 @@ pub struct RankCursor {
 }
 
 impl RankCursor {
+    fn track_incarnation(&mut self, incarnation: u64) {
+        if incarnation != 0 {
+            self.incarnation = incarnation;
+        }
+    }
+
     /// What to do with the batch numbered `seq` ([`BatchAdmission`]); the first batch may start
     /// anywhere. A non-zero `incarnation` that differs from the observed one restarts the rank.
     pub fn admit(&mut self, seq: u64, clears: bool, incarnation: u64) -> BatchAdmission {
         let fresh = std::mem::replace(&mut self.fresh, false);
+        if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
+            self.resync_to(seq, false, incarnation);
+            return BatchAdmission::Restart;
+        }
         let Some(last) = self.applied else {
             self.applied = Some(seq);
-            self.incarnation = incarnation;
+            self.track_incarnation(incarnation);
             self.replay = None;
             return BatchAdmission::Apply;
         };
-        if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
-            self.applied = Some(seq);
-            self.incarnation = incarnation;
-            self.replay = None;
-            self.degraded = false;
-            return BatchAdmission::Restart;
-        }
         if seq == last + 1 {
             self.applied = Some(seq);
-            if incarnation != 0 {
-                self.incarnation = incarnation;
-            }
+            self.track_incarnation(incarnation);
             self.replay = None;
             return BatchAdmission::Apply;
         }
@@ -72,9 +73,7 @@ impl RankCursor {
                 return BatchAdmission::Stale;
             }
             self.applied = Some(seq);
-            if incarnation != 0 {
-                self.incarnation = incarnation;
-            }
+            self.track_incarnation(incarnation);
             self.replay = None;
             self.degraded = false;
             return BatchAdmission::Restart;
@@ -89,9 +88,7 @@ impl RankCursor {
         self.replay = None;
         self.degraded = !cleared;
         self.applied = Some(seq);
-        if incarnation != 0 {
-            self.incarnation = incarnation;
-        }
+        self.track_incarnation(incarnation);
         BatchAdmission::Unrecovered { missed, cleared }
     }
 
@@ -114,6 +111,13 @@ impl RankCursor {
     pub fn pending_gap(&self) -> u64 {
         self.replay
             .map_or(0, |(expected, received)| received - expected)
+    }
+
+    pub fn reset_sequence(&mut self) {
+        *self = Self {
+            incarnation: self.incarnation,
+            ..Self::default()
+        };
     }
 
     pub fn reset(&mut self) {

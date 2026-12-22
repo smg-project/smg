@@ -222,6 +222,59 @@ fn an_abandoned_snapshot_resets_cursors_after_the_sink_closed_its_snapshot() {
 }
 
 #[test]
+fn an_abandoned_snapshot_preserves_incarnation_and_clears_partial_blocks_on_new_life() {
+    let (index, sink, _row, id) = opened(None);
+    let chunk = KvEventBatch {
+        publisher_incarnation: 77,
+        snapshot: Some(KvSnapshotChunk {
+            index: 0,
+            count: 2,
+            ..Default::default()
+        }),
+        ..stored(9, 1_000, None)
+    };
+    assert_eq!(admit(&sink, id, &chunk), BatchOutcome::Applied);
+    assert_eq!(index.current_size(), 1);
+
+    sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+    assert_eq!(
+        sink.cursor(id, 0),
+        Some(KvCursor {
+            applied: 0,
+            publisher_incarnation: 77,
+            replay_pending: false,
+            degraded: false,
+        }),
+        "abandoned snapshot resets sequence to 0 while retaining publisher_incarnation"
+    );
+    assert_eq!(
+        index.current_size(),
+        1,
+        "partial snapshot blocks stay until cleared"
+    );
+
+    let new_life = KvEventBatch {
+        publisher_incarnation: 99,
+        ..stored(1, 2_000, None)
+    };
+    assert_eq!(admit(&sink, id, &new_life), BatchOutcome::Applied);
+    assert_eq!(
+        index.current_size(),
+        1,
+        "new-life batch after abandoned snapshot clears old partial blocks instead of stacking"
+    );
+    assert_eq!(
+        sink.cursor(id, 0),
+        Some(KvCursor {
+            applied: 1,
+            publisher_incarnation: 99,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
+}
+
+#[test]
 fn a_snapshots_start_said_ahead_changes_nothing_by_itself() {
     let (index, sink, _row, id) = opened(None);
     assert_eq!(

@@ -182,6 +182,8 @@ pub trait EngineConnection: Any + Send + Sync {
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
 
     /// Subscribe to the engine's KV cache events from `(start_seq, publisher_incarnation)` on.
+    /// The default drops the incarnation and resumes on sequence alone: a connection that speaks
+    /// or forwards `SubscribeKvEvents` overrides it, so a restarted relay refuses a stale cursor.
     async fn subscribe_kv_events_at(
         &self,
         start_seq: u64,

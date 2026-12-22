@@ -578,7 +578,11 @@ impl KvTables {
         let pending = if let Some(lane) = self.lane(id, rank) {
             let mut lane = lane.lock();
             let pending = lane.cursor.pending_gap();
-            lane.cursor.reset();
+            if reason == ResyncReason::SnapshotAbandoned {
+                lane.cursor.reset_sequence();
+            } else {
+                lane.cursor.reset();
+            }
             lane.degraded.store(false, Ordering::Relaxed);
             if reason != ResyncReason::SnapshotAbandoned {
                 if let Some(held) = &mut lane.held {

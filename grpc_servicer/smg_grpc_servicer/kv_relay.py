@@ -124,7 +124,6 @@ _U64_MASK = 0xFFFF_FFFF_FFFF_FFFF
 _I64_SIGN = 0x8000_0000_0000_0000
 _INVALID_GROUP_IDX = 2**32 - 1
 _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are the same bytes
-_PROCESS_INCARNATION = secrets.randbits(64) or 1
 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
 # The most physical copies of one block counted per record: the gateway's cap.
@@ -1453,9 +1452,11 @@ async def relay(
     import zmq.asyncio
 
     incarnation = (
-        _PROCESS_INCARNATION if publisher_incarnation is None else int(publisher_incarnation)
+        secrets.randbits(64) or 1 if publisher_incarnation is None else int(publisher_incarnation)
     )
-    if requested_incarnation and incarnation and requested_incarnation != incarnation:
+    if requested_incarnation and (
+        publisher_incarnation is None or (incarnation and requested_incarnation != incarnation)
+    ):
         await context.abort(
             grpc.StatusCode.OUT_OF_RANGE,
             f"KV event publisher incarnation {requested_incarnation} does not match current "
@@ -1492,8 +1493,13 @@ async def relay(
     )
     poll_timeout = poll_timeout_for(recorder, recv_timeout)
 
+    has_incarnation = (
+        bool(incarnation)
+        and "publisher_incarnation" in common_pb2.KvEventBatch.DESCRIPTOR.fields_by_name
+    )
+
     def stamped(proto: common_pb2.KvEventBatch) -> common_pb2.KvEventBatch:
-        if incarnation and "publisher_incarnation" in proto.DESCRIPTOR.fields_by_name:
+        if has_incarnation:
             proto.publisher_incarnation = incarnation
         return recorder.stamp(proto) if recorder is not None else proto
 
@@ -1537,6 +1543,8 @@ async def relay(
             ready = await poller.poll(timeout=int(poll_timeout * 1000))
             if recorder is not None and (not ready or time.monotonic() >= next_tick):
                 for heartbeat in recorder.heartbeats():
+                    if has_incarnation:
+                        heartbeat.publisher_incarnation = incarnation
                     yield heartbeat
                     if context.cancelled():
                         return

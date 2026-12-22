@@ -18,10 +18,15 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
   - until:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
-  # Restart `a` in place on the same port; its KV cache is empty and its sequence restarts at 1.
+  - until:
+      metric: { name: smg_kv_index_blocks, labels: { worker: "${a}" }, is: 10 }
+  # Restart `a` in place on the same port; its KV cache is empty and its incarnation rotates.
   - restart: a
   - until:
       report_read: { worker: a, running: 0, waiting: 0 }
+  # Stale resume `(1, old_incarnation)` is rejected with OUT_OF_RANGE before any new-life batch arrives.
+  - until:
+      metric: { name: smg_kv_event_resyncs_total, labels: { worker: "${a}", reason: out_of_range }, min: 1 }
   # Advance `a`'s new life through seq 1 (`bake`) and seq 2 (`cool`), past the old cursor 1.
   - send:
       as: new-life-1
@@ -31,8 +36,11 @@ script:
       as: new-life-2
       headers: { x-pin: a }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108" }] }
+  # Wait for all 30 cumulative stored blocks (10 old + 20 new) and exactly 20 currently indexed blocks.
   - until:
-      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 20 }
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 30 }
+  - until:
+      metric: { name: smg_kv_index_blocks, labels: { worker: "${a}" }, is: 20 }
   # Make `a` heavier than idle `b`: prompts not cached on `a` must route to `b`, while
   # prompts cached on `a` in its new life still win on prefix affinity.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
@@ -55,4 +63,6 @@ expect:
   - answers: { of: stale-old-life, status: 200, worker: { b: 3 } }
   # `a` holds `bake` from seq 1 of its new life (not dropped as stale).
   - answers: { of: fresh-new-life, status: 200, worker: { a: 3 } }
+  - metric: { name: smg_kv_event_resyncs_total, labels: { worker: "${a}", reason: out_of_range }, min: 1 }
+  - metric: { name: smg_kv_index_blocks, labels: { worker: "${a}" }, is: 20 }
   - received: { a: 6, b: 3 }
