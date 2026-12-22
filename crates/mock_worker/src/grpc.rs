@@ -1502,6 +1502,14 @@ impl MockScheduler {
                  and --grpc-kv-events true)",
             ));
         }
+        let incarnation = ranks[0].1.engine.kv_incarnation();
+        if request.publisher_incarnation != 0 && request.publisher_incarnation != incarnation {
+            return Err(Status::out_of_range(format!(
+                "mock-worker: publisher incarnation {} does not match current incarnation \
+                 {incarnation}; resubscribe from zero",
+                request.publisher_incarnation
+            )));
+        }
         if ranks.len() > 1 && request.start_sequence_number != 0 {
             // One cursor names one rank's sequence; resuming every rank at it would silently skip
             // the other ranks' batches below it, so the relay refuses it and the gateway
@@ -3460,6 +3468,7 @@ mod tests {
                 load_records_before_first_batch: false,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             }))
             .await
             .expect("subscribed")
@@ -4059,6 +4068,7 @@ mod tests {
                 load_records_before_first_batch: true,
                 loads_only,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             }))
         };
         let refused = subscribe(false).await.err().expect("no KV events");
@@ -4081,6 +4091,7 @@ mod tests {
                 load_records_before_first_batch: true,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             }))
             .await
             .expect("subscribed")

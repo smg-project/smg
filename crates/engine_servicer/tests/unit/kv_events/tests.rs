@@ -207,6 +207,7 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .err()
         .expect("a down relay refuses");
@@ -222,6 +223,7 @@ async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_stre
         load_records_before_first_batch: false,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
     let mut open = relay
         .subscribe(request)
@@ -925,6 +927,7 @@ impl Lab {
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
     }
 
@@ -937,6 +940,7 @@ impl Lab {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
     }
 
@@ -2090,6 +2094,7 @@ impl RankLab {
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
     }
 }
@@ -2517,6 +2522,7 @@ fn synthetic_batch(seq: u64, blocks: i64) -> common::KvEventBatch {
         dp_rank: Some(0),
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
     }
 }
 
@@ -2577,6 +2583,7 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
             load_records_before_first_batch: false,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         });
         (stream, started.elapsed())
     });
@@ -2748,6 +2755,7 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
                     load_records_before_first_batch: false,
                     loads_only: false,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 });
                 (stream.expect("a snapshot"), started.elapsed())
             })
@@ -5048,6 +5056,7 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5104,6 +5113,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5168,6 +5178,7 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("single-rank stream");
     let first = read(&mut stream).await;
@@ -5232,6 +5243,7 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5287,6 +5299,7 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -6946,6 +6959,7 @@ async fn late_load_source_install_rejects_duplicate_and_wakes_open_subscriber() 
         load_records_before_first_batch: true,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
     let mut polled_before = relay.subscribe(req()).expect("subscribe polled_before");
     let mut polled_after = relay.subscribe(req()).expect("subscribe polled_after");
@@ -7054,6 +7068,7 @@ async fn default_load_sample_preserves_unmeasured_placeholder_without_queue_age(
             load_records_before_first_batch: true,
             loads_only: false,
             content_hashes_only: false,
+            publisher_incarnation: 0,
         })
         .expect("subscribe");
 
@@ -7072,4 +7087,106 @@ async fn default_load_sample_preserves_unmeasured_placeholder_without_queue_age(
     assert_eq!(measured.dp_rank, Some(2));
     assert_eq!(record_of(&measured).dp_rank_count, Some(3));
     assert_eq!(record_of(&measured).age_ms, 50);
+}
+
+#[tokio::test]
+async fn publisher_incarnation_gates_resume_and_resyncs_restarted_relay_past_old_cursor() {
+    let batch2 = golden::bytes(golden::BATCH2);
+
+    let mut life1 = start_lab(10, false).await;
+    let inc1 = life1.relay.incarnation();
+    assert_ne!(inc1, 0, "relay incarnation must be non-zero");
+    life1.prime().await;
+    for seq in 1..=3 {
+        life1.publish(seq, &batch2).await;
+    }
+    wait_relayed(&life1.relay, 4).await;
+
+    let mut initial = life1.subscribe(0).expect("initial subscribe");
+    for expected in 0..=3 {
+        let batch = read(&mut initial).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc1);
+    }
+
+    // Reconnect with matching (incarnation, cursor) resumes incrementally without clearing.
+    let mut resumed = life1
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 2,
+            publisher_incarnation: inc1,
+            ..Default::default()
+        })
+        .expect("matching incarnation resumes incrementally");
+    let replayed = read(&mut resumed).await;
+    assert_eq!(replayed.sequence_number, 3);
+    assert_eq!(replayed.publisher_incarnation, inc1);
+    assert!(replayed.snapshot.is_none());
+    assert_eq!(life1.relay.counts().out_of_range, 0);
+
+    // Restart a new relay in place whose new life already outpaced old cursor 3.
+    let mut life2 = start_lab(3, false).await;
+    let inc2 = life2.relay.incarnation();
+    assert_ne!(inc2, 0);
+    assert_ne!(
+        inc2, inc1,
+        "restarted relay must choose a fresh incarnation"
+    );
+    life2.prime().await;
+    for seq in 1..=8 {
+        life2.publish(seq, &batch2).await;
+    }
+    wait_relayed(&life2.relay, 9).await;
+
+    // Resuming with old incarnation is rejected even though cursor 6 sits inside life2's window.
+    let mismatch = refused(life2.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 6,
+        publisher_incarnation: inc1,
+        ..Default::default()
+    }));
+    assert_eq!(mismatch.code(), tonic::Code::OutOfRange);
+    assert!(mismatch.message().contains("publisher incarnation"));
+    assert_eq!(life2.relay.counts().out_of_range, 1);
+
+    // Even cursor 0 with a stale incarnation (seq 0 already applied) is rejected.
+    let mismatch_zero = refused(life2.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        publisher_incarnation: inc1,
+        ..Default::default()
+    }));
+    assert_eq!(mismatch_zero.code(), tonic::Code::OutOfRange);
+
+    // Resubscribing from (0, 0) serves a full snapshot under the new incarnation.
+    let mut snap = life2.subscribe(0).expect("snapshot after resync");
+    let chunk = read(&mut snap).await;
+    assert!(chunk.snapshot.is_some());
+    assert_eq!(chunk.sequence_number, 8);
+    assert_eq!(chunk.publisher_incarnation, inc2);
+
+    // Legacy client (publisher_incarnation == 0) keeps existing cursor semantics.
+    let mut legacy = life2
+        .subscribe(6)
+        .expect("legacy cursor inside window resumes");
+    for expected in 7..=8 {
+        let batch = read(&mut legacy).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc2);
+    }
+
+    // In-process publisher restart rotates incarnation too.
+    let before_restart = life2.relay.incarnation();
+    life2.publish(0, &golden::bytes(golden::BATCH1)).await;
+    for seq in 1..=8 {
+        life2.publish(seq, &batch2).await;
+    }
+    wait_relayed(&life2.relay, 18).await;
+    let after_restart = life2.relay.incarnation();
+    assert_ne!(after_restart, 0);
+    assert_ne!(after_restart, before_restart);
+    let stale_after_in_process = refused(life2.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 6,
+        publisher_incarnation: before_restart,
+        ..Default::default()
+    }));
+    assert_eq!(stale_after_in_process.code(), tonic::Code::OutOfRange);
 }

@@ -145,11 +145,15 @@ fn admitted<B: Blocks>(
     facts: BatchFacts,
 ) -> Result<AdmitNote, BatchOutcome> {
     if let Some(chunk) = facts.snapshot {
-        cursor.resync_to(facts.sequence, chunk.unknown_before);
+        cursor.resync_to(
+            facts.sequence,
+            chunk.unknown_before,
+            facts.publisher_incarnation,
+        );
         return Ok(AdmitNote::default());
     }
     let pending = cursor.pending_gap();
-    match cursor.admit(facts.sequence, facts.clears) {
+    match cursor.admit(facts.sequence, facts.clears, facts.publisher_incarnation) {
         BatchAdmission::Stale => Err(BatchOutcome::Skipped),
         BatchAdmission::Replay { expected } => Err(BatchOutcome::Gap {
             expected,

@@ -1,0 +1,58 @@
+shows: A gRPC worker restarted in place whose new life advances past the old KV cursor clears its old cached blocks and keeps its new ones.
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--engine, realistic]
+
+script:
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # Prime `a` in its first life (batch seq 1) with `walk` (10 blocks of 16 tokens).
+  - send:
+      as: prime
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
+  # Restart `a` in place on the same port; its KV cache is empty and its sequence restarts at 1.
+  - restart: a
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  # Advance `a`'s new life through seq 1 (`bake`) and seq 2 (`cool`), past the old cursor 1.
+  - send:
+      as: new-life-1
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &bake "w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113" }] }
+  - send:
+      as: new-life-2
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 20 }
+  # Make `a` heavier than idle `b`: prompts not cached on `a` must route to `b`, while
+  # prompts cached on `a` in its new life still win on prefix affinity.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 4 }
+  - send:
+      as: stale-old-life
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+  - send:
+      as: fresh-new-life
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *bake }] }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1 } }
+  - answers: { of: new-life-1, status: 200, worker: { a: 1 } }
+  - answers: { of: new-life-2, status: 200, worker: { a: 1 } }
+  # `a` restarted and no longer holds `walk`; least-load sends these to idle `b`.
+  - answers: { of: stale-old-life, status: 200, worker: { b: 3 } }
+  # `a` holds `bake` from seq 1 of its new life (not dropped as stale).
+  - answers: { of: fresh-new-life, status: 200, worker: { a: 3 } }
+  - received: { a: 6, b: 3 }

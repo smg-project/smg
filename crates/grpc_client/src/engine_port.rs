@@ -269,6 +269,15 @@ impl EngineConnection for SglangSchedulerClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
+    }
+
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         self.subscribe_load_records()
             .await
@@ -324,6 +333,15 @@ impl EngineConnection for VllmEngineClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
+    }
+
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         self.subscribe_load_records()
             .await
@@ -375,6 +393,15 @@ impl EngineConnection for TrtllmServiceClient {
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -484,6 +511,15 @@ impl EngineConnection for TokenSpeedSchedulerClient {
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {

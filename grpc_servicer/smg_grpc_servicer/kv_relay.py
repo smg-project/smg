@@ -63,6 +63,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -123,6 +124,7 @@ _U64_MASK = 0xFFFF_FFFF_FFFF_FFFF
 _I64_SIGN = 0x8000_0000_0000_0000
 _INVALID_GROUP_IDX = 2**32 - 1
 _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are the same bytes
+_PROCESS_INCARNATION = secrets.randbits(64) or 1
 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
 # The most physical copies of one block counted per record: the gateway's cap.
@@ -1429,6 +1431,8 @@ async def relay(
     load_tick: float = LOAD_TICK,
     heartbeat_interval: float = HEARTBEAT_INTERVAL,
     heartbeat_backoff: float = HEARTBEAT_BACKOFF,
+    requested_incarnation: int = 0,
+    publisher_incarnation: int | None = None,
 ) -> AsyncIterator[common_pb2.KvEventBatch]:
     """Relay every rank in ``sources`` into one ``KvEventBatch`` stream.
 
@@ -1448,6 +1452,16 @@ async def relay(
     import zmq
     import zmq.asyncio
 
+    incarnation = (
+        _PROCESS_INCARNATION if publisher_incarnation is None else int(publisher_incarnation)
+    )
+    if requested_incarnation and incarnation and requested_incarnation != incarnation:
+        await context.abort(
+            grpc.StatusCode.OUT_OF_RANGE,
+            f"KV event publisher incarnation {requested_incarnation} does not match current "
+            f"incarnation {incarnation}; resubscribe with zero and rebuild",
+        )
+        return
     if start_sequence_number:
         await context.abort(
             grpc.StatusCode.OUT_OF_RANGE,
@@ -1479,6 +1493,8 @@ async def relay(
     poll_timeout = poll_timeout_for(recorder, recv_timeout)
 
     def stamped(proto: common_pb2.KvEventBatch) -> common_pb2.KvEventBatch:
+        if incarnation and "publisher_incarnation" in proto.DESCRIPTOR.fields_by_name:
+            proto.publisher_incarnation = incarnation
         return recorder.stamp(proto) if recorder is not None else proto
 
     def forward(payload: bytes, stream: _RankStream, seq: int, kind: str):

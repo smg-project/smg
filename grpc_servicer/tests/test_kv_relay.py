@@ -2285,6 +2285,7 @@ async def bridge(request):
             topic=config.topic,
             zmq_context=ctx,
             load_records_before_first_batch=request.load_records_before_first_batch,
+            requested_incarnation=getattr(request, "publisher_incarnation", 0),
             **options,
         ):
             yield batch
@@ -2313,11 +2314,12 @@ async def bridge(request):
         response_deserializer=common_pb2.KvEventBatch.FromString,
     )
 
-    def subscribe(cursor=0, *, load_records_before_first_batch=False):
+    def subscribe(cursor=0, *, load_records_before_first_batch=False, publisher_incarnation=0):
         return rpc(
             common_pb2.SubscribeKvEventsRequest(
                 start_sequence_number=cursor,
                 load_records_before_first_batch=load_records_before_first_batch,
+                publisher_incarnation=publisher_incarnation,
             )
         )
 
@@ -2910,3 +2912,28 @@ async def test_a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes(brid
 
     assert len(quiet_beats) >= 2
     assert rank_zero_batches >= 20
+
+
+@pytest.mark.asyncio
+async def test_relay_stamps_publisher_incarnation_and_rejects_mismatch(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    batch = await read(call)
+    inc = batch.publisher_incarnation
+    assert inc != 0
+    call.cancel()
+
+    # Matching incarnation with cursor 0 is accepted.
+    same = bridge.subscribe(cursor=0, publisher_incarnation=inc)
+    await bridge.subscribed()
+    await bridge.publish(0, 1)
+    second = await read(same)
+    assert second.publisher_incarnation == inc
+    same.cancel()
+
+    # Stale non-zero incarnation is rejected with OUT_OF_RANGE.
+    stale = bridge.subscribe(cursor=0, publisher_incarnation=inc ^ 1 or 2)
+    with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+        await stale.read()
+    assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE

@@ -154,7 +154,8 @@ fn the_cursor_stands_across_a_reconnect_and_starts_over_at_a_resync() {
         Some(KvCursor {
             applied: 8,
             replay_pending: true,
-            degraded: false
+            degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -839,6 +840,7 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
                 applied: 2,
                 replay_pending: true,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
 
@@ -1090,6 +1092,7 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
             applied: 10,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         }),
         "detaching rank 0 must preserve its resume sequence while clearing pending replay"
     );

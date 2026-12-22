@@ -1,6 +1,9 @@
 use std::{
-    collections::{hash_map::Entry, BTreeSet, HashMap, VecDeque},
-    hash::{BuildHasherDefault, Hasher},
+    collections::{
+        hash_map::{Entry, RandomState},
+        BTreeSet, HashMap, VecDeque,
+    },
+    hash::{BuildHasher, BuildHasherDefault, Hasher},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -543,12 +546,27 @@ pub struct LoadSnapshot {
     pub num_resident_tokens: Option<i64>,
 }
 
+fn next_incarnation(previous: u64) -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(seq);
+        hasher.write_u64(previous);
+        let id = hasher.finish();
+        if id != 0 && id != previous {
+            return id;
+        }
+    }
+}
+
 struct EngineShared {
     snapshot: RwLock<PublishedLoad>,
     kv_tx: broadcast::Sender<Published>,
     publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
     deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
     kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
+    kv_incarnation: AtomicU64,
     prefix_cache: bool,
     block_size: u32,
     kv_cache_groups: Vec<KvCacheGroup>,
@@ -952,6 +970,7 @@ impl Engine {
             publish_tx,
             deliver_tx,
             kv_replay: Mutex::new(VecDeque::new()),
+            kv_incarnation: AtomicU64::new(next_incarnation(0)),
             prefix_cache: params.prefix_cache,
             block_size: params.block_size,
             kv_cache_groups: params.kv_cache_groups.clone(),
@@ -1423,6 +1442,10 @@ impl Engine {
         self.shared.prefix_cache
     }
 
+    pub(crate) fn kv_incarnation(&self) -> u64 {
+        self.shared.kv_incarnation.load(Ordering::Acquire)
+    }
+
     /// Subscribing to the live channel before snapshotting the replay buffer leaves no batch
     /// between the two; the gateway dedups any overlap by `sequence_number`.
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
@@ -1608,7 +1631,8 @@ async fn run(
                 admitted_unix_ms: unix_ms(admitted_at),
             });
         }
-        if let Some(batch) = step.batch {
+        if let Some(mut batch) = step.batch {
+            batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
             let batch = Arc::new(batch);
             let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
@@ -1768,11 +1792,14 @@ fn handle_msg(
         EngineMsg::Reset => state.reset(),
         EngineMsg::RestartPublisher(ack) => {
             state.restart_publisher();
-            shared
-                .kv_replay
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
+            {
+                let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+                buf.clear();
+                let prev = shared.kv_incarnation.load(Ordering::Relaxed);
+                shared
+                    .kv_incarnation
+                    .store(next_incarnation(prev), Ordering::Release);
+            }
             // A batch that waits for its pair belongs to the old sequence.
             *shared
                 .faults
@@ -2647,6 +2674,7 @@ impl SchedulerState {
                 dp_rank: Some(p.dp_rank),
                 snapshot: None,
                 load: None,
+                publisher_incarnation: 0,
             })
         };
 

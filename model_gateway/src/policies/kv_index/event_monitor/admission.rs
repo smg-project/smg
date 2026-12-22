@@ -187,7 +187,7 @@ impl KvEventMonitor {
         // Read before `admit` can drop a pending replay: a restart noticed here loses the
         // replay's batches as a refused resume does.
         let pending = cursor.pending_gap();
-        let admission = cursor.admit(seq, clears);
+        let admission = cursor.admit(seq, clears, facts.publisher_incarnation);
         match admission {
             Admission::Apply => {}
             Admission::Stale => {
@@ -224,7 +224,7 @@ impl KvEventMonitor {
                 *degraded_changed = true;
             }
             Admission::Replay { .. } if shared_unattached => {
-                cursor.resync_to(seq);
+                cursor.resync_to(seq, facts.publisher_incarnation);
             }
             Admission::Replay { expected } => {
                 // A sighting, not a loss: the replay may bring every batch of the gap, so nothing
@@ -345,7 +345,7 @@ impl KvEventMonitor {
             });
         }
         let cursor = state.ranks.entry(rank).or_default();
-        cursor.resync_to(facts.sequence);
+        cursor.resync_to(facts.sequence, facts.publisher_incarnation);
         if unknown_before {
             cursor.mark_degraded();
         }

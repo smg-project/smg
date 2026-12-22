@@ -261,13 +261,19 @@ impl<S: KvEventSink> Role<'_, S> {
         }
     }
 
-    /// Rank 0's last applied sequence as the sink holds it (the servicers replay rank 0's
-    /// publisher); 0 where the sink has no cursor or the stream feeds no sink.
-    fn resume_sequence(self) -> u64 {
+    /// Rank 0's last applied sequence and publisher incarnation as the sink holds them (the
+    /// servicers replay rank 0's publisher); `(0, 0)` where the sink has no cursor or feeds no sink.
+    fn resume_cursor(self) -> (u64, u64) {
         match self {
-            Self::Index { sink, id } => sink.cursor(id, 0).map_or(0, |cursor| cursor.applied),
-            Self::Loads => 0,
+            Self::Index { sink, id } => sink.cursor(id, 0).map_or((0, 0), |cursor| {
+                (cursor.applied, cursor.publisher_incarnation)
+            }),
+            Self::Loads => (0, 0),
         }
+    }
+
+    fn resume_sequence(self) -> u64 {
+        self.resume_cursor().0
     }
 }
 
@@ -304,7 +310,7 @@ async fn sleep_or_shutdown(
 /// would keep the task alive past the worker's removal.
 async fn subscribe_with_deadline(
     backend_client: &dyn EngineConnection,
-    start_seq: u64,
+    (start_seq, publisher_incarnation): (u64, u64),
     kind: SubscriptionKind,
     dp_rank: Option<usize>,
     wake: Option<&Arc<tokio::sync::Notify>>,
@@ -314,7 +320,7 @@ async fn subscribe_with_deadline(
     let call = async {
         match kind {
             SubscriptionKind::Events => backend_client
-                .subscribe_kv_events(start_seq)
+                .subscribe_kv_events_at(start_seq, publisher_incarnation)
                 .await
                 .map(|stream| Box::pin(stream) as LoadRecordStream),
             SubscriptionKind::Loads => backend_client.subscribe_load_records_for(dp_rank).await,
@@ -632,7 +638,7 @@ impl Rounds {
             }
         };
 
-        let start_seq = sub.role.resume_sequence();
+        let (start_seq, publisher_incarnation) = sub.role.resume_cursor();
         // Enable the load timeline on every member before opening the stream, so even the first
         // pushed record reconciles against retained history.
         if sub.load_sink.and_then(Weak::upgrade).is_some() {
@@ -648,7 +654,7 @@ impl Rounds {
         let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
-            start_seq,
+            (start_seq, publisher_incarnation),
             sub.role.kind(),
             dp_rank,
             sub.wake,
@@ -661,6 +667,7 @@ impl Rounds {
                 info!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     start_seq,
+                    publisher_incarnation,
                     "KV event stream connected"
                 );
                 Metrics::record_kv_event_subscription(worker_url);
@@ -688,6 +695,7 @@ impl Rounds {
                     warn!(
                         worker_url = %Endpoint::redacted_str(worker_url),
                         start_seq,
+                        publisher_incarnation,
                         "KV event replay cursor expired; clearing worker state and requesting a current snapshot"
                     );
                     if let Role::Index { sink, id } = sub.role {
@@ -1017,6 +1025,7 @@ impl Rounds {
 pub fn batch_facts(batch: &KvEventBatch) -> BatchFacts {
     BatchFacts {
         sequence: batch.sequence_number,
+        publisher_incarnation: batch.publisher_incarnation,
         clears: batch.events.iter().any(|event| {
             matches!(&event.data, Some(kv_cache_event::Data::Cleared(cleared)) if cleared.ownership.is_none())
         }),
@@ -1331,7 +1340,7 @@ mod tests {
 
         let Subscribed::Refused(status) = subscribe_with_deadline(
             client.as_ref(),
-            0,
+            (0, 0),
             SubscriptionKind::Events,
             None,
             wake.as_ref(),
@@ -1362,7 +1371,7 @@ mod tests {
         assert!(matches!(
             subscribe_with_deadline(
                 client.as_ref(),
-                0,
+                (0, 0),
                 SubscriptionKind::Events,
                 None,
                 wake.as_ref(),
@@ -1379,7 +1388,7 @@ mod tests {
         assert!(matches!(
             subscribe_with_deadline(
                 client.as_ref(),
-                0,
+                (0, 0),
                 SubscriptionKind::Events,
                 None,
                 wake.as_ref(),
@@ -1395,7 +1404,7 @@ mod tests {
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let Subscribed::Refused(status) = subscribe_with_deadline(
             client.as_ref(),
-            0,
+            (0, 0),
             SubscriptionKind::Events,
             None,
             None,
@@ -1441,7 +1450,7 @@ mod tests {
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
                 client.as_ref(),
-                0,
+                (0, 0),
                 SubscriptionKind::Events,
                 None,
                 None,
@@ -1553,7 +1562,7 @@ mod tests {
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let Subscribed::Stream(stream) = subscribe_with_deadline(
             client.as_ref(),
-            0,
+            (0, 0),
             SubscriptionKind::Loads,
             worker.dp_rank(),
             None,
@@ -1642,7 +1651,7 @@ mod tests {
             let (_keep, mut shutdown_rx) = oneshot::channel();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
                 client.as_ref(),
-                0,
+                (0, 0),
                 SubscriptionKind::Events,
                 None,
                 None,
@@ -2303,7 +2312,7 @@ mod tests {
         let (_leave, mut leaving) = oneshot::channel::<()>();
         let Subscribed::Stream(stream) = subscribe_with_deadline(
             client,
-            0,
+            (0, 0),
             SubscriptionKind::Events,
             None,
             None,
@@ -2670,7 +2679,7 @@ mod tests {
                 let (_leave, mut leaving) = oneshot::channel::<()>();
                 let Subscribed::Stream(stream) = subscribe_with_deadline(
                     client.as_ref(),
-                    0,
+                    (0, 0),
                     kind,
                     None,
                     None,
@@ -3190,7 +3199,7 @@ mod tests {
             let (_keep, mut shutdown_rx) = oneshot::channel();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
                 client.as_ref(),
-                0,
+                (0, 0),
                 SubscriptionKind::Events,
                 None,
                 None,
@@ -3539,5 +3548,113 @@ mod tests {
                 0xf893_a2ee_fb32_555e,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn subscription_echoes_cursor_incarnation_and_resets_it_on_out_of_range() {
+        #[derive(Default)]
+        struct CursorSink {
+            cursor: Mutex<Option<KvCursor>>,
+            resyncs: Mutex<Vec<ResyncReason>>,
+            facts: Mutex<Vec<BatchFacts>>,
+        }
+
+        impl KvEventSink for CursorSink {
+            type Batch = KvEventBatch;
+            type Id = u8;
+
+            fn admit(&self, _: u8, _: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                self.facts.lock().unwrap().push(facts);
+                *self.cursor.lock().unwrap() = Some(KvCursor {
+                    applied: facts.sequence,
+                    publisher_incarnation: facts.publisher_incarnation,
+                    replay_pending: false,
+                    degraded: false,
+                });
+                BatchOutcome::Applied
+            }
+
+            fn reconnected(&self, _: u8) {}
+
+            fn resync(&self, _: u8, _: Option<u16>, reason: ResyncReason) {
+                self.resyncs.lock().unwrap().push(reason);
+                *self.cursor.lock().unwrap() = None;
+            }
+
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                *self.cursor.lock().unwrap()
+            }
+
+            fn removed(&self, _: u8) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let b1 = KvEventBatch {
+            sequence_number: 3,
+            publisher_incarnation: 77,
+            ..stored_batch(&[(1, 16)])
+        };
+        let b2 = KvEventBatch {
+            sequence_number: 5,
+            publisher_incarnation: 99,
+            ..stored_batch(&[(2, 16)])
+        };
+        let script = Script::Sequence(vec![
+            Script::Stream(vec![Ok(b1)]),
+            Script::Refuse(Status::out_of_range("incarnation mismatch")),
+            Script::Stream(vec![Ok(b2)]),
+        ]);
+        let (worker, engine) = connected(script);
+        let sink = Arc::new(CursorSink::default());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index {
+                sink: sink.as_ref(),
+                id: 1,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &parking_lot::Mutex::new(()),
+        };
+        let mut backoff = Backoff::with_seed(1);
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Again
+        ));
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+
+        let calls: Vec<(u64, u64)> = engine
+            .calls()
+            .into_iter()
+            .map(|(req, _)| (req.start_sequence_number, req.publisher_incarnation))
+            .collect();
+        assert_eq!(calls, vec![(0, 0), (3, 77), (0, 0)]);
+        assert_eq!(
+            *sink.resyncs.lock().unwrap(),
+            vec![ResyncReason::OutOfRange]
+        );
+        let seen_incarnations: Vec<u64> = sink
+            .facts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.publisher_incarnation)
+            .collect();
+        assert_eq!(seen_incarnations, vec![77, 99]);
     }
 }
