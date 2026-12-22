@@ -5793,12 +5793,18 @@ fn remove_tenant_all_recognizes_shrinking_reachable_ownership_with_deferred_evic
     thread::scope(|scope| {
         let _abort_guard = ReleaseFlag(&abort);
         let evictor = scope.spawn(|| {
-            tree.evict_tenant_inner(&tenant("t1"), 1, || {
-                let step_num = paused.fetch_add(1, Ordering::AcqRel) + 1;
-                while allow.load(Ordering::Acquire) < step_num && !abort.load(Ordering::Acquire) {
-                    thread::yield_now();
-                }
-            });
+            tree.evict_tenant_inner(
+                &tenant("t1"),
+                1,
+                || {
+                    let step_num = paused.fetch_add(1, Ordering::AcqRel) + 1;
+                    while allow.load(Ordering::Acquire) < step_num && !abort.load(Ordering::Acquire)
+                    {
+                        thread::yield_now();
+                    }
+                },
+                || {},
+            );
         });
 
         wait_for_pause(1);
@@ -6043,12 +6049,18 @@ fn remove_tenant_all_captures_edge_lengths_during_collection_across_concurrent_s
     thread::scope(|scope| {
         let _abort_guard = ReleaseFlag(&abort);
         let evictor = scope.spawn(|| {
-            tree.evict_tenant_inner(&tenant("t1"), 2, || {
-                let step_num = paused.fetch_add(1, Ordering::AcqRel) + 1;
-                while allow.load(Ordering::Acquire) < step_num && !abort.load(Ordering::Acquire) {
-                    thread::yield_now();
-                }
-            });
+            tree.evict_tenant_inner(
+                &tenant("t1"),
+                2,
+                || {
+                    let step_num = paused.fetch_add(1, Ordering::AcqRel) + 1;
+                    while allow.load(Ordering::Acquire) < step_num && !abort.load(Ordering::Acquire)
+                    {
+                        thread::yield_now();
+                    }
+                },
+                || {},
+            );
         });
 
         wait_for_pause(1);
@@ -6303,8 +6315,7 @@ fn remove_tenant_all_tracks_broken_branch_progress_independently_of_unrelated_gr
             let prev = make_branch(pass - 1);
             tree.insert_tokens(&prev[..3], "t2");
             tree.insert_tokens(&prev[..2], "t2");
-            let cur = tree.tenant_token_size(&tenant("t1"));
-            tree.evict_tenant(&tenant("t1"), cur - 2);
+            tree.evict_tenant(&tenant("t1"), 2);
             tree.evict_tenant(&tenant("t2"), 0);
             let next = make_branch(pass);
             tree.insert_tokens(&next[..1], "t1");
@@ -6405,5 +6416,356 @@ fn remove_tenant_all_defers_blocked_parent_until_pending_split_children_drain() 
         "purge performed {checks} child tenant checks for N={N} t2-only siblings and K={K} staggered split chains (expected <= {})",
         2 * (N + K) + K * K
     );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_skips_tracker_on_scalar_progress_and_preserves_compressed_spans() {
+    let k = 32usize;
+    let total = 3 * k + 1;
+    let full: Vec<TokenId> = (401_000..401_000 + total as u32).collect();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full, "t1");
+
+    PURGE_TRACKER_STEPS.with(|n| n.set(0));
+    let mut passes = 0usize;
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass <= k {
+                let n = total - 3 * (pass - 1);
+                tree.insert_tokens(&full[..n - 1], "t2");
+                tree.insert_tokens(&full[..n - 2], "t2");
+                tree.insert_tokens(&full[..n - 3], "t2");
+                tree.evict_tenant(&tenant("t1"), n - 3);
+            }
+        },
+        || {
+            tree.evict_tenant(&tenant("t2"), 0);
+        },
+        |_| {},
+    );
+    let scalar_steps = PURGE_TRACKER_STEPS.with(|n| n.get());
+
+    assert_eq!(passes, k + 1);
+    assert_eq!(
+        scalar_steps, 0,
+        "scalar-progress retries must avoid tracker work (ran {scalar_steps} steps for k={k})"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // When unrelated growth keeps total balance constant, compressed prefix spans keep tracker
+    // steps linear in passes rather than quadratic in pages.
+    let a: Vec<TokenId> = (402_000..402_000 + total as u32).collect();
+    let b: Vec<TokenId> = (403_000..403_000 + (3 * k) as u32).collect();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&a[..1], "t1");
+    tree.insert_tokens(&a, "t1");
+
+    PURGE_TRACKER_STEPS.with(|n| n.set(0));
+    let mut growth_passes = 0usize;
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            growth_passes = pass;
+            if pass <= k {
+                let n = total - 3 * (pass - 1);
+                tree.insert_tokens(&a[..n - 1], "t2");
+                tree.insert_tokens(&a[..n - 2], "t2");
+                tree.insert_tokens(&a[..n - 3], "t2");
+                tree.evict_tenant(&tenant("t1"), total - 3);
+                tree.evict_tenant(&tenant("t2"), 0);
+                tree.insert_tokens(&b[..3 * pass], "t1");
+            }
+        },
+        || {},
+        |_| {},
+    );
+    let growth_steps = PURGE_TRACKER_STEPS.with(|n| n.get());
+
+    assert_eq!(growth_passes, k + 1);
+    assert_eq!(
+        tree.match_prefix_with_counts(&a[..1]).matched_token_count,
+        0
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert!(
+        growth_steps <= 3 * (k + 1),
+        "compressed-span tracking must stay linear in retries (ran {growth_steps} steps for k={k}, expected <= {})",
+        3 * (k + 1)
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_restricts_retry_baseline_to_initial_collection() {
+    let k = 5usize;
+    let a: [TokenId; 1] = [404_000];
+    let b: Vec<TokenId> = (404_100..404_100 + (2 * k + 1) as u32).collect();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&a, "t1");
+
+    let mut passes = 0usize;
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass == 1 {
+                tree.insert_tokens(&b, "t1");
+                return;
+            }
+            let n = b.len().saturating_sub(2 * (pass - 2));
+            if n >= 3 {
+                tree.insert_tokens(&b[..n - 1], "t2");
+                tree.insert_tokens(&b[..n - 2], "t2");
+                tree.evict_tenant(&tenant("t1"), n - 2);
+                tree.evict_tenant(&tenant("t2"), 0);
+            }
+        },
+        || {},
+        |_| {},
+    );
+
+    assert_eq!(
+        passes,
+        TokenTree::PURGE_PASSES,
+        "post-start branch B must not earn free broken-link retries after original A is gone (ran {passes} passes)"
+    );
+    assert_eq!(tree.match_prefix_with_counts(&a).matched_token_count, 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    // Same rule when post-start branch B extends original prefix A without shrinking A.
+    let mut shared_b: Vec<TokenId> = vec![404_500];
+    shared_b.extend(404_600..404_600 + (2 * k) as u32);
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&shared_b[..1], "t1");
+
+    let mut shared_passes = 0usize;
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            shared_passes = pass;
+            if pass == 1 {
+                tree.insert_tokens(&shared_b, "t1");
+                return;
+            }
+            let n = shared_b.len().saturating_sub(2 * (pass - 2));
+            if n >= 3 {
+                tree.insert_tokens(&shared_b[..n - 1], "t2");
+                tree.insert_tokens(&shared_b[..n - 2], "t2");
+                tree.evict_tenant(&tenant("t1"), n - 2);
+                tree.evict_tenant(&tenant("t2"), 0);
+            }
+        },
+        || {},
+        |_| {},
+    );
+
+    assert_eq!(
+        shared_passes,
+        TokenTree::PURGE_PASSES,
+        "post-start suffix B under original A must not earn free retries while A does not shrink (ran {shared_passes} passes)"
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_tracks_blocking_page_keys_across_reparented_splits() {
+    const N: usize = 256;
+    const K: usize = 24;
+    let p_tok: TokenId = 405_000;
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&[p_tok], "t1");
+    tree.insert_tokens(&[p_tok], "t2");
+    let p_node = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&[p_tok], 1))
+            .expect("parent P")
+            .value(),
+    );
+
+    let probe: DashMap<TokenPageKey, TokenId, TokenPageHasherBuilder> =
+        DashMap::with_hasher_and_shard_amount(TokenPageHasherBuilder::default(), NODE_SHARD_COUNT);
+    for tok in 406_000u32..406_000 + (3 * (N + K)) as u32 {
+        probe.insert(page_key_of(&[tok], 1), tok);
+    }
+    let ordered: Vec<TokenId> = probe.iter().map(|entry| *entry.value()).collect();
+    let leading_t1_tokens: Vec<TokenId> = ordered[..K].to_vec();
+    let trailing_t2_tokens: Vec<TokenId> = ordered[ordered.len() - N..].to_vec();
+
+    let mut edges: Vec<Vec<TokenId>> = Vec::with_capacity(K);
+    for (idx, &first_tok) in leading_t1_tokens.iter().enumerate() {
+        let mut seq = Vec::with_capacity(2 + 2 * K);
+        seq.push(p_tok);
+        seq.push(first_tok);
+        let tail_base = 409_000 + (idx as TokenId) * 64;
+        for step in 0..(2 * K) as TokenId {
+            seq.push(tail_base + step);
+        }
+        tree.insert_tokens(&seq, "t1");
+        edges.push(seq);
+    }
+    for &tok in &trailing_t2_tokens {
+        tree.insert_tokens(&[p_tok, tok], "t2");
+    }
+
+    let leading_t1 = p_node
+        .children
+        .iter()
+        .take(K)
+        .filter(|entry| entry.value().tenant_last_access_time.contains_key("t1"))
+        .count();
+    let trailing_t2_only = p_node
+        .children
+        .iter()
+        .skip(K)
+        .filter(|entry| !entry.value().tenant_last_access_time.contains_key("t1"))
+        .count();
+    assert_eq!(
+        leading_t1, K,
+        "all K t1 edges must precede N t2-only siblings"
+    );
+    assert_eq!(
+        trailing_t2_only, N,
+        "all N t2-only siblings must follow K t1 edges in iteration order"
+    );
+
+    let edge_by_key: HashMap<TokenPageKey, usize, FxBuildHasher> = edges
+        .iter()
+        .enumerate()
+        .map(|(idx, seq)| (page_key_of(&seq[1..2], 1), idx))
+        .collect();
+    let mut fifo: Vec<usize> = p_node
+        .children
+        .iter()
+        .filter_map(|entry| edge_by_key.get(entry.key()).copied())
+        .collect();
+    fifo.reverse();
+    assert_eq!(fifo.len(), K);
+
+    let cur_len: Vec<Cell<usize>> = edges.iter().map(|seq| Cell::new(seq.len())).collect();
+    let mut removals = 0usize;
+    let mut lo = 0usize;
+    let mut hi = K - 1;
+    let mut next_trigger = K + 1;
+    let mut passes = 0usize;
+
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass == 1 {
+                for (idx, seq) in edges.iter().enumerate() {
+                    let next = cur_len[idx].get() - 1;
+                    cur_len[idx].set(next);
+                    tree.insert_tokens(&seq[..next], "t2");
+                }
+            }
+        },
+        || {
+            removals += 1;
+            if removals == next_trigger && lo + 2 <= hi {
+                for &idx in &fifo[lo + 1..hi] {
+                    let l1 = cur_len[idx].get() - 1;
+                    cur_len[idx].set(l1);
+                    tree.insert_tokens(&edges[idx][..l1], "t2");
+                    let l2 = l1 - 1;
+                    cur_len[idx].set(l2);
+                    tree.insert_tokens(&edges[idx][..l2], "t2");
+                }
+                let m = hi - lo - 1;
+                lo += 1;
+                hi -= 1;
+                next_trigger += 2 * m + 2;
+            }
+        },
+        |_| {},
+    );
+    let checks = CHILD_TENANT_CHECKS.with(|n| n.get());
+
+    assert_eq!(passes, 1, "reparented blocker waves must purge in one pass");
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert!(
+        checks <= 2 * (N + K) + K * K,
+        "reparented blockers triggered repeated sibling scans: {checks} checks for K={K} leading blockers and N={N} trailing siblings (expected <= {})",
+        2 * (N + K) + K * K
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn collect_tenant_nodes_pruned_with_tracks_after_releasing_guards() {
+    use dashmap::try_result::TryResult;
+
+    let seq: Vec<TokenId> = (412_000..412_008).collect();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&seq, "t1");
+    let key = page_key_of(&seq, 1);
+    let child = Arc::clone(tree.root.children.get(&key).expect("root child").value());
+
+    let mut tracked = 0usize;
+    let mut nodes = Vec::new();
+    let collected = TokenTree::collect_tenant_nodes_walk(
+        &tree.root,
+        &tenant("t1"),
+        &mut nodes,
+        true,
+        Some(0usize),
+        |_, _| true,
+        |_, tokens| {
+            tracked += tokens.len();
+            assert!(
+                matches!(tree.root.children.try_get_mut(&key), TryResult::Present(_)),
+                "track must not run while parent children shard read guard is held"
+            );
+            assert!(
+                child.tokens.try_write().is_some(),
+                "track must not run while child tokens read lock is held"
+            );
+            Some(1)
+        },
+    );
+
+    assert_eq!(collected, seq.len());
+    assert_eq!(tracked, seq.len());
+    assert_eq!(nodes.len(), 1);
+}
+
+#[test]
+fn evict_tenant_promotes_parent_snapshot_across_concurrent_split() {
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&[413_001], "t1");
+    tree.insert_tokens(&[413_001, 413_002, 413_003], "t1");
+    tree.insert_tokens(&[413_001], "t2");
+    tree.insert_tokens(&[413_001, 413_002, 413_003], "t2");
+
+    let mut split_done = false;
+    tree.evict_tenant_inner(
+        &tenant("t1"),
+        0,
+        || {},
+        || {
+            if !split_done {
+                split_done = true;
+                tree.insert_tokens(&[413_001, 413_002], "t2");
+            }
+        },
+    );
+
+    assert!(split_done);
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "evict_tenant left parent owned above max_tokens=0 after concurrent split"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 3);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }

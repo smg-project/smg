@@ -69,55 +69,129 @@ enum AncestorLookup {
     Detached,
 }
 
-/// Monotone prefix-page trie tracking surviving original tenant pages across broken-link retries.
+struct BranchNode {
+    tokens: Vec<TokenId>,
+    alive_len: usize,
+    children: HashMap<TokenPageKey, usize, TokenPageHasherBuilder>,
+}
+
+/// Monotone compressed-span radix trie tracking surviving initial-collection prefixes across
+/// broken-link retries.
 struct BranchTracker {
-    edges: Vec<HashMap<Box<[TokenId]>, usize, FxBuildHasher>>,
-    alive: Vec<bool>,
-    count: usize,
+    nodes: Vec<BranchNode>,
+    alive_tokens: usize,
 }
 
 impl BranchTracker {
-    fn new() -> Self {
+    fn from_edges(edges: Vec<(usize, Vec<TokenId>)>, page_size: usize) -> Self {
+        let mut nodes = Vec::with_capacity(edges.len() + 1);
+        nodes.push(BranchNode {
+            tokens: Vec::new(),
+            alive_len: 0,
+            children: HashMap::default(),
+        });
+        let mut edge_to_node = Vec::with_capacity(edges.len() + 1);
+        edge_to_node.push(0usize);
+        let mut alive_tokens = 0;
+        for (parent_edge, mut tokens) in edges {
+            #[cfg(test)]
+            PURGE_TRACKER_STEPS.with(|n| n.set(n.get() + 1));
+            let parent_id = edge_to_node[parent_edge];
+            let len = align_to_page(tokens.len(), page_size);
+            if len == 0 {
+                edge_to_node.push(parent_id);
+                continue;
+            }
+            tokens.truncate(len);
+            let key = page_key_of(&tokens, page_size);
+            let child_id = if let Some(&existing) = nodes[parent_id].children.get(&key) {
+                existing
+            } else {
+                let id = nodes.len();
+                nodes.push(BranchNode {
+                    tokens,
+                    alive_len: len,
+                    children: HashMap::default(),
+                });
+                nodes[parent_id].children.insert(key, id);
+                alive_tokens += len;
+                id
+            };
+            edge_to_node.push(child_id);
+        }
         Self {
-            edges: vec![HashMap::with_hasher(FxBuildHasher)],
-            alive: vec![false],
-            count: 0,
+            nodes,
+            alive_tokens,
         }
     }
 
-    fn insert_edge(&mut self, mut cur: usize, tokens: &[TokenId], page_size: usize) -> usize {
-        for page in tokens.chunks_exact(page_size) {
-            cur = if let Some(&next) = self.edges[cur].get(page) {
-                next
-            } else {
-                let next = self.edges.len();
-                self.edges.push(HashMap::with_hasher(FxBuildHasher));
-                self.alive.push(true);
-                self.edges[cur].insert(page.into(), next);
-                self.count += 1;
-                next
-            };
+    fn might_match(
+        &self,
+        (node_id, offset): (usize, usize),
+        tokens: &[TokenId],
+        page_size: usize,
+    ) -> bool {
+        if tokens.len() < page_size {
+            return false;
         }
-        cur
+        let node = &self.nodes[node_id];
+        if offset < node.alive_len {
+            tokens[..page_size] == node.tokens[offset..offset + page_size]
+        } else if offset == node.tokens.len() && node.alive_len == node.tokens.len() {
+            node.children.contains_key(&page_key_of(tokens, page_size))
+        } else {
+            false
+        }
     }
 
     fn mark_edge(
         &self,
-        mut cur: usize,
-        tokens: &[TokenId],
+        (mut id, mut off): (usize, usize),
+        mut tokens: &[TokenId],
         page_size: usize,
-        seen: &mut [bool],
-        seen_count: &mut usize,
-    ) -> Option<usize> {
-        for page in tokens.chunks_exact(page_size) {
-            let &next = self.edges[cur].get(page)?;
-            if self.alive[next] && !seen[next] {
-                seen[next] = true;
-                *seen_count += 1;
+        seen_len: &mut [usize],
+    ) -> Option<(usize, usize)> {
+        tokens = &tokens[..align_to_page(tokens.len(), page_size)];
+        while !tokens.is_empty() {
+            let node = &self.nodes[id];
+            if off == node.tokens.len() {
+                if node.alive_len < node.tokens.len() {
+                    return None;
+                }
+                id = *node.children.get(&page_key_of(tokens, page_size))?;
+                off = 0;
+                continue;
             }
-            cur = next;
+            if off >= node.alive_len {
+                return None;
+            }
+            #[cfg(test)]
+            PURGE_TRACKER_STEPS.with(|n| n.set(n.get() + 1));
+            let avail = &node.tokens[off..node.alive_len];
+            let matched = common_page_prefix(tokens, avail, page_size);
+            if matched == 0 {
+                return None;
+            }
+            off += matched;
+            seen_len[id] = seen_len[id].max(off);
+            tokens = &tokens[matched..];
+            if matched < avail.len() && !tokens.is_empty() {
+                return None;
+            }
         }
-        Some(cur)
+        Some((id, off))
+    }
+
+    fn finish_mark(&mut self, seen_len: &[usize]) -> bool {
+        let mut new_alive = 0;
+        for (node, &seen) in self.nodes.iter_mut().zip(seen_len) {
+            let next = node.alive_len.min(seen);
+            node.alive_len = next;
+            new_alive += next;
+        }
+        let shrank = new_alive < self.alive_tokens;
+        self.alive_tokens = new_alive;
+        shrank
     }
 }
 
@@ -128,6 +202,7 @@ thread_local! {
     static CHILD_TENANT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PURGE_ANCESTOR_HOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PURGE_COLLECT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PURGE_TRACKER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cold]
@@ -1490,10 +1565,16 @@ impl TokenTree {
     /// Evict entries for a tenant down to `max_tokens`, leaf-first in the configured policy's
     /// order.
     pub fn evict_tenant(&self, tenant: &TenantId, max_tokens: usize) {
-        self.evict_tenant_inner(tenant, max_tokens, || {});
+        self.evict_tenant_inner(tenant, max_tokens, || {}, || {});
     }
 
-    fn evict_tenant_inner(&self, tenant: &TenantId, max_tokens: usize, mut step: impl FnMut()) {
+    fn evict_tenant_inner(
+        &self,
+        tenant: &TenantId,
+        max_tokens: usize,
+        mut step: impl FnMut(),
+        mut after_remove: impl FnMut(),
+    ) {
         use std::{cmp::Reverse, collections::BinaryHeap};
 
         let current_count = self
@@ -1530,7 +1611,8 @@ impl TokenTree {
             };
 
             let node = &leaf_data[idx];
-            let (node_tokens, parent_became_leaf) = self.remove_tenant_and_cleanup(node, tenant);
+            let (node_tokens, parent_became_leaf) =
+                self.remove_tenant_and_cleanup_with(node, tenant, &mut after_remove);
             if node_tokens > 0 {
                 evicted += node_tokens;
 
@@ -1634,7 +1716,7 @@ impl TokenTree {
         &self,
         node: &NodeRef,
         tenant_id: &Q,
-    ) -> Result<(usize, AncestorLookup), Vec<Weak<Node>>>
+    ) -> Result<(usize, AncestorLookup), Vec<TokenPageKey>>
     where
         TenantKey: Borrow<Q>,
     {
@@ -1644,7 +1726,7 @@ impl TokenTree {
             #[cfg(test)]
             CHILD_TENANT_CHECKS.with(|n| n.set(n.get() + 1));
             if c.value().tenant_last_access_time.contains_key(tenant_id) {
-                blockers.push(Arc::downgrade(c.value()));
+                blockers.push(*c.key());
             }
         }
         if !blockers.is_empty() {
@@ -1653,17 +1735,36 @@ impl TokenTree {
         Ok(self.remove_tenant_tokens(node, tenant_id))
     }
 
+    #[cfg(test)]
     fn remove_tenant_and_cleanup(
         &self,
         node: &NodeRef,
         tenant_id: &TenantId,
     ) -> (usize, Option<(NodeRef, u64)>) {
-        let node_tokens = self
-            .remove_tenant_if_leaf(node, tenant_id.as_ref())
-            .map_or(0, |(tokens, _)| tokens);
-        let parent = (node_tokens > 0)
-            .then(|| self.cleanup_empty_ancestors_with_parent(node, tenant_id))
-            .flatten();
+        self.remove_tenant_and_cleanup_with(node, tenant_id, || {})
+    }
+
+    fn remove_tenant_and_cleanup_with(
+        &self,
+        node: &NodeRef,
+        tenant_id: &TenantId,
+        mut after_remove: impl FnMut(),
+    ) -> (usize, Option<(NodeRef, u64)>) {
+        let Some((node_tokens, parent_snapshot)) =
+            self.remove_tenant_if_leaf(node, tenant_id.as_ref())
+        else {
+            return (0, None);
+        };
+        if node_tokens == 0 {
+            return (0, None);
+        }
+        after_remove();
+        let parent = self
+            .cleanup_empty_ancestors_with_parent(node, tenant_id)
+            .or_else(|| match parent_snapshot {
+                AncestorLookup::Found(p) => self.eligible_tenant_leaf(&p, tenant_id),
+                _ => None,
+            });
         (node_tokens, parent)
     }
 
@@ -1714,12 +1815,16 @@ impl TokenTree {
         tenant_id: &TenantId,
     ) -> Option<(NodeRef, u64)> {
         let candidate = self.detach_empty_ancestors(node)?;
-        walk_edges(&self.root, &candidate, true, |_| ())?;
-        if !self.is_tenant_leaf(&candidate, tenant_id) {
+        self.eligible_tenant_leaf(&candidate, tenant_id)
+    }
+
+    fn eligible_tenant_leaf(&self, node: &NodeRef, tenant_id: &TenantId) -> Option<(NodeRef, u64)> {
+        walk_edges(&self.root, node, true, |_| ())?;
+        if !self.is_tenant_leaf(node, tenant_id) {
             return None;
         }
-        let ts = *candidate.tenant_last_access_time.get(tenant_id.as_ref())?;
-        Some((candidate, ts))
+        let ts = *node.tenant_last_access_time.get(tenant_id.as_ref())?;
+        Some((Arc::clone(node), ts))
     }
 
     /// Detach `node` and emptied ancestors, returning the first non-empty non-root ancestor.
@@ -1880,12 +1985,29 @@ impl TokenTree {
             return;
         }
 
+        let collect_initial =
+            |pruned: bool, nodes: &mut Vec<NodeRef>, edges: &mut Vec<(usize, Vec<TokenId>)>| {
+                Self::collect_tenant_nodes_walk(
+                    &self.root,
+                    tenant_id,
+                    nodes,
+                    pruned,
+                    Some(0usize),
+                    |_, _| true,
+                    |parent_idx, tokens| {
+                        let idx = edges.len() + 1;
+                        edges.push((parent_idx?, tokens));
+                        Some(idx)
+                    },
+                )
+            };
         let mut nodes: Vec<NodeRef> = Vec::new();
-        let mut collected_tokens =
-            Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
+        let mut initial_edges: Vec<(usize, Vec<TokenId>)> = Vec::new();
+        let mut collected_tokens = collect_initial(true, &mut nodes, &mut initial_edges);
         if collected_tokens != expected_tokens {
             nodes.clear();
-            collected_tokens = Self::collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
+            initial_edges.clear();
+            collected_tokens = collect_initial(false, &mut nodes, &mut initial_edges);
         }
         let mut min_balance = expected_tokens.max(self.tenant_token_size(tenant_id));
         let mut min_collected = collected_tokens;
@@ -1893,7 +2015,7 @@ impl TokenTree {
         let mut queued: HashSet<usize, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher);
         let mut seen_unowned: HashMap<_, (_, Option<Weak<Node>>), _> =
             HashMap::with_hasher(FxBuildHasher);
-        let mut witnesses: HashMap<_, (_, Vec<Weak<Node>>), _> =
+        let mut witnesses: HashMap<_, (_, Vec<TokenPageKey>), _> =
             HashMap::with_hasher(FxBuildHasher);
         let mut unowned_path = Vec::new();
         let mut pending: VecDeque<NodeRef> = VecDeque::new();
@@ -1978,9 +2100,11 @@ impl TokenTree {
                         {
                             let owner = Arc::downgrade(&parent);
                             if let Some((_, blockers)) = witnesses.get_mut(&ptr) {
-                                while blockers.last().is_some_and(|w| {
-                                    w.upgrade().is_none_or(|c| {
-                                        !c.tenant_last_access_time.contains_key(tenant_id.as_ref())
+                                while blockers.last().is_some_and(|key| {
+                                    parent.children.get(key).is_none_or(|c| {
+                                        !c.value()
+                                            .tenant_last_access_time
+                                            .contains_key(tenant_id.as_ref())
                                     })
                                 }) {
                                     blockers.pop();
@@ -2009,36 +2133,34 @@ impl TokenTree {
                 break;
             }
             nodes.clear();
-            let (mut got, tracker_shrank) = if let Some(tr) = tracker.as_mut() {
-                let (mut seen, mut seen_count) = (vec![false; tr.alive.len()], 0usize);
-                let got = Self::collect_tenant_nodes_pruned_with(
+            let balance_shrank = remaining < min_balance;
+            let need_tracker = (!broken_link || !balance_shrank)
+                && tracker
+                    .as_ref()
+                    .map_or(!initial_edges.is_empty(), |t| t.alive_tokens > 0);
+            let (mut got, tracker_shrank) = if need_tracker {
+                let tr = tracker.get_or_insert_with(|| {
+                    BranchTracker::from_edges(std::mem::take(&mut initial_edges), self.page_size)
+                });
+                let mut seen_len = vec![0usize; tr.nodes.len()];
+                let got = Self::collect_tenant_nodes_walk(
                     &self.root,
                     tenant_id,
                     &mut nodes,
-                    Some(0),
-                    |parent, tokens| {
-                        tr.mark_edge(parent?, tokens, self.page_size, &mut seen, &mut seen_count)
-                    },
+                    true,
+                    Some((0usize, 0usize)),
+                    |cursor, tokens| tr.might_match(cursor, tokens, self.page_size),
+                    |cursor, tokens| tr.mark_edge(cursor?, &tokens, self.page_size, &mut seen_len),
                 );
-                let shrank = seen_count < tr.count;
-                tr.alive = seen;
-                tr.count = seen_count;
+                let shrank = tr.finish_mark(&seen_len);
                 (got, shrank)
             } else {
-                let mut tr = BranchTracker::new();
-                let got = Self::collect_tenant_nodes_pruned_with(
-                    &self.root,
-                    tenant_id,
-                    &mut nodes,
-                    Some(0),
-                    |parent, tokens| Some(tr.insert_edge(parent?, tokens, self.page_size)),
-                );
-                tracker = Some(tr);
+                let got = Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
                 (got, false)
             };
             after_recollect(passes + 1);
             let retry_progress =
-                broken_link && (remaining < min_balance || got < min_collected || tracker_shrank);
+                broken_link && (balance_shrank || got < min_collected || tracker_shrank);
             min_balance = min_balance.min(remaining);
             if !retry_progress || nodes.is_empty() {
                 if budget_passes == Self::PURGE_PASSES {
@@ -2082,42 +2204,15 @@ impl TokenTree {
         tenant_id: &TenantId,
         result: &mut Vec<NodeRef>,
     ) -> usize {
-        Self::collect_tenant_nodes_pruned_with(node, tenant_id, result, None, |_, _| None)
-    }
-
-    fn collect_tenant_nodes_pruned_with(
-        node: &NodeRef,
-        tenant_id: &TenantId,
-        result: &mut Vec<NodeRef>,
-        start_id: Option<usize>,
-        mut track: impl FnMut(Option<usize>, &[TokenId]) -> Option<usize>,
-    ) -> usize {
-        // A stack, not recursion: a path is as deep as the sequences inserted
-        // along it nest, and a frame per level would overflow the thread.
-        let mut collected = 0;
-        let mut stack = vec![(Arc::clone(node), start_id)];
-        while let Some((node, parent_id)) = stack.pop() {
-            #[cfg(test)]
-            PURGE_COLLECT_VISITS.with(|n| n.set(n.get() + 1));
-            for child in &node.children {
-                let child = child.value();
-                if !child
-                    .tenant_last_access_time
-                    .contains_key(tenant_id.as_ref())
-                {
-                    continue;
-                }
-                // Read while the parent's shard guard is held: `split_child` truncates under that
-                // shard's write lock, so a concurrent split cannot drop its prefix from the sum.
-                let tokens = child.tokens.read();
-                collected += tokens.len();
-                let child_id = track(parent_id, &tokens);
-                drop(tokens);
-                result.push(Arc::clone(child));
-                stack.push((Arc::clone(child), child_id));
-            }
-        }
-        collected
+        Self::collect_tenant_nodes_walk(
+            node,
+            tenant_id,
+            result,
+            true,
+            None::<()>,
+            |(), _| false,
+            |_, _| None,
+        )
     }
 
     fn collect_tenant_nodes(
@@ -2125,21 +2220,61 @@ impl TokenTree {
         tenant_id: &TenantId,
         result: &mut Vec<NodeRef>,
     ) -> usize {
+        Self::collect_tenant_nodes_walk(
+            node,
+            tenant_id,
+            result,
+            false,
+            None::<()>,
+            |(), _| false,
+            |_, _| None,
+        )
+    }
+
+    fn collect_tenant_nodes_walk<T: Copy>(
+        node: &NodeRef,
+        tenant_id: &TenantId,
+        result: &mut Vec<NodeRef>,
+        pruned: bool,
+        start_id: Option<T>,
+        mut want_edge: impl FnMut(T, &[TokenId]) -> bool,
+        mut track: impl FnMut(Option<T>, Vec<TokenId>) -> Option<T>,
+    ) -> usize {
+        // A stack, not recursion: a path is as deep as the sequences inserted
+        // along it nest, and a frame per level would overflow the thread.
         let tenant = tenant_id.as_ref();
         let mut collected = 0;
-        let mut stack = vec![Arc::clone(node)];
-        while let Some(node) = stack.pop() {
+        let mut stack = vec![(Arc::clone(node), start_id)];
+        let mut edges: Vec<(NodeRef, Vec<TokenId>)> = Vec::new();
+        while let Some((node, parent_id)) = stack.pop() {
             #[cfg(test)]
             PURGE_COLLECT_VISITS.with(|n| n.set(n.get() + 1));
             for child in &node.children {
                 let child = child.value();
-                if child.tenant_last_access_time.contains_key(tenant) {
-                    // Read while the parent's shard guard is held: `split_child` truncates under
-                    // that shard's write lock, so a split cannot drop its prefix from the sum.
-                    collected += child.tokens.read().len();
-                    result.push(Arc::clone(child));
+                if !child.tenant_last_access_time.contains_key(tenant) {
+                    if !pruned {
+                        stack.push((Arc::clone(child), None));
+                    }
+                    continue;
                 }
-                stack.push(Arc::clone(child));
+                // Read while the parent's shard guard is held: `split_child` truncates under that
+                // shard's write lock, so a concurrent split cannot drop its prefix from the sum.
+                let tokens = child.tokens.read();
+                collected += tokens.len();
+                if parent_id.is_some_and(|id| want_edge(id, &tokens)) {
+                    let cloned = tokens.clone();
+                    drop(tokens);
+                    edges.push((Arc::clone(child), cloned));
+                } else {
+                    drop(tokens);
+                    result.push(Arc::clone(child));
+                    stack.push((Arc::clone(child), None));
+                }
+            }
+            for (child, tokens) in edges.drain(..) {
+                let child_id = track(parent_id, tokens);
+                result.push(Arc::clone(&child));
+                stack.push((child, child_id));
             }
         }
         collected
