@@ -51,6 +51,7 @@ pub(super) mod look;
 mod measure;
 mod own_ceiling;
 mod ranks;
+mod restate_panics;
 mod shared;
 mod signals;
 mod starting;
@@ -64,15 +65,15 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
 impl Admitted {
-    pub(crate) fn staffed(
+    pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
-        clock: &DecisionClock,
-        now: Instant,
-    ) -> bool {
+        (clock, now): (&DecisionClock, Instant),
+        deferred: &mut super::DeferredDrops,
+    ) -> (bool, u64) {
         let cut_id = listed.2.map_or(0, |cut| {
             let h = cut.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &x| {
                 (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
@@ -84,15 +85,35 @@ impl Admitted {
             }
         });
         let list = (listed.0, None, listed.1, listed.2, cut_id);
-        let mut deferred = super::DeferredDrops::default();
         self.staffed_into_pools(
             load_limits,
             &[Some((pool, list))],
             loads,
             (clock, now),
-            &mut deferred,
+            deferred,
             (|_| true, |_| {}),
         )
+    }
+
+    pub(crate) fn staffed(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        let mut deferred = super::DeferredDrops::default();
+        self.staffed_into(
+            load_limits,
+            pool,
+            listed,
+            loads,
+            (clock, now),
+            &mut deferred,
+        )
+        .0
     }
 
     pub(crate) fn staffed_published(
@@ -113,6 +134,7 @@ impl Admitted {
             &mut deferred,
             (|_| true, |_| {}),
         )
+        .0
     }
 
     pub(crate) fn untold_counts(&self) -> usize {
