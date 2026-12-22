@@ -625,27 +625,30 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         #[cfg(feature = "in-process")]
         pool_rows: 3,
     };
-    let uncovered_facts = RequestFacts {
-        decode_kv: Some(&uncovered),
-        ..Default::default()
-    };
     let mixed_coverage = [
         make_row(0, Role::Decode, 6, 3, Some(3)),
         make_row(1, Role::Decode, 5, 5, Some(4)),
         make_row(2, Role::Decode, 7, 7, None),
     ];
-    let mut mixed_scores = [0.0f32; 3];
-    ll.score(
-        &uncovered_facts,
-        &mixed_coverage,
-        &[0, 1, 2],
-        &mut mixed_scores,
-    );
-    assert_eq!(
-        mixed_scores,
-        [0.5, 1.0, 0.0],
-        "unmeasured decode peer reverts all decode rows to count pricing (5 < 6 < 7)"
-    );
+    let check_mixed = |view: DecodeKv<'_>| {
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..Default::default()
+        };
+        let mut scores = [0.0f32; 3];
+        ll.score(&facts, &mixed_coverage, &[0, 1, 2], &mut scores);
+        assert_eq!(
+            scores,
+            [0.5, 1.0, 0.0],
+            "an unmeasured peer restores count pricing even for a deferred booking (5 < 6 < 7)"
+        );
+    };
+    check_mixed(uncovered);
+    #[cfg(feature = "in-process")]
+    check_mixed(DecodeKv {
+        pool_rows: 0,
+        ..uncovered
+    });
 
     let covered = DecodeKv {
         pages: std::slice::from_ref(&page_arc),
