@@ -1,5 +1,22 @@
+use std::{sync::atomic::AtomicBool, task::Wake};
+
+use smg_worker::registry::WorkerRegistry;
+
 use super::*;
-use crate::engine::view::fingerprint;
+use crate::{
+    document::{
+        spec::{Admission, PolicySpec},
+        AppliedSpec,
+    },
+    engine::{
+        in_process::{InProcess, WorkerLists},
+        view::fingerprint,
+        PlaceRequest, PublishedList, Turn, Unplaced,
+    },
+    service::proto::Turns,
+    stages::StageRegistry,
+    worker_host::{Members, Objects},
+};
 
 #[tokio::test]
 async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
@@ -455,4 +472,238 @@ async fn open_decides_opens_lanes_concurrently_under_one_deadline() {
     assert!(matches!(failed, Err(Error::Status(_))), "{failed:?}");
     assert_eq!(started.elapsed(), Duration::from_millis(100));
     assert_eq!(Arc::strong_count(&kept), 1);
+}
+
+fn holding_engine() -> &'static InProcess {
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let written = serde_json::json!({
+        "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 7, "max": 7 },
+            "queues": [{ "priority": 0, "size": 8, "timeout_ms": 5000 }],
+        },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied =
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+#[tokio::test]
+async fn striped_total_credit_has_room_and_file_waiter_for_credit_wake_waiters() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let number = seat.session();
+    let first = shared.hello(GATEWAY, floor, 3);
+    let _reports = Box::pin(shared.session_frames(number, first, reports));
+    let mut told = welcome(0, Duration::ZERO);
+    told.protocol = 3;
+    told.max_decide_streams = 256;
+    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
+
+    let mut req_streams = Vec::new();
+    let mut answer_txs = Vec::new();
+    let mut decides = Vec::new();
+    for _ in 0..4 {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+        answer_txs.push(ans_tx);
+        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+    }
+    let readers = shared
+        .start(
+            number,
+            told,
+            WELCOME_TERM,
+            UnboundedReceiverStream::new(session),
+            decides,
+        )
+        .expect("striped session starts");
+    drop(seat);
+
+    let total_credit = || shared.state().open.as_ref().expect("open").total_credit();
+    assert_eq!(total_credit(), 0);
+
+    let engine = holding_engine();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let list = PublishedList::new(Arc::from([]));
+    let req = |id: &'static str| PlaceRequest {
+        request_id: Some(id),
+        ..PlaceRequest::of("m", WorkerLists::Single(list.lent()))
+    };
+    let held_ticket = |res: Result<_, Unplaced>| match res {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected held ticket, got {other:?}"),
+    };
+
+    let mut tickets = Vec::new();
+    for id in ["\u{1}", "\u{2}", "\u{3}"] {
+        let request = req(id);
+        let asked = engine.place_asked(&link, &objects, &request, WAIT).await;
+        assert!(matches!(
+            asked.unavailable(),
+            Some(DecisionUnavailable::NoCredit)
+        ));
+        tickets.push(held_ticket(asked.place(&request)));
+    }
+    let raced_req = req("\u{4}");
+    let raced_ask = engine.place_asked(&link, &objects, &raced_req, WAIT).await;
+    assert!(matches!(
+        raced_ask.unavailable(),
+        Some(DecisionUnavailable::NoCredit)
+    ));
+
+    let [t1, t2, t3]: [_; 3] = tickets.try_into().expect("three roomless tickets");
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut turn2 = pin!(engine.turn(t2));
+    let mut turn3 = pin!(engine.turn(t3));
+    assert!(poll(turn1.as_mut()).is_pending());
+    assert!(poll(turn2.as_mut()).is_pending());
+    assert!(poll(turn3.as_mut()).is_pending());
+    assert_eq!(shared.state().roomless.len(), 3);
+
+    let grant = |lane: usize, term: u64, window: u32| {
+        answer_txs[lane]
+            .send(Ok(DecideAnswer {
+                request_id: Vec::new(),
+                term,
+                answer: Some(decide_answer::Answer::Credit(Credit { window })),
+                encode: None,
+            }))
+            .expect("credit grant sent");
+    };
+    grant(0, WELCOME_TERM + 1, 1);
+    within(async {
+        while link.term_floor() < WELCOME_TERM + 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(total_credit(), 1);
+    assert_eq!(poll(turn1.as_mut()), Poll::Ready(Turn::Now));
+    assert!(poll(turn2.as_mut()).is_pending());
+    assert!(poll(turn3.as_mut()).is_pending());
+    assert_eq!(shared.state().roomless.len(), 2);
+
+    grant(2, WELCOME_TERM + 2, 1);
+    within(async {
+        while link.term_floor() < WELCOME_TERM + 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(total_credit(), 2);
+    assert_eq!(poll(turn2.as_mut()), Poll::Ready(Turn::Now));
+    assert_eq!(poll(turn3.as_mut()), Poll::Ready(Turn::Now));
+    assert!(shared.state().roomless.is_empty());
+
+    let t4 = held_ticket(raced_ask.place(&raced_req));
+    assert_eq!(poll(pin!(engine.turn(t4))), Poll::Ready(Turn::Now));
+    assert!(shared.state().roomless.is_empty());
+
+    drop(controller);
+    drop(answer_txs);
+    Peer::readers_end(readers).await;
+    drop(req_streams);
+}
+
+#[tokio::test]
+async fn read_session_turns_records_early_turns_and_closes_when_full() {
+    let mut peer = Peer::new(1);
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+
+    link.shared.read_session(
+        session,
+        ControllerFrame {
+            term: WELCOME_TERM,
+            frame: Some(controller_frame::Frame::Turns(Turns { tickets: vec![77] })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(
+        link.shared.state().turned.iter().any(|(id, _)| *id == 77),
+        "early turn recorded"
+    );
+
+    let overflow: Vec<u64> = (100..100 + u64::try_from(TURNS).expect("turns fits")).collect();
+    link.shared.read_session(
+        session,
+        ControllerFrame {
+            term: WELCOME_TERM,
+            frame: Some(controller_frame::Frame::Turns(Turns { tickets: overflow })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    assert!(link.shared.state().turned.is_empty());
+    peer.close_streams();
+    Peer::readers_end(peer.readers).await;
+}
+
+#[tokio::test]
+async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
+    struct PanicWaker {
+        msg: &'static str,
+        ran: AtomicBool,
+    }
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.ran.store(true, Ordering::SeqCst);
+            panic!("{}", self.msg);
+        }
+    }
+
+    let mut peer = Peer::new(1);
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+
+    let ask_waker = Arc::new(PanicWaker {
+        msg: "pending ask waker panic",
+        ran: AtomicBool::new(false),
+    });
+    let waker1 = Waker::from(Arc::clone(&ask_waker));
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut asked = pin!(link.ask(request(1), WAIT));
+    assert!(asked.as_mut().poll(&mut cx1).is_pending());
+
+    let closed_waker = Arc::new(PanicWaker {
+        msg: "closed waker panic",
+        ran: AtomicBool::new(false),
+    });
+    let waker2 = Waker::from(Arc::clone(&closed_waker));
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut closed = pin!(link.closed());
+    assert!(closed.as_mut().poll(&mut cx2).is_pending());
+
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        link.shared
+            .end(link.shared.state(), session, Error::LinkEnded);
+    }))
+    .expect_err("first waker panic resumes");
+    assert_eq!(
+        err.downcast_ref::<String>().map(String::as_str),
+        Some("pending ask waker panic")
+    );
+    assert!(ask_waker.ran.load(Ordering::SeqCst));
+    assert!(closed_waker.ran.load(Ordering::SeqCst));
+    assert!(!link.stands());
+
+    peer.close_streams();
+    Peer::readers_end(peer.readers).await;
 }
